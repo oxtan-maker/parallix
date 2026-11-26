@@ -212,7 +212,7 @@ exit 1
     adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
       agents: {
-        models: { codex: 'gpt-5.6-terra' },
+        models: { codex: 'gpt-6.2-sol' },
         blocklist: {
           claude: { blocked: true }, vibe: { blocked: true }, qwen: { blocked: true },
           custom: { blocked: true }, codex: { blocked: false },

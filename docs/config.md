@@ -426,7 +426,7 @@ any other key is a configuration error.
   "adapters": {
     "agents": {
       "maxConcurrentCustom": 2,
-      "models": { "codex": "gpt-5.6-terra", "custom": "local-model" },
+      "models": { "codex": "gpt-6.2-sol", "custom": "local-model" },
       "runners": { "custom": "pi" },
       "subagents": { "maxParallel": 3 }
     }
