@@ -1,7 +1,7 @@
 /**
  * Verification-policy artifact: typed value and pure parser. Contract v2 takes state count, action names and vector
  * length from the artifact; its states say which checks the code is acceptable to and may carry the verdict record.
- * Parsing never throws, so a caller can fall back to the fixed policy and record the rejection code.
+ * Parsing never throws, so a caller records the rejection code and starts no automatic verification work.
  */
 export const POLICY_ACTIONS = ['tests', 'agent', 'human'] as const;
 export const POLICY_ACTION_NAMES = [...POLICY_ACTIONS, 'repair-tests', 'repair-agent', 'repair-human', 'merge'] as const;

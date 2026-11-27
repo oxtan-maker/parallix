@@ -100,6 +100,7 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
         }, {
           ...observers,
           configuration,
+          integrationClaimHeld: options.integrationOwnsReview === true,
           classification: createReviewClassification(request.slug, request.executionContext.missionWorktree, configuration.decision, configuration),
           performReviewPreparationFn: performReviewPreparationWithMissionServices(missionServicesFn, configuration),
         }, { mission, operatorState: services.operatorState, sessionMarker: reviewerSessionPort }),

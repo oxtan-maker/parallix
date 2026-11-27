@@ -20,6 +20,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { agentFamily } from '../../src/domain/agents.js';
+import { reviewJoinPolicyArtifact, agentRepairPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 import { missionId, missionLabels, type Mission } from '../../src/domain/mission.js';
 import { repositoryId } from '../../src/domain/repository.js';
 import {
@@ -32,6 +33,7 @@ import {
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
+import { SqliteWorkflowOperationStore } from '../../src/adapters/sqlite/workflow-operation-store.js';
 import { resolveDatabasePath } from '../../src/adapters/sqlite/database-path-resolver.js';
 import { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-identity.js';
 import { clearOperatorStateCache } from '../../src/adapters/sqlite/adapter-factory.js';
@@ -76,6 +78,21 @@ export interface RepairFixture {
 }
 
 const GATE_COMMAND = 'test -f repaired.txt || { echo "AssertionError: repaired.txt is missing" >&2; exit 1; }';
+
+/**
+ * A usable verification policy artifact for fixtures whose scenario expects a scheduled lane move.
+ * POMDP owns verification scheduling and an unusable artifact starts no work, so such a fixture must
+ * pin one. The synthetic 8-state artifact is used rather than the product's 80-state artifact: same
+ * decisions, a fraction of the CPU, so these cases stay inside their integration CPU budget.
+ *
+ * `review-join` ranks the automated join above review, for a fixture that must watch a join settle.
+ * `agent-repair` ranks independent reviewer and repair work above any join, for a fixture whose
+ * contract is that only reviewer or repair work may be launched.
+ */
+export function fixturePolicyBinding(policy: 'review-join' | 'agent-repair' = 'review-join'): { artifact: string; content: string } {
+  const artifact = policy === 'agent-repair' ? agentRepairPolicyArtifact() : reviewJoinPolicyArtifact();
+  return { artifact: 'config/time-policy.json', content: JSON.stringify(artifact) };
+}
 
 export function integrationGateCommand(): string { return GATE_COMMAND; }
 
@@ -202,6 +219,7 @@ export async function openRepairFixture(options: {
     copyRepairSchema(databasePath);
     await database.open({ path: databasePath });
     const store = new SqliteMissionStore(database);
+    const repoId = resolveCanonicalRepositoryId(repo);
     const undecided = options.state === 'undecided-review';
     let seeded = seedMission(slug, undecided ? pendingReview(slug, approvedRevision) : approvedReview(slug, approvedRevision));
     if (options.recordBaseline) {
@@ -211,15 +229,25 @@ export async function openRepairFixture(options: {
     // The board lists the missions of the repository it runs in, so a mission
     // the board must see carries that repository's canonical identity.
     await store.save(undecided
-      ? { ...seeded, status: 'review', rawStatus: 'review', repositoryId: resolveCanonicalRepositoryId(repo) } as Mission
-      : { ...seeded, repositoryId: resolveCanonicalRepositoryId(repo) }, null);
+      ? { ...seeded, status: 'review', rawStatus: 'review', repositoryId: repoId } as Mission
+      : { ...seeded, repositoryId: repoId }, null);
 
     // Some composed adapters resolve the primary checkout from process.cwd().
     // Keep those real Git reads inside the fixture, rather than the operator's
     // repository and its unrelated worktrees (TASK-2712 repair).
     process.chdir(worktree);
     // Preserve the worker authorization; independent hosting has its own contracts.
-    configureMissionWriteAuthorization({ operationId: `fixture:${slug}`, async assert(id) {
+    const operationId = `fixture:${slug}`;
+    if (options.verificationPolicy) {
+      const at = new Date().toISOString();
+      await new SqliteWorkflowOperationStore(database, repoId).insert({
+        id: operationId, repositoryId: repoId, missionId: missionId(slug), requestKey: operationId,
+        command: 'review:submit', phase: 'completed', generation: 1, providerStarted: false, agent: null,
+        reviewer: null, owner: null, originalStatus: 'review', previousAssignee: null,
+        createdAt: at, updatedAt: at, reason: null,
+      });
+    }
+    configureMissionWriteAuthorization({ operationId, ...(options.verificationPolicy ? { generation: 1 } : {}), async assert(id) {
       assert.equal(id, slug, 'the fixture worker may write only its own mission');
     } });
 

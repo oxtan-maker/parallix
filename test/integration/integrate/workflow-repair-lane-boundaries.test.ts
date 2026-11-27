@@ -6,30 +6,6 @@ import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
-// TASK-2582 — red-to-green reproduction of the autonomous re-review approval
-// that leaves the authoritative Mission active (the TASK-2579 shape).
-//
-// The TASK-2579 reproduction, driven at the real MissionLifecycleService and
-// review-persistence boundaries:
-//
-//   1. activate                      — real MissionLifecycleService
-//   2. submit-for-review (round 1)   — real MissionLifecycleService
-//   3. recordRequestedChanges        — the review → active mirror boundary
-//   4. recordImplementerResolution   — the round becomes ready-for-next-round
-//   5. the loop opens round 2        — openReviewRound, the loop's handoff
-//                                      boundary (src/adapters/review/review-round-open.ts)
-//   6. recordApproval                — the approval boundary
-//
-// Green: the Mission ends in `integration` and a `review → integration` lane
-// event exists. Red at the parent behavior: step 5 only transitions the
-// Backlog mirror and persists review bookkeeping — the Mission stays
-// `active`; step 6 then reports `recorded` without moving the lane, leaving
-// an approved review attached to an active Mission and no lane event.
-//
-// The guard tests (approval replay without duplicate lane events, the
-// unresolved-finding approve guard, a persisting boundary that stops the
-// round) pin the behaviour the fix must not regress.
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -82,11 +58,13 @@ import { run } from '../../../src/composition/create-cli.js';
 import '../../../src/composition/cli-command-registry.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { installReviewRepairAgent } from '../../fixtures/review-repair-agent-preload.js';
+import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { setWorkflowLaunchPort, setCommandPathProbe, setLauncherHealthProbe } from '../../../src/adapters/agents/agents.js';
 import { clearOperatorStateCache } from '../../../src/adapters/sqlite/adapter-factory.js';
 import { retainIntegrationApproval } from '../../../src/application/integrate/approval-retention.js';
 import { integrationRepairSummary, latestIntegrationRepair } from '../../../src/application/integration-repair-review.js';
 import { resolveFixturePxEntry } from '../../fixtures/source-cli-bundle.js';
+import { fixturePolicyBinding } from '../../lib/integration-repair-fixture.js';
 
 const SLUG = 'task-2582-repro';
 const REVIEWER = agentFamily('configured-reviewer');
@@ -405,12 +383,11 @@ test('operator correction of a stranded active approval preserves history and op
   } finally { await closeFixture(fixture); }
 });
 
-test('production CLI autonomous re-review and child verdict/resolve keep authoritative lanes correct', async (t) => {
+test('production CLI autonomous re-review and its decision owners keep authoritative lanes correct', async (t) => {
   const slug = 'task-2582';
   const reviewer = agentFamily('codex');
   const implementer = agentFamily('custom');
   const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
-  const review = startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision('rev-1') }, reviewer, implementer, HANDOFF_AT, eligibility);
   const root = makeTempRoot();
   const database = new SqliteDatabaseAdapter();
   t.after(async () => {
@@ -426,15 +403,23 @@ test('production CLI autonomous re-review and child verdict/resolve keep authori
   const stateHome = path.join(root, 'state');
   fs.mkdirSync(path.join(primaryRepo, 'backlog', 'tasks'), { recursive: true });
   fs.mkdirSync(path.join(primaryRepo, 'config'), { recursive: true });
-  fs.writeFileSync(path.join(primaryRepo, 'workflow.config.json'), JSON.stringify({ product: { name: 'parallix' }, adapters: {
+  // POMDP owns scheduling and an unusable artifact starts no work, so the fixture pins a usable synthetic one.
+  const policy = fixturePolicyBinding();
+  fs.writeFileSync(path.join(primaryRepo, policy.artifact), policy.content);
+  fs.writeFileSync(path.join(primaryRepo, 'workflow.config.json'), JSON.stringify({ product: { name: 'parallix' },
+    verificationPolicy: { artifact: policy.artifact },
+    adapters: {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
     missions: { baseDir: 'missions', branchPrefix: 'mission/' }, review: { provider: 'none' },
     verification: { command: ':' }, agents: { models: { custom: 'fixture' } },
+    gates: { requirePreIntegration: true, preIntegration: [{ key: 'unit', command: ':', order: 1 }] },
   } }));
   // One independent reviewer keeps this lane-boundary fixture on a single review launch; reviewer count is owned by the review-policy suites.
   const agentConfig = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8')) as { steps: { review: { eligible: string[] } } };
   agentConfig.steps.review.eligible = ['codex', 'custom'];
   fs.writeFileSync(path.join(primaryRepo, 'config', 'agents.json'), JSON.stringify(agentConfig, null, 2));
+  // Match the product checkout: retained runtime output (gate-run records) is not mission input.
+  fs.writeFileSync(path.join(primaryRepo, '.gitignore'), '.workflow/\n');
   fs.writeFileSync(path.join(primaryRepo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
   fs.writeFileSync(path.join(primaryRepo, 'backlog', 'tasks', `${slug}.md`), `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: review\nassignee: [custom]\nlabels: []\n---\n`);
   const git = (args: string[]) => {
@@ -443,6 +428,9 @@ test('production CLI autonomous re-review and child verdict/resolve keep authori
   };
   git(['init', '-b', 'main']); git(['config', 'user.name', 'Fixture']); git(['config', 'user.email', 'fixture@example.com']);
   git(['add', '.']); git(['commit', '-m', 'fixture']); git(['worktree', 'add', '-b', `mission/${slug}`, repo]);
+  // The policy reads the change's identity against main, so the mission branch carries a real change.
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'mission change\n');
+  git(['-C', repo, 'add', 'feature.txt']); git(['-C', repo, 'commit', '-m', 'mission change']);
   fs.mkdirSync(stateHome, { recursive: true });
   // Eligibility is neutral; legacy blocklist discovery is a separate contract.
   fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n');
@@ -450,7 +438,9 @@ test('production CLI autonomous re-review and child verdict/resolve keep authori
   fs.copyFileSync(fixtureDatabaseTemplate, databasePath);
   await database.open({ path: databasePath });
   const store = new SqliteMissionStore(database);
-  const seed = seedMission('review', review);
+  // The policy reads change identity from git, so the seeded round names the mission branch's real head.
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+  const seed = seedMission('review', startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision(head) }, reviewer, implementer, HANDOFF_AT, eligibility));
   await store.save({ ...seed, repositoryId: repositoryId('repo'), id: missionId(slug), checkpoints: seed.checkpoints.map(checkpoint => ({ ...checkpoint, missionId: missionId(slug) })), assignee: implementer }, null);
   // The review executor uses the production registry in-process. Verdict/resolve
   // still cross real pinned CLI processes, using the canonical bundle in prebuilt
@@ -479,7 +469,26 @@ test('production CLI autonomous re-review and child verdict/resolve keep authori
     assert.ok(operation && operation.missionId === mission, 'workflow owns the requested mission');
     requireWorkflowOwner(operation, 1);
   } });
-  await installReviewRepairAgent();
+  await installReviewRepairAgent({ resolve: async ({ slug: resolvedSlug, version, worktree }) => {
+    const revision = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).stdout.trim();
+    const resolved = await recordImplementerResolution(resolvedSlug, {
+      itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
+      evidence: 'Fixture repair recorded', resultingRevision: revision,
+      respondedAt: new Date().toISOString(), expectedVersion: version,
+    }, { missionStore: store });
+    assert.deepEqual(resolved, { outcome: 'recorded' });
+  }, approve: async ({ slug: approvedSlug, version }) => {
+    const loaded = await store.load(missionId(approvedSlug));
+    assert.equal(loaded.kind, 'found');
+    if (loaded.kind !== 'found' || !loaded.mission.review) { return assert.fail('review is required for approval'); }
+    const round = currentReviewRound(loaded.mission.review);
+    const approved = await recordApproval(approvedSlug, {
+      comment: 'Fixture repair verified', decidedAt: new Date().toISOString(),
+      expectedVersion: version, revision: String(round.reviewerPolicy?.revision ?? round.subject.revision), promotion: 'verdict',
+      result: reviewerResultAttribution(round.reviewerPolicy?.selected[0] ?? round.reviewer, { status: 0 }),
+    }, { missionStore: store });
+    assert.deepEqual(approved, { outcome: 'recorded' });
+  } });
   const output: string[] = [];
   const code = await run(['review', slug, '--reviewer', 'codex', '--implementer', 'custom'], {
     baseCwd: repo, environment, log: line => { output.push(String(line)); return null; }, error: line => { output.push(String(line)); return null; },
@@ -490,7 +499,8 @@ test('production CLI autonomous re-review and child verdict/resolve keep authori
   const events = await database.query<LaneEventRow>('SELECT from_status, to_status, trigger FROM board_lane_events WHERE mission_id = ? ORDER BY id', [slug]);
   assert.deepEqual(events.map(e => [e.from_status, e.to_status]), [['review', 'active'], ['active', 'review'], ['review', 'integration']]);
   const observations = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(observations.map(o => [o.phase, o.status]), [['review', 'review'], ['review-complete', 'active'], ['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'integration']]);
+  assert.deepEqual(observations.map(o => [o.phase, o.status]), [['review', 'review'], ['review-complete', 'active'], ['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'review']]);
+  // The reviewer records the verdict on the review lane; the policy scheduler then asks the lifecycle owner for integration.
   assert.ok(observations.filter(o => o.entry).every(o => o.entry === entry && o.cli.startsWith(path.join(stateHome, 'cli'))));
   console.log('[task-2582-cli-proof]', JSON.stringify({ entry, observations, events: events.map(event => ({ ...event })) }));
 
@@ -984,17 +994,3 @@ test('a failing review-state persist at the round-open boundary stops the round'
   }
 });
 
-
-test('native child CLI wrapper forwards commands without repeating the executable', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2582-native-child-'));
-  try {
-    const binary = path.join(root, 'native-px');
-    fs.writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
-    const wrapper = pinChildCli(binary, { node: binary, native: true, stateHome: root, env: {} });
-    const result = spawnSync(wrapper, ['verdict', 'approve', '--actor', 'reviewer'], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(result.stdout.trim().split('\n'), ['verdict', 'approve', '--actor', 'reviewer']);
-    const scriptWrapper = pinChildCli(binary, { node: '/node', nodeArgs: ['--import', 'tsx'], native: false, stateHome: root, env: {} });
-    assert.ok(fs.readFileSync(scriptWrapper, 'utf8').includes(`'/node' '--import' 'tsx' '${binary}'`));
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});

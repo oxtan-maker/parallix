@@ -5,9 +5,38 @@ import { forgejoApiFixture } from '../../../fixtures/forgejo-api.js';
 // is injected; nothing leaves the process.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { dismissStandingApprovals } from '../../../../src/adapters/forgejo/forgejo.js';
+import { dismissProviderApproval } from '../../../../src/adapters/review/review-adapter.js';
 import { PARALLIX_FORGEJO_USER, suggestedForgejoUsers } from '../../../../src/adapters/review/setup-review-repository.js';
+import { resolveConfiguration } from '../../../../src/composition/config.js';
+import { mkdtemp } from '../../../helpers/temp-dir.js';
+
+test('operator revocation uses the configured Parallix token and targets the approved revision', t => {
+  const rootDir = mkdtemp('forgejo-dismissal-');
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const home = path.join(rootDir, 'credentials');
+  fs.mkdirSync(path.join(home, 'tokens'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'tokens', PARALLIX_FORGEJO_USER), 'parallix-token');
+  fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), JSON.stringify({ adapters: { review: { provider: 'forgejo' } } }));
+  const configuration = resolveConfiguration({ FORGEJO_HOME: home, FORGEJO_USER: 'human', FORGEJO_TOKEN: 'human-token' });
+  const posted: string[] = [];
+  const apiCall = forgejoApiFixture((method, route, token) => {
+    assert.equal(token, 'parallix-token');
+    if (route.endsWith('/mission/task-2620')) { return { ok: true as const, data: { number: 7, state: 'open' } }; }
+    if (method === 'GET') { return { ok: true as const, data: [
+      { id: 1, state: 'APPROVED', commit_id: 'old', submitted_at: '2026-11-25T07:00:00Z' },
+      { id: 2, state: 'APPROVED', commit_id: 'new', submitted_at: '2026-11-25T08:00:00Z' },
+    ] }; }
+    posted.push(route);
+    return { ok: true as const, data: {} };
+  });
+  dismissProviderApproval('mission/task-2620', '2026-11-25T08:00:00Z', 're-review',
+    { rootDir, configuration, apiCall, expectedRevision: 'old' });
+  assert.deepEqual(posted, ['/pulls/7/reviews/1/dismissals']);
+});
 
 test('every standing approval is dismissed with the reason; nothing is posted as a review', () => {
   const calls: Array<{ method: string; path: string; token: string; body: unknown }> = [];

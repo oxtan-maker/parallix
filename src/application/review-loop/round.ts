@@ -9,7 +9,8 @@
  */
 import type { ReviewLoopEvent } from '../ports/review-loop-output.js';
 import { recordImplementerLaunch } from '../rebase-identity.js';
-import { ConfiguredReviewerEligibility } from '../../domain/review.js';
+import { missionId } from '../../domain/mission.js';
+import { ConfiguredReviewerEligibility, currentReviewRound, type Review } from '../../domain/review.js';
 import { agentFamily } from '../../domain/agents.js';
 import type { AgentLaunchResult } from '../ports/agent-launch-result.js';
 import { DEFAULT_REBOUND_ATTEMPTS, type ReboundContext, type ReboundStartAgent } from '../rebound-kernel.js';
@@ -26,6 +27,13 @@ export const REBOUNDS_PER_ROUND_EXHAUSTED = 'REBOUNDS_PER_ROUND_EXHAUSTED';
 
 export type RoundStep = 'stop' | null;
 
+/** True when a step opened a later durable Review round, so that step owns the next entry. */
+export async function durableRoundMoved(context: LoopContext): Promise<boolean> {
+  const loaded = await context.ports.missionStore?.load(missionId(context.slug));
+  return loaded?.kind === 'found' && loaded.mission.review !== null
+    && currentReviewRound(loaded.mission.review).number > context.state.round;
+}
+
 /** Everything a round needs that outlives it. */
 export interface LoopContext {
   readonly ports: ReviewLoopPorts;
@@ -40,18 +48,24 @@ export interface LoopContext {
   readonly dryRun: boolean;
   readonly isContinue: boolean;
   readonly operatorInvocation: boolean;
+  /** The one round whose requested action overrides policy scheduling. */
+  readonly operatorOverrideRound?: number;
+  /** Independently scoped allowance: recovery in this round preserves the fresh-round reserve. */
+  readonly operatorAllowanceRecoveryRound?: number;
+  /** The first fresh round already fixed its ceiling; later re-entry must not renew it. */
+  operatorAllowanceReserved: boolean;
   readonly verbose: boolean;
   readonly initialRound: number;
   /** Feedback the policy step already reconciled; the next round consumes it instead of reading it again. */
   reconciledFeedback?: HumanReviewFeedback | null;
-  /** Set when the durable allowance cannot be read: the fixed policy runs this loop. */
+  /** Set when the durable allowance cannot be read: policy-controlled work cannot start. */
   policyDisabled?: boolean;
   /** What the policy chose before this round's setup; a declined tests choice is not re-asked after the rebase. */
-  selectedAction?: import('../verification-policy/policy-artifact.js').PolicyAction | null;
+  selectedAction?: import('../verification-policy/policy-artifact.js').PolicyActionName | null;
   /** A transient policy-selection fallback the next observed action start records. */
   selectionFailure?: ReviewStartFailure | null;
-  /** This loop already ran its tests action, policy-selected or fixed; a recorded run is not asked for again. */
-  fixedTestsRan?: boolean;
+  /** Revision whose policy-selected tests already passed in this entry; a re-selection is not re-dispatched. */
+  testsPassedRevision?: string | null;
   /** This private context owns one selected slot in a parallel reviewer batch. */
   readonly parallelReviewer?: boolean;
   readonly state: ReviewLoopState;
@@ -60,6 +74,20 @@ export interface LoopContext {
   emit(_event: ReviewLoopEvent): void;
   exit(_code: number): void;
   escalateToHumanReview(_reason: string): Promise<void>;
+}
+
+/** True only for the action or round the explicit operator command requested. */
+export function operatorOverridesRound(context: LoopContext, round = context.state.round): boolean {
+  return context.operatorOverrideRound === round;
+}
+
+/** An operator revocation opens an undecided round before its verification starts. */
+export function isFreshOperatorRevocationRound(review: Review | null | undefined): boolean {
+  if (!review || review.intervention) { return false; }
+  const current = review.rounds.at(-1), prior = review.rounds.at(-2)?.decision;
+  return current?.phase === 'reviewing' && current.decision === null && !current.reviewerPolicy
+    && !current.reviewerResults?.length && prior?.kind === 'approved' && prior.revocation?.cause?.kind === 'operator'
+    && current.startedAt === prior.revocation.revokedAt;
 }
 
 /** Round-local scratch; nothing here is persisted. */
@@ -77,6 +105,8 @@ export class ReviewRound {
   integrationRepair = '';
   preReviewRepair = '';
   humanFeedback = '';
+  concurrentHumanCorrection?: HumanReviewFeedback;
+  concurrentHumanFeedbackError?: string;
   /** Gate evidence appended to the one implementer prompt after both automated verdicts join. */
   jointRepair = '';
   /** In-flight rule-(a) mechanisms for this round; the gate repair waits on the joined agent verdict. */

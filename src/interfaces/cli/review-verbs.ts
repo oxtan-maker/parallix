@@ -22,7 +22,6 @@ import * as fmt from '../../application/presentation/cli-format.js';
 import type { ReviewFinding, ReviewItemDisposition } from '../../domain/review.js';
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import type { LiveMissionExecutionContext, LiveMissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
-import type { FixedVerificationNextAction } from '../../application/verification-policy/fixed-next-action.js';
 
 export interface ReviewerVerdictOutput {
   readonly findings: readonly ReviewFinding[];
@@ -57,10 +56,8 @@ export interface ReviewVerbPorts {
     _executionContext: LiveMissionExecutionContext,
     _expectedVersion?: number,
   ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null; advisory?: string | null }>;
-  /** Read recorded state through the one verification next-action owner. */
-  readonly nextVerificationAction: (_slug: string, _respectOwnedAction: boolean) => Promise<FixedVerificationNextAction>;
-  /** Execute only the mechanism selected by the next-action owner. */
-  readonly continueVerificationAction?: (_slug: string, _action: FixedVerificationNextAction) => Promise<void>;
+  /** Resume the shared policy scheduler after a direct operator verdict. */
+  readonly continueVerificationAction?: (_slug: string) => Promise<void>;
   readonly consumeImplementerOutput: (
     _slug: string,
     _implementer: string,
@@ -199,21 +196,16 @@ function slugOf(args: readonly string[], ports: ReviewVerbPorts): { slug: string
   return { slug, executionContext: resolution.context };
 }
 
-function verdictTurn(action: FixedVerificationNextAction): ReviewerVerdictOutput['turn'] {
-  return action.kind === 'human-review' ? 'human' : 'agent';
-}
-
-async function continueVerdict(ports: ReviewVerbPorts, slug: string, action: FixedVerificationNextAction): Promise<void> {
-  if (ports.continueVerificationAction) { await ports.continueVerificationAction(slug, action); }
+async function continueVerdict(ports: ReviewVerbPorts, slug: string): Promise<void> {
+  if (ports.continueVerificationAction) { await ports.continueVerificationAction(slug); }
 }
 
 async function reportVerdictCompletion(ports: ReviewVerbPorts, slug: string, worktree: string,
   output: ReviewerVerdictOutput, originalRound: number): Promise<void> {
   const recordedState = await ports.readReviewState(slug, worktree);
-  const next = await ports.nextVerificationAction(slug, true);
-  await continueVerdict(ports, slug, next);
+  await continueVerdict(ports, slug);
   const round = recordedState ? recordedState.round : originalRound;
-  fmt.log.plain(fmt.status('PASS', `Recorded ${output.verdict} for ${slug} (round ${round}). Next action: ${next.kind} (${next.reason}).`));
+  fmt.log.plain(fmt.status('PASS', `Recorded ${output.verdict} for ${slug} (round ${round}). POMDP scheduling resumed.`));
 }
 
 function verdictAction(args: readonly string[]): 'approve' | 'request-changes' {
@@ -271,12 +263,11 @@ export function createVerdictCommand(ports: ReviewVerbPorts) {
     const round = state.sourceRound ?? state.round;
 
     const collected = verdictFindings(action, args);
-    const currentAction = await ports.nextVerificationAction(slug, false);
     const output: ReviewerVerdictOutput = {
       findings: collected,
       comment,
       verdict: action,
-      turn: verdictTurn(currentAction),
+      turn: ports.verdictAuthority === 'operator' ? 'human' : 'agent',
       authority: ports.verdictAuthority,
     };
     // Authorization is checked by the consumer before any provider effect.

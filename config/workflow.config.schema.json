@@ -13,7 +13,7 @@
     },
     "verificationPolicy": {
       "type": "object",
-      "description": "The verification policy is always active. An unusable or absent artifact records its reason and leaves the fixed policy in charge.",
+      "description": "The verification policy is always active. An unusable or absent artifact records its reason and starts no automatic verification work.",
       "properties": {
         "artifact": { "type": "string", "pattern": "\\S" }
       }

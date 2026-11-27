@@ -182,7 +182,8 @@ async function runTestsAction(scenario: Scenario) {
 
   let error: Error | undefined;
   try {
-    await integrate.runReviewStepTests(SLUG, {
+    await integrate.runPolicyTestsAction(SLUG, {
+      executionContext: missionExecutionContext({ missionId: SLUG, missionWorktree: root, baseWorktree: root, baseBranch: 'main' }),
       missionServicesFn: async () => services,
       startAgentFn: async () => { launches.push('launched'); return { agent: 'codex', result: { status: 0 } }; },
       transitionTaskFn: async () => { launches.push('transitioned'); return true; },

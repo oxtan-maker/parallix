@@ -24,7 +24,7 @@ function wantsConfigWrite(args: string[]): boolean {
 }
 
 function describePolicy(policy: PolicyLoadResult): string {
-  return policy.kind === 'artifact' ? `usable (${policy.hash})` : `unusable (${policy.reason}); fixed policy active`;
+  return policy.kind === 'artifact' ? `usable (${policy.hash})` : `unusable (${policy.reason}); no automatic verification work`;
 }
 
 async function config(_args: string[] = [], opts: ConfigOptions = {}) {

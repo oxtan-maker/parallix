@@ -134,8 +134,8 @@ export function assessApprovalCoverage(
 
 /**
  * Record that a branch move superseded the current effective approval.  The
- * approval stays effective and in history; only an operator's stand-down
- * (`px revoke-review`) opens the new round.  Recording twice keeps the
+ * approval stays effective and in history; only a direct operator `px review`
+ * stands it down and opens the new round. Recording twice keeps the
  * first move: that is the moment the approval stopped covering the work.
  */
 export function recordApprovalSuperseded(

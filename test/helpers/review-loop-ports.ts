@@ -1,4 +1,5 @@
-import { reviewFindingId } from '../../src/domain/review.js';
+import { reviewFindingId, reviewStatus } from '../../src/domain/review.js';
+import { missionId } from '../../src/domain/mission.js';
 import { renderReviewLoopEvent } from '../../src/adapters/review/review-loop-presentation.js';
 import fs from 'node:fs';
 import { afterEach } from 'node:test';
@@ -56,8 +57,6 @@ export interface ReviewLoopFakeOverrides {
   readonly reviewStarts?: ReviewLoopPorts['reviewStarts'];
   readonly actionHistory?: ReviewLoopPorts['actionHistory'];
   readonly policyActions?: ReviewLoopPorts['policyActions'];
-  /** The fixed-sequence tests action, used when no policy pilot selects one (TASK-2872.02 SC2). */
-  readonly fixedTestsAction?: ReviewLoopPorts['fixedTestsAction'];
 }
 
 export interface ReviewLoopFake {
@@ -88,6 +87,25 @@ export function fakeProvider(overrides: Partial<ReviewProviderPort> = {}): Revie
     pollDisposition: async () => null,
     publishRevision: () => ({ ok: true as const, status: 0, detail: '' }),
     ...overrides,
+  };
+}
+
+/**
+ * The smallest usable policy, following the durable Review when a Mission store is bound and the persisted
+ * loop state otherwise: review while undecided, repair after requested changes, the human turn once approved.
+ * Tests override it to script other choices.
+ */
+function phasePolicyActions(read: () => ReviewLoopState | null, slug: string,
+  store: ReviewLoopPorts['missionStore']): NonNullable<ReviewLoopPorts['policyActions']> {
+  return {
+    select: async () => {
+      const loaded = store ? await store.load(missionId(slug)) : null;
+      const status = loaded?.kind === 'found' && loaded.mission.review ? reviewStatus(loaded.mission.review) : null;
+      const phase = status === 'approved' ? 'approved' : status === 'awaiting-implementation' ? 'fixing' : read()?.phase;
+      return { action: phase === 'fixing' ? 'repair-agent' as const : phase === 'approved' ? 'human' as const : 'agent' as const, failure: null };
+    },
+    runTests: async () => ({ kind: 'not-selected' as const }),
+    rebaseInProgress: () => false,
   };
 }
 
@@ -183,8 +201,7 @@ export function fakeReviewLoopPorts(overrides: ReviewLoopFakeOverrides = {}): Re
         recordedAt: new Date().toISOString(),
       }),
     },
-    ...(overrides.policyActions ? { policyActions: overrides.policyActions } : {}),
-    ...(overrides.fixedTestsAction ? { fixedTestsAction: overrides.fixedTestsAction } : {}),
+    policyActions: overrides.policyActions ?? phasePolicyActions(() => current, slug, overrides.missionStore ?? null),
     output: {
       emit: event => renderReviewLoopEvent(event, ports.output),
       log: message => { logs.push(message); },
@@ -213,6 +230,7 @@ export function fakeLoopContext(fake: ReviewLoopFake, overrides: Partial<LoopCon
     dryRun: false,
     isContinue: false,
     operatorInvocation: false,
+    operatorAllowanceReserved: false,
     verbose: false,
     initialRound: state.round,
     state,

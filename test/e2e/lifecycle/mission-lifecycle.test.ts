@@ -14,6 +14,10 @@ import assert from 'node:assert/strict';
 import { run } from '../../../src/composition/create-cli.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
 import '../../fixtures/e2e-lifecycle-fake-agent-preload.js';
+import { resolveCanonicalRepositoryId } from '../../../src/adapters/git/repository-identity.js';
+import { readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { reviewJoinPolicyArtifact } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 
 function runCommand(command: string, args: readonly string[], options: Omit<childProcess.SpawnSyncOptionsWithStringEncoding, 'encoding'> = {}) {
   assert.notEqual(command, 'codex', 'lifecycle test must not launch an agent executable');
@@ -142,11 +146,14 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
     },
   };
 
+  // POMDP owns verification scheduling and an unusable artifact starts no work, so the repository pins a usable one.
+  fs.writeFileSync(path.join(repoRoot, 'config', 'time-policy.json'), JSON.stringify(reviewJoinPolicyArtifact()));
   fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({
     product: {
       name: 'e2e-probe',
       targetUser: 'tests'
     },
+    verificationPolicy: { artifact: 'config/time-policy.json' },
     adapters
   }, null, 2));
 
@@ -160,12 +167,14 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
 
   // `git init -b` was added in Git 2.28. Keep this real-Git E2E compatible
   // with older installations by creating the initial branch separately.
-  runGit(repoRoot, ['init']);
-  runGit(repoRoot, ['checkout', '-b', 'main']);
-  runGit(repoRoot, ['config', 'user.email', 'test@example.com']);
-  runGit(repoRoot, ['config', 'user.name', 'Parallix E2E']);
-  runGit(repoRoot, ['add', '.']);
-  runGit(repoRoot, ['commit', '-m', 'initial test repo']);
+  seedGit(repoRoot, [
+    ['init'],
+    ['checkout', '-b', 'main'],
+    ['config', 'user.email', 'test@example.com'],
+    ['config', 'user.name', 'Parallix E2E'],
+    ['add', '.'],
+    ['commit', '-m', 'initial test repo'],
+  ]);
 
   return {
     tmpRoot,
@@ -188,6 +197,23 @@ function workflowEnv(binDir: string, stateHome: string, repoRoot: string) {
   };
 }
 
+/**
+ * The fixture worker stands in for a workflow-owned operation. Measurements recorded under it must join to a
+ * retained operation row, as they do in production, or the policy cannot model the Mission's history.
+ */
+function retainFixtureOperation(repoRoot: string, env: NodeJS.ProcessEnv, slug: string | null) {
+  const databasePath = path.join(env.PARALLIX_HOME ?? '', 'parallix.db');
+  if (slug === null || !env.PARALLIX_HOME || !fs.existsSync(databasePath)) { return; }
+  const id = `lifecycle-fixture:${slug}`, at = new Date().toISOString(), repositoryId = resolveCanonicalRepositoryId(repoRoot);
+  const database = new DatabaseSync(databasePath);
+  try {
+    database.prepare('INSERT OR IGNORE INTO workflow_operations (id, repository_id, mission_id, request_key, generation, phase, record_json) VALUES (?, ?, ?, ?, 1, ?, ?)')
+      .run(id, repositoryId, slug, id, 'completed', JSON.stringify({ id, repositoryId, missionId: slug, requestKey: id,
+        command: 'review:submit', phase: 'completed', generation: 1, providerStarted: false, agent: null, reviewer: null, owner: null,
+        originalStatus: 'review', previousAssignee: null, createdAt: at, updatedAt: at, reason: null }));
+  } finally { database.close(); }
+}
+
 async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: string[], _timeout = 60000, { allowFailure = false, invokeFromTarget = false } = {}) {
   const previousCwd = process.cwd();
   const previous = new Map(Object.entries(process.env));
@@ -201,13 +227,16 @@ async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: strin
   // Free-text drafts allocate their px identity during intake. Bind that
   // identity on the first write, then keep the same single-mission fence.
   let authorizedSlug = args[0] === 'draft' && !/^(?:task-[a-z0-9-]+|px-\d+)$/.test(args[1]) ? null : args[1];
-  configureMissionWriteAuthorization({ operationId: `lifecycle-fixture:${args[1]}`, async assert(id) {
+  // The retained fixture operation carries generation 1, so the fence must name it:
+  // POMDP reads the rebase join through that identity and starts no work without it.
+  configureMissionWriteAuthorization({ operationId: `lifecycle-fixture:${args[1]}`, generation: 1, async assert(id) {
     if (authorizedSlug === null) {
       assert.match(id, /^px-\d+$/, 'free-text intake must allocate a DB-owned mission identity');
       authorizedSlug = id;
     }
     assert.equal(id, authorizedSlug, 'the fixture worker may write only its invoked mission');
   } });
+  retainFixtureOperation(repoRoot, env, authorizedSlug);
   try {
     if (invokeFromTarget) { process.chdir(repoRoot); }
     for (const key of Object.keys(process.env)) {
@@ -379,37 +408,6 @@ function missionDir(rootDir: string, slug: string) {
   return path.join(rootDir, 'missions', slug);
 }
 
-// After the TASK-2322.12 cutover the review loop's state lives on the Review
-// aggregate in the operator database, not in missions/<slug>/review-state.json.
-// This suite stays black-box about that: it asks the CLI for the state through
-// `px review <slug> --status`, which reads the same authority the loop writes.
-// A mission whose loop never persisted its state therefore still fails here,
-// exactly as the missing-file read used to.
-async function reviewState(rootDir: string, slug: string, env: { FORCE_COLOR: string; FORGEJO_USER: string; PRIMARY_WORKTREE: string; PARALLIX_HOME: string; PARALLIX_NO_BUBBLEWRAP: string; PATH: string; }) {
-  const result = await runWorkflow(rootDir, env, ['review', slug, '--status']);
-  const output = `${result.stdout}${result.stderr}`.replace(/\x1B\[[0-9;]*m/g, '');
-  if (/No persisted review state found/.test(output)) {
-    throw new Error(`px review ${slug} --status found no persisted review state\n${output}`);
-  }
-  const field = (label: string) => {
-    const match = output.match(new RegExp(`^\\s*${label}:\\s*(.+)$`, 'm'));
-    return match ? match[1].trim() : null;
-  };
-  const round = field('Round');
-  const phase = field('Phase');
-  if (phase === null) {
-    throw new Error(`px review ${slug} --status did not report a review phase\n${output}`);
-  }
-  return {
-    round: round === null ? null : Number(round),
-    phase,
-    reviewer: field('Reviewer'),
-    implementer: field('Implementer'),
-    startedAt: field('Started at'),
-    disposition: field('Disposition')
-  };
-}
-
 function checkpointFiles(rootDir: string, slug: string) {
   return fs.readdirSync(missionDir(rootDir, slug))
     .filter(name => /^CP-\d+\.md$/.test(name))
@@ -440,9 +438,15 @@ function discoverAdhocSlug(repoRoot: string) {
   return worktree ? worktree.slice(path.basename(repoRoot).length + 1) : null;
 }
 
-async function statusOutputFor(slug: string, rootDir: string, env: NodeJS.ProcessEnv) {
-  const result = await runWorkflow(rootDir, env, ['status', slug]);
-  return `${result.stdout}${result.stderr}`.replace(/\x1B\[[0-9;]*m/g, '');
+async function statusStateFor(slug: string, rootDir: string, env: NodeJS.ProcessEnv) {
+  const result = await runWorkflow(rootDir, env, ['status', slug, '--json']);
+  const state = JSON.parse(result.stdout) as {
+    slug: string;
+    review: { phase: string | null; disposition: string | null };
+  };
+  assert.equal(state.slug, slug, 'status must resolve the DB-owned identity after mirror deletion');
+  assert.ok(state.review.phase, 'status must report the DB-owned review phase');
+  return state;
 }
 
 function postIntegrateHookLines(repoRoot: string) {
@@ -515,26 +519,33 @@ async function runScenario(t: TestContext) {
       fs.rmSync(adhocMirror);
       assert.equal(fs.existsSync(adhocMirror), false, 'active must not depend on the best-effort Backlog mirror');
       await runWorkflow(worktree, env, ['active', slug, '--implementer', 'custom']);
-      assert.match(await statusOutputFor(slug, worktree, env), new RegExp(slug, 'i'), 'status must resolve the DB-owned identity after mirror deletion');
-      const state = await reviewState(worktree, slug, env);
+      const state = await statusStateFor(slug, worktree, env);
       summary.active = {
         checkpointFiles: checkpointFiles(worktree, slug),
         milestoneFiles: fs.readdirSync(missionDir(worktree, slug)).filter(name => name.startsWith('milestone-') && name.endsWith('.md')).sort(),
-        reviewState: { phase: state.phase, disposition: state.disposition },
+        reviewState: { phase: state.review.phase!, disposition: state.review.disposition },
         taskIdCount: countTaskIds(worktree, summary.draft!.missionId),
       };
     });
 
-    await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
+    await t.test('active records passing tests for the reviewed revision and dry-run preserves the checkout', async () => {
       const mainBeforeDryRun = runGit(repo.repoRoot, ['rev-parse', 'main']);
       const featureBeforeDryRun = runGit(repo.repoRoot, ['rev-parse', 'feature/e2e-base']);
-      // TASK-2872.02 SC2: the review step's tests action is the only owner that starts the
-      // configured gates; integrate admits its record.
-      await runIntegrationTestsTurn(worktree, env, slug);
+      // Active already reached review and its policy-owned tests action. Exercise explicit
+      // fresh review in the red scenario and use this round's real passing record for landing.
+      const run = readIntegrationGateRun(worktree);
+      assert.equal(run?.status, 'passed');
+      assert.equal(run.revision, runGit(worktree, ['rev-parse', 'HEAD']));
+      assert.deepEqual(run.outcomes.map(({ key, exitCode }) => ({ key, exitCode })), [
+        { key: 'lifecycle-gate', exitCode: 0 },
+      ]);
       await runWorkflow(worktree, env, ['integrate', slug, '--dry-run'], 60000, { invokeFromTarget: true });
       assert.ok(fs.existsSync(worktree), 'passing dry-run must preserve the mission worktree');
       assert.equal(runGit(repo.repoRoot, ['rev-parse', 'main']), mainBeforeDryRun, 'passing dry-run must not advance main');
       assert.equal(runGit(repo.repoRoot, ['rev-parse', 'feature/e2e-base']), featureBeforeDryRun, 'passing dry-run must not advance the feature base');
+    });
+
+    await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
       await runWorkflow(worktree, env, ['integrate', slug], 60000, { invokeFromTarget: true });
 
       const backlogTask = taskFileIn(repo.repoRoot, backlogSlug);
@@ -578,38 +589,55 @@ async function runScenario(t: TestContext) {
  * TASK-2872.02 SC1/SC2: gate execution belongs to the tests action, not to integrate. A red
  * recorded run keeps integrate refusing with the tests named, no gate started and no landing effect.
  */
-async function runGateFailureScenario() {
+async function runGateFailureScenario(t: TestContext) {
   const slug = 'task-2003';
   const repo = setupRepository({ slug, title: 'Recorded Gate Failure Refusal' });
   const env = workflowEnv(repo.binDir, repo.stateHome, repo.repoRoot);
   let worktree = '';
   try {
-    // This case owns the tests-action/integrate boundary. The sibling lifecycle case owns
-    // free-text intake, so use the fixture's existing Backlog identity here and avoid paying
-    // for a second unrelated ad-hoc intake path inside the 3.5 s integration CPU budget.
-    await runWorkflow(repo.repoRoot, env, ['draft', slug, '--agent', 'custom']);
-    worktree = worktreePathFor(repo.repoRoot, slug);
     const markers = path.join(repo.tmpRoot, 'gate-markers');
-    // Agent approval covers the head it reviewed, so the failing gate is part of that head: a commit
-    // made after approval would make the review non-current and the tests action would decline.
-    installFailingIntegrationGates(worktree, slug, markers);
-    await runWorkflow(worktree, env, ['active', slug, '--implementer', 'custom']);
-    const testsRun = await runIntegrationTestsTurn(worktree, env, slug, { allowFailure: true });
-    const testsMarkers = fs.readdirSync(markers).sort();
-    const mainHeadBefore = runGit(repo.repoRoot, ['rev-parse', 'main']);
-    const integrate = await runWorkflow(worktree, env, ['integrate', slug], 60000, { allowFailure: true, invokeFromTarget: true });
-    return {
-      slug,
-      exitCode: integrate.status,
-      testsOutput: `${testsRun.stdout}\n${testsRun.stderr}`,
-      integrateOutput: `${integrate.stdout}\n${integrate.stderr}`,
-      testsMarkers,
-      integrateMarkers: fs.readdirSync(markers).sort(),
-      hookLines: postIntegrateHookLines(repo.repoRoot),
-      worktreeExists: fs.existsSync(worktree),
-      mainHeadBefore,
-      mainHeadAfter: runGit(repo.repoRoot, ['rev-parse', 'main']),
-    };
+    let testsMarkers: string[] = [];
+    await t.test('draft prepares the revision with failing integration gates', async () => {
+      await runWorkflow(repo.repoRoot, env, ['draft', slug, '--agent', 'custom']);
+      worktree = worktreePathFor(repo.repoRoot, slug);
+      installFailingIntegrationGates(worktree, slug, markers);
+      assert.ok(fs.existsSync(worktree));
+    });
+
+    await t.test('tests action records every independent gate and blocks dependents (px-0050.01)', async () => {
+      const activation = await runWorkflow(worktree, env, ['active', slug, '--implementer', 'custom'], 60000, { allowFailure: true });
+      const activationOutput = `${activation.stdout}\n${activation.stderr}`;
+      // POMDP owns the schedule for the owned turn, so the tests action runs in the same
+      // invocation that produced the verdict instead of in a later fixed step.
+      assert.match(activationOutput, /first-defect/);
+      assert.match(activationOutput, /second-defect/);
+      assert.match(activationOutput, /2 failed, 1 blocked, 0 cancelled/);
+      assert.match(activationOutput, /dependent-gate blocked by failing-gate/);
+      testsMarkers = fs.readdirSync(markers).sort();
+      assert.deepEqual(testsMarkers, ['failing', 'passing', 'second'], 'the tests action ran every independent gate and blocked the dependent one');
+    });
+
+    await t.test('fresh review records a new red run and integrate preserves it (TASK-2872.02, PX-0077)', async () => {
+      const testsRun = await runIntegrationTestsTurn(worktree, env, slug, { allowFailure: true });
+      const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
+      assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/,
+        'px review must automatically replace the approved round');
+      assert.match(testsOutput, /Repository gate \(integration\): failing-gate started/,
+        'POMDP must schedule fresh verification for the new round');
+      assert.match(testsOutput, /2 failed, 1 blocked, 0 cancelled/);
+      assert.deepEqual(fs.readdirSync(markers).sort(), testsMarkers,
+        'the fresh run executes the configured gates without changing their membership');
+      const mainHeadBefore = runGit(repo.repoRoot, ['rev-parse', 'main']);
+      const integrate = await runWorkflow(worktree, env, ['integrate', slug], 60000, { allowFailure: true, invokeFromTarget: true });
+      const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;
+      assert.notEqual(integrate.status, 0, 'a red recorded run must not admit integration');
+      assert.match(integrateOutput, /\[FAIL\]/);
+      assert.doesNotMatch(integrateOutput, /Repository gate \(integration\): /, 'px integrate must not start an integration gate');
+      assert.deepEqual(fs.readdirSync(markers).sort(), testsMarkers, 'px integrate started no additional gate');
+      assert.deepEqual(postIntegrateHookLines(repo.repoRoot), [], 'the post-integrate hook must not run after the recorded gate failure');
+      assert.ok(fs.existsSync(worktree), 'a refused integration must preserve the mission worktree');
+      assert.equal(runGit(repo.repoRoot, ['rev-parse', 'main']), mainHeadBefore, 'a refused integration must not advance main');
+    });
   } finally {
     if (!shouldKeepTmp()) {
       fs.rmSync(repo.tmpRoot, { recursive: true, force: true });
@@ -618,23 +646,8 @@ async function runGateFailureScenario() {
   }
 }
 
-test('the tests action records the gate run and integrate refuses it without starting a gate (px-0050.01, TASK-2872.02)', async () => {
-  const result = await runGateFailureScenario();
-  assert.equal(result.slug, 'task-2003');
-  // px-0050.01: the tests action runs every independent gate to completion, blocks the dependent of
-  // a failed prerequisite and reports each failure.
-  assert.deepEqual(result.testsMarkers, ['failing', 'passing', 'second'], 'the tests action ran every independent gate and blocked the dependent one');
-  assert.match(result.testsOutput, /first-defect/);
-  assert.match(result.testsOutput, /second-defect/);
-  assert.match(result.testsOutput, /2 failed, 1 blocked, 0 cancelled/);
-  assert.match(result.testsOutput, /dependent-gate blocked by failing-gate/);
-  assert.notEqual(result.exitCode, 0, 'a red recorded run must not admit integration');
-  assert.match(result.integrateOutput, /\[FAIL\]/);
-  assert.doesNotMatch(result.integrateOutput, /Repository gate \(integration\): /, 'px integrate must not start an integration gate');
-  assert.deepEqual(result.integrateMarkers, result.testsMarkers, 'px integrate started no additional gate');
-  assert.deepEqual(result.hookLines, [], 'the post-integrate hook must not run after the recorded gate failure');
-  assert.ok(result.worktreeExists, 'a refused integration must preserve the mission worktree');
-  assert.equal(result.mainHeadAfter, result.mainHeadBefore, 'a refused integration must not advance main');
+test('the tests action records the gate run and integrate refuses it without starting a gate (px-0050.01, TASK-2872.02)', async t => {
+  await runGateFailureScenario(t);
 });
 
 test('feature-branch lifecycle drafts, activates, reviews and integrates through the public CLI', async t => {

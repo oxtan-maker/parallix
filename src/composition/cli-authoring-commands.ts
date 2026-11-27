@@ -1,5 +1,4 @@
 import { createReviewDecisionRevocationUseCase, createReviewVerbCommands } from './cli-review-verbs.js';
-import { runReviewStepTestsForSlug } from './review-step-tests.js';
 import { createBriefWriteCommands } from './cli-brief-writes.js';
 
 import { validateDeclaredGates } from "../adapters/cli/commands/review-preparation.js";
@@ -23,7 +22,6 @@ import { type Command } from '../interfaces/cli/runtime.js';
 
 import { inferSlug } from '../adapters/filesystem/mission-paths.js';
 import type { CliCommandContext } from './cli-service-scope.js';
-import type { FixedVerificationNextAction } from '../application/verification-policy/fixed-next-action.js';
 import { createDefectProvenanceCommand } from '../interfaces/cli/defect-provenance-write.js';
 import { readDefectProvenanceBackfillEntries } from '../adapters/cli/commands/defect-provenance-input.js';
 
@@ -36,32 +34,20 @@ import { readDefectProvenanceBackfillEntries } from '../adapters/cli/commands/de
  * reaches this continuation, so agent approval alone schedules no tests
  * (TASK-2859.17).
  */
-export async function continueVerdictThroughActionOwner(context: CliCommandContext, slug: string,
-  action: FixedVerificationNextAction): Promise<void> {
-  if (action.kind === 'integration-handoff') {
-    await context.scope.withMissionAndGraph((missionServicesFn, services) =>
-      runReviewStepTestsForSlug(slug, context.configuration, context.rootDir, missionServicesFn, services));
-    return;
-  }
-  if (action.kind === 'repair' && action.reason === 'findings-pending') {
-    await context.commands().active([slug], { operatorInvocation: false });
-    return;
-  }
-  if (action.kind === 'agent-review' || (action.kind === 'repair' && action.reason === 'checkpoint-repair-pending')) {
-    await context.commands().review([slug], { operatorInvocation: false });
-  }
+export async function continueVerdictThroughActionOwner(context: CliCommandContext, slug: string): Promise<void> {
+  await context.commands().review([slug], { operatorInvocation: false });
 }
 
 export function createAuthoringCommands(context: CliCommandContext): Record<string, Command> {
   const { rootDir, scope } = context;
   const { withGraph } = scope;
   const continueOperatorVerdict = context.operatorInvocation
-    ? (slug: string, action: FixedVerificationNextAction) => continueVerdictThroughActionOwner(context, slug, action)
+    ? (slug: string) => continueVerdictThroughActionOwner(context, slug)
     : undefined;
   const revokeReview: Command = (args) => withGraph(services => {
     if (!services.mission) { throw new Error('mission services are unavailable'); }
     return createRevokeReviewCommand(
-      createReviewDecisionRevocationUseCase(rootDir, services.mission.store, services.mission.lifecycle),
+      createReviewDecisionRevocationUseCase(rootDir, services.mission.store, services.mission.lifecycle, context.configuration),
       (explicit) => inferSlug(explicit),
     )(args);
   });

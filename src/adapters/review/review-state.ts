@@ -28,7 +28,7 @@ import { applyReviewStateToReview, reviewStateDataFrom } from './review-state-ma
 import { isStaleWrite, type MissionStore } from '../../application/domain-ports.js';
 import { agentFamily } from '../../domain/agents.js';
 import {
-  changeRevision, currentReviewRound, currentRevisionApprovals, replaceCurrentRound,
+  changeRevision, currentReviewRound, currentRevisionApprovals, replaceCurrentRound, reviewStatus,
   type PullRequestReference, type Review,
 } from '../../domain/review.js';
 import {
@@ -423,7 +423,12 @@ export class ReviewState implements ReviewLoopState {
       };
     }
 
-    if (this.phase === 'approved' && mission.status !== 'integration') {
+    // The reviewer workflow records the decision first and the policy scheduler moves the lane afterwards, so
+    // bookkeeping may settle an approval only on the lane that already holds it. Any other lane is the
+    // TASK-2582 shape: a flat approval over a Mission the decision recorder did not approve.
+    const laneHoldsTheApproval = mission.status === 'integration'
+      || mission.status === 'review' && reviewStatus(mission.review) === 'approved';
+    if (this.phase === 'approved' && !laneHoldsTheApproval) {
       throw new ReviewPhaseViolation(`Loop bookkeeping cannot approve the Mission while it is ${mission.status}; record the reviewer decision through the review workflow`);
     }
     const review = applyReviewStateToReview(mission.review, this.toJSON());

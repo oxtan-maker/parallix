@@ -292,16 +292,12 @@ async function integrate(args: string[], options: import('../../../application/i
     options.verificationActionPolicy, options.operatorInvocation === true)).integrate(args, options);
 }
 
-/** The review step's tests action; the next-action owner decides whether anything runs. */
-async function runReviewStepTests(slug: string, options: import('../../../application/integrate-workflow.js').IntegrateOptions) {
-  return createIntegrateWorkflow(createIntegratePorts(options.configuration,
-    options.verificationActionPolicy, options.operatorInvocation === true)).runReviewStepTests(slug, options);
-}
-
 /** The review loop's policy-selected integration tests, bound with the same ports and claim as px integrate. */
 async function runPolicyTestsAction(slug: string, options: Parameters<typeof workflow.runPolicyTestsAction>[1]) {
-  return await createIntegrateWorkflow(createIntegratePorts(options.configuration,
-    options.verificationActionPolicy, options.operatorInvocation === true)).runPolicyTestsAction(slug, options);
+  const ports = createIntegratePorts(options.configuration, options.verificationActionPolicy, options.operatorInvocation === true);
+  // The enclosing integrate run owns the claim; its nested review runs the tests action under it.
+  const claimed = options.integrationClaimHeld ? { ...ports.process, claimIntegration: async () => async () => {} } : ports.process;
+  return await createIntegrateWorkflow({ ...ports, process: claimed }).runPolicyTestsAction(slug, options);
 }
 
 export {
@@ -430,7 +426,6 @@ const integrateWithHelpers = Object.assign(integrate, {
 export default integrateWithHelpers;
 export {
   integrate,
-  runReviewStepTests,
   runPolicyTestsAction,
   parseIntegrateArgs,
   buildIntegrationContext,

@@ -333,7 +333,8 @@ describe("reviewer self review approval owed", { concurrency: false }, () => {
     assert.equal(outcome.ok, true, outcome.diagnostic ?? '');
     assert.equal(outcome.reviewState, 'APPROVED');
     assert.equal(singleStore.mission().review!.rounds.at(-1)!.decision?.kind, 'approved');
-    assert.equal(singleStore.mission().status, 'integration');
+    // The reviewer's own verdict records the decision; the policy scheduler promotes the lane.
+    assert.equal(singleStore.mission().status, 'review');
     assert.equal(comments.length, 2, 'findings and verdict are mirrored without a formal self-review');
 
     const card = projectMissionCard(singleStore.mission(), {
@@ -413,7 +414,8 @@ for (const { author, reviewer, implementer } of [
     });
     assert.equal(result.ok, true, result.diagnostic ?? '');
     assert.equal(posts, author === reviewer ? 0 : 1);
-    assert.equal(store.mission().status, 'integration');
+    // A reviewer verdict records the decision only; the policy scheduler promotes the lane.
+    assert.equal(store.mission().status, 'review');
     assert.equal(store.mission().review!.rounds.at(-1)!.decision?.kind, 'approved');
     assert.equal(store.mission().assignee, implementer);
     assert.equal(store.mission().review!.rounds.at(-1)!.implementer, implementer);

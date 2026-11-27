@@ -1,14 +1,15 @@
 import {
   POLICY_ACTIONS,
+  POLICY_ACTION_NAMES,
   type PerAction,
-  type PolicyAction,
+  type PolicyActionName,
   type PolicyArtifact,
 } from './policy-artifact.js';
 import type { BeliefRecord } from './belief.js';
 
 export type InvalidBeliefReason = 'dimensions' | 'non-finite' | 'negative' | 'not-normalized';
 export type PolicyRecommendation =
-  | { readonly kind: 'recommendation'; readonly action: PolicyAction; readonly passProbabilities: PerAction<number> }
+  | { readonly kind: 'recommendation'; readonly action: PolicyActionName; readonly passProbabilities: PerAction<number> }
   | { readonly kind: 'no-recommendation'; readonly passProbabilities: PerAction<number> }
   | { readonly kind: 'invalid-belief'; readonly reason: InvalidBeliefReason };
 
@@ -28,17 +29,26 @@ function passProbabilities(artifact: PolicyArtifact, belief: readonly number[]):
     probability + (artifact.states[state].acceptable[check] ? mass : 0), 0)])) as PerAction<number>;
 }
 
-/** Checks the artifact can actually select; an action name without a policy vector is not available. */
-function availableChecks(artifact: PolicyArtifact): ReadonlySet<PolicyAction> {
-  return new Set(artifact.vectors.flatMap(vector => POLICY_ACTIONS.includes(vector.action as PolicyAction)
-    ? [vector.action as PolicyAction] : []));
+/** Actions the pinned artifact can actually select. */
+function availableActions(artifact: PolicyArtifact): ReadonlySet<PolicyActionName> {
+  return new Set(artifact.vectors.flatMap(vector => POLICY_ACTION_NAMES.includes(vector.action as PolicyActionName)
+    ? [vector.action as PolicyActionName] : []));
 }
 
-/** The runtime's address-immediately rule: an available test action may be re-run; every other failure is repaired first. */
-function permittedChecks(artifact: PolicyArtifact, record: BeliefRecord): ReadonlySet<PolicyAction> {
-  const available = availableChecks(artifact);
+/** Constrain the POMDP to actions legal for the durable verdict record. */
+function permittedActions(artifact: PolicyArtifact, record: BeliefRecord): ReadonlySet<PolicyActionName> {
+  const available = availableActions(artifact);
   if (record.failed.length > 0) {
-    return new Set(record.failed.includes('tests') && available.has('tests') ? ['tests'] : []);
+    return new Set(record.failed.flatMap(check => {
+      const repair = `repair-${check}` as PolicyActionName;
+      return [
+        ...(available.has(check) ? [check] : []),
+        ...(available.has(repair) ? [repair] : []),
+      ];
+    }));
+  }
+  if (record.passed.length === POLICY_ACTIONS.length) {
+    return new Set(available.has('merge') ? ['merge'] : []);
   }
   return new Set(POLICY_ACTIONS.filter(check => available.has(check) && !record.passed.includes(check)));
 }
@@ -52,10 +62,10 @@ export function recommend(
   const invalid = invalidBelief(belief, artifact.states.length);
   if (invalid) { return { kind: 'invalid-belief', reason: invalid }; }
   const probabilities = passProbabilities(artifact, belief);
-  const permitted = permittedChecks(artifact, record);
-  let best: { readonly action: PolicyAction; readonly value: number } | undefined;
+  const permitted = permittedActions(artifact, record);
+  let best: { readonly action: PolicyActionName; readonly value: number } | undefined;
   for (const vector of artifact.vectors) {
-    const action = POLICY_ACTIONS.find(check => check === vector.action); // a repair or merge vector is never a check to start
+    const action = POLICY_ACTION_NAMES.find(candidate => candidate === vector.action);
     if (!action || !permitted.has(action)) { continue; }
     const value = vector.values.reduce((sum, coefficient, state) => sum + coefficient * belief[state], 0);
     if (!best || value > best.value) { best = { action, value }; }

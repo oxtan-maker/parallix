@@ -37,7 +37,9 @@ Review has a detached owner. Once admitted, closing the foreground `px review`
 client, Ctrl+C or SIGTERM ends observation while the owner and reviewer continue
 and can record their verdict. Use `px stop <slug>` to terminate review explicitly;
 it fences writes and confirms attributed work has stopped before allowing a
-replacement.
+replacement. Resuming an operator-paused review preserves its round and
+recorded evidence. A commit made while paused does not itself complete any
+outstanding review repair.
 
 Review recovery separates two operator decisions. Stopping workflow execution
 settles owned processes and effects; acknowledging a Review contract stop such

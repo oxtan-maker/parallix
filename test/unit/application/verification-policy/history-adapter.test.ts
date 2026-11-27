@@ -9,8 +9,10 @@ import { applyImplementerCommand, applyReviewerCommand, changeRevision, recordRe
   reviewFindingId, invalidateBlocker, revokeApprovedDecision, type Review,
   type ReviewRound } from '../../../../src/domain/review.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
+import { applyOperatorCorrection } from '../../../../src/domain/operator-review-correction.js';
 import { missionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
+import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
 import { fixtureMission, pendingReview } from '../../../fixtures/mission-builders.js';
 import type { IntegrationGateEvidence } from '../../../../src/application/ports/gate-evidence.js';
 import type { CheckpointData } from '../../../../src/domain/checkpoint.js';
@@ -97,6 +99,31 @@ test('maps authoritative verdicts and exact repairs while wrong-revision checks 
   assert.deepEqual(entries(mapped(withdrawn)), [
     { kind: 'verdict', check: 'agent', passed: true }, { kind: 'unmodelled-change' },
   ]);
+});
+
+test('replays a human correction against its recorded round revision after revocation (PX-0077)', () => {
+  const revoked = revokeApprovedDecision(decide(start(), 'approve'), 1,
+    { revokedAt: at(11), revokedBy: 'magnus', reason: 'correction', cause: { kind: 'operator' } });
+  const corrected = applyOperatorCorrection(revoked, { source: { kind: 'operator', author: 'magnus' },
+    findings: [{ id: reviewFindingId('f'), summary: 'fix', location: null }], comment: null, decidedAt: at(12) });
+  const round = corrected.rounds[1];
+  const decision = round?.decision;
+  assert.equal(decision?.kind, 'changes-requested');
+  assert.equal(decision.revision, round.subject.revision, 'new corrections record the revision');
+
+  const legacy: Review = { ...corrected, rounds: [corrected.rounds[0], { ...round,
+    decision: { ...decision, revision: null } }] };
+  const repaired = applyImplementerCommand(legacy, { type: 'submit-resolution', respondedAt: at(13),
+    resultingRevision: rev('b'), resolutions: [{ findingId: reviewFindingId('f'), kind: 'fixed', evidence: 'done' }] });
+  assert.deepEqual(entries(mapped(repaired)), [
+    { kind: 'verdict', check: 'agent', passed: true },
+    { kind: 'unmodelled-change' },
+    { kind: 'verdict', check: 'human', passed: false },
+    { kind: 'repair', check: 'human' },
+  ]);
+  const agentWithoutRevision: Review = { ...legacy, rounds: [legacy.rounds[0], { ...round,
+    decision: { ...decision, revision: null, source: undefined } }] };
+  assert.equal(failure(mapped(agentWithoutRevision)), 'unmodelled-history');
 });
 
 test('maps landing failure and its verdict record, while exact and multi-gate repairs clear that record (TASK-2859.08, TASK-2867.02, TASK-2867.04)', () => {
@@ -192,6 +219,45 @@ test('a joint agent and human repair records both repaired checks but applies th
   assert.deepEqual(repairTransitions, ['repair-human']);
 });
 
+test('replays an integration repair before the green proof that completed it (TASK-2874)', () => {
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const review = failedReview();
+  const repairs = [row('repair', 'pass', 14)];
+  const checkpoints = [cp('repair', 'e2e')];
+  const facts = { identity: { branchHead: () => null, changeIdentity: (revision: string) => revision } };
+  const repaired = [
+    { kind: 'verdict', check: 'agent', passed: true },
+    { kind: 'verdict', check: 'tests', passed: false },
+    { kind: 'repair', check: 'tests' },
+  ];
+  const current = mapped(review, gate('pass', rev('c'), rev('c')), repairs, checkpoints, facts);
+  assert.deepEqual(entries(current), [...repaired, { kind: 'verdict', check: 'tests', passed: true }]);
+  assert.equal(deriveBelief(parsed.artifact, entries(current)).ok, true);
+  const different = mapped(review, gate('pass', rev('c'), rev('d')), repairs, checkpoints, facts);
+  assert.deepEqual(entries(different), repaired);
+  assert.equal(different.ok && different.tests, 'not-current');
+  assert.equal(deriveBelief(parsed.artifact, entries(different)).ok, true);
+});
+
+test('replays a new current test failure after an earlier test repair (PX-0077)', () => {
+  const review = failedReview();
+  const repairs = [row('repair', 'pass', 14)];
+  const checkpoints = [cp('repair', 'e2e')];
+  const candidate = rev('c');
+  const evidence = gate('fail', candidate, candidate);
+  const earlier = mapped(review, evidence, repairs, checkpoints);
+  assert.deepEqual(earlier.ok && earlier.record, { passed: [], failed: [] },
+    'a failure observed before its repair completed does not reopen that repair');
+
+  const failure = { ...evidence.gates[0].failure!, observedAt: at(15) };
+  const later = mapped(review, { ...evidence, gates: [{ ...evidence.gates[0], failure }] }, repairs, checkpoints);
+  assert.deepEqual(later.ok && later.record, { passed: [], failed: ['tests'] });
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  assert.equal(deriveBelief(parsed.artifact, entries(later)).ok, true);
+});
+
 test('preserves only coverage-backed approval after a completed landing repair (TASK-2859.08)', () => {
   const approved = decide(start(), 'approve');
   const cause = { kind: 'integration-gate-failure' as const, gate: 'e2e' };
@@ -217,6 +283,25 @@ test('preserves only coverage-backed approval after a completed landing repair (
     approvedRevision: null, reason: 'approved revision is unavailable' };
   assert.equal(failure(mapped(retained, null, [row('landing', 'pass')], [cp('landing', 'e2e')],
     { approvalCoverage: new Map([[1, unverifiable]]) })), 'unavailable');
+});
+
+test('operator stand-down resets a mechanical approval without requiring obsolete coverage (PX-0077)', () => {
+  const approved = decide(start(), 'approve');
+  const source = { kind: 'mechanical-restoration' as const, approvedRevision: rev('prior'),
+    candidateRevision: rev('a'), failedGate: 'e2e', validationRevision: rev('a'),
+    validationReference: 'history:1', validatedAt: at(9) };
+  const round = approved.rounds[0];
+  const restored = { ...approved, rounds: [{ ...round, decision: { ...round.decision!, source },
+    integrationRepairAssessment: { assessedAt: at(10), approvedRevision: source.approvedRevision,
+      candidateRevision: source.candidateRevision, failedGate: source.failedGate,
+      outcome: 'restored' as const, source } }] } as Review;
+  const revoked = revokeApprovedDecision(restored, 1,
+    { revokedAt: at(11), revokedBy: 'operator', reason: 'fresh review', cause: { kind: 'operator' } });
+
+  assert.deepEqual(entries(mapped(revoked)), [{ kind: 'unmodelled-change' }]);
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  assert.equal(deriveBelief(parsed.artifact, entries(mapped(revoked))).ok, true);
 });
 
 function rebase(outcome: RebaseMeasurement['outcome'], before: string | null, after: string | null, id = 'rb'): RebaseMeasurement {
@@ -310,6 +395,60 @@ test('declared-gates returns reset history and malformed facts fall back with ty
   assert.equal(failure(mapped(failedReview('other'), null, [row('wrong', 'pass')])), 'unmodelled-history');
 });
 
+test('a retained declared check does not certify its original integration test run (PX-0077)', () => {
+  const returnIdentity = { stage: 'declared-gates' as const, operationId: 'recovery', operationGeneration: 1 };
+  const lane = { repositoryId: 'repo', missionId: 'task-x', fromStatus: 'review', toStatus: 'active',
+    trigger: 'rebound-to-active', agent: 'codex', occurredAt: at(12), idempotencyKey: 'return', returnIdentity };
+  const rescue = row('same', 'rescue', 13);
+  const history = mapped(failedReview(), null,
+    [{ ...rescue, eventData: JSON.stringify({ ...JSON.parse(rescue.eventData), returnIdentity }) }],
+    [cp('same', 'e2e')], { lifecycle: [lane] });
+
+  assert.deepEqual(entries(history), [
+    { kind: 'verdict', check: 'agent', passed: true },
+    { kind: 'verdict', check: 'tests', passed: false },
+    { kind: 'unmodelled-change' },
+  ]);
+  assert.deepEqual(history.ok && history.record, { passed: [], failed: [] });
+});
+
+test('replays the next review when a declared-gate recovery interrupted a human repair (PX-0077)', () => {
+  const human = decide(start(), 'request-changes', { kind: 'operator', author: 'magnus' });
+  const repaired = repair(human);
+  const review = renewed(repaired, 'changes-requested', rev('b'));
+  const lane = { repositoryId: 'repo', missionId: 'task-x', fromStatus: 'review', toStatus: 'active',
+    trigger: 'rebound-to-active', agent: 'codex', occurredAt: '2026-08-04T10:30:00Z', idempotencyKey: 'return',
+    returnIdentity: { stage: 'declared-gates' as const, operationId: 'recovery', operationGeneration: 1 } };
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const history = entries(mapped(review, null, [], [], { lifecycle: [lane] }));
+  const belief = deriveBelief(parsed.artifact, history);
+  assert.equal(belief.ok, true, JSON.stringify(belief));
+  assert.deepEqual(history, [
+    { kind: 'verdict', check: 'human', passed: false },
+    { kind: 'unmodelled-change' },
+    { kind: 'verdict', check: 'agent', passed: false },
+  ]);
+});
+
+test('replays the next review when not-current gate evidence interrupted a human repair (PX-0077)', () => {
+  const human = decide(start(), 'request-changes', { kind: 'operator', author: 'magnus' });
+  const review = renewed(repair(human), 'changes-requested', rev('b'));
+  const stale = gate('pass', 'other');
+  const gates: IntegrationGateEvidence = { ...stale, gates: [{ ...stale.gates[0],
+    proof: { state: 'current', revision: 'other', observedAt: '2026-08-04T10:30:00Z' } }] };
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const history = entries(mapped(review, gates));
+  const belief = deriveBelief(parsed.artifact, history);
+  assert.equal(belief.ok, true, JSON.stringify(belief));
+  assert.deepEqual(history, [
+    { kind: 'verdict', check: 'human', passed: false },
+    { kind: 'unmodelled-change' },
+    { kind: 'verdict', check: 'agent', passed: false },
+  ]);
+});
+
 test('typed read uses every existing owner once and does not mutate existing statistics (TASK-2859.08)', async () => {
   const mission = fixtureMission('task-x', { review: failedReview(), checkpoints: [cp('read', 'e2e')] });
   const calls: string[] = [];
@@ -333,6 +472,41 @@ test('typed read uses every existing owner once and does not mutate existing sta
   assert.equal(JSON.stringify(statistics), before);
   const missing = await readVerificationHistory({ ...ports, store: { load: async () => ({ kind: 'missing' as const }) } }, scope);
   assert.equal(missing.ok ? null : missing.failure.kind, 'unavailable');
+});
+
+// The retained operation a completed repair leaves behind, plus the rebase measurement written under
+// the generation its write fence declared, is the persisted repair history that broke px-0077: the
+// measurement joins only through that generation, and a half-identity leaves the history unmodelled.
+test('persisted repair history joins its retained operation so the policy can still select (PX-0077)', async () => {
+  const operation: WorkflowOperation = {
+    id: 'repair-owner', repositoryId: repositoryId('repo'), missionId: missionId('task-x'),
+    requestKey: 'repair-one', command: 'active:execute', generation: 1, phase: 'completed', providerStarted: true,
+    agent: 'codex', reviewer: null, originalStatus: 'active', previousAssignee: null, owner: null,
+    createdAt: at(10), updatedAt: at(13), reason: null };
+  const rebaseRow = (generation: number | null) => ({ eventType: 'flow.rebase', createdAt: at(11),
+    eventData: JSON.stringify({ id: 'rb-1', repositoryId: 'repo', missionId: 'task-x', operationId: 'repair-owner',
+      generation, sourceId: `repair-owner:${generation}`, stage: 'direct-rebase', attempt: 1, outcome: 'clean',
+      baseBranch: 'main', revisionBefore: 'a', revisionAfter: 'b', conflicts: [], occurredAt: at(11) }) });
+  const ports = (generation: number | null) => ({
+    store: { load: async () => ({ kind: 'found' as const,
+      mission: fixtureMission('task-x', { review: failedReview(), checkpoints: [cp('read', 'e2e')] }), version: 1 as never }) },
+    gates: { readIntegrationGates: async () => gate('stale') },
+    history: { loadAllByTypeForMission: async (type: string) => type === 'rebound.repair' ? [row('read', 'pass')]
+      : type === 'flow.rebase' ? [rebaseRow(generation)] : [] },
+    lifecycle: { findByMissionId: async () => [] }, operations: { all: async () => [operation] },
+    identity: { branchHead: () => null, changeIdentity: (revision: string) => revision },
+  });
+  const scope = { repositoryId: repositoryId('repo'), missionId: missionId('task-x') };
+  const joined = await readVerificationHistory(ports(1), scope);
+  assert.equal(joined.ok, true, JSON.stringify(joined));
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.equal(parsed.ok, true);
+  const belief = joined.ok && parsed.ok ? deriveBelief(parsed.artifact, joined.entries) : null;
+  assert.equal(belief?.ok, true, 'the retained repair history replays into a belief the policy can act on');
+  const broken = await readVerificationHistory(ports(null), scope);
+  assert.equal(broken.ok ? null : broken.failure.kind, 'unmodelled-history',
+    'a measurement that names no generation cannot join its retained operation');
+  assert.match(broken.ok ? '' : broken.failure.message, /Rebase workflow join missing for task-x/);
 });
 
 function rebuttal(review: Review, resultingRevision = rev('a')): Review {

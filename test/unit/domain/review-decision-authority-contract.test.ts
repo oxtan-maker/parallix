@@ -704,6 +704,8 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     await store.save({ ...mission, review: { ...mission.review!, rounds: [{ ...round, reviewer: family }] } }, (await store.load()).version);
   }
   const approve = (name: string, minute: number) => ({ comment: null, decidedAt: when(minute), revision: REV, source: { kind: 'local' as const },
+    // An attributed reviewer verdict: the policy scheduler owns the lane move (PX-0077 round 9).
+    promotion: 'verdict' as const,
     result: { publicationId: `${name}-run`, reviewerId: name, outcome: 'completed' as const, status: 0 } });
 
   it('two available independent reviewers need two distinct approvals; one approval holds the round', async () => {
@@ -719,7 +721,7 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     await actAs(store, claude);
     await recordApproval('task-2398', approve('claude', 3), ports);
     assert.equal(reviewStatus(store.mission().review!), 'approved');
-    assert.equal(store.mission().status, 'integration');
+    assert.equal(store.mission().status, 'review', 'an aggregate reviewer verdict moves no lane; the policy scheduler promotes it');
     assert.equal(currentRevisionApprovals(store.mission().review!, changeRevision(REV)).length, 2);
   });
 
@@ -727,7 +729,7 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     const { store, ports } = await governed('one-independent');
     await recordApproval('task-2398', approve('codex', 1), ports);
     assert.equal(reviewStatus(store.mission().review!), 'approved');
-    assert.equal(store.mission().status, 'integration');
+    assert.equal(store.mission().status, 'review', 'an aggregate reviewer verdict moves no lane; the policy scheduler promotes it');
     assert.equal(currentReviewRound(store.mission().review!).reviewerPolicy?.requiredApprovals, 1);
   });
 
@@ -788,7 +790,7 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     await actAs(store, implementer);
     await recordApproval('task-2398', approve('custom', 1), ports);
     assert.equal(reviewStatus(store.mission().review!), 'approved');
-    assert.equal(store.mission().status, 'integration');
+    assert.equal(store.mission().status, 'review', 'an aggregate reviewer verdict moves no lane; the policy scheduler promotes it');
   });
 
   it('an operator-directed approval carries no agent attribution and is never counted against the policy', async () => {

@@ -304,6 +304,9 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   // temporary SQLite databases; no operator database or service is required.
   'integration/test-harness/operator-database-pollution-guard.test.ts',
   'integration/storage/storage-bootstrap-isolation.test.ts',
+  // The pinned child CLI wrapper is exec'd as a real /bin/sh subprocess to prove
+  // it forwards argv without repeating the executable; only a clean runner shell.
+  'integration/storage/pinned-child-cli.test.ts',
   // TASK-2577: checks fixture teardown in local Node subprocesses under
   // private temporary directories, using only clean-runner dependencies.
   'integration/test-harness/test-fixture-process-cleanup.test.ts',

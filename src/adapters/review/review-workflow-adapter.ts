@@ -18,6 +18,7 @@ import { reviewOperation, reviewOperationRequiresMutationContext } from '../../d
 import { liveMissionExecutionContext, type MissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
 import { resolveMissionExecutionContext } from '../git/mission-execution-context.js';
 import { resolveReviewActionLimit } from '../config/product-config.js';
+import { operatorFromGit } from './review-intervention-commands.js';
 
 /** Command dispatch awaits completion and forwards failures; receipts are owned by each command. */
 type ReviewCommandObserver<Handler extends (...args: never[]) => unknown> = (...args: Parameters<Handler>) => unknown;
@@ -104,8 +105,12 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     }
   }
   private roundRequest(context: ReviewMutationWorkflowContext): Omit<StartReviewRound, 'isContinue'> {
+    const options = context.options as typeof this._defaults;
     const poll = flagValue(context.args, '--poll-timeout-seconds');
-    return { slug: context.slug, implementer: flagValue(context.args, '--implementer') ?? undefined, reviewer: flagValue(context.args, '--reviewer') ?? undefined, focus: flagValue(context.args, '--focus') ?? 'all', actionLimit: resolveReviewActionLimit(context.executionContext.missionWorktree), dryRun: context.args.includes('--dry-run'), reset: context.args.includes('--reset'), verbose: context.args.includes('--verbose'), pollTimeoutSeconds: poll ? Number.parseInt(poll, 10) : null, executionContext: context.executionContext, operatorInvocation: context.options.operatorInvocation === true };
+    const operatorInvocation = options.operatorInvocation === true;
+    const operatorActor = flagValue(context.args, '--actor')
+      ?? (operatorInvocation ? operatorFromGit(context.executionContext, options.run) : undefined);
+    return { slug: context.slug, implementer: flagValue(context.args, '--implementer') ?? undefined, reviewer: flagValue(context.args, '--reviewer') ?? undefined, focus: flagValue(context.args, '--focus') ?? 'all', actionLimit: resolveReviewActionLimit(context.executionContext.missionWorktree), dryRun: context.args.includes('--dry-run'), reset: context.args.includes('--reset'), verbose: context.args.includes('--verbose'), pollTimeoutSeconds: poll ? Number.parseInt(poll, 10) : null, executionContext: context.executionContext, operatorInvocation, operatorActor };
   }
   private roundUseCase(context: ReviewMutationWorkflowContext, helperExit?: (_code: number) => never): ReviewRoundUseCase {
     const o = context.options as typeof this._defaults;

@@ -61,26 +61,35 @@ type HumanFeedbackDependencies = HumanFeedbackDependenciesBase & (
   | { readOnly: true }
   | { readOnly?: false; executionContext: LiveMissionExecutionContext }
 );
+
+async function readProviderFeedback(dependencies: HumanFeedbackDependencies, state: Parameters<HumanFeedbackPort['reconcile']>[0],
+  revision: string | undefined) {
+  const { branch, worktree, configuration, tokenFor, fetchComments } = dependencies;
+  const providerOptions = { rootDir: worktree, configuration, expectedRevision: revision };
+  const identity = state.reviewer || state.implementer;
+  const token = identity ? tokenFor(identity, providerOptions) : null;
+  const strict = dependencies.strict || Boolean(revision);
+  if (!token) {
+    if (strict) { throw new Error('Human review feedback token is unavailable'); }
+    return null;
+  }
+  const comments = await fetchComments(branch, token, providerOptions);
+  if (Array.isArray(comments)) { return comments; }
+  if (strict) { throw new Error('Human review feedback is unavailable'); }
+  return null;
+}
+
 export function composeHumanFeedback(dependencies: HumanFeedbackDependencies): HumanFeedbackPort {
-  const { slug, branch, worktree, providerEnabled, missionStore, log, error, fetchComments, tokenFor, recordHumanNote } = dependencies;
+  const { slug, providerEnabled, missionStore, log, error, recordHumanNote } = dependencies;
   return {
-    async reconcile(state) {
+    async reconcile(state, revision) {
       if (!providerEnabled) { return null; }
-      const identity = state.reviewer || state.implementer;
-      const providerOptions = { rootDir: worktree, configuration: dependencies.configuration };
-      const token = identity ? tokenFor(identity, providerOptions) : null;
-      if (!token) {
-        if (dependencies.strict) { throw new Error('Human review feedback token is unavailable'); }
-        return null;
-      }
-      const comments = await fetchComments(branch, token, providerOptions);
-      if (!Array.isArray(comments)) {
-        if (dependencies.strict) { throw new Error('Human review feedback is unavailable'); }
-        return null;
-      }
+      const comments = await readProviderFeedback(dependencies, state, revision);
+      if (!comments) { return null; }
       const seen = new Set<unknown>(Array.isArray(state.metadata.humanFeedbackSources) ? state.metadata.humanFeedbackSources : []);
       const configuredAgents = new Set([...WORKFLOW_AGENT_NAMES, CLASSIFIER_FORGEJO_USER, state.reviewer ?? '', state.implementer ?? ''].map(value => value.toLowerCase()).filter(Boolean));
-      const normalized = comments.map((comment, index) => ({ comment, index }));
+      const normalized = comments.map((comment, index) => ({ comment, index }))
+        .filter(({ comment }) => !revision || comment.commitId === revision);
       const withdrawnApprovals = new Set<number>();
       if (dependencies.isHumanReviewWithdrawn) {
         await Promise.all(normalized.map(async ({ comment, index }) => {
@@ -125,7 +134,9 @@ export function composeHumanFeedback(dependencies: HumanFeedbackDependencies): H
       const currentRequest = [...unseen].reverse().find(item => item.disposition === 'REQUEST_CHANGES' && item.state === 'current');
       if (currentRequest) {
         const related = unseen.filter(item => item.disposition === 'REQUEST_CHANGES' && item.state === 'current' && item.reviewId === currentRequest.reviewId);
-        return { ...currentRequest, reason: related.map(item => item.reason).filter(Boolean).join('\n'), findings: related.flatMap(item => item.findings),
+        const written = related.filter(item => item.reason.trim());
+        return { ...currentRequest, reason: written.map(item => item.reason).join('\n'),
+          findings: written.length ? written.flatMap(item => item.findings) : currentRequest.findings,
           records: unseen.filter(deferred).map(item => ({ source: item.source, author: item.author,
             reason: item.reviewId === currentRequest.reviewId ? item.reason : `Superseded by ${currentRequest.source}: ${item.reason}` })) };
       }

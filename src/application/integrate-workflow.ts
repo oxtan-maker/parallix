@@ -1,6 +1,6 @@
 import { retainedApprovalFeedbackAllowsLanding } from './integrate/approval-retention.js';
 import { resumeOrPreviewPendingIntegrationRepair } from './integrate/repair-resumption.js';
-import { runIntegrateEntry, runReviewStepTestsEntry } from './integrate-entry.js';
+import { runIntegrateEntry } from './integrate-entry.js';
 import { reviewBeforeIntegration } from './integrate/review-before-integration.js';
 import type { MissionLoadResult } from './domain-ports.js';
 import type { IntegrationMissionServices, IntegrationMissionServicesFactory } from './ports/integration-records.js';
@@ -46,8 +46,7 @@ import {
   type IntegrateRequest,
 } from './integrate/support.js';
 import type { IntegrateWorkflowPorts } from './ports/integrate-workflow.js';
-import { fixedVerificationNextAction } from './verification-policy/fixed-next-action.js';
-import { createTestsActionExecutor, requireCurrentIntegrationTests, runPolicyTestsAction, type PolicyTestsActionOptions } from './integrate/tests-action.js';
+import { requireCurrentIntegrationTests, requireNonStaleIntegrationApproval, runPolicyTestsAction, type PolicyTestsActionOptions } from './integrate/tests-action.js';
 
 /** The injection seams `px integrate` callers and the characterization suites bind. */
 export interface IntegrateOptions extends Partial<IntegrateSeams> {
@@ -234,6 +233,7 @@ class IntegrateWorkflow {
         },
       });
       const checkout = this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: String(baseWorktree) });
+      requireNonStaleIntegrationApproval(this.dependencies.ports, slug, checkout, context.missionReview);
       const removed = context.mirrorOwnership.kind === 'none'
         ? new Set<string>()
         : prepareBacklogPayload(this.dependencies.ports, checkout, baseBranch);
@@ -310,8 +310,6 @@ class IntegrateWorkflow {
     const repair = await resumeOrPreviewPendingIntegrationRepair(slug, existing, missionServices,
       this.dependencies.ports, execution, seams, request.dryRun);
     if (repair.kind === 'found' && integrationRepairNeedsReview(repair.mission)) {
-      const next = fixedVerificationNextAction({ mission: repair.mission });
-      if (next.kind !== 'agent-review' && next.kind !== 'repair') { return null; }
       return reviewBeforeIntegration(slug, this.executionContextFor(slug, execution).missionWorktree, this.dependencies.ports.landing, seams.reReviewFn);
     }
     return null;
@@ -373,6 +371,7 @@ class IntegrateWorkflow {
     });
     const missionLoad = await this.loadMissionAuthority(slug, context, missionServices);
     this.requireReadableApprovedRevision(context, missionLoad);
+    requireNonStaleIntegrationApproval(this.dependencies.ports, slug, context.missionWorktree, context.missionReview);
 
     // Admission runs in both modes: a dry run predicts the same refusal at the same point; only the real run may record the human approval.
     if (missionLoad.kind === 'found') { await admitIntegrationApproval(context, missionLoad, missionServices, this.dependencies.ports, { dryRun }); }
@@ -407,7 +406,7 @@ class IntegrateWorkflow {
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
     const readRecordedTests = () => strategy.run('run-required-local-gates', async () =>
-      requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree));
+      requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview));
     let verificationEvidence = await readRecordedTests();
     // A recorded run certifies a particular landing candidate. If the primary
     // advanced since, rebase again and re-read it; never squash a comparison
@@ -487,7 +486,6 @@ class IntegrateWorkflow {
     printIntegrationReadiness,
     runIntegrationRebase: this.dependencies.runIntegrationRebase,
     predictIntegrationRebase: this.dependencies.predictIntegrationRebase,
-    runReviewStepTests: (slug: string, options: IntegrateOptions = {}) => runReviewStepTestsEntry(slug, options, this.dependencies.ports, createTestsActionExecutor(this.dependencies.ports, this.dependencies)),
     runPolicyTestsAction: (slug: string, options: PolicyTestsActionOptions) => runPolicyTestsAction(this.dependencies.ports, this.dependencies, slug, options),
     parseIntegrateArgs,
     resolveBounceImplementer,

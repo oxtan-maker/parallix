@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
-import { effectiveReviewActionLimit, loadReviewActionCount, startReviewAction } from '../../../../src/application/review-loop/action-limit.js';
+import { effectiveReviewActionLimit, loadReviewActionCount, reserveOperatorFreshRound, startReviewAction } from '../../../../src/application/review-loop/action-limit.js';
 import { reviewActionStarted } from '../../../../src/application/review-action-history.js';
 import { OperationalHistoryService } from '../../../../src/application/services/operational-history-service.js';
 import type { IdempotentOperationalHistoryRepository, OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
@@ -137,6 +137,52 @@ test('operator headroom tops up zero through four runnable actions and preserves
   }
 });
 
+test('two-reviewer stopped-round recovery preserves five fresh-round actions without renewing later rounds (PX-0077)', async () => {
+  const slug = 'task-recovery-action-reserve';
+  const ledger = actionHistory(slug, 40);
+  const state = new ReviewState(slug, { reviewer: 'claude', implementer: 'codex', phase: 'fixing',
+    disposition: 'REQUEST_CHANGES' });
+  const fake = fakeReviewLoopPorts({ slug, state, actionHistory: ledger.history });
+  const context = fakeLoopContext(fake, { slug, state, operatorInvocation: true, actionLimit: 40,
+    operatorAllowanceRecoveryRound: state.round });
+
+  assert.equal(await loadReviewActionCount(context), true);
+  assert.equal(effectiveReviewActionLimit(context), 46, 'entry grants only the ordinary five-action allowance');
+  assert.equal(await startReviewAction(context, 'agent', 'recover-reviewer:claude', 'stopped-head'), true);
+  assert.equal(await startReviewAction(context, 'agent', 'recover-reviewer:vibe', 'stopped-head'), true);
+  assert.equal(await startReviewAction(context, 'repair', 'recover-stopped-round', 'stopped-head'), true);
+  assert.equal(effectiveReviewActionLimit(context), 46, 'recovery actions cannot renew the entry ceiling');
+  state.advanceRound();
+  reserveOperatorFreshRound(context, state.round);
+  assert.equal(effectiveReviewActionLimit(context), 49, 'the first fresh round reserves five actions after actual recovery cost');
+
+  const mechanisms: number[] = [];
+  for (let sequence = 44; sequence <= 49; sequence++) {
+    if (await startReviewAction(context, 'agent', `fresh-round:${sequence}`, 'prepared-head')) {
+      mechanisms.push(sequence);
+    }
+  }
+
+  assert.deepEqual(mechanisms, [44, 45, 46, 47, 48]);
+  assert.equal(effectiveReviewActionLimit(context), 49, 'the fresh and later rounds cannot renew the fixed ceiling');
+  assert.deepEqual(ledger.records.map(record => record.actionSequence), [41, 42, 43, 44, 45, 46, 47, 48, 49]);
+  assert.deepEqual(fake.stops, ['action limit 49 reached']);
+  state.advanceRound();
+  reserveOperatorFreshRound(context, state.round);
+  assert.equal(effectiveReviewActionLimit(context), 49, 'a later round still cannot renew the fixed ceiling');
+
+  const largerLedger = actionHistory(`${slug}-configured`, 40);
+  const largerState = new ReviewState(`${slug}-configured`, { reviewer: 'claude', implementer: 'codex', phase: 'fixing' });
+  const largerFake = fakeReviewLoopPorts({ slug: `${slug}-configured`, state: largerState, actionHistory: largerLedger.history });
+  const larger = fakeLoopContext(largerFake, { slug: `${slug}-configured`, state: largerState,
+    operatorInvocation: true, actionLimit: 50, operatorAllowanceRecoveryRound: largerState.round });
+  assert.equal(await loadReviewActionCount(larger), true);
+  assert.equal(await startReviewAction(larger, 'repair', 'recover-under-larger-limit', 'head'), true);
+  largerState.advanceRound();
+  reserveOperatorFreshRound(larger, largerState.round);
+  assert.equal(effectiveReviewActionLimit(larger), 50, 'a larger configured allowance is preserved');
+});
+
 test('an internal restart carries one fixed allowance without renewing it or the durable ledger (TASK-2873)', async () => {
   const slug = 'task-fixed-operator-allowance';
   const ledger = actionHistory(slug, 40);
@@ -195,7 +241,18 @@ test('restart at action 38 resumes at 38 and action 40 enters human attention wi
   const ledger = actionHistory(slug, 38);
   const fake = fakeReviewLoopPorts({
     slug, actionHistory: ledger.history,
-    agents: { launch: async launch => ({ agent: launch.agent, result: { status: 0 } }) },
+    policyActions: {
+      select: (() => {
+        let selection = 0;
+        return async () => ({ action: selection++ < 2 ? 'agent' as const : 'human' as const, failure: null });
+      })(),
+      runTests: async () => ({ kind: 'not-selected' }),
+      rebaseInProgress: () => false,
+    },
+    agents: { launch: async launch => {
+      await launch.onStarted?.({ agent: launch.agent, runId: 'action-39' });
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
     artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
   });
   await runReviewLoop({ slug, implementer: 'codex', reviewer: 'claude', actionLimit: 40, skipReviewPreparation: true }, fake.ports);
@@ -214,7 +271,9 @@ test('restart at action 38 resumes at 38 and action 40 enters human attention wi
 test('the 40th agent or integration-test start is recorded but its mechanism does not launch (TASK-2859.20)', async () => {
   const agentSlug = 'task-agent-40';
   const agentLedger = actionHistory(agentSlug, 39);
-  const agent = fakeReviewLoopPorts({ slug: agentSlug, actionHistory: agentLedger.history });
+  const agent = fakeReviewLoopPorts({ slug: agentSlug, actionHistory: agentLedger.history,
+    policyActions: { select: async () => ({ action: 'agent', failure: null }),
+      runTests: async () => ({ kind: 'not-selected' }), rebaseInProgress: () => false } });
   await runReviewLoop({ slug: agentSlug, implementer: 'codex', reviewer: 'claude', actionLimit: 40,
     skipReviewPreparation: true }, agent.ports);
   assert.deepEqual(agentLedger.records.map(record => record.action), ['agent']);
@@ -246,6 +305,8 @@ test('a recovery relaunch is a repair action and action 40 stops before that age
   const fake = fakeReviewLoopPorts({
     slug,
     actionHistory: ledger.history,
+    policyActions: { select: async () => ({ action: 'agent', failure: null }),
+      runTests: async () => ({ kind: 'not-selected' }), rebaseInProgress: () => false },
     routing: { eligibleFamilies: () => ['custom'], nominate: () => 'custom' },
     artifacts: { consumeReviewer: async () => ({ consumed: false }) },
   });

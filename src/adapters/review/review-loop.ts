@@ -69,8 +69,8 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export interface ReviewLoopBindings extends ReviewStartObservationBindings {
   readonly startAgent?: typeof startAgent;
   readonly actionHistory?: ReviewLoopPorts['actionHistory'];
-  /** The fixed sequence's integration tests action, bound by the composition root (TASK-2872.02 SC2). */
-  readonly fixedTestsAction?: ReviewLoopPorts['fixedTestsAction'];
+  /** True inside an admitted `px integrate`: that run already holds the mission's integration claim for this review. */
+  readonly integrationClaimHeld?: boolean;
   readonly preferredReviewer?: string;
   readonly configuration?: ParallixConfiguration;
   readonly rebaseWorkflowOptions?: Pick<import('../rebase/rebase-workflow-adapter.js').RebaseCommandOptions, 'createPrFn' | 'readTokenFn' | 'resolveForgejoUserFn'>;
@@ -342,6 +342,8 @@ function approvalRevocationPort(
   worktree: string,
   missionStore: MissionStore | null,
   lifecycleService: MissionLifecycleService | null,
+  configuration: ParallixConfiguration,
+  providerEnabled: boolean,
 ): ReviewLoopPorts['approvalRevocation'] {
   if (!missionStore || !lifecycleService) { return null; }
   return {
@@ -350,16 +352,17 @@ function approvalRevocationPort(
       if (loaded.kind !== 'found') { return { ok: false, diagnostic: `mission ${slug} has no recorded review` }; }
       // The human already dismissed or superseded the approval on the
       // provider; a failed provider update is reported, not fatal.
-      const useCase = new RevokeReviewDecisionUseCase(missionStore, lifecycleService, {
+      const useCase = new RevokeReviewDecisionUseCase(missionStore, lifecycleService, providerEnabled ? {
         async dismissApproval(mission, approvedRound, why) {
           const decision = mission.review?.rounds.find(entry => entry.number === approvedRound)?.decision;
           if (decision?.kind !== 'approved') { throw new Error('matching approval is not recorded'); }
-          dismissProviderApproval(branch, decision.decidedAt, why, { rootDir: worktree });
+          await dismissProviderApproval(branch, decision.decidedAt, why,
+            { rootDir: worktree, configuration, expectedRevision: decision.revision ?? undefined });
         },
-      }, createGitChangeIdentity(worktree));
+      } : null, createGitChangeIdentity(worktree));
       const outcome = await useCase.execute({
         slug, round, reason, operator, occurredAt: new Date().toISOString(),
-        expectedVersion: loaded.version,
+        expectedVersion: loaded.version, recordedBy: 'px review',
       });
       return outcome.status === 'completed' ? { ok: true } : { ok: false, diagnostic: outcome.error?.message ?? 'revocation was not recorded' };
     },
@@ -428,7 +431,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       : null,
     provider: providerEnabled ? providerPort(slug, branch, worktree, target, log, error,
       bindings.configuration ?? DEFAULT_CONFIGURATION, missionStore, bindings) : null,
-    approvalRevocation: approvalRevocationPort(slug, branch, worktree, missionStore, lifecycleService),
+    approvalRevocation: approvalRevocationPort(slug, branch, worktree, missionStore, lifecycleService, bindings.configuration ?? DEFAULT_CONFIGURATION, providerEnabled),
     humanFeedback: composeHumanFeedback({ slug, branch, worktree, executionContext: target.executionContext, providerEnabled, missionStore, configuration: bindings.configuration, log, error, fetchComments, tokenFor, recordHumanNote, ...(withdrawalFence ? { isHumanReviewWithdrawn: (round, revision) => withdrawalFence(slug, round, revision) } : {}) }),
     routing: reviewerRoutingPort(worktree, bindings.configuration),
     agents: agentPort(slug, branch, worktree, missionPath, target, bindings, writeState, log, error),
@@ -461,7 +464,6 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       head: () => headRevision(worktree),
     },
     ...reviewStartObservationBinding(bindings, log),
-    ...(bindings.fixedTestsAction ? { fixedTestsAction: bindings.fixedTestsAction } : {}),
     actionHistory: bindings.actionHistory ?? unavailableActionHistory(),
     output: { emit: event => renderReviewLoopEvent(event, { log, error }), log, error, exit, onAgentLaunched: bindings.onAgentLaunched, onAutonomousStop: bindings.onAutonomousStop },
     lock: reviewControllerLock(key),

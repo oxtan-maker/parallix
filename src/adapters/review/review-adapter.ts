@@ -92,9 +92,10 @@ export async function getLatestReviewForPr(prNumber: number, reviewerUser: strin
 export function dismissProviderApproval(branch: string, decidedAt: string, reason: string, options: Parameters<typeof forgejo.dismissApproval>[4] = {}) {
   const rootDir = options.rootDir || process.cwd();
   if (!isProviderEnabled(rootDir)) { throw new Error('review provider is disabled'); }
-  const token = readToken(rootDir);
+  const forgejoUser = options.forgejoUser || PARALLIX_FORGEJO_USER;
+  const token = readToken(forgejoUser, { rootDir, configuration: options.configuration });
   if (!token) { throw new Error('review provider token is unavailable'); }
-  const result = forgejo.dismissApproval(branch, token, decidedAt, reason, { ...options, rootDir });
+  const result = forgejo.dismissApproval(branch, token, decidedAt, reason, { ...options, rootDir, forgejoUser });
   if (!result?.ok) { throw new Error(result?.error || 'review provider is unreachable'); }
 }
 

@@ -10,7 +10,7 @@ import { missionId, type Mission } from '../../src/domain/mission.js';
 import { revokeApprovedDecision, requestReviewIntervention, resumeReview, reviewStatus } from '../../src/domain/review.js';
 import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
-import { openRepairFixture, type RepairFixture } from '../lib/integration-repair-fixture.js';
+import { openRepairFixture, fixturePolicyBinding, seedGit, type RepairFixture } from '../lib/integration-repair-fixture.js';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../src/adapters/agents/agents.js';
 import { RepairCheckpointService } from '../../src/application/repair-checkpoint-service.js';
 import { composeProductionCapabilities } from '../../src/composition/production-capabilities.js';
@@ -70,9 +70,17 @@ export async function enterReviewVia(entry: ReviewEntry, fixture: RepairFixture,
   return result.status === 'completed' ? 0 : 1;
 }
 
+/** The repair's durable proof: a committed change the policy-selected integration gate can check. */
+function commitRepairProof(worktree: string): void {
+  fs.writeFileSync(path.join(worktree, 'repaired.txt'), 'ok\n');
+  seedGit(worktree, [['add', 'repaired.txt'], ['commit', '-m', 'retained repair']]);
+}
+
 /** Seed an interrupted retained repair on an active Mission whose round awaits review (the TASK-2789 shape). */
 export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestContext, withoutReview = false, command = phase === 'failed-check' ? 'false' : ':') {
-  const fixture = await openRepairFixture({ slug: 'task-repair-recovery' });
+  // POMDP owns verification scheduling, so this fixture pins a usable policy; the repair's proof is a
+  // committed change the policy-selected integration gate checks.
+  const fixture = await openRepairFixture({ slug: 'task-repair-recovery', verificationPolicy: fixturePolicyBinding() });
   const priorConfinement = process.env.PARALLIX_NO_BUBBLEWRAP;
   process.env.PARALLIX_NO_BUBBLEWRAP = '1';
   t.after(async () => {
@@ -247,6 +255,7 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
     resultPromise: (async () => {
       if (prompt.includes('REPAIR AUTHORITY')) {
         launches.push('repair');
+        commitRepairProof(worktree ?? fixture.worktree);
         assert.equal(await agentInvoke(['checkpoint', 'record', '--slug', fixture.slug, '--name', opened.name,
           '--criterion', 'feature ships', '--evidence', 'feature.txt', '--next', 'Independent review']), 0);
         return { status: 0, stdout: '', stderr: '' };
@@ -282,6 +291,7 @@ async function settledDescendantContinuation({ fixture, opened, before, launches
     resultPromise: (async () => {
       if (prompt.includes('REPAIR AUTHORITY')) {
         launches.push('repair');
+        commitRepairProof(worktree ?? fixture.worktree);
         assert.equal(await agentInvoke(['checkpoint', 'record', '--slug', fixture.slug, '--name', opened.name,
           '--criterion', 'feature ships', '--evidence', 'feature.txt', '--next', 'Independent review']), 0);
         return { status: 0, stdout: '', stderr: '' };
@@ -304,6 +314,7 @@ async function settledDescendantContinuation({ fixture, opened, before, launches
   assert.deepEqual(launches, ['repair', 'review'], 'one repair and one independent reviewer; no duplicate worker');
   assert.equal(after.checkpoints.at(-1)?.repair?.verified, true);
   assert.equal(reviewStatus(after.review!), 'approved', 'approval came only from the explicit reviewer verdict');
+  assert.equal(after.status, 'integration', 'the policy scheduler promoted the approved revision once its required check joined green');
   assert.equal(after.review?.intervention, null, 'no operator stop was requested');
   assert.deepEqual(after.checkpoints.slice(0, before.checkpoints.length).map(cp => cp.name), before.checkpoints.map(cp => cp.name));
   assert.deepEqual(after.review!.rounds.slice(0, before.review!.rounds.length - 1), before.review!.rounds.slice(0, -1), 'decided rounds are unchanged');

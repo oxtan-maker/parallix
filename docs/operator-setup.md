@@ -373,38 +373,14 @@ states the blocker as its cause and the retry command as the next step.
 
 ## Correcting an unfounded review approval
 
-An operator may withdraw the current approval when they determine that it was
-not earned — for example, when a reviewer claimed a gate result it did not
-obtain. Use `px revoke-review --help` for the current invocation. This is a
-human judgement call, not a retry mechanism and not an implementer escape
-hatch.
+Request changes on the pull request, then run `px review`. Parallix records
+who requested changes, withdraws the matching approval, and opens the next
+round before resuming any outstanding gate repair. The previous decision stays
+in review history.
 
-When a human requests changes on the review provider for a round that is
-already approved, `px review` treats that human as the
-operator: it revokes the approval with the provider author and the change
-request as the recorded operator and reason, then acts on the correction. The
-loop never launches an implementer under an effective approval. If the
-revocation fails, it stops with the `px revoke-review` guidance and keeps the
-change request pending for a retry, including after restarting the command.
-The request is consumed only after its findings and the return to active have
-been recorded. A failed decision write leaves the same correction available.
-New corrections join unresolved reviewer findings; resolved rounds open a new
-round first. Older requests superseded by the latest review are retained as
-audit notes when that correction commits. Operator-only corrections do not
-count as agent-reviewer send-backs. Statistics count them separately as human
-send-backs with an explicit human-review episode, so the numerator and eligible
-population always describe the same actor.
-
-Revocation preserves the original decision, its reviewed revision, the named
-operator, and the stated reason in the review history. It returns the mission
-to review and opens a new round. When the review provider is available,
-Parallix also dismisses the matching pull-request approval; if it is unavailable,
-the local correction remains durable and the command reports that the provider
-was not updated.
-
-The same correction accepts a historical mission whose approval was recorded
-while its authoritative lane remained active. It opens review directly and
-preserves the withdrawn approval; a later review must earn its own approval.
+The change request stays pending until Parallix records its findings and
+returns the mission to active. If it reports an error, retry `px review` after
+addressing the reported cause.
 
 ## Re-reviewing an approval the branch moved away from
 
@@ -415,11 +391,15 @@ approval is not wrong. It is about code that would no longer land.
 
 Parallix detects this itself. An approval covers the branch while the branch
 would land the same change: the diff from its target, ignoring Backlog lifecycle
-commits. A clean rebase replays the same change and keeps the approval. Any
-other change makes it stale. `px status`, `px status --json` and the board report
+commits. An equivalent rebase and tagged Parallix bookkeeping at the branch
+tip preserve approval, including when combined. A change to the reviewed
+patch makes the approval stale. `px status`, `px status --json` and the board report
 a stale approval as soon as the branch moves. `px rebase` also records the move
-against the approval, naming the revision that superseded it. If an integration
-gate later refuses the merge, the refusal names the staleness already reported.
+against the approval, naming the revision that superseded it. Run `px review`:
+Parallix stands down the stale approval, preserves it in history, opens the fresh
+round, and resumes with the pinned verification policy. `px integrate` refuses a
+stale approval before the integration hook can commit bookkeeping and directs
+the operator back to `px review`.
 
 An explicit `px review --implementer <family>` changes the Mission
 and current review implementer through the lifecycle authority before resuming.
@@ -585,15 +565,9 @@ A changed repair returns through the lifecycle's independent review process.
 
 A stale approval does not request changes and raises no finding, so the
 implementer owes nothing. It is not re-approved automatically, and no agent or
-review loop can withdraw it. An operator stands it down with the same
-`px revoke-review` command used for an unfounded approval. The new round reviews
-the revision that would land. The superseded approval stays in the review
-history.
-
-Use `px revoke-review` for either case. The difference is the trigger: an
-unfounded approval is withdrawn on the operator's judgement; a stale approval is
-reported by Parallix, and the operator only confirms that it should be reviewed
-again.
+autonomous loop can withdraw it. A direct operator `px review` stands it down and
+starts the new round for the revision that would land. The superseded approval
+stays in review history; the operator does not need a separate revocation step.
 
 Integration accepts a mission contract recorded in the operator database;
 it does not require a `MISSION.md` file for those missions. Use `px status

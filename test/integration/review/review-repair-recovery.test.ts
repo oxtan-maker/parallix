@@ -50,9 +50,12 @@ for (const expected of PARITY) {
       } else {
         assert.equal(reviewStatus(outcome.mission.review!), 'approved', 'approval came from the reviewer launch');
       }
-      // An approval this loop records itself schedules no tests: they are owed to the human turn
-      // and to a later review entry on the approved candidate, never to the agent approval (TASK-2859.17).
-      assert.equal(outcome.gateRunStatus, null, 'no review entry runs the integration tests before the human approves');
+      // POMDP owns the join: a candidate reaches integration only after the required check for its
+      // revision passes, and an entry that starts no work records no gate run (PX-0077).
+      const joins = entryExpected.lanes.includes('review>integration');
+      assert.equal(outcome.gateRunStatus, joins ? 'passed' : null,
+        joins ? 'the candidate moved to integration only on a passing check for its revision'
+          : 'an entry that starts no work runs no check');
     });
   }
 }
@@ -82,6 +85,7 @@ it('public px review runs the pinned rule-(a) starts concurrently before either 
   assert.equal(outcome.gateRunStatus, 'passed');
   assert.ok(['human', 'tests', 'agent'].every(action => outcome.startsBeforeVerdict.includes(action)), outcome.startsBeforeVerdict.join(','));
   assert.equal(outcome.mission.status, 'integration', 'all-pass remains human-controlled in the integration lane');
+  assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), ['review>integration']);
 });
 
 it('public px review withdraws a red round and sends both automated findings to one repair (TASK-2867.08)', { timeout: 10000 }, async t => {
@@ -95,6 +99,7 @@ it('public px review withdraws a red round and sends both automated findings to 
   assert.match(outcome.jointRepairPrompt ?? '', /unit: .*test -f fix\.txt.*exit 1/s);
   assert.match(outcome.jointRepairPrompt ?? '', /A1: agent finding/);
   assert.equal(outcome.mission.status, 'review', 'the fifth action hands the repaired change to human attention');
+  assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), ['review>active', 'active>review']);
 });
 
 for (const inferred of [false, true]) {

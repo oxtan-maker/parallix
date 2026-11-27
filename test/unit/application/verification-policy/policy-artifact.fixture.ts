@@ -40,3 +40,20 @@ export function syntheticPolicyArtifactV2(states: Json[] = Array.from({ length: 
     bounds: { lower: 9, upper: 10 }, predicted: { policyValue: 9.5, currentSequenceValue: 11 },
   };
 }
+
+/** A v2 artifact that reviews, repairs a failed agent verdict, then hands the approved candidate to the human. */
+export function agentRepairPolicyArtifact(): Json {
+  const artifact = syntheticPolicyArtifactV2();
+  const flat = (value: number) => Array.from({ length: artifact.states.length }, () => value);
+  artifact.vectors = [{ action: 'agent', values: flat(10) }, { action: 'human', values: flat(9) }, { action: 'repair-agent', values: flat(11) }];
+  return artifact;
+}
+
+/** A v2 artifact that reviews, runs the required check for the revision, repairs a failed check or verdict, then hands off. */
+export function reviewJoinPolicyArtifact(): Json {
+  const artifact = syntheticPolicyArtifactV2();
+  const flat = (value: number) => Array.from({ length: artifact.states.length }, () => value);
+  artifact.vectors = [{ action: 'agent', values: flat(12) }, { action: 'tests', values: flat(11) },
+    { action: 'human', values: flat(10) }, { action: 'repair-agent', values: flat(13) }, { action: 'repair-tests', values: flat(13) }];
+  return artifact;
+}

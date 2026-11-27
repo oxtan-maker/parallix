@@ -21,6 +21,29 @@ import { reviewPublicationReference } from '../../../../src/adapters/review/revi
 import { adaptVerificationHistory } from '../../../../src/application/verification-policy/history-adapter.js';
 import type { IntegrationGateEvidence } from '../../../../src/application/ports/gate-evidence.js';
 
+test('status renders the integration repair interdiff and re-review outcome (TASK-2620)', () => {
+  const integrationRepair = {
+    gate: 'unit', command: 'npm test', log: 'AssertionError: repaired.txt is missing',
+    approvedRevision: 'approved-head', approvedBaseline: 'approved-base',
+    repairedRevision: 'repaired-head', repairedBaseline: 'repaired-base',
+    withdrawnAt: '2026-11-25T08:00:00Z', reReview: 'approved' as const,
+    timeline: [
+      { kind: 'withdrawal' as const, actor: 'workflow', revision: 'approved-head', at: '2026-11-25T08:00:00Z' },
+      { kind: 'integration-handoff' as const, actor: 'codex', revision: 'repaired-head', at: '2026-11-25T09:00:00Z', round: 2 },
+    ],
+  };
+  const result = statusResult({ slug: 'task-2620', missionData: {
+    backlogStatus: 'integration', reviewHistory: [], reviewRound: 2,
+    reviewPhase: 'approved', integrationRepair,
+  } as never });
+  const lines: string[] = [];
+
+  renderStatus(result, line => lines.push(line));
+
+  assert.match(lines.join('\n'), /Previous integration failed at integration gate unit \(npm test\); mission interdiff approved-base\.\.approved-head -> repaired-base\.\.repaired-head; re-review approved/);
+  assert.deepEqual(JSON.parse(statusJson(result)).review.integrationRepair, integrationRepair);
+});
+
 test('mission status renders concrete orphan recovery and preserves uncertain liveness (TASK-2826)', () => {
   for (const liveness of ['orphaned', 'live', 'unconfirmed'] as const) {
     const lines: string[] = [];

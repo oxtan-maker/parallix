@@ -267,7 +267,7 @@ test('review passes the repository action limit through to the review loop (TASK
 test('action-taking review distinguishes direct operator and autonomous entry before allowance derivation (TASK-2859.09 F5, TASK-2873)', async () => {
   for (const operatorInvocation of [false, true]) {
     const received: { value: ObservedLoop | null } = { value: null };
-    await review(['task-2859'], {
+    await review(['task-2859', ...(operatorInvocation ? ['--actor', 'human'] : [])], {
       operatorInvocation,
       inferSlugFn: slug => slug ?? 'task-2859',
       log: () => {}, error: () => {}, exit: () => {},
@@ -275,6 +275,7 @@ test('action-taking review distinguishes direct operator and autonomous entry be
       reviewLoopMechanisms: (request, observers) => { received.value = { ...request, ...observers }; return declinedLoop(); },
     });
     assert.equal(received.value?.operatorInvocation, operatorInvocation);
+    assert.equal(received.value?.operatorActor, operatorInvocation ? 'human' : undefined);
     assert.equal(Object.hasOwn(received.value ?? {}, 'effectiveActionLimit'), false,
       'the action-limit owner derives the allowance only after reading durable history');
   }

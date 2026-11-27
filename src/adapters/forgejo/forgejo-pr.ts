@@ -969,13 +969,13 @@ function dismissApproval(branch: string, token: string, decidedAt: string, reaso
   const slugMatch = branch.match(/^mission\/(task-\d+)/);
   const access = resolvePrAccess(branch, token, { ...({ apiCall, slug: slugMatch?.[1] ?? null, forgejoUser, rootDir }), configuration: options.configuration });
   if (!access || isPrAccessFailure(access)) { return { ok: false, error: 'pr-not-found' }; }
-  const reviews = apiCall<ForgejoReview[]>('GET', `/pulls/${access.prNumber}/reviews`, access.token, undefined, { ...({}), configuration: options.configuration });
+  const reviews = apiCall<ForgejoReview[]>('GET', `/pulls/${access.prNumber}/reviews`, access.token, undefined, { rootDir, configuration: options.configuration });
   if (!reviews.ok || !Array.isArray(reviews.data)) { return { ok: false, error: 'reviews-unavailable' }; }
   const approval = reviews.data
-    .filter((review) => review.state === 'APPROVED' && !review.dismissed && review.id)
+    .filter((review) => isStandingApproval(review) && (!options.expectedRevision || review.commit_id === options.expectedRevision))
     .sort((left, right) => Math.abs(new Date(left.submitted_at || left.created_at || 0).getTime() - new Date(decidedAt).getTime()) - Math.abs(new Date(right.submitted_at || right.created_at || 0).getTime() - new Date(decidedAt).getTime()))[0];
   if (!approval) { return { ok: false, error: 'matching-approval-not-found' }; }
-  return apiCall('POST', `/pulls/${access.prNumber}/reviews/${approval.id}/dismissals`, access.token, { message: reason }, { ...({}), configuration: options.configuration });
+  return apiCall('POST', `/pulls/${access.prNumber}/reviews/${approval.id}/dismissals`, access.token, { message: reason }, { rootDir, configuration: options.configuration });
 }
 
 /**
@@ -1033,7 +1033,9 @@ function reviewRecord(review: ForgejoReview): ForgejoCommentRecord {
 function inlineCommentRecord(comment: ForgejoReviewComment, review: ForgejoReview): ForgejoCommentRecord {
   const path = comment.path || '';
   const line = comment.line || comment.original_line || '';
-  return { kind: 'inline-comment', ...commentRecord(comment), reviewId: String(review.id ?? ''), state: review.state || '', dismissed: Boolean(review.dismissed), location: line ? `${path}:${line}` : path };
+  return { kind: 'inline-comment', ...commentRecord(comment), reviewId: String(review.id ?? ''), state: review.state || '',
+    dismissed: Boolean(review.dismissed), location: line ? `${path}:${line}` : path,
+    ...(review.commit_id ? { commitId: review.commit_id } : {}) };
 }
 
 const FORGEJO_DISCUSSION_PAGE_SIZE = 50;
@@ -1079,15 +1081,20 @@ function collectPaged<T>(apiCall: ForgejoApiCall, apiPath: string, token: string
   return { ...first, ok: false as const, data: null, error: 'pagination-limit' };
 }
 
-function collectPrComments(prNumber: number, accessToken: string | undefined, issueComments: ForgejoIssueComment[], reviews: ForgejoReview[], apiCall: ForgejoApiCall, configuration?: ParallixConfiguration): ForgejoCommentRecord[] {
+function collectPrComments(prNumber: number, accessToken: string | undefined, issueComments: ForgejoIssueComment[],
+  reviews: ForgejoReview[], apiCall: ForgejoApiCall, configuration?: ParallixConfiguration,
+  expectedRevision?: string): ForgejoCommentRecord[] | null {
   const allComments: ForgejoCommentRecord[] = [];
 
   for (const comment of issueComments) { allComments.push({ kind: 'issue-comment', ...commentRecord(comment) }); }
   for (const review of reviews) {
+    if (expectedRevision && review.commit_id !== expectedRevision) { continue; }
     allComments.push(reviewRecord(review));
     const inlineRes = apiCall<ForgejoReviewComment[]>('GET', `/pulls/${prNumber}/reviews/${review.id}/comments`, accessToken, undefined, { configuration: configuration });
     if (inlineRes.ok && Array.isArray(inlineRes.data)) {
       for (const comment of inlineRes.data) { allComments.push(inlineCommentRecord(comment, review)); }
+    } else if (expectedRevision) {
+      return null;
     }
   }
 
@@ -1121,7 +1128,8 @@ function getCommentsSync(branch: string, token: string, options: ForgejoOptions 
     return null;
   }
 
-  return collectPrComments(prNumber, accessToken, issueCommentsRes.data || [], reviewsRes.data || [], apiCall, options.configuration);
+  return collectPrComments(prNumber, accessToken, issueCommentsRes.data || [], reviewsRes.data || [],
+    apiCall, options.configuration, options.expectedRevision);
 }
 
 

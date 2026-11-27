@@ -31,6 +31,7 @@ import {
   missionApprovalCoverage,
   recordBranchMove,
   reportedApprovalStaleness,
+  staleApprovalRecovery,
   type ChangeIdentityPort,
 } from '../../../src/application/approval-coverage.js';
 import { BoardProjectionBuilder, type ReviewProjectionFact } from '../../../src/application/projections/board-readers.js';
@@ -444,6 +445,8 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(decision?.kind === 'approved' && decision.supersession?.supersedingRevision, 'b2b2b2b');
     const coverage = assessApprovalCoverage(superseded, { landedRevision: changeRevision('a1a1a1a'), sameChange: true });
     assert.equal(coverage?.kind, 'stale');
+    if (coverage?.kind !== 'stale') { assert.fail('expected stale approval coverage'); }
+    assert.match(staleApprovalRecovery('task-2555', coverage), /Run px review task-2555; it stands down the stale approval/);
     assert.equal(coverage?.kind === 'stale' && coverage.recorded?.recordedBy, 'px rebase');
     // The first recorded move is the moment the approval stopped covering the work.
     assert.equal(recordApprovalSuperseded(superseded, { supersededAt: 'later', supersedingRevision: 'd4d4d4d', recordedBy: 'px rebase' }), superseded);
@@ -556,7 +559,7 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(json.review.approvalCoverage.approvedRevision, 'a1a1a1a');
     assert.equal(json.review.approvalCoverage.landedRevision, 'b2b2b2b');
     assert.match(text, /Approval no longer covers the branch: Approval from round 1 covers revision a1a1a1a/);
-    assert.match(text, /px revoke-review --decision 1 --reason <text> --operator <name>/);
+    assert.match(text, /Start the fresh round: px review task-2555/);
     // Not a request for changes: the disposition stays APPROVED and no finding is listed.
     assert.equal(json.review.disposition, 'APPROVED');
     assert.doesNotMatch(text, /finding:/);

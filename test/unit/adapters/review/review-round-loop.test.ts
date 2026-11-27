@@ -401,7 +401,8 @@ it('observed approval retries one stale write and rechecks the round (TASK-2821 
     const state = new ReviewState(String(MISSION), { round: snapshot.number, startedAt: snapshot.startedAt, phase: 'approved' });
     if (race === 'event') {
       await recorder.recordApproval(state, { disposition: 'APPROVED', revision: 'rev-1', decidedAt: '2026-08-16T14:00:00.000Z', comment: null });
-      assert.equal(store.mission().status, 'integration');
+      // The observed reviewer verdict records the decision; the policy scheduler promotes the lane.
+      assert.equal(store.mission().status, 'review');
       assert.equal(currentReviewRound(store.mission().review!).decision?.kind, 'approved');
       assert.equal(currentReviewRound(store.mission().review!).reviewerResults?.length, 1,
         'the conflict retry preserves one publication');

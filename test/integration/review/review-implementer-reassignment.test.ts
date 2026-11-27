@@ -19,11 +19,14 @@ const providerApi = mockModule<typeof import('../../../src/adapters/forgejo/forg
 const providerAuth = mockModule<typeof import('../../../src/adapters/forgejo/forgejo-auth.js')>(
   '../../../src/adapters/forgejo/forgejo-auth.js', import.meta.url);
 await installModuleMocks();
-const { openRepairFixture, seedGit } = await import('../../lib/integration-repair-fixture.js');
+const { openRepairFixture, seedGit, fixturePolicyBinding } = await import('../../lib/integration-repair-fixture.js');
 const { run: runCli } = await import('../../../src/composition/create-cli.js');
 
 test('continued review reroutes a colliding persisted reviewer after Claude reassignment (TASK-2784, px-0054.01)', async t => {
-  const fixture = await openRepairFixture({ slug: 'task-reassignment', state: 'undecided-review' });
+  // POMDP owns verification scheduling, so the fixture pins a usable policy and a passing required check;
+  // the case stays about reviewer reassignment after implementer reassignment.
+  const fixture = await openRepairFixture({ slug: 'task-reassignment', state: 'undecided-review',
+    verificationPolicy: fixturePolicyBinding(), gateCommand: 'true' });
   t.after(() => fixture.close());
   const { root, repo, worktree, slug, git } = fixture;
   const branch = `mission/${slug}`;

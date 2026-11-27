@@ -21,21 +21,16 @@ process; other overrides apply.
 
 ## Review action limit
 
-`reviewActionLimit` is the lifetime bound for autonomous review-step actions in
-one Mission. It defaults to `40`. Agent review, policy-selected integration
-tests, human-review handoff and repair starts share the same durable count, so a
-restart or artifact configuration change does not open a new window. Recording
-the limit action stops its mechanism and routes the Mission to human attention.
-A direct, action-taking operator `px review` invocation fixes an effective
-ceiling after reading the durable count. When necessary, that ceiling is raised
-just enough to leave five runnable actions plus the later non-runnable boundary
-record; a larger existing allowance is preserved. Internal restarts keep the
-same ceiling, so they cannot renew it. Autonomous review, `--dry-run`, `--status`
-and other read-only review commands receive no additional allowance, and the
-durable lifetime count is never reset.
-A valid override is a positive safe integer. An invalid override is reported
-once per checkout in the process and falls back to `40` without discarding other
-valid configuration. The review command has no per-invocation limit override.
+`reviewActionLimit` defaults to `40` per mission. Agent review, integration
+tests, human-review requests and repairs share one saved count. At the limit,
+Parallix records the attempted action and pauses for human attention.
+
+An operator who resumes review gets room for at least five actions in the
+first new round, even after recovering the stopped round. Automatic restarts
+keep the same allowance and count.
+
+Set a positive safe integer in `workflow.config.json`. Invalid values fall
+back to `40`.
 
 Sections not marked as closed below accept extra keys, matching the schema.
 An extra key is not an override: only the fields documented here have an
@@ -43,62 +38,31 @@ effect.
 
 ## Verification policy
 
-The verification policy is always active. A non-empty
-`verificationPolicy.artifact` path, relative to the checkout or absolute,
-selects its artifact. At review entry, every Mission is pinned to the artifact
-hash it entered under, and the policy encodes the round plan as well as action
-vectors. The pinned policy starts
-agent review and integration tests concurrently and records the human request
-for the same revision before either automated verdict arrives. It waits for
-both automated verdicts. When both pass, the current human verdict remains the
-last required review; when either fails, the pending human request is withdrawn
-and the current automated findings enter one joint repair through the existing
-repair owner. A human rejection enters that same bounded repair mechanism.
-Verdicts and withdrawals are revision- and round-scoped, so stale delivery,
-restart, or duplicate delivery cannot approve a newer change or repeat a
-request or repair. Landing still requires the three current passes and an
-explicit human-controlled landing command.
+`verificationPolicy.artifact` selects the policy file. Parallix validates it,
+pins its SHA-256 hash when review starts, and keeps that pin for the Mission.
+Artifacts use `schemaVersion` 2; `px config` shows the pinned identity or why the
+artifact is unusable.
 
-Operator commands still override and are recorded as overrides. Escalation,
-recovery, repair and a rebase stopped on conflicts make no policy decision. Any
-missing, invalid or mismatched artifact, contradictory or unmodelled history,
-policy error or round plan that cannot be acted on runs the fixed policy and
-records the typed reason. Every policy-selected action counts against the
-lifetime review action limit, so a check that fails forever still ends in a
-human handoff. `px status <mission>` reports the ordered policy history or its
-typed fixed-policy fallback reason.
-Its integration-tests line says `passed` only for a current durable gate run covering the current change (the newest result wins when a gate both failed and passed) and `failed` for a current failure; with no run or receipt it says `unobserved`, and evidence that no longer covers the current verification inputs says `not current`.
-Agent-review, human-review and non-empty integration-test starts append
-observational policy decisions. Observation failures never change review or
-integration-gate outcomes.
-History preserves only observations whose recorded identity and authority are
-unambiguous. Rebases, including conflict-resolved and failed-then-completed
-ones, add nothing and never reset the history, and the agent that ran a check is
-not an input; a patch changed by a rebase is left to origin CI. Other
-unmodelled work, such as a revision identity mismatch, approval revocation or
-an ambiguous repair, resets the history as `unmodelled-change`. Approval passes are
-retained only when the recorded approval coverage still covers the change, and
-landing-gate failures appear as a failed tests verdict followed by a completed
-repair when that repair addresses exactly the failed check. The pinned artifact
-can instead make a same-revision test re-run available by
-carrying a tests action vector and selecting tests again after the failed
-verdict. That re-run uses the same gate owner and spends the same bounded review
-allowance; there is no configuration parameter or flake-rate threshold that
-enables it. If the artifact lacks that action, chooses another action, or the
-policy falls back, the existing rebound repair and typed human handoff behavior
-is unchanged.
+For each revision, the policy opens one concurrent round: it records the human
+request, starts agent review and integration tests, then waits for both
+automated results. If either fails, their findings and any current human change
+request become one repair. If both pass, the round waits for the human verdict.
+Landing still requires current agent, test and human passes plus an explicit
+landing command.
 
-`px config` validates the configured artifact and displays its canonical SHA-256
-identity or a fixed-policy fallback reason. Missing, unreadable, invalid or
-hash-mismatched artifacts keep the fixed policy usable. Each loader retains its
-first successful artifact and hash, so replacing the file does not change an
-existing pin. Canonical bytes are compact UTF-8 JSON of the validated artifact
-with recursively sorted object keys and preserved array order. Policy artifacts
-use contract `schemaVersion` 2. Its `roundPlan` is the closed rule-(a) contract:
-request agent, tests and human together; await agent and tests; withdraw human
-and jointly repair current automated findings on failure; otherwise await the
-human verdict. An older schema is invalid and takes the same typed fixed-policy
-fallback path.
+Operator commands override only the action or stopped round they authorize.
+Recovery and repair do not schedule verification; after they finish, control
+returns to the policy. A missing or invalid artifact, unusable history, policy
+error or impossible plan starts no automatic work. `px status <mission>` shows
+the reason. Every policy action also spends the Mission's review action limit.
+
+History is revision-scoped. Current matching gate evidence is `passed` or
+`failed`; absent evidence is `unobserved`; stale or mismatched evidence is
+`not current`. A revision mismatch, approval revocation or ambiguous repair
+adds `unmodelled-change` and clears earlier belief. A repair response recorded
+after that reset still closes its original review, but is not replayed into the
+new policy history. A test rerun happens only when the pinned policy selects
+one; there is no flake threshold or fallback scheduler.
 
 ## Decision provider setup
 

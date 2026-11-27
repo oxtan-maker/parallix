@@ -1,10 +1,9 @@
 // TASK-2620 AC11: an approval of revision A covers A plus recognised Parallix
 // bookkeeping commits only. Real Git, so this is an integration-ci test.
-import { after, test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
@@ -12,9 +11,9 @@ import { missionApprovalCoverage } from '../../../src/application/approval-cover
 import { bookkeepingCommitMessage } from '../../../src/domain/approval-coverage.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, startReview } from '../../../src/domain/review.js';
+import { seedGit } from '../../fixtures/git-repository.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2620-bookkeeping-'));
-after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const branch = 'mission/task-2620';
 
 function git(root: string, ...args: string[]): string {
@@ -24,20 +23,22 @@ function git(root: string, ...args: string[]): string {
 }
 
 /** A mission branch with one approved commit A. */
-function approvedBranch(name: string): { root: string; approved: string } {
-  const root = path.join(tmp, name);
-  fs.mkdirSync(root);
-  git(root, 'init', '-q', '-b', 'main');
-  git(root, 'config', 'user.email', 'test@example.invalid');
-  git(root, 'config', 'user.name', 'Test');
-  git(root, 'config', 'commit.gpgsign', 'false');
+function approvedBranch(t: TestContext): { root: string; approved: string } {
+  const root = mkdtemp('approval-bookkeeping-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 1;\n');
-  git(root, 'add', '.');
-  git(root, 'commit', '-qm', 'base');
-  git(root, 'checkout', '-qb', branch);
+  seedGit(root, [
+    ['init', '-q', '-b', 'main'],
+    ['config', 'user.email', 'test@example.invalid'],
+    ['config', 'user.name', 'Test'],
+    ['config', 'commit.gpgsign', 'false'],
+    ['add', '.'],
+    ['commit', '-qm', 'base'],
+    ['checkout', '-qb', branch],
+  ]);
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2;\n');
-  git(root, 'commit', '-qam', 'mission change');
-  return { root, approved: git(root, 'rev-parse', 'HEAD') };
+  const approved = seedGit(root, [['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD']]);
+  return { root, approved };
 }
 
 function approval(revision: string) {
@@ -48,16 +49,16 @@ function approval(revision: string) {
   ), { type: 'approve', revision: changeRevision(revision), decidedAt: '2026-09-30T00:01:00Z', comment: null, source: { kind: 'local' } });
 }
 
-test('an approval of A covers A plus a recognised pre-commit-hook bookkeeping commit', () => {
-  const { root, approved } = approvedBranch('bookkeeping');
+test('an approval of A covers A plus a recognised pre-commit-hook bookkeeping commit', t => {
+  const { root, approved } = approvedBranch(t);
   // The integrate pre-commit hook reformats code: a real diff, but Parallix bookkeeping.
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted\n');
   git(root, 'commit', '-qam', bookkeepingCommitMessage('chore(task-2620): integrate pre-commit hook', 'pre-commit-hook'));
   assert.equal(missionApprovalCoverage(approval(approved), createGitChangeIdentity(root))?.kind, 'covers');
 });
 
-test('an unrecognised commit after A makes the approval stale, even after bookkeeping', () => {
-  const { root, approved } = approvedBranch('work');
+test('an unrecognised commit after A makes the approval stale, even after bookkeeping', t => {
+  const { root, approved } = approvedBranch(t);
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted\n');
   git(root, 'commit', '-qam', bookkeepingCommitMessage('chore(task-2620): integrate pre-commit hook', 'pre-commit-hook'));
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 3;\n');
@@ -65,15 +66,47 @@ test('an unrecognised commit after A makes the approval stale, even after bookke
   assert.equal(missionApprovalCoverage(approval(approved), createGitChangeIdentity(root))?.kind, 'stale');
 });
 
-test('an unknown bookkeeping kind is not whitelisted', () => {
-  const { root, approved } = approvedBranch('unknown-kind');
+test('an unknown bookkeeping kind is not whitelisted', t => {
+  const { root, approved } = approvedBranch(t);
   fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 4;\n');
   git(root, 'commit', '-qam', 'sneaky\n\nParallix-Bookkeeping: anything');
   assert.equal(missionApprovalCoverage(approval(approved), createGitChangeIdentity(root))?.kind, 'stale');
 });
 
-test('repeated change-identity reads spawn no git for immutable commit answers and track a moved branch head per read (TASK-2681)', () => {
-  const { root, approved } = approvedBranch('memo');
+for (const order of ['before', 'after'] as const) {
+  test(`tagged bookkeeping ${order} an equivalent rebase preserves approval`, t => {
+    const { root, approved } = approvedBranch(t);
+    const bookkeeping = () => {
+      fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted by hook\n');
+      git(root, 'commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook'));
+    };
+    if (order === 'before') { bookkeeping(); }
+    git(root, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(root, 'unrelated.txt'), 'advance main\n');
+    seedGit(root, [
+      ['add', 'unrelated.txt'],
+      ['commit', '-qm', 'unrelated main change'],
+      ['checkout', '-q', branch],
+      ['rebase', '-q', 'main'],
+    ]);
+    if (order === 'after') { bookkeeping(); }
+
+    fs.mkdirSync(path.join(root, 'backlog'));
+    fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: integration\n');
+    seedGit(root, [['add', 'backlog'], ['commit', '-qm', 'legacy backlog transition']]);
+
+    const identity = createGitChangeIdentity(root);
+    assert.equal(missionApprovalCoverage(approval(approved), identity)?.kind, 'covers');
+    fs.writeFileSync(path.join(root, 'unrelated.txt'), 'unreviewed patch\n');
+    git(root, 'commit', '-qam', 'unreviewed change');
+    fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // reformatted by hook\n');
+    git(root, 'commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook'));
+    assert.equal(missionApprovalCoverage(approval(approved), identity)?.kind, 'stale');
+  });
+}
+
+test('repeated change-identity reads spawn no git for immutable commit answers and track a moved branch head per read (TASK-2681)', t => {
+  const { root, approved } = approvedBranch(t);
   const calls: string[][] = [];
   const countingGit = (args: string[], options?: Record<string, unknown>) => {
     calls.push(args.slice(2));
@@ -102,4 +135,26 @@ test('repeated change-identity reads spawn no git for immutable commit answers a
   identity.beginRead();
   assert.equal(identity.branchHead(branch), moved, 'the next read sees the moved head');
   assert.notEqual(identity.changeIdentity(moved, 'main'), first, 'a different change is a different identity');
+});
+
+test('policy history can identify a change whose historical diff exceeds the default Git capture (PX-0077)', () => {
+  const revision = 'a'.repeat(40), base = 'b'.repeat(40);
+  const largeDiff = `diff --git a/large b/large\n${'x'.repeat(3 * 1024 * 1024)}`;
+  const gitWithBoundedCapture = (args: string[], options: Record<string, unknown> = {}) => {
+    const command = args[2];
+    if (command === 'rev-parse') { return { status: 0, stdout: `${revision}\n` }; }
+    if (command === 'merge-base') { return { status: 0, stdout: `${base}\n` }; }
+    if (command === 'diff') {
+      assert.ok(Number(options.maxBuffer) > Buffer.byteLength(largeDiff),
+        'the identity owner must explicitly admit the complete historical diff');
+      return { status: 0, stdout: largeDiff };
+    }
+    if (command === 'patch-id') {
+      assert.equal(options.input, `${largeDiff}\n`);
+      return { status: 0, stdout: `${'c'.repeat(40)} ${revision}\n` };
+    }
+    return assert.fail(`unexpected git command ${command}`);
+  };
+
+  assert.equal(createGitChangeIdentity('/fixture', gitWithBoundedCapture).changeIdentity(revision, 'main'), 'c'.repeat(40));
 });

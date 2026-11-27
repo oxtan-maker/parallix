@@ -2,12 +2,14 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { mockModule, installModuleMocks } from '../../../../lib/module-mock.js';
 import { runPhaseGates } from '../../../../../src/adapters/config/repository-gates.js';
 import { mkdtemp as registeredMkdtemp } from '../../../../helpers/temp-dir.js';
 import { missionExecutionContext } from '../../../../fixtures/mission-execution-context.js';
+import { pendingReview } from '../../../../fixtures/mission-builders.js';
+import { recordApprovalSuperseded } from '../../../../../src/domain/approval-coverage.js';
+import { applyReviewerCommand, changeRevision } from '../../../../../src/domain/review.js';
 
 const git = mockModule<typeof import('../../../../../src/adapters/git/git.js')>('../../../../../src/adapters/git/git.js', import.meta.url);
 const missionUtils = mockModule<typeof import('../../../../../src/adapters/filesystem/mission-utils.js')>('../../../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
@@ -18,6 +20,7 @@ const verification = mockModule<typeof import('../../../../../src/adapters/verif
 const composition = mockModule<typeof import('../../../../../src/composition/application-services.js')>('../../../../../src/composition/application-services.js', import.meta.url);
 const post = mockModule<typeof import('../../../../../src/adapters/cli/commands/integrate-post.js')>('../../../../../src/adapters/cli/commands/integrate-post.js', import.meta.url);
 const executionContext = mockModule<typeof import('../../../../../src/adapters/git/mission-execution-context.js')>('../../../../../src/adapters/git/mission-execution-context.js', import.meta.url);
+const changeIdentity = mockModule<typeof import('../../../../../src/adapters/git/change-identity.js')>('../../../../../src/adapters/git/change-identity.js', import.meta.url);
 const integrateModule = mockModule<typeof import('../../../../../src/adapters/cli/commands/integrate.js')>('../../../../../src/adapters/cli/commands/integrate.js', import.meta.url);
 await installModuleMocks();
 const integrate = integrateModule.default;
@@ -59,7 +62,7 @@ test('TASK-2578: parallel pre-integration fallback renders live start and comple
   }
 });
 
-test('TASK-2872.02: px integrate rebases but emits no gate progress when recorded tests are missing', async () => {
+async function exerciseIntegrationAdmission(scenario: 'missing-tests' | 'stale-before-rebase' | 'stale-after-rebase') {
   const root = registeredMkdtemp('task-2578-integrate-');
   const slug = 'task-2578';
   const logs: string[] = [];
@@ -126,8 +129,25 @@ test('TASK-2872.02: px integrate rebases but emits no gate progress when recorde
   mock.method(verification, 'assertVerifiedTreeProof', () => ({ ok: true as const }));
   mock.method(post, 'runPreCommitHookOrAbort', () => { preCommitRuns++; });
   let status = 'integration';
+  const approvedRevision = 'a'.repeat(40);
+  const replayedRevision = 'b'.repeat(40);
+  const approved = applyReviewerCommand(pendingReview(slug), { type: 'approve', revision: changeRevision(approvedRevision),
+    decidedAt: '2026-10-09T09:07:00+02:00', comment: null, source: { kind: 'local' } });
+  const review = scenario === 'stale-before-rebase' ? recordApprovalSuperseded(approved, {
+    supersededAt: '2026-10-09T09:08:00+02:00', supersedingRevision: replayedRevision, recordedBy: 'px rebase',
+  }) : scenario === 'stale-after-rebase' ? approved : null;
+  const coverageHeads: string[] = [];
+  mock.method(changeIdentity, 'createGitChangeIdentity', () => ({
+    beginRead: () => {},
+    branchHead: () => {
+      const revision = rebased.value ? replayedRevision : approvedRevision;
+      coverageHeads.push(revision);
+      return revision;
+    },
+    changeIdentity: (revision: string) => revision === approvedRevision ? 'approved patch' : 'different replayed patch',
+  }));
   mock.method(composition, 'createMissionApplicationServices', async () => ({
-    store: { _repoId: 'default', load: async () => ({ kind: 'found' as const, mission: { status, review: null }, version: 1 }) },
+    store: { _repoId: 'default', load: async () => ({ kind: 'found' as const, mission: { status, review }, version: 1 }) },
     integration: { decideIntegration: async () => { status = 'done'; return { durableEvidence: [],  status: 'completed' as const, value: { mission: { status }, version: 2 } }; } },
     lifecycle: { transition: async () => ({ durableEvidence: [],  status: 'completed' as const, value: { to: 'review', version: 2 } }) },
     nel: { recordNel: async () => ({}) },
@@ -143,6 +163,18 @@ test('TASK-2872.02: px integrate rebases but emits no gate progress when recorde
   try {
     await integrate([slug], { missionServicesFn: composition.createMissionApplicationServices });
     const rendered = logs.join('\n');
+    if (scenario !== 'missing-tests') {
+      assert.match(rendered, /Approval from round 1.*Run px review task-2578/);
+      assert.equal(preCommitRuns, 0, 'stale approval must stop before the hook writes a commit');
+      if (scenario === 'stale-after-rebase') {
+        assert.equal(rebased.value, true, 'the approved candidate must reach rebase');
+        assert.deepEqual(coverageHeads, [approvedRevision, replayedRevision], 'coverage is read on both sides of rebase');
+      } else {
+        assert.equal(rebased.value, false, 'a known stale approval must stop before rebase');
+      }
+      assert.equal(status, 'integration', 'stale approval must stop before landing');
+      return;
+    }
     assert.ok(rebased.value, `px integrate rebases before reading recorded tests:\n${rendered}`);
     assert.equal(preCommitRuns, 1, 'px integrate retains the pre-commit boundary before readiness');
     for (const key of ['rebase-visible', 'pre-commit-visible']) {
@@ -155,4 +187,13 @@ test('TASK-2872.02: px integrate rebases but emits no gate progress when recorde
     mock.reset();
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
+}
+
+test('TASK-2872.02: px integrate rebases but emits no gate progress when recorded tests are missing',
+  () => exerciseIntegrationAdmission('missing-tests'));
+
+test('PX-0077: px integrate refuses stale approval before rebase and the pre-commit hook',
+  () => exerciseIntegrationAdmission('stale-before-rebase'));
+
+test('PX-0077: px integrate stops before the pre-commit hook when a rebase makes approval stale',
+  () => exerciseIntegrationAdmission('stale-after-rebase'));

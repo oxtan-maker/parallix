@@ -269,7 +269,7 @@ export async function continueReviewInvalidatesBlocker(
 
 /** Failures block the review; warnings only annotate it. */
 
-function operatorFromGit(executionContext: LiveMissionExecutionContext, runFn: typeof run | undefined): string {
+export function operatorFromGit(executionContext: LiveMissionExecutionContext, runFn: typeof run | undefined): string {
   const worktree = executionContext.missionWorktree;
   try {
     const gitUser = (runFn ?? run)('git', ['-C', worktree, 'config', 'user.name']);

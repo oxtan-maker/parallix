@@ -433,6 +433,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     fs.mkdirSync(path.join(repoRoot, ...dir), { recursive: true });
   }
   fs.mkdirSync(path.join(repoRoot, 'config'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'config', 'verification-policy'), { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(stateHome, { recursive: true });
 
@@ -507,6 +508,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
 
   fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({
     product: { name: 'real-agent-smoke', targetUser: 'tests' },
+    verificationPolicy: { artifact: 'config/verification-policy/time-policy.json' },
     adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
       agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom, models: model ? { [agent]: model } : {}, runners: agent === 'custom' ? { custom: runner } : {} },
@@ -517,6 +519,10 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
       review: { provider: 'none', tmpDir: '.workflow/review-artifacts' }
     }
   }, null, 2));
+  fs.copyFileSync(
+    path.resolve('config/verification-policy/time-policy.json'),
+    path.join(repoRoot, 'config', 'verification-policy', 'time-policy.json'),
+  );
 
   fs.writeFileSync(path.join(repoRoot, 'config', 'state-map.json'), JSON.stringify({
     ready: 'refined',

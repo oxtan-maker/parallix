@@ -21,7 +21,7 @@ import type { SessionLaunchPolicy } from '../../domain/session.js';
 import type { AgentLaunchResult } from './agent-launch-result.js';
 import type { ReviewOperatorResumeAssessment } from '../review-recovery.js';
 import type { LiveMissionExecutionContext } from './mission-execution-context.js';
-import type { PolicyActionPort, PolicyTestsOutcome, ReviewStartFacts } from './verification-policy.js';
+import type { PolicyActionPort, ReviewStartFacts } from './verification-policy.js';
 import type { ReviewActionHistoryPort } from './review-action-history.js';
 export type { ReviewStartFacts } from './verification-policy.js';
 
@@ -49,6 +49,8 @@ export interface StartReviewRound {
   readonly executionContext: LiveMissionExecutionContext;
   /** Existing workflow-admission fact: true only for a direct operator invocation. */
   readonly operatorInvocation?: boolean;
+  /** Operator identity attributed to a direct review request. */
+  readonly operatorActor?: string;
 }
 
 /** Entry facts and effects `ReviewRoundUseCase` needs before the loop runs. */
@@ -262,15 +264,17 @@ export interface HumanReviewFeedback {
  * consumes it before choosing a reviewer or implementer action.
  */
 export interface HumanFeedbackPort {
-  reconcile(_state: ReviewLoopState): Promise<HumanReviewFeedback | null>;
+  /** With a revision, require a provider read and return feedback for that exact revision. */
+  reconcile(_state: ReviewLoopState, _revision?: string): Promise<HumanReviewFeedback | null>;
   /** Consume only after the authoritative request-changes decision and lane transition succeed. */
   acknowledge(_state: ReviewLoopState, _feedback: HumanReviewFeedback): Promise<void>;
 }
 
 /**
  * Stands down the effective approval of a round when a human's current change
- * request on the provider supersedes it.  The provider author is the operator
- * of record; a failed revocation leaves the correction unconsumed.
+ * request on the provider supersedes it or a direct operator review requests a
+ * fresh round. The responsible human is the operator of record; a failed
+ * revocation leaves the correction unconsumed.
  */
 export interface ApprovalRevocationPort {
   revoke(_request: { readonly round: number; readonly operator: string; readonly reason: string }): Promise<{ readonly ok: true } | { readonly ok: false; readonly diagnostic: string }>;
@@ -437,7 +441,7 @@ export interface ReviewLoopPorts {
   readonly reviewPreparation: ReviewReviewPreparationPort | null;
   readonly provider: ReviewProviderPort | null;
   readonly humanFeedback: HumanFeedbackPort;
-  /** Null when no mission authority is bound; the loop then stops with `px revoke-review` guidance. */
+  /** Null when no mission authority is bound; a direct review then stops and remains retryable. */
   readonly approvalRevocation?: ApprovalRevocationPort | null;
   readonly routing: ReviewerRoutingPort;
   readonly agents: ReviewAgentPort;
@@ -445,14 +449,8 @@ export interface ReviewLoopPorts {
   readonly preReview: PreReviewPort;
   /** Absent only when policy services cannot be composed. */
   readonly reviewStarts?: ReviewStartObservationPort;
-  /** Active policy choices; unusable evaluation leaves the fixed policy in charge. */
+  /** Active policy choices; unusable evaluation starts no automatic work. */
   readonly policyActions?: PolicyActionPort;
-  /**
-   * The integration tests action for the fixed sequence, absent when no mission services can run
-   * it. The tests-action owner decides from its own evidence facts whether a run is still needed,
-   * so review and active can record integration tests without a policy pilot (TASK-2872.02 SC2).
-   */
-  readonly fixedTestsAction?: { runTests(): Promise<PolicyTestsOutcome> };
   /** Durable lifetime counter, independent of verification-policy evaluation. */
   readonly actionHistory: ReviewActionHistoryPort;
   readonly output: ReviewLoopOutput;
@@ -469,8 +467,12 @@ export interface ReviewLoopRequest {
   readonly reviewer?: string;
   readonly focus?: string;
   readonly actionLimit?: number;
-  /** Internal invocation state carried through review-loop restarts. */
   readonly effectiveActionLimit?: number;
+  /** The round an explicit operator command owns, or null once its retained-check recovery is complete. */
+  readonly operatorOverrideRound?: number | null;
+  /** The stopped round whose recovery actions must not consume the fresh-round reserve. */
+  readonly operatorAllowanceRecoveryRound?: number;
+  readonly operatorAllowanceReserved?: boolean;
   readonly reboundsPerRound?: number;
   readonly dryRun?: boolean;
   readonly reset?: boolean;
@@ -480,6 +482,8 @@ export interface ReviewLoopRequest {
   readonly verbose?: boolean;
   /** Existing workflow-admission fact: true only for a direct operator invocation. */
   readonly operatorInvocation?: boolean;
+  /** Operator identity attributed to a direct review request. */
+  readonly operatorActor?: string;
 }
 
 /** Retained diagnostics and exact execution for an unfinished gate repair. */

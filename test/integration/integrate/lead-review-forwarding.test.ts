@@ -3,10 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../../src/adapters/agents/agents.js';
 import { run } from '../../../src/composition/create-cli.js';
-import { openRepairFixture } from '../../lib/integration-repair-fixture.js';
+import { openRepairFixture, fixturePolicyBinding } from '../../lib/integration-repair-fixture.js';
 
 test('task-2620 AC1: px lead forwards an undecided review round to review and records no approval', async (t) => {
-  const fixture = await openRepairFixture({ slug: 'task-9620', state: 'undecided-review' });
+  // POMDP owns verification scheduling, so the fixture pins a usable policy and a passing required check;
+  // the case stays about lead forwarding never deciding the round itself.
+  const fixture = await openRepairFixture({ slug: 'task-9620', state: 'undecided-review', verificationPolicy: fixturePolicyBinding(), gateCommand: 'true' });
   t.after(() => fixture.close());
   const atReviewerLaunch: Array<{ approved: boolean; status: string }> = [];
   setCommandPathProbe(() => '/fixture-agent');

@@ -232,7 +232,7 @@ test('a complete green policy tests receipt survives agent and human approval an
         baseWorktree: repo.root, missionWorktree: repo.root, reviewState: { implementer: 'custom' } }),
       runIntegrationRebase: async () => {},
       runRequiredLocalGates: request => createIntegrationGateStep(ports).runRequiredLocalGates(request),
-    }).runTestsAction({ slug: SLUG, policySelection: 'tests', missionServicesFn: async () => services,
+    }).runTestsAction({ slug: SLUG, missionServicesFn: async () => services,
       executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' },
       seams: {
         routeIntegrationGateFailureFn: async () => { throw new Error('green tests must not enter repair'); },

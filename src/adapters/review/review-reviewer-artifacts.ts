@@ -10,18 +10,20 @@ import { readReviewState, writeReviewState } from './review-state.js';
 import type { MissionStore } from '../../application/domain-ports.js';
 import { type ReviewFinding } from '../../domain/review.js';
 import { createEvent, consumeHumanNotes, CreateEventParams, CreateEventOptions, CreateEventResult } from './review-events.js';
-import { parseReviewFindings, recordRequestedChanges, recordApproval, approvalLegalDiagnostic, type ReviewRoundResult } from './review-round.js';
+import { parseReviewFindings, recordRequestedChanges, recordApproval } from './review-round.js';
+import { approvalLegalDiagnostic } from './review-approval-legality.js';
 import { incompleteReviewerArtifacts, invalidReviewerProcessResult } from './reviewer-artifact-admission.js';
-import { reviewerResultAttribution, type ReviewerProcessResult } from './reviewer-result-attribution.js';
+import type { ReviewerProcessResult } from './reviewer-result-attribution.js';
 import type { MissionLifecycleService } from '../../application/mission-lifecycle-service.js';
 import { reviewArtifactPath, staleReviewWrite, renderFindings, resolveArtifactRead, resolveArtifactDir, readArtifactFile, deleteArtifactFile, normalizeReviewVerdict, headRevision, type ReviewStateReader } from './review-artifact-files.js';
 import { postWorkflowComment, postWorkflowReview } from './review-workflow-posting.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
-import type { ReviewEventDraft, ReviewPublicationState } from './review-publication.js';
+import type { ReviewPublicationState } from './review-publication.js';
 import { persistReviewerPublicationEvents, publicationContextError, reviewerPublicationEventDrafts } from './review-artifact-publication.js';
+import { recordReviewerArtifactDecision } from './review-verdict-recording.js';
 
-type ReviewerArtifactOptions = {
+export type ReviewerArtifactOptions = {
   executionContext: LiveMissionExecutionContext;
   log?: (_msg: string) => void;
   error?: (_msg: string) => void;
@@ -377,66 +379,6 @@ function reviewerVerdictFrom(verdictRaw: string | null, outcomeMessage: string |
   return match ? normalizeReviewVerdict(match[1]) : verdict;
 }
 
-/**
- * Record the decision itself, not just its prose. Without it the round keeps
- * `decision: null`, the Mission never leaves `review` through `request-changes`,
- * and the next review preparation cannot open round N+1.
- */
-async function recordReviewerChangeRequest(slug: string, reviewer: string, findings: readonly ReviewFinding[], outcomeMessage: string, publicationEvents: readonly ReviewEventDraft[] | undefined, options: ReviewerArtifactOptions, log: (_msg: string) => void, error: (_msg: string) => void) {
-  const recordRequestedChangesFn = options.recordRequestedChangesFn || recordRequestedChanges;
-  const write = () => recordRequestedChangesFn(slug, {
-    findings,
-    comment: outcomeMessage,
-    decidedAt: new Date().toISOString(),
-    revision: options.revision,
-    ...(options.output?.authority === 'operator' ? { source: { kind: 'operator' as const, author: reviewer } } : {}),
-    ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
-    ...(options.output?.authority === 'operator' ? {} : { result: reviewerResultAttribution(reviewer, options.processResult) }),
-    publicationEvents,
-  }, { missionStore: options.missionStore, lifecycleService: options.lifecycleService });
-  const decision = await recordConcurrentReviewerDecision(write, options.expectedVersion === undefined);
-  if (decision.outcome === 'failed') {
-    error(fmt.status('FAIL', `Could not record the reviewer decision for ${slug}: ${decision.diagnostic}`));
-    return { failureReason: failureReason('infrastructure', 'review-preparation'), consumed: true as const, ok: false as const, diagnostic: `Reviewer decision persist failed: ${decision.diagnostic}` };
-  }
-  if (decision.outcome === 'unchanged') {
-    log(fmt.status('INFO', `Reviewer decision for ${slug} already recorded (${decision.reason}).`));
-  }
-  return null;
-}
-
-async function recordReviewerApproval(slug: string, reviewer: string, outcomeMessage: string, options: ReviewerArtifactOptions, log: (_msg: string) => void, error: (_msg: string) => void) {
-  const recordApprovalFn = options.recordApprovalFn || recordApproval;
-  const write = () => recordApprovalFn(slug, {
-    comment: outcomeMessage,
-    decidedAt: new Date().toISOString(),
-    revision: options.revision,
-    source: options.providerEnabled ? { kind: 'provider', provider: 'forgejo' } : { kind: 'local' },
-    ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
-    ...(options.output?.authority === 'operator' ? {} : { result: reviewerResultAttribution(reviewer, options.processResult) }),
-  }, { missionStore: options.missionStore, lifecycleService: options.lifecycleService });
-  const decision = await recordConcurrentReviewerDecision(write, options.expectedVersion === undefined);
-  if (decision.outcome === 'failed') {
-    error(fmt.status('FAIL', `Could not record the approve decision for ${slug}: ${decision.diagnostic}`));
-    return { failureReason: failureReason('infrastructure', 'review-preparation'), consumed: true as const, ok: false as const, diagnostic: `Reviewer decision persist failed: ${decision.diagnostic}` };
-  }
-  if (decision.outcome === 'unchanged') {
-    log(fmt.status('INFO', `Reviewer decision for ${slug} already recorded (${decision.reason}).`));
-  }
-  return null;
-}
-
-/** Concurrent child verdicts retry only an unpinned compare-and-swap conflict. */
-async function recordConcurrentReviewerDecision(write: () => Promise<ReviewRoundResult>, automaticVersion: boolean): Promise<ReviewRoundResult> {
-  const maxAttempts = automaticVersion ? 3 : 1;
-  let result: ReviewRoundResult = { outcome: 'failed', diagnostic: 'Reviewer decision was not attempted' };
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    result = await write();
-    if (result.outcome !== 'failed' || result.kind !== 'stale-write') { return result; }
-  }
-  return result;
-}
-
 /** The loop-control review state a consumed verdict maps to. */
 export function reviewerConsumeOutcome(verdict: string, findings: readonly ReviewFinding[], reviewer: string, providerEnabled: boolean, verbose: boolean, log: (_msg: string) => void) {
   const reviewFindings = findings.map(({ id, summary }) => ({ id, summary }));
@@ -453,17 +395,6 @@ export function reviewerConsumeOutcome(verdict: string, findings: readonly Revie
   return { consumed: true, ok: true, reviewState: null };
 }
 
-async function recordReviewerArtifactDecision(slug: string, reviewer: string, reviewVerdict: string, typedFindings: readonly ReviewFinding[], reviewOutcome: string, publicationEvents: readonly ReviewEventDraft[] | undefined, options: ReviewerArtifactOptions, log: (message: string) => void, error: (message: string) => void) {
-  if (reviewVerdict === 'request-changes') {
-    const recorded = await recordReviewerChangeRequest(slug, reviewer, typedFindings, reviewOutcome, publicationEvents, options, log, error);
-    if (recorded) { return recorded; }
-  } else if (reviewVerdict === 'approve' && options.missionStore) {
-    const recorded = await recordReviewerApproval(slug, reviewer, reviewOutcome, options, log, error);
-    if (recorded) { return recorded; }
-  }
-
-  return null;
-}
 
 async function reviewerArtifactRound(slug: string, worktree: string, options: ReviewerArtifactOptions) {
   const readReviewStateFn = options.readReviewStateFn || readReviewState;

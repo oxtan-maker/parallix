@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createMissionApplicationServices } from '../../src/composition/application-services.js';
+import { MissionAuthoringService } from '../../src/application/mission-authoring-service.js';
 import { missionId } from '../../src/domain/mission.js';
 import { currentReviewRound } from '../../src/domain/review.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
@@ -20,23 +21,29 @@ function write(file: string, body: string): void {
 }
 
 async function recordContract(slug: string, root: string): Promise<void> {
-  const missionServices = await services(root);
-  const request = async (capability: 'mission:context' | 'checkpoint:record') => {
-    const loaded = await missionServices.store.load(missionId(slug));
-    if (loaded.kind !== 'found') { throw new Error(`fake agent could not read ${slug}`); }
-    return { operationId: `fake-${slug}`, missionId: missionId(slug), expectedVersion: loaded.version, capabilities: new Set([capability]) };
-  };
-  await missionServices.brief.update({ ...await request('mission:context'), patch: { goal: 'Exercise the real lifecycle with deterministic fake agent output', why: 'Protect the workflow surface from regression drift' } });
-  await missionServices.brief.update({ ...await request('mission:context'), patch: { scope: 'Run draft, active, review and integrate through the real CLI', outOfScope: ['Real model execution'] } });
-  await missionServices.brief.setGates({ ...await request('mission:context'), gates: ['node -e ""'] });
-  await missionServices.brief.setSuccessCriteria({ ...await request('mission:context'), criteria: ['The lifecycle reaches integration through the real CLI'] });
-  await missionServices.checkpoints.plan({ ...await request('mission:context'), name: 'CP-1', description: 'Execute the fake deliverable' });
-  await missionServices.checkpoints.plan({ ...await request('mission:context'), name: 'CP-2', description: 'Ready the mission for review' });
-  await missionServices.brief.setPredictedNelBucket({ ...await request('mission:context'), bucket: 'Small' });
-  // Adhoc intake starts as unknown; the drafting agent must classify this
-  // workflow probe before refinement (TASK-2731), just as a real agent does.
-  const classification = await missionServices.brief.setClassification({ ...await request('mission:context'), classification: 'ai_sdlc' });
-  if (classification.status !== 'completed') { throw new Error(`fake classification failed: ${classification.error?.message}`); }
+  const { store } = await services(root);
+  const id = missionId(slug);
+  const loaded = await store.load(id);
+  if (loaded.kind !== 'found') { throw new Error(`fake agent could not read ${slug}`); }
+  const result = await new MissionAuthoringService(store).author({
+    operationId: `fake-${slug}`, missionId: id, expectedVersion: loaded.version,
+    capabilities: new Set(['mission:context']),
+    brief: {
+      goal: 'Exercise the real lifecycle with deterministic fake agent output',
+      why: 'Protect the workflow surface from regression drift',
+      scope: 'Run draft, active, review and integrate through the real CLI',
+      outOfScope: ['Real model execution'],
+    },
+    gates: ['true'],
+    criteria: ['The lifecycle reaches integration through the real CLI'],
+    checkpoints: [
+      { name: 'CP-1', description: 'Execute the fake deliverable' },
+      { name: 'CP-2', description: 'Ready the mission for review' },
+    ],
+    predictedNelBucket: 'Small',
+    classification: 'ai_sdlc',
+  });
+  if (result.status !== 'completed') { throw new Error(`fake contract failed: ${result.error?.message}`); }
 }
 
 async function recordReviewerApproval(slug: string, reviewer: string, root: string): Promise<void> {

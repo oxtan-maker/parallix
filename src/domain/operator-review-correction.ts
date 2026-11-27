@@ -11,10 +11,10 @@ export function applyOperatorCorrection(review: Review, input: {
   }
   validateRequestChanges(input.findings);
   const status = reviewStatus(review);
-  if (status === 'awaiting-review') {
-    return applyReviewerCommand(review, { type: 'request-changes', ...input });
-  }
   const current = currentReviewRound(review);
+  if (status === 'awaiting-review') {
+    return applyReviewerCommand(review, { type: 'request-changes', ...input, revision: current.subject.revision });
+  }
   if (status !== 'awaiting-implementation' || review.intervention || current.decision?.kind !== 'changes-requested') {
     throw new Error(`Operator correction cannot be recorded while review is ${status}; open the next review round first`);
   }

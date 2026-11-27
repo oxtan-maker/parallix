@@ -25,12 +25,12 @@ export const reviewerOutputRenderers = {
     return;
   }),
   'approved-round-revoked': reviewEventRenderer('approved-round-revoked', (event, output) => {
-    output.log(fmt.status('INFO', `${event.operator} requested changes on ${event.slug}; round ${event.round} approval revoked on their authority. Continuing with their correction.`));
+    output.log(fmt.status('INFO', `${event.operator} stood down the approval for ${event.slug} round ${event.round}; continuing in the fresh review round.`));
     return;
   }),
   'approved-round-correction': reviewEventRenderer('approved-round-correction', (event, output) => {
     if (event.diagnostic) { output.log(fmt.status('INFO', `Approval revocation failed: ${event.diagnostic}`)); }
-    output.log(fmt.status('INFO', `A human requested changes on ${event.slug} while its round ${event.round} approval is still effective. Run: px revoke-review --slug ${event.slug} --decision ${event.round} --reason <text> --operator <name>, then px review ${event.slug}.`));
+    output.log(fmt.status('INFO', `The human change request for ${event.slug} is still pending. After addressing the reported cause, retry px review ${event.slug}.`));
     return;
   }),
   'action-limit-reached': reviewEventRenderer('action-limit-reached', (event, output) => {

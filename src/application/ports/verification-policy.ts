@@ -3,7 +3,8 @@ import type { RepositoryId } from '../../domain/repository.js';
 import type { ChangeIdentityPort } from '../approval-coverage.js';
 import type { BeliefFailureKind } from '../verification-policy/belief.js';
 import type { PolicyHistory } from '../verification-policy/history-adapter.js';
-import type { PerAction, PolicyAction, PolicyArtifact, PolicyRejection } from '../verification-policy/policy-artifact.js';
+import type { IntegrationGateRoute } from './integrate-workflow.js';
+import type { PerAction, PolicyAction, PolicyActionName, PolicyArtifact, PolicyRejection } from '../verification-policy/policy-artifact.js';
 
 export interface VerificationPolicyConfiguration {
   readonly artifact?: string;
@@ -61,7 +62,7 @@ export interface ReviewStartDecision {
   readonly repositoryId: RepositoryId;
   readonly changeIdentity: string | null;
   readonly artifactSha256: string | null;
-  readonly recommendedAction: PolicyAction | null;
+  readonly recommendedAction: PolicyActionName | null;
   readonly predictedPassProbability: PerAction<number | null>;
   readonly actualAction: PolicyAction;
   readonly operatorOverride: boolean;
@@ -215,22 +216,24 @@ export type PolicyTestsOutcome =
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
     /** True only when the post-failure policy selection chose tests again before rebound began. */
     readonly retryWithoutRepair?: boolean;
+    /** The gate owner already attempted the repair when this route is present. */
+    readonly repairRoute?: IntegrationGateRoute | null;
     /** Pinned failed-run identity included in the one joined repair prompt. */
     readonly repairBrief?: string }
   | { readonly kind: 'human-handoff'; readonly reason: string; readonly detail: string };
 
-/** The policy choice: an action to run, or null with the typed reason the fixed policy stays in charge (absent when none applies). */
+/** The policy choice: the sole scheduling decision, or null with the typed reason no work may start. */
 export interface PolicySelection {
-  readonly action: PolicyAction | null;
+  readonly action: PolicyActionName | null;
   readonly failure: ReviewStartFailure | null;
 }
 
 /** Policy choices the loop acts on between rounds. */
 export interface PolicyActionPort {
-  /** The policy's next unfinished check for the current change; null leaves the fixed policy in charge. */
+  /** The policy's next action for the current change; null starts no work. */
   select(_facts: { readonly missionId: MissionId; readonly revision: string;
   }): Promise<PolicySelection>;
-  /** Static concurrent delivery tree carried by the pinned artifact; null keeps the serial fixed workflow. */
+  /** Static concurrent delivery tree carried by the pinned artifact; null starts no round. */
   selectRound?(_facts: { readonly missionId: MissionId; readonly revision: string }): Promise<{
     readonly plan: import('../verification-policy/policy-artifact.js').PolicyRoundPlan | null;
     readonly failure: ReviewStartFailure | null;

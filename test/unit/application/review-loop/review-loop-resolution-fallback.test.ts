@@ -27,7 +27,7 @@ test('TASK-1048: review loop adopts an implementer launcher fallback for the pol
     },
     artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true,
       reviewState: ++reviews === 1 ? 'REQUEST_CHANGES' : 'APPROVED' }) },
-    preReview: { head: () => null },
+    preReview: { head: () => 'observable-head' },
     output: { error: message => { throw new Error(message); }, exit: code => { throw new Error(`exit(${code})`); } },
   });
 

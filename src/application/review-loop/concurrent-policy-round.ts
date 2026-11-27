@@ -1,12 +1,17 @@
 import { missionId } from '../../domain/mission.js';
 import { currentReviewRound } from '../../domain/review.js';
 import type { PolicyTestsOutcome } from '../ports/verification-policy.js';
+import type { PolicyRoundPlan } from '../verification-policy/policy-artifact.js';
 import { observeHumanReviewStart } from './review-start-observation.js';
-import type { LoopContext, ReviewRound } from './round.js';
+import { durableRoundMoved, type LoopContext, type ReviewRound } from './round.js';
 import { effectiveReviewActionLimit, ReviewActionLimitReached, startReviewAction } from './action-limit.js';
 
 export type ConcurrentAgentVerdict = 'passed' | 'failed' | 'stopped';
-export type ConcurrentRoundSettlement = 'continue' | 'joint-repair' | 'repair-routed' | 'stop' | null;
+/**
+ * `joined` hands the settled round to the policy scheduler, `red-join` returns a failed join to it,
+ * `repair-routed` means a repair owner already opened the next durable round, `stop` ends the entry.
+ */
+export type ConcurrentRoundSettlement = 'joined' | 'red-join' | 'repair-routed' | 'human-correction' | 'stop' | null;
 
 function handoffReason(outcome: Extract<PolicyTestsOutcome, { kind: 'human-handoff' }>): string {
   return `CONCURRENT_TESTS_${outcome.reason.toUpperCase().replaceAll('-', '_')}`;
@@ -24,21 +29,30 @@ async function joinedAgentFindings(context: LoopContext, round: ReviewRound): Pr
   return findings.map(finding => `${finding.id}: ${finding.summary}`).join('; ');
 }
 
+async function reconcileConcurrentHumanFeedback(context: LoopContext, round: ReviewRound, revision: string): Promise<void> {
+  if (round.concurrentHumanCorrection) { return; }
+  try {
+    const feedback = await context.ports.humanFeedback.reconcile(context.state, revision);
+    if (feedback?.state === 'current' && feedback.disposition === 'REQUEST_CHANGES') {
+      round.concurrentHumanCorrection = feedback;
+    }
+    round.concurrentHumanFeedbackError = undefined;
+  } catch (error) {
+    round.concurrentHumanFeedbackError = error instanceof Error ? error.message : String(error);
+  }
+}
+
 /**
  * Start TASK-2866.03 rule (a) after rebase and declared-gate setup fixed the reviewable revision.
  * The human request is durable before either automated mechanism starts. Tests may record a red
  * verdict immediately, but their repair owner waits until the agent verdict joins it.
  */
-export async function startConcurrentPolicyRound(context: LoopContext, round: ReviewRound): Promise<boolean> {
+export async function startConcurrentPolicyRound(context: LoopContext, round: ReviewRound, plan: PolicyRoundPlan): Promise<boolean> {
   const actions = context.ports.policyActions;
   const revision = round.verifiedRevision;
-  if (context.dryRun || context.operatorInvocation || context.policyDisabled || !revision
-    || !actions?.selectRound || !actions.runConcurrentTests || !actions.withdrawHuman) {
+  if (!revision || !actions?.runConcurrentTests || !actions.withdrawHuman) {
     return false;
   }
-  const selected = await actions.selectRound({ missionId: missionId(context.slug), revision });
-  context.selectionFailure ??= selected.failure;
-  if (!selected.plan) { return false; }
 
   if (!await observeHumanReviewStart(context, round)) {
     throw new ReviewActionLimitReached(effectiveReviewActionLimit(context));
@@ -50,6 +64,8 @@ export async function startConcurrentPolicyRound(context: LoopContext, round: Re
   const agentVerdict = new Promise<ConcurrentAgentVerdict>(resolve => { settleAgent = resolve; });
   let withdrawal: Promise<boolean> | null = null;
   const withdraw = () => withdrawal ??= (async () => {
+    if (round.concurrentHumanCorrection) { return true; }
+    if (round.concurrentHumanFeedbackError) { return false; }
     try {
       await actions.withdrawHuman!({ missionId: missionId(context.slug), revision, round: round.attempt });
       context.ports.output.log(`Withdrew the pending human review request for ${context.slug} after an automated failure.`);
@@ -63,8 +79,18 @@ export async function startConcurrentPolicyRound(context: LoopContext, round: Re
     if (!await withdraw()) { throw new Error('Concurrent human review withdrawal could not be fenced.'); }
   },
     async testedRevision => testedRevision === revision,
-    async testedRevision => testedRevision === revision && await agentVerdict !== 'passed', revision);
-  round.concurrentVerification = { plan: selected.plan, revision, tests, settleAgent, withdraw };
+    async testedRevision => {
+      if (testedRevision !== revision) { return false; }
+      await agentVerdict;
+      const selected = await actions.select({ missionId: missionId(context.slug), revision });
+      context.selectionFailure ??= selected.failure;
+      await reconcileConcurrentHumanFeedback(context, round, revision);
+      // Preserve a submitted request for the shared repair. An unreadable provider
+      // also keeps the gate owner from withdrawing the request or starting work.
+      if (round.concurrentHumanCorrection || round.concurrentHumanFeedbackError) { return true; }
+      return selected.action === 'tests' || (selected.action?.startsWith('repair-') ?? false);
+    }, revision);
+  round.concurrentVerification = { plan, revision, tests, settleAgent, withdraw };
   context.ports.output.log(`Started agent review, integration tests, and the human review request together for ${revision}.`);
   return true;
 }
@@ -81,32 +107,35 @@ async function stopForUnsettledTests(context: LoopContext, round: ReviewRound,
   return 'stop';
 }
 
-async function settleFailedTests(context: LoopContext, round: ReviewRound,
-  tests: Extract<PolicyTestsOutcome, { kind: 'completed' }>,
-  agent: ConcurrentAgentVerdict): Promise<ConcurrentRoundSettlement> {
-  const concurrent = round.concurrentVerification!;
-  if (!tests.retryWithoutRepair || agent === 'passed') {
-    // The existing gate-only owner performed the sole repair when the agent passed.
-    return 'repair-routed';
-  }
-  if (!await concurrent.withdraw()) {
+async function settleAutomatedJoin(context: LoopContext, round: ReviewRound,
+  tests: Extract<PolicyTestsOutcome, { kind: 'completed' }>, agent: ConcurrentAgentVerdict): Promise<ConcurrentRoundSettlement> {
+  if ((tests.verdict === 'failed' || agent !== 'passed') && !await round.concurrentVerification!.withdraw()) {
     await context.escalateToHumanReview('CONCURRENT_HUMAN_WITHDRAWAL_FAILED');
     return 'stop';
   }
   if (agent === 'stopped') { return 'stop'; }
-  const reviewFindings = await joinedAgentFindings(context, round);
-  round.jointRepair = `${tests.repairBrief ?? `Integration tests failed on pinned revision ${concurrent.revision}.`}`
-    + (reviewFindings ? ` Joint agent findings: ${reviewFindings}` : '');
-  return 'joint-repair';
+  if (tests.verdict === 'failed' && !tests.retryWithoutRepair) { return 'red-join'; }
+  if (tests.verdict === 'failed') { await describeJointRepair(context, round, tests, agent); }
+  return 'joined';
 }
 
-async function settlePassingTests(context: LoopContext, round: ReviewRound,
-  agent: ConcurrentAgentVerdict): Promise<ConcurrentRoundSettlement> {
-  if (agent !== 'passed' && !await round.concurrentVerification!.withdraw()) {
-    await context.escalateToHumanReview('CONCURRENT_HUMAN_WITHDRAWAL_FAILED');
-    return 'stop';
+async function describeJointRepair(context: LoopContext, round: ReviewRound,
+  tests: Extract<PolicyTestsOutcome, { kind: 'completed' }>, agent: ConcurrentAgentVerdict): Promise<void> {
+  const findings = agent === 'failed' ? await joinedAgentFindings(context, round) : '';
+  round.jointRepair = (tests.repairBrief ?? `Integration tests failed on pinned revision ${round.concurrentVerification!.revision}.`)
+    + (findings ? ` Joint agent findings: ${findings}` : '');
+}
+
+async function settleGateOwnedRepair(context: LoopContext, round: ReviewRound,
+  tests: PolicyTestsOutcome): Promise<ConcurrentRoundSettlement> {
+  if (tests.kind !== 'completed' || tests.verdict !== 'failed' || tests.retryWithoutRepair) { return null; }
+  if (tests.repairRoute?.route === 'exhausted') {
+    return await stopForUnsettledTests(context, round, {
+      kind: 'human-handoff', reason: 'repair-exhausted',
+      detail: tests.repairRoute.diagnostic ?? 'The integration gate repair budget is exhausted.',
+    });
   }
-  return agent === 'stopped' ? 'stop' : 'continue';
+  return await durableRoundMoved(context) ? 'repair-routed' : null;
 }
 
 /** Join both automated verdicts, then either preserve the human request or enter one existing repair route. */
@@ -123,17 +152,27 @@ export async function settleConcurrentPolicyRound(context: LoopContext, round: R
     await context.escalateToHumanReview('CONCURRENT_TESTS_INTERRUPTED');
     return 'stop';
   }
+  const repair = await settleGateOwnedRepair(context, round, tests);
+  if (repair) { return repair; }
   if (context.ports.preReview.head() !== concurrent.revision) {
     await concurrent.withdraw();
     await context.escalateToHumanReview('CONCURRENT_REVIEW_REVISION_DRIFT');
     return 'stop';
   }
+  await reconcileConcurrentHumanFeedback(context, round, concurrent.revision);
+  if (round.concurrentHumanFeedbackError) {
+    context.ports.output.error(round.concurrentHumanFeedbackError);
+    await context.escalateToHumanReview('CONCURRENT_HUMAN_REVIEW_UNAVAILABLE');
+    return 'stop';
+  }
+  if (round.concurrentHumanCorrection) {
+    if (tests.kind === 'completed' && tests.verdict === 'failed') { await describeJointRepair(context, round, tests, agent); }
+    return 'human-correction';
+  }
   if (tests.kind !== 'completed' || tests.verdict === 'cancelled') {
     return await stopForUnsettledTests(context, round, tests);
   }
-  return tests.verdict === 'failed'
-    ? await settleFailedTests(context, round, tests, agent)
-    : await settlePassingTests(context, round, agent);
+  return await settleAutomatedJoin(context, round, tests, agent);
 }
 
 /** A reviewer infrastructure throw must release, drain and fence every concurrent child before propagating. */

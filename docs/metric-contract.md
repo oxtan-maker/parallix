@@ -150,8 +150,8 @@ invented finish time or CPU value.
 
 The configured parallel round appears in FLOW and the shared FLOW section of
 `px stats`. Configuration selects an artifact path; there is no separate policy
-mode setting. The display reports whether that artifact validated or the loader
-used fixed-policy fallback, including the retained fallback reason. Request counts use a common coverage population but are not
+mode setting. The display reports whether that artifact validated or why it could not, including the retained reason;
+an unusable artifact starts no automatic verification work. Request counts use a common coverage population but are not
 percentages of one exclusive fork. Verdict and human-timing branches use their
 own observed denominators; a missing outcome or timing fact remains unavailable
 rather than becoming a failure, a pending answer, or a landing.

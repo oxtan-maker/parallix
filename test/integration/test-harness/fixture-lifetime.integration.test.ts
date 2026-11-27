@@ -124,11 +124,13 @@ function assertReclaimed(roots: readonly string[]) {
 interface StandInRunner {
   readonly cache: Promise<string>;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  release(): void;
 }
 
 function startStandInRunner(t: TestContext, mode: 'success' | 'failure', cacheBase: string): StandInRunner {
   const checkout = caseRoot(`lifetime-stand-in-${mode}-`);
   const report = path.join(checkout.root, 'cache.txt');
+  const release = path.join(checkout.root, 'release');
   fs.mkdirSync(path.join(checkout.root, 'test', 'lib'), { recursive: true });
   fs.copyFileSync(path.join(testRoot, 'lib', 'test-cpu-budgets.json'), path.join(checkout.root, 'test', 'lib', 'test-cpu-budgets.json'));
   fs.writeFileSync(path.join(checkout.root, 'package.json'), '{}\n');
@@ -137,7 +139,11 @@ function startStandInRunner(t: TestContext, mode: 'success' | 'failure', cacheBa
     "import fs from 'node:fs';",
     "if (process.env.NODE_V8_COVERAGE) throw new Error('synthetic cache fixture inherited raw coverage');",
     `fs.writeFileSync(${JSON.stringify(report)}, process.env.PARALLIX_TEST_FIXTURE_TMPDIR ?? '');`,
-    mode === 'failure' ? 'process.exitCode = 1;' : 'process.exitCode = 0;',
+    'const releasePoll = setInterval(() => {',
+    `  if (!fs.existsSync(${JSON.stringify(release)})) return;`,
+    '  clearInterval(releasePoll);',
+    `  process.exitCode = ${mode === 'failure' ? 1 : 0};`,
+    '}, 10);',
   ].join('\n'));
   const runner = spawn(process.execPath, ['--import', 'tsx', path.join(testRoot, 'run-default-tests.ts')], {
     cwd: path.dirname(testRoot),
@@ -166,11 +172,22 @@ function startStandInRunner(t: TestContext, mode: 'success' | 'failure', cacheBa
     });
   });
   t.after(async () => {
-    if (running) { runner.kill('SIGKILL'); }
+    if (running) {
+      fs.writeFileSync(release, 'release');
+      const settled = await Promise.race([
+        exited.then(() => true),
+        new Promise<boolean>(resolve => setTimeout(() => resolve(false), 2_000)),
+      ]);
+      if (!settled) { runner.kill('SIGKILL'); }
+    }
     await exited;
     checkout.dispose();
   });
-  return { cache, exited };
+  return {
+    cache,
+    exited,
+    release: () => fs.writeFileSync(release, 'release'),
+  };
 }
 
 test('TASK-2622.04: builders return independent case-owned state', () => {
@@ -272,6 +289,7 @@ for (const mode of ['success', 'failure'] as const) {
     const runner = startStandInRunner(t, mode, cacheBase);
     const cache = await runner.cache;
     assert.equal(fs.existsSync(cache), true, `${mode} runner publishes its active cache`);
+    runner.release();
     assert.deepEqual(await runner.exited, { code: mode === 'success' ? 0 : 1, signal: null });
     assert.equal(fs.existsSync(cache), false, `${mode} runner retires its no-Git cache`);
   });

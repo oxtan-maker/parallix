@@ -12,14 +12,13 @@ import { isArtifactInfraFailure, isPollTimeout, POLL_TIMEOUT, type ReviewerArtif
 import { pinReviewBaseline } from './pin-baseline.js';
 import { emitReviewerProgress, establishReviewerPolicy, launchFailureAllowsReplacement, nextOutstandingReviewer, reconcileReroutedReviewer, recordedApprovalReady, recordObservedApproval, replaceFailedReviewer } from './reviewer-policy.js';
 import { runDeclaredPreReviewGate, runPreReviewRebase } from './pre-review.js';
-import { testsPreferredAfterSetup } from './policy-action.js';
+import { runPreparedPolicyRound } from './policy-action.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound, type RoundStep } from './round.js';
 import { selectReviewer } from './reviewer-selection.js';
 import { runParallelReviewerBatch } from './parallel-reviewers.js';
 import { applyReviewerArtifacts, incompleteReviewerDiagnostic, missingReviewerArtifacts, reviewerArtifactDiagnostic } from './reviewer-artifacts.js';
 import { applyReviewerOutcome, beginHumanTurn, persistedReviewerOutcome } from './reviewer-outcome.js';
 import { observeAgentReviewStart } from './review-start-observation.js';
-import { startConcurrentPolicyRound } from './concurrent-policy-round.js';
 import { admitReviewerLaunch, completedReviewerOutput, stopForVerdictBlock } from './reviewer-admission.js';
 
 type ReviewOutcome = { outcome: 'stop' | 'replan' | 'approved' } | { reviewState: unknown };
@@ -373,8 +372,9 @@ async function continueResumedApproval(context: LoopContext, round: ReviewRound)
 
 async function runFreshReviewer(context: LoopContext, round: ReviewRound): Promise<FreshReviewerResult> {
   if (await freshReviewSetup(context, round)) { return { action: 'return', value: { outcome: 'stop' } }; }
-  const concurrent = await startConcurrentPolicyRound(context, round);
-  if (!concurrent && await testsPreferredAfterSetup(context, round)) { return { action: 'return', value: { outcome: 'replan' } }; }
+  const schedule = await runPreparedPolicyRound(context, round);
+  if (schedule === 'replan') { return { action: 'return', value: { outcome: 'replan' } }; }
+  if (schedule === 'stop') { return { action: 'return', value: { outcome: 'stop' } }; }
   // Record the round's reviewer requirement before anything can decide it, so a
   // classifier verdict is measured against the same authority the reviewers answer (PX-0046.03).
   await establishReviewerPolicy(context, round);

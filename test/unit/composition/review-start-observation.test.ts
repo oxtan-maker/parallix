@@ -9,7 +9,7 @@ import { mkdtemp } from '../../helpers/temp-dir.js';
 import { createPolicyActionPort } from '../../../src/composition/review-policy-actions.js';
 import { missionId } from '../../../src/domain/mission.js';
 
-test('absent or legacy-off verification policy composes a fixed-fallback review-start boundary (TASK-2872.04)', () => {
+test('absent or legacy-off verification policy composes a typed no-work review-start boundary (TASK-2872.04)', () => {
   for (const configured of [false, true]) {
     const worktree = mkdtemp('review-start-off-');
     if (configured) {
@@ -71,7 +71,7 @@ test('active policy actions bind to the loop and rebase state (TASK-2859.19, TAS
   assert.ok(port);
   assert.equal(port.rebaseInProgress(), false);
   assert.equal((await port.select({ missionId: missionId('task-2859.19'), revision: 'abc' })).action, null,
-    'an unusable policy leaves the fixed policy in charge');
+    'an unusable policy starts no automatic verification work');
 });
 
 test('outcome facts read the stored review and fail loudly when either source is unreadable (TASK-2867.06)', async () => {
@@ -87,4 +87,26 @@ test('outcome facts read the stored review and fail loudly when either source is
   assert.equal(facts.review, review);
   assert.deepEqual(facts.runs, [], 'a mission with no retained run has an empty run list, read from the run history');
   await assert.rejects(portsFor({ kind: 'missing' }).readOutcomeFacts(missionId('task-2867.06')), /review rounds are unavailable/);
+});
+
+/** Production sources that can compose the review scheduling port, found by walking src. */
+function sourcesComposing(root: string, marker: string, found: string[] = []): string[] {
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) { sourcesComposing(full, marker, found); }
+    else if (entry.name.endsWith('.ts') && fs.readFileSync(full, 'utf8').includes(marker)) { found.push(full); }
+  }
+  return found.sort();
+}
+
+test('cli review resume and mission-execute resume bind the one policy scheduling owner (PX-0077)', () => {
+  const root = path.resolve(import.meta.dirname, '../../../src');
+  const composers = sourcesComposing(root, 'createPolicyActionPort(').map(file => path.relative(root, file));
+  assert.deepEqual(composers, [path.join('composition', 'review-persistence.ts'), path.join('composition', 'review-policy-actions.ts')],
+    'only the shared composition owner builds the policy scheduling port');
+  for (const entry of [path.join('composition', 'cli-lifecycle-commands.ts'), path.join('composition', 'production-capabilities.ts')]) {
+    assert.match(fs.readFileSync(path.join(root, entry), 'utf8'), /createPersistentReviewLoopPorts/,
+      `${entry} enters review through the shared ports owner`);
+  }
+  assert.deepEqual(sourcesComposing(root, 'fixedTestsAction'), [], 'no production path keeps a fixed fallback scheduler');
 });

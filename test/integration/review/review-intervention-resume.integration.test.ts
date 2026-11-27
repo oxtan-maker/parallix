@@ -1,7 +1,7 @@
 // review intervention resume.integration.
 // Related scenarios share imports; each contract keeps its own hooks and mutable fixtures.
-import { recordApproval, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
-import { readReviewState } from '../../../src/adapters/review/review-state.js';
+import { recordApproval, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
+import { readReviewState, ReviewState } from '../../../src/adapters/review/review-state.js';
 import { currentReviewRound } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { createReviewLoopPorts } from '../../../src/adapters/review/review-loop.js';
@@ -51,6 +51,7 @@ import type { CliCommandContext } from '../../../src/composition/cli-service-sco
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
+import { reviewActionStarted } from '../../../src/application/review-action-history.js';
 
 // Regression provenance: TASK-2473, TASK-2810. Direct entry clears the
 // intervention without supplying a verdict; automatic entry retains it.
@@ -430,6 +431,104 @@ describe("stopped review recovery through inferred px review", () => {
     });
   });
 });
+it('operator resume reaches the concurrent fresh-round join through the public review command (PX-0077)', async () => {
+  const { root, store } = await seedRoot(stoppedReview());
+  const seeded = await store.load(missionId(SLUG));
+  assert.equal(seeded.kind, 'found');
+  if (seeded.kind !== 'found') { throw new Error('Missing stopped review fixture'); }
+  await store.save({ ...seeded.mission, status: 'active', rawStatus: 'active', assignee: IMPLEMENTER, closedAt: null }, seeded.version);
+  const lifecycle = new MissionLifecycleService(store);
+  const order: string[] = [], records: ReturnType<typeof reviewActionStarted>[] = [];
+  let head = 'stopped-head', agentStarted = () => {};
+  const agentStart = new Promise<void>(resolve => { agentStarted = resolve; });
+  let loop: ReturnType<typeof fakeReviewLoopPorts> | null = null;
+  await withHome(root, async () => {
+    const workflow = createReviewWorkflowAdapter(withReviewMutationContext({
+      rootDir: root, missionStore: store, operatorInvocation: true,
+      operatorResume: bindReviewOperatorResume(store, true, {}, async () => ({ workflow: null,
+        liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })),
+      readReviewStateFn: async () => {
+        const loaded = await store.load(missionId(SLUG));
+        return loaded.kind === 'found' && loaded.mission.review
+          ? new ReviewState(SLUG, reviewStateDataFrom(loaded.mission.review)) : null;
+      },
+      reviewLoopMechanisms: async () => {
+        const loaded = await store.load(missionId(SLUG));
+        if (loaded.kind !== 'found' || !loaded.mission.review) { throw new Error('Missing resumed review'); }
+        loop = fakeReviewLoopPorts({
+          slug: SLUG, state: new ReviewState(SLUG, reviewStateDataFrom(loaded.mission.review)), missionStore: store, lifecycle,
+          preReview: { head: () => head },
+          actionHistory: {
+            count: async () => 40 + records.length,
+            record: async input => {
+              const replay = records.find(record => record.action === input.action
+                && record.correlation === input.correlation && record.changeIdentity === input.changeIdentity);
+              if (replay) { return replay; }
+              const record = reviewActionStarted(
+                { repositoryId: 'isolated-e2e', missionId: missionId(SLUG), ...input }, 40 + records.length + 1);
+              records.push(record); return record;
+            },
+          },
+          policyActions: {
+            select: async () => ({ action: 'agent', failure: null }),
+            selectRound: async () => ({ plan: { rule: 'all-then-last', repairMode: 'joint', stages: [{
+              request: ['human', 'tests', 'agent'], waitFor: ['tests', 'agent'], repair: ['tests', 'agent'],
+              withdrawOnFailure: ['human'] }] }, failure: null }),
+            runTests: async () => ({ kind: 'completed', verdict: 'passed' }),
+            runConcurrentTests: async () => {
+              order.push('tests-start'); await agentStart; order.push('tests-verdict');
+              return { kind: 'completed', verdict: 'passed' };
+            },
+            withdrawHuman: async () => { assert.fail('the passing join retains its one human request'); },
+            rebaseInProgress: () => false,
+          },
+          reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start`); } },
+          agents: { launch: async launch => {
+            if (launch.role === 'implementer') {
+              order.push('recovery-start'); head = 'prepared-head';
+              return { agent: launch.agent, result: { status: 0 } };
+            }
+            order.push('agent-launch'); await launch.onStarted?.({ agent: launch.agent, runId: 'isolated-reviewer-run' });
+            agentStarted();
+            return { agent: launch.agent, result: { status: 0 } };
+          } },
+          artifacts: {
+            consumeImplementer: async () => {
+              const result = await recordImplementerResolution(SLUG, {
+                itemDispositions: [], evidence: 'patched in isolated public-interface run',
+                resultingRevision: 'prepared-head', respondedAt: '2026-11-24T10:00:00Z',
+              }, { missionStore: store, lifecycleService: lifecycle });
+              assert.equal(result.outcome, 'recorded');
+              return { consumed: true, ok: true as const, disposition: 'CHANGES_MADE', changedRevision: true };
+            },
+            consumeReviewer: async () => { order.push('agent-verdict'); return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; },
+          },
+        });
+        return loop.ports;
+      },
+      resolveWorktreeFn: () => root, log: () => undefined, error: () => undefined, inferSlugFn: () => SLUG,
+      exit: (code: number) => { throw new Error(`exit:${code}`); },
+    }));
+    await new ReviewCommandUseCase(workflow).execute([SLUG, '--actor', 'operator']);
+  });
+  assert.ok(loop); const completedLoop = loop as ReturnType<typeof fakeReviewLoopPorts>;
+  assert.deepEqual(order.slice(0, 5), ['recovery-start', 'human-start', 'tests-start', 'agent-launch', 'agent-start']);
+  assert.ok(order.indexOf('tests-verdict') > order.indexOf('agent-start'));
+  assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start'));
+  assert.deepEqual(records.map(record => [record.actionSequence, record.action, record.configuredLimit]), [
+    [41, 'repair', 46], [42, 'human', 47], [43, 'tests', 47], [44, 'agent', 47],
+  ]);
+  assert.deepEqual(completedLoop.stops, []);
+  const recovered = await store.load(missionId(SLUG));
+  assert.equal(recovered.kind, 'found');
+  if (recovered.kind !== 'found' || !recovered.mission.review) { throw new Error('Missing recovered review'); }
+  const decided = currentReviewRound(recovered.mission.review);
+  assert.equal(recovered.mission.review.intervention, null);
+  assert.equal(decided.decision?.kind, 'changes-requested');
+  assert.deepEqual(decided.decision?.kind === 'changes-requested' ? decided.decision.findings.map(finding => finding.id) : [],
+    [reviewFindingId('F1')]);
+  assert.equal(decided.response?.resultingRevision, changeRevision('prepared-head'));
+});
 
 it('human-first request changes records once and returns to repair (TASK-2859.15)', async () => {
   const review = startReview(
@@ -505,7 +604,7 @@ it('mid-sequence human request revokes approval, survives restart and remains id
     configuration: continuationContext.configuration,
     mission: { store, lifecycle },
     operatorInvocation: true,
-    continueVerificationAction: (slug, action) => continueVerdictThroughActionOwner(continuationContext, slug, action),
+    continueVerificationAction: slug => continueVerdictThroughActionOwner(continuationContext, slug),
   });
   await createVerdictCommand({
     ...composed,
@@ -515,8 +614,9 @@ it('mid-sequence human request revokes approval, survives restart and remains id
     'request-changes', '--actor', input.source.author, '--comment', input.comment,
     '--finding', input.findings[0].id, '--summary', input.findings[0].summary,
   ]);
-  assert.deepEqual(dispatched, [{ command: 'active', args: [SLUG] }]);
-  assert.equal(approvedTaskMirror, false, 'findings repair never enters the review owner that can mirror approved');
+  assert.deepEqual(dispatched, [{ command: 'review', args: [SLUG] }],
+    'the verdict resumes the shared policy scheduler, which alone chooses the repair');
+  assert.equal(approvedTaskMirror, true, 'the scheduler entry is the review owner');
   const reviewStarts = await database.query<{ event_data: string }>(
     'SELECT event_data FROM operational_history WHERE event_type = ? ORDER BY id', [REVIEW_START_DECISION_EVENT]);
   assert.equal(reviewStarts.some(row => (JSON.parse(row.event_data) as { actualAction?: string }).actualAction === 'human'), false,
@@ -572,7 +672,7 @@ it('reviewer verdict at a projected human turn retains evidence without withdraw
     }),
     mission: { store, lifecycle: new MissionLifecycleService(store) },
     operatorInvocation: true,
-    continueVerificationAction: async (_slug, action) => { continued.push(action); },
+    continueVerificationAction: async slug => { continued.push(slug); },
   });
   await assert.rejects(() => createVerdictCommand({
     ...composed,
@@ -614,9 +714,7 @@ it('mid-sequence human approval replays the recorded approval into integration o
   const recorded = await store.load(missionId(SLUG));
   assert.equal(recorded.kind, 'found');
   if (recorded.kind !== 'found') { throw new Error('Missing human approval fixture'); }
-  assert.equal(recorded.mission.status, 'integration');
-  assert.deepEqual(fixedVerificationNextAction({ mission: recorded.mission }),
-    { kind: 'integration-handoff', reason: 'fixed-sequence-complete' });
+  assert.equal(recorded.mission.status, 'integration', 'an explicit human approval is the human pass');
   const beforeReplay = reviewStatistics(recorded.mission.review!);
   assert.equal((await recordApproval(SLUG, input, { missionStore: store, lifecycleService: lifecycle })).outcome, 'unchanged');
   const replayed = await store.load(missionId(SLUG));
@@ -626,7 +724,7 @@ it('mid-sequence human approval replays the recorded approval into integration o
   assert.deepEqual(reviewStatistics(replayed.mission.review!), beforeReplay, 'approval replay cannot change existing statistics');
 });
 
-it('a human wait dispatches nothing, and the operator verdict command resumes the owed tests once (PX-0074.02)', async () => {
+it('a human wait dispatches nothing, and the operator verdict command resumes the policy scheduler once (PX-0074.02, PX-0077)', async () => {
   const approved = applyReviewerCommand(startReview(
     { change: { kind: 'local-branch', sourceBranch: `mission/${SLUG}`, targetBranch: 'main' }, revision: changeRevision('wait-head') },
     REVIEWER, IMPLEMENTER, '2026-11-19T11:00:00Z', reviewerEligibility,
@@ -649,7 +747,6 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
   if (waiting.kind !== 'found') { throw new Error('Missing waiting mission'); }
   const wait = fixedVerificationNextAction({ mission: waiting.mission });
   assert.deepEqual(humanReviewDue(wait), { reason: 'agent-review-approved', detail: 'Human review is due because agent review approved the current change.' });
-  await continueVerdictThroughActionOwner(context, SLUG, wait);
   assert.deepEqual([dispatched, testsStarted], [[], []], 'the wait for the human dispatches no automatic work');
 
   // The supported human-verdict path is the operator verdict command: it records the verdict and
@@ -657,7 +754,7 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
   const lifecycle = new MissionLifecycleService(store);
   const composed = reviewVerbPorts({
     rootDir: root, configuration: context.configuration, mission: { store, lifecycle }, operatorInvocation: true,
-    continueVerificationAction: (slug, action) => continueVerdictThroughActionOwner(context, slug, action),
+    continueVerificationAction: slug => continueVerdictThroughActionOwner(context, slug),
   });
   await createVerdictCommand({
     ...composed,
@@ -667,10 +764,10 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
 
   const recorded = await store.load(missionId(SLUG));
   if (recorded.kind !== 'found') { throw new Error('Missing approved mission'); }
-  assert.equal(recorded.mission.status, 'integration', 'the recorded verdict advances the change out of review');
+  assert.equal(recorded.mission.status, 'integration', 'the explicit human verdict is the human pass');
   assert.equal(currentReviewRound(recorded.mission.review!).decision?.kind, 'approved');
-  assert.deepEqual(fixedVerificationNextAction({ mission: recorded.mission }), { kind: 'integration-handoff', reason: 'fixed-sequence-complete' });
-  assert.deepEqual([dispatched, testsStarted], [[], [SLUG]], 'the verdict command alone starts the owed tests, once, with no operator command');
+  assert.deepEqual([dispatched, testsStarted], [[`review:${SLUG}`], []],
+    'the verdict command resumes only the shared policy scheduler, once; it starts no tests itself');
 });
 
 import { copyRepairSchema } from '../../lib/integration-repair-fixture.js';
@@ -811,7 +908,7 @@ it('retries a persisted operator correction after failed revocation and a databa
       rootDir: root,
       missionStore: store, operatorResume: bindReviewOperatorResume(store, true, {}, async () => ({ workflow: null,
         liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })),
-      inferSlugFn: () => SLUG, resolveWorktreeFn: () => root,
+      inferSlugFn: () => SLUG, resolveWorktreeFn: () => root, operatorInvocation: true,
       readReviewStateFn: async () => readReviewState(SLUG, root, store), reviewLoopMechanisms: () => ports,
       log: () => {}, error: message => { errors.push(message); }, exit: code => { entryExits.push(code); },
     }))).execute([SLUG, '--actor', 'operator']);
@@ -876,26 +973,20 @@ it('retries a persisted operator correction after failed revocation and a databa
   assert.equal(completed.mission.review!.reviewEvents.filter(e => e.followUpReference?.startsWith('forgejo:')).length, 2);
 });
 
-it('a human approval that reaches the integration handoff starts the tests action once; agent and repair actions never do (TASK-2859.17)', async () => {
-  const dispatched: string[] = [];
+it('every operator verdict continues through the one policy scheduler without starting tests itself (PX-0077)', async () => {
+  const dispatched: Array<{ command: string; args: string[]; options: unknown }> = [];
   const testsStarted: string[] = [];
   const registry: Record<string, Command> = {
-    active: async args => { dispatched.push(`active:${args[0]}`); },
-    review: async args => { dispatched.push(`review:${args[0]}`); },
+    active: async (args, options) => { dispatched.push({ command: 'active', args, options }); },
+    review: async (args, options) => { dispatched.push({ command: 'review', args, options }); },
   };
   const context = {
     rootDir: '/fixture', packageDir: '/fixture', configuration: resolveConfiguration({}),
-    // The tests action runs through the mission-and-graph scope, never a public command.
     scope: { withMissionAndGraph: async () => { testsStarted.push(SLUG); } } as unknown as CliCommandContext['scope'],
     active: registry.active!, commands: () => registry,
   } satisfies CliCommandContext;
-  await continueVerdictThroughActionOwner(context, SLUG, { kind: 'integration-handoff', reason: 'fixed-sequence-complete' });
-  assert.deepEqual(testsStarted, [SLUG]);
-  assert.deepEqual(dispatched, [], 'the handoff dispatches no review or repair command');
-  for (const action of [{ kind: 'agent-review', reason: 'review-unfinished' }, { kind: 'repair', reason: 'findings-pending' },
-    { kind: 'human-review', reason: 'agent-review-approved' }] as const) {
-    await continueVerdictThroughActionOwner(context, SLUG, action);
-  }
-  assert.deepEqual(testsStarted, [SLUG], 'no other action starts the tests');
-  assert.deepEqual(dispatched, [`review:${SLUG}`, `active:${SLUG}`]);
+  await continueVerdictThroughActionOwner(context, SLUG);
+  assert.deepEqual(dispatched, [{ command: 'review', args: [SLUG], options: { operatorInvocation: false } }],
+    'the continuation re-enters review without the operator scheduling override');
+  assert.deepEqual(testsStarted, [], 'only the policy scheduler may start tests');
 });

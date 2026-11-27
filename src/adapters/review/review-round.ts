@@ -16,14 +16,17 @@
  */
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import { recordOperatorRequestedChanges, settleRequestedChanges } from './review-request-changes-transition.js';
+import { approveRepairedActiveLane, approvalRejection, replayRecordedApproval, transitionApprovedReview } from './review-approval-transition.js';
+import { approvalLaneDiagnostic } from './review-approval-legality.js';
+import { diagnosticFrom } from './review-state-store.js';
 import { verdictBlockForReview, type VerdictBlock } from '../../application/review-verdict-readiness.js';
 import { readReviewForDecision, type ReviewRoundObservation } from './review-round-read.js';
 import { isStaleWrite, type MissionStore, type MissionVersion } from '../../application/domain-ports.js';
 import type { MissionLifecycleService } from '../../application/mission-lifecycle-service.js';
-import { missionId, type Mission } from '../../domain/mission.js';
+import { type Mission } from '../../domain/mission.js';
 import { requireReviewIdentity } from '../../domain/mission-workflow.js';
 import { attachReviewerResult } from './reviewer-result-attribution.js';
-import { recordLateReviewerPublication, recordReviewerPublication } from './review-approval-count.js';
+import { recordLateReviewerPublication, recordReviewerPublication, type ReviewerPublicationOutcome } from './review-approval-count.js';
 import { appendReviewPublicationEvents, type ReviewEventDraft } from './review-publication.js';
 export { parseReviewFindings, reviewFindingsFromMessage } from './review-findings.js';
 import {
@@ -51,19 +54,23 @@ export type ReviewRoundResult =
 
 const CHANGES_REQUESTED_DISPOSITIONS: readonly ReviewDisposition[] = ['REQUEST_CHANGES', 'COMMENT', 'PUSHBACK_ALL', 'BLOCKED', 'PARKED'];
 
-function diagnosticFrom(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim()) { return error.message.trim(); }
-  const text = String(error || '').trim();
-  return text || fallback;
-}
-
 export interface ReviewRoundPorts {
   missionStore?: MissionStore | null;
   lifecycleService?: Pick<MissionLifecycleService, 'transition'> | null;
 }
 
 export type RequestedChangesInput = { findings: readonly ReviewFinding[]; source?: OperatorReviewSource; comment: string | null; revision?: string | null; decidedAt: string; disposition?: ReviewDisposition; expectedVersion?: number; observedRound?: ReviewRoundObservation; result?: ReviewerResultAttribution; publicationEvents?: readonly ReviewEventDraft[] };
-type ApprovalInput = { comment: string | null; revision?: string | null; decidedAt: string; source?: ReviewApprovalSource; expectedVersion?: number; observedRound?: ReviewRoundObservation; result?: ReviewerResultAttribution };
+export type ApprovalInput = { comment: string | null; revision?: string | null; decidedAt: string; source?: ReviewApprovalSource; expectedVersion?: number; observedRound?: ReviewRoundObservation; result?: ReviewerResultAttribution; promotion?: ApprovalPromotion };
+
+/**
+ * Who asks the lifecycle owner for the `review → integration` move of a recorded approval
+ * (PX-0077 round 9). `command`: the caller's verdict is the operator's promotion command
+ * (`px review --approve`, the `px integrate` human shortcut), so the decision and the lane
+ * move commit in one lifecycle transition. `verdict`: an automated reviewer verdict records
+ * the decision only; the policy scheduler consumes it with the same revision's tests result
+ * and requests the move, so a candidate never reaches integration on a red join.
+ */
+export type ApprovalPromotion = 'command' | 'verdict';
 
 type ChangesRequestedDisposition = Exclude<ReviewDisposition, 'APPROVED' | 'CHANGES_MADE'>;
 
@@ -154,77 +161,13 @@ function requestedChangesRejection(slug: string, review: Review, findings: reado
 
   return null;
 }
-/**
- * The TASK-2582 mismatch: an approval whose Mission is not in the review lane
- * cannot complete the `review → integration` boundary. The diagnostic names
- * the recorded lane state and the two supported repairs: open the round so
- * the Mission returns to review, or recover an already-approved round through
- * `px integrate` (TASK-2397).
- */
-function approvalLaneDiagnostic(slug: string, status: string): string {
-  return `The Mission is ${status}, not review; the review → integration boundary cannot complete from ${status}. Open the round with \`px review ${slug}\` so the Mission returns to review, or recover an already-approved round with \`px integrate ${slug}\`.`;
-}
 
 /**
- * Non-mutating legality guard for an `approve` verdict, backing
- * {@link recordApproval} and the provider-backed pre-check in
- * `submitReviewRound`.
- *
- * Returns `null` when the approve can legally proceed (the round is
- * `awaiting-review`) or is already settled (`approved`); otherwise a diagnostic
- * naming the illegal transition. It deliberately performs no write: the caller
- * uses it to fail a provider-backed approve *before* the external POST, so a
- * failed POST never leaves an authoritative approval behind that `px integrate`
- * would merge with no approval on the pull request. The authoritative
- * {@link recordApproval} still performs the same check at the point of recording.
- */
-export async function approvalLegalDiagnostic(
-  slug: string,
-  ports: { missionStore?: MissionStore | null },
-): Promise<string | null> {
-  const store = ports.missionStore ?? null;
-  if (!store) { return null; } // no authority: recordApproval rejects at write time
-  try {
-    const loaded = await store.load(missionId(slug));
-    if (loaded.kind !== 'found') { return null; }
-    const mission = loaded.mission;
-    if (!('review' in mission) || !mission.review) { return null; }
-    requireReviewIdentity(mission, mission.review);
-    const status = reviewStatus(mission.review);
-    if (status !== 'awaiting-review' && status !== 'approved') {
-      return verdictBlockForReview(slug, mission.review)!.diagnostic;
-    }
-    return null;
-  } catch (error) {
-    return diagnosticFrom(error, 'Cannot verify independent approval');
-  }
-}
-
-function blockedApproval(slug: string, review: Review): ReviewRoundResult {
-  const workflowBlock = verdictBlockForReview(slug, review)!;
-  return { outcome: 'failed', diagnostic: workflowBlock.diagnostic, workflowBlock };
-}
-
-async function replayRecordedApproval(
-  slug: string,
-  input: { revision?: string | null; decidedAt: string; result?: ReviewerResultAttribution },
-  mission: Mission & { review: Review },
-  version: MissionVersion,
-  store: MissionStore,
-  ports: ReviewRoundPorts,
-): Promise<ReviewRoundResult> {
-  // Pre-cutover approvals remain legacy records; attributed rounds accept another publication.
-  const review = currentReviewRound(mission.review).reviewerResults === undefined
-    ? mission.review : attachReviewerResult(mission.review, 'approved', input, []);
-  const savedVersion = review === mission.review ? version : await store.save({ ...mission, review }, version);
-  return await replayApprovalTransition(slug, input.decidedAt, { ...mission, review }, savedVersion, ports)
-    ?? (review === mission.review ? { outcome: 'unchanged', reason: 'review is already approved' } : { outcome: 'recorded' });
-}
-/**
- * Record authoritative approval and its Mission lifecycle boundary.
- * Provider callers invoke this after a successful POST. A replay settles the
- * boundary without rewriting the original decision time. Illegal phases and
- * stale observations fail before mutation; active repair uses the atomic move.
+ * Record an authoritative approval verdict.
+ * Provider callers invoke this after a successful POST. A `command` promotion commits the
+ * decision and its `review → integration` boundary together; a `verdict` promotion records
+ * the decision and leaves the lane to the policy scheduler. Illegal phases and stale
+ * observations fail before mutation.
  */
 export async function recordApproval(
   slug: string,
@@ -243,7 +186,8 @@ export async function recordApproval(
     if (status === 'approved') {
       // The decision is already recorded, but the review → integration boundary
       // may have failed after it was saved. Replaying the approve finishes that
-      // transition instead of leaving the mission parked in review forever.
+      // transition instead of leaving the mission parked in review forever. A
+      // verdict-owned approval has no boundary for this command to finish.
       return await replayRecordedApproval(slug, input, mission, loaded.version, store, ports);
     }
     const late = await recordLateApproval(input, mission, loaded.version, store);
@@ -265,19 +209,27 @@ async function recordLateApproval(input: ApprovalInput, mission: Mission & { rev
   return { outcome: 'unchanged', reason: 'the round decision already stands; late reviewer evidence was retained' };
 }
 
-function approvalRejection(slug: string, mission: Mission & { review: Review }, status: string): ReviewRoundResult | null {
-  if (status !== 'awaiting-review') { return blockedApproval(slug, mission.review); }
-  if (['review', 'integration', 'active'].includes(mission.status)) { return null; }
-  return {
-    outcome: 'failed',
-    diagnostic: `Approve cannot be recorded for ${slug}: ${approvalLaneDiagnostic(slug, mission.status)}`,
-  };
-}
-
 async function publishApproval(slug: string, input: ApprovalInput, source: ReviewApprovalSource,
   mission: Mission & { review: Review }, version: MissionVersion, store: MissionStore, ports: ReviewRoundPorts,
 ): Promise<ReviewRoundResult> {
   const publication = recordReviewerPublication(mission.review, 'approved', input, []);
+  const publicationResult = await settleApprovalPublication(slug, input, publication, mission, version, store, ports);
+  if (publicationResult) { return publicationResult; }
+  const approvedPublication = publication?.outcome === 'approved' ? publication : null;
+  const decidedAt = approvedPublication?.decidedAt ?? input.decidedAt;
+  let review = applyReviewerCommand(approvedPublication?.review ?? mission.review, {
+    type: 'approve', decidedAt,
+    revision: typeof input.revision === 'string' ? changeRevision(input.revision) : null,
+    comment: input.comment, source,
+  });
+  if (!publication) { review = attachReviewerResult(review, 'approved', input, []); }
+  return await persistApprovedReview(slug, input, mission, version, store, ports, decidedAt, review);
+}
+
+async function settleApprovalPublication(slug: string, input: ApprovalInput,
+  publication: ReviewerPublicationOutcome | null, mission: Mission & { review: Review },
+  version: MissionVersion, store: MissionStore, ports: ReviewRoundPorts,
+): Promise<ReviewRoundResult | null> {
   if (publication?.outcome === 'held') {
     await store.save({ ...mission, review: publication.review }, version);
     return { outcome: 'held', awaitingApprovals: publication.awaitingApprovals };
@@ -291,113 +243,29 @@ async function publishApproval(slug: string, input: ApprovalInput, source: Revie
     const savedVersion = await store.save({ ...mission, review }, version);
     return await settleRequestedChanges(slug, { ...mission, review }, savedVersion, ports);
   }
-  const decidedAt = publication?.decidedAt ?? input.decidedAt;
-  let review = applyReviewerCommand(publication?.review ?? mission.review, {
-    type: 'approve', decidedAt,
-    revision: typeof input.revision === 'string' ? changeRevision(input.revision) : null,
-    comment: input.comment, source,
-  });
-  if (!publication) { review = attachReviewerResult(review, 'approved', input, []); }
+  return null;
+}
+
+async function persistApprovedReview(slug: string, input: ApprovalInput, mission: Mission & { review: Review },
+  version: MissionVersion, store: MissionStore, ports: ReviewRoundPorts, decidedAt: string, review: Review,
+): Promise<ReviewRoundResult> {
+  if (input.promotion === 'verdict') {
+    // The policy scheduler owns the lane move for an automated verdict; only a lane that can
+    // hold an approved round accepts the decision (TASK-2582 keeps the loud failure).
+    if (mission.status !== 'review' && mission.status !== 'integration' && mission.status !== 'active') {
+      return {
+        outcome: 'failed',
+        diagnostic: `review → integration transition failed for ${slug}: ${approvalLaneDiagnostic(slug, mission.status)}`,
+      };
+    }
+    await store.save({ ...mission, review }, version);
+    return { outcome: 'recorded' };
+  }
   if (mission.status === 'active') {
     return await approveRepairedActiveLane(slug, decidedAt, version, review, ports);
   }
   const savedVersion = await store.save({ ...mission, review }, version);
   return await transitionApprovedReview(slug, decidedAt, mission, savedVersion, review, ports) ?? { outcome: 'recorded' };
-}
-
-/**
- * TASK-2514: approve the awaiting-review round of a Mission whose lane a manual
- * repair left active. The decision and the `active → integration` move commit
- * in one lifecycle transition, so a refused transition never leaves an approval
- * attached to an active Mission (the TASK-2579 shape).
- */
-async function approveRepairedActiveLane(
-  slug: string,
-  decidedAt: string,
-  version: MissionVersion,
-  review: Review,
-  ports: ReviewRoundPorts,
-): Promise<ReviewRoundResult> {
-  if (!ports.lifecycleService) {
-    return { outcome: 'failed', diagnostic: `Approve cannot be recorded for ${slug}: the Mission is active and no lifecycle service is bound to move it to integration` };
-  }
-  const round = currentReviewRound(review);
-  const transition = await ports.lifecycleService.transition({
-    operationId: `review-approve:${slug}`,
-    missionId: missionId(slug), expectedVersion: version, capabilities: new Set(['mission:transition']),
-    command: { type: 'approve', review }, actor: round.reviewer, occurredAt: decidedAt,
-    idempotencyKey: `approve:${slug}:round-${round.number}`,
-  });
-  if (transition.status === 'completed') { return { outcome: 'recorded' }; }
-  return { outcome: 'failed', diagnostic: `active → integration transition failed for ${slug}: ${transition.error?.message ?? 'unknown failure'}` };
-}
-
-async function transitionApprovedReview(
-  slug: string,
-  decidedAt: string,
-  mission: Mission,
-  version: MissionVersion,
-  review: Review,
-  ports: ReviewRoundPorts,
-): Promise<ReviewRoundResult | null> {
-  // TASK-2582: the approval may not report success from a lane the
-  // `review → integration` boundary cannot leave. `integration` is already the
-  // destination, so the recorded decision stands with no lane move.
-  if (mission.status !== 'review' && mission.status !== 'integration') {
-    return {
-      outcome: 'failed',
-      diagnostic: `review → integration transition failed for ${slug}: ${approvalLaneDiagnostic(slug, mission.status)}`,
-    };
-  }
-  if (!ports.lifecycleService || mission.status !== 'review') { return null; }
-  const round = currentReviewRound(review);
-  const transition = await ports.lifecycleService.transition({
-    operationId: `review-approve:${slug}`,
-    missionId: missionId(slug), expectedVersion: version, capabilities: new Set(['mission:transition']),
-    command: { type: 'approve', review }, actor: round.reviewer, occurredAt: decidedAt,
-    idempotencyKey: `approve:${slug}:round-${round.number}`,
-  });
-  if (transition.status === 'completed') { return null; }
-  return { outcome: 'failed', diagnostic: `review → integration transition failed for ${slug}: ${transition.error?.message ?? 'unknown failure'}` };
-}
-
-async function replayApprovalTransition(
-  slug: string,
-  decidedAt: string,
-  mission: Mission,
-  version: MissionVersion,
-  ports: ReviewRoundPorts,
-): Promise<ReviewRoundResult | null> {
-  if (!('review' in mission) || !mission.review) { return null; }
-  // TASK-2582: a replay over a Mission that never reached the review lane is
-  // the TASK-2579 stranded shape. It fails loudly instead of reporting the
-  // approval as already handled.
-  if (mission.status === 'integration') {
-    return { outcome: 'unchanged', reason: 'mission is already in integration' };
-  }
-  if (mission.status !== 'review') {
-    return {
-      outcome: 'failed',
-      diagnostic: `review → integration replay failed for ${slug}: ${approvalLaneDiagnostic(slug, mission.status)}`,
-    };
-  }
-  if (!ports.lifecycleService) { return null; }
-  const round = currentReviewRound(mission.review);
-  const transition = await ports.lifecycleService.transition({
-    operationId: `review-approve:${slug}`,
-    missionId: missionId(slug),
-    expectedVersion: version,
-    capabilities: new Set(['mission:transition']),
-    command: { type: 'approve', review: mission.review },
-    actor: round.reviewer,
-    occurredAt: round.decision?.decidedAt ?? decidedAt,
-    idempotencyKey: `approve:${slug}:round-${round.number}`,
-  });
-  if (transition.status === 'completed') { return { outcome: 'recorded' }; }
-  return {
-    outcome: 'failed',
-    diagnostic: `review → integration transition failed for ${slug}: ${transition.error?.message ?? 'unknown failure'}`,
-  };
 }
 
 /**

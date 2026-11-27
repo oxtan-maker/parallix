@@ -348,6 +348,12 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     const fake = fakeReviewLoopPorts({
       slug,
       missionStore: store, lifecycle: ports.lifecycleService,
+      // The durable Review is the policy's evidence: an approved aggregate verdict goes on to the human turn.
+      policyActions: {
+        select: async () => ({ action: reviewStatus(store.mission().review!) === 'approved' ? 'human' as const : 'agent' as const, failure: null }),
+        runTests: async () => ({ kind: 'not-selected' as const }),
+        rebaseInProgress: () => false,
+      },
       routing: { eligibleFamilies: () => options.eligible, launcherStatus: family => ({ supported: !unsupported.has(family), detail: `${family} launcher` }),
         isBlocked: async family => Boolean(options.blocked?.includes(family)),
         nominate: excluded => { const nominee = options.eligible.find(family => !excluded.has(family) && !unsupported.has(family)); if (!nominee) { throw new Error('none'); } return nominee; } },

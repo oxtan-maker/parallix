@@ -1,22 +1,20 @@
 /**
  * Integration tests as a review-step verification action (TASK-2859.14).
  *
- * The executor runs only when the next-action owner returns `tests`: the fixed
- * sequence returns it for an approved candidate whose exact-current tests are
- * known to be missing (TASK-2859.17). It needs no landing eligibility: it never runs the
+ * The executor runs only when the verification policy selected `tests`; it never
+ * decides that itself. It needs no landing eligibility: it never runs the
  * integration preflight, lifecycle recovery or landing, and never records an
  * approval. It rebases through the integration rebase owner, runs the
  * configured pre-integration gates through the gate-step owner (which writes the
  * gate-run record and routes a red run through the rebound kernel), and returns
- * control to the next-action owner or a typed human hand-off.
+ * control to the policy or a typed human hand-off.
  */
 import { missionId, type Mission } from '../../domain/mission.js';
-import { currentReviewRound } from '../../domain/review.js';
 import type { ParallixConfiguration } from '../ports/configuration.js';
 import type { IntegrationMissionServices, IntegrationMissionServicesFactory } from '../ports/integration-records.js';
 import type { IntegrateWorkflowPorts, IntegrationGateRoute, IntegrationGateRunRecord } from '../ports/integrate-workflow.js';
 import type { LiveMissionExecutionContext, MissionExecutionContext } from '../ports/mission-execution-context.js';
-import { fixedVerificationNextAction, type FixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
+import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 import type { IntegrationContext, IntegrationContextOptions } from './context.js';
 import type { GateStepRequest, IntegrateSeams } from './gates.js';
 import { IntegrationStopsForHuman } from './review-before-integration.js';
@@ -25,12 +23,10 @@ import { integrationSeams } from '../integrate-entry.js';
 import type { IntegrateOptions } from '../integrate-workflow.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
 import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
-import { agentReviewCoversRevision } from '../approval-coverage.js';
+import { staleApprovalRecovery } from '../approval-coverage.js';
 
 export interface TestsActionRequest {
   readonly slug: string;
-  /** The verification action a policy selected; null, the fixed sequence decides from exact-current evidence. */
-  readonly policySelection: 'tests' | null;
   /** Asked after the mandatory rebase with the head to be tested; false when the policy no longer recommends tests there. */
   readonly stillSelected?: (_revision: string) => Promise<boolean>;
   /** Concurrent rule-(a) join: a red run is durable, then waits here before the repair route may launch. */
@@ -52,20 +48,19 @@ export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | '
 
 export type TestsActionHandoffReason =
   | 'concurrent-entry' | 'mission-unavailable' | 'mission-checkout-unavailable' | 'rebase-dead-end'
-  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'repair-refused' | 'interrupted';
+  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'repair-refused' | 'interrupted' | 'stale-approval';
 
 export type TestsActionOutcome =
-  | { readonly kind: 'not-selected'; readonly next: FixedVerificationNextAction | null }
+  | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'cancelled'; readonly evidence: TestsActionEvidence;
     /** True when a complete passing run already covered this exact head, so nothing ran or was written again. */
-    readonly recorded: boolean; readonly repairRoute: null; readonly next: FixedVerificationNextAction | null }
+    readonly recorded: boolean; readonly repairRoute: null }
   | { readonly kind: 'completed'; readonly verdict: 'failed';
     /** The red run's record; null (unknown) when it could not be read before repair replaced it. */
     readonly evidence: TestsActionEvidence | null;
-    readonly recorded: false; readonly repairRoute: IntegrationGateRoute; readonly next: FixedVerificationNextAction | null }
+    readonly recorded: false; readonly repairRoute: IntegrationGateRoute }
   | { readonly kind: 'completed'; readonly verdict: 'failed'; readonly evidence: TestsActionEvidence | null;
-    readonly recorded: false; readonly repairRoute: null; readonly retryWithoutRepair: true;
-    readonly next: FixedVerificationNextAction | null }
+    readonly recorded: false; readonly repairRoute: null; readonly retryWithoutRepair: true }
   | { readonly kind: 'human-handoff'; readonly reason: TestsActionHandoffReason; readonly detail: string };
 
 /** How the gate-step owner settled the action; the record only supplies identity. */
@@ -75,9 +70,6 @@ type GateStepDecision =
   | { readonly kind: 'routed'; readonly route: IntegrationGateRoute; readonly redRun: IntegrationGateRunRecord | null }
   | { readonly kind: 'repair-refused'; readonly detail: string }
   | { readonly kind: 'stopped'; readonly detail: string };
-
-type TestsEvidenceFacts = { readonly agentReviewCurrent?: boolean | null;
-  readonly testsConfigured?: boolean | null; readonly testsCurrent?: boolean | null };
 
 export interface TestsActionDependencies {
   buildIntegrationContext(_slug: string, _options: IntegrationContextOptions): Promise<IntegrationContext>;
@@ -120,38 +112,22 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function needsLandingEvidence(request: TestsActionRequest, mission: Mission): boolean {
-  if (request.policySelection !== null) { return false; }
-  // The fixed sequence decides from exact-current evidence, so the run's evidence must be measured
-  // before it can be read: the integration lane always owes it, and the review lane owes it once an
-  // agent approval stands (TASK-2872.02 SC2).
-  if (mission.status === 'integration' || pendingIntegrationApproval(mission)) { return true; }
-  return mission.status === 'review' && mission.review !== null
-    && currentReviewRound(mission.review).phase === 'approved';
-}
-
-function needsResolvedContext(selected: FixedVerificationNextAction, needsEvidence: boolean): boolean {
-  return selected.kind === 'tests' || needsEvidence;
-}
-
 function stoppedByGateStep(ports: IntegrateWorkflowPorts, error: unknown): boolean {
   return error instanceof IntegrationStopsForHuman || ports.landing.isAbort(error);
 }
 
 /** Map the gate step's own decision to a completion edge; the record never upgrades it. */
 async function settle(slug: string, decision: GateStepDecision, run: IntegrationGateRunRecord | null, tested: string | null,
-  previous: IntegrationGateRunRecord | null,
-  next: (_selection?: 'tests') => Promise<FixedVerificationNextAction | null>): Promise<TestsActionOutcome> {
+  previous: IntegrationGateRunRecord | null): Promise<TestsActionOutcome> {
   if (decision.kind === 'repair-refused') { return handoff('repair-refused', decision.detail); }
   if (decision.kind === 'retry-selected') {
     const evidence = freshRun(decision.redRun, tested, previous, 'failed') ? evidenceOf(decision.redRun) : null;
     return { kind: 'completed', verdict: 'failed', evidence, recorded: false, repairRoute: null,
-      retryWithoutRepair: true, next: await next('tests') };
+      retryWithoutRepair: true };
   }
   if (decision.kind === 'routed') {
     const evidence = freshRun(decision.redRun, tested, previous, 'failed') ? evidenceOf(decision.redRun) : null;
-    return { kind: 'completed', verdict: 'failed', evidence, recorded: false, repairRoute: decision.route,
-      next: await next() };
+    return { kind: 'completed', verdict: 'failed', evidence, recorded: false, repairRoute: decision.route };
   }
   const status = decision.kind === 'passed' ? 'passed' : 'cancelled';
   if (!freshRun(run, tested, previous, status)) {
@@ -159,8 +135,7 @@ async function settle(slug: string, decision: GateStepDecision, run: Integration
       ? handoff('gate-evidence-unavailable', `The gate step passed ${slug}, but no identified gate run was recorded for the tested head.`)
       : handoff('gate-evidence-refused', `The gate step stopped ${slug} without a passing verdict: ${decision.detail}`);
   }
-  return { kind: 'completed', verdict: status, evidence: evidenceOf(run), recorded: false, repairRoute: null,
-    next: await next() };
+  return { kind: 'completed', verdict: status, evidence: evidenceOf(run), recorded: false, repairRoute: null };
 }
 
 /** A rebase that changed the change identity resets what the policy knows, so its choice is asked again on the head that would be tested. */
@@ -177,6 +152,16 @@ function readGateRun(ports: IntegrateWorkflowPorts, checkout: string): Integrati
   try { return ports.gates.readGateRun?.(checkout) ?? null; } catch { return null; }
 }
 
+function staleApprovalDetail(ports: IntegrateWorkflowPorts, slug: string, checkout: string, review?: Mission['review']): string | null {
+  const coverage = review ? ports.gates.approvalCoverage?.(checkout, review) : null;
+  return coverage?.kind === 'stale' ? staleApprovalRecovery(slug, coverage) : null;
+}
+
+export function requireNonStaleIntegrationApproval(ports: IntegrateWorkflowPorts, slug: string, checkout: string, review?: Mission['review']): void {
+  const detail = staleApprovalDetail(ports, slug, checkout, review);
+  if (detail) { throw abortWith(ports.landing, detail); }
+}
+
 /**
  * Integration reads the tests the tests action recorded and never starts a
  * gate. The recorded run must be a complete passing run of the configured plan
@@ -185,12 +170,14 @@ function readGateRun(ports: IntegrateWorkflowPorts, checkout: string): Integrati
  * moved the candidate therefore refuses here, naming tests, until the tests
  * action records a current run. Returns the readiness row text.
  */
-export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, slug: string, baseWorktree: string): string {
+export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, slug: string, baseWorktree: string,
+  review?: Mission['review']): string {
   const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree });
   const tree = ports.gates.captureFinalIntegrationTree(checkout);
   if (!tree.ok) {
     throw abortWith(ports.landing, `Integration of ${slug} cannot read the candidate to check its tests: ${tree.error}`);
   }
+  requireNonStaleIntegrationApproval(ports, slug, checkout, review);
   const configured = ports.gates.loadPhaseGates(checkout, 'preIntegration');
   if (configured.length === 0) {
     if (ports.gates.loadRequirePreIntegration(checkout)) {
@@ -209,26 +196,6 @@ export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, sl
       `Integration of ${slug} needs current passing tests: ${latestRunDetail}. px integrate never runs them. Run px review ${slug} so the tests action records a current run, then retry.`);
   }
   return `${configured.length} integration test(s) passed in recorded run ${run.gateRunId}`;
-}
-
-async function nextAction(ports: IntegrateWorkflowPorts, services: IntegrationMissionServices, slug: string,
-  context: IntegrationContext, policySelection?: 'tests') {
-  const loaded = await services.store.load(missionId(slug));
-  return loaded.kind === 'found' ? fixedVerificationNextAction({ mission: loaded.mission,
-    ...evidenceFacts(ports, slug, context, loaded.mission), policySelection: policySelection ?? null }) : null;
-}
-
-/** Exact-current evidence the fixed sequence needs in the landing lane; unreadable head stays unknown. */
-function evidenceFacts(ports: IntegrateWorkflowPorts, slug: string, context: IntegrationContext,
-  mission: Pick<Mission, 'review'>): TestsEvidenceFacts {
-  const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
-  const tree = ports.gates.captureFinalIntegrationTree(checkout);
-  const configured = ports.gates.loadPhaseGates(checkout, 'preIntegration');
-  const head = tree.ok ? tree.commit ?? null : null;
-  return { agentReviewCurrent: tree.ok ? agentReviewCoversRevision(mission.review, head,
-    ports.gates.approvalCoverage?.(checkout, mission.review) ?? null) : null,
-    testsConfigured: configured.length > 0,
-    testsCurrent: head ? completeCurrentTestsPass(readGateRun(ports, checkout), head, configured, 'equivalent') : null };
 }
 
 async function rebaseTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
@@ -297,28 +264,32 @@ async function resolveTestsContext(ports: IntegrateWorkflowPorts, dependencies: 
 
 type PreparedTestsAction = {
   readonly services: IntegrationMissionServices;
-  readonly selected: Extract<FixedVerificationNextAction, { kind: 'tests' }>;
   readonly resolved: { context: IntegrationContext; executionContext: LiveMissionExecutionContext };
 };
+
+/** The lifecycle guard for a policy-selected run: never during repair, intervention, a recorded blocker or a closed lane. */
+function lifecycleAllowsTests(mission: Mission): boolean {
+  return fixedVerificationNextAction({ mission, policySelection: 'tests' }).kind === 'tests';
+}
+
+/** An approval whose reviewed head moved is refused here, naming the automatic fresh-review recovery. */
+function staleApprovalHandoff(ports: IntegrateWorkflowPorts, slug: string, context: IntegrationContext,
+  mission: Mission): TestsActionOutcome | null {
+  if (pendingIntegrationApproval(mission)) { return null; }
+  const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
+  const detail = staleApprovalDetail(ports, slug, checkout, mission.review);
+  return detail ? handoff('stale-approval', detail) : null;
+}
 
 async function prepareTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
   request: TestsActionRequest): Promise<PreparedTestsAction | { outcome: TestsActionOutcome }> {
   const services = await request.missionServicesFn(ports.process.cwd());
   const loaded = await services.store.load(missionId(request.slug));
-  if (loaded.kind !== 'found') { return { outcome: { kind: 'not-selected', next: null } }; }
-  let selected = fixedVerificationNextAction({ mission: loaded.mission, policySelection: request.policySelection });
-  const needsEvidence = needsLandingEvidence(request, loaded.mission);
-  const resolved = needsResolvedContext(selected, needsEvidence)
-    ? await resolveTestsContext(ports, dependencies, request, services) : null;
-  if (resolved && 'handoff' in resolved) { return { outcome: resolved.handoff }; }
-  if (needsEvidence && resolved) {
-    selected = fixedVerificationNextAction({ mission: loaded.mission,
-      ...evidenceFacts(ports, request.slug, resolved.context, loaded.mission) });
-  }
-  if (selected.kind !== 'tests' || !resolved) {
-    return { outcome: { kind: 'not-selected', next: selected } };
-  }
-  return { services, selected, resolved };
+  if (loaded.kind !== 'found' || !lifecycleAllowsTests(loaded.mission)) { return { outcome: { kind: 'not-selected' } }; }
+  const resolved = await resolveTestsContext(ports, dependencies, request, services);
+  if ('handoff' in resolved) { return { outcome: resolved.handoff }; }
+  const stale = staleApprovalHandoff(ports, request.slug, resolved.context, loaded.mission);
+  return stale ? { outcome: stale } : { services, resolved };
 }
 
 export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies) {
@@ -326,7 +297,7 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     const { slug } = request;
     const prepared = await prepareTestsAction(ports, dependencies, request);
     if ('outcome' in prepared) { return prepared.outcome; }
-    const { services, selected, resolved } = prepared;
+    const { services, resolved } = prepared;
     if (!request.preparedRevision) {
       const rebased = await rebaseTestsAction(ports, dependencies, slug, resolved.context, request, resolved.executionContext);
       if (rebased) { return rebased; }
@@ -339,15 +310,13 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     if (request.preparedRevision && tested !== request.preparedRevision) {
       return handoff('interrupted', `Prepared concurrent revision ${request.preparedRevision} changed to ${tested ?? 'unreadable'} before its gates started.`);
     }
-    if (await choiceChanged(request, tested)) { return { kind: 'not-selected', next: selected }; }
+    if (await choiceChanged(request, tested)) { return { kind: 'not-selected' }; }
     const previous = readGateRun(ports, checkout);
     if (completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'))) {
-      return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true, repairRoute: null,
-        next: await nextAction(ports, services, slug, context) };
+      return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true, repairRoute: null };
     }
     const decision = await runTestsActionGates(ports, dependencies, request, context, services, checkout);
-    return await settle(slug, decision, readGateRun(ports, checkout), tested, previous,
-      selection => nextAction(ports, services, slug, context, selection));
+    return await settle(slug, decision, readGateRun(ports, checkout), tested, previous);
   }
 
   /** Run one policy-selected tests action under the mission's exclusive integration claim. */
@@ -366,6 +335,8 @@ export type PolicyTestsActionOptions = IntegrateOptions & {
   readonly stillSelected?: TestsActionRequest['stillSelected'];
   readonly beforeRepair?: TestsActionRequest['beforeRepair'];
   readonly preparedRevision?: TestsActionRequest['preparedRevision'];
+  /** An enclosing `px integrate` already holds the mission's integration claim for this nested review. */
+  readonly integrationClaimHeld?: boolean;
   readonly jointRepair?: TestsActionRequest['jointRepair'];
   readonly executionContext: MissionExecutionContext;
   readonly missionServicesFn: IntegrationMissionServicesFactory;
@@ -374,7 +345,7 @@ export type PolicyTestsActionOptions = IntegrateOptions & {
 /** The review loop's policy-selected tests action: the integrate claim, rebase and gate owners, never landing. */
 export async function runPolicyTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
   slug: string, options: PolicyTestsActionOptions): Promise<TestsActionOutcome> {
-  return await createTestsActionExecutor(ports, dependencies).runTestsAction({ slug, policySelection: 'tests',
+  return await createTestsActionExecutor(ports, dependencies).runTestsAction({ slug,
     executionContext: options.executionContext, missionServicesFn: options.missionServicesFn,
     seams: integrationSeams(options, ports), configuration: options.configuration, stillSelected: options.stillSelected,
     beforeRepair: options.beforeRepair, preparedRevision: options.preparedRevision, jointRepair: options.jointRepair });

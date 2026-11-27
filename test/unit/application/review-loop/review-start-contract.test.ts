@@ -124,7 +124,8 @@ test('continuation preparation stops after an unreachable provider even when exi
 });
 
 import { fixtureMission, approvedReview, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
-import { revokeApprovedDecision } from '../../../../src/domain/review.js';
+import { changeRevision, revokeApprovedDecision } from '../../../../src/domain/review.js';
+import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
 
 for (const pendingPreparation of [false, true]) {
 test(`continue enters interrupted repair work${pendingPreparation ? ' after early review entry' : ''} before checkpoint checks (TASK-2738, TASK-2822)`, async () => {
@@ -165,6 +166,69 @@ test(`continue enters interrupted repair work${pendingPreparation ? ' after earl
 }
 
 import { RepairCheckpointService } from '../../../../src/application/repair-checkpoint-service.js';
+import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
+
+test('operator recovery of a retained gate returns an already-open candidate to concurrent review (PX-0077)', async () => {
+  const review = revokeApprovedDecision(approvedReview(slug), 1, {
+    revokedAt: '2026-10-01T12:00:00Z', revokedBy: 'workflow', reason: 'gate failed',
+    cause: { kind: 'integration-gate-failure', gate: 'npm test' },
+  });
+  const mission = fixtureMission(slug, { assignee: agentFamily('claude'), review,
+    declaredGates: ['npm test'], successCriteria: ['repair works'], checkpoints: [{
+      missionId: fixtureMission(slug).id, name: 'CP-6', goalCheck: [], nextActionText: 'repair',
+      repair: { incidentId: 'incident-6', command: 'npm test', attempt: 1,
+        authorizedGates: ['npm test'], authorizedCriteria: ['repair works'], evidenceRecorded: false, verified: false },
+    }] });
+  const store = inMemoryTransitionStore(mission);
+  const order: string[] = [];
+  const observed = new Set<string>();
+  const round = review.rounds.at(-1)!.number;
+  let agentStarted = () => {};
+  const agentStart = new Promise<void>(resolve => { agentStarted = resolve; });
+  const fake = fakeReviewLoopPorts({ slug, missionStore: store, lifecycle: new MissionLifecycleService(store),
+    state: new ReviewState(slug, { implementer: 'claude', reviewer: 'codex', round }),
+    reviewPreparation: { reviewPreparation: async () => ({ ok: true }) },
+    policyActions: {
+      select: async () => ({ action: 'agent', failure: null }),
+      selectRound: async () => ({ plan: syntheticPolicyArtifactV2().roundPlan, failure: null }),
+      runTests: async () => assert.fail('the prepared round owes the concurrent plan'),
+      runConcurrentTests: async () => {
+        order.push('tests-start'); await agentStart; order.push('tests-verdict');
+        return { kind: 'completed', verdict: 'passed' };
+      },
+      withdrawHuman: async () => assert.fail('both checks pass'),
+      rebaseInProgress: () => false,
+    },
+    reviewStarts: { observe: async ({ actualAction, verdictCorrelation }) => {
+      if (!observed.has(verdictCorrelation)) { order.push(`${actualAction}-start`); }
+      observed.add(verdictCorrelation);
+    } },
+    agents: { launch: async launch => {
+      if (launch.role === 'implementer') { order.push('repair-start'); }
+      else { await launch.onStarted?.({ agent: launch.agent, runId: 'review-run' }); agentStarted(); }
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    artifacts: { consumeReviewer: async () => {
+      order.push('agent-verdict'); return { consumed: true, ok: true as const, reviewState: 'APPROVED' };
+    } },
+  });
+  Object.assign(fake.ports, { retainedRepair: {
+    read: async () => ({ evidence: { incidentId: 'retained', command: 'npm test', cwd: fake.ports.worktree,
+      exitCode: 1, captureComplete: true, stdoutPath: '/retained/out', stderrPath: '/retained/err' }, stdout: 'failed', stderr: '' }),
+    verify: async () => { order.push('repair-verified'); return { ok: true, command: 'npm test' }; },
+    checkpoints: { open: async () => ({ name: 'CP-6', version: 1 }), readBlocker: async () => undefined,
+      verify: async () => {
+        const loaded = await store.load(mission.id);
+        if (loaded.kind !== 'found') { return assert.fail('missing mission'); }
+        await store.save({ ...loaded.mission, checkpoints: [] }, loaded.version);
+      } },
+  } });
+
+  await runReviewLoop({ slug, isContinue: true, operatorInvocation: true, operatorAllowanceRecoveryRound: round }, fake.ports);
+
+  assert.deepEqual(order, ['repair-start', 'repair-verified', 'human-start', 'tests-start', 'agent-start', 'tests-verdict', 'agent-verdict']);
+  assert.equal(fake.current()?.round, round);
+});
 
 for (const failure of ['original check', 'new blocker'] as const) {
   test(`acknowledged continuation still stops on ${failure} (TASK-2759)`, async () => {
@@ -244,7 +308,7 @@ test('start fails closed when the Mission store cannot load the assignee (TASK-2
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { pendingReview } from '../../../fixtures/mission-builders.js';
 import { requestedChangesReview } from '../../../fixtures/mission-builders.js';
-import { applyImplementerCommand, changeRevision, reviewFindingId } from '../../../../src/domain/review.js';
+import { applyImplementerCommand, reviewFindingId } from '../../../../src/domain/review.js';
 import { reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 
 for (const dryRun of [false, true]) {
@@ -364,6 +428,89 @@ test('continuing pending preparation after a restart re-runs submission before r
   assert.deepEqual(fake.launches, []);
   assert.deepEqual(fake.exits, [1]);
 });
+
+for (const providerFeedback of [true, false, 'unavailable'] as const) {
+  test(`direct review stands down an approval before retained repair (provider-feedback=${providerFeedback}, PX-0077)`, async () => {
+    const original = approvedReview(slug);
+    const round = original.rounds[0];
+    assert.equal(round.decision?.kind, 'approved');
+    const revision = changeRevision('reviewed-head');
+    const review = { ...original, rounds: [{ ...round, decision: { ...round.decision, revision } }] } as typeof original;
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review, reviewPreparationPending: true,
+      assignee: round.implementer, declaredGates: ['npm test'], successCriteria: ['repair works'],
+      checkpoints: [{ missionId: missionId(slug), name: 'CP-6', goalCheck: [], nextActionText: 'repair',
+        repair: { incidentId: 'incident-6', command: 'npm test', attempt: 1,
+          authorizedGates: ['npm test'], authorizedCriteria: ['repair works'], evidenceRecorded: false, verified: false } }],
+    }));
+    const lifecycle = new MissionLifecycleService(store);
+    const revoke = new RevokeReviewDecisionUseCase(store, lifecycle);
+    const effects: string[] = [];
+    const fake = fakeReviewLoopPorts({ slug, missionStore: store, lifecycle,
+      state: new ReviewState(slug, { reviewer: round.reviewer, implementer: round.implementer, round: 1, phase: 'approved' }),
+      humanFeedback: {
+        reconcile: async (_state, reviewedRevision) => {
+          effects.push('provider');
+          assert.equal(reviewedRevision, revision);
+          if (providerFeedback === 'unavailable') { throw new Error('provider unavailable'); }
+          return providerFeedback ? { source: 'review:4709', author: 'human', state: 'current', disposition: 'REQUEST_CHANGES',
+            approval: false, reason: 'fix review continuation', findings: [{ id: 'H1', summary: 'fix review continuation' }] } : null;
+        },
+        acknowledge: async () => assert.fail('review preparation must preserve the unconsumed finding'),
+      },
+      reviewPreparation: { reviewPreparation: async () => { effects.push('prepare'); return { ok: false, error: 'stop after preparation' }; } },
+    });
+    Object.assign(fake.ports, {
+      approvalRevocation: { revoke: async (input: { round: number; reason: string; operator: string }) => {
+        effects.push('revoke');
+        const outcome = await revoke.execute({ ...input, slug, occurredAt: '2026-10-01T12:00:00Z' });
+        assert.equal(outcome.status, 'completed');
+        return { ok: true };
+      } },
+      retainedRepair: {
+        read: async () => {
+          effects.push('retained');
+          assert.equal(store.mission().review?.rounds.at(-1)?.number, 2);
+          return { evidence: { incidentId: 'retained', command: 'npm test', cwd: fake.ports.worktree, exitCode: 1,
+            captureComplete: true, stdoutPath: '/retained/out', stderrPath: '/retained/err' }, stdout: 'failed', stderr: '' };
+        },
+        verify: async () => ({ ok: true, command: 'npm test' }),
+        checkpoints: { open: async () => ({ name: 'CP-6', version: 1 }), readBlocker: async () => undefined, verify: async () => {} },
+      },
+    });
+    await runReviewLoop({ slug, isContinue: true, operatorInvocation: true, reboundsPerRound: 1 }, fake.ports);
+    assert.deepEqual(effects, ['provider', 'revoke', 'retained', 'prepare']);
+    const previous = store.mission().review?.rounds[0]?.decision;
+    assert.equal(previous?.kind === 'approved' ? previous.revocation?.revokedBy : null,
+      providerFeedback === true ? 'human' : 'operator');
+    assert.equal(fake.launches.some(launch => launch.role === 'reviewer'), false);
+  });
+}
+
+test('autonomous entry preserves an effective approval instead of resuming retained repair (PX-0077)', async () => {
+  const review = approvedReview(slug);
+  const round = review.rounds[0];
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review,
+    reviewPreparationPending: true, assignee: round.implementer, declaredGates: ['npm test'],
+    successCriteria: ['repair works'], checkpoints: [{ missionId: missionId(slug), name: 'CP-6', goalCheck: [],
+      nextActionText: 'repair', repair: { incidentId: 'incident-6', command: 'npm test', attempt: 1,
+        authorizedGates: ['npm test'], authorizedCriteria: ['repair works'], evidenceRecorded: false, verified: false } }],
+  }));
+  const fake = fakeReviewLoopPorts({ slug, missionStore: store, lifecycle: new MissionLifecycleService(store),
+    state: new ReviewState(slug, { reviewer: round.reviewer, implementer: round.implementer, round: 1, phase: 'approved' }),
+    humanFeedback: { reconcile: async () => assert.fail('autonomous entry must not require a strict provider read') },
+  });
+  Object.assign(fake.ports, {
+    approvalRevocation: { revoke: async () => assert.fail('autonomous entry cannot stand down an operator approval') },
+    retainedRepair: { read: async () => assert.fail('retained repair waits until the approval is stood down') },
+  });
+
+  await runReviewLoop({ slug, isContinue: true, reboundsPerRound: 1 }, fake.ports);
+
+  assert.deepEqual(fake.exits, [1]);
+  assert.match(fake.errors.join('\n'), new RegExp(`Retained verification for ${slug} is waiting for a direct operator review`));
+  assert.equal(store.mission().review, review);
+});
+
 // TASK-2806: a settled retained repair must reach a distinct, observable outcome.
 for (const outcome of ['completed', 'failed', 'cancelled'] as const) {
   test(`retained repair ${outcome} outcome stays distinguishable at continuation (TASK-2806)`, async () => {

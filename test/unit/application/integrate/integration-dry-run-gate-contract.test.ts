@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createIntegrationGateStep, type GateStepRequest } from '../../../../src/application/integrate/gates.js';
-import { runReviewStepTestsEntry } from '../../../../src/application/integrate-entry.js';
 import { setLogger } from '../../../../src/application/presentation/cli-format.js';
-import { createTestsActionExecutor } from '../../../../src/application/integrate/tests-action.js';
+import { createTestsActionExecutor, requireCurrentIntegrationTests } from '../../../../src/application/integrate/tests-action.js';
 import type { IntegrateWorkflowPorts, IntegrationGateFailureRequest, IntegrationGateRunResult } from '../../../../src/application/ports/integrate-workflow.js';
 import type { ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
 import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
@@ -142,62 +141,6 @@ test('gate step fails closed when mandatory preIntegration is missing (PX-0031)'
 // The executor drives the real gate-step owner above; rebase, gate runner and
 // rebound kernel are the recorded boundaries each case asserts against.
 
-test('the review tests entry resolves the mission checkout and passes the composed repair launcher to the executor (TASK-2859.17)', async () => {
-  const slug = 'px-review-tests-entry';
-  const executionContext = missionExecutionContext({ missionId: slug, missionWorktree: '/fixture/mission' });
-  const missionServicesFn = async () => integrationServices();
-  const launches: Array<{ step: string; worktree?: string }> = [];
-  const ports = stubIntegrateWorkflowPorts({
-    missionContext: { resolve: (resolvedSlug, root) => {
-      assert.equal(resolvedSlug, slug);
-      assert.equal(root, '/fixture/operator-root', 'composition supplies the repository root, not process.cwd');
-      return { ok: true, context: executionContext };
-    } },
-    agents: { startAgent: async (step, options) => {
-      launches.push({ step, worktree: options.worktree });
-      return { agent: 'codex', result: { status: 0 } };
-    } },
-  });
-  const outcome = await runReviewStepTestsEntry(slug, { executionRoot: '/fixture/operator-root', missionServicesFn }, ports, {
-    runTestsAction: async request => {
-      assert.equal(request.slug, slug);
-      assert.equal(request.policySelection, null, 'the executor owns exact-current fixed-policy selection');
-      assert.equal(request.executionContext, executionContext);
-      assert.equal(request.missionServicesFn, missionServicesFn);
-      assert.deepEqual(await request.seams.startAgentFn('act-on-review', {
-        prompt: 'repair the failed integration gate', worktree: executionContext.missionWorktree,
-      }), { agent: 'codex', result: { status: 0 } });
-      return { kind: 'human-handoff', reason: 'repair-refused', detail: 'fixture stop after launch' };
-    },
-  });
-
-  assert.deepEqual(launches, [{ step: 'act-on-review', worktree: '/fixture/mission' }]);
-  assert.deepEqual(outcome, { kind: 'human-handoff', reason: 'repair-refused', detail: 'fixture stop after launch' });
-});
-
-test('the review tests entry fails closed when its mission context or services are unavailable (TASK-2859.17)', async () => {
-  const slug = 'px-review-tests-unavailable';
-  let executions = 0;
-  const executor = { runTestsAction: async () => {
-    executions++;
-    return { kind: 'not-selected' as const, next: null };
-  } };
-  const unresolved = stubIntegrateWorkflowPorts({
-    missionContext: { resolve: () => ({ ok: false, reason: 'mission checkout is unavailable' }) },
-  });
-  assert.deepEqual(await runReviewStepTestsEntry(slug, { executionRoot: '/fixture/operator' }, unresolved, executor), {
-    kind: 'human-handoff', reason: 'mission-unavailable', detail: 'mission checkout is unavailable',
-  });
-
-  const resolved = stubIntegrateWorkflowPorts({ missionContext: { resolve: () => ({
-    ok: true, context: missionExecutionContext({ missionId: slug, missionWorktree: '/fixture/mission' }),
-  }) } });
-  assert.deepEqual(await runReviewStepTestsEntry(slug, { executionRoot: '/fixture/operator' }, resolved, executor), {
-    kind: 'human-handoff', reason: 'mission-unavailable', detail: `Mission services are unavailable for ${slug}.`,
-  });
-  assert.equal(executions, 0, 'an incomplete entry never reaches the tests-action owner');
-});
-
 type GateRunRecord = NonNullable<ReturnType<NonNullable<IntegrateWorkflowPorts['gates']['readGateRun']>>>;
 const HEAD = 'c'.repeat(40);
 const plan = gates.map(({ key, command }) => ({ key, command }));
@@ -205,7 +148,7 @@ const passedRun = (gateRunId: string | null, revision = HEAD, ran = plan): GateR
   current: true, carried: null, gates: ran, outcomes: ran.map(gate => ({ ...gate, exitCode: 0, result: 'passed' as const })) });
 
 async function testsAction(options: { status?: Mission['status']; review?: Mission['review']; result?: IntegrationGateRunResult;
-  previous?: GateRunRecord | null; claim?: boolean; holder?: string; stillSelected?: (_revision: string) => Promise<boolean>; rebase?: () => void; selection?: 'tests' | null; refuseRepair?: string;
+  previous?: GateRunRecord | null; claim?: boolean; holder?: string; stillSelected?: (_revision: string) => Promise<boolean>; rebase?: () => void; refuseRepair?: string;
   redUnreadable?: boolean; results?: IntegrationGateRunResult[]; validationWriteFails?: boolean; configured?: typeof gates;
   beforeRepair?: () => Promise<void>; preparedRevision?: string; jointRepair?: (_revision: string) => Promise<boolean>;
   repairRevision?: string; approvedHead?: string } = {}) {
@@ -253,7 +196,7 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
       },
     },
     verification: { formatVerificationCommand: () => 'npm test' },
-    landing: { createAbort: () => Object.assign(new Error('aborted'), { name: 'IntegrationAbort' }),
+    landing: { createAbort: message => Object.assign(new Error(message ?? 'aborted'), { name: 'IntegrationAbort' }),
       isAbort: error => (error as Error)?.name === 'IntegrationAbort' },
   });
   const executor = createTestsActionExecutor(ports, {
@@ -263,8 +206,7 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
     runRequiredLocalGates: request => createIntegrationGateStep(ports).runRequiredLocalGates(request),
   });
   const executionContext = missionExecutionContext({ missionId: slug, missionWorktree: '/fixture/mission' });
-  const run = () => quiet(() => executor.runTestsAction({ slug, policySelection: options.selection === undefined ? 'tests' : options.selection,
-    executionContext, missionServicesFn: async () => services, stillSelected: options.stillSelected,
+  const run = () => quiet(() => executor.runTestsAction({ slug, executionContext, missionServicesFn: async () => services, stillSelected: options.stillSelected,
     beforeRepair: options.beforeRepair, preparedRevision: options.preparedRevision, jointRepair: options.jointRepair,
     seams: {
       // The rebound kernel boundary: it owns the transition to active and the repair rerun.
@@ -281,8 +223,20 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
       transitionTaskFn: async () => { throw new Error('the rebound kernel owns lifecycle changes'); },
       applyAgentFallbackFn: async () => { throw new Error('the rebound kernel owns fallback selection'); },
     } }));
-  return { run, calls, received, unsuccessful, executionContext, mission: () => mission };
+  return { run, calls, received, unsuccessful, executionContext, mission: () => mission, ports };
 }
+
+test('review and integration name the stale approval before missing gate evidence (PX-0077)', async () => {
+  const review = approvedReview('px-tests-action');
+  const fixture = await testsAction({ status: 'integration', review, approvedHead: 'f'.repeat(40) });
+  const outcome = await fixture.run();
+  assert.equal(outcome.kind, 'human-handoff');
+  if (outcome.kind !== 'human-handoff') { return; }
+  assert.equal(outcome.reason, 'stale-approval');
+  assert.match(outcome.detail, /Run px review px-tests-action; it stands down the stale approval and starts the fresh round automatically/);
+  await assert.rejects(quiet(async () => requireCurrentIntegrationTests(fixture.ports, 'px-tests-action', '/fixture', review)), /Run px review px-tests-action/);
+  assert.deepEqual(fixture.calls, ['release'], 'neither command runs a gate or enters repair');
+});
 
 for (const [lane, review] of [['review', pendingReview('px-tests-action')], ['active', null]] as const) {
   test(`a selected tests action in ${lane} rebases, then runs the full plan without landing eligibility or approval (TASK-2859.14)`, async () => {
@@ -290,8 +244,7 @@ for (const [lane, review] of [['review', pendingReview('px-tests-action')], ['ac
     const outcome = await fixture.run();
     assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'rebase precedes every gate; no preflight, recovery or landing boundary ran');
     assert.deepEqual(outcome, { kind: 'completed', verdict: 'passed', recorded: false, repairRoute: null,
-      evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: plan.map(gate => ({ ...gate, exitCode: 0 })) },
-      next: { kind: 'agent-review', reason: 'review-unfinished' } });
+      evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: plan.map(gate => ({ ...gate, exitCode: 0 })) } });
     assert.equal(fixture.mission().status, lane, 'no approval or lane change was fabricated');
     assert.deepEqual(fixture.unsuccessful, [], 'a green first run writes no integration-validation marker for landing to reuse');
     assert.deepEqual(fixture.received.runner?.gates, gates, 'the complete configured plan ran, not a validated subset');
@@ -312,8 +265,7 @@ test('a failed tests action routes repair through the rebound kernel and returns
   const outcome = await fixture.run();
   assert.deepEqual(fixture.calls, ['rebase', 'gates', 'rebound', 'release']);
   assert.deepEqual(outcome, { kind: 'completed', verdict: 'failed', recorded: false, repairRoute: { route: 'blocked', rebounds: 1 },
-    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: [{ ...plan[0], exitCode: 7 }] },
-    next: { kind: 'agent-review', reason: 'review-unfinished' } }, 'the red run is the verdict, not the repair rerun');
+    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: [{ ...plan[0], exitCode: 7 }] } }, 'the red run is the verdict, not the repair rerun');
   assert.equal(fixture.received.route?.implementer, 'codex');
   assert.equal(fixture.received.route?.repositoryId, 'test-repo');
   assert.equal(fixture.received.route?.testedRevision, HEAD);
@@ -321,20 +273,6 @@ test('a failed tests action routes repair through the rebound kernel and returns
   assert.equal(fixture.unsuccessful.length, 1, 'the failed run stays recorded once through the validation writer');
   assert.equal(selections, 1, 'policy selection is checked before the run; the red verdict enters rebound directly');
 });
-
-for (const [name, repairRevision, expected] of [
-  ['unchanged', HEAD, { kind: 'human-review', reason: 'integrate-shortcut-eligible' }],
-  ['changed', 'e'.repeat(40), { kind: 'agent-review', reason: 'review-unfinished' }],
-] as const) {
-  test(`a green rebound rerun on an ${name} revision routes from current checks (TASK-2872.01)`, async () => {
-    const failedGate = { ...gates[0], exitCode: 7, stdout: '', stderr: 'unit defect' };
-    const fixture = await testsAction({ review: approvedReview('px-tests-action'), approvedHead: HEAD, repairRevision,
-      result: receipt({ ok: false, executed: 1, failedGate, outcomes: [failedGate], error: 'red gate' }) });
-    const outcome = await fixture.run();
-    assert.deepEqual(outcome.kind === 'completed' && outcome.next, expected);
-    assert.deepEqual(fixture.calls, ['rebase', 'gates', 'rebound', 'release'], 'one red run enters the rebound owner once');
-  });
-}
 
 test('a concurrent red verdict waits for the automated join before entering the one repair owner (TASK-2867.08)', async () => {
   const failedGate = { ...gates[0], exitCode: 7, stdout: '', stderr: 'unit defect' };
@@ -381,8 +319,7 @@ test('a synthetic policy re-selection cannot bypass repair after a red verdict (
   const failed = await fixture.run();
   assert.deepEqual(failed, { kind: 'completed', verdict: 'failed', recorded: false,
     repairRoute: { route: 'blocked', rebounds: 1 },
-    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: [{ ...plan[0], exitCode: 7 }] },
-    next: { kind: 'agent-review', reason: 'review-unfinished' } });
+    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: [{ ...plan[0], exitCode: 7 }] } });
   assert.deepEqual(fixture.calls, ['rebase', 'gates', 'rebound', 'release']);
   assert.equal(evaluations, 1, 'the artifact is checked before the run, not after its red verdict');
   assert.equal(fixture.unsuccessful.length, 1, 'the red verdict wrote one unsuccessful validation fact');
@@ -394,7 +331,6 @@ test('a cancelled tests action records its verdict and returns control without r
   const outcome = await fixture.run();
   assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release']);
   assert.equal(outcome.kind === 'completed' && outcome.verdict, 'cancelled');
-  assert.deepEqual(outcome.kind === 'completed' && outcome.next, { kind: 'agent-review', reason: 'review-unfinished' });
 });
 
 test('a restarted tests action reuses the settled exact-head run instead of writing it twice (TASK-2859.14)', async () => {
@@ -405,67 +341,13 @@ test('a restarted tests action reuses the settled exact-head run instead of writ
   assert.equal(outcome.kind === 'completed' && outcome.evidence?.gateRunId, 'run-1');
 });
 
-test('a policy selection runs the tests action after an agent approval moved the lane, never landing, and not before a review lane exists (TASK-2859.14, PX-0074.01)', async () => {
+test('a policy selection runs the tests action after an agent approval moved the lane, never landing (TASK-2859.14, PX-0074.01)', async () => {
   const fixture = await testsAction({ status: 'integration', review: approvedReview('px-tests-action') });
   assert.equal((await fixture.run()).kind, 'completed', 'integration-lane');
   assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'tests ran without landing');
   assert.equal(fixture.mission().status, 'integration', 'no approval, lane change or landing was recorded');
-  const reviewLane = await testsAction({ selection: null });
-  assert.equal((await reviewLane.run()).kind, 'not-selected', 'the fixed sequence reviews before it tests');
-  assert.deepEqual(reviewLane.calls, ['release']);
 });
 
-// The fixed sequence (decisions 5 and 7): an approved candidate in the landing lane owes the tests action
-// when configured tests have no exact-current passing run; nothing else schedules it (TASK-2859.17).
-test('the fixed sequence runs missing tests for an approved landing candidate: rebase first, full plan, no landing (TASK-2859.17)', async () => {
-  const fixture = await testsAction({ status: 'integration', review: approvedReview('px-tests-action'), selection: null, approvedHead: HEAD });
-  const outcome = await fixture.run();
-  assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release']);
-  assert.deepEqual(outcome, { kind: 'completed', verdict: 'passed', recorded: false, repairRoute: null,
-    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: plan.map(gate => ({ ...gate, exitCode: 0 })) },
-    next: { kind: 'integration-handoff', reason: 'fixed-sequence-complete' } });
-  assert.equal(fixture.mission().status, 'integration', 'no approval, lane change or landing was recorded');
-  assert.deepEqual(fixture.received.runner?.gates, gates, 'the complete configured plan ran');
-  assert.equal(fixture.received.runner?.slug, 'px-tests-action');
-});
-
-// TASK-2872.02 SC2: repair certification reads only a recorded run and integrate starts none, so an
-// interrupted approval-retention repair without a receipt is owed the same action from review and active.
-test('the fixed sequence runs missing tests for an interrupted approval-retention repair in the active lane (TASK-2872.02)', async () => {
-  const base = approvedReview('px-tests-action');
-  const current = currentReviewRound(base);
-  const review = { ...base, rounds: replaceCurrentRound(base, { ...current, integrationRepairAssessment: {
-    assessedAt: '2026-11-17T10:01:00Z', approvedRevision: current.subject.revision, candidateRevision: current.subject.revision,
-    failedGate: 'unit', outcome: 'pending' as const, repair: { startedAt: '2026-11-17T10:00:30Z',
-      cause: { kind: 'integration-gate-failure' as const, gate: 'unit' } } } }) };
-  const fixture = await testsAction({ status: 'active', review, selection: null, approvedHead: 'f'.repeat(40) });
-  const outcome = await fixture.run();
-  assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'the retained repair gets its recorded run without a landing step');
-  assert.equal(outcome.kind === 'completed' && outcome.verdict, 'passed');
-  assert.equal(fixture.mission().status, 'active', 'the tests action fabricates no lane change');
-});
-
-test('the fixed sequence routes a red landing-candidate run through the rebound kernel (TASK-2859.17)', async () => {
-  const failedGate = { ...gates[0], exitCode: 7, stdout: '', stderr: 'unit defect' };
-  const fixture = await testsAction({ status: 'integration', review: approvedReview('px-tests-action'), selection: null, approvedHead: HEAD,
-    result: receipt({ ok: false, executed: 1, failedGate, outcomes: [failedGate], error: 'red gate' }) });
-  const outcome = await fixture.run();
-  assert.deepEqual(fixture.calls, ['rebase', 'gates', 'rebound', 'release']);
-  assert.equal(outcome.kind === 'completed' && outcome.verdict, 'failed');
-  assert.equal(fixture.received.route?.testedRevision, HEAD);
-  assert.equal(fixture.mission().status, 'active', 'the rebound kernel owns the repair transition');
-});
-
-for (const [name, options] of [
-  ['an exact-current passing run', { previous: passedRun('run-1') }],
-  ['no configured tests', { configured: [] as unknown as typeof gates }],
-] as const) {
-  test(`the fixed sequence leaves an approved landing candidate for the human with ${name} (TASK-2859.17)`, async () => {
-    const fixture = await testsAction({ status: 'integration', review: approvedReview('px-tests-action'), selection: null, approvedHead: HEAD, ...options });
-    assert.deepEqual(await fixture.run(), { kind: 'not-selected', next: { kind: 'integration-handoff', reason: 'fixed-sequence-complete' } });
-    assert.deepEqual(fixture.calls, ['release'], 'no rebase or gate ran');
-  });
-}
 
 test('a tests recommendation is asked again on the rebased head and a changed choice runs no gate (TASK-2859.19)', async () => {
   const asked: string[] = [];

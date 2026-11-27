@@ -16,7 +16,6 @@ import { agentFamily } from '../../domain/agents.js';
 import { evaluateTaskStatusForIntegration, resolveAuthoritativeApprovalAt } from './approval.js';
 import { abortWith, resolveIntegrationTaskPath } from './support.js';
 import type { IntegrateReviewPort, IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
-import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 
 export type IntegrationRecoveryContext = Pick<IntegrationContext, 'slug' | 'approval' | 'missionStatus'>
   // Optional only because a closeout may recover a decided lane after its mission
@@ -39,9 +38,8 @@ export function assertRecoveredIntegrationHandoff(
   landing: IntegrateWorkflowPorts['landing'],
   slug: string,
 ): void {
-  const action = recovered.kind === 'found' ? fixedVerificationNextAction({ mission: recovered.mission }) : null;
-  if (action?.kind === 'integration-handoff' || (action?.kind === 'wait' && action.reason === 'complete')) { return; }
-  throw abortWith(landing, `Mission ${slug} did not reach the fixed integration handoff after lifecycle recovery.`);
+  if (recovered.kind === 'found' && (recovered.mission.status === 'integration' || recovered.mission.status === 'done')) { return; }
+  throw abortWith(landing, `Mission ${slug} did not reach the integration lane after lifecycle recovery.`);
 }
 
 function composeMissionRecoveryDependencies(ports: IntegrateWorkflowPorts) {

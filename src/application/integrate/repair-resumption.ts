@@ -18,7 +18,6 @@ import { carriedRetentionValidation, retainIntegrationApproval, type RetentionOu
 import { IntegrationStopsForHuman, reviewBeforeIntegration } from './review-before-integration.js';
 import type { IntegrateSeams } from './gates.js';
 import { abortWith, projectBacklogTransition } from './support.js';
-import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 
 interface RepairExecution {
   slug: string; services: IntegrationMissionServices; ports: IntegrateWorkflowPorts;
@@ -67,8 +66,8 @@ async function certifyPendingIntegrationRepair(slug: string, services: Integrati
   ports: IntegrateWorkflowPorts, context: MissionExecutionContext): Promise<IntegrationRepairCertification | null> {
   const loaded = await services.store.load(missionId(slug));
   if (loaded.kind !== 'found') { throw new Error('Integration repair mission is unavailable'); }
-  const action = fixedVerificationNextAction({ mission: loaded.mission });
-  if (action.kind === 'human-handoff' && action.reason === 'recorded-blocker') {
+  // A recorded repair blocker is the human-only authority; only then must the locked contract be valid.
+  if (loaded.mission.checkpoints?.some(checkpoint => checkpoint.repair?.blocker)) {
     const diagnostic = repairContractFailure(loaded.mission.checkpoints, loaded.mission.declaredGates, loaded.mission.successCriteria)
       ?? 'Invalid locked contract requires human review.';
     throw new StructuredFailure(diagnostic, failureReason('mission-contract-incomplete', 'verification'));

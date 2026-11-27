@@ -1,21 +1,19 @@
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
-// Exact unchanged repairs retain the original approval without model dispatch.
+// Exact unchanged repairs preserve their assessment while a direct review still opens a fresh round.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../../src/adapters/agents/agents.js';
 import { run } from '../../../src/composition/create-cli.js';
-import { integrationRepairCheckpoint, openRepairFixture } from '../../lib/integration-repair-fixture.js';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import { openRepairFixture, fixturePolicyBinding } from '../../lib/integration-repair-fixture.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 
-// TASK-2872.02: integrate starts no gate, so the review entry's tests action owns the red run, its repair and recertification.
-async function recordTestsAndRepair(slug: string, worktree: string): Promise<number> {
+// TASK-2872.02: integrate starts no gate, so the fresh review's tests action owns verification.
+async function recordFreshReview(slug: string, worktree: string, output: string[]): Promise<number> {
   return await run(['review', slug], {
     baseCwd: worktree,
-    log: () => '',
-    error: () => '',
+    log: line => { output.push(String(line)); return null; },
+    error: line => { output.push(String(line)); return null; },
   });
 }
 
@@ -23,9 +21,10 @@ import { projectReviewHistory } from '../../../src/application/projections/missi
 import { SqliteClassifierStatisticsReader } from '../../../src/adapters/sqlite/classifier-statistics-reader.js';
 import { SqliteReviewClassificationStore } from '../../../src/adapters/sqlite/review-classification-store.js';
 
-test('unchanged validated integration repair retains original approval without model dispatch and stops for human landing (TASK-2734)', async (t) => {
-  const fixture = await openRepairFixture({ slug: 'task-9734', recordBaseline: true,
-    gateCommand: 'test -f "$PARALLIX_HOME/green" || { echo "AssertionError: transient fixture failure" >&2; exit 1; }' });
+test('unchanged validated integration repair survives direct fresh-round review and stops for human landing (TASK-2734, PX-0077)', async (t) => {
+  // POMDP owns verification scheduling, so the fixture pins a usable policy and a passing fresh-round gate.
+  const fixture = await openRepairFixture({ slug: 'task-9734', recordBaseline: true, verificationPolicy: fixturePolicyBinding(),
+    gateCommand: ':' });
   t.after(() => fixture.close());
   const original = await fixture.load();
   const round = original.review!.rounds[0];
@@ -44,44 +43,45 @@ test('unchanged validated integration repair retains original approval without m
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
     invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
     resultPromise: (async () => {
-      if (/^Mode: review\./m.test(prompt)) { reviews++; throw new Error('reviewer must not launch'); }
+      if (/^Mode: review\./m.test(prompt)) {
+        reviews++;
+        const current = await fixture.load();
+        const fresh = current.review!.rounds.at(-1)!;
+        assert.equal(await run(['verdict', 'approve', '--slug', fixture.slug, '--actor', fresh.reviewer,
+          '--expected-version', String(await fixture.version()), '--comment', 'Fresh round verified the retained repair'],
+        { baseCwd: fixture.worktree, log: () => '', error: () => '' }), 0);
+        return { status: 0, stdout: '', stderr: '' };
+      }
       repairs++;
-      fs.writeFileSync(path.join(fixture.repo, 'upstream.txt'), 'Unrelated base advancement during repair\n');
-      fixture.git(fixture.repo, ['add', 'upstream.txt']);
-      fixture.git(fixture.repo, ['commit', '-m', 'Advance base during live repair']);
-      fs.writeFileSync(path.join(process.env.PARALLIX_HOME!, 'green'), 'ok');
-      const checkpoint = integrationRepairCheckpoint(prompt);
-      assert.ok(checkpoint);
-      assert.equal(await run(['checkpoint', 'record', '--slug', fixture.slug, '--name', checkpoint,
-        '--criterion', 'feature ships', '--evidence', 'feature.txt; transient gate fixed', '--next', 'Revalidate and retain when patch unchanged'],
-      { baseCwd: fixture.worktree, log: () => '', error: () => '' }), 0);
-      return { status: 0, stdout: '', stderr: '' };
+      throw new Error('a passing fresh round must not launch an implementer');
     })(),
   }));
-  assert.equal(await recordTestsAndRepair(fixture.slug, fixture.worktree), 0);
+  const output: string[] = [];
+  assert.equal(await recordFreshReview(fixture.slug, fixture.worktree, output), 0, output.join('\n'));
   const mission = await fixture.load();
-  assert.equal(repairs, 1); assert.equal(reviews, 0);
+  assert.equal(repairs, 0); assert.equal(reviews, 1);
   assert.equal(mission.status, 'integration');
-  assert.notEqual(fixture.git(fixture.repo, ['rev-parse', 'main']), round.subject.baseline, 'the base advanced during the live repair');
-  assert.equal(fixture.git(fixture.repo, ['show', 'main:upstream.txt']), 'Unrelated base advancement during repair');
-  const restored = mission.review!.rounds.at(-1)!;
+  const restored = mission.review!.rounds[0];
+  const fresh = mission.review!.rounds.at(-1)!;
   assert.equal(restored.decision?.kind, 'approved');
-  assert.equal(restored.integrationRepairAssessment?.outcome, 'retained');
+  assert.deepEqual(restored.integrationRepairAssessment, restoredAssessment,
+    'fresh review preserves the historical restoration assessment without renewing it');
   assert.equal(restored.decision?.kind === 'approved' && restored.decision.source.kind, 'mechanical-restoration');
   assert.deepEqual(restored.decision?.kind === 'approved' && restored.decision.source, source, 'historical source survives repair and SQLite reload');
+  assert.ok(restored.decision?.kind === 'approved' && restored.decision.revocation,
+    'direct review stands down the retained approval without erasing its assessment');
+  assert.equal(fresh.decision?.kind, 'approved', 'the fresh round records its own reviewer decision');
   const history = projectReviewHistory(mission.review!);
-  assert.equal(mission.review!.rounds.length, 1, 'no revoke/restore churn');
+  assert.equal(mission.review!.rounds.length, 2, 'direct review opens exactly one fresh round');
   assert.equal(restored.decision?.revision, fixture.approvedRevision);
-  assert.equal(history.at(-1)?.integrationRepairAssessment?.approvedRevision, fixture.approvedRevision);
-  assert.equal(history.at(-1)?.integrationRepairAssessment?.validation?.sha, restored.integrationRepairAssessment?.candidateRevision);
+  assert.equal(history[0]?.integrationRepairAssessment?.approvedRevision, source.approvedRevision);
   const telemetry = new SqliteReviewClassificationStore(fixture.database);
-  assert.equal((await telemetry.calls(String(mission.repositoryId))).length, 0, 'no classifier calls');
   const stats = await new SqliteClassifierStatisticsReader(fixture.database, telemetry, String(mission.repositoryId)).read();
   assert.equal(stats.decisions.filter(d => d.source === 'classifier').length, 0);
   const status: string[] = [];
   const logger = setLogger({ log: line => { status.push(String(line)); }, error: () => {} });
   try { await run(['status', fixture.slug], { baseCwd: fixture.worktree }); } finally { setLogger(logger); }
-  assert.match(status.join('\n'), /integration repair source: original-approval; retained/);
-  assert.match(status.join('\n'), /operational_history:\d+/);
+  assert.match(status.join('\n'), /integration repair source: mechanical-restoration; restored/);
+  assert.match(status.join('\n'), /historical:1/);
   assert.equal((await fixture.laneEvents()).at(-1)?.to_status, 'integration');
 });

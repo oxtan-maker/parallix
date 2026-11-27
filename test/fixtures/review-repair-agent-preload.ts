@@ -9,9 +9,13 @@ function installLauncherProbes(): void {
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
 }
-// Only the review executor launches the fixture agent. Its pinned verdict and
-// resolve children exercise real CLI persistence without fixture preloads.
-export async function installReviewRepairAgent(): Promise<void> {
+// Only the review executor launches the fixture agent. Request-changes crosses
+// the pinned child CLI; repair and approval use their production decision owners
+// after that process boundary has already been exercised.
+export async function installReviewRepairAgent(options: {
+  approve?: (_input: { slug: string; version: number }) => Promise<void>;
+  resolve?: (_input: { slug: string; version: number; worktree: string }) => Promise<void>;
+} = {}): Promise<void> {
   installLauncherProbes();
   const { setWorkflowLaunchPort } = await import('../../src/adapters/agents/agents.js');
 
@@ -30,7 +34,7 @@ export async function installReviewRepairAgent(): Promise<void> {
         });
       });
       // Observe the real persisted state without launching a full source CLI
-      // for each read. Verdict and resolve still cross the pinned child CLI.
+      // for each read. Request-changes and resolve still cross the pinned child CLI.
       const readStatus = () => {
         const database = new DatabaseSync(path.join(configuration.storage.parallixHome!, 'parallix.db'), { readOnly: true });
         try {
@@ -48,9 +52,11 @@ export async function installReviewRepairAgent(): Promise<void> {
         await command(['verdict', 'request-changes', '--slug', slug, '--actor', 'codex', '--expected-version', String(status.version),
           '--finding', 'F1', '--summary', 'Repair the fixture deliverable', '--comment', 'Request one fixture fix']);
       } else if (isReviewer) {
-        await command(['verdict', 'approve', '--slug', slug, '--actor', 'codex', '--expected-version', String(status.version), '--comment', 'Fixture repair verified']);
+        if (!options.approve) { throw new Error('Review repair fixture requires its production approval owner'); }
+        await options.approve({ slug, version: status.version });
       } else {
-        await command(['resolve', '--slug', slug, '--actor', 'custom', '--expected-version', String(status.version), '--finding', 'F1', '--fixed', 'Fixture repair recorded']);
+        if (!options.resolve) { throw new Error('Review repair fixture requires its production resolution owner'); }
+        await options.resolve({ slug, version: status.version, worktree });
       }
       const after = readStatus();
       fs.appendFileSync(childEnvironment.TASK_2582_TRACE!, JSON.stringify({ phase: `${phase}-complete`, status: after.missionStatus }) + '\n');

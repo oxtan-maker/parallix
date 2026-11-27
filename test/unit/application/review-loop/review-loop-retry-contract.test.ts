@@ -35,8 +35,8 @@ describe("stale blocked relaunch", { concurrency: false }, () => {
         consumeImplementer: options.consumeImplementer ?? (async () => ({ consumed: true, ok: true as const, disposition: 'CHANGES_MADE' })),
         ...(options.reviewer ? { consumeReviewer: options.reviewer } : {}),
       },
-      // No revision is observable, so a reported change is taken at its word.
-      preReview: { head: () => null },
+      // Every read observes a new revision: a reported change is a real one, and the policy can schedule.
+      preReview: { head: (() => { let reads = 0; return () => `head-${++reads}`; })() },
     });
     return { fake, state };
   }
@@ -121,7 +121,7 @@ describe("stale blocked relaunch", { concurrency: false }, () => {
       agents: { launch: async () => ({ agent: 'codex' }) },
       artifacts: { consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: 'BLOCKED' }) },
       stateport: { recordRequestedChanges: async () => 'ignored' },
-      preReview: { head: () => null },
+      preReview: { head: () => 'observable-head' },
     });
 
     await runReviewLoop({ slug, isContinue: true, actionLimit: 40 }, fake.ports);
@@ -296,7 +296,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
       routing: { eligibleFamilies: () => ['codex', 'custom'], nominate: () => 'codex' },
       provider: { pollDisposition: async () => 'BLOCKED' },
       agents: { launch: async () => ({ agent: 'custom' }) },
-      preReview: { head: () => null },
+      preReview: { head: () => 'observable-head' },
     });
     fake.ports.humanFeedback.reconcile = async reconciled => {
       if (feedback?.source && reconciled.phase !== 'approved') { reconciled.metadata.humanFeedbackSources = [...new Set([...(reconciled.metadata.humanFeedbackSources as string[] ?? []), feedback.source])]; }
@@ -307,14 +307,14 @@ describe("human correction on an approved round", { concurrency: false }, () => 
   type ReviewLoopPortsFake = ReturnType<typeof fakeReviewLoopPorts>;
   const implementerLaunches = (fake: ReviewLoopPortsFake) => fake.launches.filter(launch => launch.role === 'implementer');
 
-  test('a current REQUEST_CHANGES on an approved round stops with revoke guidance and retains the correction (TASK-2679)', async () => {
+  test('a current REQUEST_CHANGES on an approved round stops with review retry guidance and retains the correction (TASK-2679)', async () => {
     const fake = approvedRound('task-2679-approved', 'approved', correction);
     await runReviewLoop({ slug: 'task-2679-approved', isContinue: true, actionLimit: 40 }, fake.ports);
 
     assert.ok(!fake.errors.some(m => m.includes('Cannot transition')), fake.errors.join(' | '));
     assert.equal(implementerLaunches(fake).length, 0, 'no implementer may launch under an effective approval');
     assert.equal(fake.current()?.phase, 'approved');
-    assert.ok(fake.logs.some(m => m.includes('px revoke-review') && m.includes('task-2679-approved')), fake.logs.join(' | '));
+    assert.ok(fake.logs.some(m => m.includes('px review task-2679-approved')), fake.logs.join(' | '));
     assert.deepEqual(fake.current()?.metadata.humanFeedbackSources ?? [], [], 'the correction source stays unconsumed for retry');
     assert.deepEqual(fake.stops, ['APPROVED_ROUND_HUMAN_CORRECTION']);
   });
@@ -345,7 +345,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
     assert.deepEqual(requests[0], { round: 1, operator: 'human', reason: 'Human change request forgejo:review:9: corr' });
     assert.ok(implementerLaunches(fake).length > 0, fake.errors.join(' | '));
     assert.deepEqual(fake.stops.filter(reason => reason === 'APPROVED_ROUND_HUMAN_CORRECTION'), []);
-    assert.ok(fake.logs.some(m => m.includes('approval revoked')), fake.logs.join(' | '));
+    assert.ok(fake.logs.some(m => m.includes('stood down the approval')), fake.logs.join(' | '));
   });
 
   test('a failed revocation stops with guidance and the diagnostic, keeping the correction (TASK-2679)', async () => {
@@ -355,7 +355,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
 
     assert.equal(implementerLaunches(fake).length, 0);
     assert.equal(fake.current()?.phase, 'approved');
-    assert.ok(fake.logs.some(m => m.includes('version conflict')) && fake.logs.some(m => m.includes('px revoke-review')), fake.logs.join(' | '));
+    assert.ok(fake.logs.some(m => m.includes('version conflict')) && fake.logs.some(m => m.includes('px review task-2679-revoke-fail')), fake.logs.join(' | '));
     assert.deepEqual(fake.current()?.metadata.humanFeedbackSources ?? [], []);
     assert.deepEqual(fake.stops, ['APPROVED_ROUND_HUMAN_CORRECTION']);
   });
@@ -383,7 +383,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
     const dismissed = approvedRound('task-2679-dismissed', 'approved', { ...correction, state: 'dismissed' });
     await runReviewLoop({ slug: 'task-2679-dismissed', isContinue: true, actionLimit: 40 }, dismissed.ports);
     assert.ok(!dismissed.stops.includes('APPROVED_ROUND_HUMAN_CORRECTION'));
-    assert.ok(!dismissed.logs.some(m => m.includes('px revoke-review')));
+    assert.ok(!dismissed.logs.some(m => m.includes('px review task-2679-dismissed')));
 
     const historical = approvedRound('task-2679-historical', 'approved', null);
     await runReviewLoop({ slug: 'task-2679-historical', isContinue: true, actionLimit: 40 }, historical.ports);
@@ -589,7 +589,7 @@ describe('preferred reviewer runtime fallback authority', () => {
         consumeReviewer: async () => ({ consumed: false }),
         consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE' }),
       },
-      preReview: { head: () => null },
+      preReview: { head: () => 'observable-head' },
     });
 
     await runReviewLoop({ slug, implementer: 'custom', reviewer: 'codex', actionLimit: 40, skipReviewPreparation: true }, fake.ports);

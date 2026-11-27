@@ -9,7 +9,7 @@ import { runReviewLoop } from './review-loop/review-loop.js';
 
 type ReviewRoundRequest = Omit<StartReviewRound, 'isContinue'>;
 type PersistedRound = Awaited<ReturnType<ReviewRoundEntryPort['loadRound']>>;
-type OperatorEntry = 'absent' | 'ready' | 'stopped';
+type OperatorEntry = 'absent' | 'ready' | 'recovery' | 'stopped';
 
 /** Infer first review preparation or continuation from the authoritative Review. */
 export class ReviewRoundUseCase {
@@ -30,7 +30,8 @@ export class ReviewRoundUseCase {
         return;
       }
     }
-    const round = { ...request, isContinue: Boolean(persisted) };
+    const round = { ...request, isContinue: Boolean(persisted),
+      ...(operatorEntry === 'recovery' && persisted ? { operatorAllowanceRecoveryRound: persisted.round } : {}) };
     await this._runLoop(round, await this._entry.mechanisms(round));
   }
 
@@ -56,7 +57,7 @@ export class ReviewRoundUseCase {
       await this._entry.clearHumanIntervention(request.slug);
       await this._entry.invalidateResolvedBlocker(request.slug);
     }
-    return 'ready';
+    return assessment.outcome === 'permitted' ? 'recovery' : 'ready';
   }
 }
 

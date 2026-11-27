@@ -10,7 +10,7 @@ import { detectRebaseState } from '../adapters/git/git.js';
 
 /**
  * The policy's choices for one review loop. An unusable input returns no choice,
- * so the fixed policy stays in charge; tests run through the integrate workflow's
+ * so no automatic work starts; tests run through the integrate workflow's
  * own claim, rebase and gate owners.
  */
 export function createPolicyActionPort(input: {
@@ -20,6 +20,8 @@ export function createPolicyActionPort(input: {
   readonly policy: Omit<ReviewStartPolicyPorts, 'diagnostic'>;
   readonly policyFactory: VerificationActionPolicyFactory;
   readonly missionServices: IntegrationMissionServices;
+  /** The enclosing `px integrate` holds the integration claim, so the tests action runs under it. */
+  readonly integrationClaimHeld?: boolean;
 }): PolicyActionPort {
   const diagnostic = createReviewStartFailureDiagnostics(fmt.log.plain);
   return {
@@ -29,19 +31,19 @@ export function createPolicyActionPort(input: {
       stillSelected,
       executionContext: input.executionContext, configuration: input.configuration,
       missionServicesFn: async () => input.missionServices, verificationActionPolicy: input.policyFactory,
-      operatorInvocation: false,
+      operatorInvocation: false, integrationClaimHeld: input.integrationClaimHeld,
     }),
     runConcurrentTests: async (beforeRepair, stillSelected, jointRepair, preparedRevision) => {
       const result = await runPolicyTestsAction(input.slug, {
         beforeRepair, stillSelected, jointRepair, preparedRevision,
         executionContext: input.executionContext, configuration: input.configuration,
         missionServicesFn: async () => input.missionServices, verificationActionPolicy: input.policyFactory,
-        operatorInvocation: false,
+        operatorInvocation: false, integrationClaimHeld: input.integrationClaimHeld,
       });
       if (result.kind !== 'completed') { return result; }
       return { kind: result.kind, verdict: result.verdict,
         ...('retryWithoutRepair' in result ? { retryWithoutRepair: result.retryWithoutRepair } : {}),
-        ...(result.verdict === 'failed' ? { repairBrief: result.evidence
+        ...(result.verdict === 'failed' ? { repairRoute: result.repairRoute, repairBrief: result.evidence
           ? `Integration tests failed on ${result.evidence.revision}: ${result.evidence.outcomes.filter(outcome => outcome.result === 'failed').map(outcome => `${outcome.key}: ${outcome.command} (exit ${outcome.exitCode})`).join('; ') || 'failed gate'}.`
           : 'Integration tests failed without readable gate evidence.' } : {}) };
     },

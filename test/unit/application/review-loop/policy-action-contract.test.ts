@@ -2,26 +2,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
+import { runPolicyTestsAction } from '../../../../src/application/review-loop/policy-action.js';
 import type { PolicyActionPort, PolicyTestsOutcome } from '../../../../src/application/ports/verification-policy.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
-import { changeRevision, ConfiguredReviewerEligibility, currentReviewRound, replaceCurrentRound, startReview } from '../../../../src/domain/review.js';
-import type { Mission } from '../../../../src/domain/mission.js';
-import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
-import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
-import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
-import { assertReviewStatePersisted, readReviewState, writeReviewState } from '../../../../src/adapters/review/review-state.js';
-import { openReviewRound } from '../../../../src/adapters/review/review-round-open.js';
-import { recordApproval } from '../../../../src/adapters/review/review-round.js';
-import { configureMissionWriteAuthorization } from '../../../../src/application/ports/mission-write-authorization.js';
-import { fixedVerificationNextAction } from '../../../../src/application/verification-policy/fixed-next-action.js';
-import { continueVerdictThroughActionOwner } from '../../../../src/composition/cli-authoring-commands.js';
-import { resolveConfiguration } from '../../../../src/composition/config.js';
-import type { CliCommandContext } from '../../../../src/composition/cli-service-scope.js';
-import type { Command } from '../../../../src/interfaces/cli/runtime.js';
+import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
+import { missionId, type Mission } from '../../../../src/domain/mission.js';
+import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
-import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
+import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { observePolicyReviewStart, reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import type { ReviewStartDecisionInput, ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
@@ -36,12 +26,44 @@ function storeFor(mission: Mission) {
 
 function reviewing(): Mission { return fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: repeatReview() }); }
 
-/** An agent-approved candidate still in the review lane: landing admits only a recorded run (TASK-2872.02). */
-function approvedCandidate(): Mission {
-  return fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: approvedReview(SLUG) });
+/**
+ * A Mission store that follows the loop state the way a real one does once a verdict is recorded:
+ * the current round is approved only when the loop persisted the approval. The lifecycle lane move
+ * asks the durable Review, so a static fixture would refuse a decision the round already made.
+ */
+function liveStore(state: ReviewState, base = reviewing()) {
+  return { load: async () => ({ kind: 'found' as const, mission: liveMission(state, base), version: missionVersion(1) }) } as never;
 }
 
-function scripted(selections: Array<'agent' | 'human' | 'tests' | null>, outcome: () => PolicyTestsOutcome,
+function liveMission(state: ReviewState, base: Mission): Mission {
+  const rounds = base.review!.rounds, tail = rounds[rounds.length - 1]!;
+  // The durable round is the one this loop runs, so a round beyond it means something else opened it.
+  const last = { ...tail, number: state.round, startedAt: state.startedAt ?? tail.startedAt };
+  const round = state.phase === 'approved'
+    ? { ...last, phase: 'approved' as const, disposition: 'APPROVED' as const,
+      decision: { kind: 'approved' as const, decidedAt: last.startedAt, revision: last.subject.revision, comment: null, source: 'reviewer' } as never }
+    : state.phase === 'fixing' ? { ...last, phase: 'fixing' as const } : last;
+  return { ...base, review: { ...base.review!, rounds: [...rounds.slice(0, -1), round] as unknown as typeof rounds } };
+}
+
+/** Lifecycle fake recording the lane moves the policy requests through the existing owner. */
+function laneOwner(moves: string[] = []) {
+  return { transition: async (command: { command: { type: string } }) => { moves.push(command.command.type); return { status: 'completed' as const }; } } as never;
+}
+
+/** The decision owner following the durable round: review, repair after requested changes, human once approved. */
+function following(state: ReviewState, outcome: () => PolicyTestsOutcome = () => passed) {
+  const calls = { select: [] as unknown[], tests: 0, reselect: undefined as undefined | ((_revision: string) => Promise<boolean>) };
+  const actions: PolicyActionPort = {
+    select: async facts => { calls.select.push(facts);
+      return { action: state.phase === 'fixing' ? 'repair-agent' as const : state.phase === 'approved' ? 'human' as const : 'agent' as const, failure: null }; },
+    runTests: async reselect => { calls.tests += 1; calls.reselect = reselect; return outcome(); },
+    rebaseInProgress: () => false,
+  };
+  return { actions, calls };
+}
+
+function scripted(selections: Array<PolicyActionName | null>, outcome: () => PolicyTestsOutcome,
   rebaseInProgress = () => false) {
   const calls = { select: [] as unknown[], tests: 0, reselect: undefined as undefined | ((_revision: string) => Promise<boolean>) };
   const queue = [...selections];
@@ -66,7 +88,7 @@ function loop(actions: PolicyActionPort | undefined, mission = reviewing(), acti
 const passed: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed' };
 
 test('a selected tests action runs before the agent round and returns control to the policy (TASK-2859.19)', async () => {
-  const { actions, calls } = scripted(['tests', 'agent'], () => passed);
+  const { actions, calls } = scripted(['tests', 'agent', 'agent', 'human'], () => passed);
   const { fake, run } = loop(actions);
   await run();
   assert.equal(calls.tests, 1);
@@ -74,19 +96,19 @@ test('a selected tests action runs before the agent round and returns control to
   assert.equal(fake.current()?.phase, 'approved');
   assert.deepEqual(calls.select[0], { missionId: SLUG, revision: 'head-1' });
 });
-test('other selections and a refused selection leave the fixed round in charge (TASK-2859.19)', async () => {
-  for (const selection of ['agent', 'human', null] as const) {
+test('an unusable policy starts no fallback work (PX-0077)', async () => {
+  for (const selection of ['human', null] as const) {
     const { actions, calls } = scripted([selection], () => passed);
     const { fake, run } = loop(actions);
     await run();
     assert.equal(calls.tests, 0, `${selection} runs no tests`);
-    assert.equal(fake.current()?.phase, 'approved');
+    assert.equal(fake.launches.length, 0, `${selection} launches no reviewer`);
   }
   const refused = scripted(['tests'], () => ({ kind: 'not-selected' }));
   const { fake, run } = loop(refused.actions);
   await run();
-  assert.equal(refused.calls.tests, 2, 'the owner declined before the agent round and again once the approval returned control to the policy');
-  assert.equal(fake.launches.length, 1, 'a tests action the owner declined falls through to the fixed round');
+  assert.equal(refused.calls.tests, 1, 'the refused action is not retried through another scheduler');
+  assert.equal(fake.launches.length, 0, 'a declined tests action starts no fallback reviewer');
 });
 
 test('escalation, repair, human intervention, rebase conflict and dry-run make no policy decision (TASK-2859.19)', async () => {
@@ -135,7 +157,7 @@ test('a restart after an interrupted tests action rederives the next action from
   await first.run();
   assert.deepEqual(first.fake.stops, ['TESTS_ACTION_INTERRUPTED']);
   // A new process holds no memory of the first: the recorded history alone decides.
-  const resumed = scripted(['tests', 'agent'], () => passed);
+  const resumed = scripted(['tests', 'agent', 'agent', 'human'], () => passed);
   const second = loop(resumed.actions);
   await second.run();
   assert.equal(resumed.calls.tests, 1);
@@ -157,7 +179,7 @@ test('a pending human change request is routed before any policy action and is n
 });
 
 test('the tests action re-asks the policy on the rebased head (TASK-2859.19)', async () => {
-  const { actions, calls } = scripted(['tests', 'agent'], () => passed);
+  const { actions, calls } = scripted(['tests', 'agent', 'agent', 'human'], () => passed);
   const { run } = loop(actions);
   await run();
   assert.ok(calls.reselect);
@@ -167,7 +189,7 @@ test('the tests action re-asks the policy on the rebased head (TASK-2859.19)', a
 });
 
 test('a rebase that changes the recommendation sends the round back to the policy before any reviewer launches (TASK-2859.19)', async () => {
-  const { actions, calls } = scripted(['agent', 'tests', 'tests', 'agent'], () => passed);
+  const { actions, calls } = scripted(['agent', 'tests', 'tests', 'agent', 'agent', 'human'], () => passed);
   const { fake, run } = loop(actions);
   await run();
   assert.equal(calls.tests, 1, 'the tests the rebased head calls for ran first');
@@ -179,36 +201,14 @@ test('a rebase that changes the recommendation sends the round back to the polic
   assert.ok(flapping.calls.select.length < 40, 'a recommendation that keeps flipping still reaches the lifetime action limit');
 });
 
-test('post-setup selection cannot replan after the fixed-sequence decision closes (TASK-2859.20 review)', async () => {
-  const completed = fixtureMission(SLUG, { status: 'done', assignee: agentFamily('codex'), review: repeatReview() });
-  let missionReads = 0;
-  const policy = scripted(['tests'], () => passed);
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG,
-    missionStore: { load: async () => ({ kind: 'found' as const,
-      mission: missionReads++ === 0 ? reviewing() : completed, version: missionVersion(1) }) } as never,
-    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-    policyActions: policy.actions,
-  });
-
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 1,
-    skipReviewPreparation: true }, fake.ports);
-
-  assert.equal(policy.calls.select.length, 0,
-    'both selectors defer to the closed fixed-sequence decision instead of entering an uncounted replan loop');
-  assert.deepEqual(fake.stops, ['action limit 1 reached'], 'the next review-step action remains the termination owner');
-  assert.deepEqual(fake.launches, [], 'the boundary action is recorded without launching its mechanism');
-});
-
-test('a direct operator command overrides the policy and runs no policy-selected tests (TASK-2859.19)', async () => {
-  const { actions, calls } = scripted(['tests'], () => passed);
+test('a direct operator command owns its stopped round and returns the completed round to policy (PX-0077)', async () => {
+  const { actions, calls } = scripted(['tests', 'human'], () => passed);
   const { fake, run } = loop(actions, reviewing(), 3, true);
   await run();
-  assert.deepEqual([calls.select.length, calls.tests], [0, 0], 'the operator asked for the review, not the policy action');
+  assert.deepEqual([calls.select.length, calls.tests], [2, 1], 'the operator admitted the review, then policy owned the next action');
   assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer']);
 });
-
-test('a transient selection failure survives later successful re-selections until an action start records it (TASK-2859.19 F11)', async () => {
+test('a transient selection failure fails closed without an automatic route (PX-0077)', async () => {
   const failure = { kind: 'policy-exception' as const, message: 'selection blew up' };
   const answers = [{ action: null, failure }, { action: null, failure: null }, { action: null, failure: null }];
   const observed: Array<{ actualAction: string; selectionFailure?: unknown }> = [];
@@ -221,28 +221,10 @@ test('a transient selection failure survives later successful re-selections unti
     artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
   });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 40, skipReviewPreparation: true }, fake.ports);
-  assert.equal(observed[0]?.actualAction, 'agent');
-  assert.deepEqual(observed[0]?.selectionFailure, failure, 'the post-setup selection did not clear the earlier failure');
-  assert.equal(observed[1]?.selectionFailure ?? null, null, 'it is carried once, to the next start only');
-});
-
-test('a failed selection followed by a replan to tests is not recorded against the policy-selected tests nor leaked to a later start (TASK-2859.19 F15)', async () => {
-  const failure = { kind: 'policy-exception' as const, message: 'selection blew up' };
-  const answers = [{ action: null, failure }, { action: 'tests' as const, failure: null }, { action: 'tests' as const, failure: null },
-    { action: null, failure: null }];
-  const observed: Array<{ selectionFailure?: unknown }> = [];
-  const base = scripted([null], () => passed);
-  const actions: PolicyActionPort = { ...base.actions, select: async () => answers.length > 1 ? answers.shift()! : answers[0]! };
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG, missionStore: storeFor(reviewing()), state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-    policyActions: actions, reviewStarts: { observe: async facts => { observed.push(facts); } },
-    agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-  });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 40, skipReviewPreparation: true }, fake.ports);
-  assert.equal(base.calls.tests, 1, 'the replan ran the policy-selected tests once');
-  assert.equal(observed.length > 0 && observed.every(facts => (facts.selectionFailure ?? null) === null), true,
-    'no fixed action ran under the failed selection, so no start record names it');
+  assert.deepEqual(observed, [], 'no action start is fabricated for a failed selection');
+  assert.equal(fake.launches.length, 0);
+  assert.deepEqual(fake.exits, [1]);
+  assert.match(fake.errors.join('\n'), /policy-exception.*selection blew up/);
 });
 
 test('an approved agent round returns to the policy, which dispatches the selected tests once before the human turn begins (PX-0074.01)', async () => {
@@ -264,291 +246,12 @@ test('an approved agent round returns to the policy, which dispatches the select
     task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
   });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
-  assert.deepEqual(order, ['agent', 'tests', 'human', 'mirror-approved'], 'the tests ran after the approval and before the human turn and the lane mirror');
+  assert.deepEqual(order, ['agent', 'tests'], 'the tests ran after the approval; policy retained transition authority');
   assert.equal(base.calls.tests, 1, 'the selected action is dispatched exactly once');
   assert.equal(starts.find(start => start.actualAction === 'tests')?.gateRunId, 'gate-1', 'a gate run was recorded for the tests action');
   assert.equal(fake.current()?.phase, 'approved');
   assert.equal(fake.current()?.disposition, 'APPROVED', 'the agent approval stays the only verdict; none is fabricated for the human');
 });
-
-// TASK-2872.02 SC2: with no policy pilot, entering review on an approved candidate records the run px integrate admits.
-async function fixedSequenceLoop(operatorInvocation: boolean, options: { dryRun?: boolean; actionLimit?: number; pilot?: PolicyActionPort } = {}) {
-  const order: string[] = [];
-  const calls = { tests: 0 };
-  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
-  state.transitionTo('approved');
-  state.disposition = 'APPROVED';
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG, missionStore: storeFor(approvedCandidate()), state, ...(options.pilot ? { policyActions: options.pilot } : {}),
-    fixedTestsAction: { runTests: async () => { calls.tests += 1; order.push('tests'); return passed; } },
-    agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-    task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
-  });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: options.actionLimit ?? 4,
-    skipReviewPreparation: true, operatorInvocation, ...(options.dryRun ? { dryRun: true } : {}) }, fake.ports);
-  return { fake, order, calls };
-}
-
-test('the fixed sequence records the landing-candidate tests action once, for an operator-typed review too (TASK-2872.02 SC2)', async () => {
-  for (const operatorInvocation of [false, true]) {
-    const run = await fixedSequenceLoop(operatorInvocation);
-    assert.deepEqual(run.order, ['tests', 'mirror-approved'], `operatorInvocation=${operatorInvocation}: the run lands between approval and the human turn`);
-    assert.equal(run.calls.tests, 1, 'the fixed sequence dispatches the tests action exactly once per loop');
-    assert.equal(run.fake.current()?.phase, 'approved');
-    assert.match(run.fake.logs.join('\n'), /Integration tests passed for task-policy-action\./);
-    assert.doesNotMatch(run.fake.logs.join('\n'), /Policy-selected/, 'no policy selected this action');
-  }
-});
-
-test('the fixed sequence routes an interrupted approval-retention repair without a receipt to the tests action (TASK-2872.02 SC2)', async () => {
-  const base = approvedReview(SLUG);
-  const current = currentReviewRound(base);
-  const review = { ...base, rounds: replaceCurrentRound(base, { ...current, integrationRepairAssessment: {
-    assessedAt: '2026-11-17T10:01:00Z', approvedRevision: current.subject.revision, candidateRevision: current.subject.revision,
-    failedGate: 'unit', outcome: 'pending' as const, repair: { startedAt: '2026-11-17T10:00:30Z',
-      cause: { kind: 'integration-gate-failure' as const, gate: 'unit' } } } }) };
-  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
-  state.transitionTo('approved');
-  state.disposition = 'APPROVED';
-  let tests = 0;
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG, missionStore: storeFor(fixtureMission(SLUG, { status: 'active', assignee: agentFamily('codex'), review })), state,
-    fixedTestsAction: { runTests: async () => { tests += 1; return passed; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-  });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true,
-    operatorInvocation: true }, fake.ports);
-  assert.equal(tests, 1, 'review and active record the run that repair certification reads');
-});
-
-test('a direct operator review under a policy pilot still records the landing-candidate tests once (TASK-2872.02 SC2)', async () => {
-  const pilot = scripted(['human'], () => { throw new Error('the pilot owns no decision for an operator-typed command'); });
-  const operator = await fixedSequenceLoop(true, { pilot: pilot.actions });
-  assert.equal(operator.calls.tests, 1, 'the operator-typed review runs the tests action integrate admits');
-  assert.equal(pilot.calls.tests, 0, 'the pilot ran nothing');
-  assert.deepEqual(pilot.calls.select, [], 'the pilot made no selection for the override');
-  const autonomous = await fixedSequenceLoop(false, { pilot: scripted(['human'], () => passed).actions });
-  assert.equal(autonomous.calls.tests, 0, 'an autonomous pilot loop keeps the policy as the only chooser');
-});
-
-test('a dry run records no fixed tests action and a longer loop still records only one (TASK-2872.02 SC4)', async () => {
-  assert.equal((await fixedSequenceLoop(false, { dryRun: true, actionLimit: 8 })).calls.tests, 0, 'a dry run records no evidence');
-  assert.equal((await fixedSequenceLoop(false, { actionLimit: 8 })).calls.tests, 1, 'the loop never dispatches the fixed tests action twice');
-});
-
-test('after approval a completed policy action is not repeated on restart (PX-0074.01)', async () => {
-  const forever = scripted(['agent', 'agent', 'tests'], () => passed);
-  const bounded = loop(forever.actions, reviewing(), 4);
-  await bounded.run();
-  assert.equal(forever.calls.tests, 1, 'a policy that keeps choosing tests after the approval still dispatches the completed action once');
-  assert.deepEqual(bounded.fake.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the human turn then begins once');
-  assert.equal(bounded.fake.current()?.disposition, 'APPROVED');
-  // A restart over the approved round sees the recorded history, which no longer recommends tests: nothing is dispatched again.
-  const restarted = scripted(['human'], () => passed);
-  const approved = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
-  approved.transitionTo('approved');
-  approved.disposition = 'APPROVED';
-  const again = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(reviewing()), state: approved, policyActions: restarted.actions });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, isContinue: true, skipReviewPreparation: true }, again.ports);
-  assert.equal(restarted.calls.tests, 0, 'a completed action is not re-dispatched on restart');
-  assert.equal(again.launches.length, 0, 'no second reviewer ran for the already approved round');
-  assert.deepEqual(again.mirrors.filter(lane => lane === 'approved'), ['approved']);
-});
-
-test('a tests action that ends in a handoff or cancellation still begins the human turn of the approval (PX-0074.01)', async () => {
-  const outcomes: PolicyTestsOutcome[] = [
-    { kind: 'completed', verdict: 'cancelled' },
-    { kind: 'human-handoff', reason: 'interrupted', detail: 'killed' },
-    { kind: 'human-handoff', reason: 'concurrent-entry', detail: 'running in process 4242' },
-  ];
-  for (const outcome of outcomes) {
-    const order: string[] = [];
-    const base = scripted(['agent', 'agent', 'tests'], () => outcome);
-    const fake = fakeReviewLoopPorts({
-      slug: SLUG, missionStore: storeFor(reviewing()), state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-      policyActions: base.actions,
-      reviewStarts: { observe: async facts => { order.push(facts.actualAction); } },
-      agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
-      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-      task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
-    });
-    await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
-    assert.deepEqual(order, ['agent', 'human', 'mirror-approved'], JSON.stringify(outcome));
-    assert.equal(base.calls.tests, 1);
-  }
-});
-
-// Six passing orders of agent review, human review and integration tests (PX-0074.02).
-//
-// Each row drives one order over a real Mission store through the owners production uses, and
-// asserts the current change advances exactly once.
-//   starting lane  `review`, one unfinished round whose subject revision is `head-1`, opened by
-//                  the domain `startReview` owner; the loop ports report the same head, so the
-//                  recorded decision carries the change identity.
-//   agent check    `runReviewLoop` over the production state, observation-recording and
-//                  round-open adapters, which records the reviewer approval through the approve
-//                  owner and moves the lane.
-//   human check    the approve owner `recordApproval`, the owner `px verdict approve` reaches;
-//                  its CLI wiring is proven at the integration boundary.
-//   tests check    the composition dispatch owner `continueVerdictThroughActionOwner` with the
-//                  action read back from the persisted mission, or the loop's policy-selected
-//                  tests action when the order places tests before the approval.
-//   expected lane  `integration`, reached by exactly one `review -> integration` lane event and
-//                  exactly one tests action, with one human turn and no repair or re-review.
-// Contract-bound collapses, argued rather than tested: once the approval stands, a later agent
-// verdict launches no reviewer and a later human approve is refused (`mission is already in
-// integration`); the loop never selects a tests action after the decision closed
-// (`decisionIsOpen`), so a post-approval tests action only comes from the decision owner; and a
-// verdict recorded inside an owned workflow operation defers its continuation
-// (`wait: action-owned`), which is what lets a later check land before the dispatched tests.
-type Check = 'agent' | 'human' | 'tests';
-interface PassingOrder {
-  readonly order: readonly Check[];
-  /** Selections the loop's policy port is offered, in order. */
-  readonly selections: Check[];
-  /** Which owner delivers the tests check for this order. */
-  readonly testsBy: 'loop' | 'owner' | 'verdict';
-  /** The verdict lands inside an owned workflow operation, so its continuation defers. */
-  readonly verdictOwned: boolean;
-  /** The human verdict lands while the reviewer is running, so the agent verdict is late. */
-  readonly verdictDuringRound: boolean;
-  readonly launches: number;
-  readonly inLoopTests: number;
-  readonly handoffs: number;
-  readonly verdict: 'recorded' | 'unchanged';
-  /** Next action read from the persisted mission after each check, in order. */
-  readonly offered: readonly string[];
-}
-
-const DONE = 'integration/integration-handoff:fixed-sequence-complete';
-const OWED = 'review/agent-review:review-unfinished';
-
-const PASSING_ORDERS: ReadonlyArray<PassingOrder> = [
-  { order: ['agent', 'human', 'tests'], selections: ['agent', 'human'], testsBy: 'verdict', verdictOwned: false, verdictDuringRound: false, launches: 1, inLoopTests: 0, handoffs: 1, verdict: 'unchanged', offered: [DONE, DONE, DONE] },
-  { order: ['agent', 'tests', 'human'], selections: ['agent', 'human'], testsBy: 'owner', verdictOwned: true, verdictDuringRound: false, launches: 1, inLoopTests: 0, handoffs: 1, verdict: 'unchanged', offered: [DONE, DONE, DONE] },
-  { order: ['tests', 'agent', 'human'], selections: ['tests', 'agent'], testsBy: 'loop', verdictOwned: true, verdictDuringRound: false, launches: 1, inLoopTests: 1, handoffs: 0, verdict: 'unchanged', offered: [OWED, DONE, DONE] },
-  { order: ['human', 'agent', 'tests'], selections: ['agent'], testsBy: 'owner', verdictOwned: true, verdictDuringRound: false, launches: 0, inLoopTests: 0, handoffs: 1, verdict: 'recorded', offered: [DONE, DONE, DONE] },
-  { order: ['human', 'tests', 'agent'], selections: ['agent'], testsBy: 'verdict', verdictOwned: false, verdictDuringRound: false, launches: 0, inLoopTests: 0, handoffs: 1, verdict: 'recorded', offered: [DONE, DONE, DONE] },
-  { order: ['tests', 'human', 'agent'], selections: ['tests', 'agent', 'human'], testsBy: 'loop', verdictOwned: true, verdictDuringRound: true, launches: 1, inLoopTests: 1, handoffs: 0, verdict: 'recorded', offered: [OWED, OWED, DONE] },
-];
-
-const ORDER_HEAD = 'head-1';
-const ORDER_REVIEWER = agentFamily('claude');
-const ORDER_IMPLEMENTER = agentFamily('codex');
-
-function orderStore() {
-  const review = startReview(
-    { change: { kind: 'local-branch', sourceBranch: `mission/${SLUG}`, targetBranch: 'main' }, revision: changeRevision(ORDER_HEAD) },
-    ORDER_REVIEWER, ORDER_IMPLEMENTER, '2026-12-01T10:00:00Z',
-    ConfiguredReviewerEligibility.fromReviewStep({ eligible: [ORDER_REVIEWER], strategy: 'random' }));
-  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'review', assignee: ORDER_IMPLEMENTER, review }));
-  return { store, lifecycle: new MissionLifecycleService(store) };
-}
-
-interface OrderEffects {
-  launches: number; mirrors: string[]; inLoopTests: number; handoffs: number; commands: string[]; verdicts: string[]; offered: string[];
-}
-
-function orderDispatch(effects: OrderEffects) {
-  const registry: Record<string, Command> = {
-    active: async () => { effects.commands.push('active'); },
-    review: async () => { effects.commands.push('review'); },
-  };
-  return {
-    rootDir: '/fixture', packageDir: '/fixture', configuration: resolveConfiguration({}),
-    scope: { withMissionAndGraph: async () => { effects.handoffs += 1; } } as unknown as CliCommandContext['scope'],
-    active: registry.active!, commands: () => registry,
-  } satisfies CliCommandContext;
-}
-
-async function runPassingOrder(row: PassingOrder) {
-  const { store, lifecycle } = orderStore();
-  const effects: OrderEffects = { launches: 0, mirrors: [], inLoopTests: 0, handoffs: 0, commands: [], verdicts: [], offered: [] };
-  const offered = () => {
-    const mission = store.mission();
-    const action = fixedVerificationNextAction({ mission });
-    return `${mission.status}/${action.kind}${'reason' in action ? `:${action.reason}` : ''}`;
-  };
-  const base = scripted(row.selections, () => passed);
-  const policy: PolicyActionPort = {
-    ...base.actions,
-    runTests: async reselect => { effects.inLoopTests += 1; return await base.actions.runTests(reselect); },
-  };
-  const verdict = async () => {
-    const result = await recordApproval(SLUG, { comment: 'Human approved', decidedAt: '2026-12-01T11:00:00Z', revision: ORDER_HEAD,
-      source: { kind: 'local' } }, { missionStore: store, lifecycleService: lifecycle });
-    effects.verdicts.push(result.outcome);
-    const action = fixedVerificationNextAction({ mission: store.mission(), ownedAction: row.verdictOwned });
-    await continueVerdictThroughActionOwner(orderDispatch(effects), SLUG, action);
-  };
-  const loop = async (isContinue: boolean, duringRound?: () => Promise<void>) => {
-    const fake = fakeReviewLoopPorts({
-      slug: SLUG, missionStore: store, lifecycle, policyActions: policy,
-      stateport: {
-        read: () => readReviewState(SLUG, undefined, store),
-        persist: async state => {
-          assertReviewStatePersisted(await writeReviewState(SLUG, state, fake.ports.worktree, { missionStore: store }), { slug: SLUG, round: state.round });
-        },
-        ...createReviewObservationRecorder(SLUG, () => ORDER_HEAD, false, { missionStore: store, lifecycleService: lifecycle }),
-        openRound: async state => (await openReviewRound(SLUG, state, {
-          worktree: fake.ports.worktree, log: () => {}, error: message => { throw new Error(message); }, missionStore: store, lifecycleService: lifecycle,
-        })).ok,
-      },
-      agents: { launch: async launch => {
-        effects.launches += 1;
-        if (launch.role === 'reviewer' && duringRound) { await duringRound(); }
-        return { agent: launch.agent, result: { status: 0 } };
-      } },
-      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-      task: { mirrorApproved: async () => { effects.mirrors.push('approved'); } },
-    });
-    await runReviewLoop({ slug: SLUG, implementer: ORDER_IMPLEMENTER, reviewer: ORDER_REVIEWER, actionLimit: 4, skipReviewPreparation: true, isContinue }, fake.ports);
-    assert.deepEqual(fake.errors, [], row.order.join('>'));
-    return fake;
-  };
-  const dispatch = async () => {
-    await continueVerdictThroughActionOwner(orderDispatch(effects), SLUG, fixedVerificationNextAction({ mission: store.mission() }));
-  };
-
-  // The order is driven literally: each check runs at its turn, and the persisted next action is
-  // read back after it. A tests check that the loop's policy port or the verdict continuation
-  // delivers needs no separate step; only an owned-operation dispatch does.
-  const humanFirst = row.order[0] === 'human';
-  for (const check of row.order) {
-    if (check === 'agent') { await loop(humanFirst, row.verdictDuringRound ? verdict : undefined); }
-    else if (check === 'human') { if (!row.verdictDuringRound) { await verdict(); } }
-    else if (row.testsBy === 'owner') { await dispatch(); }
-    effects.offered.push(offered());
-  }
-  return { store, effects };
-}
-
-test('each passing order of agent review, human review and integration tests advances the persisted change once (PX-0074.02)', async t => {
-  configureMissionWriteAuthorization({ operationId: 'px-0074.02-matrix', generation: 1, assert: async () => {} });
-  t.after(() => configureMissionWriteAuthorization(null));
-  for (const row of PASSING_ORDERS) {
-    const label = row.order.join('>');
-    const { store, effects } = await runPassingOrder(row);
-    const mission = store.mission();
-    const round = currentReviewRound(mission.review!);
-    assert.deepEqual(store.events.map(event => [event.from, event.to]), [['review', 'integration']],
-      `${label}: the current change advances exactly once`);
-    assert.equal(mission.status, 'integration', `${label}: the lane after the order`);
-    assert.equal(mission.review!.rounds.length, 1, `${label}: no second round is opened`);
-    assert.equal(round.decision?.kind, 'approved', `${label}: one approved decision`);
-    assert.equal(round.decision?.revision, ORDER_HEAD, `${label}: the decision names the judged change revision`);
-    assert.equal(effects.launches, row.launches, `${label}: the reviewer is owed only while the round is undecided`);
-    assert.deepEqual([effects.inLoopTests, effects.handoffs], [row.inLoopTests, row.handoffs], `${label}: the tests check arrives once, from ${row.testsBy}`);
-    assert.deepEqual(effects.verdicts, [row.verdict], `${label}: the human verdict advances the change only while the round still awaits it`);
-    assert.deepEqual(effects.mirrors, ['approved'], `${label}: the approval reaches one human turn`);
-    assert.deepEqual(effects.commands, [], `${label}: no repair or re-review is dispatched`);
-    assert.deepEqual(effects.offered, [...row.offered],
-      `${label}: each check leaves the persisted mission offering one next action, and once the approval stands it is the same automatic work, never a second agent review or a human-review wait`);
-  }
-});
-
-// Negative verdicts, repair ownership, resumption and interruption (PX-0074.03).
 
 type Verdict = 'APPROVED' | 'REQUEST_CHANGES';
 
@@ -577,19 +280,12 @@ function repairing(verdicts: Verdict[], base: ReturnType<typeof scripted>, extra
   return { fake, run, resolutions };
 }
 
-/** An active Mission whose current round durably records a changes-requested decision awaiting repair. */
-function changesRecordedMission(state: ReviewState, finding: { id: string; summary: string }): Mission {
-  const review = repeatReview();
-  const round = review.rounds[1]!;
-  return fixtureMission(SLUG, { status: 'active', assignee: agentFamily('codex'), review: { ...review, rounds: [{ ...round, number: 1,
-    startedAt: state.startedAt, phase: 'fixing' as const,
-    decision: { kind: 'changes-requested' as const, revision: round.subject.revision, decidedAt: '2026-10-01T00:04:00Z', comment: 'fix it',
-      findings: [{ ...finding, id: finding.id as never, location: null }] } }] } });
-}
 
 test('agent changes requested dispatches the implementer repair, records it and returns control to the decision owner (PX-0074.03)', async () => {
-  const base = scripted(['agent'], () => passed);
-  const { fake, run, resolutions } = repairing(['REQUEST_CHANGES', 'APPROVED'], base);
+  // The verdict alone does not schedule the repair: the decision owner selects repair-agent for it.
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const base = following(state);
+  const { fake, run, resolutions } = repairing(['REQUEST_CHANGES', 'APPROVED'], base, { state, missionStore: liveStore(state), lifecycle: laneOwner() });
   await run();
   assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer', 'implementer', 'reviewer'], 'review, repair, then the re-review the decision owner chose');
   assert.deepEqual(resolutions, ['implementer@head-2']);
@@ -686,19 +382,23 @@ test('an approval recorded for another round is stale and never reaches the huma
 
 test('a rebase that moves the head re-evaluates the decision on the new identity, while an unchanged head keeps the existing pass (PX-0074.03)', async () => {
   const rebased = { head: 'head-1' };
-  const byRevision = (changed: string) => {
+  const byRevision = (changed: string, reviewed: () => boolean) => {
     const calls = { select: [] as string[], tests: 0 };
     const actions: PolicyActionPort = { select: async facts => { calls.select.push(facts.revision);
+      if (reviewed()) { return { action: 'human', failure: null }; }
       return { action: facts.revision === changed && calls.tests === 0 ? 'tests' : 'agent', failure: null }; },
     runTests: async () => { calls.tests += 1; rebased.head = 'head-2'; return passed; }, rebaseInProgress: () => false };
     return { actions, calls };
   };
   rebased.head = 'head-1';
-  const moved = byRevision('head-2');
-  const changed = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(reviewing()), policyActions: moved.actions,
-    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+  let movedReviewed = false;
+  const moved = byRevision('head-2', () => movedReviewed);
+  const changedState = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const changed = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(changedState), lifecycle: laneOwner(), policyActions: moved.actions,
+    state: changedState,
     preReview: { head: () => rebased.head, rebase: async () => { rebased.head = 'head-2'; return { ok: true as const }; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+    artifacts: { consumeReviewer: async () => { movedReviewed = true;
+      return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; } } });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, changed.ports);
   assert.ok(moved.calls.select.includes('head-2'), 'the rebased change identity was evaluated');
   assert.equal(moved.calls.tests, 1, 'the new identity owed the tests check, which ran before any reviewer launched');
@@ -707,15 +407,196 @@ test('a rebase that moves the head re-evaluates the decision on the new identity
   assert.ok(order.indexOf('head-2') > order.indexOf('head-1'), 'the decision was first made on the old identity');
 
   rebased.head = 'head-1';
-  const same = byRevision('never');
-  const unchanged = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(reviewing()), policyActions: same.actions,
-    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+  let sameReviewed = false;
+  const same = byRevision('never', () => sameReviewed);
+  const sameState = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const unchanged = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(sameState), lifecycle: laneOwner(), policyActions: same.actions,
+    state: sameState,
     preReview: { head: () => rebased.head, rebase: async () => ({ ok: true as const }) },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+    artifacts: { consumeReviewer: async () => { sameReviewed = true;
+      return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; } } });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, unchanged.ports);
   assert.equal(same.calls.tests, 0, 'a same-identity rebase dispatches nothing new');
   assert.deepEqual(unchanged.launches.map(launch => launch.role), ['reviewer'], 'the existing pass stands: one review, no replan');
   assert.deepEqual(unchanged.mirrors.filter(lane => lane === 'approved'), ['approved']);
+});
+
+test('negative verdicts that never clear stop at the lifetime action limit (PX-0074.03)', async () => {
+  // A policy that keeps choosing review then repair is bounded by the lifetime action limit, not by a fallback.
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const base = following(state);
+  const { fake, run } = repairing(['REQUEST_CHANGES'], base, { state, missionStore: liveStore(state) });
+  await run(5);
+  assert.deepEqual(fake.stops, ['action limit 5 reached']);
+  assert.equal(fake.current()?.metadata.humanEscalationReason, 'action limit 5 reached');
+  assert.equal(fake.launches.filter(launch => launch.role === 'reviewer').length, 2);
+  assert.equal(fake.launches.filter(launch => launch.role === 'implementer').length, 2);
+  assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), []);
+});
+
+test('blocked, parked and no-change implementer exits stay explicit typed stops with the round durable (PX-0074.03)', async () => {
+  const outcomes: Array<[string, { disposition: string; changed: boolean }, string]> = [
+    ['blocked', { disposition: 'BLOCKED', changed: false }, 'implementer reported BLOCKED'],
+    ['parked', { disposition: 'PARKED', changed: false }, 'implementer reported PARKED'],
+    ['no change', { disposition: 'CHANGES_MADE', changed: false }, 'implementer reported CHANGES_MADE with no new revision'],
+  ];
+  for (const [name, outcome, stop] of outcomes) {
+    const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+    const base = following(state);
+    const { fake, run } = repairing(['REQUEST_CHANGES'], base, { state, missionStore: liveStore(state),
+      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES' }),
+        consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: outcome.disposition }) },
+      ...(outcome.changed ? {} : { preReview: { head: () => 'head-1' } }),
+    });
+    await run(4);
+    assert.deepEqual(fake.stops, [stop], name);
+    assert.equal(fake.launches.filter(launch => launch.role === 'reviewer').length, 1, `${name}: no second review after the stop`);
+    assert.equal(fake.current()?.phase, 'fixing', `${name}: the unrepaired round stays durable for a restart`);
+  }
+});
+
+test('an implementer launch that throws is a typed stop and leaves the repair resumable (PX-0074.03)', async () => {
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const base = following(state);
+  const { fake, run } = repairing(['REQUEST_CHANGES'], base, { state, missionStore: liveStore(state),
+    agents: { launch: async launch => { if (launch.role === 'implementer') { throw new Error('launcher interrupted'); } return { agent: launch.agent, result: { status: 0 } }; } },
+  });
+  await run(4);
+  assert.deepEqual(fake.exits, [1]);
+  assert.equal(fake.launches.filter(launch => launch.role === 'implementer').length, 1, 'the interrupted repair is not retried in-process');
+  assert.equal(fake.current()?.phase, 'fixing');
+});
+
+test('a restart on a round recorded as fixing repairs once and never re-runs the recorded review (PX-0074.03)', async () => {
+  const fixing = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  fixing.transitionTo('fixing');
+  fixing.disposition = 'REQUEST_CHANGES';
+  let head = 1;
+  const base = following(fixing);
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(fixing, changesRecordedMission(fixing, { id: 'F1', summary: 'fix it' })), lifecycle: laneOwner(), policyActions: base.actions, state: fixing,
+    agents: { launch: async launch => { if (launch.role === 'implementer') { head += 1; } return { agent: launch.agent, result: { status: 0 } }; } },
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }),
+      consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: 'CHANGES_MADE' }) },
+    preReview: { head: () => `head-${head}` } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, isContinue: true, skipReviewPreparation: true }, fake.ports);
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer', 'reviewer'], 'the recorded negative verdict is repaired, not re-reviewed');
+});
+
+test('a recorded human-intervention blocker stops the entry with no decision, launch or action (PX-0074.03)', async () => {
+  const intervention = fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: { ...repeatReview(),
+    intervention: { requestedAt: '2026-11-19T10:00:00Z', requestedBy: 'reviewer', reason: 'needs a human' } } });
+  const base = scripted(['tests'], () => passed);
+  const { fake, run } = repairing(['APPROVED'], base, { missionStore: storeFor(intervention) });
+  await run(4);
+  assert.deepEqual(fake.exits, [1]);
+  assert.ok(fake.errors.some(line => line.includes('requires human intervention')), 'the stop is named');
+  assert.deepEqual([base.calls.select.length, base.calls.tests, fake.launches.length], [0, 0, 0]);
+});
+
+test('a check that fails after the agent approval is repaired once, then the approval reaches its human turn exactly once (PX-0074.03)', async () => {
+  const order: string[] = [];
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const base = scripted(['agent', 'agent', 'tests', 'human'], () => ({ kind: 'completed', verdict: 'failed' }), () => false);
+  const { fake, run } = repairing(['APPROVED'], base, { state, missionStore: liveStore(state), lifecycle: laneOwner(),
+    reviewStarts: { observe: async facts => { order.push(facts.actualAction); } },
+    task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
+  });
+  await run(4);
+  assert.equal(base.calls.tests, 1, 'the failed check was dispatched once');
+  assert.deepEqual(order.filter(entry => entry === 'agent'), ['agent'], 'the repair did not re-dispatch the agent review');
+  assert.deepEqual(order.filter(entry => entry === 'human'), ['human'], 'one human turn');
+  assert.deepEqual(order.filter(entry => entry === 'mirror-approved'), ['mirror-approved']);
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer']);
+});
+
+test('after approval a completed policy action is not repeated on restart (PX-0074.01)', async () => {
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const once = scripted(['agent', 'agent', 'tests', 'human'], () => passed);
+  const bounded = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(state), lifecycle: laneOwner(),
+    state, policyActions: once.actions, artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, bounded.ports);
+  assert.equal(once.calls.tests, 1, 'the selected check ran once on the approved change');
+  assert.deepEqual(bounded.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the human turn then begins once');
+  assert.equal(bounded.current()?.disposition, 'APPROVED');
+  // A policy that re-selects the check it already passed dispatches nothing new; it does not spin on its own result.
+  const spin = scripted(['agent', 'agent', 'tests', 'tests', 'human'], () => passed);
+  const spinning = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' })),
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }), policyActions: spin.actions,
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, spinning.ports);
+  assert.equal(spin.calls.tests, 1, 'the completed check is not re-dispatched for the same revision');
+  // A restart over the approved round sees the recorded history, which no longer recommends tests: nothing is dispatched again.
+  const restarted = scripted(['human'], () => passed);
+  const approved = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  approved.transitionTo('approved');
+  approved.disposition = 'APPROVED';
+  const again = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(approved), lifecycle: laneOwner(), state: approved, policyActions: restarted.actions });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, isContinue: true, skipReviewPreparation: true }, again.ports);
+  assert.equal(restarted.calls.tests, 0, 'a completed action is not re-dispatched on restart');
+  assert.equal(again.launches.length, 0, 'no second reviewer ran for the already approved round');
+  assert.deepEqual(again.mirrors.filter(lane => lane === 'approved'), ['approved']);
+});
+
+test('a tests action that ends in a handoff or cancellation stops the approved round typed and never re-dispatches (PX-0074.01)', async () => {
+  const outcomes: Array<[PolicyTestsOutcome, string | null]> = [
+    [{ kind: 'completed', verdict: 'cancelled' }, 'TESTS_ACTION_CANCELLED'],
+    [{ kind: 'human-handoff', reason: 'interrupted', detail: 'killed' }, 'TESTS_ACTION_INTERRUPTED'],
+    [{ kind: 'human-handoff', reason: 'concurrent-entry', detail: 'running in process 4242' }, null],
+  ];
+  for (const [outcome, escalation] of outcomes) {
+    const order: string[] = [];
+    const base = scripted(['agent', 'agent', 'tests'], () => outcome);
+    const fake = fakeReviewLoopPorts({
+      slug: SLUG, missionStore: storeFor(reviewing()), state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+      policyActions: base.actions,
+      reviewStarts: { observe: async facts => { order.push(facts.actualAction); } },
+      agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
+      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
+      task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
+    });
+    await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
+    assert.deepEqual(order, ['agent'], JSON.stringify(outcome));
+    assert.deepEqual(fake.stops, escalation ? [escalation] : [], JSON.stringify(outcome));
+    assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), [], 'a check that needs a human does not open the human turn');
+    assert.equal(base.calls.tests, 1, 'the loop does not retry a check that went to a human');
+  }
+});
+
+/** An active Mission whose current round durably records a changes-requested decision awaiting repair. */
+function changesRecordedMission(state: ReviewState, finding: { id: string; summary: string }): Mission {
+  const review = repeatReview();
+  const round = review.rounds[1]!;
+  return fixtureMission(SLUG, { status: 'active', assignee: agentFamily('codex'), review: { ...review, rounds: [{ ...round, number: 1,
+    startedAt: state.startedAt, phase: 'fixing' as const,
+    decision: { kind: 'changes-requested' as const, revision: round.subject.revision, decidedAt: '2026-10-01T00:04:00Z', comment: 'fix it',
+      findings: [{ ...finding, id: finding.id as never, location: null }] } }] } });
+}
+
+test('a red automated join moves to active only when policy selects one repair (PX-0077)', async () => {
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  state.transitionTo('fixing');
+  state.disposition = 'REQUEST_CHANGES';
+  const policy = scripted(['repair-agent'], () => passed);
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(changesRecordedMission(state, { id: 'F1', summary: 'fix it' })),
+    state, policyActions: policy.actions });
+  const result = await runPolicyTestsAction(fakeLoopContext(fake, { slug: SLUG }), true);
+  assert.equal(result, 'repair', 'policy requests the existing lifecycle/repair owner exactly once');
+  assert.equal(policy.calls.select.length, 1);
+  assert.equal(fake.launches.length, 0, 'selection itself never launches the repair agent');
+});
+
+test('a failed tests result returns to policy before repair is requested (PX-0077)', async () => {
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  state.transitionTo('fixing');
+  state.disposition = 'REQUEST_CHANGES';
+  const policy = scripted(['tests', 'repair-tests'], () => ({ kind: 'completed', verdict: 'failed' }));
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(changesRecordedMission(state, { id: 'F1', summary: 'tests failed' })), state,
+    policyActions: policy.actions });
+  const context = fakeLoopContext(fake, { slug: SLUG });
+  assert.equal(await runPolicyTestsAction(context, true), 'ran', 'the failed result is evidence for another selection');
+  assert.equal(await runPolicyTestsAction(context, true), 'repair');
+  assert.equal(policy.calls.tests, 1);
+  assert.equal(fake.launches.length, 0);
 });
 
 const parsedPolicy = parsePolicyArtifact(syntheticPolicyArtifactV2());
@@ -753,7 +634,7 @@ async function runWithRealPolicy(policy: ReturnType<typeof realPolicyPorts>, ope
   return fake;
 }
 
-test('policy fallbacks are recorded with their typed reason and the fixed sequence still completes (PX-0074.03)', async () => {
+test('an unusable artifact or history starts no work instead of a fixed fallback (PX-0077)', async () => {
   const cases: Array<[string, Partial<ReviewStartPolicyPorts>]> = [
     ['writer-failure', { writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async () => { throw new Error('pin unavailable'); }, settleReviewStartOutcomes: async () => 0 } }],
     ['artifact-missing', { loadPolicy: () => ({ kind: 'fixed', reason: 'missing' }) }],
@@ -764,12 +645,8 @@ test('policy fallbacks are recorded with their typed reason and the fixed sequen
     const records = policy.records;
     const fake = await runWithRealPolicy({ ...policy, ports: { ...policy.ports, writer: { ...policy.ports.writer,
       recordReviewStartDecision: async input => { records.push(input); return true; } } } }, false);
-    assert.equal(fake.current()?.phase, 'approved', `${kind}: the fixed sequence ran to approval`);
-    assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer'], kind);
-    const agentStart = records.find(record => record.actualAction === 'agent');
-    assert.equal(agentStart?.failureReason?.kind, kind);
-    assert.equal(agentStart?.recommendedAction, null);
-    assert.equal(records.find(record => record.actualAction === 'human')?.failureReason?.kind, kind, `${kind}: the human turn carries it too`);
+    assert.deepEqual(fake.launches, [], `${kind}: no reviewer fallback`);
+    assert.deepEqual(records, [], `${kind}: no action start is fabricated`);
   }
 });
 
@@ -791,85 +668,62 @@ test('an explicit operator override of the recommendation is recorded and the re
   assert.equal(overridden.current()?.phase, 'approved');
 });
 
-test('negative verdicts that never clear stop at the lifetime action limit (PX-0074.03)', async () => {
-  const base = scripted(['agent'], () => passed);
-  const { fake, run } = repairing(['REQUEST_CHANGES'], base);
-  await run(5);
-  assert.deepEqual(fake.stops, ['action limit 5 reached']);
-  assert.equal(fake.current()?.metadata.humanEscalationReason, 'action limit 5 reached');
-  assert.equal(fake.launches.filter(launch => launch.role === 'reviewer').length, 2);
-  assert.equal(fake.launches.filter(launch => launch.role === 'implementer').length, 2);
-  assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), []);
+
+/** A persisted repair history: a retained gate repair row, optionally answered by a human-only blocker. */
+function repairHistory(blocker: string | null): Mission {
+  return fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: repeatReview(),
+    checkpoints: [{ missionId: missionId(SLUG), name: 'CP-1', nextActionText: 'repair the gate',
+      goalCheck: [{ criterion: 'the gate passes', evidence: 'recorded failure' }],
+      repair: { incidentId: 'gate-1', command: 'npm run test:ci', authorizedGates: ['npm run test:ci'],
+        authorizedCriteria: ['the gate passes'], attempt: 1, verified: false, evidenceRecorded: true,
+        occurrence: { openedMissionRevision: 1, worktree: '/worktree', failureRevision: 'a1b2c3', failureEvidenceId: 'ev-1' },
+        ...(blocker ? { blocker: { command: 'npm run test:ci', diagnostic: 'the gate cannot be repaired automatically', authorityReason: blocker, proposedCorrection: 'a human decides' } } : {}) } }] });
+}
+
+test('a persisted repair blocker is durable human authority and the entry starts no work (PX-0077)', async () => {
+  const { actions, calls } = scripted(['agent'], () => passed);
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(repairHistory('the locked contract changed')),
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }), policyActions: actions });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
+  assert.deepEqual(calls.select, [], 'the history already names the human, so no action is scheduled');
+  assert.deepEqual(fake.launches, [], 'no reviewer or implementer is launched for a human-only repair');
+  assert.deepEqual(fake.mirrors, [], 'the entry moves no lane');
+  assert.deepEqual(fake.exits, [1], 'the entry stops with a typed failure');
+  assert.match(fake.errors.join('\n'), /requires human intervention/);
 });
 
-test('blocked, parked and no-change implementer exits stay explicit typed stops with the round durable (PX-0074.03)', async () => {
-  const outcomes: Array<[string, { disposition: string; changed: boolean }, string]> = [
-    ['blocked', { disposition: 'BLOCKED', changed: false }, 'implementer reported BLOCKED'],
-    ['parked', { disposition: 'PARKED', changed: false }, 'implementer reported PARKED'],
-    ['no change', { disposition: 'CHANGES_MADE', changed: false }, 'implementer reported CHANGES_MADE with no new revision'],
-  ];
-  for (const [name, outcome, stop] of outcomes) {
-    const base = scripted(['agent'], () => passed);
-    const { fake, run } = repairing(['REQUEST_CHANGES'], base, {
-      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES' }),
-        consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: outcome.disposition }) },
-      ...(outcome.changed ? {} : { preReview: { head: () => 'head-1' } }),
-    });
-    await run(4);
-    assert.deepEqual(fake.stops, [stop], name);
-    assert.equal(fake.launches.filter(launch => launch.role === 'reviewer').length, 1, `${name}: no second review after the stop`);
-    assert.equal(fake.current()?.phase, 'fixing', `${name}: the unrepaired round stays durable for a restart`);
-  }
+test('a retained repair row without a blocker leaves the next action to the policy (PX-0077)', async () => {
+  const { actions, calls } = scripted(['agent'], () => passed);
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(repairHistory(null)),
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }), policyActions: actions,
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
+  assert.ok(calls.select.length >= 1, 'the policy is asked before any work runs');
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer'], 'the policy-selected review ran, not a repair');
+  assert.equal(fake.stops.length + fake.exits.length, 0, 'the retained row neither stops nor escalates the entry');
 });
 
-test('an implementer launch that throws is a typed stop and leaves the repair resumable (PX-0074.03)', async () => {
-  const base = scripted(['agent'], () => passed);
-  const { fake, run } = repairing(['REQUEST_CHANGES'], base, {
-    agents: { launch: async launch => { if (launch.role === 'implementer') { throw new Error('launcher interrupted'); } return { agent: launch.agent, result: { status: 0 } }; } },
-  });
-  await run(4);
-  assert.deepEqual(fake.exits, [1]);
-  assert.equal(fake.launches.filter(launch => launch.role === 'implementer').length, 1, 'the interrupted repair is not retried in-process');
-  assert.equal(fake.current()?.phase, 'fixing');
-});
+test('a green join moves the candidate to integration only after its revision passes, a red join repairs once (PX-0077)', async () => {
+  const green = scripted(['agent', 'agent', 'tests', 'human'], () => passed);
+  const greenMoves: string[] = [];
+  const greenState = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const greenFake = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(greenState), lifecycle: laneOwner(greenMoves),
+    state: greenState, policyActions: green.actions,
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, greenFake.ports);
+  assert.deepEqual(greenFake.launches.map(launch => launch.role), ['reviewer'], 'the green join launched only the selected review');
+  assert.deepEqual(greenMoves, ['approve'], 'the candidate moved to integration once its revision passed');
+  assert.deepEqual(greenFake.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the human turn follows the lane move');
 
-test('a restart on a round recorded as fixing repairs once and never re-runs the recorded review (PX-0074.03)', async () => {
-  const fixing = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
-  fixing.transitionTo('fixing');
-  fixing.disposition = 'REQUEST_CHANGES';
-  let head = 1;
-  const base = scripted(['agent'], () => passed);
-  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(changesRecordedMission(fixing, { id: 'F1', summary: 'fix it' })), policyActions: base.actions, state: fixing,
-    agents: { launch: async launch => { if (launch.role === 'implementer') { head += 1; } return { agent: launch.agent, result: { status: 0 } }; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }),
-      consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: 'CHANGES_MADE' }) },
-    preReview: { head: () => `head-${head}` } });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, isContinue: true, skipReviewPreparation: true }, fake.ports);
-  assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer', 'reviewer'], 'the recorded negative verdict is repaired, not re-reviewed');
-});
-
-test('a recorded human-intervention blocker stops the entry with no decision, launch or action (PX-0074.03)', async () => {
-  const intervention = fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: { ...repeatReview(),
-    intervention: { requestedAt: '2026-11-19T10:00:00Z', requestedBy: 'reviewer', reason: 'needs a human' } } });
-  const base = scripted(['tests'], () => passed);
-  const { fake, run } = repairing(['APPROVED'], base, { missionStore: storeFor(intervention) });
-  await run(4);
-  assert.deepEqual(fake.exits, [1]);
-  assert.ok(fake.errors.some(line => line.includes('requires human intervention')), 'the stop is named');
-  assert.deepEqual([base.calls.select.length, base.calls.tests, fake.launches.length], [0, 0, 0]);
-});
-
-test('a check that fails after the agent approval is repaired once, then the approval reaches its human turn exactly once (PX-0074.03)', async () => {
-  const order: string[] = [];
-  const base = scripted(['agent', 'agent', 'tests', 'human'], () => ({ kind: 'completed', verdict: 'failed' }), () => false);
-  const { fake, run } = repairing(['APPROVED'], base, {
-    reviewStarts: { observe: async facts => { order.push(facts.actualAction); } },
-    task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
-  });
-  await run(4);
-  assert.equal(base.calls.tests, 1, 'the failed check was dispatched once');
-  assert.deepEqual(order.filter(entry => entry === 'agent'), ['agent'], 'the repair did not re-dispatch the agent review');
-  assert.deepEqual(order.filter(entry => entry === 'human'), ['human'], 'one human turn');
-  assert.deepEqual(order.filter(entry => entry === 'mirror-approved'), ['mirror-approved']);
-  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer']);
+  const red = scripted(['agent', 'agent', 'tests', 'repair-agent', 'agent'], () => ({ kind: 'completed', verdict: 'failed' }));
+  const redMoves: string[] = [];
+  const redState = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
+  const redFake = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(redState), lifecycle: laneOwner(redMoves),
+    state: redState, policyActions: red.actions,
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES' }) } });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, redFake.ports);
+  assert.equal(red.calls.tests, 1, 'the failed check ran once');
+  assert.deepEqual(redMoves, [], 'a failed join never moves the candidate to integration');
+  assert(redFake.launches.some(launch => launch.role === 'implementer'), 'the policy-selected repair ran');
+  assert.equal(redFake.launches.filter(launch => launch.role === 'implementer').length, 1, 'the failed join goes to active for one repair only');
 });

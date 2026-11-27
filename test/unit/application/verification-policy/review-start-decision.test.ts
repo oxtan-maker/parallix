@@ -734,14 +734,14 @@ test('the policy recommends only an unfinished check, never one that passed on t
       assert.equal(selected, null, 'nothing is left to recommend once all three passed');
       assert.equal(fixture.failures[0]?.kind, 'no-recommendation');
     } else if (selected !== null) {
-      assert.equal(passed.includes(selected), false, `${selected} already passed`);
+      assert.equal((passed as readonly string[]).includes(selected), false, `${selected} already passed`);
       selections.push(selected);
     }
   }
   assert.ok(selections.length > 0, 'the fixture policy selected at least one check');
 });
 
-test('every unusable policy conclusion leaves the fixed policy in charge with a typed reason (TASK-2859.19)', async () => {
+test('every unusable policy conclusion starts no work and carries a typed reason (TASK-2859.19, PX-0077)', async () => {
   const cases: Array<[string, Partial<ReviewStartPolicyPorts>]> = [
     ['artifact-missing', { loadPolicy: () => ({ kind: 'fixed', reason: 'missing' }) }],
     ['artifact-invalid', { loadPolicy: () => ({ kind: 'fixed', reason: 'invalid' }) }],
@@ -749,7 +749,6 @@ test('every unusable policy conclusion leaves the fixed policy in charge with a 
     ['history-unavailable', { readHistory: async () => ({ ok: false, failure: { kind: 'unavailable', message: 'gone' } }) }],
     ['history-contradiction', { readHistory: async () => ({ ok: false, failure: { kind: 'contradiction', message: 'x' } }) }],
     ['history-unmodelled-history', { readHistory: async () => ({ ok: false, failure: { kind: 'unmodelled-history', message: 'x' } }) }],
-    ['belief-unmodelled-history', { readHistory: async () => policyHistory([{ kind: 'verdict', check: 'agent', passed: false }], 'passed') }],
     ['policy-exception', { readHistory: async () => { throw new Error('boom'); } }],
   ];
   for (const [kind, overrides] of cases) {
@@ -757,6 +756,11 @@ test('every unusable policy conclusion leaves the fixed policy in charge with a 
     assert.equal((await selectPolicyAction(SELECTION_FACTS, fixture.ports)).action, null, kind);
     assert.equal(fixture.failures[0]?.kind, kind, kind);
   }
+  const failedAgent = policyPorts({ configuration: policyConfiguration, readHistory: async () =>
+    policyHistory([{ kind: 'verdict', check: 'agent', passed: false }], 'passed') });
+  const failedSelection = await selectPolicyAction(SELECTION_FACTS, failedAgent.ports);
+  assert.ok(failedSelection.action, 'a failed agent verdict is modelled history: the policy chooses the follow-up');
+  assert.equal(failedSelection.failure, null);
   const contradiction = policyPorts({ configuration: policyConfiguration, readHistory: async () => policyHistory([
     { kind: 'verdict', check: 'agent', passed: true }, { kind: 'verdict', check: 'agent', passed: false }], 'passed') });
   assert.equal((await selectPolicyAction(SELECTION_FACTS, contradiction.ports)).action, null, 'a contradictory verdict is a bug detector, not a recommendation');

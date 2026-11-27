@@ -27,6 +27,16 @@ export function effectiveReviewActionLimit(context: LoopContext): number {
   return context.effectiveActionLimit ?? context.actionLimit;
 }
 
+/** Fix the recovered continuation's allowance immediately before its first fresh-round leg. */
+export function reserveOperatorFreshRound(context: LoopContext, round: number): void {
+  if (!context.operatorInvocation || context.operatorAllowanceReserved
+    || context.operatorAllowanceRecoveryRound === undefined
+    || round <= context.operatorAllowanceRecoveryRound) { return; }
+  context.effectiveActionLimit = Math.max(effectiveReviewActionLimit(context),
+    context.actionCount + OPERATOR_RUNNABLE_ACTIONS + 1);
+  context.operatorAllowanceReserved = true;
+}
+
 /** Reload the lifetime count at entry; an unavailable history is never treated as zero. */
 export async function loadReviewActionCount(context: LoopContext): Promise<boolean> {
   if (context.dryRun) { return true; }
@@ -37,7 +47,8 @@ export async function loadReviewActionCount(context: LoopContext): Promise<boole
     return false;
   }
   if (context.effectiveActionLimit === undefined) {
-    // The ceiling record does not run its mechanism, hence the additional boundary slot.
+    // The ceiling record does not run its mechanism. Recovery cost is unknown at
+    // entry, so a stopped continuation fixes its fresh-round reserve at that boundary.
     context.effectiveActionLimit = context.operatorInvocation
       ? Math.max(context.actionLimit, context.actionCount + OPERATOR_RUNNABLE_ACTIONS + 1)
       : context.actionLimit;

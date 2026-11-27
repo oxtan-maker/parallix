@@ -11,7 +11,7 @@ export function verificationPolicyConfig(value: unknown, report: (message: strin
     && (config.artifact === undefined || (typeof config.artifact === 'string' && config.artifact.trim().length > 0))) {
     return config.artifact ? { artifact: config.artifact } : {};
   }
-  report('verificationPolicy is invalid; using fixed policy.');
+  report('verificationPolicy is invalid; no automatic verification work.');
   return {};
 }
 

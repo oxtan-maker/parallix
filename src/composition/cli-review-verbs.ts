@@ -12,13 +12,12 @@ import { authorizeMissionWrite, authorizedOperationId, inheritedMissionWrite } f
 import { promptArtifacts } from '../adapters/agents/prompt-artifacts.js';
 import { liveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
 import { missionId } from '../domain/mission.js';
-import { fixedVerificationNextAction, type FixedVerificationNextAction } from '../application/verification-policy/fixed-next-action.js';
 import { currentReviewRound, reviewStatus, type Review } from '../domain/review.js';
 import { RevokeReviewDecisionUseCase } from '../application/revoke-review-decision-use-case.js';
 import { createGitChangeIdentity } from '../adapters/git/change-identity.js';
 import { dismissProviderApproval } from '../adapters/review/review-adapter.js';
 
-type VerdictContinuation = (_slug: string, _action: FixedVerificationNextAction) => Promise<void>;
+type VerdictContinuation = (_slug: string) => Promise<void>;
 type ReviewRevocation = Pick<RevokeReviewDecisionUseCase, 'execute'>;
 
 interface StandingApprovalResult {
@@ -75,12 +74,13 @@ async function reconcileStandingApproval(input: {
   return { ...initial, decisionVersion: corrected.version, providerDiagnostic: outcome.value?.providerDiagnostic ?? null };
 }
 
-export function createReviewDecisionRevocationUseCase(rootDir: string, store: MissionStore, lifecycle: MissionLifecycleService): RevokeReviewDecisionUseCase {
+export function createReviewDecisionRevocationUseCase(rootDir: string, store: MissionStore, lifecycle: MissionLifecycleService, configuration: ParallixConfiguration): RevokeReviewDecisionUseCase {
   return new RevokeReviewDecisionUseCase(store, lifecycle, {
     async dismissApproval(mission, round, reason) {
       const decision = mission.review?.rounds.find(entry => entry.number === round)?.decision;
       if (decision?.kind !== 'approved') { throw new Error('matching approval is not recorded'); }
-      await dismissProviderApproval(`mission/${mission.id}`, decision.decidedAt, reason, { rootDir });
+      await dismissProviderApproval(`mission/${mission.id}`, decision.decidedAt, reason,
+        { rootDir, configuration, expectedRevision: decision.revision ?? undefined });
     },
   }, createGitChangeIdentity(rootDir));
 }
@@ -93,7 +93,7 @@ export function reviewVerbPorts(services: { rootDir: string; configuration: Para
     && services.sourceRound === undefined
     && !services.configuration.runtime.workflowOperation && !inheritedMissionWrite();
   const revokeDecision = services.revokeDecision ?? (missionStore && lifecycleService
-    ? createReviewDecisionRevocationUseCase(services.rootDir, missionStore, lifecycleService) : null);
+    ? createReviewDecisionRevocationUseCase(services.rootDir, missionStore, lifecycleService, services.configuration) : null);
   return {
     verdictAuthority: operatorVerdict ? 'operator' : 'reviewer',
     retainRejectedVerdict: input => promptArtifacts(input.worktree).retain(JSON.stringify({
@@ -119,15 +119,6 @@ export function reviewVerbPorts(services: { rootDir: string; configuration: Para
         return { ...consumed, ok: false, diagnostic: 'the standing approval remains authoritative; only a direct operator invocation may withdraw it (late reviewer evidence was retained)' };
       }
       return approval.providerDiagnostic ? { ...consumed, advisory: approval.providerDiagnostic } : consumed;
-    },
-    nextVerificationAction: async (slug, respectOwnedAction) => {
-      if (!missionStore) { throw new Error(`Mission authority is unavailable for ${slug}`); }
-      const loaded = await missionStore.load(missionId(slug));
-      if (loaded.kind !== 'found') { throw new Error(`Mission ${slug} is unavailable for next-action selection`); }
-      return fixedVerificationNextAction({
-        mission: loaded.mission,
-        ownedAction: respectOwnedAction && Boolean(services.configuration.runtime.workflowOperation),
-      });
     },
     ...(operatorVerdict && services.continueVerificationAction
       ? { continueVerificationAction: services.continueVerificationAction } : {}),

@@ -14,6 +14,8 @@ export interface RevokeReviewDecisionRequest {
   readonly operator: string;
   readonly occurredAt: string;
   readonly expectedVersion?: number;
+  /** Operation that observed an unrecorded branch move. */
+  readonly recordedBy?: string;
   /** The operator's own correction, recorded atomically with its approval stand-down. */
   readonly correction?: { readonly findings: readonly ReviewFinding[]; readonly comment: string | null };
 }
@@ -41,12 +43,12 @@ export class RevokeReviewDecisionUseCase {
   ) { }
 
   /** A staleness observed but never recorded (the branch moved outside px rebase) is recorded now. */
-  private withObservedSupersession(review: Review, occurredAt: string): Review {
+  private withObservedSupersession(review: Review, occurredAt: string, recordedBy = 'px revoke-review'): Review {
     if (!this._changeIdentity) { return review; }
     const coverage = missionApprovalCoverage(review, this._changeIdentity);
     if (coverage?.kind !== 'stale' || coverage.recorded) { return review; }
     return recordApprovalSuperseded(review, {
-      supersededAt: occurredAt, supersedingRevision: coverage.landedRevision, recordedBy: 'px revoke-review',
+      supersededAt: occurredAt, supersedingRevision: coverage.landedRevision, recordedBy,
     });
   }
 
@@ -66,7 +68,7 @@ export class RevokeReviewDecisionUseCase {
     let review;
     try {
       review = revokeWithOperatorCorrection(
-        this.withObservedSupersession(loaded.mission.review, request.occurredAt), request,
+        this.withObservedSupersession(loaded.mission.review, request.occurredAt, request.recordedBy), request,
       );
     } catch (error) {
       return failure('validation', error instanceof Error ? error.message : 'Review decision cannot be revoked');

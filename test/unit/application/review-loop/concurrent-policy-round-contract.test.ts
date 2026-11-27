@@ -7,14 +7,22 @@ import { missionVersion } from '../../../../src/application/domain-ports.js';
 import type { PolicyActionPort, PolicyTestsOutcome } from '../../../../src/application/ports/verification-policy.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { Mission } from '../../../../src/domain/mission.js';
+import type { Review } from '../../../../src/domain/review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
-import { fixtureMission } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
 import { reviewActionStarted } from '../../../../src/application/review-action-history.js';
 import type { ReviewActionStarted } from '../../../../src/application/ports/review-action-history.js';
 import { missionId } from '../../../../src/domain/mission.js';
+import { loadReviewActionCount, reserveOperatorFreshRound, startReviewAction } from '../../../../src/application/review-loop/action-limit.js';
+import { ReviewRoundUseCase } from '../../../../src/application/review-round-use-case.js';
+import type { ReviewRoundEntryPort } from '../../../../src/application/ports/review-round.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
 
 const SLUG = 'task-concurrent-policy-round';
 const passed: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed' };
@@ -38,17 +46,17 @@ function concurrentActions(overrides: Partial<PolicyActionPort>): PolicyActionPo
   };
 }
 
-function recordedActions(slug: string) {
+function recordedActions(slug: string, initial = 0) {
   const records: ReviewActionStarted[] = [];
   return {
     records,
     history: {
-      count: async () => records.length,
+      count: async () => initial + records.length,
       record: async (input: Omit<ReviewActionStarted, 'schemaVersion' | 'repositoryId' | 'missionId' | 'actionSequence' | 'failureReason' | 'idempotencyKey' | 'recordedAt'>) => {
         const existing = records.find(record => record.action === input.action && record.correlation === input.correlation
           && record.changeIdentity === input.changeIdentity);
         if (existing) { return existing; }
-        const record = reviewActionStarted({ repositoryId: 'repo-a', missionId: missionId(slug), ...input }, records.length + 1);
+        const record = reviewActionStarted({ repositoryId: 'repo-a', missionId: missionId(slug), ...input }, initial + records.length + 1);
         records.push(record);
         return record;
       },
@@ -82,15 +90,280 @@ test('rule (a) exposes human, tests and agent starts before either automated ver
   assert.deepEqual(order.slice(0, 4), ['human-start', 'tests-start', 'agent-launch', 'agent-start']);
   assert.ok(order.indexOf('tests-verdict') > order.indexOf('agent-start'));
   assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start'));
-  assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), ['approved']);
+  assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), [],
+    'the concurrent join records evidence; only a later POMDP action may request a lifecycle transition');
   assert.deepEqual(actionHistory.records.map(record => [record.actionSequence, record.action]),
     [[1, 'human'], [2, 'tests'], [3, 'agent']]);
+});
+
+test('a direct review after fixes keeps its agent request inside the concurrent policy round (PX-0077)', async () => {
+  const order: string[] = [];
+  let agentStarted = () => {};
+  const agentStart = new Promise<void>(resolve => { agentStarted = resolve; });
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, missionStore: storeFor(reviewing()),
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: 11 }),
+    policyActions: concurrentActions({
+      select: async () => ({ action: 'human', failure: null }),
+      runConcurrentTests: async () => {
+        order.push('tests-start');
+        await agentStart;
+        order.push('tests-verdict');
+        return passed;
+      },
+      withdrawHuman: async () => assert.fail('the passing round retains its human request'),
+    }),
+    reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start`); } },
+    agents: { launch: async launch => {
+      order.push('agent-launch');
+      await launch.onStarted?.({ agent: launch.agent, runId: 'direct-review' });
+      agentStarted();
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    artifacts: { consumeReviewer: async () => {
+      order.push('agent-verdict');
+      return { consumed: true, ok: true as const, reviewState: 'APPROVED' };
+    } },
+  });
+
+  await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true,
+    operatorInvocation: true }, fake.ports);
+
+  assert.deepEqual(order.slice(0, 4), ['human-start', 'tests-start', 'agent-launch', 'agent-start']);
+  assert.ok(order.indexOf('tests-verdict') > order.indexOf('agent-start'));
+  assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start'));
+});
+
+test('plain review stands down a stale approval and starts the fresh concurrent round (PX-0077)', async () => {
+  const review = recordApprovalSuperseded(approvedReview(SLUG), {
+    supersededAt: '2026-11-25T08:00:00Z', supersedingRevision: 'candidate-head', recordedBy: 'px rebase',
+  });
+  const order: string[] = [];
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, {
+    status: 'review', assignee: agentFamily('codex'), review,
+  }));
+  const lifecycle = new MissionLifecycleService(store);
+  const revoke = new RevokeReviewDecisionUseCase(store, lifecycle);
+  const fake = fakeReviewLoopPorts({ slug: SLUG,
+    missionStore: store, lifecycle,
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: 1, phase: 'approved' }),
+    policyActions: concurrentActions({
+      runConcurrentTests: async () => { order.push('tests-start'); return passed; },
+      withdrawHuman: async () => assert.fail('both checks pass'),
+    }),
+    reviewStarts: { observe: async ({ actualAction }) => { order.push(actualAction); } },
+    agents: { launch: async launch => {
+      await launch.onStarted?.({ agent: launch.agent, runId: 'new-review' });
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
+  });
+  Object.assign(fake.ports, { approvalRevocation: { revoke: async (request: { round: number; operator: string; reason: string }) => {
+    order.push('revoke');
+    assert.deepEqual(request, { round: 1, operator: 'human', reason: 'Operator requested a fresh review round with px review.' });
+    const outcome = await revoke.execute({ slug: SLUG, ...request, occurredAt: '2026-11-26T12:00:00Z' });
+    assert.equal(outcome.status, 'completed');
+    return { ok: true as const };
+  } } });
+  await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true, operatorInvocation: true,
+    operatorActor: 'human', operatorAllowanceRecoveryRound: 1 }, fake.ports);
+  assert.deepEqual(order.slice(0, 4), ['revoke', 'human', 'tests-start', 'agent']);
+  assert.equal(store.mission().review?.rounds.at(-1)?.number, 2);
+  assert.equal(fake.current()?.round, 2);
+});
+
+test('operator recovery opens its fresh prepared round through the concurrent policy owner (PX-0077)', async () => {
+  for (const initial of [39, 40]) {
+    const slug = `${SLUG}-${initial}`;
+    const order: string[] = [];
+    let head = 'stopped-head';
+    let agentStarted = () => {};
+    const agentStart = new Promise<void>(resolve => { agentStarted = resolve; });
+    const actions = concurrentActions({
+      runConcurrentTests: async () => {
+        order.push('tests-start');
+        await agentStart;
+        order.push('tests-verdict');
+        return passed;
+      },
+      withdrawHuman: async () => { assert.fail('all-pass fresh round must retain the human request'); },
+    });
+    const actionHistory = recordedActions(slug, initial);
+    const stopped = new ReviewState(slug, { reviewer: 'claude', implementer: 'codex', round: 2,
+      startedAt: '2026-10-01T00:03:00Z', phase: 'fixing', disposition: 'REQUEST_CHANGES' });
+    const fake = fakeReviewLoopPorts({
+      slug, missionStore: storeFor(reviewing()), state: stopped, policyActions: actions,
+      actionHistory: actionHistory.history,
+      preReview: { head: () => head },
+      reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start`); } },
+      agents: { launch: async launch => {
+        if (launch.role === 'implementer') {
+          order.push('recovery-start');
+          head = 'prepared-head';
+          return { agent: launch.agent, result: { status: 0 } };
+        }
+        order.push('agent-launch');
+        await launch.onStarted?.({ agent: launch.agent, runId: 'fresh-agent-run' });
+        agentStarted();
+        return { agent: launch.agent, result: { status: 0 } };
+      } },
+      artifacts: {
+        consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: 'CHANGES_MADE', changedRevision: true }),
+        consumeReviewer: async () => { order.push('agent-verdict'); return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; },
+      },
+    });
+
+    await runReviewLoop({ slug, implementer: 'codex', reviewer: 'claude', actionLimit: 40,
+      isContinue: true, skipReviewPreparation: true, operatorInvocation: true,
+      operatorAllowanceRecoveryRound: stopped.round }, fake.ports);
+
+    assert.deepEqual(order.slice(0, 5), ['recovery-start', 'human-start', 'tests-start', 'agent-launch', 'agent-start'],
+      `initial action count ${initial}`);
+    assert.ok(order.indexOf('tests-verdict') > order.indexOf('agent-start'));
+    assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start'));
+    assert.deepEqual(actionHistory.records.map(record => [record.actionSequence, record.action, record.changeIdentity]), [
+      [initial + 1, 'repair', 'stopped-head'],
+      [initial + 2, 'human', 'prepared-head'],
+      [initial + 3, 'tests', 'prepared-head'],
+      [initial + 4, 'agent', 'prepared-head'],
+    ]);
+    assert.deepEqual(new Set(actionHistory.records.map(record => record.configuredLimit)),
+      new Set([initial + 6, initial + 7]), 'recovery keeps the entry ceiling and the fresh round uses its fixed reserve');
+    assert.deepEqual(fake.stops, [], `initial action count ${initial} reaches the automated join`);
+  }
+});
+
+/** The CLI resume and the web resume enter through the same use case; only the entry's operator flag and pre-clearing differ. */
+for (const entryKind of ['cli', 'web'] as const) {
+test(`pending-approval recovery keeps its override on the stopped round when preparation opens the next round, ${entryKind} entry (PX-0077)`, async () => {
+  const slug = `${SLUG}-pending-approval-${entryKind}`;
+  const order: string[] = [];
+  let head = 'stopped-head';
+  let agentStarted = () => {};
+  const agentStart = new Promise<void>(resolve => { agentStarted = resolve; });
+  const recoveredReview = repeatReview();
+  const stoppedReview: Review = {
+    ...recoveredReview,
+    intervention: entryKind === 'cli'
+      ? { requestedAt: '2026-10-01T00:02:30Z', requestedBy: 'implementer' as const, reason: 'TESTS_ACTION_LIMIT' } : null,
+    rounds: [recoveredReview.rounds[0]!],
+  };
+  let mission = fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'), review: stoppedReview });
+  const stopped = new ReviewState(slug, { reviewer: 'claude', implementer: 'codex', round: 1,
+    startedAt: '2026-10-01T00:00:00Z', phase: 'pending-approval', disposition: 'CHANGES_MADE' });
+  const actions = concurrentActions({
+    runConcurrentTests: async () => {
+      order.push('tests-start');
+      await agentStart;
+      order.push('tests-verdict');
+      return passed;
+    },
+    withdrawHuman: async () => { assert.fail('all-pass fresh round must retain the human request'); },
+  });
+  const fake = fakeReviewLoopPorts({
+    slug, state: stopped,
+    missionStore: { load: async () => ({ kind: 'found' as const, mission, version: missionVersion(1) }) } as never,
+    policyActions: actions,
+    preReview: { head: () => head },
+    reviewPreparation: { reviewPreparation: async () => {
+      order.push('preparation');
+      head = 'prepared-head';
+      stopped.advanceRound();
+      await fake.ports.state.persist(stopped);
+      mission = fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'), review: recoveredReview });
+      return { ok: true as const };
+    } },
+    reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start:${facts.operatorInvocation}`); } },
+    agents: { launch: async launch => {
+      order.push('agent-launch');
+      await launch.onStarted?.({ agent: launch.agent, runId: 'fresh-agent-run' });
+      agentStarted();
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    artifacts: {
+      consumeReviewer: async () => { order.push('agent-verdict'); return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; },
+    },
+  });
+  const entry: ReviewRoundEntryPort = {
+    ...(entryKind === 'web' ? {} : { operatorResume: {
+      assess: async () => ({ outcome: 'permitted', recovery: { action: 'acknowledge-and-resume',
+        humanStop: 'TESTS_ACTION_LIMIT', evidence: ['stopped round 1'], guidance: 'resume' } }),
+      acknowledge: async () => { order.push('acknowledge'); },
+    } }),
+    loadRound: async () => ({ round: 1 }),
+    loadMission: async () => ({ kind: 'found' }),
+    clearHumanIntervention: async () => {
+      order.push('intervention-cleared');
+      mission = { ...mission, review: { ...mission.review!, intervention: null } };
+    },
+    invalidateResolvedBlocker: async () => { order.push('blocker-invalidated'); },
+    mechanisms: () => fake.ports,
+    missingReviewAggregate: () => assert.fail('the stopped review aggregate exists'),
+    missionUnavailable: () => assert.fail('the mission store is available'),
+    reviewRecoveryRefused: () => assert.fail('the stopped round is recoverable'),
+  };
+
+  await new ReviewRoundUseCase(entry).enter({
+    slug,
+    executionContext: missionExecutionContext({ missionId: slug, missionWorktree: `/fixture/${slug}` }),
+    focus: 'all', actionLimit: 40, dryRun: false, reset: false, verbose: false, pollTimeoutSeconds: null,
+    implementer: 'codex', reviewer: 'claude', operatorInvocation: entryKind === 'cli',
+  });
+
+  const resume = entryKind === 'cli' ? ['acknowledge', 'intervention-cleared', 'blocker-invalidated'] : [];
+  assert.deepEqual(order.slice(0, resume.length + 5), [
+    ...resume, 'preparation', 'human-start:false', 'tests-start', 'agent-launch', 'agent-start:false',
+  ], 'both entries reach the same fan-out through the one scheduler');
+  assert.ok(order.indexOf('tests-verdict') > order.indexOf('agent-start:false'));
+  assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start:false'));
+  assert.equal(fake.current()?.round, 2);
+  assert.deepEqual(fake.stops, []);
+});
+}
+
+test('reviewing-phase recovery at the default limit leaves a two-reviewer fresh round runnable (PX-0077)', async () => {
+  const slug = SLUG;
+  const actionHistory = recordedActions(slug, 40);
+  for (const [action, correlation] of [
+    ['agent', 'recover-reviewer:claude'], ['agent', 'recover-reviewer:vibe'], ['repair', 'recover-findings'],
+  ] as const) {
+    await actionHistory.history.record({ action, correlation, changeIdentity: 'stopped-head', configuredLimit: 46 });
+  }
+  const state = new ReviewState(slug, { reviewer: 'claude', implementer: 'codex', round: 3, phase: 'reviewing' });
+  const fake = fakeReviewLoopPorts({
+    slug, state, policyActions: concurrentActions({
+      runConcurrentTests: async () => passed,
+      withdrawHuman: async () => { assert.fail('the passing joined round retains its human request'); },
+    }),
+    actionHistory: actionHistory.history,
+    preReview: { head: () => 'prepared-head' },
+    reviewStarts: { observe: async () => {} },
+  });
+  const context = fakeLoopContext(fake, { slug, state, actionLimit: 40, effectiveActionLimit: 46,
+    operatorInvocation: true, operatorOverrideRound: 2, operatorAllowanceRecoveryRound: 2 });
+  assert.equal(await loadReviewActionCount(context), true);
+  reserveOperatorFreshRound(context, state.round);
+  const round = new ReviewRound(3, context);
+  round.verifiedRevision = 'prepared-head';
+
+  assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
+  assert.equal(await startReviewAction(context, 'agent', 'fresh-reviewer:claude', 'prepared-head'), true);
+  assert.equal(await startReviewAction(context, 'agent', 'fresh-reviewer:vibe', 'prepared-head'), true);
+  assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), 'joined');
+
+  assert.deepEqual(actionHistory.records.map(record => [record.actionSequence, record.action]), [
+    [41, 'agent'], [42, 'agent'], [43, 'repair'], [44, 'human'], [45, 'tests'], [46, 'agent'], [47, 'agent'],
+  ]);
+  assert.deepEqual(new Set(actionHistory.records.slice(3).map(record => record.configuredLimit)), new Set([49]));
+  assert.deepEqual(fake.stops, [], 'the fresh concurrent join cannot stop after a partial reviewer fan-out');
 });
 
 test('dual automated failure withdraws human and releases exactly one joint repair route (TASK-2867.08)', async () => {
   const order: string[] = [];
   let head = 'head-1';
+  let selections = 0;
   const actions = concurrentActions({
+    select: async () => ({ action: selections++ === 0 ? 'agent' : 'repair-tests', failure: null }),
     runConcurrentTests: async (_beforeGateRepair, sameRevision, jointRepair, preparedRevision) => {
       order.push('tests-failed');
       assert.equal(preparedRevision, 'head-1');
@@ -131,9 +404,52 @@ test('dual automated failure withdraws human and releases exactly one joint repa
     'the one repair input carries gate and agent findings');
 });
 
+test('a human request submitted during the round reaches the same repair before withdrawal (PX-0077)', async () => {
+  let submitted = false;
+  let head = 'head-1';
+  const acknowledged: string[] = [];
+  const feedback = { source: 'forgejo:review:4706', author: 'operator', state: 'current' as const,
+    disposition: 'REQUEST_CHANGES' as const, approval: false, reason: 'shorten the configuration guide',
+    findings: [{ id: 'H1', summary: 'shorten the configuration guide' }] };
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+    policyActions: concurrentActions({
+      runConcurrentTests: async (_beforeRepair, _sameRevision, jointRepair) => {
+        assert.equal(await jointRepair('head-1'), true, 'a submitted human verdict requires the joined repair');
+        return { kind: 'completed', verdict: 'failed', retryWithoutRepair: true, repairBrief: 'gate finding' };
+      },
+      withdrawHuman: async () => assert.fail('an answered human request cannot be withdrawn'),
+    }),
+    preReview: { head: () => head },
+    humanFeedback: {
+      reconcile: async () => submitted ? feedback : null,
+      acknowledge: async (_state, current) => { acknowledged.push(current.source); submitted = false; },
+    },
+    artifacts: {
+      consumeReviewer: async () => {
+        submitted = true;
+        return { consumed: true, ok: true, reviewState: 'REQUEST_CHANGES',
+          reviewFindings: [{ id: 'A1', summary: 'agent finding' }] };
+      },
+      consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE', changedRevision: true }),
+    },
+    agents: { launch: async launch => {
+      if (launch.role === 'implementer') { head = 'head-2'; }
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+  });
+  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 5, skipReviewPreparation: true }, fake.ports);
+  const [repair] = fake.launches.filter(launch => launch.role === 'implementer');
+  assert.deepEqual(acknowledged, [feedback.source]);
+  assert.match(repair?.prompt?.humanFeedback ?? '', /shorten the configuration guide/);
+  assert.match(repair?.prompt?.jointRepair ?? '', /gate finding.*agent finding/);
+});
+
 test('a reviewer settlement throw drains the concurrent gate and withdraws before propagating (TASK-2867.08)', async () => {
   const order: string[] = [];
+  let selections = 0;
   const actions = concurrentActions({
+    select: async () => ({ action: selections++ === 0 ? 'agent' : 'repair-tests', failure: null }),
     runConcurrentTests: async (_beforeGateRepair, _sameRevision, jointRepair) => {
       order.push('tests-failed');
       assert.equal(await jointRepair('head-1'), true, 'reviewer cleanup releases the red gate without a gate-only repair');
@@ -168,9 +484,31 @@ test('an unsettled concurrent test run withdraws human and preserves its typed h
   const round = new ReviewRound(1, context);
   round.verifiedRevision = 'head-1';
 
-  assert.equal(await startConcurrentPolicyRound(context, round), true);
+  assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
   assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), 'stop');
   assert.deepEqual(withdrawals, [1]);
   assert.deepEqual(fake.errors, ['gate evidence could not be read']);
   assert.deepEqual(fake.stops, ['CONCURRENT_TESTS_GATE_EVIDENCE_UNAVAILABLE']);
+});
+
+test('a gate repair that changes HEAD retains its exhausted outcome (PX-0077)', async () => {
+  let head = 'head-1';
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, preReview: { head: () => head },
+    policyActions: concurrentActions({
+      runConcurrentTests: async beforeRepair => {
+        await beforeRepair();
+        head = 'repair-head';
+        return { kind: 'completed', verdict: 'failed', repairRoute: { route: 'exhausted', diagnostic: 'gate still red' } };
+      },
+      withdrawHuman: async () => true,
+    }),
+  });
+  const context = fakeLoopContext(fake, { slug: SLUG });
+  const round = new ReviewRound(1, context);
+  round.verifiedRevision = 'head-1';
+  assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
+  assert.equal(await settleConcurrentPolicyRound(context, round, 'failed'), 'stop');
+  assert.deepEqual(fake.errors, ['gate still red']);
+  assert.deepEqual(fake.stops, ['CONCURRENT_TESTS_REPAIR_EXHAUSTED']);
 });

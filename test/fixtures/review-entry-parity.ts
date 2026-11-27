@@ -6,17 +6,21 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { missionVersion } from '../../src/application/domain-ports.js';
+import { MissionLifecycleService } from '../../src/application/mission-lifecycle-service.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
 import type { Mission } from '../../src/domain/mission.js';
-import { requestReviewIntervention } from '../../src/domain/review.js';
+import { requestReviewIntervention, reviewFindingId } from '../../src/domain/review.js';
 import { HUMAN_REVIEW_WITHDRAWAL_EVENT, REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
 import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../src/adapters/agents/agents.js';
-import { openRepairFixture, type RepairFixture } from '../lib/integration-repair-fixture.js';
+import { recordApproval, recordImplementerResolution, recordRequestedChanges, reviewFindingsFromMessage } from '../../src/adapters/review/review-round.js';
+import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
+import { openRepairFixture, fixturePolicyBinding, type RepairFixture } from '../lib/integration-repair-fixture.js';
 import { enterReviewVia } from './review-repair-recovery.js';
+import { seedGit } from './git-repository.js';
 
 export type ParityScenario = "first-review preparation" | 'interrupted-pending-review' | 'findings-resolution' | 'human-intervention' | 'already-approved';
 
@@ -34,6 +38,16 @@ export interface ConcurrentPolicyOutcome extends ParityOutcome {
   readonly startsBeforeVerdict: readonly string[];
   readonly withdrawals: number;
   readonly jointRepairPrompt: string | null;
+}
+
+async function approveThroughDecisionOwner(fixture: RepairFixture, store: SqliteMissionStore,
+  reviewer: string, revision: string): Promise<void> {
+  const approved = await recordApproval(fixture.slug, {
+    comment: 'fixture verdict', decidedAt: new Date().toISOString(),
+    expectedVersion: await fixture.version(), revision, promotion: 'verdict',
+    result: reviewerResultAttribution(reviewer, { status: 0 }),
+  }, { missionStore: store });
+  assert.deepEqual(approved, { outcome: 'recorded' });
 }
 
 /** The durable starting state of a scenario; every entry starts from the same bytes. */
@@ -54,8 +68,10 @@ async function openState(scenario: ParityScenario, fixture: RepairFixture, store
 export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board', t: TestContext): Promise<ParityOutcome> {
   const pending = scenario === 'interrupted-pending-review' || scenario === 'human-intervention';
   const fixture = await openRepairFixture({ slug: 'task-entry-parity', state: pending ? 'undecided-review' : 'approved-integration',
-    // An already-approved candidate is offered its tests action on entry (TASK-2872.02); a passing gate keeps that case about the approval.
-    ...(scenario === 'already-approved' ? { gateCommand: 'true' } : {}) });
+    verificationPolicy: fixturePolicyBinding(),
+    // POMDP runs the required check for the revision before a candidate may reach integration,
+    // so every parity scenario pins a passing gate; the case stays about entry-point parity.
+    gateCommand: 'true' });
   const priorConfinement = process.env.PARALLIX_NO_BUBBLEWRAP;
   process.env.PARALLIX_NO_BUBBLEWRAP = '1';
   const messages: string[] = [];
@@ -71,7 +87,8 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
   const launches: string[] = [];
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
-  // Agent children are automatic invocations: they hold no operator authority.
+  // The entry itself still uses the public CLI or board controller. Agent doubles
+  // publish through the same decision owners without starting another CLI graph.
   const invoke = (args: string[]) => runCli(args, { operatorInvocation: false, baseCwd: fixture.worktree, log: text => { messages.push(text); return text; }, error: text => { messages.push(text); return text; } });
   let reviewLaunches = 0;
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
@@ -81,16 +98,28 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
       if (/^Mode: review\./m.test(prompt)) {
         launches.push('review');
         reviewLaunches += 1;
-        const verdict = scenario === 'findings-resolution' && reviewLaunches === 1
-          ? ['request-changes', '--finding', 'F1', '--summary', 'Needs a fix']
-          : ['approve'];
-        assert.equal(await invoke(['verdict', verdict[0], '--slug', fixture.slug, '--actor', round.reviewer, ...verdict.slice(1), '--comment', 'fixture verdict']), 0, messages.join('\n'));
+        const revision = String(round.reviewerPolicy?.revision ?? round.subject.revision);
+        if (scenario === 'findings-resolution' && reviewLaunches === 1) {
+          const requested = await recordRequestedChanges(fixture.slug, {
+            findings: reviewFindingsFromMessage('## F1: Needs a fix'),
+            comment: 'fixture verdict', decidedAt: new Date().toISOString(),
+            expectedVersion: await fixture.version(), revision,
+            result: reviewerResultAttribution(round.reviewer, { status: 0 }),
+          }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
+          assert.deepEqual(requested, { outcome: 'recorded' });
+        } else {
+          await approveThroughDecisionOwner(fixture, store, round.reviewer, revision);
+        }
       } else {
         launches.push('implement');
         fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), 'fixed\n');
-        fixture.git(fixture.worktree, ['add', 'fix.txt']);
-        fixture.git(fixture.worktree, ['commit', '-m', 'fix F1']);
-        assert.equal(await invoke(['resolve', '--slug', fixture.slug, '--actor', round.implementer, '--finding', 'F1', '--fixed', 'fixed in fix.txt']), 0, messages.join('\n'));
+        seedGit(fixture.worktree, [['add', 'fix.txt'], ['commit', '-m', 'fix F1']]);
+        const resolved = await recordImplementerResolution(fixture.slug, {
+          itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
+          evidence: 'fixed in fix.txt', resultingRevision: fixture.git(fixture.worktree, ['rev-parse', 'HEAD']),
+          respondedAt: new Date().toISOString(), expectedVersion: await fixture.version(),
+        }, { missionStore: store });
+        assert.deepEqual(resolved, { outcome: 'recorded' });
       }
       return { status: 0, stdout: '', stderr: '' };
     })(),
@@ -131,6 +160,7 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
     await fixture.close();
   });
   setCommandPathProbe(() => '/fixture-agent'); setLauncherHealthProbe(() => ({ ok: true as const }));
+  const store = new SqliteMissionStore(fixture.database);
   const invoke = (args: string[]) => runCli(args, { operatorInvocation: false, baseCwd: fixture.worktree,
     log: text => { messages.push(text); return text; }, error: text => { messages.push(text); return text; } });
   let startsBeforeVerdict: string[] = [];
@@ -177,7 +207,7 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
     })(),
   }));
   const lanesBefore = (await fixture.laneEvents()).length;
-  const code = await enterReviewVia('cli', fixture, new SqliteMissionStore(fixture.database), messages, invoke);
+  const code = await enterReviewVia('cli', fixture, store, messages, invoke);
   const startsAfterFirstRun = await fixture.database.query<{ event_data: string }>(
     'SELECT event_data FROM operational_history WHERE event_type = ? ORDER BY id', [REVIEW_START_DECISION_EVENT]);
   const withdrawalsAfterFirstRun = await fixture.database.query(
@@ -190,14 +220,14 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
   const withdrawalRows = await fixture.database.query(
     'SELECT event_data FROM operational_history WHERE event_type = ? ORDER BY id', [HUMAN_REVIEW_WITHDRAWAL_EVENT]);
   if (dualFailure) {
-    assert.equal(withdrawalsAfterFirstRun.length, 1, 'the red round writes one withdrawal before restart');
+    assert.equal(withdrawalsAfterFirstRun.length, 1, `the red round writes one withdrawal before restart\n${messages.slice(-16).join('\n')}`);
     assert.equal(withdrawalRows.length, 1, 'the red round records one withdrawal');
-    assert.equal(implementerLaunchesAfterFirstRun, 1, 'the dual failure launches one joint implementer');
+    assert.equal(implementerLaunchesAfterFirstRun, 1, `the dual failure launches one joint implementer\n${messages.slice(-20).join('\n')}`);
   } else {
     assert.deepEqual(startsAfterRestart.map(row => row.event_data), startsAfterFirstRun.map(row => row.event_data),
       'restart appends no human, tests, or agent request for the settled round key');
     assert.equal(launches.length, launchCountAfterFirstRun, 'restart launches no duplicate reviewer or joint implementer');
-    assert.equal(reviewerLaunches, 1, 'restart launches no duplicate reviewer');
+    assert.equal(reviewerLaunches, 1, `restart launches no duplicate reviewer\n${messages.slice(-16).join('\n')}`);
   }
   const outcome = { code, mission: await fixture.load(), launches, laneEvents: (await fixture.laneEvents()).slice(lanesBefore),
     messages: messages.join('\n'), gateRunStatus: readIntegrationGateRun(fixture.worktree, resolveConfiguration(process.env))?.status ?? null,

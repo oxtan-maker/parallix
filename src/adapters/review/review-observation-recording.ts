@@ -44,6 +44,9 @@ export function createReviewObservationRecorder(slug: string, head: () => string
       await requireRecorded(() => recordApproval(slug, {
         ...judgment, observedRound: observedRound(state),
         result,
+        // The loop's reviewer verdict feeds the policy scheduler; the scheduler asks the
+        // lifecycle owner for the lane move once the same revision's checks join.
+        promotion: 'verdict',
         source: providerEnabled ? { kind: 'provider', provider: 'forgejo' } : { kind: 'local' },
       }, ports));
       return 'recorded';

@@ -1,7 +1,15 @@
 import { missionId } from '../../domain/mission.js';
 import { currentReviewRound, reviewFindingId } from '../../domain/review.js';
-import type { HumanReviewFeedback } from '../ports/review-round.js';
+import type { HumanReviewFeedback, ReviewLoopPorts } from '../ports/review-round.js';
 import type { LoopContext, ReviewRound } from './round.js';
+
+export async function revokeForHumanCorrection(ports: Pick<ReviewLoopPorts, 'approvalRevocation'>, round: number,
+  feedback: HumanReviewFeedback) {
+  return ports.approvalRevocation?.revoke({
+    round, operator: feedback.author,
+    reason: `Human change request ${feedback.source}: ${feedback.reason || 'changes requested'}`,
+  });
+}
 
 /** Commit the obligations and lane before consuming any provider record. */
 export async function recordHumanCorrection(context: LoopContext, scratch: ReviewRound, feedback: HumanReviewFeedback): Promise<'recorded' | 'stop'> {

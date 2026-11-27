@@ -156,7 +156,7 @@ function logProviderObservation(missionData: StatusMissionData, log: (_msg: stri
   }
 }
 
-function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => void): void {
+function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => void, slug: string): void {
   // What failed at integration last time, read from the Mission record rather
   // than the board card, so it shows whenever the repair is recorded.
   const repair = missionData.integrationRepair ? integrationRepairSummary(missionData.integrationRepair) : null;
@@ -174,7 +174,7 @@ function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => 
   const coverage = missionData.approvalCoverage;
   if (coverage?.kind === 'stale') {
     log(`Approval no longer covers the branch: ${staleApprovalSentence(coverage)}`);
-    log(`  A human operator, never an agent, stands it down for re-review: px revoke-review --decision ${coverage.round} --reason <text> --operator <name>`);
+    log(`  Start the fresh round: px review ${slug}`);
   } else if (coverage?.kind === 'unverifiable') {
     log(`Approval coverage unknown: ${coverage.reason}.`);
   }
@@ -358,7 +358,7 @@ function logMissionData(missionData: StatusMissionData | null, log: (_msg: strin
   } else {
     log('Last checkpoint: none');
   }
-  logReviewRounds(missionData, log);
+  logReviewRounds(missionData, log, slug);
   logVerificationHistory(missionData.verificationHistory, log);
   logReviewLiveness(slug, missionData, log);
 }

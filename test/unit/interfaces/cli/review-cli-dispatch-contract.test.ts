@@ -98,9 +98,6 @@ describe("review verbs", { concurrency: false }, () => {
         resolveSlug: (explicit) => explicit ?? 'task-2521.03',
         resolveExecutionContext: () => ({ ok: true, context: EXECUTION_CONTEXT }),
         readReviewState: async () => ({ round: 2, phase: 'reviewing' as const }),
-        nextVerificationAction: async (_slug, respectOwnedAction) => respectOwnedAction
-          ? { kind: 'integration-handoff', reason: 'fixed-sequence-complete' }
-          : { kind: 'agent-review', reason: 'review-unfinished' },
         consumeReviewerOutput: async (slug, reviewer, output, _executionContext, expectedVersion) => {
           recorded.reviewerOutputs.push({ slug, reviewer, output, expectedVersion });
           return { consumed: true, ok: true as const };
@@ -182,44 +179,23 @@ describe("review verbs", { concurrency: false }, () => {
     assert.equal(recorded.reviewerOutputs.length, 0);
   });
 
-  test('human verdict records before returning to the authoritative next action (TASK-2859.15)', async () => {
+  test('human verdict records before resuming the one policy scheduler (TASK-2859.15, PX-0077)', async () => {
     for (const action of ['approve', 'request-changes'] as const) {
       const order: string[] = [];
-      const next = action === 'approve'
-        ? { kind: 'integration-handoff' as const, reason: 'fixed-sequence-complete' as const }
-        : { kind: 'repair' as const, reason: 'findings-pending' as const };
       const { ports: p, recorded } = ports({
         verdictAuthority: 'operator',
-        nextVerificationAction: async (_slug, respectOwnedAction) => {
-          order.push(`select:${respectOwnedAction ? 'after' : 'before'}`);
-          return respectOwnedAction ? next : { kind: 'human-review', reason: 'agent-review-approved' };
-        },
         consumeReviewerOutput: async (slug, reviewer, output, _context, expectedVersion) => {
           order.push('record');
           recorded.reviewerOutputs.push({ slug, reviewer, output, expectedVersion });
           return { consumed: true, ok: true };
         },
-        continueVerificationAction: async (_slug, selected) => {
-          order.push(`continue:${selected.kind}`);
-        },
+        continueVerificationAction: async slug => { order.push(`continue:${slug}`); },
       });
       const findings = action === 'request-changes' ? ['--finding', 'F1', '--summary', 'repair this'] : [];
       await createVerdictCommand(p)([action, '--actor', 'operator', ...findings]);
       assert.equal(recorded.reviewerOutputs[0]?.output.turn, 'human');
-      assert.deepEqual(order, ['select:before', 'record', 'select:after', `continue:${next.kind}`]);
+      assert.deepEqual(order, ['record', 'continue:task-2521.03']);
     }
-  });
-
-  test('an already-owned post-verdict action is returned without a second decision (TASK-2859.15)', async () => {
-    const continued: unknown[] = [];
-    const { ports: p } = ports({
-      nextVerificationAction: async (_slug, respectOwnedAction) => respectOwnedAction
-        ? { kind: 'wait', reason: 'action-owned' }
-        : { kind: 'human-review', reason: 'agent-review-approved' },
-      continueVerificationAction: async (_slug, action) => { continued.push(action); },
-    });
-    await createVerdictCommand(p)(['approve', '--actor', 'operator']);
-    assert.deepEqual(continued, [{ kind: 'wait', reason: 'action-owned' }]);
   });
 
   test('px verdict refuses to fabricate a round when no review state exists', async () => {

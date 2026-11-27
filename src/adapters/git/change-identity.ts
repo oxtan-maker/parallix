@@ -9,6 +9,9 @@ type GitFn = (_args: string[], _options?: Record<string, unknown>) => { status: 
  * (Backlog status transitions).  It never changes what the reviewer approved.
  */
 const LIFECYCLE_PATHS = [':(exclude)backlog'];
+const BOOKKEEPING_VALUE = `%(trailers:key=${BOOKKEEPING_TRAILER},valueonly,separator=%x2C)`;
+/** Historical mission branches can carry the repository's full accumulated diff. */
+const CHANGE_IDENTITY_DIFF_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * Git-backed change identity (TASK-2555).  A revision's identity is the stable
@@ -83,15 +86,32 @@ export function createGitChangeIdentity(
       : memo(`merge-base\0${tip}\0${sha}`, () => text(['merge-base', target, sha]) || null);
   };
 
+  // Rebase rewrites ancestry, so compare the patch below any bookkeeping at
+  // either tip. Stop at the first substantive commit or the target boundary.
+  const tipWithoutBookkeeping = (base: string, sha: string): string => memo(`bookkeeping-tip\0${base}\0${sha}`, () => {
+    let tip = sha;
+    while (tip !== base) {
+      const metadata = text(['show', '-s', `--format=%P%x00${BOOKKEEPING_VALUE}`, tip]);
+      if (metadata === null) { return null; }
+      const [parent, kind] = metadata.split('\0');
+      if (kind === undefined || !/^[0-9a-f]{40,64}$/.test(parent) || parent === tip) { break; }
+      if (!isBookkeepingKind(kind) && text(['diff', '--quiet', parent, tip, '--', '.', ...LIFECYCLE_PATHS]) === null) { break; }
+      tip = parent;
+    }
+    return tip;
+  }) ?? sha;
+
   return {
     beginRead: () => { heads = null; },
     branchHead: (branch) => commit(headOf(branch) ?? ''),
-    changeIdentity: (revision, target) => {
+    changeIdentity: (revision, target, changeOptions) => {
       const sha = commit(revision);
       const base = sha ? mergeBase(target, sha) : null;
       if (!sha || !base) { return null; }
-      return memo(`identity\0${base}\0${sha}`, () => {
-        const diff = text(['diff', '--binary', '--unified=0', base, sha, '--', '.', ...LIFECYCLE_PATHS]);
+      const tip = changeOptions?.ignoreTrailingBookkeeping ? tipWithoutBookkeeping(base, sha) : sha;
+      return memo(`identity\0${base}\0${tip}`, () => {
+        const diff = text(['diff', '--binary', '--unified=0', base, tip, '--', '.', ...LIFECYCLE_PATHS],
+          { maxBuffer: CHANGE_IDENTITY_DIFF_MAX_BYTES });
         if (diff === null) { return null; }
         if (!diff) { return 'empty-change'; }
         const id = text(['patch-id', '--stable'], { input: `${diff}\n`, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -104,7 +124,7 @@ export function createGitChangeIdentity(
       if (!start || !end) { return null; }
       return memo(`bookkeeping\0${start}\0${end}`, () => {
         if (text(['merge-base', '--is-ancestor', start, end]) === null) { return false; }
-        const trailers = text(['log', `--format=%(trailers:key=${BOOKKEEPING_TRAILER},valueonly,separator=%x2C)%x00`, `${start}..${end}`]);
+        const trailers = text(['log', `--format=${BOOKKEEPING_VALUE}%x00`, `${start}..${end}`]);
         if (trailers === null) { return null; }
         // One NUL-terminated trailer value per commit; the text after the last
         // terminator is not a commit. A commit without the trailer is real work.

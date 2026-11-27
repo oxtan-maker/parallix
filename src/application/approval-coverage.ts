@@ -20,8 +20,8 @@ import type { MissionStore } from './domain-ports.js';
 export interface ChangeIdentityPort {
   /** The commit the branch points at, or null when it cannot be read. */
   branchHead(_branch: string): string | null;
-  /** Identity of the change `revision` would land onto `target`, or null when `revision` is not a readable commit. */
-  changeIdentity(_revision: string, _target: string): string | null;
+  /** Identity of the change `revision` would land onto `target`, or null when unavailable. */
+  changeIdentity(_revision: string, _target: string, _options?: { readonly ignoreTrailingBookkeeping: boolean }): string | null;
   /**
    * Whether `to` is `from` plus only recognised Parallix bookkeeping commits
    * (TASK-2620); null when either side is not a readable commit.
@@ -48,13 +48,15 @@ export function observeLandedChange(
   if (landed === revision || identity.onlyBookkeepingSince?.(revision, landed) === true) {
     return { landedRevision: changeRevision(landed), sameChange: true };
   }
-  const approvedId = identity.changeIdentity(revision, change.targetBranch)
-    ?? (move.movedFrom ? identity.changeIdentity(move.movedFrom, change.targetBranch) : null);
-  const landedId = approvedId === null ? null : identity.changeIdentity(landed, change.targetBranch);
-  return {
-    landedRevision: changeRevision(landed),
-    sameChange: approvedId === null || landedId === null ? null : approvedId === landedId,
+  const compare = (options?: Parameters<ChangeIdentityPort['changeIdentity']>[2]) => {
+    const approvedId = identity.changeIdentity(revision, change.targetBranch, options)
+      ?? (move.movedFrom ? identity.changeIdentity(move.movedFrom, change.targetBranch, options) : null);
+    const landedId = approvedId === null ? null : identity.changeIdentity(landed, change.targetBranch, options);
+    return approvedId === null || landedId === null ? null : approvedId === landedId;
   };
+  const sameChange = compare();
+  return { landedRevision: changeRevision(landed), sameChange: sameChange === false
+    ? compare({ ignoreTrailingBookkeeping: true }) ?? false : sameChange };
 }
 
 /** Retention extends coverage without rewriting the judged revision. */
@@ -100,9 +102,9 @@ export type BranchMoveRecording =
  * Record, at the moment an operation moved the branch, that the current
  * effective approval no longer covers it.  This writes an audit fact only: the
  * approval stays in history and stays effective, no round is opened, no lane
- * moves and nothing is approved.  Standing the approval down is the operator's
- * `px revoke-review`, never this path, so an automated caller (the review
- * loop's pre-review rebase) cannot clear its own way to integration.
+ * moves and nothing is approved.  A direct operator `px review`, never this
+ * observation path, stands the approval down, so an automated pre-review
+ * rebase cannot clear its own way to integration.
  */
 export async function recordBranchMove(request: {
   readonly store: MissionStore;
@@ -137,11 +139,14 @@ export async function recordBranchMove(request: {
 /** Operator-facing line for a recorded branch move, or null when nothing changed for the approval. */
 export function describeBranchMove(slug: string, recording: BranchMoveRecording): string | null {
   if (recording.outcome === 'recorded') {
-    return `${staleApprovalSentence(recording.coverage)} A human operator, never an agent, stands it down for re-review with `
-      + `px revoke-review --slug ${slug} --decision ${recording.coverage.round} --reason <text> --operator <name>.`;
+    return staleApprovalRecovery(slug, recording.coverage);
   }
   if (recording.outcome === 'unverifiable') {
     return `The rebase moved ${slug} under an approval whose coverage cannot be checked: ${recording.reason}.`;
   }
   return null;
+}
+
+export function staleApprovalRecovery(slug: string, coverage: Extract<ApprovalCoverage, { kind: 'stale' }>): string {
+  return `${staleApprovalSentence(coverage)} Run px review ${slug}; it stands down the stale approval and starts the fresh round automatically.`;
 }

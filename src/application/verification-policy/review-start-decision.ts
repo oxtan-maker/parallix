@@ -1,4 +1,4 @@
-import type { PerAction, PolicyAction, PolicyRoundPlan } from './policy-artifact.js';
+import type { PerAction, PolicyActionName, PolicyRoundPlan } from './policy-artifact.js';
 import { deriveBelief } from './belief.js';
 import { recommend } from './recommend.js';
 import { settleReviewStartOutcomes } from './review-start-outcome.js';
@@ -83,7 +83,7 @@ export type PolicyEvaluationFacts = Pick<VerificationActionStartFacts, 'missionI
 interface PolicyEvaluation {
   readonly changeIdentity: string | null;
   readonly artifactSha256: string | null;
-  readonly recommendedAction: PolicyAction | null;
+  readonly recommendedAction: PolicyActionName | null;
   readonly probabilities: PerAction<number | null>;
   readonly failureReason: ReviewStartFailure | null;
   readonly roundPlan: PolicyRoundPlan | null;
@@ -106,7 +106,7 @@ function fallback(context: EvaluationContext, failure: ReviewStartFailure,
   return evaluation(context, artifactSha256, null, probabilities, failure, null);
 }
 
-function evaluation(context: EvaluationContext, artifactSha256: string | null, recommendedAction: PolicyAction | null,
+function evaluation(context: EvaluationContext, artifactSha256: string | null, recommendedAction: PolicyActionName | null,
   probabilities: PerAction<number | null>, failureReason: ReviewStartFailure | null,
   roundPlan: PolicyRoundPlan | null): PolicyEvaluation {
   return { changeIdentity: context.changeIdentity, artifactSha256, recommendedAction, probabilities, failureReason, roundPlan };
@@ -178,11 +178,6 @@ function evaluateHistory(context: EvaluationContext, loaded: ActivePolicy,
   try { belief = deriveBelief(loaded.artifact, history.entries); }
   catch (error) { return fallback(context, policyException(error), loaded.hash); }
   if (!belief.ok) { return fallback(context, observationFailure('belief', belief.failure), loaded.hash); }
-  const failed = new Set(history.record.failed);
-  if ([...failed].some(check => check !== 'tests')) {
-    return fallback(context, { kind: 'belief-unmodelled-history', message: `${[...failed][0]} repair is pending` },
-      loaded.hash);
-  }
   let recommendation: ReturnType<typeof recommend>;
   try {
     recommendation = recommend(loaded.artifact, belief.belief, history.record);
@@ -242,18 +237,14 @@ async function buildDecision(input: VerificationActionStartFacts, ports: ReviewS
     predictedPassProbability: unknownProbabilities(), failureReason: input.selectionFailure } : decision;
 }
 
-/** Failures a later evaluation of the same facts need not reproduce, so the selection hands them to the start record. */
-const TRANSIENT_FAILURES: ReadonlySet<ReviewStartFailureKind> = new Set(['observation-timeout', 'policy-exception', 'writer-failure']);
-
 function unusable(ports: ReviewStartPolicyPorts, failure: ReviewStartFailure): PolicySelection {
   try { ports.diagnostic(failure); } catch { /* Diagnostics cannot steer the mission. */ }
   return { action: null, failure };
 }
 
 /**
- * The policy's choice of the next unfinished check for the current change. A null
- * action leaves the fixed policy in charge; a transient fallback also returns its
- * typed reason so the next recorded decision carries it, not a re-derived one.
+ * The policy's sole scheduling choice for the current change. A null action starts
+ * no work. Return its reason so the caller can report what stopped scheduling.
  */
 export async function selectPolicyAction(facts: PolicyEvaluationFacts,
   ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
@@ -268,9 +259,7 @@ export async function selectPolicyAction(facts: PolicyEvaluationFacts,
     const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal), timeout]);
     if (concluded === null) { return unusable(ports, lost); }
     if ('action' in concluded) { return concluded; }
-    const reason = concluded.failureReason;
-    return { action: concluded.recommendedAction,
-      failure: reason && TRANSIENT_FAILURES.has(reason.kind) ? reason : null };
+    return { action: concluded.recommendedAction, failure: concluded.failureReason };
   } catch (error) { return unusable(ports, policyException(error)); }
   finally { if (timer !== undefined) { clearTimeout(timer); } }
 }
@@ -287,20 +276,10 @@ export async function selectPolicyRound(facts: PolicyEvaluationFacts,
   });
   try {
     const selected = await Promise.race([(async () => {
-      const context: EvaluationContext = { facts, ports,
-        changeIdentity: ports.identity.changeIdentity(facts.revision, ports.targetBranch) };
-      const resolved = await resolvePin(facts, ports, context.changeIdentity);
-      if (controller.signal.aborted) { return null; }
-      const pinned = pinEvaluation(context, resolved);
-      if (pinned) { return { plan: null, failure: pinned.failureReason }; }
-      const loaded = resolved.pin ? loadPolicy(ports, resolved.pin.artifactSha256 ?? undefined)
-        : resolved.initialLoad ?? loadPolicy(ports);
-      if ('failure' in loaded) { return { plan: null, failure: fallback(context, loaded.failure).failureReason }; }
-      if (loaded.loaded.kind === 'fixed') {
-        const concluded = fallback(context, artifactFailure(loaded.loaded.reason), resolved.pin?.artifactSha256 ?? null);
-        return { plan: null, failure: concluded.failureReason };
-      }
-      return { plan: loaded.loaded.artifact.roundPlan, failure: null };
+      const concluded = await evaluatePolicy(facts, ports, controller.signal);
+      if (!concluded) { return null; }
+      return { plan: concluded.failureReason || concluded.recommendedAction === null ? null : concluded.roundPlan,
+        failure: concluded.failureReason };
     })(), timeout]);
     if (!selected) { try { ports.diagnostic(lost); } catch { /* diagnostic only */ } return { plan: null, failure: lost }; }
     return selected;

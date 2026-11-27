@@ -42,6 +42,8 @@ test('continuing a review clears intervention, invalidates its blocker, then res
   assert.deepEqual(calls, ['acknowledge operator', 'clear intervention', 'invalidate blocker', 'bind mechanisms']);
   assert.equal(requests[0].actionLimit, 40);
   assert.equal(requests[0].isContinue, true);
+  assert.equal((requests[0] as StartReviewRound & { operatorAllowanceRecoveryRound?: number }).operatorAllowanceRecoveryRound, undefined,
+    'an ordinary operator continuation receives no recovery top-up');
 });
 
 test('continuing a dry-run preserves the intervention ordering without mutating its blocker', async () => {
@@ -89,6 +91,8 @@ test('direct operator recovery uses authoritative eligibility before acknowledgm
   });
   await permitted.useCase.enter({ ...base });
   assert.deepEqual(permitted.calls, ['acknowledge operator', 'clear intervention', 'invalidate blocker', 'bind mechanisms']);
+  assert.equal((permitted.requests[0] as StartReviewRound & { operatorAllowanceRecoveryRound?: number }).operatorAllowanceRecoveryRound, 2,
+    'only an admitted stopped-round recovery carries the reserve boundary');
 });
 
 test("start creates the missing Review through review preparation and completes autonomous review (TASK-2696)", async () => {

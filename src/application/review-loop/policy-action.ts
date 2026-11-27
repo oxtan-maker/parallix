@@ -1,17 +1,24 @@
-import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
 import { missionId } from '../../domain/mission.js';
-import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
-import type { PolicyTestsOutcome } from '../ports/verification-policy.js';
-import type { LoopContext, ReviewRound } from './round.js';
+import { currentReviewRound, reviewStatus } from '../../domain/review.js';
+import type { PolicyActionPort, PolicyTestsOutcome } from '../ports/verification-policy.js';
+import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
+import { durableRoundMoved, operatorOverridesRound, type LoopContext, type ReviewRound } from './round.js';
 import { startReviewAction } from './action-limit.js';
+import { startConcurrentPolicyRound } from './concurrent-policy-round.js';
+import { beginHumanTurn } from './reviewer-outcome.js';
 
 /**
  * How a policy-selected integration-test action ended for the loop:
- * `none` leaves the fixed policy in charge, `ran` means the check passed and the
- * policy chooses again, `repaired` means a failed check was repaired and the
- * review step must be re-entered, `stop` means the action went to a human.
+ * `none` means the policy started no work, `ran` means the check passed and the
+ * policy chooses again, `repair` dispatches the existing fixing round, and
+ * `stop` ends this entry.
  */
-export type PolicyTestsStep = 'none' | 'ran' | 'repaired' | 'stop';
+export type PolicyTestsStep = 'none' | 'agent' | 'ran' | 'repaired' | 'repair' | 'stop';
+export type PreparedPolicyRound = 'concurrent' | 'replan' | 'agent' | 'stop';
+
+function schedulableRevision(context: LoopContext): string | null {
+  return context.dryRun ? null : context.ports.preReview.head();
+}
 
 /** Named escalation prefix for a tests action that needs a human; the suffix is its typed handoff reason. */
 export const TESTS_ACTION_HANDOFF = 'TESTS_ACTION';
@@ -19,73 +26,116 @@ export const TESTS_ACTION_HANDOFF = 'TESTS_ACTION';
 /**
  * Run the integration tests when the active policy selects them.
  *
- * Only the fixed sequence's own review actions are open to a policy choice:
- * repairs, recorded blockers, human intervention, owned actions and a rebase
- * stopped on conflicts are outside the model and make no decision at all. Agent
- * review and the human turn stay with the loop's existing round, which the
- * fixed policy would also run.
+ * Every automatic scheduling decision comes from this owner. An unusable policy
+ * returns no action and starts no fallback work.
  */
-export async function runPolicyTestsAction(context: LoopContext, afterRound = false): Promise<PolicyTestsStep> {
+export async function runPolicyTestsAction(context: LoopContext, afterRound = false,
+  round = context.state.round, reviewedRevision?: string | null): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
-  const actions = ports.policyActions;
-  // A direct operator command overrides the policy: the round runs what was asked and the start record marks the
-  // override. Without a policy decision the fixed sequence still owes the recorded run integrate admits, so it
-  // enters its tests action for an approved candidate whatever the configured policy mode.
-  if (!actions || context.policyDisabled || context.operatorInvocation) { return afterRound ? 'none' : runFixedTestsAction(context); }
-  if (!await decisionIsOpen(context)) { return 'none'; }
-  const revision = ports.preReview.head();
-  if (!revision) { return 'none'; }
-  if (await humanCorrectionPending(context)) { return 'none'; }
+  // A verdict answers the revision it was recorded on, so the decision that follows it is made on that
+  // same identity; a bookkeeping commit that moved the head afterwards must not invalidate it.
+  const revision = afterRound ? reviewedRevision ?? schedulableRevision(context) : schedulableRevision(context);
+  const decided = await stepBeforeSelection(context, revision, round, afterRound);
+  if (decided) { return decided; }
   // Each step is a new selection; a transient fallback it meets is kept until an action start records it.
   context.selectionFailure = null;
-  const selection = await actions.select({ missionId: missionId(slug), revision });
+  const selection = await ports.policyActions!.select({ missionId: missionId(slug), revision: revision! });
   context.selectionFailure ??= selection.failure;
   context.selectedAction = selection.action;
-  if (selection.action === 'tests') {
-    if (!await startReviewAction(context, 'tests', `tests:${revision}:${context.actionCount + 1}`, revision)) { return 'stop'; }
-    const reselect = async (head: string) => {
-      const again = await actions.select({ missionId: missionId(slug), revision: head });
-      context.selectionFailure ??= again.failure;
-      return again.action === 'tests';
-    };
-    // The policy run is this loop's tests action; the fixed fallback must not ask for a second one.
-    context.fixedTestsRan = true;
-    const outcome = await actions.runTests(reselect);
-    // The tests took time: an empty reading is stale, while unconsumed feedback must still reach the round.
-    if (context.reconciledFeedback === null) { context.reconciledFeedback = undefined; }
-    return await settleTestsAction(context, outcome);
+  if (selection.action === 'tests') { return await runSelectedTests(context, revision!, afterRound); }
+  return await routeSelectedAction(context, selection.action, afterRound);
+}
+
+/** What is decided before the policy is asked: an explicit command, no policy services, or a closed window. */
+async function stepBeforeSelection(context: LoopContext, revision: string | null, round: number,
+  afterRound: boolean): Promise<PolicyTestsStep | null> {
+  const actions = context.ports.policyActions;
+  // An explicit recovery command owns only the stopped round it admitted, and only while that round still
+  // has a review action to authorize: an approved round asks what comes next, which is the policy's decision,
+  // unless a correction reopens it. The prepared successor is selected through runPreparedPolicyRound below.
+  if (!afterRound && operatorOverridesRound(context, round)
+    && (context.state.phase !== 'approved' || await humanCorrectionPending(context, round))) { return 'agent'; }
+  if (!actions && !context.dryRun) { return policyUnavailable(context); }
+  // A closed scheduling window decides nothing. A dry run still shows the round it would run, because it
+  // starts no work; any other entry stops rather than scheduling a round the policy could not select.
+  if (!await policySchedulingEligibility(context, revision, round)) { return context.dryRun ? 'agent' : 'none'; }
+  if (!actions || !revision) { return 'none'; }
+  return await humanCorrectionPending(context, round) ? 'agent' : null;
+}
+
+/** Start the selected tests once and settle their outcome; the policy chooses again afterwards. */
+async function runSelectedTests(context: LoopContext, revision: string, afterRound: boolean): Promise<PolicyTestsStep> {
+  const { ports, slug } = context;
+  const actions = ports.policyActions!;
+  // A completed check is evidence, not a repeating action: re-selecting tests for the revision that
+  // already passed in this entry dispatches nothing new, so the policy cannot spin on its own result.
+  if (context.testsPassedRevision === revision) {
+    ports.output.log(`Integration tests already passed for ${slug} on ${revision}; the policy selects again.`);
+    return 'none';
   }
-  // A positive non-tests choice is the policy's decision and stays in charge. A null selection names no
-  // check, so it is no decision: the fixed sequence keeps charge and still owes the recorded run integrate admits.
-  if (selection.action !== null) { return 'none'; }
-  return afterRound ? 'none' : runFixedTestsAction(context);
+  if (!await startReviewAction(context, 'tests', `tests:${revision}:${context.actionCount + 1}`, revision)) { return 'stop'; }
+  const reselect = async (head: string) => {
+    const again = await actions.select({ missionId: missionId(slug), revision: head });
+    context.selectionFailure ??= again.failure;
+    return again.action === 'tests';
+  };
+  const outcome = await actions.runTests(reselect);
+  // The tests took time: an empty reading is stale, while unconsumed feedback must still reach the round.
+  if (context.reconciledFeedback === null) { context.reconciledFeedback = undefined; }
+  if (outcome.kind === 'not-selected' && context.selectionFailure) {
+    return await routeSelectedAction(context, null, afterRound);
+  }
+  return await settleTestsAction(context, outcome, revision);
 }
 
 /**
- * Wherever no policy decision applies (no pilot, or a direct operator command under one) the fixed sequence
- * owns the tests action when `px review` or `px active` is entered on an already-approved candidate: the operator-typed command records the run that `px integrate` later
- * admits, because integrate starts no gate (TASK-2872.02 SC2). An approval the same loop just recorded
- * schedules no tests (TASK-2859.17), so the post-round settle never reaches here. The tests-action owner
- * re-reads its own evidence facts and declines when a current run already exists; the loop-level flag
- * keeps that decline from costing a second review-step action.
+ * Own the policy decision after rebase and gate setup pinned a reviewable revision.
+ * A concurrent plan takes precedence; absent one, the serial tests choice may
+ * replan. An unavailable selection starts no reviewer or fallback work.
  */
-async function runFixedTestsAction(context: LoopContext): Promise<PolicyTestsStep> {
-  const { ports, slug } = context;
-  const entry = ports.fixedTestsAction;
-  if (!entry || context.dryRun || context.fixedTestsRan || !ports.missionStore) { return 'none'; }
-  const revision = ports.preReview.head();
-  if (!revision || await humanCorrectionPending(context)) { return 'none'; }
-  const loaded = await ports.missionStore.load(missionId(slug));
-  if (loaded.kind !== 'found') { return 'none'; }
-  const fixed = fixedVerificationNextAction({ mission: loaded.mission });
-  // The run is offered for an approved candidate: the integration lane's handoff, the review lane's human
-  // turn, or a `tests` the fixed sequence already names. Unfinished review and repair work stays with the round.
-  // An interrupted approval-retention repair waits on the same recorded run, so it is offered one too.
-  if (fixed.kind !== 'integration-handoff' && fixed.kind !== 'human-review' && fixed.kind !== 'tests'
-    && !pendingIntegrationApproval(loaded.mission)) { return 'none'; }
-  if (!await startReviewAction(context, 'tests', `tests:${revision}:${context.actionCount + 1}`, revision)) { return 'stop'; }
-  context.fixedTestsRan = true;
-  return await settleTestsAction(context, await entry.runTests(), 'fixed');
+export async function runPreparedPolicyRound(context: LoopContext, round: ReviewRound): Promise<PreparedPolicyRound> {
+  const actions = context.ports.policyActions;
+  const revision = round.verifiedRevision;
+  if (!await policySchedulingEligibility(context, revision, round.attempt)) {
+    // A dry run schedules nothing yet still shows the round it would run; any other closed scheduling
+    // window decides nothing, and an entry that cannot ask the policy starts no automatic round at all.
+    return context.dryRun ? 'agent' : 'stop';
+  }
+  if (!actions || !revision) { return 'stop'; }
+  const planned = await startPlannedRound(context, round, actions, revision);
+  const plannedOutcome = await preparedPlanOutcome(context, planned);
+  if (plannedOutcome) { return plannedOutcome; }
+  // The explicit command still owns its requested agent action when this policy has no concurrent plan.
+  // A selected plan takes precedence because it contains that agent leg plus the required tests and human legs.
+  if (operatorOverridesRound(context, round.attempt)) { return 'agent'; }
+
+  // A tests choice the executor already declined is not asked again.
+  if (context.selectedAction === 'tests') { return 'stop'; }
+  const selection = await actions.select({ missionId: missionId(context.slug), revision });
+  context.selectionFailure ??= selection.failure;
+  if (selection.action === 'tests') { return 'replan'; }
+  if (selection.action === 'agent' || (selection.action?.startsWith('repair-') ?? false)) { return 'agent'; }
+  await routeSelectedAction(context, selection.action, false);
+  return 'stop';
+}
+
+async function preparedPlanOutcome(context: LoopContext,
+  planned: Awaited<ReturnType<typeof startPlannedRound>>): Promise<PreparedPolicyRound | null> {
+  if (planned === 'started') { return 'concurrent'; }
+  if (planned === 'stopped') { return 'stop'; }
+  if (planned === 'failed') { await routeSelectedAction(context, null, false); return 'stop'; }
+  return null;
+}
+
+/** Start the artifact's concurrent round plan when the policy selects one for this revision. */
+async function startPlannedRound(context: LoopContext, round: ReviewRound, actions: PolicyActionPort,
+  revision: string): Promise<'started' | 'stopped' | 'failed' | 'none'> {
+  if (!actions.selectRound || !actions.runConcurrentTests || !actions.withdrawHuman) { return 'none'; }
+  const selected = await actions.selectRound({ missionId: missionId(context.slug), revision });
+  context.selectionFailure ??= selected.failure;
+  if (selected.failure) { return 'failed'; }
+  if (!selected.plan) { return 'none'; }
+  return await startConcurrentPolicyRound(context, round, selected.plan) ? 'started' : 'stopped';
 }
 
 /** Human feedback is read once and handed to the next round, so a policy action never consumes it. */
@@ -96,50 +146,99 @@ export async function reconciledHumanFeedback(context: LoopContext) {
 }
 
 /** A current human change request is newer authority than any policy action: the round routes it to repair first. */
-async function humanCorrectionPending(context: LoopContext): Promise<boolean> {
+async function humanCorrectionPending(context: LoopContext, round: number): Promise<boolean> {
+  // Feedback is reconciled against the persisted round; the next round reads its own once it opens.
+  if (round !== context.state.round) { context.reconciledFeedback = undefined; return false; }
   if (context.reconciledFeedback === undefined) { context.reconciledFeedback = await context.ports.humanFeedback.reconcile(context.state); }
   const feedback = context.reconciledFeedback;
   return feedback?.disposition === 'REQUEST_CHANGES' && feedback.state === 'current';
 }
 
-/** Only a live review-entry action the fixed sequence itself owns is open to a policy decision. */
-async function decisionIsOpen(context: LoopContext): Promise<boolean> {
-  const { ports, slug } = context;
-  if (context.dryRun || !ports.missionStore || ports.policyActions?.rebaseInProgress()) { return false; }
-  const loaded = await ports.missionStore.load(missionId(slug));
-  if (loaded.kind !== 'found') { return false; }
-  const fixed = fixedVerificationNextAction({ mission: loaded.mission });
-  // After an agent approval the lane is already integration and the fixed sequence reports its handoff; the human lands.
-  return fixed.kind === 'agent-review' || fixed.kind === 'human-review' || fixed.kind === 'integration-handoff';
+/** No policy services means no automatic work: say so instead of ending the entry silently. */
+function policyUnavailable(context: LoopContext): PolicyTestsStep {
+  context.ports.output.error(`POMDP scheduling is unavailable for ${context.slug}: verification policy services could not be composed.`);
+  context.exit(1);
+  return 'stop';
 }
 
-async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutcome, source: 'policy' | 'fixed' = 'policy'): Promise<PolicyTestsStep> {
+/** One eligibility boundary for every policy-controlled scheduling decision. */
+async function policySchedulingEligibility(context: LoopContext, revision: string | null | undefined,
+  _round = context.state.round): Promise<boolean> {
+  const actions = context.ports.policyActions;
+  if (!(actions && !context.policyDisabled && !context.dryRun && revision && !actions.rebaseInProgress())) { return false; }
+  const loaded = await context.ports.missionStore?.load(missionId(context.slug));
+  return !(loaded?.kind === 'found' && loaded.mission.review?.intervention);
+}
+
+async function routeSelectedAction(context: LoopContext, action: PolicyActionName | null,
+  afterRound: boolean): Promise<PolicyTestsStep> {
+  if (action === null) {
+    const failure = context.selectionFailure;
+    const detail = failure ? ` (${failure.kind}). ${failure.message}` : '.';
+    context.ports.output.error(`POMDP could not select verification for ${context.slug}${detail}`);
+    context.exit(1);
+    return 'stop';
+  }
+  if (action === 'agent') { return 'agent'; }
+  if (action === 'tests') { return 'none'; }
+  if (action.startsWith('repair-')) {
+    // A repair selection answers a verdict. The loop dispatches it against the verdict it already
+    // holds, or runs the reviewing half that produces one; the selection alone never launches an agent.
+    return 'repair';
+  }
+  if (action === 'human' || action === 'merge') {
+    const promoted = await promoteApprovedReview(context);
+    if (!promoted) { return 'stop'; }
+    if (action === 'human' || afterRound) { await beginHumanTurn(context); }
+    return 'stop';
+  }
+  return 'none';
+}
+
+/** Ask the existing lifecycle owner to admit a policy-selected candidate. */
+async function promoteApprovedReview(context: LoopContext): Promise<boolean> {
+  const store = context.ports.missionStore, lifecycle = context.ports.lifecycle;
+  // A loop without Mission authority has no lane to move; the human turn still begins.
+  if (!store) { return true; }
+  if (!lifecycle) { return false; }
+  const loaded = await store.load(missionId(context.slug));
+  if (loaded.kind !== 'found' || !loaded.mission.review) { return false; }
+  if (loaded.mission.status === 'integration') { return true; }
+  if (reviewStatus(loaded.mission.review) !== 'approved') { return false; }
+  const round = currentReviewRound(loaded.mission.review), occurredAt = new Date().toISOString();
+  const result = await lifecycle.transition({
+    operationId: `policy-integration:${context.slug}:round-${round.number}`,
+    missionId: loaded.mission.id, expectedVersion: loaded.version,
+    capabilities: new Set(['mission:transition']), command: { type: 'approve', review: loaded.mission.review },
+    actor: round.reviewer, occurredAt,
+    idempotencyKey: `policy-integration:${context.slug}:round-${round.number}`,
+  });
+  if (result.status === 'completed') { return true; }
+  context.ports.output.error(result.error?.message ?? `Policy integration transition failed for ${context.slug}.`);
+  context.exit(1);
+  return false;
+}
+
+/** True when the durable Review holds a round newer than the one this loop is running. */
+async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutcome, revision: string): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
   switch (outcome.kind) {
     case 'not-selected': return 'none';
     case 'completed':
-      ports.output.log(`${source === 'policy' ? 'Policy-selected ' : ''}Integration tests ${outcome.verdict} for ${slug}.`);
-      if (outcome.verdict === 'passed') { return 'ran'; }
-      if (outcome.verdict === 'failed') { return 'repaired'; }
+      ports.output.log(`Policy-selected integration tests ${outcome.verdict} for ${slug}.`);
+      if (outcome.verdict === 'passed') { context.testsPassedRevision = revision; return 'ran'; }
+      // A failed check is evidence: select again. When the gate-step owner's one bounded repair opened
+      // the next round, this loop no longer owns the durable round and review restarts on it.
+      if (outcome.verdict === 'failed') { return await durableRoundMoved(context) ? 'repaired' : 'ran'; }
       await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_CANCELLED`);
       return 'stop';
     case 'human-handoff':
       ports.output.error(outcome.detail);
+      if (outcome.reason === 'stale-approval') { context.exit(1); return 'stop'; }
       // Another actor owns the action: refuse without escalating a mission nobody abandoned.
       if (outcome.reason !== 'concurrent-entry') {
         await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_${outcome.reason.toUpperCase().replaceAll('-', '_')}`);
       }
       return 'stop';
   }
-}
-
-/** After the pre-review rebase the change identity may differ: true when the policy now recommends tests on the head about to be reviewed. */
-export async function testsPreferredAfterSetup(context: LoopContext, round: ReviewRound): Promise<boolean> {
-  const actions = context.ports.policyActions;
-  // A tests choice the executor already declined is not asked again; a conflicted rebase makes no decision.
-  if (!actions || context.policyDisabled || context.dryRun || context.operatorInvocation || !round.verifiedRevision
-    || context.selectedAction === 'tests' || actions.rebaseInProgress() || !await decisionIsOpen(context)) { return false; }
-  const selection = await actions.select({ missionId: missionId(context.slug), revision: round.verifiedRevision });
-  context.selectionFailure ??= selection.failure;
-  return selection.action === 'tests';
 }
