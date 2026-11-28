@@ -168,6 +168,23 @@ export function requireNonStaleIntegrationApproval(ports: IntegrateWorkflowPorts
   if (detail) { throw abortWith(ports.landing, detail); }
 }
 
+export function readIntegrationTestsForCandidate(ports: IntegrateWorkflowPorts, slug: string, checkout: string, revision: string | null) {
+  const configured = ports.gates.loadPhaseGates(checkout, 'preIntegration');
+  if (configured.length === 0) {
+    if (ports.gates.loadRequirePreIntegration(checkout)) {
+      throw abortWith(ports.landing,
+        `\nIntegration tests are mandatory for ${slug}: no preIntegration gates are configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration, then run px review ${slug}.`,
+        'Aborting before merge.');
+    }
+    return { kind: 'not-required' as const, summary: 'no pre-integration tests configured' };
+  }
+  const run = readGateRun(ports, checkout);
+  const detail = run ? `the latest recorded run (${run.status}) does not cover revision ${revision ?? 'unknown'}` : 'no run is recorded';
+  return completeCurrentTestsPass(run, revision, configured, 'equivalent')
+    ? { kind: 'passed' as const, summary: `${configured.length} integration test(s) passed in recorded run ${run.gateRunId}` }
+    : { kind: 'missing' as const, detail };
+}
+
 /**
  * Integration reads the tests the tests action recorded and never starts a
  * gate. The recorded run must be a complete passing run of the configured plan
@@ -184,24 +201,12 @@ export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, sl
     throw abortWith(ports.landing, `Integration of ${slug} cannot read the candidate to check its tests: ${tree.error}`);
   }
   requireNonStaleIntegrationApproval(ports, slug, checkout, review);
-  const configured = ports.gates.loadPhaseGates(checkout, 'preIntegration');
-  if (configured.length === 0) {
-    if (ports.gates.loadRequirePreIntegration(checkout)) {
-      throw abortWith(ports.landing,
-        `\nIntegration tests are mandatory for ${slug}: no preIntegration gates are configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration, then run px review ${slug}.`,
-        'Aborting before merge.');
-    }
-    return 'no pre-integration tests configured';
-  }
-  const run = readGateRun(ports, checkout);
-  const latestRunDetail = run
-    ? `the latest recorded run (${run.status}) does not cover revision ${tree.commit ?? 'unknown'}`
-    : 'no run is recorded';
-  if (!completeCurrentTestsPass(run, tree.commit ?? null, configured, 'equivalent')) {
+  const tests = readIntegrationTestsForCandidate(ports, slug, checkout, tree.commit ?? null);
+  if (tests.kind === 'missing') {
     throw abortWith(ports.landing,
-      `Integration of ${slug} needs current passing tests: ${latestRunDetail}. px integrate never runs them. Run px review ${slug} so the tests action records a current run, then retry.`);
+      `Integration of ${slug} needs current passing tests: ${tests.detail}. px integrate never runs them. Run px review ${slug} so the tests action records a current run, then retry.`);
   }
-  return `${configured.length} integration test(s) passed in recorded run ${run.gateRunId}`;
+  return tests.summary;
 }
 
 async function rebaseTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,

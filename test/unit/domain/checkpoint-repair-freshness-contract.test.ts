@@ -896,7 +896,7 @@ test('verified incident evidence stays fresh when changed-patch withdrawal opens
     repair: { incidentId: 'repair', command: 'npm test', authorizedGates: ['unit'], authorizedCriteria: ['first'],
       attempt: 1, evidenceRecorded: true, verified: true },
     goalCheck: [{ criterion: 'first', evidence: 'test/unit/example.test.ts', recordedRound: 1 }] };
-  const repair = { round: 2, affected: ['first'], gate: 'npm test', integrationIncident: { round: 1, startedAt: '2026-10-25T10:00:00Z' } };
+  const repair = { round: 2, affected: ['first'], gate: 'npm test', integrationIncident: { round: 1, withdrawnAt: '2026-10-25T10:00:00Z' } };
   assert.deepEqual(staleRepairCriteria([checkpoint], repair), []);
   for (const stale of [
     { ...checkpoint, repair: undefined },
@@ -907,4 +907,38 @@ test('verified incident evidence stays fresh when changed-patch withdrawal opens
     { ...checkpoint, goalCheck: checkpoint.goalCheck.map(row => ({ ...row, carriedFrom: 'CP-1' })) },
   ]) { assert.deepEqual(staleRepairCriteria([stale], repair), ['first']); }
   assert.deepEqual(staleRepairCriteria([checkpoint], { ...repair, integrationIncident: undefined }), ['first'], 'unrelated new round still requires fresh proof');
+});
+
+test('only an exact receipt on the repaired revision carries evidence into the successor round (PX-0082.04)', () => {
+  const id = missionId('px-repair-replay');
+  const occurrence = { openedMissionRevision: 3, worktree: '/fixture/worktree',
+    failureRevision: 'failed-head', failureEvidenceId: 'failure:1' };
+  const authority = { command: 'npm test', authorizedGates: [':'], authorizedCriteria: ['first'] };
+  const checkpoint: CheckpointData = {
+    missionId: id, name: 'CP-2', nextActionText: 'review',
+    recording: { recordedAt: '2026-11-28T10:00:00Z', recordedRound: 1, missionRevision: 4 },
+    goalCheck: [{ criterion: 'first', evidence: 'npm test', recordedRound: 1 }],
+    repair: { ...authority, incidentId: 'incident', attempt: 1, occurrence, evidenceRecorded: true, verified: true,
+      exactSuccessCoverage: {
+        ...authority, producer: 'harness-exact-check', missionId: id, worktree: occurrence.worktree,
+        executionRevision: 'repaired-head', checkpointEvidenceRevision: 4, executionMissionRevision: 5, verifiedMissionRevision: 6,
+        verifiedOccurrence: { ...occurrence, checkpoint: 'CP-2', incidentId: 'incident', attempt: 1 }, coveredOccurrences: [],
+        execution: { id: 'run', producer: 'rebound-exact-verifier', exitCode: 0,
+          startedAt: '2026-11-28T10:01:00Z', completedAt: '2026-11-28T10:02:00Z' },
+      },
+    },
+  };
+  const repair = { round: 2, affected: ['first'], gate: 'npm test', integrationIncident: {
+    round: 1, withdrawnAt: '2026-11-28T10:03:00Z', changedRepair: { approvedAt: '2026-11-28T09:00:00Z', revision: 'repaired-head' },
+  } };
+  assert.deepEqual(staleRepairCriteria([checkpoint], repair), []);
+  const exact = checkpoint.repair!.exactSuccessCoverage!;
+  for (const receipt of [undefined, { ...exact, executionRevision: 'unrelated-head' },
+    { ...exact, verifiedOccurrence: { ...exact.verifiedOccurrence, failureEvidenceId: 'another:1' } },
+    { ...exact, execution: { ...exact.execution, completedAt: '2026-11-28T10:04:00Z' } }]) {
+    assert.deepEqual(staleRepairCriteria([{ ...checkpoint, repair: { ...checkpoint.repair!, exactSuccessCoverage: receipt } }], repair), ['first']);
+  }
+  assert.deepEqual(staleRepairCriteria([checkpoint], { ...repair, gate: 'other' }), ['first']);
+  const carried = { ...checkpoint, goalCheck: [{ ...checkpoint.goalCheck[0], carriedFrom: 'CP-1' }] };
+  assert.deepEqual(staleRepairCriteria([carried], repair), ['first']);
 });

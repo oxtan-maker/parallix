@@ -365,6 +365,34 @@ test('current approval survives a clean rebase and drops on an identity-changing
   assert.deepEqual(entries(mapped(switched, null, [], [], { identity })), entries(mapped(approved, null, [], [], { identity })));
 });
 
+test('policy keeps all three passes after a clean integration rebase followed by a version hook', () => {
+  const reviewed = rev('a');
+  const rebased = rev('b');
+  const bumped = rev('c');
+  const edited = rev('d');
+  const review = decide(start(), 'approve');
+  const identity = {
+    branchHead: () => null,
+    changeIdentity: (revision: string) => revision === rebased ? reviewed : revision,
+    sameReviewedChange: (from: string, to: string) => from === reviewed && to === bumped,
+  };
+  const facts = {
+    identity,
+    rebases: [rebase('clean', reviewed, rebased)],
+    humanPasses: [{ eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: at(11),
+      eventData: JSON.stringify({ round: 1, revision: reviewed }) }],
+  };
+  const current = mapped(review, gate('pass', reviewed, bumped), [], [], facts);
+  assert.ok(current.ok);
+  assert.equal(current.tests, 'passed');
+  assert.deepEqual(current.record, { passed: ['tests', 'agent', 'human'], failed: [] });
+
+  const changed = mapped(review, gate('pass', reviewed, edited), [], [], facts);
+  assert.ok(changed.ok);
+  assert.equal(changed.tests, 'not-current');
+  assert.deepEqual(changed.record, { passed: [], failed: [] });
+});
+
 test('declared-gates returns reset history and malformed facts fall back with typed reasons (TASK-2859.08)', () => {
   const lane = { repositoryId: 'repo', missionId: 'task-x', fromStatus: 'review', toStatus: 'active',
     trigger: 'request-changes', agent: 'codex', occurredAt: at(12), idempotencyKey: 'return',

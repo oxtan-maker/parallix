@@ -2,7 +2,7 @@ import { reviewBeforeIntegration } from './review-before-integration.js';
 import { missionId } from '../../domain/mission.js';
 import { integrationRepairMustReactivate, integrationRepairRoute, repairedRevisionReviewEligible, repairCanResumeIntegration } from '../../domain/integration-gate-policy.js';
 import { integrationRepairNeedsReview } from '../integration-repair-review.js';
-import { currentReviewRound, reviewStatus, revokeApprovedDecision } from '../../domain/review.js';
+import { currentReviewRound, decidedRevisionOf, reviewStatus, revokeApprovedDecision, type ReviewRound } from '../../domain/review.js';
 import { recordApprovalSuperseded } from '../../domain/approval-coverage.js';
 import { abortWith, projectBacklogTransition } from './support.js';
 import * as fmt from '../presentation/cli-format.js';
@@ -19,17 +19,27 @@ interface GateRepairCompletion {
   reactivateMission: (slug: string) => Promise<unknown>;
 }
 
-async function completeRepairReview({ request, ports, configured, checkout, route }: GateRepairCompletion, reReviewFn: NonNullable<IntegrateSeams['reReviewFn']>): Promise<never> {
+function approvalMatchesRepair(loaded: GateStepRequest['missionLoad'], current: ReviewRound): boolean {
+  if (loaded.kind !== 'found' || !loaded.mission.review) { return true; }
+  const original = currentReviewRound(loaded.mission.review);
+  return original.number === current.number && decidedRevisionOf(original) === decidedRevisionOf(current);
+}
+
+async function prepareRepairReview({ request, ports, route }: GateRepairCompletion): Promise<boolean> {
   const { slug, missionServices } = request;
   const { landing } = ports;
   const current = await missionServices.store.load(missionId(slug));
   if (route.invalidation?.ok && route.repairedRevision && route.cause && current.kind === 'found'
     && current.mission.review && reviewStatus(current.mission.review) === 'approved') {
+    const round = currentReviewRound(current.mission.review);
+    if (!approvalMatchesRepair(request.missionLoad, round)) {
+      throw abortWith(landing, `The approved round changed while repairing ${slug}. Run px review ${slug} to reconcile the current decision.`);
+    }
     const occurredAt = new Date().toISOString();
     const superseded = recordApprovalSuperseded(current.mission.review, {
       supersededAt: occurredAt, supersedingRevision: route.repairedRevision, recordedBy: 'parallix integration repair',
     });
-    const revoked = revokeApprovedDecision(superseded, currentReviewRound(superseded).number, {
+    const revoked = revokeApprovedDecision(superseded, round.number, {
       revokedAt: occurredAt, revokedBy: 'workflow', reason: 'Integration repair changed the approved mission patch.', cause: route.cause,
     });
     const recorded = await missionServices.lifecycle.transition({
@@ -41,9 +51,16 @@ async function completeRepairReview({ request, ports, configured, checkout, rout
     if (recorded.status !== 'completed') {
       throw abortWith(landing, recorded.error?.message ?? `The approval for ${slug}'s superseded revision could not be recorded as withdrawn.`);
     }
+    const reloaded = await missionServices.store.load(missionId(slug));
+    return reloaded.kind === 'found' && integrationRepairNeedsReview(reloaded.mission);
   }
-  const reloaded = await missionServices.store.load(missionId(slug));
-  if (repairedRevisionReviewEligible(Boolean(route.invalidation?.ok), reloaded.kind === 'found' && integrationRepairNeedsReview(reloaded.mission))) {
+  return current.kind === 'found' && integrationRepairNeedsReview(current.mission);
+}
+
+async function completeRepairReview(completion: GateRepairCompletion, reReviewFn: NonNullable<IntegrateSeams['reReviewFn']>): Promise<never> {
+  const { request: { slug }, ports: { landing }, configured, checkout, route } = completion;
+  const reviewNeeded = await prepareRepairReview(completion);
+  if (repairedRevisionReviewEligible(Boolean(route.invalidation?.ok), reviewNeeded)) {
     return reviewBeforeIntegration(slug, checkout, landing, reReviewFn,
       `${configured.length} integration gate(s) passed after ${route.rebounds} integration-gate rebound(s). Read the fresh PR and run px integrate ${slug} to record human approval and request integration.`, route.repairedRevision);
   }
@@ -57,19 +74,8 @@ async function stopNonContinuingRepair({ request, ports, route }: GateRepairComp
   }
 }
 
-async function completeStoppedRepair({ request, ports, route }: GateRepairCompletion): Promise<string> {
-  const { slug, missionServices } = request;
-  const current = await missionServices.store.load(missionId(slug));
-  if (request.reviewOwnsContinuation && route.route === 'revision-changed' && current.kind === 'found'
-    && integrationRepairNeedsReview(current.mission)) {
-    fmt.log.info(`Resuming review of repaired revision ${route.repairedRevision} for ${slug}.`);
-    return 'Integration repair verified; fresh review required';
-  }
-  throw abortWith(ports.landing, `Aborting before merge. Run px review ${slug} for a fresh review before integration.`);
-}
-
 export async function completeGateRepairRoute(completion: GateRepairCompletion): Promise<string> {
-  const { request, route, reactivateMission } = completion;
+  const { request, ports, route, reactivateMission } = completion;
   const { slug, missionServices, seams } = request;
   // A route that cannot continue landing must leave the authoritative lane
   // in active repair state. The live rebound reaches this through
@@ -85,7 +91,14 @@ export async function completeGateRepairRoute(completion: GateRepairCompletion):
     }
   }
   if (repairRoute === 're-review' && seams.reReviewFn) { return completeRepairReview(completion, seams.reReviewFn); }
-  if (repairRoute === 'stop') { return completeStoppedRepair(completion); }
+  // The running review can only re-enter on a durable successor round.
+  if (request.reviewOwnsContinuation && route.route === 'revision-changed' && await prepareRepairReview(completion)) {
+    fmt.log.info(`Resuming review of repaired revision ${route.repairedRevision} for ${slug}.`);
+    return 'Integration repair verified; fresh review required';
+  }
+  if (repairRoute === 'stop') {
+    throw abortWith(ports.landing, `Aborting before merge. Run px review ${slug} for a fresh review before integration.`);
+  }
   return resumeIntegrationAfterUnchangedRepair(completion);
 }
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import childProcess from 'child_process';
+import { seedGit } from '../../fixtures/git-repository.js';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 const runDeclaredGatesModule = mockModule<typeof import('../../../src/adapters/cli/commands/review-preparation.js')>('../../../src/adapters/cli/commands/review-preparation.js', import.meta.url);
 const reviewCommandsModule = mockModule<typeof import('../../../src/adapters/review/review-commands.js')>('../../../src/adapters/review/review-commands.js', import.meta.url);
@@ -19,6 +19,11 @@ import { runReviewLoop } from '../../../src/application/review-loop/review-loop.
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { fakeReviewLoopPorts } from '../../helpers/review-loop-ports.js';
 import { ReviewPreparationFacts } from '../../../src/application/ports/review-round.js';
+import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
+import { DeclaredGateRunner } from '../../../src/application/review-preparation-declared-gates.js';
+import { agentFamily } from '../../../src/domain/agents.js';
+import { currentReviewRound, ConfiguredReviewerEligibility } from '../../../src/domain/review.js';
+import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../fixtures/mission-builders.js';
 
 // Reproduction tests for task-2234 (push-to-reviewer autobounce).
 //
@@ -91,17 +96,9 @@ test('task-2234 repro: runDeclaredGates rejects explanatory en-dash and double-d
 async function withTempGitRepo(fn: (_arg0: string) => void | Promise<void>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2234-rebound-'));
   try {
-    childProcess.spawnSync('git', ['init', '-b', 'master'], { cwd: root });
-    childProcess.spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
-    childProcess.spawnSync('git', ['config', 'user.name', 'Test'], { cwd: root });
-    fs.writeFileSync(path.join(root, 'README.md'), '# repo');
-    childProcess.spawnSync('git', ['add', '.'], { cwd: root });
-    childProcess.spawnSync('git', ['commit', '-m', 'initial'], { cwd: root });
-    const result = fn(root);
-    if (result && typeof result.then === 'function') {
-      await result;
-    }
-    return result;
+    seedGit(root, [['init', '-b', 'master'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--allow-empty', '-m', 'initial']]);
+    return await fn(root);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -168,6 +165,7 @@ test("task-2234 repro: review-loop self-heal auto-bounces to active on validatio
       'self-heal must surface the auto-bounce and repair guidance in output'
     );
     assert.deepEqual(exitCodes, [1], 'loop must stop after bouncing (no reviewer launch)');
+    assert.deepEqual(fake.launches, []);
   });
 });
 
@@ -192,7 +190,7 @@ test('task-2234 repro: review-loop self-heal fails closed when validation-failur
 
 test('task-2234 repro: review-loop self-heal does NOT bounce on gate-failed (execution failure)', async () => {
   await withTempGitRepo(async (root) => {
-    const { run, logs, errors, exitCodes, transitions } = baseLoopHarness(root, {
+    const { run, logs, errors, exitCodes, transitions, fake } = baseLoopHarness(root, {
       ok: false,
       reason: 'gate-failed',
       error: "Declared gate \"./scripts/verify-local.sh all\" failed for task-2234: Gate exited with status 1. Blocking review preparation — task remains in active."
@@ -216,6 +214,7 @@ test('task-2234 repro: review-loop self-heal does NOT bounce on gate-failed (exe
       'gate-failed must fall through to the manual-guidance failure path'
     );
     assert.deepEqual(exitCodes, [1], 'loop must exit non-zero without bouncing');
+    assert.deepEqual(fake.launches, []);
   });
 });
 
@@ -245,35 +244,77 @@ test('task-2234 repro: infra/auth errors do NOT bounce (mission risk: narrow cla
 // CP-2: Auto-bounce in submitForReview (px review --submit path)
 // ============================================================================
 
-function submitHarness(root: string, performReviewPreparationResult: { ok: boolean; reason: string; error: string; }) {
+function submitHarness(root: string, initialCommand: string) {
+  const slug = 'task-2234';
   const taskFile = path.join(root, 'task.md');
   fs.writeFileSync(taskFile, '# task');
   const transitions: { slug: string; status: string }[] = [];
   const logs: string[] = [];
   const exitCodes: number[] = [];
+  const gateResults: Awaited<ReturnType<typeof runDeclaredGates>>[] = [];
+  const executions: string[][] = [];
+  const initialReview = pendingReview(slug);
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review: initialReview,
+    assignee: agentFamily('codex'), reviewPreparationPending: true }));
+  const lifecycle = new MissionLifecycleService(store);
+  const reviewerEligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [agentFamily('claude')], strategy: 'random' });
+  let command = initialCommand;
+  let gateExit = 0;
+  const gates = new DeclaredGateRunner({
+    ...runDeclaredGatesModule.createReviewPreparationPorts(),
+    declaredGateExecution: { run: async commands => {
+      executions.push(commands);
+      return { ok: gateExit === 0, gate: commands[0], exitCode: gateExit };
+    } },
+  });
   const options: NonNullable<Parameters<typeof submitForReview>[2]> = {
-    executionContext: missionExecutionContext({ missionId: 'task-2234', missionWorktree: root }),
+    executionContext: missionExecutionContext({ missionId: slug, missionWorktree: root }),
+    missionStore: store,
+    lifecycleService: lifecycle,
     readReviewStateFn: () => null,
     resolveTaskFileFn: () => ({ matches: [],  ok: true as const, taskFile }),
-    getTaskImplementerFn: () => 'claude',
+    getTaskImplementerFn: () => 'codex',
     isReviewProviderEnabledFn: () => false,
-    performReviewPreparationFn: async () => performReviewPreparationResult,
+    performReviewPreparationFn: async () => {
+      const result = await gates.runDeclaredGates(root, root, { recordedGates: [command], log: message => logs.push(message) });
+      gateResults.push(result);
+      if (!result.ok) { return result; }
+      const round = currentReviewRound(initialReview);
+      const submission = await lifecycle.transition({
+        operationId: 'fixture-review-submission', missionId: store.mission().id, capabilities: new Set(['mission:transition']),
+        command: { type: 'submit-for-review', gatesPassed: true, review: initialReview,
+          preparedRevision: round.subject.revision, reviewerEligibility },
+        actor: round.reviewer, occurredAt: '2026-08-04T11:00:00Z',
+      });
+      assert.equal(submission.status, 'completed', submission.error?.message ?? 'verified review submission');
+      return { ok: true };
+    },
     transitionTaskFn: async (slug, status) => { transitions.push({ slug, status }); return true; },
     log: (m) => logs.push(m),
     exit: (c) => { exitCodes.push(c); },
   };
-  return { options, transitions, logs, exitCodes };
+  const submit = () => submitForReview(slug, false, options);
+  const assertReview = async (status: 'active' | 'review', preparationPending: boolean) => {
+    const { mission } = await store.load();
+    assert.equal(mission.status, status);
+    assert.deepEqual(mission.review, initialReview);
+    assert.equal(currentReviewRound(mission.review!).decision, null);
+    assert.equal(Boolean(mission.reviewPreparationPending), preparationPending);
+  };
+  return { submit, transitions, logs, exitCodes, gateResults, assertReview, executions, events: store.events,
+    correctDeclaration: (corrected: string) => { command = corrected; },
+    setGateExit: (code: number) => { gateExit = code; } };
 }
 
-test("task-2234 repro: submitForReview auto-bounces to active on validation-failed review preparation", async () => {
+test('task-2234 repro: submitForReview rebounds a rejected declaration and resumes after correction', async () => {
   await withTempGitRepo(async (root) => {
-    const { options, transitions, logs, exitCodes } = submitHarness(root, {
-      ok: false,
-      reason: 'validation-failed',
-      error: 'Declared gate "true — some description" failed for task-2234: Gate declaration must contain an exact runnable command only.'
-    });
-    await submitForReview('task-2234', false, options);
+    const fixture = submitHarness(root, 'true — some description');
+    const { transitions, logs, exitCodes, gateResults, events, executions } = fixture;
+    await fixture.submit();
 
+    assert.equal(gateResults[0].reason, 'validation-failed');
+    assert.deepEqual(executions, [], 'the invalid command never starts');
+    await fixture.assertReview('active', true);
     assert.deepEqual(
       transitions,
       [{ slug: 'task-2234', status: 'active' }],
@@ -284,23 +325,52 @@ test("task-2234 repro: submitForReview auto-bounces to active on validation-fail
       'submitForReview must surface the auto-bounce and repair guidance'
     );
     assert.deepEqual(exitCodes, [1], "submitForReview must still report the failed review preparation");
+    assert.deepEqual(events.map(event => [event.from, event.to, event.trigger, event.returnIdentity?.stage]), [
+      ['review', 'active', 'rebound-to-active', 'declared-gates'],
+    ]);
+
+    fixture.correctDeclaration('true');
+    await fixture.submit();
+    assert.equal(gateResults[1].reason, 'all-gates-passed');
+    await fixture.assertReview('review', false);
+    assert.deepEqual(executions, [['true']]);
+    assert.deepEqual(exitCodes, [1]);
+    assert.deepEqual(events.map(event => [event.from, event.to, event.trigger]), [
+      ['review', 'active', 'rebound-to-active'], ['active', 'review', 'submit-for-review'],
+    ]);
   });
 });
 
-test('task-2234 repro: submitForReview does NOT bounce on gate-failed (execution failure)', async () => {
+test('task-2234 repro: submitForReview preserves the review on gate execution failure and retries the same command', async () => {
   await withTempGitRepo(async (root) => {
-    const { options, transitions, exitCodes } = submitHarness(root, {
-      ok: false,
-      reason: 'gate-failed',
-      error: 'Declared gate "./scripts/verify-local.sh all" failed for task-2234: Gate exited with status 1.'
-    });
-    await submitForReview('task-2234', false, options);
+    const command = 'test -f gate-ready';
+    const fixture = submitHarness(root, command);
+    const { transitions, exitCodes, gateResults, events, executions } = fixture;
+    fixture.setGateExit(1);
+    await fixture.submit();
 
+    const failed = gateResults[0];
+    assert.equal(failed.reason, 'gate-failed');
+    assert.ok(!failed.ok && 'exitCode' in failed);
+    assert.equal(failed.exitCode, 1);
+    assert.equal(failed.gate, command);
+    await fixture.assertReview('review', true);
+    assert.deepEqual(executions, [[command]]);
+    assert.deepEqual(events, []);
     assert.deepEqual(
       transitions,
       [],
       'gate-failed (execution failure) must NOT trigger auto-bounce in submitForReview'
     );
     assert.deepEqual(exitCodes, [1], 'submitForReview must exit non-zero without bouncing');
+
+    fixture.setGateExit(0);
+    await fixture.submit();
+    assert.equal(gateResults[1].reason, 'all-gates-passed');
+    await fixture.assertReview('review', false);
+    assert.deepEqual(executions, [[command], [command]]);
+    assert.deepEqual(exitCodes, [1]);
+    assert.deepEqual(events, []);
+    assert.deepEqual(transitions, []);
   });
 });

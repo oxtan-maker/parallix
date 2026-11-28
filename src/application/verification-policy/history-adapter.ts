@@ -211,6 +211,9 @@ function roundSlots(rounds: readonly ReviewRound[], repairs: readonly Repair[],
 function gateResultMatchesCheckout(revision: string | null, checkoutRevision: string,
   targetBranch: string | undefined, identity: ChangeIdentityPort | undefined): boolean {
   if (revision === checkoutRevision) { return true; }
+  if (revision && targetBranch && identity?.sameReviewedChange) {
+    return identity.sameReviewedChange(revision, checkoutRevision, targetBranch);
+  }
   if (revision && identity?.sameVerificationInputs?.(revision, checkoutRevision)) { return true; }
   return targetBranch ? hasSameRevisionIdentity(revision, checkoutRevision, targetBranch, identity) : false;
 }

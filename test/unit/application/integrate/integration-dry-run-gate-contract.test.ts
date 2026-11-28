@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createIntegrationGateStep, type GateStepRequest } from '../../../../src/application/integrate/gates.js';
-import { policyAllowsIntegration } from '../../../../src/application/integrate/policy-admission.js';
+import { checkIntegrationVerification, recheckIntegrationAfterApproval } from '../../../../src/application/integrate/policy-admission.js';
 import { setLogger } from '../../../../src/application/presentation/cli-format.js';
 import { createTestsActionExecutor, requireCurrentIntegrationTests } from '../../../../src/application/integrate/tests-action.js';
-import type { IntegrateWorkflowPorts, IntegrationGateFailureRequest, IntegrationGateRunResult } from '../../../../src/application/ports/integrate-workflow.js';
-import type { ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
+import type { IntegrateWorkflowPorts, IntegrationGateFailureRequest, IntegrationGateRunRecord, IntegrationGateRunResult } from '../../../../src/application/ports/integrate-workflow.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass, type ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
 import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../../../src/application/verification-policy/belief.js';
@@ -25,6 +25,7 @@ const gates = [
   { key: 'unit', command: 'npm test -- --unit', order: 0 },
   { key: 'types', command: 'npm run typecheck', order: 1 },
 ];
+const passedGateOutcomes = gates.map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' }));
 
 function receipt(overrides: Partial<IntegrationGateRunResult> = {}): IntegrationGateRunResult {
   return {
@@ -36,7 +37,7 @@ function receipt(overrides: Partial<IntegrationGateRunResult> = {}): Integration
     dryRun: false,
     cancelled: false,
     failedGate: null,
-    outcomes: gates.map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' })),
+    outcomes: passedGateOutcomes,
     proofReusable: true,
     error: null,
     ...overrides,
@@ -83,14 +84,30 @@ async function quiet<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { setLogger(previous); }
 }
 
-test('live integration hands a non-merge POMDP selection to review after recording the operator pass (PX-0079)', async () => {
+test('integration asks POMDP only while evidence is missing, including after Git carries a passing run (PX-0079)', async () => {
   const slug = 'task-policy-admission';
   const revision = '9'.repeat(40);
+  const finalized = 'a'.repeat(40);
   const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
   assert.ok(parsed.ok);
   const artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'tests') };
   const mission = fixtureMission(slug, { status: 'review', review: approvedReview(slug) });
   const calls: string[] = [];
+  let head = revision;
+  let run: IntegrationGateRunRecord | null = null;
+  let humanPass: HumanReviewPass | undefined;
+  const history = {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => humanPass ? [{
+      eventType: HUMAN_REVIEW_PASS_EVENT, eventData: JSON.stringify(humanPass), createdAt: '2026-08-04T12:00:00Z',
+    }] : [],
+    recordHumanReviewPass: async (pass: HumanReviewPass) => {
+      assert.deepEqual({ ...pass, comment: null }, { missionId: mission.id, repositoryId: mission.repositoryId,
+        round: 1, revision, comment: null });
+      humanPass = pass;
+      calls.push('record');
+    },
+  };
   const factory = (): ReviewStartPolicyPorts => ({
     configuration: { artifact: 'synthetic.json' }, repositoryId: mission.repositoryId, targetBranch: 'main', operationId: null,
     loadPolicy: () => ({ kind: 'artifact', hash: 'synthetic-hash', artifact }),
@@ -101,28 +118,86 @@ test('live integration hands a non-merge POMDP selection to review after recordi
     },
     identity: { branchHead: () => revision, changeIdentity: () => revision, onlyBookkeepingSince: () => false },
     writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async input => reviewEntryPin(input),
-      settleReviewStartOutcomes: async () => 0, recordHumanReviewPass: async pass => {
-        assert.deepEqual({ ...pass, comment: null }, { missionId: mission.id, repositoryId: mission.repositoryId,
-          round: 1, revision, comment: null });
-        calls.push('record');
-      } },
+      settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
     diagnostic: failure => { throw new Error(failure.message); },
   });
   const ports = stubIntegrateWorkflowPorts({
-    gates: { captureFinalIntegrationTree: () => ({ ok: true, commit: revision }) },
+    git: { sameReviewedChange: (_checkout, from, to) => from === revision && to === finalized },
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: head }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(revision) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => run,
+    },
     landing: { createAbort: reason => new Error(reason) },
   });
-  const select = (options: Parameters<typeof policyAllowsIntegration>[4]) => quiet(() => policyAllowsIntegration(
-    integrationContext({ slug }), { kind: 'found', mission, version: missionVersion(1) }, ports, factory, options));
+  const select = (options: Parameters<typeof checkIntegrationVerification>[5]) => quiet(() => checkIntegrationVerification(
+    integrationContext({ slug }), { kind: 'found', mission, version: missionVersion(1) }, ports, history, factory, options));
   assert.equal(await select({ record: true, dryRun: false, continueReview: async next => {
     assert.equal(next, slug);
     calls.push('review');
-  } }), false);
+  } }), null);
   await assert.rejects(select({ dryRun: false }), /POMDP selected tests.*Run px review task-policy-admission to continue/);
   await assert.rejects(select({ record: true, dryRun: true, continueReview: async () => assert.fail('preview continued review') }),
-    /POMDP has not authorized integration.*next action is tests/);
+    /needs current .*passing tests.*Next action is tests/);
+  head = finalized;
+  run = { gateRunId: 'green', revision, status: 'passed', current: false,
+    carried: [{ from: revision, to: finalized }], gates, outcomes: passedGateOutcomes };
+  assert.match((await select({ dryRun: false }))?.tests ?? '', /recorded run green/,
+    'Git-backed evidence admits landing even without a merge vector');
   assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select']);
+});
+
+test('operator admission with durable history respects the repository gate opt-in (TASK-2457)', async () => {
+  const slug = 'task-no-integration-gates';
+  const revision = '9'.repeat(40);
+  const context = integrationContext({ slug });
+  const history = {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => [],
+    recordHumanReviewPass: async () => assert.fail('the existing approval owner handles this entry'),
+  };
+  const admit = (required: boolean, review: Mission['review']) => checkIntegrationVerification(context, {
+    kind: 'found', version: missionVersion(1), mission: fixtureMission(slug, { status: 'integration', review }),
+  }, stubIntegrateWorkflowPorts({
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: revision }),
+      loadPhaseGates: () => [],
+      loadRequirePreIntegration: () => required,
+      readGateRun: () => assert.fail('an empty gate plan has no receipt to load'),
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  }), history, undefined, { record: true, dryRun: false });
+  for (const review of [null, approvedReview(slug)]) {
+    assert.deepEqual(await admit(false, review), { tests: 'no pre-integration tests configured', revision });
+    await assert.rejects(admit(true, review), /Integration tests are mandatory.*adapters\.gates\.requirePreIntegration/);
+  }
+});
+
+test('approval head movement still refuses a changed patch or a stale tests receipt', async () => {
+  const slug = 'task-approval-head';
+  const before = 'a'.repeat(40), after = 'b'.repeat(40);
+  const context = integrationContext({ slug });
+  const mission = fixtureMission(slug, { status: 'integration', review: approvedReview(slug) });
+  const services = integrationServices({ store: { load: async () => ({ kind: 'found', mission, version: missionVersion(1) }) }, operationalHistory: {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => [{ eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: '2026-08-04T12:00:00Z',
+      eventData: JSON.stringify({ missionId: mission.id, repositoryId: mission.repositoryId, round: 1, revision: before }) }],
+  } });
+  const recheck = (samePatch: boolean) => recheckIntegrationAfterApproval(context, { revision: before }, stubIntegrateWorkflowPorts({
+    git: { git: () => ({ status: 0, stdout: after, stderr: '' }), sameReviewedChange: () => samePatch },
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: after }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(before) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => ({ gateRunId: 'stale', revision: before, status: 'passed', current: false, carried: null,
+        gates, outcomes: passedGateOutcomes }),
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  }), services);
+  await assert.rejects(quiet(() => recheck(false)), /verified revision.*moved before landing/);
+  await assert.rejects(quiet(() => recheck(true)), /needs current passing tests/);
 });
 
 test('gate step executes the complete selected plan through the live runner (PX-0031)', async () => {

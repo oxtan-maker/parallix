@@ -80,12 +80,14 @@ export function validExactExecution(execution: ExactSuccessCoverage['execution']
 }
 
 /** Evidence and occurrence links must still describe the certified source. */
-function acceptedCoverageSource(source: CheckpointData): ExactSuccessCoverage | undefined {
+export function verifiedRepairReceipt(source: CheckpointData): ExactSuccessCoverage | undefined {
   const repair = source.repair;
   const proof = repair?.exactSuccessCoverage;
   const own = repairOccurrence(source);
   if (!repair?.verified || repair.blocker || !repair.evidenceRecorded || !freshGoalCheckRows(source.goalCheck).length || !proof || !own) { return undefined; }
-  return validCoverageLinks(source, proof, own) ? proof : undefined;
+  return validCoverageLinks(source, proof, own)
+    && sameRepairAuthority(proof.authorizedGates, repair.authorizedGates)
+    && sameRepairAuthority(proof.authorizedCriteria, repair.authorizedCriteria) ? proof : undefined;
 }
 
 function validCoverageLinks(source: CheckpointData, proof: ExactSuccessCoverage, own: CoveredRepairOccurrence): boolean {
@@ -102,11 +104,9 @@ function validCoverageRevisions(proof: ExactSuccessCoverage, own: CoveredRepairO
     && proof.verifiedMissionRevision > proof.executionMissionRevision;
 }
 
-function compatibleCoverageAuthority(proof: ExactSuccessCoverage, source: CheckpointData, target: CheckpointData,
+function compatibleCoverageAuthority(proof: ExactSuccessCoverage, target: CheckpointData,
   gates?: readonly string[], criteria?: readonly string[]): boolean {
-  return sameRepairAuthority(proof.authorizedGates, source.repair!.authorizedGates)
-    && sameRepairAuthority(proof.authorizedCriteria, source.repair!.authorizedCriteria)
-    && sameRepairAuthority(proof.authorizedGates, target.repair!.authorizedGates)
+  return sameRepairAuthority(proof.authorizedGates, target.repair!.authorizedGates)
     && sameRepairAuthority(proof.authorizedCriteria, target.repair!.authorizedCriteria)
     && (!gates || sameRepairAuthority(proof.authorizedGates, gates))
     && (!criteria || sameRepairAuthority(proof.authorizedCriteria, criteria));
@@ -118,9 +118,9 @@ export function isExplicitlyCovered(checkpoint: CheckpointData, checkpoints: rea
   const target = repairOccurrence(checkpoint);
   if (!target || checkpoint.repair?.blocker || (worktree && target.worktree !== worktree)) { return false; }
   return checkpoints.some(source => {
-    const proof = acceptedCoverageSource(source);
+    const proof = verifiedRepairReceipt(source);
     if (!proof || source.missionId !== checkpoint.missionId || proof.worktree !== target.worktree
-      || proof.command !== checkpoint.repair?.command || !compatibleCoverageAuthority(proof, source, checkpoint, gates, criteria)) { return false; }
+      || proof.command !== checkpoint.repair?.command || !compatibleCoverageAuthority(proof, checkpoint, gates, criteria)) { return false; }
     return proof.coveredOccurrences?.some(item => sameRepairOccurrence(item, target)
       && item.openedMissionRevision <= proof.executionMissionRevision) ?? false;
   });

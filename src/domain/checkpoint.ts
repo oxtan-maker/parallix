@@ -1,6 +1,6 @@
 import type { InvalidContractBlocker } from './rebound-policy.js';
 import type { SuccessCriterion } from './mission-success-criteria.js';
-import { isExplicitlyCovered, type RepairOccurrence, type ExactSuccessCoverage } from './repair-coverage.js';
+import { isExplicitlyCovered, verifiedRepairReceipt, type RepairOccurrence, type ExactSuccessCoverage } from './repair-coverage.js';
 import type { MissionId } from './mission.js';
 
 /** One Goal Check evidence row. ReviewPreparation requires each row to cite a verifiable
@@ -258,19 +258,26 @@ export function assertGoalCheckRows(rows: readonly GoalCheckRow[]): void {
   }
 }
 
-/**
- * Fresh repair proof the open repair round still owes. `affected` names the
- * criteria the reviewer's findings pin down; when it is empty the repair context
- * does not say which criteria are affected, so at least one row must have been
- * recorded in the repair round. Returns the criteria lacking a fresh row, or
- * `['(any)']` when no criterion is named and no fresh row exists; empty when the
- * repair has supplied what it owes.
+interface ChangedIntegrationRepair {
+  readonly approvedAt: string;
+  readonly revision: string;
+}
+
+export interface RepairEvidenceObligation {
+  readonly round: number;
+  readonly affected: readonly string[];
+  readonly gate?: string;
+  readonly integrationIncident?: {
+    readonly round: number;
+    readonly withdrawnAt: string;
+    readonly changedRepair?: ChangedIntegrationRepair;
+  };
+}
+
+/** Return the affected criteria missing fresh proof, or `['(any)']` when the
+ * repair names no specific criterion and recorded no fresh rows.
  */
-export function staleRepairCriteria(
-  checkpoints: readonly Pick<CheckpointData, 'goalCheck' | 'recording' | 'repair'>[],
-  repair: { readonly round: number; readonly affected: readonly string[]; readonly gate?: string;
-    readonly integrationIncident?: { readonly round: number; readonly startedAt: string } },
-): readonly string[] {
+export function staleRepairCriteria(checkpoints: readonly CheckpointData[], repair: RepairEvidenceObligation): readonly string[] {
   const fresh = new Set<string>();
   for (const checkpoint of checkpoints) {
     for (const row of checkpoint.goalCheck) {
@@ -282,13 +289,31 @@ export function staleRepairCriteria(
 }
 
 /** A verified repair can precede the withdrawal that opens its review round. */
-function incidentEvidenceIsFresh(checkpoint: Pick<CheckpointData, 'goalCheck' | 'recording' | 'repair'>,
-  row: GoalCheckRow, repair: Parameters<typeof staleRepairCriteria>[1]): boolean {
+function incidentEvidenceIsFresh(checkpoint: CheckpointData, row: GoalCheckRow, repair: RepairEvidenceObligation): boolean {
   const incident = repair.integrationIncident;
-  return Boolean(incident && checkpoint.repair?.evidenceRecorded && checkpoint.repair.verified
-    && checkpoint.recording && Date.parse(checkpoint.recording.recordedAt) >= Date.parse(incident.startedAt)
-    && repair.gate && (checkpoint.repair.command === repair.gate || checkpoint.repair.authorizedGates.includes(repair.gate))
-    && row.recordedRound === incident.round && !row.carriedFrom);
+  const record = checkpoint.recording;
+  const proofState = checkpoint.repair;
+  if (!incident || !record || !proofState?.evidenceRecorded || !proofState.verified || proofState.blocker
+    || row.recordedRound !== incident.round || row.carriedFrom !== undefined
+    || !repair.gate || (proofState.command !== repair.gate && !proofState.authorizedGates.includes(repair.gate))) { return false; }
+  const recordedAt = Date.parse(record.recordedAt);
+  const withdrawnAt = Date.parse(incident.withdrawnAt);
+  if (recordedAt >= withdrawnAt) { return true; }
+  return incident.changedRepair !== undefined && record.recordedRound === incident.round
+    && matchesRepairReceipt(checkpoint, incident.changedRepair, repair.gate, recordedAt, withdrawnAt);
+}
+
+function matchesRepairReceipt(checkpoint: CheckpointData, changed: ChangedIntegrationRepair, gate: string,
+  recordedAt: number, withdrawnAt: number): boolean {
+  // A live integration repair records and verifies its evidence before withdrawing the
+  // approval. Only the exact receipt on the successor's revision bridges those rounds.
+  const exact = verifiedRepairReceipt(checkpoint);
+  return Boolean(exact && exact.command === gate
+    && exact.executionRevision === changed.revision
+    && exact.executionRevision !== exact.verifiedOccurrence.failureRevision
+    && recordedAt >= Date.parse(changed.approvedAt)
+    && recordedAt <= Date.parse(exact.execution.startedAt)
+    && Date.parse(exact.execution.completedAt) <= withdrawnAt);
 }
 
 /** Immutable evidence record; null metadata identifies migrated legacy evidence. */

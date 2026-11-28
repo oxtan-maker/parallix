@@ -3,6 +3,7 @@ export { operatorDecisionSource } from './review-decision-source.js';
 export type { OperatorReviewSource, ReviewApprovalSource, ReviewDecisionRevocation, ReviewDecisionSupersession, ReviewRevocationCause } from './review-decision-source.js';
 import { assertReviewPhaseTransition, type ReviewPhase } from './review-phase-policy.js';
 import type { AgentFamily, StepSelectionPolicy } from './agents.js';
+import type { RepairEvidenceObligation } from './checkpoint.js';
 
 export type ReviewFindingId = string & { readonly __brand: 'ReviewFindingId' };
 export type ChangeRevision = string & { readonly __brand: 'ChangeRevision' };
@@ -575,7 +576,7 @@ export function openRepairFromReview(
   review: Review | null,
   successCriteria: readonly string[],
   recordedRows: readonly RecordedRow[] = [],
-): { readonly round: number; readonly affected: readonly string[]; readonly gate?: string; readonly integrationIncident?: { readonly round: number; readonly startedAt: string } } | null {
+): RepairEvidenceObligation | null {
   if (!review) { return null; }
   const round = currentReviewRound(review);
   if (!round) { return null; }
@@ -602,11 +603,15 @@ function criteriaNamedByFindings(findings: readonly ReviewFinding[], successCrit
 }
 
 function withdrawnRepairObligation(round: ReviewRound, previous: ReviewRound, revocation: ReviewDecisionRevocation, successCriteria: readonly string[],
-  recordedRows: readonly RecordedRow[]): NonNullable<ReturnType<typeof openRepairFromReview>> {
+  recordedRows: readonly RecordedRow[]): RepairEvidenceObligation {
   const names = failedGateNames(revocation);
   const incident = revocation.cause?.kind === 'integration-gate-failure' ? revocation : null;
+  const approval = previous.decision?.kind === 'approved' ? previous.decision : null;
+  const superseded = approval?.supersession?.supersedingRevision;
   return { round: round.number, affected: criteriaCitingFailedGate(names, successCriteria, recordedRows), gate: names[0],
-    ...(incident ? { integrationIncident: { round: previous.number, startedAt: incident.revokedAt } } : {}) };
+    ...(incident ? { integrationIncident: { round: previous.number, withdrawnAt: incident.revokedAt,
+      ...(approval && superseded && round.subject.revision === superseded
+        ? { changedRepair: { revision: superseded, approvedAt: approval.decidedAt } } : {}) } } : {}) };
 }
 
 export function replaceCurrentRound(review: Review, round: ReviewRound): Review['rounds'] {

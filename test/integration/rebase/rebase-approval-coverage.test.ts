@@ -8,7 +8,6 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { evaluateTaskStatusForIntegration } from '../../../src/application/integrate/approval.js';
@@ -16,18 +15,23 @@ import { runRebaseWorkflow } from '../../../src/application/rebase-workflow.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { RevokeReviewDecisionUseCase } from '../../../src/application/revoke-review-decision-use-case.js';
 import { createRebaseWorkflowPort } from '../../../src/adapters/rebase/rebase-workflow-adapter.js';
+import { createIntegratePorts } from '../../../src/adapters/cli/commands/integrate.js';
+import { setLogger } from '../../../src/application/presentation/cli-format.js';
+import type { GitRunner } from '../../../src/application/ports/rebase-workflow.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
-import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { missionApprovalCoverage } from '../../../src/application/approval-coverage.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, reviewStatus, startReview } from '../../../src/domain/review.js';
+import { seedGit } from '../../fixtures/git-repository.js';
+import { copyRepairSchema } from '../../lib/integration-repair-fixture.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2555-'));
+const tmp = mkdtemp('task-2555-');
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const slug = 'task-2555';
 const branch = `mission/${slug}`;
@@ -41,31 +45,32 @@ function git(root: string, ...args: string[]): string {
 function repository(name: string): { root: string; approved: string } {
   const root = path.join(tmp, name);
   fs.mkdirSync(root);
-  git(root, 'init', '-q', '-b', 'main');
-  git(root, 'config', 'user.email', 'test@example.invalid');
-  git(root, 'config', 'user.name', 'Test');
-  git(root, 'config', 'commit.gpgsign', 'false');
   fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v1\n');
   fs.writeFileSync(path.join(root, 'contract.txt'), 'contract v1\n');
-  git(root, 'add', '.');
-  git(root, 'commit', '-qm', 'base');
-  git(root, 'checkout', '-qb', branch);
+  seedGit(root, [
+    ['init', '-q', '-b', 'main'],
+    ['config', 'user.email', 'test@example.invalid'],
+    ['config', 'user.name', 'Test'],
+    ['config', 'commit.gpgsign', 'false'],
+    ['add', '.'], ['commit', '-qm', 'base'], ['checkout', '-qb', branch],
+  ]);
   fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v2\n');
   fs.writeFileSync(path.join(root, 'contract.txt'), 'contract v2\n');
-  git(root, 'commit', '-qam', 'mission change');
-  const approved = git(root, 'rev-parse', 'HEAD');
   // Lifecycle bookkeeping after approval never changes what was approved.
   fs.mkdirSync(path.join(root, 'backlog'));
   fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: ready-for-integration\n');
-  git(root, 'add', '.');
-  git(root, 'commit', '-qm', 'backlog transition');
+  const approved = seedGit(root, [
+    ['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD'],
+    ['add', '.'], ['commit', '-qm', 'backlog transition'],
+  ]);
   return { root, approved };
 }
 
 async function approvedMission(root: string, approved: string) {
   const database = new SqliteDatabaseAdapter();
-  await database.open({ path: path.join(root, '..', `${path.basename(root)}.db`) });
-  await new SqliteMigrationRunner(database).applyPending(loadDefaultMigrations());
+  const databasePath = path.join(root, '..', `${path.basename(root)}.db`);
+  copyRepairSchema(databasePath);
+  await database.open({ path: databasePath });
   const store = new SqliteMissionStore(database);
   const review = applyReviewerCommand(startReview(
     { change: { kind: 'local-branch', sourceBranch: branch, targetBranch: 'main' }, revision: changeRevision(approved) },
@@ -80,10 +85,11 @@ async function approvedMission(root: string, approved: string) {
   return { database, store };
 }
 
-async function rebase(root: string, store: SqliteMissionStore): Promise<number> {
+async function rebase(root: string, store: SqliteMissionStore, gitFn?: GitRunner): Promise<number> {
   let code = -1;
   const port = createRebaseWorkflowPort({
     cwd: root,
+    gitFn,
     executionContext: missionExecutionContext({ missionId: slug, missionWorktree: root, baseWorktree: root }),
     inferSlugFn: () => slug,
     findMissionDirFn: () => null,
@@ -140,22 +146,26 @@ test('px rebase records that the approval no longer covers the branch, keeping i
   }
 });
 
-test('a clean rebase that replays the approved change leaves the approval untouched', async () => {
+test('an integration-time clean rebase verifies that the approved change still covers the branch', async () => {
   const { root, approved } = repository('covers');
   git(root, 'checkout', '-q', 'main');
   fs.writeFileSync(path.join(root, 'unrelated.txt'), 'unrelated\n');
-  git(root, 'add', '.');
-  git(root, 'commit', '-qm', 'unrelated main work');
-  git(root, 'checkout', '-q', branch);
+  seedGit(root, [['add', '.'], ['commit', '-qm', 'unrelated main work'], ['checkout', '-q', branch]]);
   const { database, store } = await approvedMission(root, approved);
+  const messages: string[] = [];
+  const collect = (message: unknown) => { messages.push(String(message)); };
+  const previousLogger = setLogger({ log: collect, error: collect });
   try {
+    const reviewedHead = git(root, 'rev-parse', 'HEAD');
     const before = await store.load(missionId(slug));
-    assert.equal(await rebase(root, store), 0);
-    assert.notEqual(git(root, 'rev-parse', 'HEAD'), approved);
+    assert.equal(await rebase(root, store, createIntegratePorts().git.git), 0);
+    assert.notEqual(git(root, 'rev-parse', 'HEAD'), reviewedHead);
+    assert.ok(!messages.some(message => message.includes('coverage cannot be checked')), messages.join('\n'));
     const loaded = await store.load(missionId(slug));
     assert.deepEqual(loaded, before);
     assert.equal(missionApprovalCoverage(loaded.kind === 'found' ? loaded.mission.review : null, createGitChangeIdentity(root))?.kind, 'covers');
   } finally {
+    setLogger(previousLogger);
     await database.close();
   }
 });

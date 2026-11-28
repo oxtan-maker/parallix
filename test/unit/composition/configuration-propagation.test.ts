@@ -136,6 +136,19 @@ test('execute repair fallback probes the resolved checkout with composed launche
   assert.equal(probes, 1);
 });
 
+test('an already composed integration Git port forwards to the current adapter with options', t => {
+  const ports = integration.createIntegratePorts(configuration);
+  const expected = { signal: null, status: 0, stdout: 'verified\n', stderr: '' };
+  const args = ['rev-parse', 'HEAD'];
+  const options = { cwd: executionContext.missionWorktree, maxBuffer: 4096 };
+  t.mock.method(git, 'git', (actualArgs: string[], actualOptions: unknown) => {
+    assert.equal(actualArgs, args);
+    assert.equal(actualOptions, options);
+    return expected;
+  });
+  assert.equal(ports.git.git(args, options), expected);
+});
+
 test('board integration observation and nested adapter retain configuration', async t => {
   boundaries(t);
   let observations = 0;

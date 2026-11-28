@@ -41,7 +41,7 @@ export interface IntegrateCommandResult {
   readonly stderr: string;
 }
 
-export type IntegrateGitRunner = (_args: string[]) => IntegrateCommandResult;
+export type IntegrateGitRunner = (_args: string[], _options?: Record<string, unknown>) => IntegrateCommandResult;
 
 export type IntegrateTaskResolution = {
   readonly ok: boolean;
@@ -70,6 +70,7 @@ export interface IntegrateFileSystemPort {
 
 export interface IntegrateGitPort {
   git: IntegrateGitRunner;
+  sameReviewedChange?(_checkout: string, _from: string, _to: string, _targetBranch: string): boolean;
   getCurrentBranch(_rootDir?: string): string;
   /** `inProgress` also covers unmerged index entries; only a non-null `rebaseDir` is rebase metadata. */
   detectRebaseState(_rootDir: string): { inProgress: boolean; rebaseHead?: string | null; unmergedFiles: string[]; rebaseDir?: string | null };

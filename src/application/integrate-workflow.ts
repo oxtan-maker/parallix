@@ -33,7 +33,7 @@ import { createIntegrationPreflight } from './integrate/preflight.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
-import { policyAllowsIntegration } from './integrate/policy-admission.js';
+import { checkIntegrationVerification, recheckIntegrationAfterApproval } from './integrate/policy-admission.js';
 import { recoverLandedIntegration } from './integrate/landed-recovery.js';
 import type { IntegrateRunState } from './integrate/squash.js';
 import {
@@ -50,7 +50,7 @@ import { requireCurrentIntegrationTests, requireNonStaleIntegrationApproval, run
 /** The injection seams `px integrate` callers and the characterization suites bind. */
 export interface IntegrateOptions extends Partial<IntegrateSeams> {
   configuration?: ParallixConfiguration;
-  /** Composed only with operator-state authority; off mode returns no observer. */
+  /** Scheduler used when verification evidence is incomplete. */
   verificationActionPolicy?: VerificationActionPolicyFactory;
   continueVerification?: (_slug: string) => Promise<void>;
   /** Direct CLI entry is an operator action; lead, board and recovery are not. */
@@ -379,9 +379,10 @@ class IntegrateWorkflow {
       if (dryRun === (phase === 'preview')) { this.requireIntegrationPreflight(context, options.configuration); }
     };
     preflight('preview');
-    const verifyPolicy = (loaded: MissionLoadResult, record = false) => policyAllowsIntegration(context, loaded,
-      this.dependencies.ports, options.verificationActionPolicy, { record, dryRun, continueReview: options.continueVerification });
-    if (!await verifyPolicy(missionLoad, options.operatorInvocation === true)) { return 0; }
+    const verify = (loaded: MissionLoadResult, record = false) => checkIntegrationVerification(context, loaded,
+      this.dependencies.ports, missionServices.operationalHistory, options.verificationActionPolicy,
+      { record, dryRun, continueReview: options.continueVerification });
+    if (!await verify(missionLoad, options.operatorInvocation === true)) { return 0; }
     await admitIntegrationApproval(context, missionLoad, missionServices, this.dependencies.ports, { dryRun: true });
 
     preflight('landing');
@@ -400,11 +401,12 @@ class IntegrateWorkflow {
     const strategy = createIntegrationStrategy(this.dependencies.ports.productConfig.resolveIntegrationMode(context.baseWorktree));
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
-    const readRecordedTests = () => strategy.run('run-required-local-gates', async () =>
-      requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview));
+    const readRecordedTests = (verified: { readonly tests?: string }) => strategy.run('run-required-local-gates', () =>
+      verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview));
     let finalized = await this.loadMissionAuthority(slug, context, missionServices);
-    if (!await verifyPolicy(finalized)) { return 0; }
-    let verificationEvidence = await readRecordedTests();
+    let verified = await verify(finalized);
+    if (!verified) { return 0; }
+    let verificationEvidence = await readRecordedTests(verified);
     // A recorded run certifies a particular landing candidate. If the primary
     // advanced since, rebase again and re-read it; never squash a comparison
     // tree the recorded tests did not see.
@@ -412,8 +414,9 @@ class IntegrateWorkflow {
       fmt.log.info(`${context.baseBranch} advanced; rebasing and re-reading the recorded tests for the updated landing candidate.`);
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
       finalized = await this.loadMissionAuthority(slug, context, missionServices);
-      if (!await verifyPolicy(finalized)) { return 0; }
-      verificationEvidence = await readRecordedTests();
+      verified = await verify(finalized);
+      if (!verified) { return 0; }
+      verificationEvidence = await readRecordedTests(verified);
     }
     printIntegrationReadiness(buildIntegrationReadiness(context, { verification: verificationEvidence }, this.dependencies.missionPaths.getPrimaryBranch));
 
@@ -423,13 +426,23 @@ class IntegrateWorkflow {
       return 0;
     }
     await this.completeLandingAdmission(context, missionServices, finalized);
+    verified = await recheckIntegrationAfterApproval(context, verified, this.dependencies.ports, missionServices);
+    const requireVerifiedHead = () => {
+      if (!verified?.revision) { return; }
+      const head = this.dependencies.ports.git.git(['-C', context.baseWorktree, 'rev-parse', context.branch]);
+      if (head.status !== 0 || head.stdout.trim() !== verified.revision) {
+        throw abortWith(this.dependencies.landing, `The verified revision for ${slug} moved before landing. Retry px integrate ${slug}.`);
+      }
+    };
     if (strategy.mode === 'github-pr') {
+      requireVerifiedHead();
       return (await this.dependencies.landThroughGithubPr({ slug, context, missionServices, strategy })) ? 0 : 1;
     }
     const landingBase = { baseWorktree: context.baseWorktree, baseBranch: context.baseBranch };
     for (let attempt = 0; attempt < 3; attempt++) {
       const landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
         if (this.landingNeedsRebase(slug, context)) { return false; }
+        requireVerifiedHead();
         await strategy.run('publish', () => this.dependencies.publishMission({
           slug, context, missionServices, missionServicesFn,
           ...landingBase, seams, state, configuration: options.configuration,
@@ -441,8 +454,9 @@ class IntegrateWorkflow {
       // A concurrent landing never forces an operator to restart the command.
       fmt.log.info('The base advanced before landing; reconciling and validating the updated candidate.');
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
-      if (!await verifyPolicy(await this.loadMissionAuthority(slug, context, missionServices))) { return 0; }
-      await readRecordedTests();
+      verified = await verify(await this.loadMissionAuthority(slug, context, missionServices));
+      if (!verified) { return 0; }
+      await readRecordedTests(verified);
       await this.dependencies.recoverMissionForIntegration(context, { missionServices });
     }
     throw abortWith(this.dependencies.landing, 'The base kept advancing during three landing attempts; retry when concurrent integration settles.');

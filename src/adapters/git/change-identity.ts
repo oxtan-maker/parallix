@@ -2,6 +2,7 @@ import { git as defaultGit } from './git.js';
 import type { ChangeIdentityPort } from '../../application/approval-coverage.js';
 import { BOOKKEEPING_TRAILER, isBookkeepingKind } from '../../domain/approval-coverage.js';
 import { verificationEquivalentRevision } from './revision-equivalence.js';
+import { completedRebaseLineageForCheckout } from './rebase-completion-recorder.js';
 
 type GitFn = (_args: string[], _options?: Record<string, unknown>) => { status: number | null; stdout: string };
 
@@ -22,6 +23,7 @@ const CHANGE_IDENTITY_DIFF_MAX_BYTES = 16 * 1024 * 1024;
  * resolves conflicts differently, a re-scope or a repair produces a new one.
  */
 export interface GitChangeIdentity extends ChangeIdentityPort {
+  sameReviewedChange(_from: string, _to: string, _targetBranch: string): boolean;
   /**
    * Start a new read: the next branch lookup re-reads every local branch head
    * with one git call and answers all lookups of this read from that snapshot.
@@ -102,9 +104,20 @@ export function createGitChangeIdentity(
     return tip;
   }) ?? sha;
 
-  return {
+  const identity: GitChangeIdentity = {
     sameVerificationInputs: (from, to) => memo(`verification-inputs\0${from}\0${to}`,
       () => verificationEquivalentRevision(root, from, to, gitFn)) ?? false,
+    sameReviewedChange: (from, to, target) => {
+      const samePatch = (left: string, right: string) => {
+        const before = identity.changeIdentity(left, target);
+        return before !== null && before === identity.changeIdentity(right, target);
+      };
+      if (identity.sameVerificationInputs?.(from, to) || samePatch(from, to)) { return true; }
+      // A test receipt can carry across a completed rebase even when the reviewed
+      // patch changed. Approval coverage additionally requires the same patch.
+      const lineage = completedRebaseLineageForCheckout(root, from, to, gitFn);
+      return lineage !== null && lineage.every(step => samePatch(step.from, step.to));
+    },
     beginRead: () => { heads = null; },
     branchHead: (branch) => commit(headOf(branch) ?? ''),
     changeIdentity: (revision, target, changeOptions) => {
@@ -137,6 +150,7 @@ export function createGitChangeIdentity(
       });
     },
   };
+  return identity;
 }
 
 const MEMO_LIMIT = 1024;

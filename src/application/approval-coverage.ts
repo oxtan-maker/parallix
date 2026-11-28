@@ -27,6 +27,8 @@ export interface ChangeIdentityPort {
   onlyBookkeepingSince?(_from: string, _to: string): boolean | null;
   /** Whether a revision differs only by verified, verification-neutral bookkeeping. */
   sameVerificationInputs?(_from: string, _to: string): boolean;
+  /** Compare a reviewed change across rebases and verified bookkeeping. */
+  sameReviewedChange?(_from: string, _to: string, _targetBranch: string): boolean;
 }
 
 /**

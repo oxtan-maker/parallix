@@ -608,16 +608,20 @@ a contract blocker requires recovery before integration.
 
 An unchanged repair keeps the recorded agent approval. A changed repair makes
 the old approval stale and requires fresh review of the repaired revision.
+When the running review owns the tests action, it records the withdrawal,
+carries forward gate evidence verified on the repaired revision, and continues
+into the fresh round.
 The review workflow runs the configured `preIntegration` gates, rebasing first,
 and records their results. A repairable failure enters the repair workflow.
 POMDP evaluates current evidence after repair.
 
 `px review <slug> --submit-review approve` records the human pass on the current
 round and revision and returns to POMDP. `px integrate <slug>` can record the same
-human pass and land when POMDP selects merge and recorded tests cover the rebased
-candidate. When POMDP selects another action, integration hands it to the review
-workflow. `px integrate --dry-run` reports readiness from recorded evidence
-without writing the human decision.
+human pass and lands when both approvals and the recorded tests cover the final
+candidate. Git supplies the revision evidence for rebases and version-only
+hooks. If verification evidence is missing or failed, POMDP selects work for
+the review workflow. `px integrate --dry-run` reports readiness from recorded
+evidence without writing the human decision.
 
 Every agent launch is marked as an agent launch, whether or not a workflow
 operation started it. An agent's child CLI can record its assigned evidence and

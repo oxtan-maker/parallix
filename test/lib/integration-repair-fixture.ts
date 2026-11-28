@@ -126,15 +126,17 @@ export async function openRepairFixture(options: {
   gateCommand?: string;
   /** Opt out of the configured placeholder when the contract exercises the real integration plan. */
   configuredVerification?: boolean;
+  preCommitCommand?: string;
+  baseFiles?: Readonly<Record<string, string>>;
   recordBaseline?: boolean;
   postIntegrateCommand?: string;
   reviewActionLimit?: number;
   extraGates?: Array<{ key: string; command: string; order: number; retries?: number }>;
-  /** `undecided-review`: a review-lane mission whose round awaits a reviewer decision. */
-  state?: 'approved-integration' | 'undecided-review';
+  state?: 'approved-integration' | 'approved-review' | 'undecided-review';
   verificationPolicy?: { artifact: string; content: string };
 }): Promise<RepairFixture> {
   const { slug } = options;
+  const inReview = options.state === 'approved-review' || options.state === 'undecided-review';
   const root = fs.realpathSync(mkdtemp('parallix-task-2620-'));
   const repo = path.join(root, 'repo');
   const worktree = path.join(root, `repo-${slug}`);
@@ -153,7 +155,12 @@ export async function openRepairFixture(options: {
       review: { provider: 'none' },
       verification: options.configuredVerification === false ? {} : { command: ':' },
       agents: { models: { custom: 'fixture' } },
-      ...(options.postIntegrateCommand ? { integrate: { postIntegrateCommand: options.postIntegrateCommand } } : {}),
+      ...(options.preCommitCommand || options.postIntegrateCommand ? {
+        integrate: {
+          preCommitCommand: options.preCommitCommand || undefined,
+          postIntegrateCommand: options.postIntegrateCommand || undefined,
+        },
+      } : {}),
       gates: {
         requirePreIntegration: true,
         preIntegration: [
@@ -166,6 +173,11 @@ export async function openRepairFixture(options: {
   if (options.verificationPolicy) {
     fs.writeFileSync(path.join(repo, options.verificationPolicy.artifact), options.verificationPolicy.content);
   }
+  for (const [name, contents] of Object.entries(options.baseFiles ?? {})) {
+    const file = path.join(repo, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, contents);
+  }
   // One independent reviewer (codex) keeps these repair fixtures on a single review launch; reviewer count is owned by the review-policy suites.
   const agentConfig = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8')) as { steps: { review: { eligible: string[] } } };
   agentConfig.steps.review.eligible = ['codex', 'custom'];
@@ -174,7 +186,7 @@ export async function openRepairFixture(options: {
   const nativeMission = isDbOwnedPxIdentity(slug);
   if (!nativeMission) {
     fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
-      `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ready-for-integration\nassignee: [custom]\nlabels: []\n---\n`);
+      `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ${options.state === 'approved-review' ? 'review' : 'ready-for-integration'}\nassignee: [custom]\nlabels: []\n---\n`);
   }
   fs.cpSync(path.join(templateRoot, '.git'), path.join(repo, '.git'), { recursive: true });
   seedGit(repo, [
@@ -244,7 +256,7 @@ export async function openRepairFixture(options: {
     }
     // The board lists the missions of the repository it runs in, so a mission
     // the board must see carries that repository's canonical identity.
-    await store.save(undecided
+    await store.save(inReview
       ? { ...seeded, status: 'review', rawStatus: 'review', repositoryId: repoId } as Mission
       : { ...seeded, repositoryId: repoId }, null);
 

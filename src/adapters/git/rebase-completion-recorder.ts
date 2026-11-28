@@ -5,6 +5,8 @@ import type { RepositoryMetadataWriter } from '../../application/ports/repositor
 import type { CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
 import { verificationEquivalentRevision } from './revision-equivalence.js';
 
+type RebaseGitReader = (...args: Parameters<GitReader>) => Pick<ReturnType<GitReader>, 'status' | 'stdout'>;
+
 export interface RebaseCompletion {
   from: string;
   to: string;
@@ -12,13 +14,13 @@ export interface RebaseCompletion {
   mappings: Array<[string, string]>;
 }
 
-function gitText(root: string, args: string[], gitRunner: GitReader = git): string {
+function gitText(root: string, args: string[], gitRunner: RebaseGitReader = git): string {
   const result = gitRunner(['-C', root, ...args]);
   if (result.status !== 0) { throw new Error(`Git metadata unavailable (${args[0]})`); }
   return result.stdout.trim();
 }
 
-function stateDirectory(root: string, gitRunner: GitReader = git): string {
+function stateDirectory(root: string, gitRunner: RebaseGitReader = git): string {
   return path.join(gitText(root, ['rev-parse', '--absolute-git-dir'], gitRunner), 'parallix');
 }
 
@@ -27,7 +29,7 @@ export function rebaseInProgress(root: string, gitRunner: GitReader = git): bool
   return ['rebase-merge', 'rebase-apply'].some(name => fs.existsSync(path.join(gitDirectory, name)));
 }
 
-export function readRebaseCompletions(root: string, gitRunner: GitReader = git): RebaseCompletion[] {
+export function readRebaseCompletions(root: string, gitRunner: RebaseGitReader = git): RebaseCompletion[] {
   try {
     return fs.readFileSync(path.join(stateDirectory(root, gitRunner), 'rebase-completions.jsonl'), 'utf8')
       .split('\n').filter(Boolean).map(line => JSON.parse(line) as RebaseCompletion);
@@ -42,7 +44,7 @@ const revision = (value: unknown): value is string => typeof value === 'string' 
  * implementation edit outside a rebase breaks the lineage. Rebase content is
  * not compared: upstream changes and resolved conflicts are carried.
  */
-export function completedRebaseLineage(root: string, branch: string, from: string, to: string, gitRunner: GitReader = git): CompletedRebaseLineage | null {
+export function completedRebaseLineage(root: string, branch: string, from: string, to: string, gitRunner: RebaseGitReader = git): CompletedRebaseLineage | null {
   let covered = from;
   const steps: { from: string; to: string }[] = [];
   for (const record of readRebaseCompletions(root, gitRunner)) {
@@ -58,7 +60,7 @@ export function completedRebaseLineage(root: string, branch: string, from: strin
 }
 
 /** Lineage from `from` to the checked-out branch HEAD; null when detached or unreadable. */
-export function completedRebaseLineageForCheckout(root: string, from: string, to: string, gitRunner: GitReader = git): CompletedRebaseLineage | null {
+export function completedRebaseLineageForCheckout(root: string, from: string, to: string, gitRunner: RebaseGitReader = git): CompletedRebaseLineage | null {
   try {
     const branch = gitRunner(['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD']);
     if (branch.status !== 0 || !branch.stdout.trim() || !revision(from) || !revision(to)) { return null; }
