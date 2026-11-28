@@ -157,8 +157,8 @@ export interface AgentAvailabilityMetric {
   readonly family: AgentFamily;
   readonly available: boolean;
   readonly blockedForMs: number;
-  /** Why the family is blocked, when the block carries a reason. */
   readonly reason?: string | null;
+  readonly runtimeBlocked?: true;
   /** Confirmed provider invocations for this family; zero means none were confirmed. Absent only before an execution reader ran. */
   readonly runningSessions?: number;
 }

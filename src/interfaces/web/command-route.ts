@@ -1,17 +1,36 @@
 import { admitWebWorkflow } from './workflow-route.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { BoardProjection } from '../../application/projections/board.js';
-import { failure, rejected } from '../../application/contracts.js';
+import { completed, failure, rejected } from '../../application/contracts.js';
 import type { WebHostOptions } from './host.js';
 import { isEditMissionBody } from './transport-edit-mission.js';
-import { toWebBoardSnapshot, isCreateMissionBody, isInvalidWebCommandRequest, validateWebCommandRequest } from './transport.js';
+import { toWebBoardSnapshot, isCreateMissionBody, isInvalidWebCommandRequest, validateWebCommandRequest, WEB_CODEX_RUNTIME_BLOCK_PATH } from './transport.js';
 import { dispatchProjectedCommand, dispatchEditMission, dispatchCreateMission, readFreshProjection, sendCommandResult } from './host-support.js';
 import type { SharedProjectionRead } from './shared-build.js';
 
 export const WEB_COMMANDS_PATH = '/api/commands';
 
-export function registerCommandRoute(app: FastifyInstance, options: Pick<WebHostOptions, 'commandDispatcher'>,
+export function registerCommandRoute(app: FastifyInstance, options: Pick<WebHostOptions, 'commandDispatcher' | 'clearCodexRuntimeBlock'>,
   readProjection?: () => Promise<SharedProjectionRead<BoardProjection>>, afterDispatch: () => Promise<void> = async () => {}) {
+  app.post(WEB_CODEX_RUNTIME_BLOCK_PATH, async (request, reply) => {
+    const body = request.body;
+    if (typeof body !== 'object' || body === null || Object.keys(body).length !== 1
+      || !('confirm' in body) || body.confirm !== true) {
+      return sendCommandResult(reply, 400, rejected('validation', 'Explicit confirmation is required to clear the Codex runtime block'));
+    }
+    const clear = options.clearCodexRuntimeBlock?.();
+    if (clear === undefined) {
+      return sendCommandResult(reply, 503, failure('unavailable', 'Clearing the Codex runtime block is unavailable'));
+    }
+    try {
+      await clear();
+    } catch {
+      return sendCommandResult(reply, 500, failure('execution', 'Could not clear the Codex runtime block'));
+    }
+    await afterDispatch();
+    return sendCommandResult(reply, 200, completed(null));
+  });
+
   app.post(WEB_COMMANDS_PATH, async (request, reply) => {
     const dispatcher = options.commandDispatcher?.();
     if (dispatcher === undefined || dispatcher === null) {

@@ -1,11 +1,8 @@
 import { blockedForMs, type AgentAvailability, type AgentFamily } from '../../domain/agents.js';
 import type { MissionId } from '../../domain/mission.js';
+import type { AgentAvailabilityMetric } from './board.js';
 
-export interface AgentAvailabilityRow {
-  readonly family: AgentFamily;
-  readonly available: boolean;
-  readonly blockedForMs: number;
-  readonly reason?: string | null;
+export interface AgentAvailabilityRow extends AgentAvailabilityMetric {
   readonly expiresAtMs?: number | null;
   readonly limit?: string | null;
 }
@@ -28,6 +25,7 @@ export function projectAgentAvailability(
       available: agent.launcherAvailable && remaining === 0,
       blockedForMs: remaining,
       reason: unavailableReason(agent, remaining),
+      ...(remaining > 0 && agent.runtimeBlocked ? { runtimeBlocked: true as const } : {}),
       expiresAtMs: remaining > 0 && agent.block.kind === 'until' ? agent.block.untilMs : null,
       limit: remaining > 0 && agent.block.kind !== 'none' ? agent.block.reason : null,
     };

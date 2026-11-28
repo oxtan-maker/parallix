@@ -137,6 +137,7 @@ export class ConcreteAgentReadAdapter implements AgentReadAdapter {
         launcherAvailable: launcher.available,
         launcherDetail: launcher.detail,
         block,
+        ...(state?.runtimeBlocked ? { runtimeBlocked: true as const } : {}),
       };
     });
 

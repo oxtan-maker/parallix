@@ -1,6 +1,6 @@
 // TASK-2620 AC11: an approval of revision A covers A plus recognised Parallix
 // bookkeeping commits only. Real Git, so this is an integration-ci test.
-import { test, type TestContext } from 'node:test';
+import { after, before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,12 +22,14 @@ function git(root: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-/** A mission branch with one approved commit A. */
-function approvedBranch(t: TestContext): { root: string; approved: string } {
-  const root = mkdtemp('approval-bookkeeping-');
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 1;\n');
-  seedGit(root, [
+// Copy the immutable starting repository. Each case owns the only writable
+// checkout it uses, including its Git refs, index and rebase state.
+let template: string;
+let approved: string;
+before(() => {
+  template = mkdtemp('approval-bookkeeping-template-');
+  fs.writeFileSync(path.join(template, 'feature.ts'), 'export const v = 1;\n');
+  seedGit(template, [
     ['init', '-q', '-b', 'main'],
     ['config', 'user.email', 'test@example.invalid'],
     ['config', 'user.name', 'Test'],
@@ -36,8 +38,15 @@ function approvedBranch(t: TestContext): { root: string; approved: string } {
     ['commit', '-qm', 'base'],
     ['checkout', '-qb', branch],
   ]);
-  fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2;\n');
-  const approved = seedGit(root, [['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD']]);
+  fs.writeFileSync(path.join(template, 'feature.ts'), 'export const v = 2;\n');
+  approved = seedGit(template, [['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD']]);
+});
+after(() => { if (template) fs.rmSync(template, { recursive: true, force: true }); });
+
+function approvedBranch(t: TestContext): { root: string; approved: string } {
+  const root = mkdtemp('approval-bookkeeping-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.cpSync(template, root, { recursive: true });
   return { root, approved };
 }
 

@@ -14,7 +14,7 @@ import { useCallback, useEffect, useState } from 'react';
  * No caching, no retry, no polling: `board-sync.ts` decides when to read the
  * workflow family, and each call performs exactly one read.
  */
-import { validateWebBoardSnapshot, validateWebBoardAnalytics, validateWebMissionDetail, validateWebCommandResult, type WebBoardAnalytics, type WebProjectionFreshness, type WebBoardSnapshot, type WebMissionDetail, type WebCommandRequest, type WebCommandResult, type WebCreateMissionRequest } from '../../src/interfaces/web/transport.js';
+import { validateWebBoardSnapshot, validateWebBoardAnalytics, validateWebMissionDetail, validateWebCommandResult, WEB_CODEX_RUNTIME_BLOCK_PATH, type WebBoardAnalytics, type WebProjectionFreshness, type WebBoardSnapshot, type WebMissionDetail, type WebCommandRequest, type WebCommandResult, type WebCreateMissionRequest } from '../../src/interfaces/web/transport.js';
 
 /** The snapshot read path. This client has no mutation route. */
 export const SNAPSHOT_PATH = '/api/board';
@@ -225,9 +225,9 @@ export function useMissionDetail(missionId: string, openedRevision: string | nul
   return { detail, error };
 }
 
-async function postCommand(request: WebCommandRequest | WebCreateMissionRequest | WebEditMissionRequest): Promise<WebCommandResult> {
+async function postCommand(request: WebCommandRequest | WebCreateMissionRequest | WebEditMissionRequest | { confirm: true }, path = COMMANDS_PATH): Promise<WebCommandResult> {
   const csrf = globalThis.document?.querySelector('meta[name="px-csrf"]')?.getAttribute('content');
-  const response = await fetch(COMMANDS_PATH, {
+  const response = await fetch(path, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { accept: 'application/json', 'content-type': 'application/json', ...(typeof csrf === 'string' ? { 'x-px-csrf': csrf } : {}) },
@@ -250,3 +250,7 @@ export function sendCreateMission(request: WebCreateMissionRequest): Promise<Web
 }
 
 export function sendEditMission(request: WebEditMissionRequest): Promise<WebCommandResult> { return postCommand(request); }
+
+export function clearCodexRuntimeBlock(): Promise<WebCommandResult> {
+  return postCommand({ confirm: true }, WEB_CODEX_RUNTIME_BLOCK_PATH);
+}

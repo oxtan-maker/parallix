@@ -38,8 +38,9 @@ function resolveAgentBlockAuthority(
   runtimeState: AgentBlockState,
   config: AgentConfig | null | undefined,
   nowMs = Date.now(),
-): AgentBlockState {
-  return localOverride(agent, config, nowMs) ?? runtimeState;
+): AgentBlockState & { readonly runtimeBlocked?: true } {
+  const override = localOverride(agent, config, nowMs);
+  return override ?? (runtimeState.blocked ? { ...runtimeState, runtimeBlocked: true } : runtimeState);
 }
 
 /**

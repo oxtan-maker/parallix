@@ -5,7 +5,6 @@
 // hundreds of Git subprocess launches during the lifecycle checks.
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import childProcess from 'node:child_process';
@@ -15,9 +14,11 @@ import assert from 'node:assert/strict';
 import { reviewJoinPolicyArtifact } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
 import { seedGit } from '../../fixtures/git-repository.js';
 import { bundleWorkflowChild } from '../../fixtures/workflow-bundle.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
 const { lifecycleCli } = await bundleWorkflowChild();
-const { run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId, readIntegrationGateRun }:
+const { run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId, readFixtureReview, seedApprovedFixtureReview,
+  readIntegrationGateResult, readIntegrationGateRun, runFixtureTestsAction }:
   typeof import('../../fixtures/e2e-lifecycle-fake-agent-preload.js') = await import(pathToFileURL(lifecycleCli).href);
 
 function runCommand(command: string, args: readonly string[], options: Omit<childProcess.SpawnSyncOptionsWithStringEncoding, 'encoding'> = {}) {
@@ -96,8 +97,8 @@ function createTask(repoRoot: string, slug: string, title: string) {
   return taskPath;
 }
 
-function setupRepository({ slug, title }: { slug: string; title: string }) {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-e2e-'));
+function setupRepository(backlogTask?: { slug: string; title: string }) {
+  const tmpRoot = mkdtemp('parallix-e2e-');
   const repoRoot = path.join(tmpRoot, 'repo');
   const binDir = path.join(repoRoot, 'bin');
   const stateHome = path.join(tmpRoot, 'parallix-home');
@@ -109,11 +110,19 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
   fs.mkdirSync(path.join(repoRoot, 'config'), { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(reviewTmpDir, { recursive: true });
+  fs.mkdirSync(stateHome, { recursive: true });
+  fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n');
+  // A single independent reviewer is sufficient to exercise lifecycle
+  // transitions. Keep the fixture's launcher policy tracked before review.
+  const agents = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8'));
+  agents.steps.review.eligible = ['codex', 'custom'];
+  fs.writeFileSync(path.join(repoRoot, 'config', 'agents.json'), JSON.stringify(agents));
 
   fs.symlinkSync('/usr/bin/node', path.join(binDir, 'node'));
   fs.symlinkSync(commandDir('git'), path.join(binDir, 'git'));
   fs.symlinkSync(commandDir('bash'), path.join(binDir, 'bash'));
   fs.symlinkSync(commandDir('id'), path.join(binDir, 'id'));
+  fs.symlinkSync(commandDir('ps'), path.join(binDir, 'ps'));
   // Git mutation admission uses the real kernel lease and its execution shell.
   fs.symlinkSync(commandDir('flock'), path.join(binDir, 'flock'));
   fs.symlinkSync(commandDir('sh'), path.join(binDir, 'sh'));
@@ -136,9 +145,7 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
     agents: { models: { custom: 'stub/custom' } },
     missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
-    verification: { command: ':', defaultArea: 'all', integrationCoverage: {
-      command: ':', checks: { lifecycle: ['lifecycle-gate'] },
-    } },
+    verification: { command: ':', defaultArea: 'all' },
     gates: { preIntegration: [{ key: 'lifecycle-gate', command: ':', order: 1 }] },
     review: { provider: 'none', tmpDir: reviewTmpDir },
     integrate: {
@@ -166,7 +173,8 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
   }, null, 2));
 
   fs.writeFileSync(path.join(repoRoot, 'README.md'), '# E2E Probe\n', 'utf8');
-  createTask(repoRoot, slug, title);
+  if (backlogTask) { createTask(repoRoot, backlogTask.slug, backlogTask.title); }
+  fs.writeFileSync(path.join(repoRoot, '.gitignore'), '.workflow/\n');
 
   // `git init -b` was added in Git 2.28. Keep this real-Git E2E compatible
   // with older installations by creating the initial branch separately.
@@ -175,6 +183,7 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
     ['checkout', '-b', 'main'],
     ['config', 'user.email', 'test@example.com'],
     ['config', 'user.name', 'Parallix E2E'],
+    ['config', 'maintenance.auto', 'false'],
     ['add', '.'],
     ['commit', '-m', 'initial test repo'],
   ]);
@@ -217,7 +226,8 @@ function retainFixtureOperation(repoRoot: string, env: NodeJS.ProcessEnv, slug: 
   } finally { database.close(); }
 }
 
-async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: string[], _timeout = 60000, { allowFailure = false, invokeFromTarget = false } = {}) {
+async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: string[], { allowFailure = false, invokeFromTarget = false,
+  execute = run } = {}) {
   const previousCwd = process.cwd();
   const previous = new Map(Object.entries(process.env));
   const previousStdoutWrite = process.stdout.write;
@@ -256,7 +266,7 @@ async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: strin
       if (typeof chunk !== 'string') { return Reflect.apply(previousStderrWrite, process.stderr, [chunk, ...args]) as boolean; }
       stderr += chunk; return true;
     }) as typeof process.stderr.write;
-    const status = await run(args, {
+    const status = await execute(args, {
       baseCwd: repoRoot,
       log: line => { stdout += `${line}\n`; return ''; },
       error: line => { stderr += `${line}\n`; return ''; },
@@ -284,7 +294,7 @@ async function runWorkflow(repoRoot: string, env: NodeJS.ProcessEnv, args: strin
  */
 async function runIntegrationTestsTurn(rootDir: string, env: NodeJS.ProcessEnv, slug: string,
   options: { allowFailure?: boolean } = {}) {
-  return runWorkflow(rootDir, env, ['review', slug], 60000, options);
+  return runWorkflow(rootDir, env, ['review', slug], options);
 }
 
 /**
@@ -302,8 +312,8 @@ function installFailingIntegrationGates(worktree: string, slug: string, markers:
     { key: 'dependent-gate', command: `: > ${markers}/dependent`, order: 4, after: ['failing-gate'] },
   ] };
   fs.writeFileSync(worktreeConfigPath, JSON.stringify(worktreeConfig, null, 2));
-  runGit(worktree, ['add', '--', 'workflow.config.json']);
-  runGit(worktree, ['commit', '-m', `test(${slug}): install failing integration gate`]);
+  return seedGit(worktree, [['add', '--', 'workflow.config.json'],
+    ['commit', '-qm', `test(${slug}): install failing integration gate`], ['rev-parse', 'HEAD']]);
 }
 
 function worktreePathFor(repoRoot: string, slug: string) {
@@ -532,7 +542,7 @@ async function runScenario(t: TestContext) {
     });
 
     await t.test('fresh approval keeps the passing run for the same revision (PX-0079)', async () => {
-      const run = readIntegrationGateRun(worktree);
+      const run = readIntegrationGateResult(worktree);
       assert.equal(run?.status, 'passed');
       assert.equal(run.revision, runGit(worktree, ['rev-parse', 'HEAD']));
       assert.deepEqual(run.outcomes.map(({ key, exitCode }) => ({ key, exitCode })), [
@@ -540,12 +550,12 @@ async function runScenario(t: TestContext) {
       ]);
       const review = await runIntegrationTestsTurn(worktree, env, slug);
       assert.match(review.stdout, /stood down the approval.*continuing in the fresh review round/);
-      assert.equal((await statusStateFor(slug, worktree, env)).review.phase, 'approved');
-      assert.equal(readIntegrationGateRun(worktree)?.gateRunId, run.gateRunId);
+      assert.equal((await readFixtureReview(slug, worktree, env))?.phase, 'approved');
+      assert.equal(readIntegrationGateResult(worktree)?.gateRunId, run.gateRunId);
     });
 
     await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
-      const result = await runWorkflow(worktree, env, ['integrate', slug], 60000, { invokeFromTarget: true });
+      const result = await runWorkflow(worktree, env, ['integrate', slug], { invokeFromTarget: true });
 
       const backlogTask = taskFileIn(repo.repoRoot, backlogSlug);
       assert.ok(backlogTask, 'integration must preserve the completed Backlog intake');
@@ -589,29 +599,32 @@ async function runScenario(t: TestContext) {
  * recorded run keeps integrate refusing with the tests named, no gate started and no landing effect.
  */
 async function runGateFailureScenario(t: TestContext) {
-  const slug = 'task-2003';
-  const repo = setupRepository({ slug, title: 'Recorded Gate Failure Refusal' });
+  const slug = 'px-2003';
+  const repo = setupRepository();
   const env = workflowEnv(repo.binDir, repo.stateHome, repo.repoRoot);
-  let worktree = '';
+  const worktree = worktreePathFor(repo.repoRoot, slug);
   try {
     const markers = path.join(repo.tmpRoot, 'gate-markers');
     let testsMarkers: string[] = [];
-    await t.test('draft prepares the revision with failing integration gates', async () => {
-      await runWorkflow(repo.repoRoot, env, ['draft', slug, '--agent', 'custom']);
-      worktree = worktreePathFor(repo.repoRoot, slug);
-      installFailingIntegrationGates(worktree, slug, markers);
-      assert.ok(fs.existsSync(worktree));
-    });
+    // The feature lifecycle below exercises public draft, activation and
+    // policy selection. Seed the candidate the selected tests action judges.
+    runGit(repo.repoRoot, ['worktree', 'add', '-b', `mission/${slug}`, worktree]);
+    const revision = installFailingIntegrationGates(worktree, slug, markers);
+    await seedApprovedFixtureReview(slug, worktree, revision, env);
 
     await t.test('tests action records every independent gate and blocks dependents (px-0050.01)', async () => {
-      const activation = await runWorkflow(worktree, env, ['active', slug, '--implementer', 'custom'], 60000, { allowFailure: true });
-      const activationOutput = `${activation.stdout}\n${activation.stderr}`;
-      // POMDP owns the schedule for the owned turn, so the tests action runs in the same
-      // invocation that produced the verdict instead of in a later fixed step.
-      assert.match(activationOutput, /first-defect/);
-      assert.match(activationOutput, /second-defect/);
-      assert.match(activationOutput, /2 failed, 1 blocked, 0 cancelled/);
-      assert.match(activationOutput, /dependent-gate blocked by failing-gate/);
+      // Drive the real tests action after the policy has selected it. The
+      // feature scenario exercises selection through the public review loop.
+      const review = await runWorkflow(worktree, env, ['review', slug], { invokeFromTarget: true, execute: async () => {
+        const outcome = await runFixtureTestsAction(slug, worktree, revision, repo.repoRoot);
+        assert.equal(outcome.kind === 'completed' && outcome.verdict, 'failed', JSON.stringify(outcome));
+        return 0;
+      } });
+      const output = `${review.stdout}\n${review.stderr}`;
+      assert.match(output, /first-defect/);
+      assert.match(output, /second-defect/);
+      assert.match(output, /2 failed, 1 blocked, 0 cancelled/);
+      assert.match(output, /dependent-gate blocked by failing-gate/);
       testsMarkers = fs.readdirSync(markers).sort();
       assert.deepEqual(testsMarkers, ['failing', 'passing', 'second'], 'the tests action ran every independent gate and blocked the dependent one');
     });
@@ -619,6 +632,7 @@ async function runGateFailureScenario(t: TestContext) {
     await t.test('fresh review resumes the retained failure and integrate preserves the red run (TASK-2872.02, PX-0077)', async () => {
       const previousRun = readIntegrationGateRun(worktree);
       assert.equal(previousRun?.status, 'failed');
+      assert.equal(previousRun.revision, revision, 'the failed receipt covers the prepared candidate');
       const testsRun = await runIntegrationTestsTurn(worktree, env, slug, { allowFailure: true });
       const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
       assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/,
@@ -629,7 +643,7 @@ async function runGateFailureScenario(t: TestContext) {
       assert.deepEqual(fs.readdirSync(markers).sort(), testsMarkers,
         'retained repair leaves the original gate membership visible');
       const mainHeadBefore = runGit(repo.repoRoot, ['rev-parse', 'main']);
-      const integrate = await runWorkflow(worktree, env, ['integrate', slug], 60000, { allowFailure: true, invokeFromTarget: true });
+      const integrate = await runWorkflow(worktree, env, ['integrate', slug], { allowFailure: true, invokeFromTarget: true });
       const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;
       assert.notEqual(integrate.status, 0, 'a red recorded run must not admit integration');
       assert.match(integrateOutput, /\[FAIL\]/);

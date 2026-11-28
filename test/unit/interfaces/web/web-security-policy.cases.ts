@@ -10,6 +10,11 @@ import { missionId as fixtureMissionId } from '../../../../src/domain/mission.js
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AgentBlockService } from '../../../../src/application/services/agent-block-service.js';
+import type { AgentBlockEntry } from '../../../../src/application/ports/agent-blocklist.js';
+import { registerCommandRoute } from '../../../../src/interfaces/web/command-route.js';
+import { installHostRequestPolicy, WEB_CSRF_HEADER } from '../../../../src/interfaces/web/host-request-policy.js';
+import { WEB_CODEX_RUNTIME_BLOCK_PATH } from '../../../../src/interfaces/web/transport.js';
 import {
   actualOrigin,
   cookieValue,
@@ -28,6 +33,86 @@ import {
 const BINDING = { host: '127.0.0.1' as const, port: 41723 };
 const ORIGIN = 'http://127.0.0.1:41723';
 const LAUNCH_VALUE = 'launch-value-0123456789abcdef0123456789abcdef';
+
+function codexClearHost(failDelete = false) {
+  const app = Fastify();
+  const rows = new Map<string, AgentBlockEntry>([
+    ['codex', { agent: 'codex', blocked: true }],
+    ['claude', { agent: 'claude', blocked: true }],
+  ]);
+  const deletes: string[] = [];
+  const blocks = new AgentBlockService({
+    findAll: async () => [...rows.values()],
+    findByAgent: async agent => rows.get(agent),
+    save: async entry => { rows.set(entry.agent, entry); },
+    deleteByAgent: async agent => {
+      deletes.push(agent);
+      if (failDelete) { throw new Error('private database diagnostic'); }
+      rows.delete(agent);
+    },
+    clear: async () => { assert.fail('must never clear the entire blocklist'); },
+  });
+  const refreshed: string[][] = [];
+  installHostRequestPolicy(app, () => BINDING, 1024, LAUNCH_VALUE);
+  registerCommandRoute(app, {
+    clearCodexRuntimeBlock: () => async () => { await blocks.unblock('codex'); },
+  }, undefined, async () => { refreshed.push([...rows.keys()]); });
+  const headers = {
+    host: expectedHostHeader(BINDING),
+    origin: ORIGIN,
+    cookie: `${sessionCookieName(BINDING)}=${LAUNCH_VALUE}`,
+    [WEB_CSRF_HEADER]: LAUNCH_VALUE,
+    'content-type': 'application/json',
+  };
+  const post = (payload: string, overrides: Record<string, string> = {}) => app.inject({
+    method: 'POST', url: WEB_CODEX_RUNTIME_BLOCK_PATH, headers: { ...headers, ...overrides }, payload,
+  });
+  return { app, rows, deletes, refreshed, post };
+}
+
+test('web Codex clear rejects unauthorized or invalid requests before touching operator state (px-0080)', async (t) => {
+  const { app, rows, deletes, refreshed, post } = codexClearHost();
+  t.after(() => app.close());
+  const confirmed = '{"confirm":true}';
+  const deniedHeaders: ReadonlyArray<Record<string, string>> = [
+    { origin: 'http://127.0.0.1:9999' },
+    { cookie: `${sessionCookieName(BINDING)}=wrong` },
+    { [WEB_CSRF_HEADER]: 'wrong' },
+  ];
+  for (const headers of deniedHeaders) {
+    assert.equal((await post(confirmed, headers)).statusCode, 403);
+  }
+  for (const body of ['{', 'null', '[]', '{}', '{"confirm":false}', '{"confirm":"true"}', '{"confirm":true,"agent":"claude"}']) {
+    assert.equal((await post(body)).statusCode, 400, body);
+  }
+  assert.deepEqual([...rows.keys()], ['codex', 'claude']);
+  assert.deepEqual(deletes, []);
+  assert.deepEqual(refreshed, []);
+});
+
+test('web Codex clear deletes only Codex, refreshes after persistence and can repeat (px-0080)', async (t) => {
+  const { app, rows, deletes, refreshed, post } = codexClearHost();
+  t.after(() => app.close());
+  for (const _ of [1, 2]) {
+    const response = await post('{"confirm":true}');
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json().status, 'completed');
+    assert.deepEqual([...rows.keys()], ['claude']);
+  }
+  assert.deepEqual(deletes, ['codex', 'codex']);
+  assert.deepEqual(refreshed, [['claude'], ['claude']]);
+});
+
+test('web Codex clear reports a persistence failure without refreshing as success (px-0080)', async (t) => {
+  const { app, rows, refreshed, post } = codexClearHost(true);
+  t.after(() => app.close());
+  const response = await post('{"confirm":true}');
+  assert.equal(response.statusCode, 500);
+  assert.equal(response.json().status, 'failed');
+  assert.equal(response.json().error.message, 'Could not clear the Codex runtime block');
+  assert.deepEqual([...rows.keys()], ['codex', 'claude']);
+  assert.deepEqual(refreshed, []);
+});
 
 test('web security: isLoopbackHost accepts only explicit loopback literals', () => {
   assert.equal(isLoopbackHost('127.0.0.1'), true);

@@ -294,13 +294,18 @@ export function checkLogEntry(object: unknown, path: string, problems: string[])
 
 export function checkAgentAvailability(object: unknown, path: string, problems: string[]): void {
   if (!isPlainObject(object)) { problems.push(`${path} must be an object`); return; }
-  checkKeys(object, ['family', 'available', 'blockedFor', 'reason', 'runningSessions'],
+  checkKeys(object, ['family', 'available', 'blockedFor', 'reason', 'runningSessions', 'runtimeBlocked'],
     ['family', 'available', 'blockedFor', 'reason'], path, problems);
   checkString(object, 'family', path, problems);
   checkBoolean(object, 'available', path, problems);
   checkDuration(object.blockedFor, `${path}.blockedFor`, problems);
   checkNullableString(object, 'reason', path, problems);
   if (object.runningSessions !== undefined) { checkFiniteNumber(object, 'runningSessions', path, problems); }
+  if (object.runtimeBlocked !== undefined && (object.runtimeBlocked !== true || object.available !== false
+    || (isPlainObject(object.blockedFor) && object.blockedFor.kind === 'finite'
+      && typeof object.blockedFor.ms === 'number' && object.blockedFor.ms <= 0))) {
+    problems.push(`${path}.runtimeBlocked requires an active block`);
+  }
 }
 
 export function checkSourceFact(object: unknown, path: string, problems: string[]): void {

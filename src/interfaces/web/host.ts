@@ -94,6 +94,8 @@ export interface WebHostOptions {
    * constructs no controller, read, or effect adapter (ADR 0051).
    */
   commandDispatcher?: () => BoardCommandDispatcher | null;
+  /** Codex runtime clear capability resolved from the composed board source. */
+  clearCodexRuntimeBlock?: () => (() => Promise<void>) | undefined;
   /**
    * Timer/interval seam for the shared projection subscription. Tests drive
    * the loop through this rather than a real clock; production takes the

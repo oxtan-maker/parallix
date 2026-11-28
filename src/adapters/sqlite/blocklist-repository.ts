@@ -72,7 +72,9 @@ export class SqliteBlocklistRepository implements AgentBlocklistRepository {
 
   async deleteByAgent(agent: string): Promise<void> {
     await this.db.execute(
-      'DELETE FROM agent_blocklist WHERE agent = ?;',
+      // Legacy imports may preserve mixed-case keys. Delete the same family
+      // the Board reads, including any duplicate spellings of that family.
+      'DELETE FROM agent_blocklist WHERE agent = ? COLLATE NOCASE;',
       [agent],
     );
   }

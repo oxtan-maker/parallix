@@ -539,8 +539,9 @@ describe('Launcher availability', () => {
     }
   });
 
-  test('launcher availability leaves runtime block and expiry authoritative (TASK-2724)', async () => {
+  test('launcher availability preserves the effective block source and runtime expiry (TASK-2724, px-0080)', async () => {
     const untilMs = Date.now() + 60_000;
+    let override: boolean | undefined;
     const adapter = new ConcreteAgentReadAdapter({
       rootDir: '/fixture',
       knownAgentFamilies: [agentFamily('codex')],
@@ -548,14 +549,26 @@ describe('Launcher availability', () => {
         async findAll() { return [{ agent: 'codex', blocked: true, until: new Date(untilMs).toISOString(), reason: 'runtime limit' }]; },
         async findByAgent() { return undefined; }, async save() {}, async deleteByAgent() {}, async clear() {},
       },
-      readAgentConfig: () => null,
+      readAgentConfig: () => override === undefined ? null : { blocklist: { codex: override } },
       launcherAvailable: createLauncherProbe({ probe: () => ({ supported: true }) }),
     });
     const availability = await adapter.loadAgentAvailability();
     assert.equal(projectAgentAvailability(availability, untilMs - 1)[0].available, false);
     assert.equal(projectAgentAvailability(availability, untilMs - 1)[0].reason, 'runtime limit');
+    assert.equal(projectAgentAvailability(availability, untilMs - 1)[0].runtimeBlocked, true);
     assert.equal(projectAgentAvailability(availability, untilMs)[0].available, true);
     assert.equal(projectAgentAvailability(availability, untilMs)[0].reason, null);
+    assert.equal(projectAgentAvailability(availability, untilMs)[0].runtimeBlocked, undefined);
+
+    override = true;
+    const configured = projectAgentAvailability(await adapter.loadAgentAvailability(), untilMs - 1)[0];
+    assert.equal(configured.available, false);
+    assert.equal(configured.runtimeBlocked, undefined);
+
+    override = false;
+    const allowed = projectAgentAvailability(await adapter.loadAgentAvailability(), untilMs - 1)[0];
+    assert.equal(allowed.available, true);
+    assert.equal(allowed.runtimeBlocked, undefined);
   });
 
   test('a persisted five-minute provider-unavailable row is selectable exactly at expiry (TASK-2871)', async () => {

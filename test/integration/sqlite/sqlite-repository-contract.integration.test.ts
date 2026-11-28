@@ -169,15 +169,16 @@ describe("SQLite repository contract", () => {
     }
   });
 
-  it('blocklist: deleteByAgent removes entry', async () => {
+  it('blocklist: deleteByAgent removes the requested family, including mixed-case legacy keys (px-0080)', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const repo = new SqliteBlocklistRepository(db);
       await repo.save({ agent: 'claude', blocked: true });
-      await repo.deleteByAgent('claude');
+      await repo.save({ agent: 'Codex', blocked: true });
+      await repo.save({ agent: 'codex', blocked: true });
+      await repo.deleteByAgent('codex');
 
-      const entry = await repo.findByAgent('claude');
-      assert.equal(entry, undefined);
+      assert.deepEqual((await repo.findAll()).map(entry => entry.agent), ['claude']);
     } finally {
       await db.close();
       cleanupTempDir(dir);

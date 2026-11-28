@@ -233,6 +233,7 @@ export interface WebAgentAvailability {
   readonly available: boolean;
   readonly blockedFor: WebDurationMs;
   readonly reason: string | null;
+  readonly runtimeBlocked?: true;
   /** Confirmed provider invocations for the family; `0` means none were confirmed. Omitted before an execution reader ran. */
   readonly runningSessions?: number;
 }

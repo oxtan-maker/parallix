@@ -62,6 +62,16 @@ function metric(overrides: Partial<AgentAvailabilityMetric>): AgentAvailabilityM
   return { family: agentFamily('custom'), available: true, blockedForMs: 0, reason: null, ...overrides };
 }
 
+test('the Board transport accepts runtime provenance only for an active block (px-0080)', () => {
+  const snapshot = snapshotOf({ metrics: { ...emptyMetrics, agentAvailability: [
+    metric({ family: agentFamily('codex'), available: false, blockedForMs: Infinity, runtimeBlocked: true }),
+  ] } });
+  assert.equal(snapshot.agentAvailability[0].runtimeBlocked, true);
+  assert.equal(validateWebBoardSnapshot(snapshot).ok, true);
+  const expired = { ...snapshot.agentAvailability[0], blockedFor: { kind: 'finite', ms: 0 } };
+  assert.equal(validateWebBoardSnapshot({ ...snapshot, agentAvailability: [expired] }).ok, false);
+});
+
 /** A snapshot with a card in every lane, an attention item, and agent facts. */
 function populated(): WebBoardSnapshot {
   const blocked = makeCard({

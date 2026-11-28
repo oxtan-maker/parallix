@@ -5,7 +5,7 @@ import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -30,6 +30,7 @@ import {
 } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
+import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import type { MissionStore, MissionTransitionStore, MissionVersion } from '../../../src/application/domain-ports.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
@@ -38,6 +39,7 @@ import {
   recordApproval,
   recordImplementerResolution,
   recordRequestedChanges,
+  reviewFindingsFromMessage,
 } from '../../../src/adapters/review/review-round.js';
 import { persistReviewingRound } from '../../../src/adapters/review/review-round-open.js';
 import { ReviewState, writeReviewState } from '../../../src/adapters/review/review-state.js';
@@ -61,10 +63,9 @@ import { installReviewRepairAgent } from '../../fixtures/review-repair-agent-pre
 import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { setWorkflowLaunchPort, setCommandPathProbe, setLauncherHealthProbe } from '../../../src/adapters/agents/agents.js';
 import { seedGit } from '../../fixtures/git-repository.js';
-import { clearOperatorStateCache } from '../../../src/adapters/sqlite/adapter-factory.js';
 import { integrationRepairSummary, latestIntegrationRepair } from '../../../src/application/integration-repair-review.js';
 import { resolveFixturePxEntry } from '../../fixtures/source-cli-bundle.js';
-import { fixturePolicyBinding } from '../../lib/integration-repair-fixture.js';
+import { fixturePolicyBinding, openRepairFixture } from '../../lib/integration-repair-fixture.js';
 
 const SLUG = 'task-2582-repro';
 const REVIEWER = agentFamily('configured-reviewer');
@@ -382,72 +383,13 @@ test('operator correction of a stranded active approval preserves history and op
   } finally { await closeFixture(fixture); }
 });
 
-test('production CLI autonomous re-review and its decision owners keep authoritative lanes correct', async (t) => {
-  const slug = 'px-2582';
-  const reviewer = agentFamily('codex');
-  const implementer = agentFamily('custom');
-  const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
-  const root = makeTempRoot();
-  const database = new SqliteDatabaseAdapter();
-  t.after(async () => {
-    configureMissionWriteAuthorization(null);
-    setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null);
-    try {
-      await database.close();
-      await clearOperatorStateCache();
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
-  });
-  const primaryRepo = path.join(root, 'repo');
-  const repo = path.join(root, 'repo-mission');
-  const stateHome = path.join(root, 'state');
-  fs.mkdirSync(path.join(primaryRepo, 'config'), { recursive: true });
-  // POMDP owns scheduling and an unusable artifact starts no work, so the fixture pins a usable synthetic one.
-  const policy = fixturePolicyBinding();
-  fs.writeFileSync(path.join(primaryRepo, policy.artifact), policy.content);
-  fs.writeFileSync(path.join(primaryRepo, 'workflow.config.json'), JSON.stringify({ product: { name: 'parallix' },
-    verificationPolicy: { artifact: policy.artifact },
-    adapters: {
-    tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-    missions: { baseDir: 'missions', branchPrefix: 'mission/' }, review: { provider: 'none' },
-    verification: { command: ':' }, agents: { models: { custom: 'fixture' } },
-    gates: { requirePreIntegration: true, preIntegration: [{ key: 'unit', command: ':', order: 1 }] },
-  } }));
-  // One independent reviewer keeps this lane-boundary fixture on a single review launch; reviewer count is owned by the review-policy suites.
-  const agentConfig = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8')) as { steps: { review: { eligible: string[] } } };
-  agentConfig.steps.review.eligible = ['codex', 'custom'];
-  fs.writeFileSync(path.join(primaryRepo, 'config', 'agents.json'), JSON.stringify(agentConfig, null, 2));
-  // Match the product checkout: retained runtime output (gate-run records) is not mission input.
-  fs.writeFileSync(path.join(primaryRepo, '.gitignore'), '.workflow/\n');
-  fs.writeFileSync(path.join(primaryRepo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
-  const git = (args: string[]) => {
-    const result = spawnSync('git', args, { cwd: primaryRepo, encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  seedGit(primaryRepo, [['init', '-b', 'main'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.com'],
-    ['add', '.'], ['commit', '-m', 'fixture'], ['worktree', 'add', '-b', `mission/${slug}`, repo]]);
-  // The policy reads the change's identity against main, so the mission branch carries a real change.
-  fs.writeFileSync(path.join(repo, 'feature.txt'), 'mission change\n');
-  const head = seedGit(repo, [['add', 'feature.txt'], ['commit', '-qm', 'mission change'], ['rev-parse', 'HEAD']]);
-  fs.mkdirSync(stateHome, { recursive: true });
-  // Eligibility is neutral; legacy blocklist discovery is a separate contract.
-  fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n');
-  const databasePath = path.join(stateHome, 'parallix.db');
-  fs.copyFileSync(fixtureDatabaseTemplate, databasePath);
-  await database.open({ path: databasePath });
+async function openPinnedReviewLane(t: TestContext) {
+  const fixture = await openRepairFixture({ slug: 'px-2582', state: 'undecided-review', gateCommand: ':',
+    configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
+  t.after(() => fixture.close());
+  const { database, slug, repo, root, worktree } = fixture;
+  const stateHome = path.join(root, 'parallix-home');
   const store = new SqliteMissionStore(database);
-  // The policy reads change identity from git, so the seeded round names the mission branch's real head.
-  const seed = seedMission('review', startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision(head) }, reviewer, implementer, HANDOFF_AT, eligibility));
-  await store.save({ ...seed, repositoryId: repositoryId('repo'), id: missionId(slug), assignee: implementer,
-    brief: { goal: 'Review the fixture repair', why: 'Exercise round progression', scope: 'feature.txt', outOfScope: [] },
-    declaredGates: [':'], successCriteria: ['fixture change recorded'], completedSuccessCriteria: [0],
-    checkpoints: [{ missionId: missionId(slug), name: 'CP-1', nextActionText: 'Independent review',
-      goalCheck: [{ criterion: 'fixture change recorded', evidence: 'feature.txt:1' }],
-      recording: { recordedAt: HANDOFF_AT, recordedRound: 1, missionRevision: 1 } }],
-  }, null);
-  // The review executor uses the production registry in-process. Verdict/resolve
-  // still cross real pinned CLI processes, using the canonical bundle in prebuilt
-  // lanes and a current-source fixture bundle in focused lanes.
   const { entry, loader } = fixturePxEntry;
   const trace = path.join(root, 'trace.jsonl');
   // This in-process executor holds a real persisted workflow generation; child
@@ -458,29 +400,61 @@ test('production CLI autonomous re-review and its decision owners keep authorita
     agent: null, reviewer: 'codex', originalStatus: 'review', previousAssignee: 'custom',
     operatorInvocation: true, invocation: { command: 'review', args: [slug] },
     owner: { pid: process.pid, identity: 'fixture-executor' }, createdAt: HANDOFF_AT, updatedAt: HANDOFF_AT, reason: null });
-  const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_WORKFLOW_OPERATION: 'fixture-review', PARALLIX_WORKFLOW_GENERATION: '1', PARALLIX_HOME: stateHome, PRIMARY_WORKTREE: primaryRepo, PARALLIX_NO_BUBBLEWRAP: '1', TASK_2582_SLUG: slug, TASK_2582_TRACE: trace, TASK_2582_REVIEWED: path.join(root, 'reviewed') };
+  const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_WORKFLOW_OPERATION: 'fixture-review', PARALLIX_WORKFLOW_GENERATION: '1', PARALLIX_HOME: stateHome, PRIMARY_WORKTREE: repo, PARALLIX_NO_BUBBLEWRAP: '1', TASK_2582_SLUG: slug, TASK_2582_TRACE: trace, TASK_2582_REVIEWED: path.join(root, 'reviewed') };
   // Bundled child commands cannot attribute coverage to src/; keep only the covered parent payload.
   delete environment.NODE_V8_COVERAGE;
-  pinChildCli(entry, { nodeArgs: [...pxNodeArgs({ entry, loader }, []).slice(0, -1), ...(loader ? [
-    '--import', path.resolve('test/fixtures/review-repair-agent-preload.ts')] : [])],
-  stateHome, env: environment, configuration: resolveConfiguration(environment) });
-  // This executor is the workflow owner, not an inherited agent CLI. Keep
-  // mission/generation fencing here; the real child CLIs inherit their fence
-  // from the pinned environment and cannot take control of review.
+  const wrapper = pinChildCli(entry, { nodeArgs: pxNodeArgs({ entry, loader }, []).slice(0, -1),
+    stateHome, env: environment, configuration: resolveConfiguration(environment) });
+  return { fixture, store, operations, environment, entry, wrapper, trace, worktree, slug };
+}
+
+test('pinned reviewer verdict records request-changes under the inherited workflow generation (TASK-2582)', async t => {
+  const { fixture, wrapper, environment, worktree, slug } = await openPinnedReviewLane(t);
+  const result = spawnSync(wrapper, ['verdict', 'request-changes', '--slug', slug, '--actor', 'codex',
+    '--expected-version', String(await fixture.version()), '--finding', 'F1', '--summary', 'Repair the fixture deliverable',
+    '--comment', 'Request one fixture fix'], { cwd: worktree, env: environment, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const mission = await fixture.load();
+  assert.equal(mission.status, 'active');
+  const decision = currentReviewRound(mission.review!).decision;
+  assert.ok(decision?.kind === 'changes-requested');
+  assert.deepEqual(decision.findings.map(finding => finding.id), ['F1']);
+  assert.deepEqual((await fixture.laneEvents()).map(e => [e.from_status, e.to_status]), [['review', 'active']]);
+});
+
+test('production CLI autonomous re-review and its decision owners keep authoritative lanes correct', async t => {
+  const { fixture, store, operations, environment, entry, wrapper, trace, worktree, slug } = await openPinnedReviewLane(t);
+  const output: string[] = [];
+  const capture = (line: unknown) => { output.push(String(line)); return null; };
+  const previousLogger = setLogger({ log: capture, error: capture });
+  t.after(() => {
+    setLogger(previousLogger);
+    setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null);
+  });
+  // Fence parent writes to the fixture's Mission and current workflow generation.
   configureMissionWriteAuthorization({ operationId: 'fixture-review', assert: async (mission, read) => {
     const operation = await (read ?? operations.get.bind(operations))('fixture-review');
     assert.ok(operation && operation.missionId === mission, 'workflow owns the requested mission');
     requireWorkflowOwner(operation, 1);
   } });
-  await installReviewRepairAgent({ resolve: async ({ slug: resolvedSlug, version, worktree }) => {
-    fs.writeFileSync(path.join(worktree, 'feature.txt'), 'repaired mission change\n');
-    git(['-C', worktree, 'commit', '-am', 'repair fixture deliverable']);
-    const revision = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).stdout.trim();
+  await installReviewRepairAgent({ requestChanges: async ({ slug, version }) => {
+    const round = currentReviewRound((await fixture.load()).review!);
+    const requested = await recordRequestedChanges(slug, {
+      findings: reviewFindingsFromMessage('## F1: Repair the fixture deliverable'),
+      comment: 'Request one fixture fix', decidedAt: new Date().toISOString(), expectedVersion: version,
+      revision: String(round.reviewerPolicy?.revision ?? round.subject.revision),
+      result: reviewerResultAttribution(round.reviewer, { status: 0 }),
+    }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
+    assert.deepEqual(requested, { outcome: 'recorded' });
+  }, resolve: async ({ slug: resolvedSlug, version, worktree }) => {
+    // A native Mission has no backlog bookkeeping commit to stand in for a fix.
+    fs.appendFileSync(path.join(worktree, 'feature.txt'), 'fixture fix\n');
+    const revision = seedGit(worktree, [['commit', '-qam', 'fix F1'], ['rev-parse', 'HEAD']]);
     const id = missionId(resolvedSlug);
     const checkpoint = await new MissionCheckpointService(store).record({ operationId: 'fixture-repair-proof', missionId: id,
       capabilities: new Set(['checkpoint:record']), expectedVersion: version as MissionVersion,
       checkpoint: { missionId: id, name: 'CP-1', nextActionText: 'Independent review',
-        goalCheck: [{ criterion: 'fixture change recorded', evidence: 'feature.txt:1' }] } });
+        goalCheck: [{ criterion: 'feature ships', evidence: 'feature.txt:1' }] } });
     assert.equal(checkpoint.status, 'completed', checkpoint.error?.message ?? 'fixture checkpoint recorded');
     const resolved = await recordImplementerResolution(resolvedSlug, {
       itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
@@ -501,20 +475,21 @@ test('production CLI autonomous re-review and its decision owners keep authorita
     }, { missionStore: store });
     assert.deepEqual(approved, { outcome: 'recorded' });
   } });
-  const output: string[] = [];
   const code = await run(['review', slug, '--reviewer', 'codex', '--implementer', 'custom'], {
-    baseCwd: repo, environment, log: line => { output.push(String(line)); return null; }, error: line => { output.push(String(line)); return null; },
+    baseCwd: worktree, environment, log: capture, error: capture,
   });
   assert.equal(code, 0, output.join('\n'));
-  assert.equal(git(['-C', repo, 'show', 'HEAD:repair-notes.txt']), 'left uncommitted by the repair agent');
+  assert.equal(fixture.git(worktree, ['show', 'HEAD:feature.txt']), 'approved feature\nfixture fix');
+  assert.equal(fixture.git(worktree, ['show', 'HEAD:repair-notes.txt']), 'left uncommitted by the repair agent');
   const loaded = await store.load(missionId(slug));
   assert.equal(loaded.kind === 'found' && loaded.mission.status, 'review', output.join('\n'));
-  const events = await database.query<LaneEventRow>('SELECT from_status, to_status, trigger FROM board_lane_events WHERE mission_id = ? ORDER BY id', [slug]);
+  const events = await fixture.laneEvents();
   assert.deepEqual(events.map(e => [e.from_status, e.to_status]), [['review', 'active'], ['active', 'review']]);
   const observations = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(observations.map(o => [o.phase, o.status]), [['review', 'review'], ['review-complete', 'active'], ['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'review']]);
-  // The recorded reviewer verdict leaves the lane at review for the human turn.
-  assert.ok(observations.filter(o => o.entry).every(o => o.entry === entry && o.cli.startsWith(path.join(stateHome, 'cli'))));
+  const launches = observations.filter(observation => observation.entry);
+  assert.equal(launches.length, 3);
+  assert.ok(launches.every(observation => observation.entry === entry && observation.cli === wrapper));
   console.log('[task-2582-cli-proof]', JSON.stringify({ entry, observations, events: events.map(event => ({ ...event })) }));
 
 });

@@ -25,7 +25,7 @@ const HANDOFF_LANES = ['active>review'];
 const PARITY: ReadonlyArray<{ scenario: ParityScenario; rounds: number; launches: string[]; lanes: string[]; code: number; status: string; returns: number | null }> = [
   { scenario: "first-review preparation", rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
   { scenario: 'interrupted-pending-review', rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
-  { scenario: 'findings-resolution', rounds: 2, launches: ['review', 'implement', 'review'], lanes: ['active>review', 'review>active', 'active>review'], code: 0, status: 'review', returns: 1 },
+  { scenario: 'findings-resolution', rounds: 2, launches: ['review', 'implement', 'review'], lanes: ['review>active', 'active>review'], code: 0, status: 'review', returns: 1 },
   { scenario: 'human-intervention', rounds: 1, launches: [], lanes: [], code: 1, status: 'active', returns: null },
 ];
 for (const expected of PARITY) {

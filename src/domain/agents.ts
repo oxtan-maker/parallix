@@ -34,6 +34,8 @@ export interface AgentAvailability {
   readonly family: AgentFamily;
   readonly launcherAvailable: boolean;
   readonly block: AgentBlock;
+  /** The effective block came from persisted runtime state. */
+  readonly runtimeBlocked?: true;
   /**
    * Why the launcher is unavailable (`launcher missing`, `launcher
    * probe-failed: exit 1`, …), when the probe reported a cause. Read-only

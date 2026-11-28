@@ -62,3 +62,5 @@ export { validateWebBoardSnapshot, validateWebBoardAnalytics, validateWebMission
 
 export { isCreateMissionBody, validateWebCreateMissionRequest } from './transport-create-mission.js';
 export type { WebCreateMissionRequest, WebCreateMissionValidation } from './transport-create-mission.js';
+
+export const WEB_CODEX_RUNTIME_BLOCK_PATH = '/api/agents/codex/runtime-block/clear';

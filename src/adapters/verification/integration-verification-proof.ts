@@ -10,7 +10,7 @@ import type { GateRunReport, GateRunReportGate, GateRunReportPublisher, GateRunR
 import type { MissionId } from '../../domain/mission.js';
 import { loadAdapterConfig } from '../config/product-config.js';
 import { git } from '../git/git.js';
-import { completedRebaseLineage, completedRebaseLineageForCheckout, ensureRebaseCompletionRecorder } from '../git/rebase-completion-recorder.js';
+import { completedRebaseLineage, ensureRebaseCompletionRecorder } from '../git/rebase-completion-recorder.js';
 import type { CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
 import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
@@ -55,17 +55,12 @@ interface Pending {
 }
 
 const REVISION = /^[a-f0-9]{40,64}$/;
+const RUN_FILE = 'integration-verification-proof.json';
 
 /** The workflow attempt that started the run, when one owns it. */
 function attemptOf(configuration?: ParallixConfiguration): string | null {
   const operation = configuration?.runtime?.workflowOperation;
   return typeof operation === 'string' && operation ? `${operation}:${configuration?.runtime?.workflowGeneration ?? 0}` : null;
-}
-
-function headRevision(root: string, snapshot?: VerificationReadSnapshot): string | null {
-  const head = (snapshot?.git ?? git)(['-C', root, 'rev-parse', 'HEAD']);
-  const revision = head.stdout.trim();
-  return head.status === 0 && REVISION.test(revision) ? revision : null;
 }
 
 function coverageFor(root: string): Coverage | null {
@@ -82,7 +77,7 @@ function coverageFor(root: string): Coverage | null {
 }
 
 function evidencePath(root: string, snapshot?: VerificationReadSnapshot): string | null {
-  const result = (snapshot?.git ?? git)(['-C', root, 'rev-parse', '--git-path', 'integration-verification-proof.json']);
+  const result = (snapshot?.git ?? git)(['-C', root, 'rev-parse', '--git-path', RUN_FILE]);
   return result.status === 0 && result.stdout.trim() ? path.resolve(root, result.stdout.trim()) : null;
 }
 
@@ -144,9 +139,13 @@ function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: 
  */
 function beginIntegrationRun(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration,
   owner: IntegrationRunOwner | null = null): Pending | null {
-  const file = evidencePath(root);
-  const revision = file ? headRevision(root) : null;
-  if (!file || !revision || gates.length === 0) { return null; }
+  if (gates.length === 0) { return null; }
+  const result = git(['-C', root, 'rev-parse', '--git-path', RUN_FILE, 'HEAD']);
+  const output = result.stdout.trim();
+  const separator = output.lastIndexOf('\n');
+  const revision = output.slice(separator + 1);
+  if (result.status !== 0 || separator < 1 || !REVISION.test(revision)) { return null; }
+  const file = path.resolve(root, output.slice(0, separator).trim());
   // Completed rebases can carry this run only when Git records them.
   try { ensureRebaseCompletionRecorder(root, { writeJson }); } catch { /* unusual layouts keep ordinary reruns */ }
   try {
@@ -167,21 +166,26 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
   }
 }
 
+function reusableEvidence(pending: Pending, outcomes: readonly Outcome[], finishedAt: string,
+  configuration?: ParallixConfiguration): Evidence | null {
+  const { identity, coverage, plan } = pending;
+  if (identity === null || coverage === null || plan === null || !successfulOutcomes(pending, outcomes)) { return null; }
+  const current = createActiveVerificationIdentity(coverage.command, pending.root, { configuration });
+  if (!current.ok || current.identity !== identity.identity) { return null; }
+  return { policy: 'integration-verification-v1', scope: current.scope,
+    inputFingerprint: current.inputFingerprint, toolchain: current.toolchain,
+    verifiedCommit: current.commit, coveredCommit: current.commit, verifiedAt: finishedAt,
+    status: 'passed', plan, checks: coverage.checks,
+    outcomes: outcomes.map(({ key, command, exitCode }) => ({ key, command, exitCode })),
+    run: { ...pending.run, finishedAt } };
+}
+
 function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], disposition: 'passed' | 'failed' | 'cancelled',
   configuration?: ParallixConfiguration): boolean {
-  const run: RunMeta = { ...pending.run, finishedAt: new Date().toISOString() };
+  const finishedAt = new Date().toISOString();
   try {
-    const current = pending.identity && pending.coverage
-      ? createActiveVerificationIdentity(pending.coverage.command, pending.root, { configuration }) : null;
-    const reusable = disposition === 'passed' && pending.identity !== null && current !== null && current.ok
-      && current.identity === pending.identity.identity && pending.coverage !== null && pending.plan !== null
-      && successfulOutcomes(pending, outcomes);
-    if (reusable && current && pending.coverage && pending.plan) {
-      const evidence: Evidence = { policy: 'integration-verification-v1', scope: current.scope,
-        inputFingerprint: current.inputFingerprint, toolchain: current.toolchain,
-        verifiedCommit: current.commit, coveredCommit: current.commit, verifiedAt: run.finishedAt!,
-        status: 'passed', plan: pending.plan, checks: pending.coverage.checks,
-        outcomes: outcomes.map(({ key, command, exitCode }) => ({ key, command, exitCode })), run };
+    const evidence = disposition === 'passed' ? reusableEvidence(pending, outcomes, finishedAt, configuration) : null;
+    if (evidence) {
       writeJson(pending.file, evidence, { mode: 0o600 });
       return true;
     }
@@ -189,7 +193,7 @@ function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], di
     // outcomes are what the board reports, and an unsettled record is what it
     // reports as running.
     writeJson(pending.file, { policy: 'integration-verification-v1',
-      status: disposition, run, revision: pending.revision,
+      status: disposition, run: { ...pending.run, finishedAt }, revision: pending.revision,
       gates: pending.gates.map(({ key, command }) => ({ key, command })),
       configured: pending.configured.map(({ key, command }) => ({ key, command })),
       outcomes: [...outcomes] } satisfies RunRecord, { mode: 0o600 });
@@ -282,7 +286,7 @@ function runCurrency(root: string, data: StoredRun, revision: string, gates: rea
     return { current: true, carried: null };
   }
   return { current: false,
-    carried: completedRebaseLineageForCheckout(root, revision, target, snapshot?.git) };
+    carried: completedRebaseLineage(root, inputs.branch, revision, target, snapshot?.git) };
 }
 
 type RecordedIntegrationGateRun = Omit<IntegrationGateRun, 'current' | 'carried'>;
@@ -324,7 +328,7 @@ export function readIntegrationGateResult(root: string): RecordedIntegrationGate
 }
 
 /** Read the run and assess whether its evidence still covers the checkout. */
-export function readIntegrationGateRun(root: string, configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot): IntegrationGateRun | null {
+export function readIntegrationGateRun(root: string, configuration?: ParallixConfiguration, snapshot = new VerificationReadSnapshot()): IntegrationGateRun | null {
   const observed = readRecordedRun(root, snapshot);
   if (!observed) { return null; }
   const { data, run } = observed;

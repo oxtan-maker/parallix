@@ -7,6 +7,7 @@ import './web-board-interaction.cases.js';
 import './web-board-analytics.cases.js';
 import './web-detail-disclosure.cases.js';
 import './web-agent-menu.cases.js';
+import './web-agent-availability.cases.js';
 import './web-checkpoint-interaction.cases.js';
 import './web-board-refresh-coordination.cases.js';
 import './web-board-render.cases.js';

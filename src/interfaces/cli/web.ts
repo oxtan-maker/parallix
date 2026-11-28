@@ -3,7 +3,7 @@
  *
  * The host runs in this process (ADR 0054). The command only binds, prints
  * the actual loopback URL, and shuts the host down on SIGINT/SIGTERM. It
- * never touches the repository, which is why it is a read-only command.
+ * passes the composed board capabilities through to the host.
  */
 
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -25,10 +25,11 @@ export interface WebBoardSource {
   readonly buildProjection: () => Promise<BoardProjection>;
   /**
    * The guarded board command dispatcher the mutation route dispatches
-   * through; absent or `null` when the source has no Mission authority and
-   * the host stays read-only.
+   * through; absent or `null` when the source has no Mission authority.
    */
   readonly commandDispatcher?: BoardCommandDispatcher | null;
+  /** Clears the persisted Codex runtime block in operator state. */
+  readonly clearCodexRuntimeBlock?: () => Promise<void>;
   /** The application's mission terminal capability, read-only part. */
   readonly missionTerminal?: WebMissionTerminal;
   /** Hints that durable state changed, so the host refreshes before its next poll. */
@@ -97,6 +98,7 @@ export async function runWebCommand(args: string[] = [], cli: WebCliOptions = {}
     commandDispatcher: cli.createBoardSource
       ? () => (source === null ? null : source.commandDispatcher ?? null)
       : undefined,
+    clearCodexRuntimeBlock: () => source?.clearCodexRuntimeBlock,
     missionTerminal: cli.createBoardSource
       ? () => source?.missionTerminal ?? null
       : undefined,

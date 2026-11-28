@@ -119,6 +119,8 @@ export { seedGit } from '../fixtures/git-repository.js';
 export async function openRepairFixture(options: {
   slug: string;
   gateCommand?: string;
+  /** Opt out of the configured placeholder when the contract exercises the real integration plan. */
+  configuredVerification?: boolean;
   recordBaseline?: boolean;
   extraGates?: Array<{ key: string; command: string; order: number; retries?: number }>;
   /** `undecided-review`: a review-lane mission whose round awaits a reviewer decision. */
@@ -141,7 +143,7 @@ export async function openRepairFixture(options: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       review: { provider: 'none' },
-      verification: { command: ':' },
+      verification: options.configuredVerification === false ? {} : { command: ':' },
       agents: { models: { custom: 'fixture' } },
       gates: {
         requirePreIntegration: true,
@@ -160,7 +162,8 @@ export async function openRepairFixture(options: {
   agentConfig.steps.review.eligible = ['codex', 'custom'];
   fs.writeFileSync(path.join(repo, 'config', 'agents.json'), JSON.stringify(agentConfig, null, 2));
   fs.writeFileSync(path.join(repo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
-  if (!isDbOwnedPxIdentity(slug)) {
+  const nativeMission = isDbOwnedPxIdentity(slug);
+  if (!nativeMission) {
     fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
       `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ready-for-integration\nassignee: [custom]\nlabels: []\n---\n`);
   }
@@ -168,9 +171,13 @@ export async function openRepairFixture(options: {
     ['init', '-b', 'main'],
     ['config', 'user.name', 'Fixture'],
     ['config', 'user.email', 'fixture@example.com'],
+    ['config', 'maintenance.auto', 'false'],
     ['add', '.'],
     ['commit', '-m', 'fixture'],
     ['worktree', 'add', '-b', `mission/${slug}`, worktree],
+    // Native draft records its base in Git config before opening review.
+    ...(nativeMission && options.state === 'undecided-review'
+      ? [['config', `branch.mission/${slug}.parallixBase`, 'main']] : []),
   ]);
   fs.writeFileSync(path.join(worktree, 'feature.txt'), 'approved feature\n');
   seedGit(worktree, [['add', 'feature.txt'], ['commit', '-m', `${slug}: approved feature`]]);

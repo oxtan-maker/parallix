@@ -1,7 +1,7 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
+import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
 import type { ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
-import type { ReviewOutcomeFacts } from '../application/ports/verification-policy.js';
 import { missionId as toMissionId } from '../domain/mission.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import { createVerificationPolicyReaders,
@@ -11,14 +11,19 @@ import { createVerificationPolicyReaders,
 export type ReviewStartObservationServices = VerificationPolicyReaderServices;
 
 /** The stored review rounds and retained run records an outcome is settled from; an unreadable source throws rather than reads empty. */
-async function readOutcomeFacts(rootDir: string, configuration: ParallixConfiguration,
-  services: ReviewStartObservationServices, slug: string): Promise<ReviewOutcomeFacts> {
-  const loaded = await services.store.load(toMissionId(slug));
-  if (loaded.kind !== 'found') { throw new Error(`mission ${slug} review rounds are unavailable (${loaded.kind})`); }
-  const history = createMissionTerminalCapability(rootDir, configuration).history(slug);
-  if (!history.ok) { throw new Error(`mission ${slug} run history is unavailable`); }
-  return { review: 'review' in loaded.mission ? loaded.mission.review ?? null : null,
-    runs: history.runs.map(run => ({ runId: run.record.runId, startedAt: run.record.startedAt ?? null, endedAt: run.record.endedAt ?? null })) };
+function createOutcomeReader(rootDir: string, slug: string, configuration: ParallixConfiguration, store: ReviewStartObservationServices['store']): ReviewStartPolicyPorts['readOutcomeFacts'] {
+  // Keep the repository binding for this operation. Each read still loads the
+  // current Mission, resolves its worktree for legacy history, and reads the runs.
+  let terminal: MissionTerminalCapability | undefined;
+  return async () => {
+    const loaded = await store.load(toMissionId(slug));
+    if (loaded.kind !== 'found') { throw new Error(`mission ${slug} review rounds are unavailable (${loaded.kind})`); }
+    terminal ??= createMissionTerminalCapability(rootDir, configuration);
+    const history = terminal.history(slug);
+    if (!history.ok) { throw new Error(`mission ${slug} run history is unavailable`); }
+    return { review: 'review' in loaded.mission ? loaded.mission.review ?? null : null,
+      runs: history.runs.map(run => ({ runId: run.record.runId, startedAt: run.record.startedAt ?? null, endedAt: run.record.endedAt ?? null })) };
+  };
 }
 
 function createVerificationActionPolicyPorts(
@@ -38,7 +43,7 @@ function createVerificationActionPolicyPorts(
     identity: readers.identity,
     writer: services.history,
     readHistory: signal => readers.readHistoryFor(slug, signal),
-    readOutcomeFacts: () => readOutcomeFacts(rootDir, configuration, services, slug),
+    readOutcomeFacts: createOutcomeReader(rootDir, slug, configuration, services.store),
   };
 }
 

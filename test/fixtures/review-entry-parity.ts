@@ -9,7 +9,7 @@ import { missionVersion } from '../../src/application/domain-ports.js';
 import { MissionLifecycleService } from '../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../src/application/mission-checkpoint-service.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
-import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
+import { readIntegrationGateResult, readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
 import type { Mission } from '../../src/domain/mission.js';
 import { requestReviewIntervention, reviewFindingId } from '../../src/domain/review.js';
@@ -55,7 +55,7 @@ async function approveThroughDecisionOwner(fixture: RepairFixture, store: Sqlite
 async function openState(scenario: ParityScenario, fixture: RepairFixture, store: SqliteMissionStore, original: Mission): Promise<void> {
   const save = async (mission: Mission) => { await store.save(mission, missionVersion(await fixture.version())); };
   const active = { ...original, status: 'active', rawStatus: 'active' } as Mission;
-  if (scenario === "first-review preparation" || scenario === 'findings-resolution') {
+  if (scenario === "first-review preparation") {
     await save({ ...active, closedAt: null, review: null } as Mission);
   } else if (scenario === 'interrupted-pending-review') {
     await save(active);
@@ -67,10 +67,14 @@ async function openState(scenario: ParityScenario, fixture: RepairFixture, store
 }
 
 export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board', t: TestContext): Promise<ParityOutcome> {
-  const pending = scenario === 'interrupted-pending-review' || scenario === 'human-intervention';
-  const slug = scenario === 'findings-resolution' ? 'px-2817' : 'task-entry-parity';
-  const fixture = await openRepairFixture({ slug, state: pending ? 'undecided-review' : 'approved-integration',
-    verificationPolicy: fixturePolicyBinding(),
+  const findingsResolution = scenario === 'findings-resolution';
+  const pending = findingsResolution || scenario === 'interrupted-pending-review' || scenario === 'human-intervention';
+  const slug = findingsResolution ? 'px-2817' : 'task-entry-parity';
+  // Start the multi-round case at the first pending review. The first-review
+  // scenario separately checks preparation from Active through both entries.
+  const fixture = await openRepairFixture({
+    slug, configuredVerification: !findingsResolution,
+    state: pending ? 'undecided-review' : 'approved-integration', verificationPolicy: fixturePolicyBinding(),
     // POMDP runs the required check for the revision before a candidate may reach integration,
     // so every parity scenario pins a passing gate; the case stays about entry-point parity.
     gateCommand: 'true' });
@@ -138,7 +142,7 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
   const code = await enterReviewVia(entry, fixture, store, messages, invoke);
   const outcome = { code, mission: await fixture.load(), launches, laneEvents: (await fixture.laneEvents()).slice(lanesBefore),
     messages: messages.join('\n'),
-    gateRunStatus: readIntegrationGateRun(fixture.worktree, resolveConfiguration(process.env))?.status ?? null };
+    gateRunStatus: readIntegrationGateResult(fixture.worktree)?.status ?? null };
   if (scenario === 'already-approved') {
     assert.deepEqual(outcome.mission.review!.rounds[0].decision, approvalBefore, 'restart preserves the original judgment and its provenance');
   }

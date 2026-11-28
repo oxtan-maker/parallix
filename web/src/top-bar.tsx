@@ -47,11 +47,13 @@ export function ViewNav({ view, onNavigate, compact = false }: { view: BoardView
   );
 }
 
-export function TopBar({ snapshot, analytics, onNavigate, onCreate }: {
+export function TopBar({ snapshot, analytics, onNavigate, onCreate, onClearCodex, clearingCodex }: {
   snapshot: WebBoardSnapshot;
   analytics: AnalyticsState;
   onNavigate: (view: BoardView) => void;
   onCreate: (opener: HTMLButtonElement) => void;
+  onClearCodex?: () => Promise<void>;
+  clearingCodex?: boolean;
 }) {
   const wip = snapshot.inFlightWip;
   return (
@@ -96,23 +98,24 @@ export function TopBar({ snapshot, analytics, onNavigate, onCreate }: {
         aria-label="Agent availability"
         style={{ display: 'flex', alignItems: 'center', gap: SPACE.xl, flexShrink: 1, minWidth: 0, overflowX: 'auto' }}
       >
-        {snapshot.agentAvailability.map((metric) => (
-          <div
-            key={metric.family}
-            title={metric.reason ?? undefined}
+        {snapshot.agentAvailability.map((metric) => {
+          const clearable = onClearCodex && snapshot.freshness.state === 'fresh' && metric.family === 'codex' && metric.runtimeBlocked;
+          const Pill = clearable ? 'button' : 'div';
+          return <Pill key={metric.family} title={metric.reason ?? undefined}
+            {...(clearable && { type: 'button', disabled: clearingCodex, 'aria-label': 'Codex blocked. Clear runtime block', onClick: () => { void onClearCodex?.(); } })}
             style={{
               display: 'flex', alignItems: 'center', gap: SPACE.sm, padding: `${SPACE.sm}px ${SPACE.md}px`,
-              border: `1px solid ${C.cardEdge}`, borderRadius: RADIUS.pill, background: C.pill,
-              whiteSpace: 'nowrap',
-            }}
-          >
+              border: `1px solid ${C.cardEdge}`, borderRadius: RADIUS.pill, background: C.pill, whiteSpace: 'nowrap',
+              ...(clearable && { cursor: clearingCodex ? 'wait' : 'pointer', fontFamily: 'inherit' }),
+            }}>
             <span aria-hidden="true" style={{ color: metric.available ? C.cyan : C.red, fontSize: 9 }}>●</span>
             <span style={{ color: familyAccent(metric.family), fontWeight: 700, fontSize: TYPE.meta, letterSpacing: TRACK.normal }}>
               {metric.family}
             </span>
             <span style={{ color: C.dim, fontSize: TYPE.meta }}>{sessionsText(metric)}</span>
-          </div>
-        ))}
+            {clearable && <span style={{ color: C.cyan, fontSize: TYPE.meta }}>{clearingCodex ? 'Clearing…' : 'Clear…'}</span>}
+          </Pill>;
+        })}
       </section>
     </header>
   );

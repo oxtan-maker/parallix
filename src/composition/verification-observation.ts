@@ -70,10 +70,9 @@ export function bindVerificationObservation(configuration: ParallixConfiguration
       const { db } = await initOperatorState({ configuration });
       return await createVerificationObservation(new SqliteOperationalHistoryRepository(db), (root, mission) => {
         const head = git(['-C', root, 'rev-parse', 'HEAD']);
-        const branch = git(['-C', root, 'branch', '--show-current']).stdout.trim();
         return { repositoryId: resolveCanonicalRepositoryId(root),
           ...verificationObservationContext(root, configuration.forwardedEnvironment.PARALLIX_VERIFICATION_PROFILE_REPORT),
-          missionId: mission || extractSlugFromBranch(branch, root),
+          missionId: mission || extractSlugFromBranch(git(['-C', root, 'branch', '--show-current']).stdout.trim(), root),
           revision: head.status === 0 ? head.stdout.trim() : null };
       }, undefined, () => {
         const id = authorizedOperationId() ?? configuration.runtime.workflowOperation;

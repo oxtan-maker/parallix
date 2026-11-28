@@ -391,6 +391,11 @@ single-Mission status. Read failures include their underlying cause. A retained
 worktree can outlive cancellation, which deletes its Mission record; status
 cannot reconstruct that lifecycle from a branch or an old task mirror.
 
+After your provider resets your Codex quota, select **Clear…** on the blocked
+Codex indicator in the web **Board** header. Confirm in the browser dialog to
+remove Parallix’s local runtime block and refresh the Board. Choose **Cancel**
+or press Escape to keep the block.
+
 ## Creating a mission (web board)
 
 `px web` has a **Create new mission** button in the top bar. It opens a dialog

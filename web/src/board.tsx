@@ -17,6 +17,7 @@ import { VisibleCommandOutcomes } from './command-outcome.js';
 import { dispatchBoardCommand } from './board-command-controller.js';
 export { restoreActionFocus } from './board-command-controller.js';
 import { CancelConfirmation } from './cancel-confirmation.js';
+import { useCodexClear } from './codex-runtime-block.js';
 import { AttentionRail } from './attention-rail.js';
 import { CreateMissionDialog } from './create-mission-dialog.js';
 import { DoneRail } from './done-rail.js';
@@ -222,6 +223,7 @@ cancelPrompt !== null && (
 
 export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onRefresh: () => Promise<void> }) {
   const { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal } = useBoardModel(snapshot, onRefresh);
+  const { clearingCodex, codexClearError, confirmCodexClear } = useCodexClear(onRefresh);
   // The historical analytics family is read on its own path, off the workflow
   // observation, and renders with its own freshness (TASK-2854.04).
   const analytics = useBoardAnalytics(workflowObservationKey(snapshot.freshness));
@@ -259,8 +261,10 @@ export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onR
         event.preventDefault(); event.stopPropagation();
         publishOutcome(pressed.missionId, 'Action was not sent: the control changed during the press. Select the refreshed action to try again.');
       }}>
+      {codexClearError && <p role="alert" style={{ margin: SPACE.md, color: MODAL.muted }}>{codexClearError}</p>}
       {view === 'flow' ? <FlowPanel snapshot={snapshot} analytics={analytics.state} onReobserve={analytics.reobserve} onNavigate={setView} /> : <>
-      <TopBar snapshot={snapshot} analytics={analytics.state} onNavigate={setView} onCreate={setCreateFrom} />
+      <TopBar snapshot={snapshot} analytics={analytics.state} onNavigate={setView} onCreate={setCreateFrom}
+        onClearCodex={confirmCodexClear} clearingCodex={clearingCodex} />
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <AttentionRail reasonCards={[...intake.flatMap(stage => stage.cards), ...flight.flatMap(stage => stage.cards)]} snapshot={snapshot} selectedId={selectedId} pendingCommands={pendingCommands} onSelect={setSelectedId} onAction={(item, control, agent) => {
           const card = snapshot.stages.flatMap((stage) => stage.cards).find((candidate) => candidate.id === item.missionId);

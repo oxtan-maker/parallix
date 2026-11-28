@@ -196,6 +196,7 @@ function toAgentAvailability(metric: AgentAvailabilityMetric): WebAgentAvailabil
     available: metric.available,
     blockedFor: toWireDuration(metric.blockedForMs, `agentAvailability[${metric.family}]`),
     reason: metric.reason ?? null,
+    ...(metric.runtimeBlocked ? { runtimeBlocked: true as const } : {}),
     ...(metric.runningSessions !== undefined ? { runningSessions: metric.runningSessions } : {}),
   };
 }

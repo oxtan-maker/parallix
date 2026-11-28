@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createMissionApplicationServices } from '../../src/composition/application-services.js';
+import { createMissionAuthority } from '../../src/composition/mission-authority.js';
 import { MissionAuthoringService } from '../../src/application/mission-authoring-service.js';
 import { missionId } from '../../src/domain/mission.js';
 import { currentReviewRound } from '../../src/domain/review.js';
@@ -21,7 +22,7 @@ function write(file: string, body: string): void {
 }
 
 async function recordContract(slug: string, root: string): Promise<void> {
-  const { store } = await services(root);
+  const { store } = await createMissionAuthority(root);
   const id = missionId(slug);
   const loaded = await store.load(id);
   if (loaded.kind !== 'found') { throw new Error(`fake agent could not read ${slug}`); }
@@ -47,10 +48,10 @@ async function recordContract(slug: string, root: string): Promise<void> {
 }
 
 async function recordReviewerApproval(slug: string, reviewer: string, root: string): Promise<void> {
-  const missionServices = await services(root);
+  const { store } = await createMissionAuthority(root);
   let diagnostic = 'approval did not run';
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const loaded = await missionServices.store.load(missionId(slug));
+    const loaded = await store.load(missionId(slug));
     if (loaded.kind !== 'found' || !loaded.mission.review) { throw new Error(`fake agent could not read review for ${slug}`); }
     const round = currentReviewRound(loaded.mission.review);
     const revision = String(round.reviewerPolicy?.revision ?? round.subject.revision);
@@ -60,7 +61,7 @@ async function recordReviewerApproval(slug: string, reviewer: string, root: stri
       expectedVersion: Number(loaded.version),
       revision,
       result: reviewerResultAttribution(reviewer, { status: 0, sessionId: `ses_fake_${reviewer}_${round.number}` }),
-    }, { missionStore: missionServices.store });
+    }, { missionStore: store });
     if (approved.outcome !== 'failed') { return; }
     diagnostic = approved.diagnostic;
     if (approved.kind !== 'stale-write') { break; }

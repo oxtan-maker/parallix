@@ -1,4 +1,5 @@
 import { attachWorkflowOperations } from './workflow-operations.js';
+import { AgentBlockService } from '../application/services/agent-block-service.js';
 
 import { type Command } from '../interfaces/cli/runtime.js';
 
@@ -70,8 +71,7 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
         assets: loadWebAssets(resolveWebAssetRoot(packageDir)),
         // Live board data (TASK-2432): the production board service's progress
         // sink becomes the host's SSE sink, and its BoardProjectionBuilder
-        // becomes the host's injected build port. The command stays read-only:
-        // nothing here dispatches a mutation.
+        // becomes the host's injected build port.
         createBoardSource: async (progress) => {
           const services = await attachWorkflowOperations(rootDir, configuration, await openServices(rootDir, progress), true);
           const capabilities = services.presentationCapabilities;
@@ -91,6 +91,8 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
           const [{ databaseChangeSignal }, { resolveDatabasePath }] = await Promise.all([
             import('../adapters/sqlite/database-change-signal.js'), import('../adapters/sqlite/database-path-resolver.js'),
           ]);
+          const blocklist = services.operatorState.repositories?.agentBlocklist;
+          const blocks = blocklist === undefined ? undefined : new AgentBlockService(blocklist);
           return {
             buildProjection: observation.board,
             changeSignal: databaseChangeSignal(resolveDatabasePath({ configuration })),
@@ -100,6 +102,7 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
             // endpoint adds a route, never a second dispatch path; the controller's
             // progress sink is this host's SSE sink.
             commandDispatcher: capabilities.commandController,
+            clearCodexRuntimeBlock: blocks && (async () => { await blocks.unblock('codex'); }),
             missionTerminal,
             providerExecution: observation.providerExecution,
             close: async () => { await observation.close(); await services.operatorState.close(); },

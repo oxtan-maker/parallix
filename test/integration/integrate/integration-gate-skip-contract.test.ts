@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
+import { devNull } from 'node:os';
 import path from 'node:path';
 import {
   buildIntegrationValidationMarker,
@@ -158,15 +158,11 @@ const TASK_FILE = 'backlog/tasks/task-9001 - Example-task.md';
  * hooks, signing, or auto-gc) so each case spends its CPU budget only on the
  * git operations it asserts on.
  */
-function openGitRepo() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'px-validation-skip-'));
-  const env = {
-    ...process.env,
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
-    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'gc.auto', GIT_CONFIG_VALUE_1: '0',
-    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
-  };
-  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+function gitFixture(root: string) {
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull },
+  }).trim();
   const head = () => git('rev-parse', 'HEAD');
   const commit = (files: Record<string, string>, message: string) => {
     for (const [file, content] of Object.entries(files)) {
@@ -176,10 +172,32 @@ function openGitRepo() {
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', message);
   };
-  git('init', '-q', '-b', 'main');
-  commit({ 'src/a.ts': 'export const a = 1;\n', [TASK_FILE]: 'status: active\n',
-    'package.json': '{\n  "version": "1.0.0"\n}\n' }, 'base');
   return { root, git, head, commit, close: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+let baseRepo: ReturnType<typeof gitFixture>;
+test.before(() => {
+  baseRepo = gitFixture(mkdtemp('px-validation-base-'));
+  baseRepo.git('init', '-q', '-b', 'main');
+  baseRepo.git('config', 'user.name', 'Fixture');
+  baseRepo.git('config', 'user.email', 'fixture@example.invalid');
+  baseRepo.git('config', 'commit.gpgsign', 'false');
+  baseRepo.git('config', 'maintenance.auto', 'false');
+  baseRepo.commit({ 'src/a.ts': 'export const a = 1;\n', [TASK_FILE]: 'status: active\n',
+    'package.json': '{\n  "version": "1.0.0"\n}\n' }, 'base');
+  baseRepo.git('checkout', '-q', '-b', 'mission');
+});
+test.after(() => baseRepo?.close());
+
+function openGitRepo() {
+  const repo = gitFixture(mkdtemp('px-validation-skip-'));
+  try {
+    fs.cpSync(baseRepo.root, repo.root, { recursive: true });
+    return repo;
+  } catch (error) {
+    repo.close();
+    throw error;
+  }
 }
 
 // ── TASK-2867.09: review-step tests evidence at the landing candidate ────
@@ -192,7 +210,6 @@ test('a complete green policy tests receipt survives agent and human approval an
   const diagnostics: string[] = [];
   const previous = setLogger({ log: message => diagnostics.push(String(message)), error: message => diagnostics.push(String(message)) });
   try {
-    repo.git('checkout', '-q', '-b', 'mission');
     let launches = 0;
     const evidence = createIntegrationVerificationEvidencePort();
     const runState: { receipt: IntegrationGateRunRecord | null } = { receipt: null };
@@ -401,7 +418,6 @@ test('a completed rebase recorded by the gate-run writer carries the recorded te
   const previous = setLogger({ log: () => {}, error: () => {} });
   const repo = openGitRepo();
   try {
-    repo.git('checkout', '-q', '-b', 'mission');
     repo.commit({ 'src/a.ts': 'export const a = 2;\n' }, 'fix');
     // The gate-run writer installs the completed-rebase recorder before the green receipt exists.
     await recordGreenTests(repo);
@@ -418,7 +434,6 @@ test('a later edit after the recorded tests refuses naming tests; bookkeeping-on
   const previous = setLogger({ log: () => {}, error: () => {} });
   const repo = openGitRepo();
   try {
-    repo.git('checkout', '-q', '-b', 'mission');
     await recordGreenTests(repo);
     repo.commit({ [TASK_FILE]: 'status: review\n' }, 'backlog bookkeeping');
     assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
