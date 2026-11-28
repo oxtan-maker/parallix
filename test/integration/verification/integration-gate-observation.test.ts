@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { VerificationGateEvidenceReader } from '../../../src/adapters/verification/gate-evidence-reader.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { completeCurrentTestsPass } from '../../../src/application/integrate/tests-action.js';
 import type { TestsActionStartFacts } from '../../../src/application/ports/verification-policy.js';
 import { processIdentity, processLivenessProbe } from '../../../src/adapters/process/process-liveness.js';
 import type { ParallixConfiguration } from '../../../src/application/ports/configuration.js';
@@ -19,6 +20,7 @@ import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
 // The integration gate phase is the authority for its own execution: the board
 // reads the executor's run record, never a workflow phase guess (TASK-2775).
@@ -155,6 +157,65 @@ test('cancelled and interrupted integration attempts cannot inherit a prior pass
     fs.writeFileSync(path.join(checkout, 'changed'), 'new input');
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'stale');
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
+});
+
+test('a stopped final quality gate leaves no reusable receipt and a fresh retry records one (PX-0082.05)', async t => {
+  // workflow-0df3fd9a-5d78-40b0-839f-9572feeb5f37 was terminated after
+  // coverage-merge passed with quality-gate still running.
+  const checkout = mkdtemp('px-quality-stop-');
+  const hold = path.join(checkout, '.git', 'hold-quality');
+  const entered = path.join(checkout, '.git', 'quality-entered');
+  const controller = new AbortController();
+  let pending: ReturnType<typeof runPhaseGates> | undefined;
+  t.after(async () => {
+    controller.abort();
+    try { await pending; }
+    finally { fs.rmSync(checkout, { recursive: true, force: true }); }
+  });
+  const gates = [
+    { key: 'coverage-merge', command: 'printf "merged\\n" >> .git/gate-trace', order: 1 },
+    { key: 'quality-gate', command: 'printf "quality\\n" >> .git/gate-trace; if test -f .git/hold-quality; then touch .git/quality-entered; sleep 30; fi',
+      order: 2, after: ['coverage-merge'] },
+  ];
+  const repo = initCommittedRepository(checkout, {
+    'workflow.config.json': JSON.stringify({ adapters: { gates: { preIntegration: gates } } }),
+  });
+  const revision = repo.git('rev-parse', 'HEAD').trim();
+  const { configuration } = gateBoardObserver(checkout);
+  const run = (signal?: AbortSignal) => runPhaseGates('integration', {
+    slug: GATE_BOARD_MISSION.id, checkoutPath: checkout, configuration, signal,
+    log: () => {}, error: () => {}, verificationEvidence: createIntegrationVerificationEvidencePort(configuration),
+  });
+  const read = () => readIntegrationGateRun(checkout, configuration);
+  assert.equal((await run()).ok, true);
+  const previous = read();
+  assert.ok(completeCurrentTestsPass(previous, revision, gates) && previous.gateRunId);
+
+  fs.writeFileSync(hold, '');
+  pending = run(controller.signal);
+  const deadline = AbortSignal.timeout(1500);
+  while (!fs.existsSync(entered)) { await delay(10, undefined, { signal: deadline }); }
+  const running = read();
+  assert.ok(running?.gateRunId);
+  assert.notEqual(running.gateRunId, previous.gateRunId);
+  assert.deepEqual([running.status, running.revision], ['running', revision]);
+  assert.equal(completeCurrentTestsPass(running, revision, gates), false);
+  controller.abort();
+  assert.equal((await pending).cancelled, true);
+  const stopped = read();
+  assert.deepEqual([stopped?.gateRunId, stopped?.status, stopped?.revision], [running.gateRunId, 'cancelled', revision]);
+  assert.deepEqual(stopped?.outcomes.map(({ key, result }) => [key, result]),
+    [['coverage-merge', 'passed'], ['quality-gate', 'cancelled']]);
+  assert.equal(completeCurrentTestsPass(stopped, revision, gates), false);
+
+  fs.unlinkSync(hold);
+  assert.equal((await run()).ok, true);
+  const retried = read();
+  assert.ok(completeCurrentTestsPass(retried, revision, gates) && retried.gateRunId);
+  assert.notEqual(retried.gateRunId, running.gateRunId);
+  assert.notEqual(retried.gateRunId, previous.gateRunId);
+  assert.deepEqual(fs.readFileSync(path.join(checkout, '.git', 'gate-trace'), 'utf8').trim().split('\n'),
+    ['merged', 'quality', 'merged', 'quality', 'merged', 'quality']);
 });
 
 test('an aggregate integration run persists every failure, blocked and cancelled part distinctly (px-0050.01)', async () => {

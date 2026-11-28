@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
-import { SqliteMigrationRunner, loadDefaultMigrations } from '../../src/adapters/sqlite/migration-runner.js';
+import { clearOperatorStateCache } from '../../src/adapters/sqlite/adapter-factory.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-identity.js';
 import { agentFamily } from '../../src/domain/agents.js';
@@ -20,9 +20,11 @@ import {
   startReview,
 } from '../../src/domain/review.js';
 import { parseReviewPublication } from '../../src/adapters/review/review-publication.js';
-import { run as runCli } from '../../src/composition/create-cli.js';
+import { createReviewVerbCommands } from '../../src/composition/cli-review-verbs.js';
+import { resolveConfiguration } from '../../src/composition/config.js';
 import { fixtureMission } from './mission-builders.js';
 import { seedGit } from './git-repository.js';
+import { copyMigratedSchema, prepareMigratedSchema } from './migrated-database.js';
 import { pxNodeArgs, type PxEntryLoader } from '../lib/px-entry.js';
 
 export type ReviewPublicationRecoveryObservation = {
@@ -50,6 +52,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
   options: { deferHistoricalReview?: boolean } = {}): Promise<ReviewPublicationRecoveryObservation | HistoricalReviewPublicationObservation> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'px-review-publication-'));
   const worktree = path.join(root, 'repo');
+  const base = path.join(root, 'base');
   const operatorHome = path.join(root, 'operator');
   const forgejoHome = path.join(root, 'forgejo');
   const slug = 'task-97782';
@@ -76,7 +79,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       ['config', 'maintenance.auto', 'false'],
       ['add', '.'],
       ['commit', '-qm', 'fixture'],
-      ['worktree', 'add', '-qb', 'main', path.join(root, 'base')],
+      ['worktree', 'add', '-qb', 'main', base],
       ['rev-parse', 'HEAD'],
     ]);
     const pull = { number: 739, html_url: 'http://fixture/manual/repo/pulls/739', user: { login: 'codex' },
@@ -124,8 +127,10 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       fs.writeFileSync(path.join(forgejoHome, 'tokens', actor), `${actor}-token`);
     }
 
-    await database.open({ path: path.join(operatorHome, 'parallix.db') });
-    await new SqliteMigrationRunner(database).applyPending(loadDefaultMigrations());
+    const databasePath = path.join(operatorHome, 'parallix.db');
+    await prepareMigratedSchema();
+    copyMigratedSchema(databasePath);
+    await database.open({ path: databasePath });
     const store = new SqliteMissionStore(database);
     const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [agentFamily('claude')], strategy: 'random' });
     const review = startReview({ change: { kind: 'pull-request', provider: 'forgejo', id: '739', url: pull.html_url,
@@ -134,8 +139,11 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     await store.save(fixtureMission(slug, { repositoryId: resolveCanonicalRepositoryId(worktree), status: 'review', rawStatus: 'review',
       assignee: agentFamily('codex'), labels: missionLabels(['ai_sdlc']), review }), null);
 
-    const env: NodeJS.ProcessEnv = { ...process.env, PARALLIX_HOME: operatorHome, FORGEJO_HOME: forgejoHome,
-      FORGEJO_URL: origin, FORGEJO_REPO: 'manual/repo', PARALLIX_NO_TUI: '1', PARALLIX_NO_BUBBLEWRAP: '1' };
+    const env: NodeJS.ProcessEnv = { ...process.env, PARALLIX_HOME: operatorHome, PRIMARY_WORKTREE: base, FORGEJO_HOME: forgejoHome,
+      FORGEJO_URL: origin, FORGEJO_REPO: 'manual/repo', PARALLIX_NO_TUI: '1', PARALLIX_NO_BUBBLEWRAP: '1',
+      PARALLIX_TERMINAL_STATE_DIR: path.join(root, 'terminal'), PARALLIX_TERMINAL_TRANSCRIPT_DIR: path.join(root, 'transcripts') };
+    delete env.FORGEJO_TOKEN;
+    delete env.FORGEJO_TOKEN_FILE;
     // Native test coverage cannot attribute the prebuilt bundle back to src/.
     // Do not make these intentionally restarted CLI children emit redundant raw
     // V8 payloads into the parent test runner's scratch directory. They can
@@ -150,6 +158,25 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       fs.symlinkSync(realCurl, path.join(curlBin, 'curl'));
       env.PATH = `${curlBin}${path.delimiter}${env.PATH ?? ''}`;
     }
+    // The historical CLI enters review and probes launchers even on a dry run.
+    // Answer those probes without starting a Node launcher for each family.
+    const launcherBin = path.join(root, 'launcher-bin');
+    const launcher = path.join(launcherBin, 'probe-only');
+    const unexpectedLaunch = path.join(root, 'unexpected-launch');
+    fs.mkdirSync(launcherBin);
+    fs.writeFileSync(launcher, `#!/bin/sh
+case "$1" in
+  --help|--version) exit 0 ;;
+  *) printf '%s\\n' "$0" > "$PARALLIX_FIXTURE_UNEXPECTED_LAUNCH"; exit 1 ;;
+esac
+`, { mode: 0o755 });
+    for (const name of ['claude', 'codex', 'opencode', 'pi', 'qwen', 'vibe']) {
+      fs.symlinkSync(launcher, path.join(launcherBin, name));
+    }
+    env.PATH = `${launcherBin}${path.delimiter}${env.PATH ?? ''}`;
+    env.PI_BIN = path.join(launcherBin, 'pi');
+    env.OPENCODE_BIN = path.join(launcherBin, 'opencode');
+    env.PARALLIX_FIXTURE_UNEXPECTED_LAUNCH = unexpectedLaunch;
     const recoveryPath = env.PATH ?? process.env.PATH ?? '';
     const interruptedRequest = path.join(root, 'interrupted-request.json');
     const interruptBin = path.join(root, 'interrupt-bin');
@@ -176,8 +203,8 @@ printf '%s\\n200' "$data"
 `, { mode: 0o755 });
     for (const key of ['PARALLIX_MISSION_SOCKET', 'PARALLIX_MISSION_TERMINAL', 'PARALLIX_OPERATION_CAPTURE',
       'PARALLIX_RESOURCE_BOUNDARY', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_WORKFLOW_OPERATION']) { delete env[key]; }
-    const run = (args: string[]) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, pxNodeArgs(cli, args, { stopPrebuiltCoverage: false }), { cwd: worktree, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const run = (args: string[], childEnv = env) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, pxNodeArgs(cli, args, { stopPrebuiltCoverage: false }), { cwd: worktree, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
       let output = '';
       child.stdout.on('data', chunk => { output += chunk; });
       child.stderr.on('data', chunk => { output += chunk; });
@@ -185,23 +212,27 @@ printf '%s\\n200' "$data"
       child.once('error', error => { clearTimeout(timer); reject(error); });
       child.once('exit', code => { clearTimeout(timer); resolve({ code, output }); });
     });
-    const runInProcess = async (args: string[], commandPath: string) => {
-      const output: string[] = [];
+    // Only recovery needs a new process. Arrange both rounds through the
+    // production verb handlers without rebuilding the outer CLI on each write.
+    const runInProcess = async (command: 'verdict' | 'resolve', args: string[], commandPath: string) => {
       const previousPath = process.env.PATH;
+      const previousCwd = process.cwd();
       process.env.PATH = commandPath;
-      let code: number;
       try {
-        code = await runCli(args, { baseCwd: worktree, environment: { ...env, PATH: commandPath }, operatorInvocation: false,
-          log: line => { output.push(String(line)); return null; },
-          error: line => { output.push(String(line)); return null; } });
+        process.chdir(worktree);
+        const configuration = resolveConfiguration({ ...env, PATH: commandPath });
+        await createReviewVerbCommands(worktree, configuration)[command](args);
+        return { code: 0, output: '' };
+      } catch (error) {
+        return { code: 1, output: String(error) };
       } finally {
+        process.chdir(previousCwd);
         if (previousPath === undefined) { delete process.env.PATH; } else { process.env.PATH = previousPath; }
       }
-      return { code, output: output.join('\n') };
     };
-    const verdict = ['verdict', 'request-changes', '--slug', slug, '--actor', 'claude', '--finding', 'F1',
+    const verdict = ['request-changes', '--slug', slug, '--actor', 'claude', '--finding', 'F1',
       '--summary', 'Repair the controlled fixture', '--comment', 'Changes required.'];
-    const interrupted = await runInProcess(verdict, `${interruptBin}${path.delimiter}${process.env.PATH ?? ''}`);
+    const interrupted = await runInProcess('verdict', verdict, `${interruptBin}${path.delimiter}${process.env.PATH ?? ''}`);
     assert.notEqual(interrupted.code, 0, interrupted.output);
     const [acceptedUrl, acceptedBody] = fs.readFileSync(interruptedRequest, 'utf8').trim().split('\t');
     assert.match(acceptedUrl ?? '', /\/issues\/739\/comments$/);
@@ -211,7 +242,7 @@ printf '%s\\n200' "$data"
     interruptNextComment = false;
     env.PATH = recoveryPath;
     env.PARALLIX_REVIEW_SOURCE_ROUND = '1';
-    const recovered = options.deferHistoricalReview ? null : await run(verdict);
+    const recovered = options.deferHistoricalReview ? null : await run(['verdict', ...verdict]);
     delete env.PARALLIX_REVIEW_SOURCE_ROUND;
     if (recovered) {
       assert.equal(recovered.code, 0, recovered.output);
@@ -248,7 +279,7 @@ case "$url" in
 esac
 printf '%s\\n200' "$data"
 `, { mode: 0o755 });
-    const resolved = await runInProcess(['resolve', '--slug', slug, '--actor', 'codex', '--finding', 'F1',
+    const resolved = await runInProcess('resolve', ['--slug', slug, '--actor', 'codex', '--finding', 'F1',
       '--fixed', 'Controlled repair evidence', '--revision', fixedRevision],
     `${resolvedBin}${path.delimiter}${process.env.PATH ?? ''}`);
     assert.equal(resolved.code, 0, resolved.output);
@@ -264,11 +295,15 @@ printf '%s\\n200' "$data"
     if (loaded.kind !== 'found') { throw new Error('fixture mission disappeared'); }
     const next = beginNextReviewRound(loaded.mission.review!, agentFamily('claude'), agentFamily('codex'), new Date().toISOString(), eligibility);
     await store.save({ ...loaded.mission, status: 'review', rawStatus: 'review', closedAt: null, review: next }, loaded.version);
+    // PR discovery can use the fixture's fallback tokens. The dry-run caller
+    // itself has no token, so it does not wait for a new reviewer verdict.
     const resumed = options.deferHistoricalReview
-      ? await run(['review', slug, '--dry-run']) : null;
+      ? await run(['review', slug, '--dry-run'], { ...env, FORGEJO_USER: 'fixture-dry-run' }) : null;
     if (resumed) {
       assert.equal(resumed.code, 0, resumed.output);
+      assert.match(resumed.output, /Ignoring superseded review publication for round 1; current round is 2/);
       assert.deepEqual([comments.length, reviews.length], [3, 0], 'dry-run resume retires stale recovery without provider mutation');
+      assert.equal(fs.existsSync(unexpectedLaunch), false, 'dry-run resume launches no agent');
     }
     const approvedRequest = path.join(root, 'approved-request.json');
     const approvedBin = path.join(root, 'approved-bin');
@@ -295,8 +330,8 @@ case "$url" in
 esac
 printf '%s\\n200' "$data"
 `, { mode: 0o755 });
-    const approved = await runInProcess(
-      ['verdict', 'approve', '--slug', slug, '--actor', 'claude', '--comment', 'Repair approved.'],
+    const approved = await runInProcess('verdict',
+      ['approve', '--slug', slug, '--actor', 'claude', '--comment', 'Repair approved.'],
       `${approvedBin}${path.delimiter}${recoveryPath}`);
     assert.equal(approved.code, 0, approved.output);
     for (const line of fs.readFileSync(approvedRequest, 'utf8').trim().split('\n')) {
@@ -352,6 +387,7 @@ printf '%s\\n200' "$data"
       : { ...common, exits: [interrupted.code, recovered!.code, resolved.code, approved.code] };
   } finally {
     await database.close();
+    await clearOperatorStateCache();
     if (provider) { await new Promise<void>(resolve => provider!.close(() => resolve())); }
     fs.rmSync(root, { recursive: true, force: true });
     assert.equal(fs.existsSync(root), false, 'disposable CLI state is removed');

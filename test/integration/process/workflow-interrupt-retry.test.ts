@@ -22,14 +22,34 @@ test('direct active Ctrl+C settles held children and ownership before immediate 
   assert.ok(fixture.entered(fixture.slugs[0]), output);
   const original = (await fixture.service.current(fixture.slugs[0]))!;
   assert.ok(original.owner);
+  assert.equal(original.generation, 1);
   child.kill('SIGINT');
   await new Promise(resolve => setTimeout(resolve, 10));
   child.kill('SIGINT');
   const [code] = await exited;
   assert.notEqual(code, 0);
-  assert.equal((await fixture.service.operation(original.id))?.phase, 'stopped');
+  const stopped = await fixture.service.operation(original.id);
+  assert.equal(stopped?.phase, 'stopped');
+  assert.equal(stopped.generation, original.generation + 1);
   assert.equal(await fixture.service.current(fixture.slugs[0]), null);
   assert.match(output, /owned work stopped/);
   assert.equal(await new WorkflowProcessAdapter(bundle.cli, fixture.root, fixture.configuration).alive(original.owner!), false);
-  assert.equal((await fixture.service.admit({ operationId: 'retry', missionId: fixture.slugs[0], kind: 'active:execute', capabilities: new Set(['active:execute']) })).status, 'accepted');
+  const retry = await fixture.service.admit({ operationId: 'retry', missionId: fixture.slugs[0],
+    kind: 'active:execute', missionStatusAtRequest: 'active', capabilities: new Set(['active:execute']) });
+  assert.equal(retry.status, 'accepted');
+  assert.notEqual(retry.operation.id, original.id);
+  fixture.release(fixture.slugs[0]);
+  await until(async () => (await fixture.service.operation(retry.operation.id))?.phase === 'completed', 'retry completion');
+  assert.deepEqual(await fixture.service.operation(original.id), stopped);
+  const lane = await fixture.database.query<{ from_status: string | null; to_status: string }>(
+    'SELECT from_status, to_status FROM board_lane_events WHERE mission_id = ? ORDER BY id', [fixture.slugs[0]],
+  );
+  assert.deepEqual(lane.map(row => [row.from_status, row.to_status]), [['refined', 'active'], ['active', 'review']],
+    'retry must reach review without repeating activation');
+  await until(async () => {
+    const runs = fixture.terminal.history(fixture.slugs[0]);
+    const history = await fixture.terminal.search(fixture.slugs[0], { pattern: 'AGENT-OUTPUT' });
+    return runs.ok && 'hits' in history && history.totalHits === 1
+      && runs.runs.some(run => run.record.runId === history.hits[0].runId && run.record.operationId === retry.operation.id);
+  }, 'one stub agent launch under the retry operation');
 });

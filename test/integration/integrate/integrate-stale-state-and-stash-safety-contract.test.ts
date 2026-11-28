@@ -1,4 +1,6 @@
 import { integrationContext } from '../../fixtures/integration-context.js';
+import { caseRoot } from '../../fixtures/case-root.js';
+import { initCommittedRepository } from '../../fixtures/git-repository.js';
 // Historical regression provenance: TASK-2532, TASK-1410, TASK-2212, TASK-2489.
 // Behavior-owned suite (TASK-2622.09, integration-ci): stale integration state and stash safety over
 // disposable Git topologies — dead rebase and marker-stash repair (task-2532), stash-pop payload collisions
@@ -698,6 +700,39 @@ describe("stash-pop corruption", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('a landed squash and the exact conflicting checkout stash survive manual resolution (wr-stash-restore-after-squash)', t => {
+    const owned = caseRoot('integration-stash-after-squash-');
+    t.after(() => owned.dispose());
+    const task = 'backlog/tasks/task-2859 - Pilot-a-POMDP-verification-policy-against-the-fixed-agent-human-integration-sequence.md';
+    const { root, git } = initCommittedRepository(owned.root, { [task]: 'Reference: original\n' });
+    const file = path.join(root, task);
+    const { stashMainCheckoutIfNeeded, restoreMainCheckoutStash, maybeDropStashAfterCollision } = printIntegrationPreflightModule;
+    const base = git('rev-parse', 'HEAD').trim();
+    fs.writeFileSync(file, 'Reference: operator notes\n');
+    const stash = stashMainCheckoutIfNeeded({ slug: 'task-2859.01', rootDir: root, dirtyEntries: [` M ${task}`] });
+    assert.ok(stash.created && 'objectId' in stash && stash.objectId);
+    assert.equal(git('rev-parse', `${stash.objectId}^1`).trim(), base);
+    fs.writeFileSync(file, 'Reference: artifact contract\n');
+    git('commit', '-am', 'Emit the versioned POMDP policy artifact', '-m', 'Task: task-2859.01');
+    const landed = git('rev-parse', 'HEAD').trim();
+    fs.writeFileSync(path.join(root, 'README.md'), 'Separate operator work\n');
+    git('stash', 'push', '-m', 'separate operator work');
+    const other = git('rev-parse', 'stash@{0}').trim();
+    const restore = restoreMainCheckoutStash(stash);
+    assert.equal(restore.status, 1);
+    assert.equal(git('diff', '--name-only', '--diff-filter=U').trim(), task);
+    assert.equal(git('show', `:3:${task}`), 'Reference: operator notes\n');
+    assert.equal(maybeDropStashAfterCollision(restore, root, { expectedObjectId: stash.objectId, marker: stash.message }), null);
+    assert.deepEqual(git('stash', 'list', '--format=%H').trim().split('\n'), [other, stash.objectId]);
+    fs.writeFileSync(file, 'Reference: artifact contract\nOperator notes\n');
+    git('add', task);
+    assert.equal(git('rev-parse', 'stash@{1}').trim(), stash.objectId);
+    git('stash', 'drop', 'stash@{1}');
+    assert.equal(git('diff', '--name-only', '--diff-filter=U'), '');
+    assert.equal(git('rev-parse', 'HEAD').trim(), landed);
+    assert.equal(git('stash', 'list', '--format=%H').trim(), other);
   });
 
   test('cross-task dirty backlog file is safe to stash and restore', () => {

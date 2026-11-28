@@ -19,6 +19,7 @@ test('accepted workflows survive HTTP host restart, capture sync workers and exc
   assert.ok(firstHostPid && firstHostPid !== process.pid);
   const shell = await fetch(host.origin);
   const token = shell.headers.get('set-cookie')!.split('=')[1].split(';')[0];
+  await shell.text();
   const events = await fetch(`${host.origin}/api/events`);
   const reader = events.body!.getReader(); t.after(() => reader.cancel().catch(() => {}));
   const started = performance.now();
@@ -41,7 +42,10 @@ test('accepted workflows survive HTTP host restart, capture sync workers and exc
   const card = snapshot.stages.flatMap((stage: { cards: Array<{ id: string; status: string; activity: { work: { summary: string } } }> }) => stage.cards).find((next: { id: string }) => next.id === fixture.slugs[0]);
   assert.equal(card.status, 'active'); assert.match(card.activity.work.summary, /preparing/);
   await reader.cancel();
-  const owner = (await fixture.service.operation(operationId))!.owner;
+  const executing = await fixture.service.operation(operationId);
+  assert.equal(executing?.phase, 'executing');
+  assert.equal(executing.generation, 1);
+  const owner = executing.owner;
   assert.ok(owner);
   assert.notEqual(owner.pid, firstHostPid);
   const beforeHistory = fixture.terminal.history(fixture.slugs[0]);
@@ -51,6 +55,16 @@ test('accepted workflows survive HTTP host restart, capture sync workers and exc
   assert.equal(status.operation.id, operationId);
   assert.equal(status.operation.phase, 'executing');
   assert.deepEqual(status.operation.owner, owner);
+  assert.equal(status.operation.generation, executing.generation);
+  const retry = { missionId: fixture.slugs[0], kind: 'active:execute' as const, missionStatusAtRequest: 'refined',
+    capabilities: new Set(['active:execute' as const]) };
+  const replay = await fixture.service.admit({ ...retry, operationId: 'replay', requestKey: 'delivery-one' });
+  assert.equal(replay.status, 'accepted');
+  assert.deepEqual(replay.operation, executing);
+  const competing = await fixture.service.admit({ ...retry, operationId: 'competing', requestKey: 'delivery-two' });
+  assert.equal(competing.status, 'failed');
+  assert.equal(competing.error?.kind, 'conflict');
+  assert.deepEqual(await fixture.database.query('SELECT * FROM board_lane_events WHERE mission_id = ?', [fixture.slugs[0]]), lane);
   const afterHistory = fixture.terminal.history(fixture.slugs[0]);
   assert.ok(beforeHistory.ok && afterHistory.ok);
   assert.equal(afterHistory.runs.filter(run => run.record.captureKind === 'coordinator').length, 1, 'recovery must not duplicate the workflow owner');

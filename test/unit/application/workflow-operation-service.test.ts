@@ -76,10 +76,10 @@ function fixture(draftInput = false, wait?: { now(): number; timeoutMs: number }
   const publications: string[] = [];
   const publish = activity.publish;
   activity.publish = async (event, source) => { publications.push(event.summary); await publish(event, source); };
-  const service = new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
+  const openService = () => new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
     repositoryId('parallix'), preparation.select ?? (async () => 'codex'), async () => {}, preparation.draft ?? (draftInput ? async () => ({ title: 'Backlog source', labels: [], status: 'backlog' }) : undefined), undefined, wait, preparation.eligible ?? (async () => true), preparation.revision,
     preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })));
-  return { service, store, operations, activity, missions, events, laneEvents, launches, publications, processes, isWriting: () => writing, setLaunchFailure: (value: boolean) => { failLaunch = value; }, setEffectsSettled: (value: boolean) => { effectsSettled = value; }, setLive: (value: boolean | null) => { live = value; }, setStopped: (value: boolean) => { stopped = value; } };
+  return { service: openService(), openService, store, operations, activity, missions, events, laneEvents, launches, publications, processes, isWriting: () => writing, setLaunchFailure: (value: boolean) => { failLaunch = value; }, setEffectsSettled: (value: boolean) => { effectsSettled = value; }, setLive: (value: boolean | null) => { live = value; }, setStopped: (value: boolean) => { stopped = value; } };
 }
 function request(id = 'request-one', mission = 'task-one'): BoardCommandRequest {
   return { operationId: id, requestKey: id, kind: 'active:execute', missionId: mission, missionStatusAtRequest: 'refined', capabilities: new Set(['active:execute']) };
@@ -97,7 +97,7 @@ test('direct rebase admission owns a durable generation without changing the mis
   assert.deepEqual(f.launches, ['rebase-one']);
 });
 
-test('review disconnect preserves detached completion and explicit stop excludes replacement (TASK-2826)', async () => {
+test('review disconnect preserves detached completion across service restart and explicit stop excludes replacement (wr-detached-review-client-fences-verdict, TASK-2826)', async () => {
   const f = fixture();
   f.missions.set('task-one', fixtureMission('task-one', { status: 'review' }));
   const cancellation = { requested: false, stopOwnedWorkflow: false };
@@ -108,6 +108,7 @@ test('review disconnect preserves detached completion and explicit stop excludes
   let running: Promise<void> | undefined;
   let verdict = false;
   f.processes.launch = async id => {
+    f.launches.push(id);
     running = f.service.run(id, async () => {
       cancellation.requested = true;
       await held;
@@ -119,8 +120,16 @@ test('review disconnect preserves detached completion and explicit stop excludes
   };
   try {
     assert.match((await f.service.dispatch(review)).error!.message, /continues independently/);
-    assert.equal((await f.service.operation('request-one'))?.phase, 'executing');
-    assert.equal((await f.service.admit({ ...review, operationId: 'competitor', requestKey: 'competitor', cancellation: undefined })).status, 'failed');
+    const executing = await f.service.operation('request-one');
+    assert.equal(executing?.phase, 'executing');
+    assert.equal(executing.generation, 1);
+    const restarted = f.openService();
+    await restarted.recover();
+    const replay = await restarted.admit({ ...review, operationId: 'duplicate', cancellation: undefined });
+    assert.equal(replay.status, 'accepted');
+    assert.deepEqual(replay.operation, executing);
+    assert.equal((await restarted.admit({ ...review, operationId: 'competitor', requestKey: 'competitor', cancellation: undefined })).status, 'failed');
+    assert.deepEqual(f.launches, ['request-one'], 'recovery and replay cannot relaunch the held owner');
   } finally { release(); await running; }
   assert.equal(verdict, true);
   assert.equal((await f.service.operation('request-one'))?.phase, 'completed');
@@ -426,27 +435,40 @@ test('active admission places an operator-sent fixing round at human-review (PX-
     'the human who sent the round back owns the stage of its return');
 });
 
-test('browser review resumes through the same operator continuation as px review when sensible (TASK-2839)', async () => {
+test('browser review resumes a retained intervention through the same operator continuation as px review (wr-orphaned-browser-resume, TASK-2839)', async () => {
   const executed: BoardCommandRequest[] = [];
   const admitted: unknown[] = [];
   for (const shape of ['cli', 'browser'] as const) {
     const f = fixture();
-    const review = requestReviewIntervention(pendingReview('task-one'), {
+    const pending = pendingReview('task-one');
+    f.missions.set('task-one', fixtureMission('task-one', { status: 'review', review: pending }));
+    const first = { ...request(), kind: 'review:submit' as const, missionStatusAtRequest: 'review',
+      capabilities: new Set(['review:submit' as const]) };
+    assert.equal((await f.service.admit(first)).status, 'accepted');
+    const review = requestReviewIntervention(pending, {
       requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'MAX_ATTEMPTS',
     });
-    f.missions.set('task-one', fixtureMission('task-one', { status: 'review', review }));
+    await f.service.run(first.operationId, async () => {
+      await f.store.save(fixtureMission('task-one', { status: 'review', review }), missionVersion(1));
+      assert.equal((await f.service.stop('task-one')).status, 'completed');
+      return completed({});
+    });
     // `px review task-one` from a direct operator, exactly as the owned CLI admits it.
     const cli: BoardCommandRequest = { operationId: shape, requestKey: shape, missionId: 'task-one', kind: 'review:submit',
       capabilities: new Set(['review:submit']), operatorInvocation: true, invocation: { command: 'review', args: ['task-one'] } };
     const browser: BoardCommandRequest = { operationId: shape, requestKey: shape, missionId: 'task-one', kind: 'review:submit',
       missionStatusAtRequest: 'review', capabilities: new Set(['review:submit']) };
-    const result = await f.service.admit(shape === 'cli' ? cli : browser);
+    const stopped = await f.service.operation(first.operationId);
+    assert.equal(stopped?.phase, 'stopped');
+    assert.equal(stopped.generation, 2);
+    const restarted = f.openService();
+    const result = await restarted.admit(shape === 'cli' ? cli : browser);
     assert.equal(result.status, 'accepted', `${shape}: ${JSON.stringify(result)}`);
-    const operation = await f.service.operation(shape);
+    const operation = await restarted.operation(shape);
     admitted.push({ command: operation?.command, operatorInvocation: operation?.operatorInvocation,
       permit: operation?.reviewOperatorResume?.recovery.action,
       invocation: { ...operation?.invocation } });
-    await f.service.run(shape, async run => {
+    await restarted.run(shape, async run => {
       executed.push(run);
       const ownedResume = bindReviewOperatorResume(f.store, true, {}, async () => ({
         workflow: { id: shape, phase: 'executing', reason: null },
@@ -455,6 +477,7 @@ test('browser review resumes through the same operator continuation as px review
       assert.equal((await ownedResume!.assess('task-one')).outcome, 'permitted', `${shape} recovery survives its own claimed workflow`);
       return completed({});
     });
+    assert.deepEqual(await restarted.operation(first.operationId), stopped);
   }
   assert.deepEqual(admitted[1], admitted[0]);
   assert.deepEqual(admitted[0], { command: 'review:submit', operatorInvocation: true, permit: 'acknowledge-and-resume',
