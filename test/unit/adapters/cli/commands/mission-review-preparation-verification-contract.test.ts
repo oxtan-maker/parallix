@@ -167,6 +167,23 @@ test("performReviewPreparation fails when forgejoUser is missing", async (t) => 
   cleanup();
 });
 
+test('review preparation skips the absent repository verifier and still runs declared gates (PX-0081)', async t => {
+  t.after(cleanup);
+  setupMocks();
+  const log: string[] = [];
+  const run = mock.method(git, 'runToExit', async (..._args: Parameters<typeof git.runToExit>) =>
+    ({ signal: null, stdout: '', stderr: '', status: 0 }));
+  const result = await performReviewPreparation(TEST_SLUG, {
+    executionContext: missionExecutionContext({ missionId: TEST_SLUG, missionWorktree: WORKTREE }),
+    rebaseFn: mockRebase,
+    missionServicesFn: recordedMissionServices(),
+    log: line => log.push(line),
+  });
+  assert.equal(result.ok, true, result.error ?? 'review preparation must succeed without a repository verifier');
+  assert.ok(log.some(line => line.includes('No repository verification gate configured')));
+  assert.ok(run.mock.calls.some(({ arguments: [, args] }) => args?.includes('true')));
+});
+
 test("performReviewPreparation fails when final verification gate fails", async (t) => {
   setupMocks();
   // Configure a gate so it actually runs; the default is no validation.

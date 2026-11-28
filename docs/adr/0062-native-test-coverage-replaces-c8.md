@@ -93,7 +93,9 @@ line-attribution findings on a four-file fixture.
 - Coverage retains the ordinary bounded parallel integration scheduling.
   Instrumentation alone does not justify serializing the whole population;
   any special isolation requires evidence of contention in the affected
-  contracts. Suite selection, per-case deadlines and CPU limits are unchanged.
+  contracts. The local covered early lane defaults to one worker after
+  concurrent Git-heavy cases exceeded their CPU limits. Suite selection,
+  per-case deadlines and CPU limits are unchanged.
 - No c8 machinery is retained. The one gap, attributing bundled-subprocess
   execution to sources, is not closed correctly by c8: it credits unexecuted
   code. Keeping c8 would preserve inflated numbers, not a coverage guarantee.

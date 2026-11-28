@@ -284,16 +284,20 @@ export function buildTestRunPlan(options: TestRunPlanOptions): TestRunPlan {
   const moduleMockArgs = ['--experimental-test-module-mocks'];
   // Integration files spawn real children; task-2318/2327/2212 showed that
   // unrestricted concurrency can starve their startup past internal deadlines.
-  const INTEGRATION_TEST_CONCURRENCY = 4;
+  const githubTimingSuspended = onGitHubActions();
+  // The covered early lane enforces workstation CPU caps on Git-heavy cases.
+  // Run one file at a time there to limit contention between covered workers.
+  const coveredEarlyCi = options.coverage && explicitCi && !explicitCiAll
+    && requestedPaths.length === 0 && !githubTimingSuspended;
+  const defaultIntegrationConcurrency = coveredEarlyCi ? 1 : 4;
   // Profiling may opt into a bounded worker-count matrix without changing the
-  // repository default. Invalid values deliberately retain the defended four
-  // workers rather than weakening the suite with an unbounded setting.
+  // repository defaults. Invalid values retain the lane's bounded default.
   const requestedIntegrationConcurrency = Number(process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY);
   const integrationTestConcurrency = Number.isInteger(requestedIntegrationConcurrency)
     && requestedIntegrationConcurrency >= 1
     && requestedIntegrationConcurrency <= 8
     ? requestedIntegrationConcurrency
-    : INTEGRATION_TEST_CONCURRENCY;
+    : defaultIntegrationConcurrency;
   // Unit-test timing is per test, so avoid worker contention turning hermetic
   // tests into false budget failures on a shared developer machine.
   const UNIT_TEST_CONCURRENCY = 4;
@@ -305,7 +309,6 @@ export function buildTestRunPlan(options: TestRunPlanOptions): TestRunPlan {
   // Cost is sampled in the isolated worker; elapsed time remains a separate
   // liveness contract. GitHub-hosted runners retain their suspended local
   // budget policy.
-  const githubTimingSuspended = onGitHubActions();
   if (process.env.PARALLIX_UNIT_TEST_BUDGET_MS !== undefined) {
     throw new Error('PARALLIX_UNIT_TEST_BUDGET_MS was a wall-time override; use PARALLIX_UNIT_TEST_CPU_BUDGET_MS for CPU time');
   }

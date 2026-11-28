@@ -170,7 +170,7 @@ function gitFixture(root: string) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), content);
     }
-    seedGit(root, [['add', '-A'], ['commit', '-q', '--no-verify', '-m', message]], env);
+    return seedGit(root, [['add', '-A'], ['commit', '-q', '--no-verify', '-m', message], ['rev-parse', 'HEAD']], env);
   };
   return { root, git, head, commit, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
@@ -212,6 +212,11 @@ test('a complete green policy tests receipt survives agent and human approval an
   try {
     let launches = 0;
     const evidence = createIntegrationVerificationEvidencePort();
+    // The fixture keeps this exact tree throughout tests and approval. The
+    // production receipt writer still captures its own verification inputs,
+    // and landing reads the changed checkout after the hook below.
+    const candidate = captureFinalIntegrationTree(repo.root);
+    assert.ok(candidate.ok);
     const runState: { receipt: IntegrationGateRunRecord | null } = { receipt: null };
     const readRun = () => runState.receipt;
     const ports = stubIntegrateWorkflowPorts({
@@ -219,7 +224,7 @@ test('a complete green policy tests receipt survives agent and human approval an
       git: { getCurrentBranch: () => 'mission' },
       gates: {
         resolveIntegrationVerificationWorktree: () => repo.root,
-        captureFinalIntegrationTree: root => captureFinalIntegrationTree(root),
+        captureFinalIntegrationTree: () => candidate,
         loadPhaseGates: () => REBOUND_GATES, loadRequirePreIntegration: () => true,
         runPhaseGates: async () => {
           launches++;
@@ -261,7 +266,8 @@ test('a complete green policy tests receipt survives agent and human approval an
     const originalRunId = runState.receipt?.gateRunId;
     assert.ok(originalRunId);
     assert.equal(outcome.evidence.gateRunId, originalRunId);
-    const validated = repo.head();
+    const validated = outcome.evidence.revision;
+    assert.equal(validated, candidate.commit, 'the receipt names the tested commit');
     assert.equal(launches, 1, 'the policy tests action launches one complete local gate batch');
 
     // The existing agent-review aggregate and human shortcut owner consume the
@@ -288,7 +294,7 @@ test('a complete green policy tests receipt survives agent and human approval an
       productConfig: { resolveReviewActionLimit: () => 40 },
       gates: {
         resolveIntegrationVerificationWorktree: () => repo.root,
-        captureFinalIntegrationTree: root => captureFinalIntegrationTree(root),
+        captureFinalIntegrationTree: () => candidate,
         loadPhaseGates: () => REBOUND_GATES,
         readGateRun: readRun,
       },
@@ -305,10 +311,9 @@ test('a complete green policy tests receipt survives agent and human approval an
     assert.equal((await approvalStore.load(approvalMission.id)).mission.status, 'integration');
     assert.equal(runState.receipt?.gateRunId, originalRunId, 'approval preserves the original gate receipt');
 
-    repo.commit({ 'package.json': '{\n  "version": "1.0.1"\n}\n' },
+    const finalized = repo.commit({ 'package.json': '{\n  "version": "1.0.1"\n}\n' },
       bookkeepingCommitMessage('chore(task-2867.09): integrate pre-commit hook', 'pre-commit-hook'));
 
-    const finalized = repo.head();
     assert.notEqual(finalized, validated, 'the verified hook moved the candidate');
     const landingState: { receipt: ReturnType<typeof readIntegrationGateRun> } = { receipt: null };
     const landingPorts = stubIntegrateWorkflowPorts({

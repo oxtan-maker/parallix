@@ -9,8 +9,7 @@ import { missionVersion } from '../../src/application/domain-ports.js';
 import { MissionLifecycleService } from '../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../src/application/mission-checkpoint-service.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
-import { readIntegrationGateResult, readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
-import { resolveConfiguration } from '../../src/composition/config.js';
+import { readIntegrationGateResult } from '../../src/adapters/verification/integration-verification-proof.js';
 import type { Mission } from '../../src/domain/mission.js';
 import { requestReviewIntervention, reviewFindingId } from '../../src/domain/review.js';
 import { HUMAN_REVIEW_WITHDRAWAL_EVENT, REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
@@ -171,6 +170,7 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
   const artifact = fs.readFileSync(path.resolve('config/verification-policy/time-policy.json'), 'utf8');
   const gate = `mkdir -p .workflow; touch .workflow/tests-started; i=0; while test ! -f .workflow/agent-started; do i=$((i+1)); test "$i" -lt 500 || exit 9; sleep 0.01; done; ${dualFailure ? 'test -f fix.txt' : 'touch .workflow/tests-passed'}`;
   const fixture = await openRepairFixture({ slug: 'task-concurrent-policy', state: 'undecided-review', gateCommand: gate,
+    configuredVerification: false,
     verificationPolicy: { artifact: 'config/time-policy.json', content: artifact } });
   if (dualFailure) {
     const configPath = path.join(fixture.worktree, 'workflow.config.json');
@@ -258,7 +258,7 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
     assert.equal(reviewerLaunches, 1, `restart launches no duplicate reviewer\n${messages.slice(-16).join('\n')}`);
   }
   const outcome = { code, mission: await fixture.load(), launches, laneEvents: (await fixture.laneEvents()).slice(lanesBefore),
-    messages: messages.join('\n'), gateRunStatus: readIntegrationGateRun(fixture.worktree, resolveConfiguration(process.env))?.status ?? null,
+    messages: messages.join('\n'), gateRunStatus: readIntegrationGateResult(fixture.worktree)?.status ?? null,
     startsBeforeVerdict, withdrawals: withdrawalRows.length, jointRepairPrompt };
   t.diagnostic(`concurrent policy: code=${code} starts=${startsBeforeVerdict.join(',')} gate=${outcome.gateRunStatus} withdrawals=${outcome.withdrawals} launches=${launches.join(',')}`);
   if (!dualFailure) {

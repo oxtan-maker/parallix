@@ -21,7 +21,7 @@ import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
 import { reconciledHumanFeedback, runPolicyTestsAction } from './policy-action.js';
 import { DEFAULT_REBOUNDS_PER_ROUND, operatorOverridesRound, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
-import { entryHasHumanEscalation, routeVerificationAction, type Start } from './entry-route.js';
+import { entryHasHumanEscalation, recoverApprovalAfterPreparation, routeVerificationAction, type Start } from './entry-route.js';
 import { abortConcurrentPolicyRound, settleConcurrentPolicyRound, type ConcurrentAgentVerdict } from './concurrent-policy-round.js';
 import { effectiveReviewActionLimit, isReviewActionLimitReached, loadReviewActionCount, reserveOperatorFreshRound } from './action-limit.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../ports/review-action-history.js';
@@ -358,6 +358,7 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
     ...(request.effectiveActionLimit === undefined ? {} : { effectiveActionLimit: request.effectiveActionLimit }),
     ...continuation,
     operatorInvocation: request.operatorInvocation ?? false,
+    ...(request.operatorInvocation ? { recoverApprovalAfterPreparation: () => recoverApprovalAfterPreparation(request, start, state, ports, out) } : {}),
     ...loopSettings(request),
     initialRound: state.round,
     escalateToHumanReview: async reason => {

@@ -578,6 +578,29 @@ test('ordinary and covered plans select the same population (TASK-2638)', () => 
   }
 });
 
+test('the local covered early lane serializes workers and honors an explicit override (PX-0081)', () => {
+  const previous = process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+  const tierFiles = selectTierFiles(REPO_ROOT);
+  try {
+    delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+    const plan = (coverage: boolean, hosted = false) => withGitHubActions(hosted, () => buildTestRunPlan({
+      executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage, tierFiles,
+      probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+    }));
+    const ordinary = plan(false);
+    const covered = plan(true);
+    assert.ok(ordinary.nodeArgs.includes('--test-concurrency=4'));
+    assert.ok(covered.nodeArgs.includes('--test-concurrency=1'));
+    assert.ok(plan(true, true).nodeArgs.includes('--test-concurrency=4'));
+    assert.deepEqual(covered.testFiles, ordinary.testFiles);
+    process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = '2';
+    assert.ok(plan(true).nodeArgs.includes('--test-concurrency=2'));
+  } finally {
+    if (previous === undefined) delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+    else process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = previous;
+  }
+});
+
 test('shared-process assignments follow the suite path, never its directory or basename (TASK-2638)', () => {
   const checkout = syntheticCheckout();
   try {

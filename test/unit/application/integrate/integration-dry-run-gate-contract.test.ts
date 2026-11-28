@@ -295,7 +295,7 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
   previous?: GateRunRecord | null; claim?: boolean; holder?: string; stillSelected?: (_revision: string) => Promise<boolean>; rebase?: () => void; refuseRepair?: string;
   redUnreadable?: boolean; results?: IntegrationGateRunResult[]; validationWriteFails?: boolean; configured?: typeof gates;
   beforeRepair?: () => Promise<void>; preparedRevision?: string; jointRepair?: (_revision: string) => Promise<boolean>;
-  repairRevision?: string; approvedHead?: string } = {}) {
+  repairRevision?: string; approvedHead?: string; rebasedHead?: string } = {}) {
   const slug = 'px-tests-action';
   const calls: string[] = [];
   let mission = fixtureMission(slug, { repositoryId: repositoryId('test-repo'), status: options.status ?? 'review',
@@ -346,7 +346,9 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
   const executor = createTestsActionExecutor(ports, {
     buildIntegrationContext: async (contextSlug, contextOptions) => integrationContext({ slug: contextSlug,
       executionContext: contextOptions.executionContext, reviewState: { implementer: 'codex' } }),
-    runIntegrationRebase: async (_slug, target) => { calls.push('rebase'); received.rebase = target; options.rebase?.(); },
+    runIntegrationRebase: async (_slug, target) => {
+      calls.push('rebase'); received.rebase = target; options.rebase?.(); head = options.rebasedHead ?? head;
+    },
     runRequiredLocalGates: request => createIntegrationGateStep(ports).runRequiredLocalGates(request),
   });
   const executionContext = missionExecutionContext({ missionId: slug, missionWorktree: '/fixture/mission' });
@@ -381,6 +383,19 @@ test('review and integration name the stale approval before missing gate evidenc
   assert.match(outcome.detail, /Run px review px-tests-action; it stands down the stale approval and starts the fresh round automatically/);
   await assert.rejects(quiet(async () => requireCurrentIntegrationTests(fixture.ports, 'px-tests-action', '/fixture', review)), /Run px review px-tests-action/);
   assert.deepEqual(fixture.calls, ['release'], 'neither command runs a gate or enters repair');
+});
+
+test('tests preparation reports newly stale approval before selecting or running gates on the moved candidate (PX-0081)', async () => {
+  const review = approvedReview('px-tests-action');
+  const rebasedHead = 'e'.repeat(40);
+  const fixture = await testsAction({ status: 'integration', review, approvedHead: HEAD, rebasedHead,
+    stillSelected: async () => assert.fail('coverage must be checked before policy can continue on the prepared revision') });
+  const outcome = await fixture.run();
+  assert.equal(outcome.kind, 'human-handoff');
+  assert.equal(outcome.kind === 'human-handoff' && outcome.reason, 'stale-approval');
+  assert.match(outcome.kind === 'human-handoff' ? outcome.detail : '', new RegExp(rebasedHead));
+  assert.deepEqual(fixture.calls, ['rebase', 'release']);
+  assert.equal(fixture.mission().review, review);
 });
 
 for (const [lane, review] of [['review', pendingReview('px-tests-action')], ['active', null]] as const) {
@@ -479,11 +494,13 @@ test('a cancelled tests action records its verdict and returns control without r
 });
 
 test('a restarted tests action reuses the settled exact-head run instead of writing it twice (TASK-2859.14)', async () => {
-  const fixture = await testsAction({ previous: passedRun('run-1') });
+  const review = approvedReview('px-tests-action');
+  const fixture = await testsAction({ status: 'integration', review, approvedHead: HEAD, previous: passedRun('run-1') });
   const outcome = await fixture.run();
   assert.deepEqual(fixture.calls, ['rebase', 'release'], 'no second gate run or record');
   assert.equal(outcome.kind === 'completed' && outcome.recorded, true);
   assert.equal(outcome.kind === 'completed' && outcome.evidence?.gateRunId, 'run-1');
+  assert.equal(fixture.mission().review, review);
 });
 
 test('a policy selection runs the tests action after an agent approval moved the lane, never landing (TASK-2859.14, PX-0074.01)', async () => {

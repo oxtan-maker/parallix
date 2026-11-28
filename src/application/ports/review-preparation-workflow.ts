@@ -198,6 +198,7 @@ export interface ReviewPreparationVerificationGateOptions {
 
 export interface ReviewPreparationVerificationPort {
   resolveEffectiveArea(_area: string | undefined, _rootDir: string, _missionDir: string | null): string;
+  hasConfiguredCommand?(_rootDir: string): boolean;
   formatVerificationCommand(_area: string, _rootDir: string): string;
   createVerificationProofIdentity(_command: string, _rootDir: string): ProofResult;
   readReusableVerificationProof(_command: string, _rootDir: string): ProofResult;

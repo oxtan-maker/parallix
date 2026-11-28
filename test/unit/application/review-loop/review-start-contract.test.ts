@@ -6,6 +6,7 @@ import { runReviewLoop } from '../../../../src/application/review-loop/review-lo
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { missionId } from '../../../../src/domain/mission.js';
+import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 
 const slug = 'review-start-contract';
 
@@ -547,6 +548,40 @@ test('autonomous entry preserves an effective approval instead of resuming retai
   assert.match(fake.errors.join('\n'), new RegExp(`Retained verification for ${slug} is waiting for a direct operator review`));
   assert.equal(store.mission().review, review);
 });
+
+for (const scenario of ['equivalent rebase', 'bookkeeping', 'unknown coverage', 'human-only blocker', 'background stale approval'] as const) {
+  test(`review entry preserves approval with ${scenario} (PX-0081)`, async () => {
+    const base = approvedReview(slug);
+    const [round] = base.rounds;
+    assert.equal(round.decision?.kind, 'approved');
+    const review = { ...base, rounds: [{ ...round, decision: { ...round.decision, revision: round.subject.revision } }] } as typeof base;
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'integration', review, assignee: round.implementer,
+      ...(scenario === 'human-only blocker' ? { checkpoints: [{ missionId: missionId(slug), name: 'CP-6', goalCheck: [],
+        nextActionText: 'operator decision', repair: { incidentId: 'incident', command: 'npm test', attempt: 1,
+          authorizedGates: [], authorizedCriteria: [], evidenceRecorded: false, verified: false,
+          blocker: { command: 'npm test', diagnostic: 'locked contract requires a correction',
+            authorityReason: 'operator must resolve the locked contract', proposedCorrection: 'correct the check' } } }] } : {}),
+    }));
+    const samePatch = scenario === 'equivalent rebase';
+    const identity = { branchHead: () => 'moved-head', onlyBookkeepingSince: () => scenario === 'bookkeeping',
+      changeIdentity: (revision: string) => scenario === 'unknown coverage' ? null : samePatch ? 'same-patch' : revision };
+    const selections: string[] = [];
+    const fake = fakeReviewLoopPorts({ slug, missionStore: store, lifecycle: new MissionLifecycleService(store),
+      state: new ReviewState(slug, { reviewer: round.reviewer, implementer: round.implementer, phase: 'approved' }),
+      preReview: { head: identity.branchHead, approvalCoverage: current => missionApprovalCoverage(current, identity) },
+      policyActions: { select: async ({ revision }) => { selections.push(revision); return { action: 'merge', failure: null }; },
+        runTests: async () => assert.fail('policy did not select tests'), rebaseInProgress: () => false },
+    });
+    Object.assign(fake.ports, { approvalRevocation: { revoke: async () => assert.fail('entry has no authority to revoke this approval') } });
+    await runReviewLoop({ slug, isContinue: true, operatorInvocation: scenario !== 'background stale approval' }, fake.ports);
+    const canContinue = samePatch || scenario === 'bookkeeping';
+    assert.deepEqual(selections, canContinue ? ['moved-head'] : []);
+    assert.equal(store.mission().review, review);
+    assert.deepEqual(fake.launches, []);
+    assert.deepEqual(fake.exits, canContinue ? [] : [1]);
+    if (!canContinue) { assert.match(fake.errors.join('\n'), /Restore the revision evidence|operator must resolve the locked contract|waiting for a direct operator review/); }
+  });
+}
 
 // TASK-2806: a settled retained repair must reach a distinct, observable outcome.
 for (const outcome of ['completed', 'failed', 'cancelled'] as const) {

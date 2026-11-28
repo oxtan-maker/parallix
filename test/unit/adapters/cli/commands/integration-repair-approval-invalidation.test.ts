@@ -30,7 +30,8 @@ import type { GateRunOutcome } from '../../../../../src/adapters/config/reposito
 import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../../fixtures/mission-execution-context.js';
 import { claimReviewPublication, parseReviewPublication, reviewPublicationReference } from '../../../../../src/adapters/review/review-publication.js';
-import { changeRevision } from '../../../../../src/domain/review.js';
+import { changeRevision, revokeApprovedDecision } from '../../../../../src/domain/review.js';
+import { recordApprovalSuperseded } from '../../../../../src/domain/approval-coverage.js';
 import { reboundWithGateRepairEvidence } from '../../../../helpers/gate-repair-rebound.js';
 
 const SLUG = 'task-2528-fixture';
@@ -330,4 +331,40 @@ test('TASK-2528: an approval that cannot be retracted is reported and still refu
   });
   assert.equal(route.route, 'revision-changed', 'a failed retraction still refuses to land the changed revision');
   assert.match(h.messages.join('\n'), /Provider approval was not updated/);
+});
+
+test('review entry recovers the provider withdrawal for its exact historical approval once (PX-0081)', async () => {
+  const base = approvedReview(SLUG);
+  const [round] = base.rounds;
+  assert.equal(round.decision?.kind, 'approved');
+  const approvedRevision = changeRevision('approved-commit');
+  const superseded = recordApprovalSuperseded({ ...base, rounds: [{ ...round, decision: { ...round.decision, revision: approvedRevision } }] },
+    { supersedingRevision: 'new-commit', supersededAt: '2026-11-13T00:00:00Z', recordedBy: 'px rebase' });
+  const review = revokeApprovedDecision(superseded, 1, { revokedBy: 'operator', revokedAt: '2026-11-13T01:00:00Z',
+    reason: 'changed patch', cause: { kind: 'stale-approval' } });
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'review', review }));
+  const dismissals: string[] = [];
+  const comments: string[] = [];
+  const resume = () => recoverApprovalWithdrawal({
+    slug: SLUG, branch: `mission/${SLUG}`, missionStore: store,
+    executionContext: missionExecutionContext({ missionId: SLUG, missionWorktree: '/tmp/mission' }),
+    readTokenFn: () => 'parallix-token', getCommentsFn: async () => [],
+    dismissFn: (_branch, _token, _reason, options) => {
+      dismissals.push(options?.expectedRevision ?? 'missing');
+      return dismissals.length === 1 ? { ok: false, dismissed: [], errors: ['temporary provider error'] }
+        : { ok: true, dismissed: [REVIEWER], errors: [] };
+    },
+    postCommentFn: (_branch, _token, body) => {
+      comments.push(body);
+      return { ok: true, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+    },
+  });
+
+  assert.equal((await resume()).ok, false);
+  assert.deepEqual((await resume()).dismissed, [REVIEWER]);
+  assert.equal((await resume()).ok, true);
+  assert.deepEqual(dismissals, [approvedRevision, approvedRevision]);
+  assert.equal(comments.length, 1);
+  assert.equal(parseReviewPublication(store.mission().review?.reviewEvents.at(-1)?.followUpReference)?.state, 'completed');
+  assert.deepEqual(store.mission().review?.rounds, review.rounds);
 });

@@ -84,6 +84,9 @@ export class ReviewPreparationGateRecovery {
     const { rootDir, forgejoUser, log, error, startAgentFn, recoverGateFailure, options, retryReviewPreparation, skipGate, area, runVerificationGateFn } = context;
     if (skipGate) {
       log(fmt.status('WARN', 'Repository verification skipped (--no-gate).'));
+    } else if (runVerificationGateFn === ports.verification.runVerificationGate
+      && ports.verification.hasConfiguredCommand?.(rootDir) === false) {
+      log(fmt.status('INFO', `No repository verification gate configured for area ${area}. Set adapters.verification.command to configure one.`));
     } else {
       const verificationCommand = ports.verification.formatVerificationCommand(area, rootDir);
       const reusableProof = ports.verification.readReusableVerificationProof(verificationCommand, rootDir);
@@ -92,7 +95,9 @@ export class ReviewPreparationGateRecovery {
       } else {
         // Bind a reusable proof to the inputs that existed before execution. A
         // successful process exit alone must not certify a tree changed mid-gate.
-        const beforeGateProof = ports.verification.createVerificationProofIdentity(verificationCommand, rootDir);
+        const beforeGateProof = reusableProof.identity
+          ? { ok: true, identity: reusableProof.identity }
+          : ports.verification.createVerificationProofIdentity(verificationCommand, rootDir);
         log(`Verifying the repository: ${verificationCommand}`);
         const verifyResult = await runVerificationGateFn(area, {
           rootDir,

@@ -1,5 +1,5 @@
-import { missionId, type MissionId } from '../domain/mission.js';
-import { currentReviewRound } from '../domain/review.js';
+import { missionId, type Mission, type MissionId } from '../domain/mission.js';
+import { currentReviewRound, reviewStatus } from '../domain/review.js';
 import type { MissionLoadResult } from './domain-ports.js';
 import type { MissionVersion } from './domain-ports.js';
 import type { ReviewLivenessFacts, ReviewWorkflowFact } from './projections/review-liveness.js';
@@ -49,6 +49,14 @@ export type ReviewOperatorResumeAssessment =
 type FoundMission = Extract<MissionLoadResult, { readonly kind: 'found' }>;
 
 const PROBES = ['workflow', 'coordinator', 'execution', 'reviewer'] as const;
+
+/** Durable facts that admit no automatic work on this review. */
+export function durableHumanHandoff(mission: Mission): string | null {
+  const blocker = mission.checkpoints?.find(checkpoint => checkpoint.repair?.blocker)?.repair?.blocker;
+  if (blocker) { return blocker.authorityReason ?? 'a recorded repair blocker'; }
+  return mission.review && reviewStatus(mission.review) === 'human-intervention'
+    ? 'human intervention was requested on the current round' : null;
+}
 
 /** Recovery concerns a human-stopped Review or an unsettled reviewing/fixing round. */
 export function reviewRecoveryApplies(phase: string | null | undefined, humanStop: string | null | undefined): boolean {

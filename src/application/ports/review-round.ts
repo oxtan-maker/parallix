@@ -13,7 +13,9 @@ import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import type { ReviewStateData } from './review-persistence.js';
 import type { ReviewLoopEvent } from './review-loop-output.js';
 import type { ReviewerAvailabilityProbe, ReviewerPolicy } from '../../domain/reviewer-policy.js';
-import type { PullRequestReference } from '../../domain/review.js';
+import type { PullRequestReference, Review } from '../../domain/review.js';
+import type { ApprovalCoverage } from '../../domain/approval-coverage.js';
+import type { StaleApprovalTarget } from '../approval-coverage.js';
 import type { GateFailureReason, HookFailureReason, ReboundReason } from '../rebound-kernel.js';
 import type { MissionStore } from '../domain-ports.js';
 import type { MissionLifecycleService } from '../mission-lifecycle-service.js';
@@ -270,14 +272,9 @@ export interface HumanFeedbackPort {
   acknowledge(_state: ReviewLoopState, _feedback: HumanReviewFeedback): Promise<void>;
 }
 
-/**
- * Stands down the effective approval of a round when a human's current change
- * request on the provider supersedes it or a direct operator review requests a
- * fresh round. The responsible human is the operator of record; a failed
- * revocation leaves the correction unconsumed.
- */
+/** Stand down the effective approval of the given round through the review decision authority. */
 export interface ApprovalRevocationPort {
-  revoke(_request: { readonly round: number; readonly operator: string; readonly reason: string }): Promise<{ readonly ok: true } | { readonly ok: false; readonly diagnostic: string }>;
+  revoke(_request: { readonly round: number; readonly operator: string; readonly reason: string; readonly staleApproval?: StaleApprovalTarget }): Promise<{ readonly ok: true } | { readonly ok: false; readonly diagnostic: string }>;
 }
 
 /* ------------------------------------------------------------------ *
@@ -400,6 +397,7 @@ export interface PreReviewPort {
   /** The primary-branch revision the reviewer compares against. */
   reviewBaseline(): string | undefined;
   head(): string | null;
+  approvalCoverage?(_review: Review): ApprovalCoverage | null;
 }
 
 export interface ReviewStartObservationPort {

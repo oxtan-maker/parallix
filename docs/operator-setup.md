@@ -395,11 +395,19 @@ commits. An equivalent rebase and tagged Parallix bookkeeping at the branch
 tip preserve approval, including when combined. A change to the reviewed
 patch makes the approval stale. `px status`, `px status --json` and the board report
 a stale approval as soon as the branch moves. `px rebase` also records the move
-against the approval, naming the revision that superseded it. Run `px review`:
-Parallix stands down the stale approval, preserves it in history, opens the fresh
-round, and resumes with the pinned verification policy. `px integrate` refuses a
-stale approval before the integration hook can commit bookkeeping and directs
-the operator back to `px review`.
+against the approval, naming the revision that superseded it.
+
+When a proven stale approval blocks the next verification step, direct
+`px review <slug>` withdraws it, dismisses any matching standing provider
+approval on the old revision, and continues with the pinned policy in a fresh
+round for the current candidate. This also applies when the rebase performed by
+the tests action exposes the change. The old judgment and verification history
+remain available. `px integrate` directs the operator back to `px review` when a
+stale approval blocks landing.
+
+If coverage is unknown, restore access to the reported revision and retry
+`px review`. If the command reports a human-only blocker, inspect
+`px status <slug>` and resolve the recorded blocker before retrying.
 
 An explicit `px review --implementer <family>` changes the Mission
 and current review implementer through the lifecycle authority before resuming.
@@ -566,12 +574,6 @@ Integration preflight, including a dry run, still requires the appropriate lane
 and current approval; it is not a required check for completing conflict repair.
 A changed repair returns through the lifecycle's independent review process.
 
-A stale approval does not request changes and raises no finding, so the
-implementer owes nothing. It is not re-approved automatically, and no agent or
-autonomous loop can withdraw it. A direct operator `px review` stands it down and
-starts the new round for the revision that would land. The superseded approval
-stays in review history; the operator does not need a separate revocation step.
-
 Integration accepts a mission contract recorded in the operator database;
 it does not require a `MISSION.md` file for those missions. Use `px status
 <slug> --json` to inspect the recorded brief. Historical missions without a
@@ -607,14 +609,16 @@ Restart rebases onto the current base before comparison and certifies outstandin
 repair checkpoints through their authorized verifier. Missing repair evidence or
 a contract blocker requires recovery before integration.
 
+When POMDP selects tests, the review workflow rebases the candidate, runs the
+configured `preIntegration` gates as needed, and records their results.
+Applicable agent and human approvals stay in effect. A complete passing
+receipt is reused while it covers the candidate.
+
 An unchanged repair keeps the recorded agent approval. A changed repair makes
 the old approval stale and requires fresh review of the repaired revision.
 When the running review owns the tests action, it records the withdrawal,
 carries forward gate evidence verified on the repaired revision, and continues
-into the fresh round.
-The review workflow runs the configured `preIntegration` gates, rebasing first,
-and records their results. A repairable failure enters the repair workflow.
-POMDP evaluates current evidence after repair.
+into the fresh round. POMDP evaluates current evidence after repair.
 
 `px review <slug> --submit-review approve` records the human pass on the current
 round and revision and returns to POMDP. `px integrate <slug>` can record the same

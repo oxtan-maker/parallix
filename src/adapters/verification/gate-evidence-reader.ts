@@ -115,7 +115,7 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
   constructor(private readonly _options: VerificationGateEvidenceOptions) {}
 
   /** Called once by board composition before each build or focused read. */
-  beginRead(): void { this._snapshot = new VerificationReadSnapshot(this._options.gitRunner); }
+  beginRead(snapshot = new VerificationReadSnapshot(this._options.gitRunner)): void { this._snapshot = snapshot; }
 
   private checkout(worktree: string) {
     return this._snapshot

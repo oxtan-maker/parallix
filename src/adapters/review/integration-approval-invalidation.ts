@@ -51,7 +51,7 @@ async function recordApprovalWithdrawal(opts: InvalidationOptions) {
   if (loaded.kind !== 'found' || !loaded.mission.review) {
     return { ok: false as const, error: 'Mission review unavailable for durable approval withdrawal' };
   }
-  const round = integrationGateWithdrawals(loaded.mission).at(-1)?.number
+  const round = opts.round ?? integrationGateWithdrawals(loaded.mission).at(-1)?.number
     ?? loaded.mission.review.rounds.at(-1)?.number;
   const revision = opts.approvedRevision;
   if (!round || !revision) {
@@ -120,6 +120,7 @@ export async function invalidateApprovedPrReview(opts: {
   branch: string;
   approval: IntegrationApproval | null | undefined;
   summary: string;
+  round?: number;
   approvedRevision?: string;
   executionContext?: LiveMissionExecutionContext;
   missionStore?: MissionStore;
@@ -171,7 +172,7 @@ export async function invalidateApprovedPrReview(opts: {
     : { ok: false, dismissed: result.dismissed, errors: [posted.error ?? 'Approval withdrawal publication failed'] };
 }
 
-/** Recover the provider withdrawal implied by an already-committed integration-repair revocation. */
+/** Recover the provider withdrawal implied by an already-committed revocation. */
 export async function recoverApprovalWithdrawal(opts: {
   slug: string;
   branch: string;
@@ -185,13 +186,12 @@ export async function recoverApprovalWithdrawal(opts: {
 }): Promise<ApprovalInvalidation> {
   const loaded = await opts.missionStore.load(missionId(opts.slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) { return { ok: true, dismissed: [], errors: [] }; }
-  if (!integrationRepairNeedsReview(loaded.mission)) { return { ok: true, dismissed: [], errors: [] }; }
-  const withdrawn = integrationGateWithdrawals(loaded.mission).at(-1);
-  const revision = withdrawn?.decision.revision ? String(withdrawn.decision.revision) : null;
-  if (!revision) { return { ok: true, dismissed: [], errors: [] }; }
+  const withdrawal = pendingApprovalWithdrawal(loaded.mission);
+  if (!withdrawal) { return { ok: true, dismissed: [], errors: [] }; }
+  const { round, approvedRevision } = withdrawal;
   const key = reviewPublicationKey({
-    slug: opts.slug, round: withdrawn!.number, actor: PARALLIX_FORGEJO_USER,
-    revision, eventType: VALID_EVENT_TYPES.BLOCKED_PUBLICATION, target: 'comment',
+    slug: opts.slug, round, actor: PARALLIX_FORGEJO_USER,
+    revision: approvedRevision, eventType: VALID_EVENT_TYPES.BLOCKED_PUBLICATION, target: 'comment',
   });
   const completed = loaded.mission.review.reviewEvents.some(event => {
     const publication = parseReviewPublication(event.followUpReference);
@@ -201,8 +201,20 @@ export async function recoverApprovalWithdrawal(opts: {
   return invalidateApprovedPrReview({
     ...opts,
     approval: { ok: true },
-    approvedRevision: revision,
-    summary: 'Integration repair changed the approved mission patch; fresh review is required.',
+    ...withdrawal,
   });
+}
+
+function pendingApprovalWithdrawal(mission: import('../../domain/mission.js').Mission) {
+  const prior = mission.review?.rounds.at(-2);
+  const decision = prior?.decision;
+  if (prior && decision?.kind === 'approved' && decision.revision && decision.revocation?.cause?.kind === 'stale-approval') {
+    return { round: prior.number, approvedRevision: decision.revision, summary: decision.revocation.reason };
+  }
+  if (!integrationRepairNeedsReview(mission)) { return null; }
+  const withdrawn = integrationGateWithdrawals(mission).at(-1);
+  if (!withdrawn?.decision.revision) { return null; }
+  return { round: withdrawn.number, approvedRevision: withdrawn.decision.revision,
+    summary: 'Integration repair changed the approved mission patch; fresh review is required.' };
 }
 

@@ -27,7 +27,7 @@ import * as forgejo from '../../forgejo/forgejo.js';
 import { resolveReviewIdentity } from '../../review/review-state.js';
 import * as setupReview from '../../review/setup-review.js';
 import * as gatekeeper from '../../verification/gatekeeper.js';
-import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea, runVerificationGate } from '../../verification/verification.js';
+import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea, resolveVerificationAdapter, runVerificationGate } from '../../verification/verification.js';
 import { createActiveVerificationIdentity as createVerificationProofIdentity, readActiveVerificationProof as readReusableVerificationProof, writeActiveVerificationProof as writeReusableVerificationProof } from '../../verification/active-verification-proof.js';
 import { isForgejoReviewEnabled } from '../../config/product-config.js';
 import { loadPhaseGates, runPhaseGates, runGateCommand, type GateCommandRunner } from '../../config/repository-gates.js';
@@ -78,7 +78,9 @@ function declaredCommandRunner(root: string, log: (message: string) => void, con
       log(`  Gate reused proof ${reusable.identity}: ${command}`);
       return { status: 0, stdout: '', stderr: '', reused: true };
     }
-    const before = createVerificationProofIdentity(command, root, { configuration });
+    const before = 'identity' in reusable && reusable.identity
+      ? { ok: true, identity: reusable.identity }
+      : createVerificationProofIdentity(command, root, { configuration });
     const result = await runGateCommand(command, args, options);
     if (result.status === 0 && before.ok) {
       const written = writeReusableVerificationProof(command, root, { configuration, expectedIdentity: before.identity });
@@ -106,6 +108,7 @@ function createDeclaredGateExecution(configuration?: ParallixConfiguration): Non
 function createVerificationPorts(configuration?: ParallixConfiguration): ReviewPreparationWorkflowPorts['verification'] {
   return {
     resolveEffectiveArea: (area, rootDir, missionDir) => resolveEffectiveArea(area, rootDir, missionDir),
+    hasConfiguredCommand: rootDir => resolveVerificationAdapter(rootDir).command !== null,
     formatVerificationCommand: (area, rootDir) => formatVerificationCommand(area, rootDir),
     createVerificationProofIdentity: (command, rootDir) => createVerificationProofIdentity(command, rootDir, { configuration }),
     readReusableVerificationProof: (command, rootDir) => readReusableVerificationProof(command, rootDir, { configuration }),

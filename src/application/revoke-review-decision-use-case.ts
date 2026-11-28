@@ -1,11 +1,12 @@
 import { completed, failure, type ApplicationOutcome } from './contracts.js';
 import type { MissionStore } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
-import { missionId } from '../domain/mission.js';
-import { revokeApprovedDecision, reviewStatus, type Review, type ReviewFinding } from '../domain/review.js';
+import { missionId, type Mission } from '../domain/mission.js';
+import { changeRevision, currentReviewRound, revokeApprovedDecision, reviewStatus, type Review, type ReviewFinding } from '../domain/review.js';
 import { applyOperatorCorrection } from '../domain/operator-review-correction.js';
-import { recordApprovalSuperseded } from '../domain/approval-coverage.js';
-import { missionApprovalCoverage, type ChangeIdentityPort } from './approval-coverage.js';
+import { recordApprovalSuperseded, type ApprovalCoverage } from '../domain/approval-coverage.js';
+import { missionApprovalCoverage, type ChangeIdentityPort, type StaleApprovalTarget } from './approval-coverage.js';
+import { durableHumanHandoff } from './review-recovery.js';
 
 export interface RevokeReviewDecisionRequest {
   readonly slug: string;
@@ -18,6 +19,8 @@ export interface RevokeReviewDecisionRequest {
   readonly recordedBy?: string;
   /** The operator's own correction, recorded atomically with its approval stand-down. */
   readonly correction?: { readonly findings: readonly ReviewFinding[]; readonly comment: string | null };
+  /** Automatic review entry may stand down only the approval and candidate it observed. */
+  readonly staleApproval?: StaleApprovalTarget;
 }
 
 export interface ReviewProviderRevocationPort {
@@ -43,9 +46,7 @@ export class RevokeReviewDecisionUseCase {
   ) { }
 
   /** A staleness observed but never recorded (the branch moved outside px rebase) is recorded now. */
-  private withObservedSupersession(review: Review, occurredAt: string, recordedBy = 'px revoke-review'): Review {
-    if (!this._changeIdentity) { return review; }
-    const coverage = missionApprovalCoverage(review, this._changeIdentity);
+  private withObservedSupersession(review: Review, coverage: ApprovalCoverage | null, occurredAt: string, recordedBy = 'px revoke-review'): Review {
     if (coverage?.kind !== 'stale' || coverage.recorded) { return review; }
     return recordApprovalSuperseded(review, {
       supersededAt: occurredAt, supersedingRevision: coverage.landedRevision, recordedBy,
@@ -65,11 +66,9 @@ export class RevokeReviewDecisionUseCase {
     }
     if (!loaded.mission.review) { return failure('validation', `Mission ${request.slug} has no recorded review decision`); }
 
-    let review;
+    let changed;
     try {
-      review = revokeWithOperatorCorrection(
-        this.withObservedSupersession(loaded.mission.review, request.occurredAt, request.recordedBy), request,
-      );
+      changed = this.buildRevocation(loaded.mission, loaded.mission.review, request);
     } catch (error) {
       return failure('validation', error instanceof Error ? error.message : 'Review decision cannot be revoked');
     }
@@ -82,7 +81,7 @@ export class RevokeReviewDecisionUseCase {
       missionId: missionId(request.slug),
       expectedVersion: (request.expectedVersion ?? loaded.version) as import('./domain-ports.js').MissionVersion,
       capabilities: new Set(['mission:transition']),
-      command: { type: 'revoke-approval', review },
+      command: { type: 'revoke-approval', ...changed },
       actor: request.operator,
       occurredAt: request.occurredAt,
       idempotencyKey: `revoke-review:${request.slug}:${request.round}:${request.occurredAt}`,
@@ -91,6 +90,25 @@ export class RevokeReviewDecisionUseCase {
       return failure('validation', transition.error?.message ?? 'Revocation was not recorded');
     }
     return this.revokeProviderApproval(transition, request);
+  }
+
+  private buildRevocation(mission: Mission, review: Review, request: RevokeReviewDecisionRequest) {
+    const coverage = this._changeIdentity && missionApprovalCoverage(review, this._changeIdentity);
+    const observed = this.withObservedSupersession(review, coverage, request.occurredAt, request.recordedBy);
+    if (!request.staleApproval) { return { review: revokeWithOperatorCorrection(observed, request) }; }
+    const blocked = durableHumanHandoff(mission);
+    if (blocked) { throw new Error(blocked); }
+    this.requireStaleApproval(review, request.round, request.staleApproval, coverage);
+    const staleCandidate = changeRevision(request.staleApproval.candidateRevision);
+    return { review: revokeWithOperatorCorrection(observed, request, staleCandidate), staleCandidate };
+  }
+
+  private requireStaleApproval(review: Review, round: number, target: StaleApprovalTarget, coverage: ApprovalCoverage | null): void {
+    const source = currentReviewRound(review).subject.change.sourceBranch;
+    if (coverage?.kind !== 'stale' || coverage.round !== round || coverage.approvedRevision !== target.approvedRevision
+      || this._changeIdentity?.branchHead(source) !== target.candidateRevision) {
+      throw new Error('Approval coverage or the candidate changed during review entry');
+    }
   }
 
   private async revokeProviderApproval(transition: Awaited<ReturnType<MissionLifecycleService['transition']>>, request: RevokeReviewDecisionRequest): Promise<ApplicationOutcome<RevokeReviewDecisionResult>> {
@@ -106,13 +124,13 @@ export class RevokeReviewDecisionUseCase {
   }
 }
 
-function revokeWithOperatorCorrection(review: Review, request: RevokeReviewDecisionRequest): Review {
+function revokeWithOperatorCorrection(review: Review, request: RevokeReviewDecisionRequest, staleCandidate?: ReturnType<typeof changeRevision>): Review {
   const revoked = revokeApprovedDecision(review, request.round, {
     revokedAt: request.occurredAt,
     revokedBy: request.operator,
     reason: request.reason,
-    cause: { kind: 'operator' },
-  });
+    cause: { kind: staleCandidate ? 'stale-approval' : 'operator' },
+  }, staleCandidate);
   return request.correction ? applyOperatorCorrection(revoked, {
     ...request.correction,
     source: { kind: 'operator', author: request.operator },

@@ -585,7 +585,8 @@ export function openRepairFromReview(
   }
   const previous = review.rounds[review.rounds.length - 2];
   if (round.decision === null && previous?.decision?.kind === 'approved'
-    && previous.decision.revocation && previous.decision.revocation.cause?.kind !== 'operator') {
+    && previous.decision.revocation && previous.decision.revocation.cause?.kind !== 'operator'
+    && previous.decision.revocation.cause?.kind !== 'stale-approval') {
     return withdrawnRepairObligation(round, previous, previous.decision.revocation, successCriteria, recordedRows);
   }
   return null;
@@ -646,13 +647,9 @@ export function revokeApprovedDecision(
   review: Review,
   roundNumber: number,
   revocation: ReviewDecisionRevocation,
+  staleCandidate?: ChangeRevision,
 ): Review {
-  if (!Number.isSafeInteger(roundNumber) || roundNumber < 1) {
-    throw new Error('Revocation requires a valid review round number');
-  }
-  if (!revocation.reason.trim()) { throw new Error('Revocation requires an operator reason'); }
-  if (!revocation.revokedBy.trim()) { throw new Error('Revocation requires the operator identity'); }
-  if (!revocation.revokedAt.trim()) { throw new Error('Revocation requires a time'); }
+  requireRevocationIdentity(roundNumber, revocation);
   const current = currentReviewRound(review);
   if (current.number !== roundNumber) {
     throw new Error(`Review decision ${roundNumber} is not the current effective decision`);
@@ -673,10 +670,22 @@ export function revokeApprovedDecision(
       result.decision === 'approved' && result.revision === current.decision!.revision
         ? { ...result, revokedAt: revocation.revokedAt } : result) } : {}),
   };
-  const superseding = current.decision.supersession?.supersedingRevision;
+  if (staleCandidate && (revocation.cause?.kind !== 'stale-approval' || !current.decision.supersession)) {
+    throw new Error('A fresh candidate requires a proven stale approval');
+  }
+  const superseding = staleCandidate ?? current.decision.supersession?.supersedingRevision;
   const subject = superseding ? { ...current.subject, revision: superseding } : current.subject;
   return appendReviewRound({ ...review, rounds: replaceCurrentRound(review, revokedRound) },
     subject, current.reviewer, current.implementer, revocation.revokedAt);
+}
+
+function requireRevocationIdentity(roundNumber: number, revocation: ReviewDecisionRevocation): void {
+  if (!Number.isSafeInteger(roundNumber) || roundNumber < 1) {
+    throw new Error('Revocation requires a valid review round number');
+  }
+  if (!revocation.reason.trim()) { throw new Error('Revocation requires an operator reason'); }
+  if (!revocation.revokedBy.trim()) { throw new Error('Revocation requires the operator identity'); }
+  if (!revocation.revokedAt.trim()) { throw new Error('Revocation requires a time'); }
 }
 
 export { currentRevisionApprovals, effectiveReviewerResults, recordReviewerResult, validReviewerApprovals } from './reviewer-result.js';

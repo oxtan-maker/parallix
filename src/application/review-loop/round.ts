@@ -48,6 +48,7 @@ export interface LoopContext {
   readonly dryRun: boolean;
   readonly isContinue: boolean;
   readonly operatorInvocation: boolean;
+  readonly recoverApprovalAfterPreparation?: () => Promise<import('./entry-route.js').ReviewEntryRoute>;
   /** The one round whose requested action overrides policy scheduling. */
   readonly operatorOverrideRound?: number;
   /** Independently scoped allowance: recovery in this round preserves the fresh-round reserve. */
@@ -85,9 +86,11 @@ export function operatorOverridesRound(context: LoopContext, round = context.sta
 export function isFreshOperatorRevocationRound(review: Review | null | undefined): boolean {
   if (!review || review.intervention) { return false; }
   const current = review.rounds.at(-1), prior = review.rounds.at(-2)?.decision;
+  const revocation = prior?.kind === 'approved' ? prior.revocation : undefined;
+  if (!revocation?.cause) { return false; }
+  if (!['operator', 'stale-approval'].includes(revocation.cause.kind)) { return false; }
   return current?.phase === 'reviewing' && current.decision === null && !current.reviewerPolicy
-    && !current.reviewerResults?.length && prior?.kind === 'approved' && prior.revocation?.cause?.kind === 'operator'
-    && current.startedAt === prior.revocation.revokedAt;
+    && !current.reviewerResults?.length && current.startedAt === revocation.revokedAt;
 }
 
 /** Round-local scratch; nothing here is persisted. */

@@ -106,7 +106,7 @@ function resultBackedApprovalCoverage(
  */
 export function assessApprovalCoverage(
   review: Review | null,
-  observation: LandedChangeObservation | null,
+  observe: LandedChangeObservation | null | (() => LandedChangeObservation | null),
 ): ApprovalCoverage | null {
   const effective = effectiveApproval(review);
   if (!effective) { return null; }
@@ -117,6 +117,7 @@ export function assessApprovalCoverage(
   if (recorded) {
     return { kind: 'stale', round, approvedRevision, landedRevision: recorded.supersedingRevision, recorded };
   }
+  const observation = typeof observe === 'function' ? observe() : observe;
   if (!observation?.landedRevision) {
     return { kind: 'unverifiable', round, approvedRevision, reason: 'the branch revision cannot be read' };
   }

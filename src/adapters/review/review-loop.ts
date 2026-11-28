@@ -58,6 +58,7 @@ import { RevokeReviewDecisionUseCase } from '../../application/revoke-review-dec
 import { createGitChangeIdentity } from '../git/change-identity.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
 import { dismissProviderApproval } from './review-adapter.js';
+import { missionApprovalCoverage } from '../../application/approval-coverage.js';
 import { persistedReviewerOutcome } from '../../application/review-loop/reviewer-outcome.js';
 import { recoverReviewPublications } from './review-workflow-posting.js';
 import { reviewStartObservationBinding, type ReviewStartObservationBindings } from './review-start-observation.js';
@@ -347,12 +348,11 @@ function approvalRevocationPort(
 ): ReviewLoopPorts['approvalRevocation'] {
   if (!missionStore || !lifecycleService) { return null; }
   return {
-    async revoke({ round, operator, reason }) {
+    async revoke({ round, operator, reason, staleApproval }) {
       const loaded = await missionStore.load(missionId(slug));
       if (loaded.kind !== 'found') { return { ok: false, diagnostic: `mission ${slug} has no recorded review` }; }
-      // The human already dismissed or superseded the approval on the
-      // provider; a failed provider update is reported, not fatal.
-      const useCase = new RevokeReviewDecisionUseCase(missionStore, lifecycleService, providerEnabled ? {
+      // Automatic stale-approval withdrawal is recovered from the committed decision by state.read.
+      const useCase = new RevokeReviewDecisionUseCase(missionStore, lifecycleService, providerEnabled && !staleApproval ? {
         async dismissApproval(mission, approvedRound, why) {
           const decision = mission.review?.rounds.find(entry => entry.number === approvedRound)?.decision;
           if (decision?.kind !== 'approved') { throw new Error('matching approval is not recorded'); }
@@ -361,7 +361,7 @@ function approvalRevocationPort(
         },
       } : null, createGitChangeIdentity(worktree));
       const outcome = await useCase.execute({
-        slug, round, reason, operator, occurredAt: new Date().toISOString(),
+        slug, round, reason, operator, staleApproval, occurredAt: new Date().toISOString(),
         expectedVersion: loaded.version, recordedBy: 'px review',
       });
       return outcome.status === 'completed' ? { ok: true } : { ok: false, diagnostic: outcome.error?.message ?? 'revocation was not recorded' };
@@ -378,6 +378,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
   const { log, error, exit, missionStore, lifecycleService, readState, writeState, fetchComments, tokenFor, recordHumanNote } = reviewLoopBindingsForRequest(bindings);
   const { worktree, branch, missionPath, artifactDir, task, key, verbose } = reviewLoopWorkspace(slug, target, log);
   const providerEnabled = (bindings.isProviderEnabled ?? isProviderEnabled)(worktree);
+  const changeIdentity = createGitChangeIdentity(worktree);
   const withdrawalFence = createHumanWithdrawalFence(slug, bindings.reviewStartPolicy);
   const hasNoBacklogMirror = async () => {
     if (missionStore) {
@@ -443,6 +444,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       consumeImplementer: async (implementer, state) => await (bindings.consumeImplementerArtifacts ?? consumeImplementerArtifacts)(slug, implementer, artifactOptions(state)),
     },
     preReview: {
+      approvalCoverage: review => missionApprovalCoverage(review, changeIdentity),
       rebase: async () => preReviewRebaseFacts(await rebaseBeforeReviewRound(slug, {
         executionContext: target.executionContext,
         log, error, verbose, taskFile: task.taskFile, gitFn: git, isReviewProviderEnabledFn: isProviderEnabled,

@@ -187,6 +187,24 @@ test('a publication that is no effective judgment leaves the verdict source and 
   }
 });
 
+test('a stale approval still settles the original reviewer run and correlation (PX-0081)', () => {
+  const base = review();
+  const [round, ...successors] = base.rounds;
+  const revision = round.subject.revision;
+  const revokedAt = '2026-10-01T00:05:00Z';
+  const historical: Review = { ...base, rounds: [{ ...round,
+    decision: approval({ revision, revocation: { revokedAt, revokedBy: 'operator', reason: 'approved patch changed', cause: { kind: 'stale-approval' } } }),
+    reviewerResults: [{ publicationId: 'original-publication', runId: 'run-1', reviewerId: 'claude', agentFamily: agentFamily('claude'),
+      revision, decision: 'approved', outcome: 'completed', status: 0, findings: [], publishedAt: '2026-10-01T00:00:40Z', revokedAt }],
+  }, ...successors] };
+  const original = start();
+  const outcome = settledReviewStartOutcome(original, facts({ review: historical }));
+  assert.equal(outcome?.passed, true);
+  assert.equal(outcome.startKey, original.idempotencyKey);
+  assert.equal(outcome.changeIdentity, original.changeIdentity);
+  assert.equal(outcome.reviewMs, 40_000);
+});
+
 test('a human handoff resumed without an operator decision does not inherit a later handoff decision (TASK-2867.06)', () => {
   const operatorAt = (decidedAt: string) => withDecision(review(), 1, { kind: 'changes-requested', decidedAt, comment: null,
     source: { kind: 'operator', author: 'magnus' }, findings: [{ id: reviewFindingId('F1'), summary: 's', location: null }] });

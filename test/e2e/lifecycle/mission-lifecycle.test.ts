@@ -118,7 +118,7 @@ test('the tests action records the gate run and integrate refuses it without sta
       assert.equal(recorded.revision, testedRevision, 'the failed receipt identifies the revision seen by the gate');
     });
 
-    await t.test('integrate preserves the red run and fresh review owns retained repair (TASK-2872.02, PX-0077)', async () => {
+    await t.test('integrate preserves the red run and direct review resumes retained repair (TASK-2872.02, PX-0077, PX-0081)', async () => {
       const recorded = readIntegrationGateResult(worktree);
       assert.equal(recorded?.status, 'failed');
       const gateCalls = independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8'));
@@ -143,10 +143,10 @@ test('the tests action records the gate run and integrate refuses it without sta
 
       const testsRun = await cli(['review', slug], { cwd: worktree, allowFailure: true });
       const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
-      assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/,
-        'px review must automatically replace the approved round');
+      assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/);
       assert.match(testsOutput, /Retained verification repair failed/);
       assert.match(testsOutput, /second-defect/);
+      assert.doesNotMatch(testsOutput, /Repository gate \(integration\): .* started/);
       assert.deepEqual(readIntegrationGateResult(worktree), recorded, 'retained repair does not replace the recorded tests verdict');
       assert.deepEqual(fs.readdirSync(markers).sort(), independentMarkers,
         'retained repair leaves the original gate membership visible');

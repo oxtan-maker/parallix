@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'child_process';
+import type { SpawnSyncOptions } from 'node:child_process';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { mockModule, installModuleMocks, moduleMockOptions } from '../../../lib/module-mock.js';
@@ -43,6 +44,25 @@ test('git function allows overriding stdio', async () => {
   const { git: gitFn } = await import('../../../../src/adapters/git/git.js?mock=' + Date.now());
   gitFn(['status'], { stdio: 'inherit' });
   assert.equal(capturedOptions.value!.stdio, 'inherit');
+});
+
+test('git status disables optional locks while preserving caller environment (PX-0081)', async t => {
+  mock.restoreAll();
+  t.mock.module('node:child_process', {
+    ...moduleMockOptions({
+      ...childProcess,
+      spawnSync: (_command: string, _args: string[], { env }: SpawnSyncOptions) => {
+        assert.equal(env?.GIT_OPTIONAL_LOCKS, '0');
+        assert.equal(env?.GIT_INDEX_FILE, '/tmp/fixture-index');
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    }),
+  });
+
+  const { git: gitFn } = await import('../../../../src/adapters/git/git.js?mock=' + Date.now());
+  assert.equal(gitFn(['status', '--porcelain=v2', '--branch'], {
+    env: { GIT_OPTIONAL_LOCKS: '1', GIT_INDEX_FILE: '/tmp/fixture-index' },
+  }).status, 0);
 });
 
 test('run function defaults stdio to ignore stdin', async () => {

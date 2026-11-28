@@ -11,6 +11,7 @@ export type ReviewApprovalSource =
  */
 export type ReviewRevocationCause =
   | { readonly kind: 'operator' }
+  | { readonly kind: 'stale-approval' }
   | {
     readonly kind: 'integration-gate-failure';
     readonly gate: string | null;

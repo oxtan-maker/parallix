@@ -8,7 +8,7 @@ import { missionVersion } from '../../../../src/application/domain-ports.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
-import { fixtureMission } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
@@ -17,6 +17,10 @@ import { parsePolicyArtifact } from '../../../../src/application/verification-po
 import type { ReviewStartDecisionInput, ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
+import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
+import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { ConfiguredReviewerEligibility, currentReviewRound } from '../../../../src/domain/review.js';
 
 const SLUG = 'task-policy-action';
 
@@ -586,6 +590,101 @@ test('after approval a completed policy action is not repeated on restart (PX-00
   assert.equal(restarted.calls.tests, 0, 'a completed action is not re-dispatched on restart');
   assert.equal(again.launches.length, 0, 'no second reviewer ran for the already approved round');
   assert.deepEqual(again.mirrors.filter(lane => lane === 'approved'), ['approved']);
+});
+
+test('direct approved reentry runs owed tests and returns their result to policy on the existing round (PX-0081)', async () => {
+  const review = approvedReview(SLUG);
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'integration', assignee: agentFamily('codex'), review }));
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', phase: 'approved', round: 1 });
+  const actions: string[] = [];
+  let passingReceipt = false;
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: store, lifecycle: laneOwner(), state,
+    provider: {},
+    policyActions: {
+      select: async () => {
+        actions.push(passingReceipt ? 'merge' : 'tests');
+        return { action: passingReceipt ? 'merge' : 'tests', failure: null };
+      },
+      runTests: async () => {
+        actions.push('passed');
+        assert.equal(store.mission().review, review);
+        passingReceipt = true;
+        return passed;
+      },
+      rebaseInProgress: () => false,
+    },
+  });
+  Object.assign(fake.ports, { approvalRevocation: { revoke: async () => assert.fail('the existing approval must stay effective') } });
+  const enter = () => runReviewLoop({ slug: SLUG, isContinue: true, operatorInvocation: true }, fake.ports);
+  await enter();
+  await enter();
+
+  assert.deepEqual(actions, ['tests', 'passed', 'merge', 'merge']);
+  assert.equal(store.mission().review, review);
+  assert.equal(fake.current()?.round, 1);
+  assert.equal(fake.current()?.phase, 'approved');
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(fake.exits, []);
+});
+
+test('direct review recovers approval made stale by tests preparation and replans once on the new candidate (PX-0081)', async () => {
+  const base = approvedReview(SLUG);
+  const [round] = base.rounds;
+  assert.equal(round.decision?.kind, 'approved');
+  const review = { ...base, rounds: [{ ...round, decision: { ...round.decision, revision: round.subject.revision } }] } as typeof base;
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'integration', assignee: agentFamily('codex'), review }));
+  const lifecycle = new MissionLifecycleService(store);
+  let head = String(round.subject.revision);
+  const identity = { branchHead: () => head, changeIdentity: (revision: string) => revision };
+  const useCase = new RevokeReviewDecisionUseCase(store, lifecycle, null, identity);
+  const actions: string[] = [];
+  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: store, lifecycle,
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', phase: 'approved' }),
+    preReview: { head: identity.branchHead, approvalCoverage: current => missionApprovalCoverage(current, identity) },
+    reviewPreparation: { reviewPreparation: async () => {
+      actions.push('review-preparation');
+      const { mission, version } = await store.load();
+      assert.equal(mission.reviewPreparationPending, true);
+      const successor = currentReviewRound(mission.review!);
+      const submitted = await lifecycle.transition({ operationId: 'prepare-stale-successor', missionId: mission.id,
+        expectedVersion: version, capabilities: new Set(['mission:transition']), actor: successor.reviewer,
+        occurredAt: successor.startedAt, command: { type: 'submit-for-review', gatesPassed: true, review: mission.review!,
+          preparedRevision: successor.subject.revision,
+          reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: [successor.reviewer], strategy: 'random' }) } });
+      assert.equal(submitted.status, 'completed', submitted.error?.message ?? 'the successor round must enter review');
+      return { ok: true };
+    } },
+    policyActions: {
+      select: async ({ revision }) => {
+        actions.push(`select:${revision}`);
+        return { action: revision === round.subject.revision ? 'tests' : 'human', failure: null };
+      },
+      runTests: async () => {
+        head = 'prepared-candidate';
+        actions.push('prepare');
+        return { kind: 'human-handoff', reason: 'stale-approval', detail: 'coverage changed during preparation' };
+      },
+      rebaseInProgress: () => false,
+    },
+  });
+  Object.assign(fake.ports, { approvalRevocation: { revoke: async (request: Omit<Parameters<typeof useCase.execute>[0], 'slug' | 'occurredAt'>) => {
+    actions.push('revoke');
+    const result = await useCase.execute({ ...request, slug: SLUG, occurredAt: '2026-11-26T12:00:00Z' });
+    assert.equal(result.status, 'completed');
+    return { ok: true };
+  } } });
+  const enter = () => runReviewLoop({ slug: SLUG, isContinue: true, operatorInvocation: true }, fake.ports);
+  await enter();
+  await enter();
+
+  assert.deepEqual(actions, [`select:${round.subject.revision}`, 'prepare', 'revoke', 'review-preparation',
+    'select:prepared-candidate', 'select:prepared-candidate']);
+  const [withdrawn, successor] = store.mission().review!.rounds;
+  assert.equal(withdrawn.subject, round.subject);
+  assert.equal(successor?.subject.revision, head);
+  assert.equal(store.mission().review!.rounds.length, 2);
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(fake.exits, []);
 });
 
 test('a tests action that ends in a handoff or cancellation stops the approved round typed and never re-dispatches (PX-0074.01)', async () => {

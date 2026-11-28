@@ -24,6 +24,7 @@ import { missionExecutionContext } from '../../../fixtures/mission-execution-con
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
+import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 
 const SLUG = 'task-concurrent-policy-round';
 const passed: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed' };
@@ -135,19 +136,26 @@ test('a direct review after fixes keeps its agent request inside the concurrent 
   assert.ok(order.indexOf('agent-verdict') > order.indexOf('agent-start'));
 });
 
-test('plain review stands down a stale approval and starts the fresh concurrent round (PX-0077)', async () => {
-  const review = recordApprovalSuperseded(approvedReview(SLUG), {
-    supersededAt: '2026-11-25T08:00:00Z', supersedingRevision: 'candidate-head', recordedBy: 'px rebase',
+test('plain review stands down a stale approval and starts the fresh concurrent round (PX-0077, PX-0081)', async () => {
+  const approved = approvedReview(SLUG);
+  const [round] = approved.rounds;
+  assert.equal(round.decision?.kind, 'approved');
+  const review = recordApprovalSuperseded({ ...approved,
+    rounds: [{ ...round, decision: { ...round.decision, revision: round.subject.revision } }],
+  }, {
+    supersededAt: '2026-11-25T08:00:00Z', supersedingRevision: 'first-moved-head', recordedBy: 'px rebase',
   });
   const order: string[] = [];
   const store = inMemoryTransitionStore(fixtureMission(SLUG, {
     status: 'review', assignee: agentFamily('codex'), review,
   }));
   const lifecycle = new MissionLifecycleService(store);
-  const revoke = new RevokeReviewDecisionUseCase(store, lifecycle);
+  const identity = { branchHead: () => 'candidate-head', changeIdentity: (revision: string) => revision };
+  const revoke = new RevokeReviewDecisionUseCase(store, lifecycle, null, identity);
   const fake = fakeReviewLoopPorts({ slug: SLUG,
     missionStore: store, lifecycle,
     state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: 1, phase: 'approved' }),
+    preReview: { head: identity.branchHead, approvalCoverage: current => missionApprovalCoverage(current, identity) },
     reviewPreparation: { reviewPreparation: async () => {
       order.push('preparation');
       const loaded = await store.load();
@@ -173,9 +181,11 @@ test('plain review stands down a stale approval and starts the fresh concurrent 
     } },
     artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
   });
-  Object.assign(fake.ports, { approvalRevocation: { revoke: async (request: { round: number; operator: string; reason: string }) => {
+  Object.assign(fake.ports, { approvalRevocation: { revoke: async (request: Omit<Parameters<typeof revoke.execute>[0], 'slug' | 'occurredAt'>) => {
     order.push('revoke');
-    assert.deepEqual(request, { round: 1, operator: 'human', reason: 'Operator requested a fresh review round with px review.' });
+    assert.deepEqual(request.staleApproval, { approvedRevision: round.subject.revision, candidateRevision: 'candidate-head' });
+    assert.equal(request.round, 1);
+    assert.equal(request.operator, 'human');
     const outcome = await revoke.execute({ slug: SLUG, ...request, occurredAt: '2026-11-26T12:00:00Z' });
     assert.equal(outcome.status, 'completed');
     return { ok: true as const };
@@ -183,7 +193,12 @@ test('plain review stands down a stale approval and starts the fresh concurrent 
   await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true, operatorInvocation: true,
     operatorActor: 'human', operatorAllowanceRecoveryRound: 1 }, fake.ports);
   assert.deepEqual(order.slice(0, 5), ['revoke', 'preparation', 'human', 'tests-start', 'agent']);
-  assert.equal(store.mission().review?.rounds.at(-1)?.number, 2);
+  const [withdrawn, successor] = store.mission().review!.rounds;
+  assert.equal(successor?.number, 2);
+  assert.equal(successor?.subject.revision, 'candidate-head');
+  assert.equal(withdrawn.subject, round.subject);
+  assert.equal(withdrawn.decision?.kind === 'approved' && withdrawn.decision.supersession?.supersedingRevision, 'first-moved-head');
+  assert.equal(withdrawn.decision?.kind === 'approved' && withdrawn.decision.revocation?.cause?.kind, 'stale-approval');
   assert.equal(fake.current()?.round, 2);
 });
 

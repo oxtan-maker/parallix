@@ -31,6 +31,12 @@ export interface ChangeIdentityPort {
   sameReviewedChange?(_from: string, _to: string, _targetBranch: string): boolean;
 }
 
+/** The approved revision and live candidate that authorize an automatic stand-down. */
+export interface StaleApprovalTarget {
+  readonly approvedRevision: string;
+  readonly candidateRevision: string;
+}
+
 /**
  * Observe what the approved branch would land now.  `movedFrom` is the branch
  * revision an operation started from; it stands in for an approval recorded
@@ -67,7 +73,7 @@ function coverageRevision(round: import('../domain/review.js').ReviewRound | nul
 
 /** Coverage of a mission's current effective approval, computed with no operator input. */
 export function missionApprovalCoverage(review: Review | null, identity: ChangeIdentityPort): ApprovalCoverage | null {
-  return assessApprovalCoverage(review, observeLandedChange(review, identity));
+  return assessApprovalCoverage(review, () => observeLandedChange(review, identity));
 }
 
 /** Coverage known without reading the repository: only a recorded branch move. */
@@ -117,7 +123,8 @@ export async function recordBranchMove(request: {
   const loaded = await request.store.load(missionId(request.slug));
   if (loaded.kind !== 'found' || loaded.mission.status === 'done') { return { outcome: 'no-approval' }; }
   const review = loaded.mission.review;
-  const coverage = assessApprovalCoverage(review, observeLandedChange(review, request.identity, { landedRevision: request.landedRevision, movedFrom: request.movedFrom }));
+  const coverage = assessApprovalCoverage(review, () => observeLandedChange(review, request.identity,
+    { landedRevision: request.landedRevision, movedFrom: request.movedFrom }));
   if (!coverage || !review) { return { outcome: 'no-approval' }; }
   if (coverage.kind === 'covers') { return { outcome: 'covers' }; }
   if (coverage.kind === 'unverifiable') { return { outcome: 'unverifiable', reason: coverage.reason }; }

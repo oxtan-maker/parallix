@@ -48,7 +48,7 @@ type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, '
 
 export type TestsActionHandoffReason =
   | 'concurrent-entry' | 'mission-unavailable' | 'mission-checkout-unavailable' | 'rebase-dead-end'
-  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'repair-refused' | 'interrupted' | 'stale-approval';
+  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'repair-refused' | 'interrupted' | 'stale-approval' | 'unknown-approval-coverage';
 
 export type TestsActionOutcome =
   | { readonly kind: 'not-selected' }
@@ -209,19 +209,6 @@ export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, sl
   return tests.summary;
 }
 
-async function rebaseTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
-  slug: string, context: IntegrationContext, request: TestsActionRequest,
-  executionContext: LiveMissionExecutionContext): Promise<TestsActionOutcome | null> {
-  try {
-    await dependencies.runIntegrationRebase(slug, { baseWorktree: context.baseWorktree, baseBranch: context.baseBranch,
-      git: ports.git.git, executionContext, missionServicesFn: request.missionServicesFn });
-    return null;
-  } catch (error) {
-    if (stoppedByGateStep(ports, error)) { return handoff('rebase-dead-end', messageOf(error)); }
-    throw error;
-  }
-}
-
 async function runTestsActionGates(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
   request: TestsActionRequest, context: IntegrationContext, services: IntegrationMissionServices,
   checkout: string): Promise<GateStepDecision> {
@@ -276,6 +263,7 @@ async function resolveTestsContext(ports: IntegrateWorkflowPorts, dependencies: 
 type PreparedTestsAction = {
   readonly services: IntegrationMissionServices;
   readonly resolved: { context: IntegrationContext; executionContext: LiveMissionExecutionContext };
+  readonly checkout: string;
 };
 
 /** The lifecycle guard for a policy-selected run: never during repair, intervention, a recorded blocker or a closed lane. */
@@ -283,12 +271,12 @@ function lifecycleAllowsTests(mission: Mission): boolean {
   return fixedVerificationNextAction({ mission, policySelection: 'tests' }).kind === 'tests';
 }
 
-/** An approval whose reviewed head moved is refused here, naming the automatic fresh-review recovery. */
-function staleApprovalHandoff(ports: IntegrateWorkflowPorts, slug: string, context: IntegrationContext,
-  mission: Mission): TestsActionOutcome | null {
-  const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
-  const detail = staleApprovalDetail(ports, slug, checkout, mission.review);
-  return detail ? handoff('stale-approval', detail) : null;
+/** A tests action reports coverage blockers to its caller without mutating review authority. */
+function approvalHandoff(ports: IntegrateWorkflowPorts, slug: string, checkout: string, mission: Mission): TestsActionOutcome | null {
+  const coverage = ports.gates.approvalCoverage?.(checkout, mission.review);
+  if (coverage?.kind === 'stale') { return handoff('stale-approval', staleApprovalRecovery(slug, coverage)); }
+  return coverage?.kind === 'unverifiable' ? handoff('unknown-approval-coverage',
+    `Cannot verify approval coverage for ${slug} round ${coverage.round}: ${coverage.reason}. Restore the revision evidence and retry px review ${slug}.`) : null;
 }
 
 async function prepareTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
@@ -298,8 +286,26 @@ async function prepareTestsAction(ports: IntegrateWorkflowPorts, dependencies: T
   if (loaded.kind !== 'found' || !lifecycleAllowsTests(loaded.mission)) { return { outcome: { kind: 'not-selected' } }; }
   const resolved = await resolveTestsContext(ports, dependencies, request, services);
   if ('handoff' in resolved) { return { outcome: resolved.handoff }; }
-  const stale = staleApprovalHandoff(ports, request.slug, resolved.context, loaded.mission);
-  return stale ? { outcome: stale } : { services, resolved };
+  const checkout = ports.gates.resolveIntegrationVerificationWorktree(request.slug, { baseWorktree: resolved.context.baseWorktree });
+  const blocked = approvalHandoff(ports, request.slug, checkout, loaded.mission);
+  return blocked ? { outcome: blocked } : { services, resolved, checkout };
+}
+
+async function rebaseAndRecheckTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
+  request: TestsActionRequest, prepared: PreparedTestsAction): Promise<TestsActionOutcome | null> {
+  const { services, resolved, checkout } = prepared;
+  const { slug } = request;
+  const { baseWorktree, baseBranch } = resolved.context;
+  try {
+    await dependencies.runIntegrationRebase(slug, { baseWorktree, baseBranch, git: ports.git.git,
+      executionContext: resolved.executionContext, missionServicesFn: request.missionServicesFn });
+  } catch (error) {
+    if (stoppedByGateStep(ports, error)) { return handoff('rebase-dead-end', messageOf(error)); }
+    throw error;
+  }
+  const current = await services.store.load(missionId(slug));
+  if (current.kind !== 'found' || !lifecycleAllowsTests(current.mission)) { return { kind: 'not-selected' }; }
+  return approvalHandoff(ports, slug, checkout, current.mission);
 }
 
 export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies) {
@@ -307,13 +313,12 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     const { slug } = request;
     const prepared = await prepareTestsAction(ports, dependencies, request);
     if ('outcome' in prepared) { return prepared.outcome; }
-    const { services, resolved } = prepared;
+    const { services, resolved, checkout } = prepared;
     if (!request.preparedRevision) {
-      const rebased = await rebaseTestsAction(ports, dependencies, slug, resolved.context, request, resolved.executionContext);
-      if (rebased) { return rebased; }
+      const blocked = await rebaseAndRecheckTestsAction(ports, dependencies, request, prepared);
+      if (blocked) { return blocked; }
     }
     const { context } = resolved;
-    const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
     const head = ports.gates.captureFinalIntegrationTree(checkout);
     const tested = head.ok ? head.commit ?? null : null;
     context.missionHeadSha = tested;

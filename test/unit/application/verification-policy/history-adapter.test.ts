@@ -18,6 +18,7 @@ import type { IntegrationGateEvidence } from '../../../../src/application/ports/
 import type { CheckpointData } from '../../../../src/domain/checkpoint.js';
 import { HUMAN_REVIEW_PASS_EVENT } from '../../../../src/application/ports/verification-policy.js';
 import type { RebaseMeasurement } from '../../../../src/application/projections/verification-observation-reader.js';
+import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
 
 const at = (hour: number) => `2026-08-04T${String(hour).padStart(2, '0')}:00:00Z`;
 const rev = (value: string) => changeRevision(value.padEnd(40, '0'));
@@ -136,6 +137,23 @@ test('replays a human correction against its recorded round revision after revoc
   const agentWithoutRevision: Review = { ...legacy, rounds: [legacy.rounds[0], { ...round,
     decision: { ...decision, revision: null, source: undefined } }] };
   assert.equal(failure(mapped(agentWithoutRevision)), 'unmodelled-history');
+});
+
+test('history replays a stale approval before its authority ends and leaves its prior test evidence stale (PX-0081)', () => {
+  const approved = decide(start(), 'approve');
+  const moved = recordApprovalSuperseded(approved, { supersedingRevision: rev('b'), supersededAt: at(14), recordedBy: 'px rebase' });
+  const revoked = revokeApprovedDecision(moved, 1, { revokedAt: at(15), revokedBy: 'operator', reason: 'patch changed',
+    cause: { kind: 'stale-approval' } });
+  const receipt = gate('pass', rev('a'));
+  const oldEvidence: IntegrationGateEvidence = { ...receipt, checkout: { kind: 'present', revision: rev('b'), clean: true },
+    gates: receipt.gates.map(item => ({ ...item, proof: { state: 'stale', revision: rev('a'), observedAt: at(13) } })) };
+  const history = mapped(revoked, oldEvidence);
+  assert.deepEqual(entries(history), [{ kind: 'verdict', check: 'agent', passed: true }, { kind: 'unmodelled-change' }]);
+  assert.equal(history.ok && history.tests, 'not-current');
+  assert.deepEqual(history.ok && history.record, { passed: [], failed: [] });
+  assert.equal(revoked.rounds[0].subject, approved.rounds[0].subject);
+  assert.equal(revoked.rounds[0].decision?.revision, rev('a'));
+  assert.deepEqual(oldEvidence.gates[0].proof, { state: 'stale', revision: rev('a'), observedAt: at(13) });
 });
 
 test('maps landing failure and its verdict record, while exact and multi-gate repairs clear that record (TASK-2859.08, TASK-2867.02, TASK-2867.04)', () => {

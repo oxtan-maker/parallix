@@ -20,13 +20,15 @@ import {
   revokeApprovedDecision,
   sameReviewedChange,
   sameReviewedRevision,
+  type ChangeRevision,
   type ConfiguredReviewerEligibility,
   type Review,
+  type ReviewerDecision,
   type ReviewRevocationCause,
 } from './review.js';
 
 /** Why a mission returns to implementation; recorded on a withdrawn approval. */
-export type ReboundCause = Exclude<ReviewRevocationCause, { readonly kind: 'operator' }>;
+export type ReboundCause = Exclude<ReviewRevocationCause, { readonly kind: 'operator' | 'stale-approval' }>;
 
 const REBOUND_REASONS: Record<ReboundCause['kind'], string> = {
   'integration-gate-failure': 'Integration gates failed; the mission returned to implementation for repair.',
@@ -53,7 +55,7 @@ export type MissionCommand =
   }
   | { readonly type: 'request-changes'; readonly review: Review }
   | { readonly type: 'approve'; readonly review: Review }
-  | { readonly type: 'revoke-approval'; readonly review: Review }
+  | { readonly type: 'revoke-approval'; readonly review: Review; readonly staleCandidate?: import('./review.js').ChangeRevision }
   | { readonly type: 'integrate' };
 
 export type ReviewRepairTransitionDecision =
@@ -130,19 +132,27 @@ function requireSameReviewedRevision(mission: OpenMission, review: Review): void
  * either that subject or the revision a recorded branch move superseded it
  * with — never a revision nobody recorded.
  */
-function requireRevocationSubject(recorded: Review, revoked: Review): void {
+function requireRevocationSubject(recorded: Review, { review: revoked, staleCandidate }: Extract<MissionCommand, { type: 'revoke-approval' }>): void {
   const approved = currentReviewRound(recorded);
   const withdrawn = revoked.rounds[revoked.rounds.length - 2];
   const opened = currentReviewRound(revoked);
-  const superseding = withdrawn?.decision?.kind === 'approved' ? withdrawn.decision.supersession?.supersedingRevision : undefined;
   if (
     !withdrawn
     || !sameReviewedRevision(approved.subject, withdrawn.subject)
     || !sameReviewedChange(approved.subject.change, opened.subject.change)
-    || opened.subject.revision !== (superseding ?? approved.subject.revision)
+    || opened.subject.revision !== successorRevision(approved.subject.revision, withdrawn.decision, staleCandidate)
   ) {
     throw new MissionRuleViolation('Review decision must preserve the exact reviewed revision');
   }
+}
+
+function successorRevision(original: ChangeRevision, withdrawn: ReviewerDecision | null, staleCandidate?: ChangeRevision): ChangeRevision {
+  const decision = withdrawn?.kind === 'approved' ? withdrawn : null;
+  const superseding = decision?.supersession?.supersedingRevision;
+  if (staleCandidate && (!superseding || decision?.revocation?.cause?.kind !== 'stale-approval')) {
+    throw new MissionRuleViolation('A fresh candidate requires a proven stale approval');
+  }
+  return staleCandidate ?? superseding ?? original;
 }
 
 type SubmitForReviewCommand = Extract<MissionCommand, { readonly type: 'submit-for-review' }>;
@@ -300,7 +310,7 @@ function revokeMissionApproval(mission: Mission, command: Extract<MissionCommand
   if (!mission.review || reviewStatus(mission.review) !== 'approved') {
     throw new MissionRuleViolation('Revocation requires a current effective approval');
   }
-  requireRevocationSubject(mission.review, command.review);
+  requireRevocationSubject(mission.review, command);
   const nextStatus = reviewStatus(command.review);
   const withdrawn = command.review.rounds.at(-2)?.decision;
   const operatorCorrection = isOperatorCorrectionRevocation(command.review, nextStatus);

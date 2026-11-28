@@ -1,6 +1,6 @@
 // TASK-2620 red-to-green reproduction for the supervised integration-repair
-// loop. Reproduces the task-2591 failure and re-review on the pending
-// successor round, where the concurrent integration gate goes red.
+// loop. A stale approval gives way to a successor round, where the
+// concurrent integration gate goes red before repair and re-review.
 //
 // Durable assertions detect a run that skips the repair after the budget or
 // chains `px integrate` after `review` and merges the re-approved
@@ -60,7 +60,7 @@ async function integrate(slug: string, worktree: string, args: string[] = []): P
   });
 }
 
-test('TASK-2620, PX-0079: a red integration gate repairs once and re-reviews before human approval', async (t) => {
+test('a stale approval and red gate lead to one repair and re-review before human approval (TASK-2620, PX-0079, PX-0081)', async (t) => {
   const fixture = await openRepairFixture({ slug: 'px-2620', recordBaseline: true,
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
@@ -80,13 +80,10 @@ test('TASK-2620, PX-0079: a red integration gate repairs once and re-reviews bef
   const originalMission = original.mission;
   assert.equal(originalMission.closedAt, null);
   const approvedRounds = originalMission.review!.rounds.length;
-  // Start at the operator-opened successor. The review-start contract and
-  // lifecycle suite cover the approval stand-down through its public entry.
-  const pending = revokeApprovedDecision(originalMission.review!, approvedRounds, {
-    revokedBy: 'operator', revokedAt: '2026-09-20T12:00:00.000Z',
-    reason: 'Operator requested a fresh review round with px review.', cause: { kind: 'operator' },
-  });
-  await store.save({ ...originalMission, status: 'review', rawStatus: 'review', review: pending }, original.version);
+  fs.writeFileSync(path.join(fixture.worktree, 'feature.txt'), 'changed after approval\n');
+  const changedCandidate = seedGit(fixture.worktree, [
+    ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
+  ]);
 
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
@@ -146,26 +143,40 @@ test('TASK-2620, PX-0079: a red integration gate repairs once and re-reviews bef
 
   // The gate ran red and the bounded implementer budget attempted one repair.
   assert.equal(mission.review!.rounds.length, approvedRounds + 2,
-    `the repaired revision opens one re-review after the pending round\n${output.join('\n')}`);
-  assert.deepEqual(mission.review!.rounds[0].decision, pending.rounds[0].decision,
-    'the repair preserves the prior approval and its revocation');
+    `the stale approval opens a fresh round and the repaired revision opens one re-review\n${output.join('\n')}`);
+  const originalRound = originalMission.review!.rounds[0];
+  const priorRound = mission.review!.rounds[0];
+  assert.deepEqual(priorRound.subject, originalRound.subject, 'the prior round still names the original candidate');
+  assert.ok(priorRound.decision?.kind === 'approved');
+  const { revocation, supersession, ...judgment } = priorRound.decision;
+  assert.equal(revocation?.cause?.kind, 'stale-approval');
+  assert.equal(judgment.revision, fixture.approvedRevision);
+  assert.deepEqual(judgment, originalRound.decision,
+    'the repair preserves the prior judgment and its provenance');
+  assert.deepEqual(supersession, {
+    supersedingRevision: changedCandidate,
+    supersededAt: revocation?.revokedAt,
+    recordedBy: 'px review',
+  }, 'direct review records which candidate superseded the approval at stand-down');
+  assert.equal(mission.review!.rounds[1]?.subject.revision, changedCandidate);
   assert.equal(prompts.repair.length, 1, 'the bounded repair budget attempted one repair');
   assert.equal(prompts.review.length, 2, 'the repaired revision received one independent re-review');
   assert.equal(readIntegrationGateResult(fixture.worktree)?.status, 'passed', 'the real gate passed after the committed repair');
-  const history = await new SqliteMissionStore(fixture.database).checkpointHistory(mission.id);
+  assert.ok(store.checkpointHistory, 'the production store must expose checkpoint history');
+  const history = await store.checkpointHistory(mission.id);
   assert.deepEqual(history.find(version => version.checkpoint.name === 'CP-1')?.checkpoint.goalCheck,
     originalMission.checkpoints.find(cp => cp.name === 'CP-1')?.goalCheck,
     'the new evidence leaves the earlier implementation checkpoint in history (TASK-2695)');
   assert.equal(mission.checkpoints.some(cp => cp.repair), false,
-    'an operator-requested fresh round uses the normal policy repair instead of retaining an integration incident');
+    'the successor uses normal policy repair without retaining an integration incident');
   assert.equal(reviewStatus(mission.review!), 'approved', 'the repaired revision was re-reviewed and approved');
   assert.equal(code, 0, 'the run stops cleanly without failing');
   assert.equal(mission.status, 'review', 'the re-approved mission waits for human review');
   assert.equal(events.at(-1)?.to_status, 'review', 'agent approval cannot advance the lane');
 
-  // AC3: the repair agent is told the story: approved revision, failed gate, command, logs.
+  // AC3: the repair agent sees the failed candidate, check and captured output.
   const repair = prompts.repair.join('\n');
-  assert.match(repair, new RegExp(fixture.approvedRevision), 'the repair prompt names the approved revision');
+  assert.match(repair, new RegExp(changedCandidate), 'the repair prompt names the candidate that failed its tests');
   assert.match(repair, /Integration tests failed on/, 'the repair prompt carries the failed policy tests join');
   assert.match(repair, /repaired\.txt is missing/, 'the repair prompt carries the captured gate output');
   // AC6: the re-review uses the normal reviewer contract and names the repaired interdiff.
@@ -377,7 +388,7 @@ test('public integrate dry-run reports readiness from recorded facts and records
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseBefore, 'dry-run does not land');
 });
 
-test('fresh approval retains green tests and ready integrate dry-run preserves the checkout (PX-0079)', async t => {
+test('repeat review retains approval and green tests before integrate dry-run (PX-0079, PX-0081)', async t => {
   const slug = 'px-9902';
   const artifact = reviewJoinPolicyArtifact();
   artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 9) });
@@ -396,6 +407,8 @@ test('fresh approval retains green tests and ready integrate dry-run preserves t
   const before = fixture.git(fixture.repo, refs);
   const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(fixture.database));
   const mission = await fixture.load();
+  const rounds = mission.review!.rounds;
+  assert.equal(reviewStatus(mission.review!), 'approved');
   const configuration = resolveConfiguration(process.env);
   const receipt = await createIntegrationVerificationEvidencePort(configuration).start(fixture.worktree, [gate], { missionId: mission.id, operatorInvocation: false });
   assert.ok(receipt);
@@ -410,10 +423,11 @@ test('fresh approval retains green tests and ready integrate dry-run preserves t
   t.after(() => setLogger(previousLogger));
   const runCommand = (args: string[]) => run(args, { baseCwd: fixture.worktree, log, error: log });
   assert.equal(await runCommand(['review', slug]), 0, output.join('\n'));
-  assert.match(output.join('\n'), /stood down the approval.*continuing in the fresh review round/);
-  assert.match(output.join('\n'), /Reviewer approval recorded/);
+  assert.doesNotMatch(output.join('\n'),
+    /stood down the approval|Reviewer approval recorded|Repository gate \(integration\): .* started/);
   const rereviewed = await fixture.load();
   assert.equal(reviewStatus(rereviewed.review!), 'approved');
+  assert.deepEqual(rereviewed.review!.rounds, rounds, 'repeat review preserves the stored approval and round');
   assert.deepEqual(readIntegrationGateResult(fixture.worktree), recorded);
 
   assert.equal(await runCommand(['review', slug, '--submit-review', 'approve']), 0, output.join('\n'));

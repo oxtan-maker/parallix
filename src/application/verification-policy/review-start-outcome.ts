@@ -119,9 +119,11 @@ function agentVerdict(start: ReviewStartDecision, round: ReviewRound | null,
     // A publication that judged another revision than the one the round's reviewer requirement governs is stale
     // evidence, as review authority holds. That revision is the policy's, which may be later than the round's start.
     const governed = reviewerRequirementRevision(round);
-    // Only effective judgments count, and the first one stands as in review authority: a later retry or a later
-    // failed publication neither replaces nor erases it.
-    const judged = round.reviewerResults.filter(result => result.revision === governed && isEffectiveReviewerResult(result));
+    // A stale-coverage withdrawal ends current authority but still leaves the original action's verdict.
+    const revocation = round.decision?.kind === 'approved' ? round.decision.revocation : null;
+    const judged = round.reviewerResults.filter(result => result.revision === governed && isEffectiveReviewerResult(
+      revocation?.cause?.kind === 'stale-approval' && result.revokedAt === revocation.revokedAt
+        ? { ...result, revokedAt: null } : result));
     const own = judged.find(result => start.agentRunId !== null && result.runId === start.agentRunId)
       ?? judged.find(result => result.reviewerId === reviewer && onlyStartOfReviewer
         && (!result.runId || !claimed.has(result.runId)));

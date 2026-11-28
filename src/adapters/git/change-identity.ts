@@ -69,9 +69,6 @@ export function createGitChangeIdentity(
 
   let heads: ReadonlyMap<string, string> | null = null;
   const headOf = (branch: string): string | null => {
-    if (options.snapshotBranchHeads !== true) {
-      return text(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
-    }
     if (heads === null) {
       const listing = text(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads']);
       if (listing === null) { return text(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]); }
@@ -119,7 +116,12 @@ export function createGitChangeIdentity(
       return lineage !== null && lineage.every(step => samePatch(step.from, step.to));
     },
     beginRead: () => { heads = null; },
-    branchHead: (branch) => commit(headOf(branch) ?? ''),
+    branchHead: branch => {
+      if (options.snapshotBranchHeads) { return commit(headOf(branch) ?? ''); }
+      const head = text(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+      if (!head || !/^[0-9a-f]{40,64}$/i.test(head)) { return null; }
+      return memo(`commit\0${head}`, () => head);
+    },
     changeIdentity: (revision, target, changeOptions) => {
       const sha = commit(revision);
       const base = sha ? mergeBase(target, sha) : null;
