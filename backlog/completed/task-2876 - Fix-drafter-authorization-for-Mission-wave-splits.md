@@ -1,8 +1,8 @@
 ---
 id: TASK-2876
 title: Fix drafter authorization for Mission wave splits
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-11-27 12:08'
 labels:
   - bug

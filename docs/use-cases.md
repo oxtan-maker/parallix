@@ -202,8 +202,10 @@ not inherit one oversized contract.
 **Confidence:** Confirmed for draft readiness and recorded planning. Wave
 conversion assigns deterministic child identities, validates every complete
 child contract and its acyclic prerequisite graph, and commits the parent and
-all children atomically. The parent remains a visible, non-executable planning
-container; `px status` reports each child, its recorded prerequisites, and the
+all children atomically. A drafter can run `px split` while it owns the parent’s
+live draft operation. Later inherited writes to a child require an operation
+for that child. The parent remains a visible, non-executable planning container.
+`px status` reports each child, its recorded prerequisites, and the
 `px draft <child-id>` entry point. Wave children are owned by their Mission
 records and do not have separate Backlog task files; review, repair and
 integration continue from Mission status, labels and recorded agent identity.

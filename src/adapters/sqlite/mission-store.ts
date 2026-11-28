@@ -242,7 +242,10 @@ export class SqliteMissionStore implements MissionStore {
     try {
       const parentVersion = await this.persistAggregate(parent, expectedVersion);
       const childVersions: MissionVersion[] = [];
-      for (const child of children) { childVersions.push(await this.persistAggregate(child, null)); }
+      // The parent draft owns creation of its wave children in this transaction.
+      for (const child of children) {
+        childVersions.push(await this.persistAggregate(child, null, parent.id));
+      }
       await this.db.commitTransaction();
       return { parentVersion, childVersions };
     } catch (error) {
@@ -296,8 +299,9 @@ export class SqliteMissionStore implements MissionStore {
   private async persistAggregate(
     mission: Mission,
     expectedVersion: MissionVersion | null,
+    authorizingMissionId: MissionId = mission.id,
   ): Promise<MissionVersion> {
-    await authorizeSqliteMissionWrite(this.db, mission.id);
+    await authorizeSqliteMissionWrite(this.db, authorizingMissionId);
     // MissionStore is a public persistence port: callers other than the brief
     // service may save an aggregate, so reject an invalid brief or gate list
     // before any relational row can make a Mission unloadable on restart.

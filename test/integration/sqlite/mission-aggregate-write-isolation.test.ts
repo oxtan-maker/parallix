@@ -17,7 +17,12 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import type { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
+import { SqliteWorkflowOperationStore } from '../../../src/adapters/sqlite/workflow-operation-store.js';
+import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
+import { bindInheritedWorkflowAuthorization } from '../../../src/composition/workflow-authorization.js';
 import { approveLargeMissionRiskException, convertMissionToWave, type MissionWaveChildContract } from '../../../src/domain/mission-wave.js';
+import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 
 const MISSION_ID = missionId('task-9002');
 
@@ -76,6 +81,28 @@ function waveChild(title: string, dependsOn: readonly number[] = []): MissionWav
     criteria: [`${title} passes`], checkpoints: [{ name: 'CP-1', description: `Implement ${title}` }],
     gates: ['npm test'], predictedNelBucket: 'Medium', classification: 'ai_sdlc',
   };
+}
+
+async function inheritDraftOperation(
+  db: SqliteDatabaseAdapter,
+  mission: Mission,
+  { inheritedGeneration, phase = 'executing' }: {
+    inheritedGeneration?: number;
+    phase?: WorkflowOperation['phase'];
+  } = {},
+): Promise<void> {
+  const operation: WorkflowOperation = {
+    id: 'wave-draft', requestKey: 'wave-draft', repositoryId: mission.repositoryId, missionId: mission.id,
+    command: 'draft:create', generation: 2, phase, providerStarted: true,
+    agent: 'codex', reviewer: null, originalStatus: 'backlog', previousAssignee: null,
+    owner: { pid: process.pid, identity: 'wave-draft-owner' },
+    createdAt: '2026-11-04T10:00:00Z', updatedAt: '2026-11-04T10:00:00Z', reason: null,
+  };
+  await new SqliteWorkflowOperationStore(db, mission.repositoryId).insert(operation);
+  bindInheritedWorkflowAuthorization(resolveConfiguration({
+    PARALLIX_WORKFLOW_OPERATION: operation.id,
+    PARALLIX_WORKFLOW_GENERATION: String(inheritedGeneration ?? operation.generation),
+  }), undefined, mission, db);
 }
 
 // Only the immutable empty schema is shared; every case owns its copied file,
@@ -299,6 +326,90 @@ test('a failed child insert rolls back the parent and every prospective child (P
     assert.equal((await store.load(missionId('task-9005.01'))).kind, 'missing');
     assert.equal((await store.load(missionId('task-9005.02'))).kind, 'missing');
   } finally {
+    await close();
+  }
+});
+
+test('an inherited draft can split its owned Mission into a wave (TASK-2876)', async () => {
+  const { db, store, close } = await openStore();
+  try {
+    const original = waveParent('task-9006');
+    const version = await store.save(original, null);
+    const wave = convertMissionToWave(original, [waveChild('foundation'), waveChild('consumer', [1])]);
+    await inheritDraftOperation(db, original);
+
+    await store.saveWave(wave.parent, version, wave.children);
+
+    const parent = await store.load(original.id);
+    const first = await store.load(missionId('task-9006.01'));
+    const second = await store.load(missionId('task-9006.02'));
+    assert.equal(parent.kind, 'found');
+    assert.deepEqual(parent.mission.wave?.children, ['task-9006.01', 'task-9006.02']);
+    assert.equal(first.kind, 'found');
+    assert.equal(first.mission.waveParentId, original.id);
+    assert.equal(second.kind, 'found');
+    assert.equal(second.mission.waveParentId, original.id);
+    assert.deepEqual(second.mission.dependencies, [first.mission.id]);
+  } finally {
+    configureMissionWriteAuthorization(null);
+    await close();
+  }
+});
+
+const rejectedDraftOwners = [
+  { name: 'a stale generation', authority: { inheritedGeneration: 1 }, error: /Workflow ownership was fenced or stopped/ },
+  { name: 'a stopped operation', authority: { phase: 'stopped' }, error: /Workflow ownership was fenced or stopped/ },
+  { name: 'an operation for another Mission', authority: {}, operationSlug: 'task-9008', error: /Inherited workflow does not own this mission/ },
+] as const;
+
+for (const owner of rejectedDraftOwners) {
+  test(`a wave split rejects ${owner.name} without persisting any changes (TASK-2876)`, async () => {
+    const { db, store, close } = await openStore();
+    try {
+      const original = waveParent('task-9007');
+      const version = await store.save(original, null);
+      const wave = convertMissionToWave(original, [waveChild('first'), waveChild('second')]);
+      let operationMission = original;
+      if ('operationSlug' in owner) {
+        operationMission = waveParent(owner.operationSlug);
+        await store.save(operationMission, null);
+      }
+      await inheritDraftOperation(db, operationMission, owner.authority);
+
+      await assert.rejects(store.saveWave(wave.parent, version, wave.children), owner.error);
+
+      const parent = await store.load(original.id);
+      assert.equal(parent.kind, 'found');
+      assert.equal(parent.version, version);
+      assert.equal(parent.mission.wave, null);
+      for (const child of wave.children) {
+        assert.equal((await store.load(child.id)).kind, 'missing');
+      }
+    } finally {
+      configureMissionWriteAuthorization(null);
+      await close();
+    }
+  });
+}
+
+test('an inherited parent draft cannot save a wave child on its own (TASK-2876)', async () => {
+  const { db, store, close } = await openStore();
+  try {
+    const original = waveParent('task-9009');
+    const version = await store.save(original, null);
+    const wave = convertMissionToWave(original, [waveChild('first'), waveChild('second')]);
+    await inheritDraftOperation(db, original);
+    await store.saveWave(wave.parent, version, wave.children);
+    const child = await store.load(missionId('task-9009.01'));
+    assert.equal(child.kind, 'found');
+
+    await assert.rejects(
+      store.save({ ...child.mission, title: 'Unauthorized change' }, child.version),
+      /Inherited workflow does not own this mission/,
+    );
+    assert.deepEqual(await store.load(child.mission.id), child);
+  } finally {
+    configureMissionWriteAuthorization(null);
     await close();
   }
 });
