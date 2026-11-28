@@ -18,6 +18,7 @@ import { mkdtemp } from '../../helpers/temp-dir.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { seedGit } from '../../fixtures/git-repository.js';
 import fs from 'node:fs';
 import { devNull } from 'node:os';
 import path from 'node:path';
@@ -159,9 +160,9 @@ const TASK_FILE = 'backlog/tasks/task-9001 - Example-task.md';
  * git operations it asserts on.
  */
 function gitFixture(root: string) {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull };
   const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull },
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
   }).trim();
   const head = () => git('rev-parse', 'HEAD');
   const commit = (files: Record<string, string>, message: string) => {
@@ -169,8 +170,7 @@ function gitFixture(root: string) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), content);
     }
-    git('add', '-A');
-    git('commit', '-q', '--no-verify', '-m', message);
+    seedGit(root, [['add', '-A'], ['commit', '-q', '--no-verify', '-m', message]], env);
   };
   return { root, git, head, commit, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }

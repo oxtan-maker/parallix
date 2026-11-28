@@ -11,7 +11,6 @@ function installLauncherProbes(): void {
 // The fixture agent publishes through the same owners as a real agent verdict.
 // The pinned process boundary is exercised separately from the full workflow.
 export async function installReviewRepairAgent(options: {
-  requestChanges: (_input: { slug: string; version: number }) => Promise<void>;
   approve: (_input: { slug: string; version: number }) => Promise<void>;
   resolve: (_input: { slug: string; version: number; worktree: string }) => Promise<void>;
 }): Promise<void> {
@@ -38,10 +37,7 @@ export async function installReviewRepairAgent(options: {
       const phase = isReviewer ? 'review' : 'repair';
       if (status.missionStatus !== (isReviewer ? 'review' : 'active')) { throw new Error(`${phase} started in ${status.missionStatus}`); }
       fs.appendFileSync(childEnvironment.TASK_2582_TRACE!, JSON.stringify({ phase, status: status.missionStatus, entry: childEnvironment.PARALLIX_CLI_ENTRYPOINT, cli }) + '\n');
-      if (isReviewer && !fs.existsSync(childEnvironment.TASK_2582_REVIEWED!)) {
-        fs.writeFileSync(childEnvironment.TASK_2582_REVIEWED!, 'requested changes');
-        await options.requestChanges({ slug, version: status.version });
-      } else if (isReviewer) {
+      if (isReviewer) {
         await options.approve({ slug, version: status.version });
       } else {
         await options.resolve({ slug, version: status.version, worktree });

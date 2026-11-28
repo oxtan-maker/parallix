@@ -23,7 +23,7 @@ import { openRepairFixture, fixturePolicyBinding, type RepairFixture } from '../
 import { enterReviewVia } from './review-repair-recovery.js';
 import { seedGit } from './git-repository.js';
 
-export type ParityScenario = "first-review preparation" | 'interrupted-pending-review' | 'findings-resolution' | 'human-intervention' | 'already-approved';
+export type ParityScenario = "first-review preparation" | 'interrupted-pending-review' | 'findings-request' | 'findings-resolution' | 'human-intervention' | 'already-approved';
 
 export interface ParityOutcome {
   readonly code: number;
@@ -51,12 +51,45 @@ async function approveThroughDecisionOwner(fixture: RepairFixture, store: Sqlite
   assert.deepEqual(approved, { outcome: 'recorded' });
 }
 
+async function requestChangesThroughDecisionOwner(fixture: RepairFixture, store: SqliteMissionStore,
+  reviewer: string, revision: string, finding = '## F1: Needs a fix', comment = 'fixture verdict'): Promise<void> {
+  const requested = await recordRequestedChanges(fixture.slug, {
+    findings: reviewFindingsFromMessage(finding), comment, decidedAt: new Date().toISOString(),
+    expectedVersion: await fixture.version(), revision,
+    result: reviewerResultAttribution(reviewer, { status: 0 }),
+  }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
+  assert.deepEqual(requested, { outcome: 'recorded' });
+}
+
+async function recordRepair(fixture: RepairFixture, store: SqliteMissionStore, mission: Mission,
+  repair: { content: string; summary: string; finding: string; evidence: string }): Promise<void> {
+  fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), repair.content);
+  const resultingRevision = seedGit(fixture.worktree, [
+    ['add', 'fix.txt'], ['commit', '-qm', repair.summary], ['rev-parse', 'HEAD'],
+  ]);
+  const proof = await new MissionCheckpointService(store).record({
+    operationId: 'review-fixture-repair-proof', missionId: mission.id, capabilities: new Set(['checkpoint:record']),
+    expectedVersion: missionVersion(await fixture.version()), checkpoint: { missionId: mission.id,
+      name: 'CP-1', nextActionText: 'Independent review', goalCheck: [{ criterion: 'feature ships', evidence: 'fix.txt:1' }] },
+  });
+  assert.equal(proof.status, 'completed', proof.error?.message ?? 'record the repair checkpoint');
+  const resolved = await recordImplementerResolution(fixture.slug, {
+    itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId(repair.finding) }],
+    evidence: repair.evidence, resultingRevision,
+    respondedAt: new Date().toISOString(), expectedVersion: Number(proof.value!.version),
+  }, { missionStore: store });
+  assert.deepEqual(resolved, { outcome: 'recorded' });
+}
+
 /** The durable starting state of a scenario; every entry starts from the same bytes. */
 async function openState(scenario: ParityScenario, fixture: RepairFixture, store: SqliteMissionStore, original: Mission): Promise<void> {
   const save = async (mission: Mission) => { await store.save(mission, missionVersion(await fixture.version())); };
   const active = { ...original, status: 'active', rawStatus: 'active' } as Mission;
-  if (scenario === "first-review preparation") {
+  if (scenario === "first-review preparation" || scenario === 'findings-request') {
     await save({ ...active, closedAt: null, review: null } as Mission);
+  } else if (scenario === 'findings-resolution') {
+    const round = original.review!.rounds.at(-1)!;
+    await requestChangesThroughDecisionOwner(fixture, store, round.reviewer, String(round.subject.revision));
   } else if (scenario === 'interrupted-pending-review') {
     await save(active);
   } else if (scenario === 'already-approved') {
@@ -69,11 +102,13 @@ async function openState(scenario: ParityScenario, fixture: RepairFixture, store
 export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board', t: TestContext): Promise<ParityOutcome> {
   const findingsResolution = scenario === 'findings-resolution';
   const pending = findingsResolution || scenario === 'interrupted-pending-review' || scenario === 'human-intervention';
-  const slug = findingsResolution ? 'px-2817' : 'task-entry-parity';
+  const findingsRequest = scenario === 'findings-request';
+  const slug = findingsResolution || findingsRequest ? 'px-2817' : 'task-entry-parity';
   // Start the multi-round case at the first pending review. The first-review
   // scenario separately checks preparation from Active through both entries.
   const fixture = await openRepairFixture({
     slug, configuredVerification: !findingsResolution,
+    ...(findingsRequest ? { reviewActionLimit: 4 } : {}),
     state: pending ? 'undecided-review' : 'approved-integration', verificationPolicy: fixturePolicyBinding(),
     // POMDP runs the required check for the revision before a candidate may reach integration,
     // so every parity scenario pins a passing gate; the case stays about entry-point parity.
@@ -96,7 +131,6 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
   // The entry itself still uses the public CLI or board controller. Agent doubles
   // publish through the same decision owners without starting another CLI graph.
   const invoke = (args: string[]) => runCli(args, { operatorInvocation: false, baseCwd: fixture.worktree, log: text => { messages.push(text); return text; }, error: text => { messages.push(text); return text; } });
-  let reviewLaunches = 0;
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
     invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
     resultPromise: (async () => {
@@ -104,35 +138,17 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
       const round = mission.review!.rounds.at(-1)!;
       if (/^Mode: review\./m.test(prompt)) {
         launches.push('review');
-        reviewLaunches += 1;
         const revision = String(round.reviewerPolicy?.revision ?? round.subject.revision);
-        if (scenario === 'findings-resolution' && reviewLaunches === 1) {
-          const requested = await recordRequestedChanges(fixture.slug, {
-            findings: reviewFindingsFromMessage('## F1: Needs a fix'),
-            comment: 'fixture verdict', decidedAt: new Date().toISOString(),
-            expectedVersion: await fixture.version(), revision,
-            result: reviewerResultAttribution(round.reviewer, { status: 0 }),
-          }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
-          assert.deepEqual(requested, { outcome: 'recorded' });
+        if (scenario === 'findings-request') {
+          await requestChangesThroughDecisionOwner(fixture, store, round.reviewer, revision);
         } else {
           await approveThroughDecisionOwner(fixture, store, round.reviewer, revision);
         }
       } else {
         launches.push('implement');
-        fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), 'fixed\n');
-        seedGit(fixture.worktree, [['add', 'fix.txt'], ['commit', '-m', 'fix F1']]);
-        const proof = await new MissionCheckpointService(store).record({
-          operationId: 'parity-repair-proof', missionId: mission.id, capabilities: new Set(['checkpoint:record']),
-          expectedVersion: missionVersion(await fixture.version()), checkpoint: { missionId: mission.id,
-            name: 'CP-1', nextActionText: 'Independent review', goalCheck: [{ criterion: 'feature ships', evidence: 'fix.txt:1' }] },
+        await recordRepair(fixture, store, mission, {
+          content: 'fixed\n', summary: 'fix F1', finding: 'F1', evidence: 'fixed in fix.txt',
         });
-        assert.equal(proof.status, 'completed', proof.error?.message ?? 'repair evidence recorded');
-        const resolved = await recordImplementerResolution(fixture.slug, {
-          itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
-          evidence: 'fixed in fix.txt', resultingRevision: fixture.git(fixture.worktree, ['rev-parse', 'HEAD']),
-          respondedAt: new Date().toISOString(), expectedVersion: await fixture.version(),
-        }, { missionStore: store });
-        assert.deepEqual(resolved, { outcome: 'recorded' });
       }
       return { status: 0, stdout: '', stderr: '' };
     })(),
@@ -186,14 +202,10 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
       if (/^Mode: act-on-review\./m.test(prompt)) {
         launches.push('implement');
         jointRepairPrompt = prompt;
-        fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), 'fixed together\n');
-        fixture.git(fixture.worktree, ['add', 'fix.txt']);
-        fixture.git(fixture.worktree, ['commit', '-m', 'fix joined verification findings']);
-        assert.equal(await invoke(['checkpoint', 'record', '--slug', fixture.slug, '--name', 'CP-1',
-          '--next', 'Independent review', '--criterion', 'feature ships', '--evidence', 'fix.txt:1']), 0, messages.join('\n'));
-        const round = (await fixture.load()).review!.rounds.at(-1)!;
-        assert.equal(await invoke(['resolve', '--slug', fixture.slug, '--actor', round.implementer,
-          '--finding', 'A1', '--fixed', 'joint repair prompt carried the gate and agent findings']), 0, messages.join('\n'));
+        await recordRepair(fixture, store, await fixture.load(), {
+          content: 'fixed together\n', summary: 'fix joined verification findings', finding: 'A1',
+          evidence: 'joint repair prompt carried the gate and agent findings',
+        });
         return { status: 0, stdout: '', stderr: '' };
       }
       reviewerLaunches += 1;
@@ -213,11 +225,12 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
         await new Promise(resolve => setTimeout(resolve, 10));
       }
       const round = (await fixture.load()).review!.rounds.at(-1)!;
-      const verdict = dualFailure && reviewerLaunches === 1
-        ? ['request-changes', '--finding', 'A1', '--summary', 'agent finding']
-        : ['approve'];
-      assert.equal(await invoke(['verdict', verdict[0], '--slug', fixture.slug, '--actor', round.reviewer,
-        ...verdict.slice(1), '--comment', dualFailure && reviewerLaunches === 1 ? 'fixture red' : 'fixture pass']), 0);
+      const revision = String(round.reviewerPolicy?.revision ?? round.subject.revision);
+      if (dualFailure && reviewerLaunches === 1) {
+        await requestChangesThroughDecisionOwner(fixture, store, round.reviewer, revision, '## A1: agent finding', 'fixture red');
+      } else {
+        await approveThroughDecisionOwner(fixture, store, round.reviewer, revision);
+      }
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));

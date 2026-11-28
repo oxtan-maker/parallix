@@ -82,40 +82,45 @@ test('an unknown bookkeeping kind is not whitelisted', t => {
   assert.equal(missionApprovalCoverage(approval(approved), createGitChangeIdentity(root))?.kind, 'stale');
 });
 
+function equivalentRebase(t: TestContext, order: 'before' | 'after') {
+  const { root, approved } = approvedBranch(t);
+  const bookkeeping = () => {
+    fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted by hook\n');
+    return ['commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook')];
+  };
+  fs.writeFileSync(path.join(root, 'unrelated.txt'), 'advance main\n');
+  seedGit(root, [
+    ...(order === 'before' ? [bookkeeping()] : []),
+    ['checkout', '-q', 'main'],
+    ['add', 'unrelated.txt'],
+    ['commit', '-qm', 'unrelated main change'],
+    ['rebase', '-q', 'main', branch],
+  ]);
+  fs.mkdirSync(path.join(root, 'backlog'));
+  fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: integration\n');
+  seedGit(root, [
+    ...(order === 'after' ? [bookkeeping()] : []),
+    ['add', 'backlog'],
+    ['commit', '-qm', 'legacy backlog transition'],
+  ]);
+  return { root, review: approval(approved) };
+}
+
 for (const order of ['before', 'after'] as const) {
   test(`tagged bookkeeping ${order} an equivalent rebase preserves approval`, t => {
-    const { root, approved } = approvedBranch(t);
-    const bookkeeping = () => {
-      fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted by hook\n');
-      return ['commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook')];
-    };
-    if (order === 'before') { seedGit(root, [bookkeeping()]); }
-    fs.writeFileSync(path.join(root, 'unrelated.txt'), 'advance main\n');
-    seedGit(root, [
-      ['checkout', '-q', 'main'],
-      ['add', 'unrelated.txt'],
-      ['commit', '-qm', 'unrelated main change'],
-      ['rebase', '-q', 'main', branch],
-    ]);
+    const { root, review } = equivalentRebase(t, order);
+    assert.equal(missionApprovalCoverage(review, createGitChangeIdentity(root))?.kind, 'covers');
+  });
 
-    fs.mkdirSync(path.join(root, 'backlog'));
-    fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: integration\n');
-    seedGit(root, [
-      ...(order === 'after' ? [bookkeeping()] : []),
-      ['add', 'backlog'],
-      ['commit', '-qm', 'legacy backlog transition'],
-    ]);
-
-    const identity = createGitChangeIdentity(root);
-    const review = approval(approved);
-    assert.equal(missionApprovalCoverage(review, identity)?.kind, 'covers');
+  test(`tagged bookkeeping ${order} a rebase cannot hide a later unreviewed change`, t => {
+    const { root, review } = equivalentRebase(t, order);
     fs.writeFileSync(path.join(root, 'unrelated.txt'), 'unreviewed patch\n');
     fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // reformatted by hook\n');
     seedGit(root, [
       ['commit', '-qm', 'unreviewed change', '--', 'unrelated.txt'],
       ['commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook')],
     ]);
-    assert.equal(missionApprovalCoverage(review, identity)?.kind, 'stale');
+    assert.equal(missionApprovalCoverage(review, createGitChangeIdentity(root))?.kind, 'stale');
   });
 }
 

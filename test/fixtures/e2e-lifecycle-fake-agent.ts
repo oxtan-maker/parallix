@@ -1,16 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createMissionApplicationServices } from '../../src/composition/application-services.js';
 import { createMissionAuthority } from '../../src/composition/mission-authority.js';
+import { checkpointEvidenceReferences } from '../../src/composition/mission-services.js';
 import { MissionAuthoringService } from '../../src/application/mission-authoring-service.js';
+import { MissionBriefService } from '../../src/application/mission-brief-service.js';
+import { MissionCheckpointService } from '../../src/application/mission-checkpoint-service.js';
+import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
 import { missionId } from '../../src/domain/mission.js';
 import { currentReviewRound } from '../../src/domain/review.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
-
-function services(root = process.cwd()) {
-  return createMissionApplicationServices(root);
-}
 
 function value(prompt: string, expression: RegExp): string | null {
   return prompt.match(expression)?.[1]?.trim() ?? null;
@@ -84,21 +83,23 @@ async function runFakeLifecycleAgent(prompt: string, worktree?: string) {
 
   if (/^Mode: execute after lock\./m.test(prompt)) {
     write(path.join(root, 'deliverable.txt'), 'fake execute output\n');
-    const missionServices = await services(root);
+    const { store, db } = await createMissionAuthority(root);
+    const checkpoints = new MissionCheckpointService(store, { ...checkpointEvidenceReferences(), rootFor: () => root });
+    const brief = new MissionBriefService(store, new SqliteOperationalHistoryRepository(db));
     for (const [name, criterion, evidence, next] of [['CP-1', 'The lifecycle reaches integration through the real CLI', 'deliverable.txt:1', 'Run review.'], ['CP-2', 'The lifecycle reaches integration through the real CLI', 'deliverable.txt:1', 'Approve the mission in review.']] as const) {
-      let recorded: Awaited<ReturnType<typeof missionServices.checkpoints.record>> | undefined;
+      let recorded: Awaited<ReturnType<typeof checkpoints.record>> | undefined;
       for (let attempt = 0; attempt < 5; attempt += 1) {
-        const loaded = await missionServices.store.load(missionId(slug));
+        const loaded = await store.load(missionId(slug));
         if (loaded.kind !== 'found') { throw new Error(`fake agent could not read ${slug}`); }
-        recorded = await missionServices.checkpoints.record({ operationId: `fake-${slug}-${name}`, missionId: missionId(slug), expectedVersion: loaded.version, capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: missionId(slug), name, goalCheck: [{ criterion, evidence }], nextActionText: next } });
+        recorded = await checkpoints.record({ operationId: `fake-${slug}-${name}`, missionId: missionId(slug), expectedVersion: loaded.version, capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: missionId(slug), name, goalCheck: [{ criterion, evidence }], nextActionText: next } });
         if (recorded.status === 'completed') { break; }
         await new Promise(resolve => setImmediate(resolve));
       }
       if (recorded?.status !== 'completed') { throw new Error(`fake checkpoint ${name} failed: ${recorded?.error?.message ?? 'no receipt'}`); }
     }
-    const loaded = await missionServices.store.load(missionId(slug));
+    const loaded = await store.load(missionId(slug));
     if (loaded.kind !== 'found') { throw new Error(`fake agent could not read ${slug}`); }
-    const completion = await missionServices.brief.markSuccessCriteriaComplete({ operationId: `fake-${slug}-complete`, missionId: missionId(slug), expectedVersion: loaded.version, capabilities: new Set(['mission:context']), criterion: 'all' });
+    const completion = await brief.markSuccessCriteriaComplete({ operationId: `fake-${slug}-complete`, missionId: missionId(slug), expectedVersion: loaded.version, capabilities: new Set(['mission:context']), criterion: 'all' });
     if (completion.status !== 'completed') { throw new Error(`fake criterion completion failed: ${completion.error?.message}`); }
   }
 

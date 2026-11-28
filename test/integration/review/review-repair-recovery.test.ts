@@ -11,7 +11,9 @@ import { reviewStatistics } from '../../../src/application/services/review-stati
 // both reach the same review owner, so the observable outcome must be identical.
 for (const phase of ['recovery', 'failed-check'] as const) {
   it(`running CLI ${phase} with inferred slug (TASK-2766)`, { timeout: 10000 }, async t => {
-    await retainedRepairCase(phase, true, t);
+    // Exercise branch inference on the DB-owned mission path. The board cases
+    // still cover the legacy mirror alongside this CLI path.
+    await retainedRepairCase(phase, true, t, false, 'cli', 'px-2766');
   });
   it(`board review preparation ${phase} reaches the shared review owner (TASK-2817)`, { timeout: 10000 }, async t => {
     await retainedRepairCase(phase, false, t, false, 'board');
@@ -25,7 +27,8 @@ const HANDOFF_LANES = ['active>review'];
 const PARITY: ReadonlyArray<{ scenario: ParityScenario; rounds: number; launches: string[]; lanes: string[]; code: number; status: string; returns: number | null }> = [
   { scenario: "first-review preparation", rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
   { scenario: 'interrupted-pending-review', rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
-  { scenario: 'findings-resolution', rounds: 2, launches: ['review', 'implement', 'review'], lanes: ['review>active', 'active>review'], code: 0, status: 'review', returns: 1 },
+  { scenario: 'findings-request', rounds: 1, launches: ['review'], lanes: ['active>review', 'review>active'], code: 0, status: 'active', returns: 1 },
+  { scenario: 'findings-resolution', rounds: 2, launches: ['implement', 'review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 1 },
   { scenario: 'human-intervention', rounds: 1, launches: [], lanes: [], code: 1, status: 'active', returns: null },
 ];
 for (const expected of PARITY) {
@@ -45,7 +48,10 @@ for (const expected of PARITY) {
       assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), entryExpected.lanes, 'no duplicate lane event');
       assert.equal(reviewStatistics(outcome.mission.review!).total, entryExpected.returns,
         'the public entry preserves the fixed-sequence statistics trace (TASK-2859.11)');
-      if (expected.scenario === 'human-intervention' && entry === 'cli') {
+      if (expected.scenario === 'findings-request') {
+        assert.equal(outcome.mission.review!.rounds[0].decision?.kind, 'changes-requested');
+        assert.notEqual(outcome.mission.review!.intervention ?? null, null, 'the action limit leaves the recorded finding available for resumption');
+      } else if (expected.scenario === 'human-intervention' && entry === 'cli') {
         assert.notEqual(outcome.mission.review!.intervention ?? null, null, 'an automatic entry cannot clear the stop');
       } else {
         assert.equal(reviewStatus(outcome.mission.review!), 'approved', 'approval came from the reviewer launch');

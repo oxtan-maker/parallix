@@ -39,25 +39,29 @@ import { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-
 import { clearOperatorStateCache } from '../../src/adapters/sqlite/adapter-factory.js';
 import { configureMissionWriteAuthorization } from '../../src/application/ports/mission-write-authorization.js';
 
-// Cases share only the immutable, closed schema. Every Mission, repository and
-// writable connection remains private, including cases that abort in setup.
-let schemaRoot: string;
-let schemaPath: string;
+// Cases copy the closed schema and empty Git metadata. All Mission, branch
+// and worktree setup and writes stay in the independently owned case.
+let templateRoot: string;
 before(async () => {
-  schemaRoot = mkdtemp('repair-schema-');
-  schemaPath = path.join(schemaRoot, 'template.db');
+  templateRoot = mkdtemp('repair-template-');
   const database = new SqliteDatabaseAdapter();
   try {
-    await database.open({ path: schemaPath });
+    await database.open({ path: path.join(templateRoot, 'template.db') });
     await new SqliteMigrationRunner(database).applyPending(loadDefaultMigrations());
   } finally { await database.close(); }
+  seedGit(templateRoot, [
+    ['init', '-b', 'main', '--template='],
+    ['config', 'user.name', 'Fixture'],
+    ['config', 'user.email', 'fixture@example.com'],
+    ['config', 'maintenance.auto', 'false'],
+  ]);
 });
-after(() => { if (schemaRoot) fs.rmSync(schemaRoot, { recursive: true, force: true }); });
+after(() => { if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true }); });
 
 /** Copy only closed, empty schema state; never share a writable case database. */
 export function copyRepairSchema(databasePath: string): void {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-  fs.copyFileSync(schemaPath, databasePath);
+  fs.copyFileSync(path.join(templateRoot, 'template.db'), databasePath);
 }
 
 export const REVIEWER = agentFamily('codex');
@@ -67,6 +71,7 @@ export interface RepairFixture {
   readonly root: string;
   readonly repo: string;
   readonly worktree: string;
+  readonly stateHome: string;
   readonly slug: string;
   readonly approvedRevision: string;
   readonly database: SqliteDatabaseAdapter;
@@ -122,6 +127,7 @@ export async function openRepairFixture(options: {
   /** Opt out of the configured placeholder when the contract exercises the real integration plan. */
   configuredVerification?: boolean;
   recordBaseline?: boolean;
+  reviewActionLimit?: number;
   extraGates?: Array<{ key: string; command: string; order: number; retries?: number }>;
   /** `undecided-review`: a review-lane mission whose round awaits a reviewer decision. */
   state?: 'approved-integration' | 'undecided-review';
@@ -138,6 +144,7 @@ export async function openRepairFixture(options: {
   fs.writeFileSync(path.join(repo, '.gitignore'), '.workflow/\n');
   fs.writeFileSync(path.join(repo, 'workflow.config.json'), JSON.stringify({
     product: { name: 'parallix' },
+    ...(options.reviewActionLimit === undefined ? {} : { reviewActionLimit: options.reviewActionLimit }),
     ...(options.verificationPolicy ? { verificationPolicy: { artifact: options.verificationPolicy.artifact } } : {}),
     adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
@@ -167,21 +174,18 @@ export async function openRepairFixture(options: {
     fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
       `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ready-for-integration\nassignee: [custom]\nlabels: []\n---\n`);
   }
+  fs.cpSync(path.join(templateRoot, '.git'), path.join(repo, '.git'), { recursive: true });
   seedGit(repo, [
-    ['init', '-b', 'main'],
-    ['config', 'user.name', 'Fixture'],
-    ['config', 'user.email', 'fixture@example.com'],
-    ['config', 'maintenance.auto', 'false'],
+    // Draft pins its base before opening review.
+    ['config', `branch.mission/${slug}.parallixBase`, 'main'],
     ['add', '.'],
     ['commit', '-m', 'fixture'],
     ['worktree', 'add', '-b', `mission/${slug}`, worktree],
-    // Native draft records its base in Git config before opening review.
-    ...(nativeMission && options.state === 'undecided-review'
-      ? [['config', `branch.mission/${slug}.parallixBase`, 'main']] : []),
   ]);
   fs.writeFileSync(path.join(worktree, 'feature.txt'), 'approved feature\n');
-  seedGit(worktree, [['add', 'feature.txt'], ['commit', '-m', `${slug}: approved feature`]]);
-  const approvedRevision = git(worktree, ['rev-parse', 'HEAD']);
+  const approvedRevision = seedGit(worktree, [
+    ['add', 'feature.txt'], ['commit', '-qm', `${slug}: approved feature`], ['rev-parse', 'HEAD'],
+  ]);
 
   // The fixture owns its operator state. Inheriting the worker's
   // PARALLIX_HOME made a direct `npx tsx --test` run write to (and collide
@@ -218,12 +222,13 @@ export async function openRepairFixture(options: {
     // Agents are injected in-process. Sandbox discovery cannot confine those
     // doubles and belongs to the launcher contracts, not this repair workflow.
     process.env.PARALLIX_NO_BUBBLEWRAP = '1';
-    process.env.PARALLIX_HOME = path.join(root, 'parallix-home');
+    const stateHome = path.join(root, 'parallix-home');
+    process.env.PARALLIX_HOME = stateHome;
     // Repair fixtures have no blocked agents or legacy operator configuration.
     // Seed that explicit neutral state so every eligibility read need not scan
     // old worktree locations for a migration these contracts do not exercise.
-    fs.mkdirSync(process.env.PARALLIX_HOME, { recursive: true });
-    fs.writeFileSync(path.join(process.env.PARALLIX_HOME, 'agents.local.json'), '{"blocklist":{}}\n');
+    fs.mkdirSync(stateHome, { recursive: true });
+    fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n');
     const databasePath = resolveDatabasePath({ configuration: resolveConfiguration(process.env) });
     copyRepairSchema(databasePath);
     await database.open({ path: databasePath });
@@ -261,7 +266,7 @@ export async function openRepairFixture(options: {
     } });
 
     return {
-      root, repo, worktree, slug, approvedRevision, database,
+      root, repo, worktree, stateHome, slug, approvedRevision, database,
       git,
       async load() {
         const loaded = await store.load(missionId(slug));

@@ -30,16 +30,14 @@ import {
 } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
+import { missionVersion, type MissionStore, type MissionTransitionStore, type MissionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
-import type { MissionStore, MissionTransitionStore, MissionVersion } from '../../../src/application/domain-ports.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
-import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import {
   recordApproval,
   recordImplementerResolution,
   recordRequestedChanges,
-  reviewFindingsFromMessage,
 } from '../../../src/adapters/review/review-round.js';
 import { persistReviewingRound } from '../../../src/adapters/review/review-round-open.js';
 import { ReviewState, writeReviewState } from '../../../src/adapters/review/review-state.js';
@@ -65,7 +63,7 @@ import { setWorkflowLaunchPort, setCommandPathProbe, setLauncherHealthProbe } fr
 import { seedGit } from '../../fixtures/git-repository.js';
 import { integrationRepairSummary, latestIntegrationRepair } from '../../../src/application/integration-repair-review.js';
 import { resolveFixturePxEntry } from '../../fixtures/source-cli-bundle.js';
-import { fixturePolicyBinding, openRepairFixture } from '../../lib/integration-repair-fixture.js';
+import { copyRepairSchema, fixturePolicyBinding, openRepairFixture } from '../../lib/integration-repair-fixture.js';
 
 const SLUG = 'task-2582-repro';
 const REVIEWER = agentFamily('configured-reviewer');
@@ -387,8 +385,7 @@ async function openPinnedReviewLane(t: TestContext) {
   const fixture = await openRepairFixture({ slug: 'px-2582', state: 'undecided-review', gateCommand: ':',
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
-  const { database, slug, repo, root, worktree } = fixture;
-  const stateHome = path.join(root, 'parallix-home');
+  const { database, slug, repo, root, stateHome, worktree } = fixture;
   const store = new SqliteMissionStore(database);
   const { entry, loader } = fixturePxEntry;
   const trace = path.join(root, 'trace.jsonl');
@@ -400,7 +397,7 @@ async function openPinnedReviewLane(t: TestContext) {
     agent: null, reviewer: 'codex', originalStatus: 'review', previousAssignee: 'custom',
     operatorInvocation: true, invocation: { command: 'review', args: [slug] },
     owner: { pid: process.pid, identity: 'fixture-executor' }, createdAt: HANDOFF_AT, updatedAt: HANDOFF_AT, reason: null });
-  const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_WORKFLOW_OPERATION: 'fixture-review', PARALLIX_WORKFLOW_GENERATION: '1', PARALLIX_HOME: stateHome, PRIMARY_WORKTREE: repo, PARALLIX_NO_BUBBLEWRAP: '1', TASK_2582_SLUG: slug, TASK_2582_TRACE: trace, TASK_2582_REVIEWED: path.join(root, 'reviewed') };
+  const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_WORKFLOW_OPERATION: 'fixture-review', PARALLIX_WORKFLOW_GENERATION: '1', PARALLIX_HOME: stateHome, PRIMARY_WORKTREE: repo, PARALLIX_NO_BUBBLEWRAP: '1', TASK_2582_SLUG: slug, TASK_2582_TRACE: trace };
   // Bundled child commands cannot attribute coverage to src/; keep only the covered parent payload.
   delete environment.NODE_V8_COVERAGE;
   const wrapper = pinChildCli(entry, { nodeArgs: pxNodeArgs({ entry, loader }, []).slice(0, -1),
@@ -410,6 +407,7 @@ async function openPinnedReviewLane(t: TestContext) {
 
 test('pinned reviewer verdict records request-changes under the inherited workflow generation (TASK-2582)', async t => {
   const { fixture, wrapper, environment, worktree, slug } = await openPinnedReviewLane(t);
+  assert.equal((await fixture.load()).status, 'review');
   const result = spawnSync(wrapper, ['verdict', 'request-changes', '--slug', slug, '--actor', 'codex',
     '--expected-version', String(await fixture.version()), '--finding', 'F1', '--summary', 'Repair the fixture deliverable',
     '--comment', 'Request one fixture fix'], { cwd: worktree, env: environment, encoding: 'utf8', timeout: 10_000 });
@@ -422,7 +420,7 @@ test('pinned reviewer verdict records request-changes under the inherited workfl
   assert.deepEqual((await fixture.laneEvents()).map(e => [e.from_status, e.to_status]), [['review', 'active']]);
 });
 
-test('production CLI autonomous re-review and its decision owners keep authoritative lanes correct', async t => {
+test('production CLI continues a durable request for changes through repair and independent re-review (TASK-2582)', async t => {
   const { fixture, store, operations, environment, entry, wrapper, trace, worktree, slug } = await openPinnedReviewLane(t);
   const output: string[] = [];
   const capture = (line: unknown) => { output.push(String(line)); return null; };
@@ -437,16 +435,18 @@ test('production CLI autonomous re-review and its decision owners keep authorita
     assert.ok(operation && operation.missionId === mission, 'workflow owns the requested mission');
     requireWorkflowOwner(operation, 1);
   } });
-  await installReviewRepairAgent({ requestChanges: async ({ slug, version }) => {
-    const round = currentReviewRound((await fixture.load()).review!);
-    const requested = await recordRequestedChanges(slug, {
-      findings: reviewFindingsFromMessage('## F1: Repair the fixture deliverable'),
-      comment: 'Request one fixture fix', decidedAt: new Date().toISOString(), expectedVersion: version,
-      revision: String(round.reviewerPolicy?.revision ?? round.subject.revision),
-      result: reviewerResultAttribution(round.reviewer, { status: 0 }),
-    }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
-    assert.deepEqual(requested, { outcome: 'recorded' });
-  }, resolve: async ({ slug: resolvedSlug, version, worktree }) => {
+  // The pinned verdict case above proves CLI admission and the first lane move.
+  // Seed that same durable boundary through its decision owner in this case's repository.
+  const round = currentReviewRound((await fixture.load()).review!);
+  const requested = await recordRequestedChanges(slug, {
+    findings: [{ id: reviewFindingId('F1'), summary: 'Repair the fixture deliverable', location: null }],
+    comment: 'Request one fixture fix', decidedAt: new Date().toISOString(), expectedVersion: missionVersion(await fixture.version()),
+    revision: String(round.subject.revision),
+    result: reviewerResultAttribution(round.reviewer, { status: 0 }),
+  }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
+  assert.deepEqual(requested, { outcome: 'recorded' });
+  assert.equal((await fixture.load()).status, 'active');
+  await installReviewRepairAgent({ resolve: async ({ slug: resolvedSlug, version, worktree }) => {
     // A native Mission has no backlog bookkeeping commit to stand in for a fix.
     fs.appendFileSync(path.join(worktree, 'feature.txt'), 'fixture fix\n');
     const revision = seedGit(worktree, [['commit', '-qam', 'fix F1'], ['rev-parse', 'HEAD']]);
@@ -486,16 +486,15 @@ test('production CLI autonomous re-review and its decision owners keep authorita
   const events = await fixture.laneEvents();
   assert.deepEqual(events.map(e => [e.from_status, e.to_status]), [['review', 'active'], ['active', 'review']]);
   const observations = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(observations.map(o => [o.phase, o.status]), [['review', 'review'], ['review-complete', 'active'], ['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'review']]);
+  assert.deepEqual(observations.map(o => [o.phase, o.status]), [['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'review']]);
   const launches = observations.filter(observation => observation.entry);
-  assert.equal(launches.length, 3);
+  assert.equal(launches.length, 2);
   assert.ok(launches.every(observation => observation.entry === entry && observation.cli === wrapper));
   console.log('[task-2582-cli-proof]', JSON.stringify({ entry, observations, events: events.map(event => ({ ...event })) }));
 
 });
 
 const tempDirs: string[] = [];
-let fixtureDatabaseTemplate: string;
 let fixturePxEntry: Awaited<ReturnType<typeof resolveFixturePxEntry>>;
 
 function makeTempRoot(): string {
@@ -511,16 +510,8 @@ test.after(() => {
 });
 
 test.before(async () => {
-  // Every case needs an isolated database, but they all start from the same
-  // migrated schema. Build that schema once and copy the closed database for
-  // each fixture instead of replaying migrations for every contract case.
   const templateRoot = makeTempRoot();
   fixturePxEntry = await resolveFixturePxEntry(templateRoot);
-  fixtureDatabaseTemplate = path.join(templateRoot, 'template.db');
-  const database = new SqliteDatabaseAdapter();
-  await database.open({ path: fixtureDatabaseTemplate });
-  await new SqliteMigrationRunner(database).applyPending(loadDefaultMigrations());
-  await database.close();
 });
 
 interface Fixture {
@@ -566,7 +557,7 @@ async function openFixture(mission: Mission): Promise<Fixture> {
   const root = makeTempRoot();
   const database = new SqliteDatabaseAdapter();
   const databasePath = path.join(root, 'parallix.db');
-  fs.copyFileSync(fixtureDatabaseTemplate, databasePath);
+  copyRepairSchema(databasePath);
   await database.open({ path: databasePath });
   const store = new SqliteMissionStore(database);
   await store.save(mission, null);

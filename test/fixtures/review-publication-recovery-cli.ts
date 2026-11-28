@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../src/adapters/sqlite/migration-runner.js';
@@ -22,6 +22,7 @@ import {
 import { parseReviewPublication } from '../../src/adapters/review/review-publication.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
 import { fixtureMission } from './mission-builders.js';
+import { seedGit } from './git-repository.js';
 import { pxNodeArgs, type PxEntryLoader } from '../lib/px-entry.js';
 
 export type ReviewPublicationRecoveryObservation = {
@@ -57,19 +58,10 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
   let interruptNextComment = true;
   let provider: http.Server | null = null;
   const database = new SqliteDatabaseAdapter();
-  const git = (...args: string[]) => {
-    const result = spawnSync('git', ['-C', worktree, ...args], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-
   try {
     fs.mkdirSync(worktree, { recursive: true });
     fs.mkdirSync(operatorHome, { recursive: true });
     fs.mkdirSync(path.join(forgejoHome, 'tokens'), { recursive: true });
-    git('init', '-qb', `mission/${slug}`);
-    git('config', 'user.name', 'Disposable publication exercise');
-    git('config', 'user.email', 'fixture@example.invalid');
     fs.writeFileSync(path.join(worktree, 'payload.txt'), 'isolated publication recovery\n');
     fs.mkdirSync(path.join(worktree, 'backlog', 'tasks'), { recursive: true });
     fs.writeFileSync(path.join(worktree, 'backlog', 'tasks', `${slug} - Publication-recovery.md`), [
@@ -77,11 +69,18 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       'assignee: [codex]', 'labels: [ai_sdlc]', 'dependencies: []', '---', '',
       'Disposable public CLI publication recovery exercise.', '',
     ].join('\n'));
-    git('add', '.');
-    git('commit', '-qm', 'fixture');
-    git('worktree', 'add', '-qb', 'main', path.join(root, 'base'));
+    const initialRevision = seedGit(worktree, [
+      ['init', '-qb', `mission/${slug}`],
+      ['config', 'user.name', 'Disposable publication exercise'],
+      ['config', 'user.email', 'fixture@example.invalid'],
+      ['config', 'maintenance.auto', 'false'],
+      ['add', '.'],
+      ['commit', '-qm', 'fixture'],
+      ['worktree', 'add', '-qb', 'main', path.join(root, 'base')],
+      ['rev-parse', 'HEAD'],
+    ]);
     const pull = { number: 739, html_url: 'http://fixture/manual/repo/pulls/739', user: { login: 'codex' },
-      head: { ref: `mission/${slug}`, sha: git('rev-parse', 'HEAD') }, base: { ref: 'main' }, state: 'open' };
+      head: { ref: `mission/${slug}`, sha: initialRevision }, base: { ref: 'main' }, state: 'open' };
 
     provider = http.createServer(async (request, response) => {
       let raw = '';
@@ -119,9 +118,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: {
       review: { provider: 'forgejo', baseUrl: origin, repo: 'manual/repo', remote: 'review' },
     } }));
-    git('add', '.');
-    git('commit', '-qm', 'configure controlled provider');
-    const revision = git('rev-parse', 'HEAD');
+    const revision = seedGit(worktree, [['add', '.'], ['commit', '-qm', 'configure controlled provider'], ['rev-parse', 'HEAD']]);
     pull.head.sha = revision;
     for (const actor of ['claude', 'codex']) {
       fs.writeFileSync(path.join(forgejoHome, 'tokens', actor), `${actor}-token`);
@@ -224,9 +221,7 @@ printf '%s\\n200' "$data"
     }
 
     fs.writeFileSync(path.join(worktree, 'repair.txt'), 'controlled repair\n');
-    git('add', '.');
-    git('commit', '-qm', 'repair');
-    const fixedRevision = git('rev-parse', 'HEAD');
+    const fixedRevision = seedGit(worktree, [['add', '.'], ['commit', '-qm', 'repair'], ['rev-parse', 'HEAD']]);
     pull.head.sha = fixedRevision;
     const resolvedRequest = path.join(root, 'resolved-request.json');
     const resolvedBin = path.join(root, 'resolved-bin');

@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
-import { missionId, type Mission } from '../../src/domain/mission.js';
+import { isDbOwnedPxIdentity, missionId, type Mission } from '../../src/domain/mission.js';
 import { revokeApprovedDecision, requestReviewIntervention, resumeReview, reviewStatus } from '../../src/domain/review.js';
 import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
@@ -96,10 +96,11 @@ function commitRepairProof(worktree: string): void {
 }
 
 /** Seed an interrupted retained repair on an active Mission whose round awaits review (the TASK-2789 shape). */
-export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestContext, withoutReview = false, command = phase === 'failed-check' ? 'false' : ':') {
+export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestContext, withoutReview = false,
+  command = phase === 'failed-check' ? 'false' : ':', slug = 'task-repair-recovery') {
   // POMDP owns verification scheduling, so this fixture pins a usable policy; the repair's proof is a
   // committed change the policy-selected integration gate checks.
-  const fixture = await openRepairFixture({ slug: 'task-repair-recovery', verificationPolicy: fixturePolicyBinding() });
+  const fixture = await openRepairFixture({ slug, verificationPolicy: fixturePolicyBinding() });
   const priorConfinement = process.env.PARALLIX_NO_BUBBLEWRAP;
   process.env.PARALLIX_NO_BUBBLEWRAP = '1';
   t.after(async () => {
@@ -123,10 +124,11 @@ export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestCont
   const repair = new RepairCheckpointService(store);
   const opened = await repair.open({ slug: fixture.slug, incidentId: 'interrupted-incident', command, attempt: 3 });
   assert.ok(opened);
-  const task = path.join(fixture.worktree, 'backlog', 'tasks', `${fixture.slug} - Fixture.md`);
-  fs.writeFileSync(task, fs.readFileSync(task, 'utf8').replace('status: ready-for-integration', 'status: active'));
-  fixture.git(fixture.worktree, ['add', '.']);
-  fixture.git(fixture.worktree, ['commit', '-m', 'persist interrupted repair fixture']);
+  if (!isDbOwnedPxIdentity(slug)) {
+    const task = path.join(fixture.worktree, 'backlog', 'tasks', `${slug} - Fixture.md`);
+    fs.writeFileSync(task, fs.readFileSync(task, 'utf8').replace('status: ready-for-integration', 'status: active'));
+    seedGit(fixture.worktree, [['add', task], ['commit', '-qm', 'persist interrupted repair fixture']]);
+  }
   const blocker = { command, diagnostic: 'historical invalid contract', authorityReason: 'operator owns locked checks', proposedCorrection: 'repair stale check reference' };
   await repair.report({ operationId: 'report', missionId: missionId(fixture.slug), capabilities: new Set(['checkpoint:record']), name: opened.name, blocker });
   const stoppedContract = await fixture.load();
@@ -140,9 +142,10 @@ export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestCont
   return { fixture, store, repair, opened, blocker, command };
 }
 
-export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: boolean, t: TestContext, withoutReview = false, entry: 'cli' | 'board' = 'cli'): Promise<void> {
+export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: boolean, t: TestContext,
+  withoutReview = false, entry: 'cli' | 'board' = 'cli', slug?: string): Promise<void> {
   const descendant = phase === 'settled-descendant' ? settledDescendantCommand(t) : null;
-  const { fixture, store, repair, opened, blocker, command } = await seedRetainedRepair(phase, t, withoutReview, descendant?.command);
+  const { fixture, store, repair, opened, blocker, command } = await seedRetainedRepair(phase, t, withoutReview, descendant?.command, slug);
   const before = await fixture.load();
   const prompts: string[] = [];
   const launches: string[] = [];
