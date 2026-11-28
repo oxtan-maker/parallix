@@ -10,6 +10,7 @@ import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
 import fs from 'node:fs';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import type { PolicyActionPort } from '../../../../src/application/ports/verification-policy.js';
 
 // Regression provenance: TASK-2600.
 const SLUG = 'task-2600';
@@ -74,6 +75,47 @@ test('TASK-2600 repro: delayed outer fallback leaves a concurrent round-3 approv
   assert.equal(authoritative.disposition, 'APPROVED', 'the authoritative approval remains intact');
   assert.ok(writes.slice(writesBeforeFallback).every((state) => state.round >= 3), 'the superseded controller must not persist a round-2 snapshot after the transition');
   assert.ok(fake.logs.some(line => line.includes('was superseded before reviewer-launch fallback by authoritative round 3')), fake.logs.join('\n'));
+});
+
+test('policy-selected repair stops when the durable round advances during selection (px-0082.07)', async () => {
+  const initial = new ReviewState(SLUG, { reviewer: 'codex', implementer: 'claude', round: 1, phase: 'reviewing' });
+  const newer = new ReviewState(SLUG, { reviewer: 'codex', implementer: 'claude', round: 2,
+    phase: 'approved', disposition: 'APPROVED' });
+  let authoritative = initial;
+  let selections = 0;
+  const recorded: string[] = [];
+  const actions: PolicyActionPort = {
+    select: async () => {
+      if (++selections <= 2) { return { action: 'agent', failure: null }; }
+      authoritative = newer;
+      return { action: 'repair-agent', failure: null };
+    },
+    runTests: async () => assert.fail('no tests selected'),
+    rebaseInProgress: () => false,
+  };
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, policyActions: actions, state: initial,
+    stateport: {
+      read: async () => authoritative,
+      persist: async state => {
+        assert.ok(state.round >= authoritative.round, 'a stale fixing snapshot reached persistence');
+        authoritative = ReviewState.from(SLUG, state);
+      },
+    },
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'REQUEST_CHANGES',
+      reviewFindings: [{ id: 'F1', summary: 'fix it' }] }) },
+  });
+  const history = fake.ports.actionHistory;
+  await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true }, {
+    ...fake.ports,
+    actionHistory: { ...history, record: async input => { recorded.push(input.action); return await history.record(input); } },
+  });
+  assert.equal(selections, 3);
+  assert.equal(authoritative, newer);
+  assert.deepEqual(recorded, ['agent']);
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer']);
+  assert.deepEqual(fake.exits, []);
+  assert.deepEqual(fake.stops, []);
 });
 
 test('TASK-2600 controller fence declines a concurrent continue while a start owns the round', async () => {

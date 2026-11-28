@@ -9,7 +9,7 @@ import { startReviewAction } from './action-limit.js';
 import { missionId } from '../../domain/mission.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isArtifactInfraFailure, isPollTimeout, type ImplementerArtifactFacts } from '../ports/review-round.js';
-import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, type LoopContext, type ReviewRound } from './round.js';
+import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 
 const CONTINUE_DISPOSITIONS = new Set(['BLOCKED', 'PARKED']);
 
@@ -306,6 +306,7 @@ export async function runImplementerPhase(context: LoopContext, round: ReviewRou
   const preFixHead = context.ports.preReview.head();
   const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
   await existingDispositionOnContinue(context, round, disposition);
+  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
   if (disposition.value) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;

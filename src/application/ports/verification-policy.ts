@@ -225,6 +225,8 @@ export type VerificationActionPolicyFactory = (_input: {
 export type PolicyTestsOutcome =
   | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
+    /** The gate owner's durable evidence identifies the revision actually tested after rebase. */
+    readonly evidence?: { readonly revision: string } | null;
     /** True only when the post-failure policy selection chose tests again before rebound began. */
     readonly retryWithoutRepair?: boolean;
     /** The gate owner already attempted the repair when this route is present. */

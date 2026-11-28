@@ -488,8 +488,14 @@ test('a restarted tests action reuses the settled exact-head run instead of writ
 
 test('a policy selection runs the tests action after an agent approval moved the lane, never landing (TASK-2859.14, PX-0074.01)', async () => {
   const fixture = await testsAction({ status: 'integration', review: approvedReview('px-tests-action') });
-  assert.equal((await fixture.run()).kind, 'completed', 'integration-lane');
-  assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'tests ran without landing');
+  const first = await fixture.run();
+  assert.equal(first.kind, 'completed', 'integration-lane');
+  assert.equal(first.kind === 'completed' && first.evidence?.revision, HEAD);
+  assert.equal(first.kind === 'completed' && first.recorded, false);
+  const replay = await fixture.run();
+  assert.equal(replay.kind === 'completed' && replay.recorded, true);
+  assert.equal(replay.kind === 'completed' && replay.evidence?.gateRunId, first.kind === 'completed' && first.evidence?.gateRunId);
+  assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release', 'rebase', 'release'], 'the replay retains one current gate run');
   assert.equal(fixture.mission().status, 'integration', 'no approval, lane change or landing was recorded');
 });
 

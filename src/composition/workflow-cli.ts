@@ -9,7 +9,7 @@ import type { Command } from '../interfaces/cli/runtime.js';
 import type { ProductionApplicationServices } from './application-services.js';
 import { assertWorkflowControl, hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { inferSlug } from '../adapters/filesystem/mission-utils.js';
-import type { BoardCommandRequest } from '../application/controller/board-command.js';
+import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from '../application/controller/board-command.js';
 
 /** Closed CLI commands preserve their existing parser and flags inside the owner. */
 export function ownWorkflowCli(registry: Record<string, Command>, open: () => Promise<ProductionApplicationServices>, operatorInvocation = false): void {
@@ -35,7 +35,8 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
       let failed = true;
       try {
         graph = await open();
-        await dispatchOwnedCli(command, args, slug, graph, cancellation, operatorInvocation);
+        await dispatchOwnedCli(command, args, slug, graph, cancellation,
+          operatorInvocation, options.operatorInvocation === false);
         failed = false;
       } finally {
         if (failed && process.stdout.isTTY) { process.stdout.write('\x1b[?25h\x1b[?1049l\r\x1b[2K'); }
@@ -63,19 +64,34 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
 }
 
 async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integrate', args: string[], slug: string, graph: ProductionApplicationServices,
-  cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorInvocation: boolean): Promise<void> {
+  cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorInvocation: boolean, policyContinuation: boolean): Promise<void> {
   const controller = graph.presentationCapabilities?.commandController;
   if (!controller) { throw new Error('Workflow admission is unavailable'); }
   // The opened graph binds inherited authority; an agent launch must not start
   // review preparation or integration through the controller either.
-  if (command === 'review' || command === 'integrate') { assertWorkflowControl(); }
+  const controlsWorkflow = command === 'review' || command === 'integrate';
+  if (controlsWorkflow) { assertWorkflowControl(); }
   const kind = workflowKind(command);
   const request: BoardCommandRequest = { operationId: randomUUID(), missionId: slug, kind,
     capabilities: new Set([kind]), cancellation,
-    operatorInvocation: operatorInvocation && (command === 'review' || command === 'integrate'),
+    operatorInvocation: operatorInvocation && !policyContinuation && controlsWorkflow,
     invocation: { command, args } };
   const result = await controller.dispatch(request);
   if (cancellation.requested) { throw new Error(result.error?.message ?? 'Workflow interrupted'); }
+  await settleOwnedCliDispatch(controller, slug, result, command === 'review' && operatorInvocation && policyContinuation);
+}
+
+async function settleOwnedCliDispatch(controller: BoardCommandDispatcher, slug: string, result: BoardCommandResult,
+  verdictContinuation: boolean): Promise<void> {
+  // A direct verdict has already recorded its decision before requesting a policy continuation.
+  // Admission still fences competing work. Report the live owner instead of asking the operator to stop it.
+  if (verdictContinuation && result.error?.kind === 'conflict') {
+    const owner = await controller.current?.(slug);
+    if (owner && isOpenWorkflow(owner)) {
+      console.log(`Waiting for workflow ${owner.id} (${owner.phase}) to release ${slug}. Inspect px status ${slug} for the next action.`);
+      return;
+    }
+  }
   if (result.status !== 'completed') { throw new Error(result.error?.message ?? result.status); }
 }
 
@@ -246,11 +262,11 @@ function workflowReplay(write: (_text: string) => void, interactive: boolean) {
 
 /** Decorate only CLI outcomes, after the owner's waiter has replayed output. */
 export function workflowFailureController(
-  controller: import('../application/controller/board-command.js').BoardCommandDispatcher,
+  controller: BoardCommandDispatcher,
   read: (_id: string) => Promise<import('../application/ports/workflow-operation.js').WorkflowOperationRecord | null>,
   evidence: (_operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => Promise<Partial<WorkflowFailureFacts>> = async () => ({}),
   current?: (_mission: string) => Promise<import('../application/ports/workflow-operation.js').WorkflowOperationRecord | null>,
-): import('../application/controller/board-command.js').BoardCommandDispatcher {
+): BoardCommandDispatcher {
   return {
     canExecute: kind => controller.canExecute(kind),
     ...(controller.admit ? { admit: (request: BoardCommandRequest) => controller.admit!(request) } : {}),

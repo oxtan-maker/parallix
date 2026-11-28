@@ -196,16 +196,12 @@ function slugOf(args: readonly string[], ports: ReviewVerbPorts): { slug: string
   return { slug, executionContext: resolution.context };
 }
 
-async function continueVerdict(ports: ReviewVerbPorts, slug: string): Promise<void> {
-  if (ports.continueVerificationAction) { await ports.continueVerificationAction(slug); }
-}
-
 async function reportVerdictCompletion(ports: ReviewVerbPorts, slug: string, worktree: string,
   output: ReviewerVerdictOutput, originalRound: number): Promise<void> {
   const recordedState = await ports.readReviewState(slug, worktree);
-  await continueVerdict(ports, slug);
   const round = recordedState ? recordedState.round : originalRound;
-  fmt.log.plain(fmt.status('PASS', `Recorded ${output.verdict} for ${slug} (round ${round}). POMDP scheduling resumed.`));
+  fmt.log.plain(fmt.status('PASS', `Recorded ${output.verdict} for ${slug} (round ${round}).`));
+  await ports.continueVerificationAction?.(slug);
 }
 
 function verdictAction(args: readonly string[]): 'approve' | 'request-changes' {

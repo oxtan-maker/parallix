@@ -482,14 +482,15 @@ operator command. When human review is next, the card, lane, status output and
 attention queue show the same recorded reason. This projection does not
 introduce a waiting-for-human lifecycle state.
 
-Complete an explicit human turn with `px verdict`. The command records the
-decision through the existing review writer, reloads the authoritative next
-action, prints it, and resumes automatic review or repair only when that owner
-selects it. A request for changes after an approval first records the approval
-revocation and then the human-attributed findings; retries and restarts do not
-create another decision. After an approval the review step runs the integration
-tests when configured tests have no exact-current passing run; landing itself
-stays an explicit operator handoff.
+Complete an explicit human turn with `px verdict`. An approval records the
+human pass on the current round and returns that round to POMDP. When POMDP
+selects tests, the review workflow uses a passing receipt for the exact
+revision or runs the configured tests on that revision. If a workflow still
+owns the mission, the command records the verdict and identifies the workflow
+to wait for. A request for changes after an approval records the revocation
+before the human-attributed findings.
+A direct `px review` can stand down a standing approval to start a fresh round.
+Landing stays an explicit operator handoff.
 
 `px integrate <slug>` can complete that human turn when the current change
 already has both an agent approval and a complete passing integration-test

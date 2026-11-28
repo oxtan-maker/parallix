@@ -8,24 +8,162 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { seedRetainedRepair } from './review-repair-recovery.js';
 import { captureRecoveryEvidence } from '../../src/application/recovery-evidence.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { applyReviewerCommand, reviewFindingId } from '../../src/domain/review.js';
 import { openRepairFixture } from '../lib/integration-repair-fixture.js';
+import { reviewJoinPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
+import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../src/application/ports/verification-policy.js';
+import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
 
 const BUILT = path.resolve('build/px.mjs');
+const exec = promisify(execFile);
 
-function builtEnvironment(t: TestContext): NodeJS.ProcessEnv {
+function builtEnvironment(t: TestContext, codexStub?: string): NodeJS.ProcessEnv {
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), 'px-shim-'));
   t.after(() => { fs.rmSync(shim, { recursive: true, force: true }); });
   for (const name of ['opencode', 'pi', 'claude', 'codex']) {
-    fs.writeFileSync(path.join(shim, name), '#!/bin/sh\necho "shim $0 $*" >&2\nexit 0\n', { mode: 0o755 });
+    const script = name === 'codex' && codexStub ? codexStub : '#!/bin/sh\necho "shim $0 $*" >&2\nexit 0\n';
+    fs.writeFileSync(path.join(shim, name), script, { mode: 0o755 });
   }
   return { ...process.env, PATH: `${shim}:${process.env.PATH}`, PARALLIX_NO_BUBBLEWRAP: '1' };
 }
+
+function approvingReviewer(slug: string): string {
+  return [
+    '#!/bin/sh',
+    'if [ "$1" = --help ] || [ "$1" = --version ]; then echo "codex stub"; exit 0; fi',
+    'mkdir -p .workflow',
+    'git rev-parse HEAD >> .workflow/reviewer-dispatches',
+    `exec "${process.execPath}" "${BUILT}" verdict approve --slug "${slug}" --actor codex --comment 'Disposable reviewer approval'`,
+  ].join('\n');
+}
+
+test('built px verdict resumes the retained approval and reuses its current tests on replay (px-0082.07)', { timeout: 60000 }, async t => {
+  const artifact = reviewJoinPolicyArtifact();
+  artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 100) });
+  const fixture = await openRepairFixture({ slug: 'px-9876', recordBaseline: true,
+    gateCommand: 'mkdir -p .workflow && git rev-parse HEAD >> .workflow/tests-dispatches',
+    verificationPolicy: { artifact: 'config/time-policy.json', content: JSON.stringify(artifact) },
+  });
+  t.after(() => fixture.close());
+  const env = { ...builtEnvironment(t, approvingReviewer(fixture.slug)), PARALLIX_CUSTOM_ADMISSION_HOME: process.env.PARALLIX_HOME };
+  const px = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [BUILT, ...args], { cwd: fixture.worktree, env, encoding: 'utf8', timeout: 20000 });
+    const output = result.stdout + result.stderr;
+    t.diagnostic(`px ${args.join(' ')} exit=${result.status}\n${output}`);
+    assert.equal(result.status, 0, output);
+    return output;
+  };
+  const revision = fixture.approvedRevision;
+  const priorDecision = (await fixture.load()).review!.rounds[0].decision;
+  assert.equal(priorDecision?.revision, revision);
+  assert.equal(readIntegrationGateRun(fixture.worktree), null);
+  px('review', fixture.slug, '--status');
+  const approve = () => px('verdict', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--comment', 'Disposable human approval');
+  assert.match(approve(), /Policy-selected integration tests passed/);
+  const run = readIntegrationGateRun(fixture.worktree);
+  assert.ok(run?.gateRunId);
+  assert.equal(run.revision, revision);
+  assert.equal(run.status, 'passed');
+  approve();
+
+  const mission = await fixture.load();
+  assert.equal(mission.status, 'integration');
+  assert.equal(mission.review?.rounds.length, 1);
+  assert.deepEqual(mission.review.rounds[0].decision, priorDecision);
+  assert.equal(readIntegrationGateRun(fixture.worktree)?.gateRunId, run.gateRunId);
+  const dispatches = fs.readFileSync(path.join(fixture.worktree, '.workflow/tests-dispatches'), 'utf8').trim().split('\n');
+  assert.deepEqual(dispatches, [revision]);
+  const reviewerDispatches = path.join(fixture.worktree, '.workflow/reviewer-dispatches');
+  assert.equal(fs.existsSync(reviewerDispatches), false);
+  const history = await new SqliteOperationalHistoryRepository(fixture.database)
+    .findByTypes([REVIEW_START_DECISION_EVENT, HUMAN_REVIEW_PASS_EVENT]);
+  const passes = history.filter(row => row.eventType === HUMAN_REVIEW_PASS_EVENT)
+    .map(row => JSON.parse(row.eventData) as HumanReviewPass);
+  const actions = history.filter(row => row.eventType === REVIEW_START_DECISION_EVENT)
+    .map(row => JSON.parse(row.eventData).actualAction as string);
+  assert.deepEqual(passes.map(pass => [pass.round, pass.revision]), [[1, revision]]);
+  assert.deepEqual(actions, ['tests']);
+  t.diagnostic(JSON.stringify({ round: 1, revision, decision: priorDecision?.kind, lane: mission.status,
+    dispatches, actions, humanPasses: passes.length, receipt: run.gateRunId }));
+
+  assert.match(px('review', fixture.slug, '--reviewer', 'codex'), /continuing in the fresh review round/);
+  const fresh = (await fixture.load()).review?.rounds.at(-1);
+  assert.equal(fresh?.number, 2);
+  assert.equal(fresh.subject.revision, revision);
+  assert.equal(fresh.decision?.kind, 'approved');
+  assert.equal(fs.readFileSync(reviewerDispatches, 'utf8').trim(), revision);
+  assert.equal(fs.readFileSync(path.join(fixture.worktree, '.workflow/tests-dispatches'), 'utf8').trim(), revision);
+  t.diagnostic(JSON.stringify({ round: fresh.number, revision: fresh.subject.revision,
+    decision: fresh.decision.kind, reviewersDispatched: 1, testsDispatched: 1 }));
+});
+
+test('built px verdict waits for the owner of a concurrent review (px-0082.07)', { timeout: 45000 }, async t => {
+  const artifact = reviewJoinPolicyArtifact();
+  artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 100) });
+  const fixture = await openRepairFixture({ slug: 'px-9877', state: 'undecided-review', recordBaseline: true,
+    gateCommand: 'mkdir -p .workflow && git rev-parse HEAD >> .workflow/tests-dispatches && '
+      + 'for i in $(seq 1 200); do test -f .workflow/release-tests && exit 0; sleep 0.1; done; exit 1',
+    verificationPolicy: { artifact: 'config/time-policy.json', content: JSON.stringify(artifact) },
+  });
+  t.after(() => fixture.close());
+  const env = { ...builtEnvironment(t, approvingReviewer(fixture.slug)), PARALLIX_CUSTOM_ADMISSION_HOME: process.env.PARALLIX_HOME };
+  const run = async (...args: string[]) => {
+    try {
+      const result = await exec(process.execPath, [BUILT, ...args], { cwd: fixture.worktree, env, encoding: 'utf8', timeout: 26000 });
+      return { code: 0, output: result.stdout + result.stderr };
+    } catch (error) {
+      const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
+      return { code: failure.code, output: `${failure.stdout ?? ''}${failure.stderr ?? ''}${failure.message}` };
+    }
+  };
+  const files = path.join(fixture.worktree, '.workflow');
+  fs.mkdirSync(files, { recursive: true });
+  const tests = path.join(files, 'tests-dispatches');
+  const review = run('review', fixture.slug, '--reviewer', 'codex');
+  const revision = fixture.approvedRevision;
+  let verdict;
+  try {
+    for (let attempt = 0; attempt < 120; attempt++) {
+      if (fs.existsSync(tests) && (await fixture.load()).review?.rounds[0].decision?.kind === 'approved') { break; }
+      await delay(100);
+    }
+    assert.ok(fs.existsSync(tests), 'concurrent tests still hold the review');
+    assert.equal((await fixture.load()).review?.rounds[0].decision?.revision, revision);
+    verdict = await run('verdict', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--comment', 'Approve while tests run');
+    t.diagnostic(`verdict exit=${verdict.code}\n${verdict.output}`);
+  } finally {
+    fs.writeFileSync(path.join(files, 'release-tests'), '');
+    const settled = await review;
+    t.diagnostic(`review exit=${settled.code}\n${settled.output.slice(-1800)}`);
+    assert.equal(settled.code, 0, settled.output);
+  }
+  const mission = await fixture.load();
+  const receipt = readIntegrationGateRun(fixture.worktree);
+  const passes = await new SqliteOperationalHistoryRepository(fixture.database).findByTypes([HUMAN_REVIEW_PASS_EVENT]);
+  const recorded = passes.map(row => JSON.parse(row.eventData) as HumanReviewPass);
+  t.diagnostic(JSON.stringify({ round: mission.review?.rounds.at(-1)?.number, revision, lane: mission.status,
+    receipt: receipt?.gateRunId, humanPasses: recorded.map(pass => [pass.round, pass.revision]),
+    tests: fs.readFileSync(tests, 'utf8').trim(), reviewers: fs.readFileSync(path.join(files, 'reviewer-dispatches'), 'utf8').trim() }));
+  assert.equal(verdict.code, 0, verdict.output);
+  assert.match(verdict.output, /Waiting for workflow/);
+  assert.equal(mission.review?.rounds.length, 1);
+  assert.equal(mission.review.rounds[0].decision?.revision, revision);
+  assert.equal(mission.status, 'integration');
+  assert.equal(receipt?.revision, revision);
+  assert.equal(receipt.status, 'passed');
+  assert.deepEqual(recorded.map(pass => [pass.round, pass.revision]), [[1, revision]]);
+  assert.equal(fs.readFileSync(tests, 'utf8').trim(), revision);
+  assert.equal(fs.readFileSync(path.join(files, 'reviewer-dispatches'), 'utf8').trim(), revision);
+});
 
 for (const phase of ['recovery', 'failed-check'] as const) {
   test(`built px review: retained repair ${phase}`, { timeout: 60000 }, async t => {

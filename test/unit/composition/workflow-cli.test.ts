@@ -5,6 +5,11 @@ import assert from 'node:assert/strict';
 import { ownWorkflowCli, workflowCliObserver } from '../../../src/composition/workflow-cli.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
+import { continueVerdictThroughActionOwner } from '../../../src/composition/cli-authoring-commands.js';
+import type { CliCommandContext } from '../../../src/composition/cli-service-scope.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
+import { missionId } from '../../../src/domain/mission.js';
+import { repositoryId } from '../../../src/domain/repository.js';
 import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
 import { completed, failure } from '../../../src/application/contracts.js';
@@ -462,6 +467,63 @@ test('owned integration preserves approval authority only for a direct operator 
     { kind: 'integrate:merge', operatorInvocation: true },
     { kind: 'integrate:merge', operatorInvocation: false },
   ]);
+});
+
+test('operator verdict continuation reaches owned review without a fresh-round override (px-0082.07)', async () => {
+  const requests: BoardCommandRequest[] = [];
+  const registry: Record<string, Command> = { active: async () => {}, review: async () => {} };
+  const graph = { presentationCapabilities: { commandController: { dispatch: async (request: BoardCommandRequest) => {
+    requests.push(request);
+    return completed({});
+  } } }, operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
+  ownWorkflowCli(registry, async () => graph, true);
+  const context = {
+    rootDir: '/fixture', packageDir: '/fixture', configuration: resolveConfiguration({}),
+    scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
+  } satisfies CliCommandContext;
+
+  await continueVerdictThroughActionOwner(context, 'task-test');
+  await registry.review(['task-test']);
+
+  assert.deepEqual(requests.map(({ invocation, operatorInvocation }) => ({ invocation, operatorInvocation })), [
+    { invocation: { command: 'review', args: ['task-test'] }, operatorInvocation: false },
+    { invocation: { command: 'review', args: ['task-test'] }, operatorInvocation: true },
+  ]);
+});
+
+test('operator verdict continuation waits when the concurrent review still owns the mission (px-0082.07)', async t => {
+  const messages: string[] = [];
+  t.mock.method(console, 'log', (message: string) => { messages.push(message); });
+  const registry: Record<string, Command> = { active: async () => {}, review: async () => {} };
+  const owned: WorkflowOperation = {
+    id: 'joining-tests', repositoryId: repositoryId('fixture'), missionId: missionId('task-test'),
+    requestKey: 'existing-review', command: 'review:submit', generation: 1, phase: 'executing', providerStarted: true,
+    agent: 'claude', reviewer: 'claude', originalStatus: 'review', previousAssignee: 'codex',
+    owner: { pid: 123, identity: 'review-owner' }, createdAt: '', updatedAt: '', reason: null,
+  };
+  let owner: WorkflowOperation | null = owned;
+  let starts = 0;
+  const graph = { presentationCapabilities: { commandController: {
+    current: async () => owner,
+    dispatch: async () => {
+      if (owner) { return failure('conflict', 'Another workflow owns this mission; stop it before restarting'); }
+      starts++;
+      return completed({});
+    },
+  } }, operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
+  ownWorkflowCli(registry, async () => graph, true);
+  const context = {
+    rootDir: '/fixture', packageDir: '/fixture', configuration: resolveConfiguration({}),
+    scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
+  } satisfies CliCommandContext;
+
+  await continueVerdictThroughActionOwner(context, 'task-test');
+  assert.equal(starts, 0);
+  assert.match(messages.join('\n'), /joining-tests/);
+  await assert.rejects(async () => registry.review(['task-test']), /Another workflow owns/);
+  owner = null;
+  await continueVerdictThroughActionOwner(context, 'task-test');
+  assert.equal(starts, 1);
 });
 
 test('an agent-marked launch cannot start review preparation or integration through the workflow owner (TASK-2860)', async t => {

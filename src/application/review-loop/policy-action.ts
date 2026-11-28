@@ -32,9 +32,10 @@ export const TESTS_ACTION_HANDOFF = 'TESTS_ACTION';
 export async function runPolicyTestsAction(context: LoopContext, afterRound = false,
   round = context.state.round, reviewedRevision?: string | null): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
-  // A verdict answers the revision it was recorded on, so the decision that follows it is made on that
-  // same identity; a bookkeeping commit that moved the head afterwards must not invalidate it.
-  const revision = afterRound ? reviewedRevision ?? schedulableRevision(context) : schedulableRevision(context);
+  // Start from the judged revision after a verdict. If the tests executor rebased
+  // and settled a pass on the current head, continue from that exact receipt.
+  const head = schedulableRevision(context);
+  const revision = afterRound && context.testsPassedRevision !== head ? reviewedRevision ?? head : head;
   const decided = await stepBeforeSelection(context, revision, round, afterRound);
   if (decided) { return decided; }
   // Each step is a new selection; a transient fallback it meets is kept until an action start records it.
@@ -229,7 +230,7 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
     case 'not-selected': return 'none';
     case 'completed':
       ports.output.log(`Policy-selected integration tests ${outcome.verdict} for ${slug}.`);
-      if (outcome.verdict === 'passed') { context.testsPassedRevision = revision; return 'ran'; }
+      if (outcome.verdict === 'passed') { context.testsPassedRevision = outcome.evidence?.revision ?? revision; return 'ran'; }
       // A failed check is evidence: select again. When the gate-step owner's one bounded repair opened
       // the next round, this loop no longer owns the durable round and review restarts on it.
       if (outcome.verdict === 'failed') { return await durableRoundMoved(context) ? 'repaired' : 'ran'; }

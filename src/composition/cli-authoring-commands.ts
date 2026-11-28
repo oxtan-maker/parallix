@@ -25,15 +25,7 @@ import type { CliCommandContext } from './cli-service-scope.js';
 import { createDefectProvenanceCommand } from '../interfaces/cli/defect-provenance-write.js';
 import { readDefectProvenanceBackfillEntries } from '../adapters/cli/commands/defect-provenance-input.js';
 
-/**
- * Return a recorded verdict through the owner selected for its exact next action.
- * Only a direct operator verdict reaches here, so this is the fixed sequence's
- * human turn: an approval that leaves the mission at the integration handoff
- * owes its tests, and the tests-action owner runs them only when configured
- * tests have no exact-current passing run. An agent reviewer verdict never
- * reaches this continuation, so agent approval alone schedules no tests
- * (TASK-2859.17).
- */
+/** Return the recorded operator verdict to policy with the current review round intact. */
 export async function continueVerdictThroughActionOwner(context: CliCommandContext, slug: string): Promise<void> {
   await context.commands().review([slug], { operatorInvocation: false });
 }

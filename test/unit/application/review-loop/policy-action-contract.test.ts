@@ -421,6 +421,54 @@ test('a rebase that moves the head re-evaluates the decision on the new identity
   assert.deepEqual(unchanged.mirrors.filter(lane => lane === 'approved'), ['approved']);
 });
 
+test('a passing tests receipt settles the rebased revision once (px-0082.07)', async () => {
+  let head = 'head-1';
+  const tested: string[] = [];
+  const actions: PolicyActionPort = {
+    select: async () => ({ action: 'tests', failure: null }),
+    runTests: async reselect => {
+      head = 'head-2';
+      assert.equal(await reselect(head), true);
+      tested.push(head);
+      const receipt = { kind: 'completed', verdict: 'passed',
+        evidence: { revision: head, gateRunId: 'gate-rebased', outcomes: [] } } as const;
+      return receipt;
+    },
+    rebaseInProgress: () => false,
+  };
+  const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: actions,
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+    preReview: { head: () => head } });
+  await runReviewLoop({ slug: SLUG, skipReviewPreparation: true, isContinue: true }, fake.ports);
+  assert.deepEqual(tested, ['head-2']);
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(fake.exits, []);
+});
+
+test('the post-verdict selection continues on the current tested revision (px-0082.07)', async () => {
+  let head = 'reviewed-head';
+  const selected: string[] = [];
+  const actions: PolicyActionPort = {
+    select: async ({ revision }) => {
+      selected.push(revision);
+      return { action: selected.length === 3 && revision === 'rebased-head' ? 'human' : 'tests', failure: null };
+    },
+    runTests: async reselect => {
+      head = 'rebased-head';
+      assert.equal(await reselect(head), true);
+      return { kind: 'completed', verdict: 'passed', evidence: { revision: head } };
+    },
+    rebaseInProgress: () => false,
+  };
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', phase: 'approved', disposition: 'APPROVED' });
+  const fake = fakeReviewLoopPorts({ slug: SLUG, state, policyActions: actions, preReview: { head: () => head } });
+  const context = fakeLoopContext(fake);
+  assert.equal(await runPolicyTestsAction(context, true, 1, 'reviewed-head'), 'ran');
+  assert.equal(await runPolicyTestsAction(context, true, 1, 'reviewed-head'), 'stop');
+  assert.deepEqual(selected, ['reviewed-head', 'rebased-head', 'rebased-head']);
+  assert.deepEqual(fake.mirrors, ['approved']);
+});
+
 test('negative verdicts that never clear stop at the lifetime action limit (PX-0074.03)', async () => {
   // A policy that keeps choosing review then repair is bounded by the lifetime action limit, not by a fallback.
   const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
