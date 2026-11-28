@@ -5,8 +5,7 @@ export interface ObligationScope {
   readonly findings: readonly ReviewFinding[];
 }
 const clean = (text: string) => text.replace(/\n*---\n`\[workflow-round:[\s\S]*$/, '').trim();
-const generalDecision = (round: ReviewRound) => round.decision && !round.decision.classifier
-  && !(round.decision.kind === 'approved' && round.decision.source.kind === 'mechanical-restoration');
+const generalDecision = (round: ReviewRound) => round.decision && !round.decision.classifier;
 const carriesFindings = (round: ReviewRound) => round.decision?.kind === 'changes-requested' && round.decision.classifier
   && !round.decision.classifier.successCriteria && !round.decision.classifier.integrationRepair;
 

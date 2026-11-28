@@ -1,5 +1,5 @@
 import { invalidateApprovedPrReview, recoverApprovalWithdrawal } from './integration-approval-invalidation.js';
-import { createHumanWithdrawalFence } from './integration-approval-evidence.js';
+import { createHumanWithdrawalFence } from './integration-approval-invalidation.js';
 import { createReviewObservationRecorder } from './review-observation-recording.js';
 import { providerReviewObservation, providerReviewChanges, providerResolution } from './review-provider-observations.js';
 import { reviewVerdictBlock } from '../../application/review-verdict-readiness.js';
@@ -52,7 +52,7 @@ import { pushReviewRef, isStaleInfoPushRejection, fetchReviewBranch } from '../f
 import { CONTINUE_SKIP_CHECK_TIMEOUT_MS, runPreReviewGate, gateFailureReason, hookFailureReason } from './review-gate-handling.js';
 import { recordStageStatsSafe, stageLaunchSinceMs } from './review-agent-fallback.js';
 import type { ReboundReason } from '../../application/rebound-kernel.js';
-import { openReviewRound } from './review-round-open.js';
+import { persistReviewingRound } from './review-round-open.js';
 import { createEvent } from './review-events.js';
 import { RevokeReviewDecisionUseCase } from '../../application/revoke-review-decision-use-case.js';
 import { createGitChangeIdentity } from '../git/change-identity.js';
@@ -411,7 +411,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       resume: persisted => ReviewState.from(slug, persisted),
       verdictBlock: () => reviewVerdictBlock(slug, missionStore),
       ...createReviewerPolicyStatePort(slug, missionStore),
-      openRound: async state => (await openReviewRound(slug, state, { worktree, log, error, writeReviewStateFn: writeState, missionStore, lifecycleService })).ok,
+      openRound: async state => (await persistReviewingRound(slug, state, { worktree, log, error, writeReviewStateFn: writeState, missionStore })).ok,
     },
     task: {
       task,

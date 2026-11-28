@@ -1,9 +1,6 @@
-import { failureReason } from './failure-reason.js';
 import { requireDraftedContract } from './mission-contract-requirements.js';
-import { preserveHistoricalRestoration } from './integration-repair-record.js';
-import { retentionEvidenceMatches } from './integration-approval-retention.js';
+import { integrationRepairNeedsReview } from './integration-repair-policy.js';
 import type { AgentFamily } from './agents.js';
-import { integrationRepairNeedsReview, pendingIntegrationApproval } from './integration-repair-policy.js';
 import {
   isClosedMission,
   MissionRuleViolation,
@@ -16,6 +13,7 @@ import {
 import {
   assertReviewedChange,
   currentReviewRound,
+  invalidateBlocker,
   replaceCurrentRound,
   requireSeparateReviewer,
   reviewStatus,
@@ -41,6 +39,7 @@ export type MissionCommand =
   | { readonly type: 'refine' }
   | { readonly type: 'activate'; readonly agent: AgentFamily }
   | { readonly type: 'begin-review-preparation' }
+  | { readonly type: 'clear-review-blocker'; readonly startedAt: string }
   | { readonly type: 'record-implementer'; readonly agent: AgentFamily }
   | { readonly type: 'abort-activation'; readonly assignee: AgentFamily | null }
   | { readonly type: 'rebound-to-active'; readonly agent: AgentFamily; readonly cause: ReboundCause; readonly occurredAt?: string }
@@ -148,6 +147,14 @@ function requireRevocationSubject(recorded: Review, revoked: Review): void {
 
 type SubmitForReviewCommand = Extract<MissionCommand, { readonly type: 'submit-for-review' }>;
 
+/** An existing Review that must go through preparation before reviewer setup. */
+export function reviewPreparationNeeded(mission: Mission): boolean {
+  if (isClosedMission(mission) || !mission.review || !['active', 'review'].includes(mission.status)) { return false; }
+  const status = reviewStatus(mission.review);
+  return status === 'ready-for-next-round' || status === 'awaiting-review'
+    && (mission.status === 'active' || mission.reviewPreparationPending === true || integrationRepairNeedsReview(mission));
+}
+
 function hasApprovedRecordedRound(mission: OpenMission): boolean {
   return mission.status === 'active'
     && Boolean(mission.review?.rounds?.length)
@@ -197,7 +204,6 @@ function validateSubmission(mission: OpenMission, command: SubmitForReviewComman
 
 function submitForReview(mission: Mission, command: SubmitForReviewCommand): Mission {
   requireStatus(mission, ['active', 'review'], command);
-  if (pendingIntegrationApproval(mission)) { throw new MissionRuleViolation('Integration repair must prove approval retention before lifecycle recovery', failureReason('approval-retention-pending', 'lifecycle', { operation: 'lifecycle-recovery' })); }
   // Preparation enters review before the verified Review is stored. A retry
   // preserves the current round; a resolved conversation may advance it.
   if (mission.status === 'review' && mission.review) {
@@ -205,42 +211,56 @@ function submitForReview(mission: Mission, command: SubmitForReviewCommand): Mis
     if (reviewStatus(mission.review) === 'approved' || recorded.number === submitted.number
       && (recorded.number === 1 && !mission.reviewPreparationPending || recorded.decision || sameReviewedRevision(recorded.subject, submitted.subject))) {
       if (mission.reviewPreparationPending && reviewStatus(mission.review) !== 'approved') { validateSubmission(mission, command); }
-      return completeReviewPreparation(mission, mission.review, command.preparedRevision);
+      return recordReviewRound(mission, 'review', mission.review, command);
     }
   }
   if (hasApprovedRecordedRound(mission)) {
-    return completeReviewPreparation(mission, mission.review, command.preparedRevision);
+    return recordReviewRound(mission, 'review', mission.review, command);
   }
   validateSubmission(mission, command);
-  return completeReviewPreparation(mission, command.review, command.preparedRevision);
+  return recordReviewRound(mission, 'review', command.review, command);
 }
 
-function completeReviewPreparation(mission: OpenMission, review: Review | null, preparedRevision?: import('./review.js').ChangeRevision): OpenMission {
-  const submitted = { ...mission, status: 'review' as const, review };
-  if (review && currentReviewRound(review).subject.revision === preparedRevision) { delete submitted.reviewPreparationPending; }
-  return submitted;
+/** Store the round and its preparation obligation in the same Mission write. */
+function recordReviewRound(mission: OpenMission, status: 'active' | 'review', review: Review | null,
+  submission?: SubmitForReviewCommand): OpenMission {
+  const updated = { ...mission, status, review };
+  if (!review) { return updated; }
+  const round = currentReviewRound(review);
+  if (round.subject.revision === submission?.preparedRevision) {
+    delete updated.reviewPreparationPending;
+  } else if (!submission && !round.decision && round.number > (mission.review?.rounds.at(-1)?.number ?? 0)) {
+    updated.reviewPreparationPending = true;
+  }
+  return updated;
 }
 
-/**
- * An active Mission is the manually repaired shape (TASK-2514) when the lane was
- * left active while the valid next round awaits review. Only that undecided
- * round may be approved from active. An unresolved integration-gate repair
- * requires implementation and resubmission through review before approval,
- * including after requested changes. Other causes do not reopen a resolved repair.
- */
+function clearReviewBlocker(mission: Mission, command: Extract<MissionCommand, { type: 'clear-review-blocker' }>): OpenMission {
+  requireStatus(mission, ['active', 'review'], command);
+  if (!mission.review) { throw new MissionRuleViolation('Clearing a review blocker requires a recorded review'); }
+  const review = invalidateBlocker(mission.review, command.startedAt);
+  return recordReviewRound(mission, mission.status === 'active' ? 'active' : 'review', review);
+}
+
+/** Admit a pending verdict or promotion of a recorded approval from the active lane. */
 function approvableFromActiveLane(mission: OpenMission): boolean {
   // A recorded aggregate verdict is promoted by the policy scheduler after it was saved, so the stored review may already be approved.
   return Boolean(mission.review && ['awaiting-review', 'approved'].includes(reviewStatus(mission.review))
     && !integrationRepairNeedsReview(mission));
 }
 
-function retainRepairJudgment(review: Review, command: Extract<MissionCommand, { type: 'rebound-to-active' }>): Review {
-  if (command.cause.kind !== 'integration-gate-failure') { throw new MissionRuleViolation('Integration repair requires a gate failure'); }
-  const round = currentReviewRound(review), revision = String(round.decision!.revision ?? 'unknown');
-  return { ...review, rounds: replaceCurrentRound(review, { ...round,
-    integrationRepairAssessment: { assessedAt: command.occurredAt!, approvedRevision: revision, candidateRevision: revision,
-      ...preserveHistoricalRestoration(round.integrationRepairAssessment),
-      failedGate: command.cause.gate, outcome: 'pending', repair: { startedAt: command.occurredAt!, cause: command.cause } } }) };
+function reboundReview(mission: Mission, command: Extract<MissionCommand, { type: 'rebound-to-active' }>): Review | null {
+  if (!mission.review) { return null; }
+  const review = mission.review;
+  const status = reviewStatus(review);
+  if (command.cause.kind === 'integration-gate-failure') { return review; }
+  if (mission.status === 'review' && !['awaiting-review', 'awaiting-implementation', 'ready-for-next-round'].includes(status)) {
+    throw new MissionRuleViolation('A review repair rebound requires an undecided review round');
+  }
+  if (status !== 'approved') { return review; }
+  return revokeApprovedDecision(review, currentReviewRound(review).number, {
+    revokedAt: command.occurredAt ?? '', revokedBy: 'workflow', reason: REBOUND_REASONS[command.cause.kind], cause: command.cause,
+  });
 }
 
 function reboundMission(mission: Mission, command: Extract<MissionCommand, { type: 'rebound-to-active' }>): Mission {
@@ -248,23 +268,7 @@ function reboundMission(mission: Mission, command: Extract<MissionCommand, { typ
   if (command.cause.kind === 'integration-gate-failure' && !Number.isFinite(Date.parse(command.occurredAt ?? ''))) {
     throw new MissionRuleViolation('Integration repair requires its failure time');
   }
-  if (pendingIntegrationApproval(mission)) { return { ...mission, status: 'active', assignee: command.agent }; }
-  if (mission.status === 'review' && mission.review && !['awaiting-review', 'awaiting-implementation', 'ready-for-next-round'].includes(reviewStatus(mission.review))) {
-    throw new MissionRuleViolation('A review repair rebound requires an undecided review round');
-  }
-  return {
-    ...mission, status: 'active', assignee: command.agent,
-    review: mission.review && reviewStatus(mission.review) === 'approved' && command.cause.kind === 'integration-gate-failure'
-      ? retainRepairJudgment(mission.review, command)
-      : mission.review && reviewStatus(mission.review) === 'approved'
-      ? revokeApprovedDecision(mission.review, currentReviewRound(mission.review).number, {
-        revokedAt: command.occurredAt ?? '',
-        revokedBy: 'workflow',
-        reason: REBOUND_REASONS[command.cause.kind],
-        cause: command.cause,
-      })
-      : mission.review,
-  };
+  return recordReviewRound({ ...mission, assignee: command.agent }, 'active', reboundReview(mission, command));
 }
 
 /** Approval retains the implementer selected by the Mission authority.
@@ -278,25 +282,10 @@ export function requireReviewIdentity(mission: Pick<Mission, 'assignee'>, review
   }
 }
 
-function requireRetainedJudgment(mission: Mission, review: Review, pending: import('./review.js').ReviewRound): void {
-  const retained = currentReviewRound(review);
-  if (retained.integrationRepairAssessment?.outcome !== 'retained'
-    || !retentionEvidenceMatches(retained.integrationRepairAssessment, String(mission.id))
-    || retained.integrationRepairAssessment.approvedRevision !== pending.decision?.revision
-    || JSON.stringify(pending.decision) !== JSON.stringify(retained.decision)
-    || JSON.stringify(pending.subject) !== JSON.stringify(retained.subject)
-    || JSON.stringify(pending.integrationRepairAssessment?.repair) !== JSON.stringify(retained.integrationRepairAssessment.repair)
-    || mission.review!.rounds.length !== review.rounds.length) {
-    throw new MissionRuleViolation('Integration repair may only retain the original judgment with proven evidence');
-  }
-}
-
 function approveMission(mission: Mission, command: Extract<MissionCommand, { type: 'approve' }>): Mission {
   requireStatus(mission, ['review', 'active'], command);
-  const pending = pendingIntegrationApproval(mission);
-  if (pending) { requireRetainedJudgment(mission, command.review, pending); }
-  if (mission.status === 'active' && !pending && !approvableFromActiveLane(mission)) {
-    throw new MissionRuleViolation('Approval from an active Mission requires an awaiting-review round outside an integration repair');
+  if (mission.status === 'active' && !approvableFromActiveLane(mission)) {
+    throw new MissionRuleViolation('Approval from an active Mission requires an awaiting-review or approved round outside an integration repair');
   }
   requireSameReviewedRevision(mission, command.review);
   if (reviewStatus(command.review) !== 'approved') {
@@ -320,7 +309,7 @@ function revokeMissionApproval(mission: Mission, command: Extract<MissionCommand
   }
   const integrationRepair = mission.status === 'active' && withdrawn?.kind === 'approved'
     && withdrawn.revocation?.cause?.kind === 'integration-gate-failure';
-  return { ...mission, status: integrationRepair || operatorCorrection ? 'active' : 'review', review: command.review };
+  return recordReviewRound(mission, integrationRepair || operatorCorrection ? 'active' : 'review', command.review);
 }
 
 function isOperatorCorrectionRevocation(review: Review, status: ReturnType<typeof reviewStatus>): boolean {
@@ -333,7 +322,7 @@ function isOperatorCorrectionRevocation(review: Review, status: ReturnType<typeo
 
 function recordImplementer(mission: Mission, command: Extract<MissionCommand, { type: 'record-implementer' }>): Mission {
   requireStatus(mission, ['active', 'review'], command);
-  if (mission.review && reviewStatus(mission.review) === 'approved' && !pendingIntegrationApproval(mission)) {
+  if (mission.review && reviewStatus(mission.review) === 'approved' && mission.status !== 'active') {
     throw new MissionRuleViolation('Revoke the approved review before recording a different implementer');
   }
   const previous = mission.review ? currentReviewRound(mission.review) : null;
@@ -351,19 +340,25 @@ function beginReviewPreparation(mission: Mission, command: Extract<MissionComman
   return { ...mission, status: 'review', ...(mission.status === 'active' ? { reviewPreparationPending: true as const } : {}) };
 }
 
+function activateMission(mission: Mission, command: Extract<MissionCommand, { type: 'activate' }>): Mission {
+  requireStatus(mission, ['refined', 'active'], command);
+  if (mission.brief) { requireDraftedContract(mission, command); }
+  return { ...mission, status: 'active', assignee: command.agent };
+}
+
+function abortActivation(mission: Mission, command: Extract<MissionCommand, { type: 'abort-activation' }>): Mission {
+  requireStatus(mission, ['refined', 'active'], command);
+  return mission.status === 'refined' ? mission : { ...mission, status: 'refined', assignee: command.assignee };
+}
+
 export function decideMission(mission: Mission, command: MissionCommand): Mission {
   requireExecutableMission(mission, command);
   switch (command.type) {
     case 'begin-review-preparation': return beginReviewPreparation(mission, command);
+    case 'clear-review-blocker': return clearReviewBlocker(mission, command);
     case 'refine': return refineMission(mission, command);
-    case 'activate':
-      requireStatus(mission, ['refined', 'active'], command);
-      if (mission.brief) { requireDraftedContract(mission, command); }
-      return { ...mission, status: 'active', assignee: command.agent };
-    case 'abort-activation':
-      requireStatus(mission, ['refined', 'active'], command);
-      if (mission.status === 'refined') { return mission; }
-      return { ...mission, status: 'refined', assignee: command.assignee };
+    case 'activate': return activateMission(mission, command);
+    case 'abort-activation': return abortActivation(mission, command);
     case 'record-implementer': return recordImplementer(mission, command);
     case 'rebound-to-active': return reboundMission(mission, command);
     case 'submit-for-review':

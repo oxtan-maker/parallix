@@ -431,9 +431,7 @@ test('this repository shares one test slot across test gates and leaves other st
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
   const gates = loadPhaseGates(repoRoot, 'preIntegration');
   const shared = gates.filter(gate => gate.resource === 'test').map(gate => gate.key).sort();
-  assert.deepEqual(shared, ['browser-e2e', 'integration-ci', 'integration-local', 'unit']);
-  assert.equal(gates.find(gate => gate.key === 'workflow')?.resource, undefined,
-    'the isolated lifecycle gate must not hold the shared test resource');
+  assert.deepEqual(shared, ['browser-e2e', 'integration-ci', 'integration-local', 'unit', 'workflow']);
   assert.equal(gates.some(gate => gate.resource && gate.resource !== 'test'), false);
   assert.equal(resolveGateResources(repoRoot).test, 1);
   assert.equal(resolveVerificationResource(repoRoot), 'test', "review preparation verification and declared gates share the slot");

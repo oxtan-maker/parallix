@@ -8,7 +8,7 @@ export interface PrDecisionFact {
   readonly mission?: string;
   readonly round: number;
   readonly decidedAt: string;
-  readonly source: 'classifier' | 'mechanical' | 'reviewer';
+  readonly source: 'classifier' | 'reviewer';
   readonly outcome: 'clear' | 'implementer';
 }
 export interface ClassifierStatisticsInput {
@@ -51,7 +51,6 @@ export function reviewRounds(input: ClassifierStatisticsInput, window: Reporting
     && Date.parse(firstSampleAt) <= window.start.getTime() && !missingSamples ? 'complete' : 'partial';
   return {
     coverage, firstSampleAt, rounds: decisions.length, sampleRounds: rounds.length,
-    mechanical: decisions.filter(d => d.source === 'mechanical').length,
     reviewer: decisions.filter(d => d.source === 'reviewer').length,
     notAttempted: rounds.filter(round => round.latest.provider === null).length,
     fellBack: reviewerRounds.filter(round => round.latest.provider !== null).length,

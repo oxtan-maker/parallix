@@ -208,7 +208,7 @@ test('an active-lane approve without a lifecycle service writes no approval', as
   }
 });
 
-test('an integration-repair round reopened by a revoked approval is not approvable from active', async () => {
+test('an integration-repair round reopened by a revoked approval must enter review before approval', async () => {
   const approved = applyReviewerCommand(repairedRoundTwoAwaitingReview(), {
     type: 'approve', decidedAt: APPROVED_AT, comment: null, source: { kind: 'local' },
   });
@@ -226,8 +226,7 @@ test('an integration-repair round reopened by a revoked approval is not approvab
     const afterReplay = await loadMission(fixture);
     assert.equal(afterReplay.status, 'active');
     assert.deepEqual(afterReplay.review, pending.review, 'replay cannot overwrite the retained judgment');
-    // Retain the historical revoked-repair guard as well: old records and
-    // changed-patch withdrawals still require the normal review entry.
+    // Changed-patch withdrawals still require the normal review entry.
     const loaded = await fixture.store.load(missionId(SLUG));
     assert.equal(loaded.kind, 'found');
     await fixture.store.save({ ...pending, review: revokeApprovedDecision(pending.review!, currentReviewRound(pending.review!).number, {
@@ -241,8 +240,9 @@ test('an integration-repair round reopened by a revoked approval is not approvab
     assert.equal(result.outcome, 'failed');
     assert.match(result.outcome === 'failed' ? result.diagnostic : '', /integration repair/);
     const mission = await loadMission(fixture);
-    assert.equal(mission.status, 'active', 'the implementer still owns the integration repair');
+    assert.equal(mission.status, 'active');
     assert.equal(reviewStatus(mission.review!), 'awaiting-review');
+    assert.deepEqual(mission.review!.rounds[1].decision, historical.review!.rounds[1].decision);
   } finally {
     await fixture.close();
   }
@@ -266,7 +266,7 @@ function submitOptions(fixture: Fixture, exits: number[], errors: string[]) {
   };
 }
 
-test('px review --submit-review approve records a human approval over the repaired active lane', async () => {
+test('px review --submit-review approve records a verdict over the repaired active lane for POMDP (PX-0079)', async () => {
   const fixture = await openFixture(repairedRoundTwoAwaitingReview());
   try {
     const exits: number[] = [];
@@ -275,7 +275,7 @@ test('px review --submit-review approve records a human approval over the repair
     assert.deepEqual(exits, [], errors.join('\n'));
     const mission = await loadMission(fixture);
     assert.equal(currentReviewRound(mission.review!).decision?.kind, 'approved');
-    assert.equal(mission.status, 'integration');
+    assert.equal(mission.status, 'active');
   } finally {
     await fixture.close();
   }

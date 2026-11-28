@@ -6,6 +6,7 @@ interface JsonManifest { version: unknown; packages?: Record<string, { version: 
 const manifest = (raw: string): JsonManifest => JSON.parse(raw) as JsonManifest;
 const RELEASE_MANIFESTS = new Set(['package.json', 'package-lock.json']);
 const REVISION = /^[a-f0-9]{40,64}$/;
+type RevisionReader = (...args: Parameters<GitReader>) => Pick<ReturnType<GitReader>, 'status' | 'stdout'>;
 
 /** Exactly the hook's root version fields; formatting, dependencies and every other byte stay substantive. */
 export function releaseVersionOnly(before: string, after: string, filePath: string): boolean {
@@ -25,19 +26,19 @@ export function releaseVersionOnly(before: string, after: string, filePath: stri
   } catch { return false; }
 }
 
-function read(root: string, args: string[], gitRunner: GitReader): string | null {
+function read(root: string, args: string[], gitRunner: RevisionReader): string | null {
   try {
     const result = gitRunner(['-C', root, ...args]);
     return result.status === 0 ? result.stdout : null;
   } catch { return null; }
 }
 
-function changedPaths(root: string, from: string, to: string, gitRunner: GitReader): string[] | null {
+function changedPaths(root: string, from: string, to: string, gitRunner: RevisionReader): string[] | null {
   const output = read(root, ['diff', '--name-only', '--no-renames', '-z', from, to, '--'], gitRunner);
   return output === null ? null : output.split('\0').filter(Boolean);
 }
 
-function verifiedVersionCommit(root: string, commit: string, gitRunner: GitReader): boolean {
+function verifiedVersionCommit(root: string, commit: string, gitRunner: RevisionReader): boolean {
   const parents = read(root, ['show', '-s', '--format=%P', commit], gitRunner)?.trim().split(/\s+/).filter(Boolean);
   if (parents?.length !== 1) { return false; }
   const paths = changedPaths(root, parents[0], commit, gitRunner);
@@ -64,7 +65,7 @@ export function verificationEquivalentRevision(
   root: string,
   from: string,
   to: string,
-  gitRunner: GitReader = git,
+  gitRunner: RevisionReader = git,
 ): boolean {
   if (from === to) { return REVISION.test(from); }
   if (!REVISION.test(from) || !REVISION.test(to)) { return false; }

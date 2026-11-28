@@ -9,9 +9,9 @@ import { effectiveReviewActionLimit, ReviewActionLimitReached, startReviewAction
 export type ConcurrentAgentVerdict = 'passed' | 'failed' | 'stopped';
 /**
  * `joined` hands the settled round to the policy scheduler, `red-join` returns a failed join to it,
- * `repair-routed` means a repair owner already opened the next durable round, `stop` ends the entry.
+ * `repaired` resumes the successor round opened by a verified changed-patch repair.
  */
-export type ConcurrentRoundSettlement = 'joined' | 'red-join' | 'repair-routed' | 'human-correction' | 'stop' | null;
+export type ConcurrentRoundSettlement = 'joined' | 'red-join' | 'repaired' | 'retained' | 'human-correction' | 'stop' | null;
 
 function handoffReason(outcome: Extract<PolicyTestsOutcome, { kind: 'human-handoff' }>): string {
   return `CONCURRENT_TESTS_${outcome.reason.toUpperCase().replaceAll('-', '_')}`;
@@ -81,14 +81,17 @@ export async function startConcurrentPolicyRound(context: LoopContext, round: Re
     async testedRevision => testedRevision === revision,
     async testedRevision => {
       if (testedRevision !== revision) { return false; }
-      await agentVerdict;
+      const agent = await agentVerdict;
+      if (agent === 'stopped') { return true; }
       const selected = await actions.select({ missionId: missionId(context.slug), revision });
       context.selectionFailure ??= selected.failure;
       await reconcileConcurrentHumanFeedback(context, round, revision);
       // Preserve a submitted request for the shared repair. An unreadable provider
       // also keeps the gate owner from withdrawing the request or starting work.
       if (round.concurrentHumanCorrection || round.concurrentHumanFeedbackError) { return true; }
-      return selected.action === 'tests' || (selected.action?.startsWith('repair-') ?? false);
+      // A passing agent leg leaves the gate owner to repair only when policy selected that action.
+      // When both legs fail, leave their findings together for the review loop.
+      return agent !== 'passed' || selected.action !== 'repair-tests';
     }, revision);
   round.concurrentVerification = { plan, revision, tests, settleAgent, withdraw };
   context.ports.output.log(`Started agent review, integration tests, and the human review request together for ${revision}.`);
@@ -129,13 +132,15 @@ async function describeJointRepair(context: LoopContext, round: ReviewRound,
 async function settleGateOwnedRepair(context: LoopContext, round: ReviewRound,
   tests: PolicyTestsOutcome): Promise<ConcurrentRoundSettlement> {
   if (tests.kind !== 'completed' || tests.verdict !== 'failed' || tests.retryWithoutRepair) { return null; }
+  if (tests.repairRoute?.route === 'retained') { return 'retained'; }
   if (tests.repairRoute?.route === 'exhausted') {
     return await stopForUnsettledTests(context, round, {
       kind: 'human-handoff', reason: 'repair-exhausted',
       detail: tests.repairRoute.diagnostic ?? 'The integration gate repair budget is exhausted.',
     });
   }
-  return await durableRoundMoved(context) ? 'repair-routed' : null;
+  if (!await durableRoundMoved(context)) { return null; }
+  return tests.repairRoute?.route === 'revision-changed' ? 'repaired' : 'stop';
 }
 
 /** Join both automated verdicts, then either preserve the human request or enter one existing repair route. */

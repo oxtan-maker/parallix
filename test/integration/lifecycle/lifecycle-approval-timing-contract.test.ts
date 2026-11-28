@@ -147,18 +147,11 @@ test('R1: normal approval transitions review to integration immediately with dec
 });
 
 // ---------------------------------------------------------------------------
-// R1 (production boundary): the real supported review approval path
-// (`px review --submit-review approve`, provider=none) must transition the
-// Mission `review → integration` immediately at the approval boundary, with
-// the persisted lane event `occurredAt = ReviewerDecision.decidedAt` — before
-// `px integrate` runs (SC01/SC02).
-//
-// Baseline defect: no production caller injected `lifecycleService` into
-// `ReviewState.save()`, so the boundary never fired and the Mission stayed in
-// `review` until `px integrate` repaired it at wall-clock time.
+// R1: submission records the reviewer verdict and its decision time. The
+// policy can later authorize the integration lane as a separate transition.
 // ---------------------------------------------------------------------------
 
-test('R1 production: local approval path transitions Mission to integration before px integrate (task-2376)', async (t) => {
+test('R1: local verdict retains its decision time before the policy advances the lane (PX-0079)', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2376-r1prod-'));
   fs.mkdirSync(path.join(root, 'missions'), { recursive: true });
   spawnSync('git', ['init'], { cwd: root });
@@ -224,7 +217,7 @@ test('R1 production: local approval path transitions Mission to integration befo
     const lifecycleService = new MissionLifecycleService(store);
     const persistence = bindReviewPersistence(store, lifecycleService);
 
-    // The real supported approval path: px review <slug> --submit-review approve
+    // Provider-disabled reviewer submission enters the verdict recorder.
     await submitReviewRound(slug, 'approve', 'approved for integration', {
       executionContext: missionExecutionContext({ missionId: slug, missionWorktree: root }),
       readReviewStateFn: persistence.readReviewState,
@@ -238,28 +231,19 @@ test('R1 production: local approval path transitions Mission to integration befo
       exit: () => { throw new Error('exit must not be called on the approval path'); },
     });
 
-    // SC01: the Mission leaves review immediately — before px integrate runs.
     const loaded = await store.load(missionId(slug));
     assert.equal(loaded.kind, 'found');
-    assert.equal(
-      loaded.mission.status,
-      'integration',
-      'SC01: normal approval transitions Mission review → integration before px integrate',
-    );
+    assert.equal(loaded.mission.status, 'review');
+    const decision = currentReviewRound(loaded.mission.review!).decision;
+    assert.equal(decision?.kind, 'approved');
+    assert.equal(decision.decidedAt, decidedAt);
 
-    // SC02: the persisted review → integration event carries decidedAt.
     const events = await database.query<{ from_status: string; to_status: string; trigger: string; occurred_at: string }>(
       'SELECT from_status, to_status, trigger, occurred_at FROM board_lane_events WHERE mission_id = ?',
       [missionId(slug)],
     );
     const approveEvent = events.find((e) => e.from_status === 'review' && e.to_status === 'integration');
-    assert.ok(approveEvent, 'review → integration lane event persisted at the approval boundary');
-    assert.equal(approveEvent.trigger, 'approve');
-    assert.equal(
-      approveEvent.occurred_at,
-      decidedAt,
-      'SC02: occurredAt equals ReviewerDecision.decidedAt (not wall clock)',
-    );
+    assert.equal(approveEvent, undefined, 'a verdict does not create an integration lane event');
   } finally {
     await database.close();
     if (previousHome === undefined) { delete process.env.PARALLIX_HOME; }

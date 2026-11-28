@@ -31,21 +31,13 @@ export function integrationRepairSummary(facts: IntegrationRepairFacts): string 
 }
 
 function integrationRepairTimeline(facts: IntegrationRepairFacts): string {
-  const validationKnown = facts.timeline.some(event => event.kind === 'validation');
-  const assessmentKnown = facts.timeline.some(event => event.kind === 'assessment');
   const events = facts.timeline.map(event => {
-    if (event.kind === 'validation') {
-      return `validated ${event.revision} at ${event.at} by ${event.actor} (${event.reference})${event.carriedTo ? `, carried by completed rebase to ${event.carriedTo}` : ''}`;
-    }
-    if (event.kind === 'assessment') { return `assessment ${event.outcome} for ${event.revision} at ${event.at} by ${event.actor}`; }
     if (event.kind === 'withdrawal') { return `approval ${event.revision} withdrawn at ${event.at} by ${event.actor}`; }
     if (event.kind === 'review-handoff') { return `fresh review round ${event.round} handed to ${event.actor} for ${event.revision} at ${event.at}`; }
     if (event.kind === 'changes-requested') { return `changes requested for ${event.revision} at ${event.at} by ${event.actor}`; }
     if (event.kind === 'fix') { return `fix ${event.revision} at ${event.at} by ${event.actor}`; }
     return `integration handoff ${event.revision} at ${event.at} by ${event.actor}`;
   });
-  if (!validationKnown) { events.unshift('full validation provenance unrecorded'); }
-  if (!assessmentKnown) { events.unshift('approval-retention assessment provenance unrecorded'); }
   return `${events.join('; ')}.`;
 }
 

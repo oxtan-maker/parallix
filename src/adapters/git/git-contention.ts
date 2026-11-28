@@ -10,12 +10,19 @@ import { gitLockPolicyFor, gitSubcommand, lockFamiliesFor, lockPathsFor, type Gi
 /** Raw metadata reads avoid recursively entering admission. No optional index refresh. */
 export function resolveLockDirs(invocation: GitInvocation, env: NodeJS.ProcessEnv = { ...process.env }): GitLockDirs | null {
   const prefix = gitSubcommand(invocation.args)?.prefix ?? [];
-  const read = (flag: string) => {
-    const result = spawnSync('git', [...prefix, 'rev-parse', '--path-format=absolute', flag], {
+  const read = (...flags: string[]) => {
+    const result = spawnSync('git', [...prefix, 'rev-parse', '--path-format=absolute', ...flags], {
       cwd: invocation.cwd, encoding: 'utf8', env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, timeout: 5000,
     });
     return result.status === 0 ? result.stdout.trim() : '';
   };
+  const combined = read('--git-dir', '--git-common-dir');
+  if (!combined) { return null; }
+  const dirs = combined.split('\n').map(dir => dir.trim());
+  if (dirs.length === 2 && dirs[0] && dirs[1]) {
+    return { worktreeGitDir: dirs[0], commonDir: dirs[1] };
+  }
+  // A path can contain a newline, so only use the combined result when unambiguous.
   const worktreeGitDir = read('--git-dir');
   const commonDir = read('--git-common-dir');
   return worktreeGitDir && commonDir ? { worktreeGitDir, commonDir } : null;

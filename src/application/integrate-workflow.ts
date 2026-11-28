@@ -1,5 +1,3 @@
-import { retainedApprovalFeedbackAllowsLanding } from './integrate/approval-retention.js';
-import { resumeOrPreviewPendingIntegrationRepair } from './integrate/repair-resumption.js';
 import { runIntegrateEntry } from './integrate-entry.js';
 import { reviewBeforeIntegration } from './integrate/review-before-integration.js';
 import type { MissionLoadResult } from './domain-ports.js';
@@ -34,7 +32,8 @@ import { createMissionLanding } from './integrate/landing.js';
 import { createIntegrationPreflight } from './integrate/preflight.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
-import { assertRecoveredIntegrationHandoff, createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
+import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
+import { policyAllowsIntegration } from './integrate/policy-admission.js';
 import { recoverLandedIntegration } from './integrate/landed-recovery.js';
 import type { IntegrateRunState } from './integrate/squash.js';
 import {
@@ -53,6 +52,7 @@ export interface IntegrateOptions extends Partial<IntegrateSeams> {
   configuration?: ParallixConfiguration;
   /** Composed only with operator-state authority; off mode returns no observer. */
   verificationActionPolicy?: VerificationActionPolicyFactory;
+  continueVerification?: (_slug: string) => Promise<void>;
   /** Direct CLI entry is an operator action; lead, board and recovery are not. */
   operatorInvocation?: boolean;
   missionServicesFn?: IntegrationMissionServicesFactory;
@@ -157,27 +157,18 @@ class IntegrateWorkflow {
     if (missionLoad.kind === 'missing') {
       throw abortWith(this.dependencies.landing, `Mission ${missionId(slug)} not found in SQLite. Materialize through the intake boundary before integration.`);
     }
-    if (missionLoad.kind === 'found') {
-      context.mirrorOwnership = backlogMirrorOwnership(missionLoad.mission);
-      context.missionStatus = missionLoad.mission.status;
-      context.missionBrief = missionLoad.mission.brief ?? null;
-      context.missionLabels = missionLoad.mission.labels;
-      context.recordedContract = Boolean(missionLoad.mission.brief);
-      context.missionReview = missionLoad.mission.review;
-      context.missionVersion = missionLoad.version;
-      // Use the Mission store review as approval source when Forgejo is unavailable.
-      if (context.approval.ok !== true && missionLoad.mission.review) {
-        const rounds = missionLoad.mission.review.rounds;
-        if (rounds[rounds.length - 1]?.decision?.kind === 'approved') {
-          // `providerDisabled` records that no review provider is configured
-          // at all (review.provider !== 'forgejo'), as opposed to a
-          // configured provider that could not be reached. Recovery may only
-          // treat the stored decision as the sole approval authority in the
-          // former case (see recoverMissionForIntegration).
-          const providerDisabled = context.approval.error === 'forgejo-off';
-          context.approval = { ok: true, reviewState: 'APPROVED', source: 'mission-store', providerDisabled };
-        }
-      }
+    const { mission } = missionLoad;
+    context.mirrorOwnership = backlogMirrorOwnership(mission);
+    context.missionStatus = mission.status;
+    context.missionBrief = mission.brief ?? null;
+    context.missionLabels = mission.labels;
+    context.recordedContract = Boolean(mission.brief);
+    context.missionReview = mission.review;
+    context.missionVersion = missionLoad.version;
+    if (context.approval.ok !== true && mission.review?.rounds.at(-1)?.decision?.kind === 'approved') {
+      // Recovery accepts a stored approval on its own when the provider is disabled.
+      const providerDisabled = context.approval.error === 'forgejo-off';
+      context.approval = { ok: true, reviewState: 'APPROVED', source: 'mission-store', providerDisabled };
     }
     return missionLoad;
   }
@@ -307,9 +298,11 @@ class IntegrateWorkflow {
       fmt.log.info(`Mission ${slug} already integrated as ${landed.slice(0, 12)}; no tests admission or merge rerun.`);
       return 0;
     }
-    const repair = await resumeOrPreviewPendingIntegrationRepair(slug, existing, missionServices,
-      this.dependencies.ports, execution, seams, request.dryRun);
-    if (repair.kind === 'found' && integrationRepairNeedsReview(repair.mission)) {
+    if (existing.kind === 'found' && integrationRepairNeedsReview(existing.mission)) {
+      if (request.dryRun) {
+        throw abortWith(this.dependencies.landing,
+          `Mission ${slug} has an integration repair pending; --dry-run does not resume review. Run px integrate ${slug} to continue the fresh review.`);
+      }
       return reviewBeforeIntegration(slug, this.executionContextFor(slug, execution).missionWorktree, this.dependencies.ports.landing, seams.reReviewFn);
     }
     return null;
@@ -352,6 +345,16 @@ class IntegrateWorkflow {
     return { ...execution, missionWorktree };
   }
 
+  private async completeLandingAdmission(context: IntegrationContext, missionServices: IntegrationMissionServices,
+    finalized: Extract<MissionLoadResult, { kind: 'found' }>): Promise<void> {
+    context.promoteBacklogOnCloseout = retainsCloseoutBacklogPromotion(context);
+    await admitIntegrationApproval(context, finalized, missionServices, this.dependencies.ports);
+    const recovered = await this.dependencies.recoverMissionForIntegration(context, { missionServices });
+    if (recovered.status !== 'integration' && recovered.status !== 'done') {
+      throw abortWith(this.dependencies.landing, `Mission ${context.slug} is ${recovered.status} after the recorded-tests check; integration requires the integration lane.`);
+    }
+  }
+
   async runIntegration(slug: string, request: IntegrateRequest, options: ResolvedIntegrateOptions, seams: IntegrateSeams, state: IntegrateRunState): Promise<0 | 1> {
     const { dryRun } = request;
     const { missionServicesFn, executionContext } = options;
@@ -372,26 +375,18 @@ class IntegrateWorkflow {
     const missionLoad = await this.loadMissionAuthority(slug, context, missionServices);
     this.requireReadableApprovedRevision(context, missionLoad);
     requireNonStaleIntegrationApproval(this.dependencies.ports, slug, context.missionWorktree, context.missionReview);
+    const preflight = (phase: 'preview' | 'landing') => {
+      if (dryRun === (phase === 'preview')) { this.requireIntegrationPreflight(context, options.configuration); }
+    };
+    preflight('preview');
+    const verifyPolicy = (loaded: MissionLoadResult, record = false) => policyAllowsIntegration(context, loaded,
+      this.dependencies.ports, options.verificationActionPolicy, { record, dryRun, continueReview: options.continueVerification });
+    if (!await verifyPolicy(missionLoad, options.operatorInvocation === true)) { return 0; }
+    await admitIntegrationApproval(context, missionLoad, missionServices, this.dependencies.ports, { dryRun: true });
 
-    // Admission runs in both modes: a dry run predicts the same refusal at the same point; only the real run may record the human approval.
-    if (missionLoad.kind === 'found') { await admitIntegrationApproval(context, missionLoad, missionServices, this.dependencies.ports, { dryRun }); }
-    // Recovery owns the lane; Backlog promotion stays delayed until closeout because it can be part of the candidate branch, never lifecycle authority.
-    // The retention keeps a promotion the shortcut already deferred: that admission moved the lane out of `review` itself.
-    if (!dryRun) {
-      context.promoteBacklogOnCloseout = retainsCloseoutBacklogPromotion(context);
-      await this.dependencies.recoverMissionForIntegration(context, { missionServices });
-      const recovered = await missionServices.store.load(missionId(slug));
-      assertRecoveredIntegrationHandoff(recovered, this.dependencies.landing, slug);
-    }
+    preflight('landing');
 
-    const { failures } = this.dependencies.printIntegrationPreflight(context, { gitFn: this.dependencies.ports.git.git, configuration: options.configuration });
-    if (failures.length > 0) { throw abortWith(this.dependencies.landing, `\nIntegration preflight failed. Blocked by ${failures.join(', ')}. Resolve the blockers above, then retry: px integrate ${slug} --dry-run`); }
-
-    previewIntegrationShortcut({ dryRun, context, missionLoad, ports: this.dependencies.ports });
-    // TASK-2625: a resolvable mission HEAD only enables recording the integration-validation marker. It is keyed on
-    // the commit the rebound verify rerun ran green against (its finalized `tree.commit`); a later integrate looks it
-    // up against the post-rebase finalized commit, which may differ only in backlog bookkeeping (TASK-2646). Absent,
-    // no marker is recorded and the full suite runs.
+    previewIntegrationShortcut({ dryRun: true, context, missionLoad, ports: this.dependencies.ports });
     this.resolveMissionHead(slug, context);
 
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
@@ -407,6 +402,8 @@ class IntegrateWorkflow {
     // and refuses, naming tests, when that run does not cover the candidate.
     const readRecordedTests = () => strategy.run('run-required-local-gates', async () =>
       requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview));
+    let finalized = await this.loadMissionAuthority(slug, context, missionServices);
+    if (!await verifyPolicy(finalized)) { return 0; }
     let verificationEvidence = await readRecordedTests();
     // A recorded run certifies a particular landing candidate. If the primary
     // advanced since, rebase again and re-read it; never squash a comparison
@@ -414,6 +411,8 @@ class IntegrateWorkflow {
     if (!dryRun && this.landingNeedsRebase(slug, context)) {
       fmt.log.info(`${context.baseBranch} advanced; rebasing and re-reading the recorded tests for the updated landing candidate.`);
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
+      finalized = await this.loadMissionAuthority(slug, context, missionServices);
+      if (!await verifyPolicy(finalized)) { return 0; }
       verificationEvidence = await readRecordedTests();
     }
     printIntegrationReadiness(buildIntegrationReadiness(context, { verification: verificationEvidence }, this.dependencies.missionPaths.getPrimaryBranch));
@@ -423,16 +422,7 @@ class IntegrateWorkflow {
       fmt.log.pass('Dry run complete. Integration preflight passed.');
       return 0;
     }
-    // TASK-2517 SC1: an integration-gate rebound bounced the lane back to
-    // `active` to run the implementer. The recorded tests are current, but the lane is
-    // still where the bounce left it, and `decideIntegration` only accepts
-    // `integration`. Restore it through the same recovery that owns the
-    // authoritative timestamps — before any landing effect, never after.
-    const restored = await this.dependencies.recoverMissionForIntegration(context, { missionServices });
-    if (restored.status !== 'integration' && restored.status !== 'done') {
-      throw abortWith(this.dependencies.landing, `Mission ${slug} is ${restored.status} after the recorded-tests check; integration requires the integration lane. Aborting before any landing effect.`);
-    }
-    await this.requireRetainedApprovalFeedback(slug, context, missionServices);
+    await this.completeLandingAdmission(context, missionServices, finalized);
     if (strategy.mode === 'github-pr') {
       return (await this.dependencies.landThroughGithubPr({ slug, context, missionServices, strategy })) ? 0 : 1;
     }
@@ -451,19 +441,17 @@ class IntegrateWorkflow {
       // A concurrent landing never forces an operator to restart the command.
       fmt.log.info('The base advanced before landing; reconciling and validating the updated candidate.');
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
+      if (!await verifyPolicy(await this.loadMissionAuthority(slug, context, missionServices))) { return 0; }
       await readRecordedTests();
       await this.dependencies.recoverMissionForIntegration(context, { missionServices });
     }
     throw abortWith(this.dependencies.landing, 'The base kept advancing during three landing attempts; retry when concurrent integration settles.');
   }
 
-  private async requireRetainedApprovalFeedback(slug: string, context: IntegrationContext, services: IntegrationMissionServices): Promise<void> {
-    const allowed = await retainedApprovalFeedbackAllowsLanding(slug, services, () => {
-      const checkout = this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
-      return this.dependencies.ports.gates.approvalEvidence?.(checkout);
-    });
-    if (!allowed) {
-      throw abortWith(this.dependencies.landing, 'Current human review feedback blocks retained approval. Run px review before integration.');
+  private requireIntegrationPreflight(context: IntegrationContext, configuration?: ParallixConfiguration): void {
+    const { failures } = this.dependencies.printIntegrationPreflight(context, { gitFn: this.dependencies.ports.git.git, configuration });
+    if (failures.length > 0) {
+      throw abortWith(this.dependencies.landing, `\nIntegration preflight failed. Blocked by ${failures.join(', ')}. Resolve the blockers above, then retry: px integrate ${context.slug} --dry-run`);
     }
   }
 

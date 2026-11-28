@@ -2,7 +2,7 @@ import { mergeFixturePort } from './merge-fixture-port.js';
 import { fixtureMission } from '../fixtures/mission-builders.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import { missionId } from '../../src/domain/mission.js';
-import { agentFamily } from '../../src/domain/agents.js';
+import { agentFamily, type AgentFamily } from '../../src/domain/agents.js';
 import { phaseGateResult } from './phase-gate-result.js';
 /**
  * Fully stubbed `HandoffWorkflowPorts` for hermetic handoff tests (TASK-2332.09).
@@ -11,8 +11,29 @@ import { phaseGateResult } from './phase-gate-result.js';
  * Forgejo, an agent CLI, a real git repository, or a recursive workflow command.
  */
 import { isTransientVerificationFailure } from '../../src/adapters/verification/verification.js';
-import type { ReviewPreparationWorkflowPorts } from '../../src/application/ports/review-preparation-workflow.js';
+import type { ReviewPreparationMissionServices, ReviewPreparationWorkflowPorts } from '../../src/application/ports/review-preparation-workflow.js';
 import { missionExecutionContext } from '../fixtures/mission-execution-context.js';
+import { ReviewSubmissionService } from '../../src/application/review-submission-service.js';
+
+/** Submit after the fixture has supplied its verified revision and checkpoint evidence. */
+export async function submitFixtureReview(input: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'> & {
+  slug: string; worktree: string; revision: string; reviewer: AgentFamily; implementer: string; occurredAt: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { store, lifecycle, slug, worktree, revision, reviewer, implementer, occurredAt } = input;
+  const recorder = makeRecorder();
+  const service = new ReviewSubmissionService(makePorts(recorder, {
+    git: { git: () => ({ status: 0, signal: null, stdout: revision, stderr: '' }) },
+  }));
+  return await service.submit(slug, {
+    rootDir: worktree, branch: `mission/${slug}`, missionDirPath: worktree, forgejoUser: implementer,
+    reviewer, submittedPr: null, checkpoint: null, occurredAt,
+    missionServicesFn: async () => ({ store, lifecycle,
+      checkpoints: { record: async () => { throw new Error('fixture has recorded evidence'); } },
+      nel: { recordNel: async () => { throw new Error('fixture submission does not measure NEL'); } } }),
+    eligibleAgentsForStepFn: () => [reviewer], selectAgentFn: () => reviewer,
+    log: message => { recorder.log.push(message); }, error: message => { recorder.errors.push(message); },
+  }) ?? { ok: true };
+}
 
 export const SLUG = 'task-2332.09';
 export const ROOT = '/root';

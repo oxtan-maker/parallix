@@ -11,6 +11,7 @@ import { missionVersion } from '../../../src/application/domain-ports.js';
 import { RevokeReviewDecisionUseCase } from '../../../src/application/revoke-review-decision-use-case.js';
 import { MissionEditService } from '../../../src/application/mission-edit-service.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
+import { fixedVerificationNextAction } from '../../../src/application/verification-policy/fixed-next-action.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
@@ -367,10 +368,9 @@ describe('SQLite Mission aggregate integration', () => {
       const loaded = await store.load(recorded.id);
       assert.equal(loaded.kind, 'found');
       assert.deepEqual(loaded.mission.review?.rounds[1]?.decision, recorded.review?.rounds[1]?.decision, 'a red gate retains the judged approval');
-      assert.equal(loaded.mission.status, 'active', 'retained judgment does not authorize landing');
-      const assessment = loaded.mission.review?.rounds[1]?.integrationRepairAssessment;
-      assert.equal(assessment?.outcome, 'pending');
-      assert.deepEqual(assessment?.repair?.cause, { kind: 'integration-gate-failure', gate: 'agent-smoke', command: 'npm run test:agent-e2e', log: 'model slot busy' });
+      assert.equal(loaded.mission.status, 'active', 'the failed gate requires current repair work');
+      assert.equal(fixedVerificationNextAction({ mission: loaded.mission, agentReviewCurrent: false,
+        testsConfigured: true, testsCurrent: false }).kind, 'agent-review', 'current review facts route the repaired mission');
     } finally {
       await database.close();
     }

@@ -309,7 +309,9 @@ import { MissionLifecycleService } from '../../../../src/application/mission-lif
 import { pendingReview } from '../../../fixtures/mission-builders.js';
 import { requestedChangesReview } from '../../../fixtures/mission-builders.js';
 import { applyImplementerCommand, reviewFindingId } from '../../../../src/domain/review.js';
-import { reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
+import { applyReviewStateToReview, reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
+import { continueReviewInvalidatesBlocker } from '../../../../src/adapters/review/review-intervention-commands.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 
 for (const dryRun of [false, true]) {
   test(`resolved review continuation ${dryRun ? 'previews without writes' : 'stops if next-round preparation fails'}`, async () => {
@@ -427,6 +429,41 @@ test('continuing pending preparation after a restart re-runs submission before r
   assert.equal(preparations, 1);
   assert.deepEqual(fake.launches, []);
   assert.deepEqual(fake.exits, [1]);
+});
+
+test('resuming after a cleared implementer blocker runs commit-capable preparation before reviewer rebase', async () => {
+  const requested = requestedChangesReview(slug, {
+    startedAt: '2026-11-09T07:25:00Z', decidedAt: '2026-11-09T07:32:00Z',
+  });
+  const blocked = applyReviewStateToReview(requested, { ...reviewStateDataFrom(requested), phase: 'fixing', disposition: 'BLOCKED' });
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'), review: blocked }));
+  const effects: string[] = [];
+  const fake = fakeReviewLoopPorts({ slug, missionStore: store, provider: {},
+    reviewPreparation: { reviewPreparation: async () => {
+      effects.push('prepare');
+      return { ok: false, error: 'controlled preparation stop' };
+    } },
+    preReview: { rebase: async () => {
+      effects.push('reviewer-rebase');
+      return { ok: false, diagnostic: 'cannot rebase with unstaged changes' };
+    } },
+  });
+  const recovered = await continueReviewInvalidatesBlocker(slug, ['--actor=operator'], {
+    executionContext: missionExecutionContext({ missionId: slug, missionWorktree: fake.ports.worktree }),
+    missionStore: store,
+    createEventFn: async () => ({ ok: true, path: null }),
+  });
+  assert.equal(recovered.invalidated, true);
+  const review = store.mission().review;
+  assert.ok(review);
+  await fake.ports.state.persist(new ReviewState(slug, reviewStateDataFrom(review)));
+
+  await runReviewLoop({ slug, isContinue: true, operatorInvocation: true }, fake.ports);
+
+  assert.deepEqual(effects, ['prepare']);
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(fake.exits, [1]);
+  assert.equal(store.mission().reviewPreparationPending, true, 'a failed attempt must still owe preparation on retry');
 });
 
 for (const providerFeedback of [true, false, 'unavailable'] as const) {

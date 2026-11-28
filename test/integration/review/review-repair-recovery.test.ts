@@ -21,11 +21,11 @@ for (const phase of ['recovery', 'failed-check'] as const) {
 // Each scenario is asserted per entry against the same literal outcome, with real
 // round and lane-event counts: no duplicate round, no duplicate lane event, and an
 // approval only where a reviewer launch recorded one (TASK-2817).
-const HANDOFF_LANES = ['active>review', 'review>integration'];
+const HANDOFF_LANES = ['active>review'];
 const PARITY: ReadonlyArray<{ scenario: ParityScenario; rounds: number; launches: string[]; lanes: string[]; code: number; status: string; returns: number | null }> = [
-  { scenario: "first-review preparation", rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'integration', returns: 0 },
-  { scenario: 'interrupted-pending-review', rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'integration', returns: 0 },
-  { scenario: 'findings-resolution', rounds: 2, launches: ['review', 'implement', 'review'], lanes: ['active>review', 'review>active', 'active>review', 'review>integration'], code: 0, status: 'integration', returns: 1 },
+  { scenario: "first-review preparation", rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
+  { scenario: 'interrupted-pending-review', rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
+  { scenario: 'findings-resolution', rounds: 2, launches: ['review', 'implement', 'review'], lanes: ['active>review', 'review>active', 'active>review'], code: 0, status: 'review', returns: 1 },
   { scenario: 'human-intervention', rounds: 1, launches: [], lanes: [], code: 1, status: 'active', returns: null },
 ];
 for (const expected of PARITY) {
@@ -36,7 +36,7 @@ for (const expected of PARITY) {
       // automatic CLI fixture deliberately does not and must retain the stop.
       const admittedBoardResume = expected.scenario === 'human-intervention' && entry === 'board';
       const entryExpected = admittedBoardResume
-        ? { ...expected, code: 0, status: 'integration', launches: ['review'], lanes: HANDOFF_LANES, returns: 0 }
+        ? { ...expected, code: 0, status: 'review', launches: ['review'], lanes: HANDOFF_LANES, returns: 0 }
         : expected;
       assert.equal(outcome.code, entryExpected.code, outcome.messages);
       assert.equal(outcome.mission.status, entryExpected.status);
@@ -52,9 +52,9 @@ for (const expected of PARITY) {
       }
       // POMDP owns the join: a candidate reaches integration only after the required check for its
       // revision passes, and an entry that starts no work records no gate run (PX-0077).
-      const joins = entryExpected.lanes.includes('review>integration');
+      const joins = entryExpected.launches.includes('review');
       assert.equal(outcome.gateRunStatus, joins ? 'passed' : null,
-        joins ? 'the candidate moved to integration only on a passing check for its revision'
+        joins ? 'review leaves a passing check for the current revision before the human decision'
           : 'an entry that starts no work runs no check');
     });
   }
@@ -66,10 +66,10 @@ for (const entry of ['cli', 'board'] as const) {
     assert.equal(outcome.code, 0, outcome.messages);
     const decisions = outcome.mission.review!.rounds.map(round => round.decision?.kind);
     assert.equal(decisions[0], 'approved');
-    assert.equal(outcome.mission.status, 'integration', 'the recorded approval settles its interrupted lifecycle boundary');
+    assert.equal(outcome.mission.status, 'review', 'the recorded agent approval still needs the human decision');
     assert.equal(outcome.mission.review!.rounds.length, 1);
     assert.deepEqual(outcome.launches, [], 'a terminal approval launches no agent');
-    assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), ['review>integration']);
+    assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), []);
     // Integrate starts no gate (TASK-2872.02), so the review entry on an already-approved candidate is
     // where the tests action records the run integrate later admits.
     assert.equal(outcome.gateRunStatus, 'passed', 'the review entry records the approved candidate\'s integration tests');
@@ -84,8 +84,8 @@ it('public px review runs the pinned rule-(a) starts concurrently before either 
   assert.equal(outcome.code, 0, outcome.messages);
   assert.equal(outcome.gateRunStatus, 'passed');
   assert.ok(['human', 'tests', 'agent'].every(action => outcome.startsBeforeVerdict.includes(action)), outcome.startsBeforeVerdict.join(','));
-  assert.equal(outcome.mission.status, 'integration', 'all-pass remains human-controlled in the integration lane');
-  assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), ['review>integration']);
+  assert.equal(outcome.mission.status, 'review', 'the passing agent and gates leave the human decision outstanding');
+  assert.deepEqual(outcome.laneEvents.map(event => `${event.from_status}>${event.to_status}`), []);
 });
 
 it('public px review withdraws a red round and sends both automated findings to one repair (TASK-2867.08)', { timeout: 10000 }, async t => {

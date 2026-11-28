@@ -76,20 +76,6 @@ test('runner-health gate producers preserve infrastructure precedence and diagno
   assert.equal(gateFailureReasonFromProcess({ status: 75, stderr: diagnostic })?.code, 'infrastructure');
 });
 
-test('pending approval retention keeps lifecycle identity despite conflicting diagnostics (TASK-2814, TASK-2829)', () => {
-  for (const error of [
-    'Mission state transition failed: Integration repair must prove approval retention before lifecycle recovery.',
-    'Forgejo authentication failed; network error; token expired: settle retained approval first',
-  ]) {
-    const reason = { kind: 'review-preparation-verification' as const, error,
-      failureReason: { version: 1, code: 'approval-retention-pending', source: 'lifecycle', context: { operation: 'submit-for-review' } } };
-    const classification = classifyRecoveryReason(reason);
-    assert.equal(classification.failureClass, 'StateMachineViolation');
-    assert.equal(classification.dispatchAction, 'AutoRepair');
-    assert.equal(classification.isRelaunchable, false);
-  }
-});
-
 test('gate ownership normalizes generic exits and consumes typed budget events without reading prose (TASK-2829)', () => {
   const generic = { version: 1, code: 'process-failed', source: 'process', context: { exitCode: 1 } };
   assert.equal(gateFailureReasonFromProcess({ status: 1, failureReason: generic, stderr: 'Forgejo token expired' })?.code, 'gate-failed');

@@ -121,6 +121,19 @@ test('owned integration re-review reuses its graph without a second admission (T
   assert.equal(f.admissionsClosed(), 0, 'the integration owner retains its borrowed graph');
 });
 
+test('standalone integration defers to review within its existing workflow claim (PX-0079)', async t => {
+  const f = fixture(t);
+  configureMissionWriteAuthorization({ operationId: 'integrate-owner', assert: async () => {} });
+  mock.method(integration, 'default', async (_args: string[], options: Parameters<typeof integration.default>[1]) => {
+    assert.ok(options?.continueVerification, 'the standalone CLI always provides review continuation');
+    await options.continueVerification('task-nested');
+  });
+  await f.invoke();
+  assert.equal(f.directReviews(), 1);
+  assert.deepEqual(f.borrowedGraphs, [f.graph]);
+  assert.deepEqual(f.requests, [], 'handoff does not try to admit a second operation');
+});
+
 
 // Exercise the production exit adapter inside the same activity/owner nesting
 // as the executor. Only storage, process launch and integration effects are doubled.

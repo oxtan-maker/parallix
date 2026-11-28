@@ -7,7 +7,7 @@ import type { RecordedOutputRenderer } from '../../../application/ports/recorded
 import { createMissionTerminalService } from '../../../application/mission-terminal.js';
 import { resolveCanonicalRepositoryId } from '../../git/repository-identity.js';
 import type { RepositoryId } from '../../../domain/repository.js';
-import { missionRepositoryKey } from '../../filesystem/mission-repository-key.js';
+import { canonicalMissionRepositoryKey } from '../../filesystem/mission-repository-key.js';
 import { resolveWorktree } from '../../filesystem/mission-utils.js';
 import { createRunHistoryStore, historyRepositoryRoot } from '../../filesystem/run-history-store.js';
 import { createTmuxMissionTerminalHost, probeMissionExecution } from '../../process/tmux-mission-terminal.js';
@@ -22,7 +22,7 @@ export interface ResolvedMissionRepository {
 /** Resolve the canonical root, identity and terminal key of any checkout once; this reads Git. */
 export function resolveMissionRepository(checkout: string): ResolvedMissionRepository {
   const root = historyRepositoryRoot(checkout);
-  return { root, id: resolveCanonicalRepositoryId(root), key: missionRepositoryKey(root) };
+  return { root, id: resolveCanonicalRepositoryId(root), key: canonicalMissionRepositoryKey(root) };
 }
 
 export interface MissionTerminalResourceOptions {
@@ -43,7 +43,7 @@ export interface MissionTerminalResourceOptions {
  */
 export function createMissionTerminalResources(checkout: string, options: MissionTerminalResourceOptions): MissionTerminalCapability {
   const repositoryRoot = options.repository?.root ?? historyRepositoryRoot(checkout);
-  const repositoryKey = options.repository?.key ?? (options.repositoryKeyFn ?? missionRepositoryKey)(repositoryRoot);
+  const repositoryKey = options.repository?.key ?? (options.repositoryKeyFn ?? canonicalMissionRepositoryKey)(repositoryRoot);
   const store = createRunHistoryStore({ repositoryRoot, executionAlive: execution => probeMissionExecution(execution.pid, execution), repositoryKey, resolveWorktree: options.resolveWorktreeFn ?? (missionId => resolveWorktree(missionId)) });
   return createMissionTerminalService({
     repositoryId: options.repository?.id ?? resolveCanonicalRepositoryId(repositoryRoot),

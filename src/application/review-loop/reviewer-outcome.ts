@@ -63,8 +63,8 @@ function announceApproval(context: LoopContext): void {
 
 /**
  * Begin the human turn once the next-action decision owner has nothing
- * automatic left to dispatch: record the human start and mirror the approved
- * lane. An approval alone never moves the lane.
+ * automatic left to dispatch: record the human start against the current round
+ * and mirror review readiness for repositories with a Backlog task.
  */
 export async function beginHumanTurn(context: LoopContext, round?: ReviewRound): Promise<boolean> {
   if (!await observeHumanReviewStart(context, round)) { return false; }

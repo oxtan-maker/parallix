@@ -49,12 +49,10 @@ export async function recordReviewerApproval(slug: string, reviewer: string, out
     decidedAt: new Date().toISOString(),
     revision: options.revision,
     source: options.providerEnabled ? { kind: 'provider', provider: 'forgejo' } : { kind: 'local' },
+    promotion: 'verdict',
     ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
     ...(options.output?.authority === 'operator' ? {} : {
       result: reviewerResultAttribution(reviewer, options.processResult),
-      // A reviewer artifact is the reviewer's own verdict: the policy scheduler promotes the
-      // candidate, so a red join for the same revision can still route it back to repair.
-      promotion: 'verdict' as const,
     }),
   }, { missionStore: options.missionStore, lifecycleService: options.lifecycleService });
   const decision = await recordConcurrentReviewerDecision(write, options.expectedVersion === undefined);

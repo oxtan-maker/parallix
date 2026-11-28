@@ -246,7 +246,7 @@ test('an approved agent round returns to the policy, which dispatches the select
     task: { mirrorApproved: async () => { order.push('mirror-approved'); } },
   });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, fake.ports);
-  assert.deepEqual(order, ['agent', 'tests'], 'the tests ran after the approval; policy retained transition authority');
+  assert.deepEqual(order, ['agent', 'tests', 'human', 'mirror-approved'], 'the tests ran after approval and before the human turn');
   assert.equal(base.calls.tests, 1, 'the selected action is dispatched exactly once');
   assert.equal(starts.find(start => start.actualAction === 'tests')?.gateRunId, 'gate-1', 'a gate run was recorded for the tests action');
   assert.equal(fake.current()?.phase, 'approved');
@@ -512,11 +512,14 @@ test('a check that fails after the agent approval is repaired once, then the app
 test('after approval a completed policy action is not repeated on restart (PX-0074.01)', async () => {
   const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
   const once = scripted(['agent', 'agent', 'tests', 'human'], () => passed);
+  const starts: string[] = [];
   const bounded = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(state), lifecycle: laneOwner(),
-    state, policyActions: once.actions, artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
+    state, policyActions: once.actions, reviewStarts: { observe: async facts => { starts.push(facts.actualAction); } },
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, bounded.ports);
   assert.equal(once.calls.tests, 1, 'the selected check ran once on the approved change');
-  assert.deepEqual(bounded.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the human turn then begins once');
+  assert.equal(starts.filter(action => action === 'human').length, 1, 'the human turn then begins once');
+  assert.deepEqual(bounded.mirrors.filter(lane => lane === 'approved'), ['approved']);
   assert.equal(bounded.current()?.disposition, 'APPROVED');
   // A policy that re-selects the check it already passed dispatches nothing new; it does not spin on its own result.
   const spin = scripted(['agent', 'agent', 'tests', 'tests', 'human'], () => passed);
@@ -704,7 +707,7 @@ test('a retained repair row without a blocker leaves the next action to the poli
 });
 
 test('a green join moves the candidate to integration only after its revision passes, a red join repairs once (PX-0077)', async () => {
-  const green = scripted(['agent', 'agent', 'tests', 'human'], () => passed);
+  const green = scripted(['agent', 'agent', 'tests', 'merge'], () => passed);
   const greenMoves: string[] = [];
   const greenState = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
   const greenFake = fakeReviewLoopPorts({ slug: SLUG, missionStore: liveStore(greenState), lifecycle: laneOwner(greenMoves),
@@ -713,7 +716,7 @@ test('a green join moves the candidate to integration only after its revision pa
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 4, skipReviewPreparation: true }, greenFake.ports);
   assert.deepEqual(greenFake.launches.map(launch => launch.role), ['reviewer'], 'the green join launched only the selected review');
   assert.deepEqual(greenMoves, ['approve'], 'the candidate moved to integration once its revision passed');
-  assert.deepEqual(greenFake.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the human turn follows the lane move');
+  assert.deepEqual(greenFake.mirrors.filter(lane => lane === 'approved'), ['approved'], 'the merge decision promotes the candidate');
 
   const red = scripted(['agent', 'agent', 'tests', 'repair-agent', 'agent'], () => ({ kind: 'completed', verdict: 'failed' }));
   const redMoves: string[] = [];

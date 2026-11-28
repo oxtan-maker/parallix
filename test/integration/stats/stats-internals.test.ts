@@ -561,6 +561,7 @@ test('failed approval boundary transition surfaces and blocks Backlog promotion 
 
   try {
     await submitReviewRound(slug, 'approve', 'Looks good', {
+      approvalPromotion: 'command',
       executionContext: missionExecutionContext({ missionId: slug, missionWorktree: fixture.root }),
       log: () => {},
       error: (message: string) => { errors.push(message); },
@@ -660,6 +661,7 @@ test('R5: human px review approval persists ReviewerDecision and lands integrati
     // decision path, provider=none, persistence bound to store + lifecycle
     // exactly like the production wiring.
     await submitReviewRound(slug, 'approve', 'approved by the operator', {
+      approvalPromotion: 'command',
       executionContext: missionExecutionContext({ missionId: slug, missionWorktree: fixture.root }),
       log: () => {},
       error: (message: string) => { errors.push(message); },

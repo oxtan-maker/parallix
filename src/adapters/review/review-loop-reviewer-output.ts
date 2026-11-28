@@ -122,7 +122,7 @@ export const reviewerOutputRenderers = {
     return;
   }),
   'reviewer-approved': reviewEventRenderer('reviewer-approved', (_event, output) => {
-    output.log(fmt.status('PASS', 'Autonomous review stopped: reviewer approved the PR. Hand off to human review/integration.'));
+    output.log(fmt.status('PASS', 'Reviewer approval recorded. POMDP will decide the next verification action.'));
     return;
   }),
   'missing-resumed-review': reviewEventRenderer('missing-resumed-review', (event, output) => {

@@ -77,6 +77,20 @@ const GIT_HOOKS = [
 
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
+function linkOriginalHooks(hooks: string, previous: string): void {
+  fs.mkdirSync(hooks, { recursive: true });
+  const names = new Set(GIT_HOOKS);
+  try { for (const name of fs.readdirSync(previous)) { if (name !== 'post-rewrite') { names.add(name); } } }
+  catch { /* A new repository may not have a hooks directory. */ }
+  for (const name of names) {
+    const target = path.join(hooks, name);
+    const source = path.join(previous, name);
+    const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (existing?.isSymbolicLink() && fs.readlinkSync(target) !== source) { fs.unlinkSync(target); }
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })) { fs.symlinkSync(source, target); }
+  }
+}
+
 /** Install a worktree-local hook overlay; original hook files stay in place.
  * The generated recorder is plain Node ESM, so npm installations need no tsx
  * loader, source checkout, globally installed px, or human-readable Git output.
@@ -99,18 +113,11 @@ export function ensureRebaseCompletionRecorder(root: string, metadata: Repositor
   if (git(['-C', root, 'config', '--local', '--get', 'core.worktree']).status === 0) {
     throw new Error('Cannot install worktree hooks over shared core.worktree');
   }
-  fs.mkdirSync(hooks, { recursive: true });
-  const names = new Set(GIT_HOOKS);
-  try { for (const name of fs.readdirSync(previous)) { if (name !== 'post-rewrite') { names.add(name); } } }
-  catch { /* A new repository may not have a hooks directory. */ }
-  for (const name of names) {
-    const target = path.join(hooks, name);
-    const existing = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (existing?.isSymbolicLink() && fs.readlinkSync(target) !== path.join(previous, name)) { fs.unlinkSync(target); }
-    if (!fs.lstatSync(target, { throwIfNoEntry: false })) {
-      fs.symlinkSync(path.join(previous, name), target);
-    }
-  }
+  const extension = git(['-C', root, 'config', '--local', '--type=bool', '--get-all', 'extensions.worktreeConfig']);
+  const worktreeConfigEnabled = extension.status === 0 && extension.stdout.trim() === 'true';
+  const installedHooks = worktreeConfigEnabled && current === hooks
+    ? git(['-C', root, 'config', '--worktree', '--path', '--get-all', 'core.hooksPath']) : null;
+  linkOriginalHooks(hooks, previous);
   const recorder = path.join(state, 'record-rewrite.mjs');
   const source = `
 import fs from 'node:fs';
@@ -137,6 +144,8 @@ process.exitCode = status;
   fs.writeFileSync(path.join(hooks, 'post-rewrite'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(recorder)} "$@"\n`, { mode: 0o700 });
   // Preserve the original hook path across interrupted overlay refreshes.
   metadata.writeJson(metadataPath, { previous }, { mode: 0o600 });
-  gitText(root, ['config', '--local', 'extensions.worktreeConfig', 'true']);
-  gitText(root, ['config', '--worktree', 'core.hooksPath', hooks]);
+  if (!worktreeConfigEnabled) { gitText(root, ['config', '--local', 'extensions.worktreeConfig', 'true']); }
+  if (installedHooks?.status !== 0 || path.resolve(root, installedHooks.stdout.trim()) !== hooks) {
+    gitText(root, ['config', '--worktree', 'core.hooksPath', hooks]);
+  }
 }

@@ -1,23 +1,24 @@
 
 
-// This source-level lifecycle suite invokes the canonical CLI composition
-// directly, so every case retains real workflow transitions without repeatedly
-// starting a TypeScript CLI process.
+// Load the canonical CLI composition and fake agent in one fixture bundle.
+// A cold tsx worker spends CPU compiling the CLI and carries that memory into
+// hundreds of Git subprocess launches during the lifecycle checks.
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import childProcess from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { run } from '../../../src/composition/create-cli.js';
-import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
-import '../../fixtures/e2e-lifecycle-fake-agent-preload.js';
-import { resolveCanonicalRepositoryId } from '../../../src/adapters/git/repository-identity.js';
-import { readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { reviewJoinPolicyArtifact } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
 import { seedGit } from '../../fixtures/git-repository.js';
+import { bundleWorkflowChild } from '../../fixtures/workflow-bundle.js';
+
+const { lifecycleCli } = await bundleWorkflowChild();
+const { run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId, readIntegrationGateRun }:
+  typeof import('../../fixtures/e2e-lifecycle-fake-agent-preload.js') = await import(pathToFileURL(lifecycleCli).href);
 
 function runCommand(command: string, args: readonly string[], options: Omit<childProcess.SpawnSyncOptionsWithStringEncoding, 'encoding'> = {}) {
   assert.notEqual(command, 'codex', 'lifecycle test must not launch an agent executable');
@@ -147,7 +148,9 @@ function setupRepository({ slug, title }: { slug: string; title: string }) {
   };
 
   // POMDP owns verification scheduling and an unusable artifact starts no work, so the repository pins a usable one.
-  fs.writeFileSync(path.join(repoRoot, 'config', 'time-policy.json'), JSON.stringify(reviewJoinPolicyArtifact()));
+  const policy = reviewJoinPolicyArtifact();
+  policy.vectors.push({ action: 'merge', values: policy.states.map(() => 9) });
+  fs.writeFileSync(path.join(repoRoot, 'config', 'time-policy.json'), JSON.stringify(policy));
   fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({
     product: {
       name: 'e2e-probe',
@@ -528,30 +531,26 @@ async function runScenario(t: TestContext) {
       };
     });
 
-    await t.test('active records passing tests for the reviewed revision and dry-run preserves the checkout', async () => {
-      const mainBeforeDryRun = runGit(repo.repoRoot, ['rev-parse', 'main']);
-      const featureBeforeDryRun = runGit(repo.repoRoot, ['rev-parse', 'feature/e2e-base']);
-      // Active already reached review and its policy-owned tests action. Exercise explicit
-      // fresh review in the red scenario and use this round's real passing record for landing.
+    await t.test('fresh approval keeps the passing run for the same revision (PX-0079)', async () => {
       const run = readIntegrationGateRun(worktree);
       assert.equal(run?.status, 'passed');
       assert.equal(run.revision, runGit(worktree, ['rev-parse', 'HEAD']));
       assert.deepEqual(run.outcomes.map(({ key, exitCode }) => ({ key, exitCode })), [
         { key: 'lifecycle-gate', exitCode: 0 },
       ]);
-      await runWorkflow(worktree, env, ['integrate', slug, '--dry-run'], 60000, { invokeFromTarget: true });
-      assert.ok(fs.existsSync(worktree), 'passing dry-run must preserve the mission worktree');
-      assert.equal(runGit(repo.repoRoot, ['rev-parse', 'main']), mainBeforeDryRun, 'passing dry-run must not advance main');
-      assert.equal(runGit(repo.repoRoot, ['rev-parse', 'feature/e2e-base']), featureBeforeDryRun, 'passing dry-run must not advance the feature base');
+      const review = await runIntegrationTestsTurn(worktree, env, slug);
+      assert.match(review.stdout, /stood down the approval.*continuing in the fresh review round/);
+      assert.equal((await statusStateFor(slug, worktree, env)).review.phase, 'approved');
+      assert.equal(readIntegrationGateRun(worktree)?.gateRunId, run.gateRunId);
     });
 
     await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
-      await runWorkflow(worktree, env, ['integrate', slug], 60000, { invokeFromTarget: true });
+      const result = await runWorkflow(worktree, env, ['integrate', slug], 60000, { invokeFromTarget: true });
 
       const backlogTask = taskFileIn(repo.repoRoot, backlogSlug);
       assert.ok(backlogTask, 'integration must preserve the completed Backlog intake');
       assert.equal(taskStatus(backlogTask), 'done');
-      assert.ok(!fs.existsSync(worktree), 'integration must clean up the adhoc worktree');
+      assert.ok(!fs.existsSync(worktree), `integration must clean up the adhoc worktree\n${result.stdout}\n${result.stderr}`);
       const authority = new DatabaseSync(path.join(repo.stateHome, 'parallix.db'), { readOnly: true });
       const closeout = {
         mission: authority.prepare('SELECT status, closed_at FROM missions WHERE id = ?').get(slug),
@@ -617,16 +616,18 @@ async function runGateFailureScenario(t: TestContext) {
       assert.deepEqual(testsMarkers, ['failing', 'passing', 'second'], 'the tests action ran every independent gate and blocked the dependent one');
     });
 
-    await t.test('fresh review records a new red run and integrate preserves it (TASK-2872.02, PX-0077)', async () => {
+    await t.test('fresh review resumes the retained failure and integrate preserves the red run (TASK-2872.02, PX-0077)', async () => {
+      const previousRun = readIntegrationGateRun(worktree);
+      assert.equal(previousRun?.status, 'failed');
       const testsRun = await runIntegrationTestsTurn(worktree, env, slug, { allowFailure: true });
       const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
       assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/,
         'px review must automatically replace the approved round');
-      assert.match(testsOutput, /Repository gate \(integration\): failing-gate started/,
-        'POMDP must schedule fresh verification for the new round');
-      assert.match(testsOutput, /2 failed, 1 blocked, 0 cancelled/);
+      assert.match(testsOutput, /Retained verification repair failed/);
+      assert.match(testsOutput, /second-defect/);
+      assert.deepEqual(readIntegrationGateRun(worktree), previousRun, 'retained repair does not replace the recorded tests verdict');
       assert.deepEqual(fs.readdirSync(markers).sort(), testsMarkers,
-        'the fresh run executes the configured gates without changing their membership');
+        'retained repair leaves the original gate membership visible');
       const mainHeadBefore = runGit(repo.repoRoot, ['rev-parse', 'main']);
       const integrate = await runWorkflow(worktree, env, ['integrate', slug], 60000, { allowFailure: true, invokeFromTarget: true });
       const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;

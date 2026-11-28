@@ -441,27 +441,7 @@ describe("Mission lifecycle and review invariants , ,", () => {
     });
   }
 
-  test('integration gate repair must submit before approval can leave active (TASK-2819)', () => {
-    let active = decideMission({ ...mission('integration'), review: approve() }, {
-      type: 'rebound-to-active', agent: implementer,
-      cause: { kind: 'integration-gate-failure', gate: 'unit' }, occurredAt: '2026-07-22T09:00:00Z',
-    });
-    const withdrawn = revokeApprovedDecision(active.review!, 1, { revokedAt: '2026-07-22T09:01:00Z', revokedBy: 'workflow', reason: 'Repair changed patch', cause: { kind: 'integration-gate-failure', gate: 'unit' } });
-    active = { ...active, review: withdrawn };
-    const approved = approve(active.review!);
-    assert.throws(() => decideMission(active, { type: 'approve', review: approved }), /outside an integration repair/);
-    const submitted = decideMission({
-      ...active,
-      checkpoints: [{ missionId: id, name: 'CP-1', firstLine: 'Repair',
-        goalCheck: [{ criterion: 'gate passes', evidence: 'focused regression passed' }], nextActionText: 'review' }],
-    }, { type: 'submit-for-review', gatesPassed: true, review: active.review!, reviewerEligibility });
-    assert.equal(submitted.status, 'review');
-    const integrated = decideMission(submitted, { type: 'approve', review: approved });
-    assert.equal(integrated.status, 'integration');
-    assert.deepEqual(integrated.review?.rounds[0], active.review?.rounds[0]);
-  });
-
-  test('a review-step tests failure rebounds only an undecided round and never approves (TASK-2859.14)', () => {
+  test('a review-step tests failure preserves both undecided and approved rounds (TASK-2859.14)', () => {
     const cause = { kind: 'integration-gate-failure' as const, gate: 'unit' };
     const undecided = initialReview();
     const fromUndecided = decideMission({ ...mission('review'), review: undecided }, {
@@ -469,27 +449,12 @@ describe("Mission lifecycle and review invariants , ,", () => {
     assert.equal(fromUndecided.status, 'active');
     assert.deepEqual(fromUndecided.review, undecided, 'an undecided round gains no decision');
     const agentApproved = { ...mission('review'), review: approve() };
-    assert.throws(() => decideMission(agentApproved, { type: 'rebound-to-active', agent: implementer, cause,
-      occurredAt: '2026-07-22T09:00:00Z' }), /requires an undecided review round/,
-    'an effective review-lane approval must be revoked before a tests repair; the refusal is never swallowed');
-  });
-
-  test('active-lane recovery cannot skip submission after integration repair review requests changes (TASK-2819)', () => {
-    const active = decideMission({ ...mission('integration'), review: approve() }, {
-      type: 'rebound-to-active', agent: implementer, cause: { kind: 'integration-gate-failure', gate: 'unit' },
-      occurredAt: '2026-07-22T09:00:00Z',
-    });
-    const withdrawn = revokeApprovedDecision(active.review!, 1, { revokedAt: '2026-07-22T09:01:00Z', revokedBy: 'workflow', reason: 'Repair changed patch', cause: { kind: 'integration-gate-failure', gate: 'unit' } });
-    const rejected = applyReviewerCommand(withdrawn, {
-      type: 'request-changes', decidedAt: '2026-07-22T10:00:00Z', comment: null, findings: [finding],
-    });
-    const response = applyImplementerCommand(rejected, {
-      type: 'submit-resolution', respondedAt: '2026-07-22T11:00:00Z', resultingRevision: changeRevision('repair-C'),
-      resolutions: [{ findingId: finding.id, kind: 'fixed', evidence: 'Validation retained' }],
-    });
-    const next = beginNextReviewRound(response, reviewer, implementer, '2026-07-22T11:01:00Z', reviewerEligibility);
-    assert.throws(() => decideMission({ ...active, review: next }, { type: 'approve', review: approve(next) }),
-      /outside an integration repair/);
+    const fromApproved = decideMission(agentApproved, { type: 'rebound-to-active', agent: implementer, cause,
+      occurredAt: '2026-07-22T09:00:00Z' });
+    assert.equal(fromApproved.status, 'active');
+    assert.deepEqual(fromApproved.review, agentApproved.review);
+    assert.throws(() => decideMission(agentApproved, { type: 'rebound-to-active', agent: implementer,
+      cause: { kind: 'review-repair' } }), /requires an undecided review round/);
   });
 
   test('recording the same checkpoint replaces stale evidence after a redo', () => {

@@ -1,4 +1,3 @@
-import { retainIntegrationApproval } from './approval-retention.js';
 import { completeGateRepairRoute } from './gate-repair-closeout.js';
 import type { MissionLoadResult } from '../domain-ports.js';
 import type { IntegrationMissionServices } from '../ports/integration-records.js';
@@ -14,7 +13,6 @@ import * as fmt from '../presentation/cli-format.js';
 import { agentFamily } from '../../domain/agents.js';
 import type { IntegrationReviewSnapshot } from '../ports/integration-records.js';
 import { missionId } from '../../domain/mission.js';
-import { currentIntegrationRepair } from '../integration-repair-review.js';
 import { reportedApprovalStaleness } from '../approval-coverage.js';
 import { abortWith, projectBacklogTransition, resolveBounceImplementer, type BounceSeams } from './support.js';
 import { buildIntegrationValidationMarker } from './validation-marker.js';
@@ -30,9 +28,8 @@ export interface IntegrateSeams extends BounceSeams {
    * `px review <slug>` runs — and report whether it came back approved.
    * Absent, a changed revision stops integration for the operator to re-review.
    *
-   * TASK-2620: the single live re-review route. On approval the mission stays
-   * in the integration lane for the human to read the fresh PR and integrate;
-   * it never auto-restarts integration or merges.
+   * TASK-2620: the single live re-review route. The selected policy action
+   * determines where the approved revision waits for the operator.
    */
   reReviewFn?: (_slug: string, _worktree: string) => Promise<boolean>;
 }
@@ -88,6 +85,8 @@ export interface GateStepRequest {
   realAgent: string | null;
   realAgentModel: string | null;
   seams: IntegrateSeams;
+  /** The running review loop will resume any successor round after the tests action releases its claim. */
+  reviewOwnsContinuation?: boolean;
   /** A policy-selected tests action may reselect the same check after its failed verdict is recorded. */
   retryFailedTestsWithoutRepair?: (_revision: string) => Promise<boolean>;
 }
@@ -146,9 +145,9 @@ class IntegrationGateStep {
     return { checkout, configured, requirePreIntegration, result, finalTree };
   }
 
-  async runRequiredLocalGates({ slug, context, missionLoad, missionServices, realAgent,
-    realAgentModel, seams, configuration, retryFailedTestsWithoutRepair }: GateStepRequest): Promise<string> {
-    const execution = await this.executeGatePlan({ slug, context, missionLoad, missionServices, realAgent, realAgentModel, seams, configuration });
+  async runRequiredLocalGates(request: GateStepRequest): Promise<string> {
+    const { slug, missionLoad, missionServices, retryFailedTestsWithoutRepair } = request;
+    const execution = await this.executeGatePlan(request);
     const { configured, requirePreIntegration, result } = execution;
 
     const disposition = integrationGateDisposition({ skipped: result.skipped, required: requirePreIntegration, ok: result.ok, cancelled: result.cancelled });
@@ -182,24 +181,20 @@ class IntegrationGateStep {
     if (disposition === 'cancelled') {
       throw abortWith(this.dependencies.landing, `Integration gates cancelled for ${slug}. Aborting before merge.`);
     }
-    // Only the tests-action entry supplies this boundary. The failed run is
-    // durable before the policy sees it; every absent, refused or failed
-    // selection continues into the existing rebound owner below.
+    // The failed run is durable before the concurrent policy selects its next action.
     if (await this.selectedTestsRetryWithoutRepair(execution.finalTree.commit, retryFailedTestsWithoutRepair)) {
       return 'integration gates failed; policy selected tests again without repair';
     }
 
-    return this.repairGateFailure({ slug, context, missionLoad, missionServices, realAgent, realAgentModel, seams, configuration }, execution);
+    // A concurrent reviewer may have recorded a verdict while the gates were running.
+    const repairMission = retryFailedTestsWithoutRepair ? await missionServices.store.load(missionId(slug)) : missionLoad;
+    return this.repairGateFailure({ ...request, missionLoad: repairMission }, execution);
   }
 
   private async selectedTestsRetryWithoutRepair(commit: string | null | undefined,
     retryFailedTestsWithoutRepair: GateStepRequest['retryFailedTestsWithoutRepair']): Promise<boolean> {
     if (!commit || !retryFailedTestsWithoutRepair) { return false; }
-    try { return await retryFailedTestsWithoutRepair(commit); }
-    catch {
-      // Policy failure preserves the existing repair route.
-      return false;
-    }
+    return await retryFailedTestsWithoutRepair(commit);
   }
 
   private async recordUnsuccessfulGateRun(slug: string, missionServices: IntegrationMissionServices,
@@ -212,7 +207,7 @@ class IntegrationGateStep {
   }
 
   private async repairGateFailure(request: GateStepRequest, execution: Awaited<ReturnType<IntegrationGateStep['executeGatePlan']>>): Promise<string> {
-    const { slug, context, missionLoad, missionServices, realAgent, realAgentModel, seams, configuration } = request;
+    const { slug, context, missionLoad, missionServices, realAgent, realAgentModel, seams } = request;
     const { checkout, configured, result, finalTree } = execution;
     fmt.log.fail(`\nIntegration gates failed for ${slug} (root=${finalTree.rootDir}) — ${result.error}`);
     // TASK-2492: an approved mission whose integration gate goes red is no
@@ -220,9 +215,7 @@ class IntegrationGateStep {
     // recoverable mission-regression route continues, and it continues
     // only because the identical gate set re-ran green.
     const implementer = await resolveBounceImplementer(slug, missionServices.store, context, checkout, seams);
-    let repairStarted = false;
     const reactivateMission = async (bounceSlug: string) => {
-      repairStarted = true;
       return this.reactivateRepair(bounceSlug, implementer, missionServices, result.failedGate, context, seams);
     };
     // The rebound kernel owns the transition to active, immediately before it
@@ -261,7 +254,6 @@ class IntegrationGateStep {
       startAgentFn: seams.startAgentFn,
       transitionTaskFn: (bounceSlug: string) => projectBacklogTransition(context.mirrorOwnership, seams.transitionTaskFn, bounceSlug, 'active'),
       reactivateMissionFn: reactivateMission,
-      assessRepairFn: () => repairStarted ? this.assessRepair(slug, checkout, context, missionServices) : Promise.resolve('not-pending'),
       applyAgentFallbackFn: async ({ launchResult, original }) => {
         const actual = launchResult?.agent;
         if (actual && actual !== original) {
@@ -274,7 +266,7 @@ class IntegrationGateStep {
           taskResolution: context.task, missionStore: missionServices.store });
       },
       // TASK-2625: when rebound verification reruns green against the fixed
-      // tree, persist the sha-keyed hooks for repair/retention classification.
+      // tree, persist the sha-keyed hooks for repair classification.
       // Landing admission uses the tests action's run receipt instead of this
       // marker and starts no gate. Inert when operational history is unavailable.
       recordIntegrationValidationFailureFn: async (input: { missionId: string; sha: string; hooks: readonly string[] }) => {
@@ -291,14 +283,14 @@ class IntegrationGateStep {
           }
         : undefined,
     });
-    return completeGateRepairRoute({ request: { slug, context, missionLoad, missionServices, realAgent, realAgentModel, seams, configuration }, ports: this.dependencies, configured, checkout, route, reactivateMission });
+    return completeGateRepairRoute({ request, ports: this.dependencies, configured, checkout, route, reactivateMission });
   }
 
   private async reactivateRepair(bounceSlug: string, implementer: string, missionServices: IntegrationMissionServices,
     failedGate: Parameters<typeof integrationGateFailureCause>[0], context: IntegrationContext, seams: IntegrateSeams) {
     const current = await missionServices.store.load(missionId(bounceSlug));
     if (current.kind !== 'found') { throw new Error(`Mission ${bounceSlug} is unavailable for integration-gate rebound.`); }
-    if (current.mission.status === 'active' && currentIntegrationRepair(current.mission)) { return true; }
+    if (current.mission.status === 'active') { return true; }
     const occurredAt = new Date().toISOString();
     const transition = await missionServices.lifecycle.transition({
       operationId: `integration-gate-rebound:${bounceSlug}`,
@@ -321,19 +313,6 @@ class IntegrationGateStep {
     const result = this.dependencies.gitPort.git(['-C', checkout, 'merge-base', '--all', branch, revision]);
     const bases = result.stdout.trim().split(/\r?\n/).filter(Boolean);
     return result.status === 0 && bases.length === 1 ? bases[0] : '';
-  }
-
-  private async assessRepair(slug: string, checkout: string, context: IntegrationContext, missionServices: IntegrationMissionServices) {
-    const evidence = this.dependencies.gates.approvalEvidence?.(checkout);
-    const candidate = this.dependencies.gates.captureFinalIntegrationTree(checkout);
-    if (!evidence || !candidate.ok || !candidate.commit) { return 'blocked' as const; }
-    const baseline = this.candidateBaseline(checkout, context.baseBranch, candidate.commit);
-    const outcome = await retainIntegrationApproval({ slug, services: missionServices, evidence, worktree: checkout,
-      candidate: { revision: candidate.commit, baseline }, head: () => {
-        const current = this.dependencies.gates.captureFinalIntegrationTree(checkout);
-        return current.ok ? current.commit ?? null : null;
-      } });
-    return outcome === 'not-pending' ? 'blocked' as const : outcome;
   }
 
   surface() {

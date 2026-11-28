@@ -445,7 +445,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     { missionStore: harness.store, lifecycleService: new MissionLifecycleService(harness.store) });
     await harness.run(true);
     const round = currentReviewRound(harness.store.mission().review!);
-    assert.equal(harness.store.mission().status, 'integration', harness.fake.errors.join('\n'));
+    assert.equal(harness.store.mission().status, 'review', harness.fake.errors.join('\n'));
     assert.deepEqual(harness.reviewers, []);
     assert.deepEqual(round.reviewerResults?.map(result => result.publicationId), ['saved-custom']);
     assert.deepEqual([round.reviewerPolicy?.requiredApprovals, round.reviewerPolicy?.selected], [1, ['custom']]);
@@ -782,7 +782,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       await harness.store.save({ ...stopped, review: resumeReview(stopped.review!) }, (await harness.store.load()).version);
       await harness.run(true);
       const round = currentReviewRound(harness.store.mission().review!);
-      assert.equal(harness.store.mission().status, 'integration', harness.fake.errors.join('\n'));
+      assert.equal(harness.store.mission().status, 'review', harness.fake.errors.join('\n'));
       assert.equal(round.reviewerPolicy?.requiredApprovals, 2);
       assert.deepEqual([...new Set(round.reviewerResults?.map(result => result.agentFamily))].sort(), ['claude', 'custom']);
       assert.equal(harness.fake.mirrors.filter(lane => lane === 'approved').length, 1);
@@ -802,7 +802,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     }, { missionStore: harness.store, lifecycleService: new MissionLifecycleService(harness.store) });
     await harness.fake.ports.state.replaceReviewer(state, 'head-1', 'vibe', 'launcher failed before restart', probe(['codex', 'claude', 'vibe'], new Set(['vibe'])));
     await harness.run(true);
-    assert.equal(harness.store.mission().status, 'integration', harness.fake.errors.join('\n'));
+    assert.equal(harness.store.mission().status, 'review', harness.fake.errors.join('\n'));
     assert.deepEqual(harness.reviewers, []);
     assert.deepEqual(currentReviewRound(harness.store.mission().review!).reviewerResults?.map(result => result.publicationId), ['saved-before-restart']);
   });

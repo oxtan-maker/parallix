@@ -21,6 +21,8 @@ import { repositoryId } from '../../src/domain/repository.js';
 import { makeExecutePorts } from './execute-mission-ports.js';
 import { emptyBoardRepositories } from '../helpers/empty-board-repositories.js';
 import { captureRecoveryEvidence } from '../../src/application/recovery-evidence.js';
+import { shellQuote } from '../../src/adapters/process/tmux-launch-scripts.js';
+import { registerFixtureCleanup } from '../helpers/fixture-cleanup.js';
 import { mkdtemp } from '../helpers/temp-dir.js';
 
 // Keep acknowledgment and verified recovery as separate contracts. Each owns a
@@ -37,16 +39,33 @@ export function registerRetainedRepairCases(phases: readonly ('acknowledgment' |
 
 type RetainedRepairPhase = 'acknowledgment' | 'recovery' | 'failed-check' | 'new-blocker' | 'settled-descendant';
 
-/** A passing check whose shell leaves a quiet background process holding its output pipes. */
-function settledDescendantCommand(t: TestContext): { command: string; descendants: () => number[] } {
+/** Each gate exits while a quiet child holds its output open until fixture teardown. */
+function settledDescendantCommand(t: TestContext): { command: string; releasePipes: () => string[] } {
   const root = mkdtemp('repair-descendant-');
-  const pids = path.join(root, 'pids');
-  const descendants = () => fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').split('\n').filter(Boolean).map(Number) : [];
-  t.after(() => {
-    for (const pid of descendants()) { try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ } }
-    fs.rmSync(root, { recursive: true, force: true });
+  const script = path.join(root, 'hold-output.sh');
+  const releasePipes = () => fs.readdirSync(root).filter(name => name.endsWith('.fifo')).map(name => path.join(root, name));
+  registerFixtureCleanup(t, () => {
+    if (!fs.existsSync(root)) { return; }
+    try {
+      for (const pipe of releasePipes()) {
+        try {
+          const fd = fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+          try { fs.writeSync(fd, '\n'); } finally { fs.closeSync(fd); }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENXIO') { throw error; }
+        }
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
-  return { command: `sleep 6 & echo $! >> ${pids}`, descendants };
+  // Open the FIFO before forking so a writer can detect the reader as soon as
+  // the gate exits. The read timeout is a fallback if the test worker is killed.
+  fs.writeFileSync(script, `pipe="\${0%/*}/$$.fifo"
+mkfifo "$pipe" && exec 7<>"$pipe" || exit 1
+read -r -t 30 -u 7 &
+`);
+  return { command: `bash ${shellQuote(script)}`, releasePipes };
 }
 
 
@@ -219,7 +238,7 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
   assert.equal(captured.ok, true);
   if (descendant) {
     await settledDescendantContinuation({ fixture, opened, before, launches, invoke, agentInvoke,
-      descendants: descendant.descendants, messages, t });
+      releasePipes: descendant.releasePipes, messages, t });
     return;
   }
   // A no-op agent cannot turn even a passing check into checkpoint proof.
@@ -281,10 +300,10 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
  * must still reach its next durable lifecycle action without px stop, and must
  * neither signal that process nor launch extra workers or synthesize approval.
  */
-async function settledDescendantContinuation({ fixture, opened, before, launches, invoke, agentInvoke, descendants, messages, t }: {
+async function settledDescendantContinuation({ fixture, opened, before, launches, invoke, agentInvoke, releasePipes, messages, t }: {
   fixture: Awaited<ReturnType<typeof openRepairFixture>>; opened: { name: string }; before: Mission; launches: string[];
   invoke: (_args: string[]) => Promise<number>; agentInvoke: (_args: string[]) => Promise<number>;
-  descendants: () => number[]; messages: string[]; t: TestContext;
+  releasePipes: () => string[]; messages: string[]; t: TestContext;
 }): Promise<void> {
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
     invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
@@ -305,21 +324,20 @@ async function settledDescendantContinuation({ fixture, opened, before, launches
     })(),
   }));
   messages.length = 0;
-  const started = Date.now();
   assert.equal(await invoke(['review', fixture.slug]), 0, messages.join('\n'));
-  const elapsedMs = Date.now() - started;
-  // Each check leaves a six-second descendant; waiting on its pipes would exceed this bound.
-  assert.ok(elapsedMs < 3500, `coordinator finished ${elapsedMs} ms after settled children`);
   const after = await fixture.load();
   assert.deepEqual(launches, ['repair', 'review'], 'one repair and one independent reviewer; no duplicate worker');
   assert.equal(after.checkpoints.at(-1)?.repair?.verified, true);
   assert.equal(reviewStatus(after.review!), 'approved', 'approval came only from the explicit reviewer verdict');
-  assert.equal(after.status, 'integration', 'the policy scheduler promoted the approved revision once its required check joined green');
+  assert.equal(after.status, 'review', 'the approved revision with passing checks still needs the human decision');
   assert.equal(after.review?.intervention, null, 'no operator stop was requested');
   assert.deepEqual(after.checkpoints.slice(0, before.checkpoints.length).map(cp => cp.name), before.checkpoints.map(cp => cp.name));
   assert.deepEqual(after.review!.rounds.slice(0, before.review!.rounds.length - 1), before.review!.rounds.slice(0, -1), 'decided rounds are unchanged');
-  const pids = descendants();
-  assert.ok(pids.length >= 2, `retained verification and handoff both ran the exact check: ${pids.join(',')}`);
-  for (const pid of pids) { assert.doesNotThrow(() => process.kill(pid, 0), `descendant ${pid} was signalled`); }
-  t.diagnostic(`Coordinator returned in ${elapsedMs} ms with ${pids.length} quiet check descendants still alive; one repair, one reviewer, approval by verdict.`);
+  const pipes = releasePipes();
+  assert.ok(pipes.length >= 2, 'retained verification and handoff both ran the exact check');
+  for (const pipe of pipes) {
+    assert.doesNotThrow(() => fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)),
+      `check descendant for ${path.basename(pipe)} must still hold its release pipe open`);
+  }
+  t.diagnostic(`Coordinator returned with ${pipes.length} quiet check descendants still alive; one repair, one reviewer, approval by verdict.`);
 }

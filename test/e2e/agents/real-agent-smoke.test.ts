@@ -1119,17 +1119,6 @@ async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
       0,
       `[parallix-workflow-failure] px review ${slug} (integration tests turn) failed (status=${testsTurn.status}):\nstdout:\n${testsTurn.stdout}\nstderr:\n${testsTurn.stderr}`
     );
-    const dryRunResult = await runWorkflowAllowFail(
-      worktree,
-      env,
-      ['integrate', slug, '--dry-run'],
-      RUN_TIMEOUT_MS
-    );
-    assert.equal(
-      dryRunResult.status,
-      0,
-      `[parallix-workflow-failure] px integrate ${slug} --dry-run failed (status=${dryRunResult.status}):\nstdout:\n${dryRunResult.stdout}\nstderr:\n${dryRunResult.stderr}`
-    );
     const integrateResult = await runWorkflowAllowFail(
       worktree,
       env,

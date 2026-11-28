@@ -104,12 +104,13 @@ runner scratch layout and reclaims confirmed abandoned roots, including after
 SIGKILL, reboot or loss of a volatile manifest. Live or uncertain owners keep
 their data. Repeated recovery is safe.
 
-Legacy roots without trusted ownership records are kept and reported; an age
-or directory name alone never proves abandonment. Recovery does not require
-reading every same-user process environment. Shared caches, durable evidence
-and unrelated directories survive; there is no blanket temporary-directory
-sweep. Test bootstraps register their own private disk-backed transcript roots
-for cleanup instead of writing into the operator's shared fallback.
+Recovery keeps legacy roots with uncertain ownership and reports their count
+with examples. An age or directory name alone never proves abandonment.
+Recovery does not require reading every same-user process environment. Shared
+caches, durable evidence and unrelated directories survive; there is no
+blanket temporary-directory sweep. Test bootstraps register their own private
+disk-backed transcript roots for cleanup instead of writing into the
+operator's shared fallback.
 
 The test runner also keeps one stable temporary root per checkout. Its tsx and
 Node compile caches stay warm between invocations, while different checkouts do

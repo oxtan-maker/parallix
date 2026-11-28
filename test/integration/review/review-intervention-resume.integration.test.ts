@@ -1,8 +1,6 @@
-// review intervention resume.integration.
 // Related scenarios share imports; each contract keeps its own hooks and mutable fixtures.
 import { recordApproval, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
 import { readReviewState, ReviewState } from '../../../src/adapters/review/review-state.js';
-import { currentReviewRound } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { createReviewLoopPorts } from '../../../src/adapters/review/review-loop.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
@@ -22,6 +20,7 @@ import {
   beginNextReviewRound,
   changeRevision,
   ConfiguredReviewerEligibility,
+  currentReviewRound,
   requestReviewIntervention,
   reviewFindingId,
   reviewStatus,
@@ -52,6 +51,7 @@ import type { Command } from '../../../src/interfaces/cli/runtime.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
 import { reviewActionStarted } from '../../../src/application/review-action-history.js';
+import { submitFixtureReview } from '../../helpers/review-preparation-ports.js';
 
 // Regression provenance: TASK-2473, TASK-2810. Direct entry clears the
 // intervention without supplying a verdict; automatic entry retains it.
@@ -436,7 +436,10 @@ it('operator resume reaches the concurrent fresh-round join through the public r
   const seeded = await store.load(missionId(SLUG));
   assert.equal(seeded.kind, 'found');
   if (seeded.kind !== 'found') { throw new Error('Missing stopped review fixture'); }
-  await store.save({ ...seeded.mission, status: 'active', rawStatus: 'active', assignee: IMPLEMENTER, closedAt: null }, seeded.version);
+  await store.save({ ...seeded.mission, status: 'active', rawStatus: 'active', assignee: IMPLEMENTER, closedAt: null,
+    checkpoints: [{ missionId: missionId(SLUG), name: 'CP-1', nextActionText: 'Review',
+      goalCheck: [{ criterion: 'patched', evidence: 'fixture fix' }] }],
+  }, seeded.version);
   const lifecycle = new MissionLifecycleService(store);
   const order: string[] = [], records: ReturnType<typeof reviewActionStarted>[] = [];
   let head = 'stopped-head', agentStarted = () => {};
@@ -447,16 +450,15 @@ it('operator resume reaches the concurrent fresh-round join through the public r
       rootDir: root, missionStore: store, operatorInvocation: true,
       operatorResume: bindReviewOperatorResume(store, true, {}, async () => ({ workflow: null,
         liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })),
-      readReviewStateFn: async () => {
-        const loaded = await store.load(missionId(SLUG));
-        return loaded.kind === 'found' && loaded.mission.review
-          ? new ReviewState(SLUG, reviewStateDataFrom(loaded.mission.review)) : null;
-      },
+      readReviewStateFn: readState,
       reviewLoopMechanisms: async () => {
         const loaded = await store.load(missionId(SLUG));
         if (loaded.kind !== 'found' || !loaded.mission.review) { throw new Error('Missing resumed review'); }
         loop = fakeReviewLoopPorts({
           slug: SLUG, state: new ReviewState(SLUG, reviewStateDataFrom(loaded.mission.review)), missionStore: store, lifecycle,
+          stateport: { read: readState },
+          reviewPreparation: { reviewPreparation: implementer => submitFixtureReview({ slug: SLUG, store, lifecycle,
+            worktree: root, revision: head, reviewer: REVIEWER, implementer, occurredAt: '2026-11-24T10:01:00Z' }) },
           preReview: { head: () => head },
           actionHistory: {
             count: async () => 40 + records.length,
@@ -522,12 +524,18 @@ it('operator resume reaches the concurrent fresh-round join through the public r
   const recovered = await store.load(missionId(SLUG));
   assert.equal(recovered.kind, 'found');
   if (recovered.kind !== 'found' || !recovered.mission.review) { throw new Error('Missing recovered review'); }
-  const decided = currentReviewRound(recovered.mission.review);
+  const [decided, following] = recovered.mission.review.rounds;
+  assert.equal(following?.subject.revision, 'prepared-head');
   assert.equal(recovered.mission.review.intervention, null);
   assert.equal(decided.decision?.kind, 'changes-requested');
   assert.deepEqual(decided.decision?.kind === 'changes-requested' ? decided.decision.findings.map(finding => finding.id) : [],
     [reviewFindingId('F1')]);
   assert.equal(decided.response?.resultingRevision, changeRevision('prepared-head'));
+
+  async function readState() {
+    const loaded = await store.load(missionId(SLUG));
+    return loaded.kind === 'found' && loaded.mission.review ? new ReviewState(SLUG, reviewStateDataFrom(loaded.mission.review)) : null;
+  }
 });
 
 it('human-first request changes records once and returns to repair (TASK-2859.15)', async () => {
@@ -764,7 +772,7 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
 
   const recorded = await store.load(missionId(SLUG));
   if (recorded.kind !== 'found') { throw new Error('Missing approved mission'); }
-  assert.equal(recorded.mission.status, 'integration', 'the explicit human verdict is the human pass');
+  assert.equal(recorded.mission.status, 'review', 'recording the verdict leaves promotion to the policy scheduler');
   assert.equal(currentReviewRound(recorded.mission.review!).decision?.kind, 'approved');
   assert.deepEqual([dispatched, testsStarted], [[`review:${SLUG}`], []],
     'the verdict command resumes only the shared policy scheduler, once; it starts no tests itself');
@@ -851,8 +859,8 @@ it('retries a persisted operator correction after failed revocation and a databa
         assert.equal(state.phase, 'reviewing', 'operator continuation opened the next round');
         const gate = await fake.ports.preReview.runGate();
         assert.equal(gate.ok, true);
-        assert.equal(await real.state.openRound(state), true, errors.join('\n'));
-        return { ok: true };
+        return await submitFixtureReview({ slug: SLUG, store, lifecycle, worktree: root, revision: 'approved-head',
+          reviewer: REVIEWER, implementer: IMPLEMENTER, occurredAt: state.startedAt });
       } },
       preReview: { head: () => 'approved-head' },
       agents: { launch: async launch => {

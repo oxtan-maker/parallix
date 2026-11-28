@@ -17,7 +17,7 @@ import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControlle
 import { selectReviewer } from './reviewer-selection.js';
 import { runParallelReviewerBatch } from './parallel-reviewers.js';
 import { applyReviewerArtifacts, incompleteReviewerDiagnostic, missingReviewerArtifacts, reviewerArtifactDiagnostic } from './reviewer-artifacts.js';
-import { applyReviewerOutcome, beginHumanTurn, persistedReviewerOutcome } from './reviewer-outcome.js';
+import { applyReviewerOutcome, persistedReviewerOutcome } from './reviewer-outcome.js';
 import { observeAgentReviewStart } from './review-start-observation.js';
 import { admitReviewerLaunch, completedReviewerOutput, stopForVerdictBlock } from './reviewer-admission.js';
 
@@ -314,12 +314,11 @@ export async function runReviewerPhase(context: LoopContext, round: ReviewRound,
   const { state } = context;
   round.integrationRepair = await missionIntegrationRepairReviewBrief(context.ports.missionStore, context.slug);
   if (state.phase === 'approved') {
-    await beginHumanTurn(context, round);
-    return { outcome: 'stop' };
+    return { outcome: 'approved' };
   }
   if (state.phase !== 'reviewing') { return { reviewState: await resumeFixingPhaseReview(context, round) }; }
-  // TASK-2582: the round-open boundary persists the authoritative active →
-  // review transition before any destination-state work starts.
+  // Review preparation owns the round and lane; persist the current setup
+  // before using it for review work.
   if (!(await openReviewerRound(context))) { return { outcome: 'stop' }; }
   // A dismissed approval requires a fresh reviewer, never the continuation skip-check.
   let reviewState = dismissedApproval ? null : await existingReviewOnContinue(context, round);

@@ -78,30 +78,35 @@ for (const order of ['before', 'after'] as const) {
     const { root, approved } = approvedBranch(t);
     const bookkeeping = () => {
       fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // formatted by hook\n');
-      git(root, 'commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook'));
+      return ['commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook')];
     };
-    if (order === 'before') { bookkeeping(); }
-    git(root, 'checkout', '-q', 'main');
+    if (order === 'before') { seedGit(root, [bookkeeping()]); }
     fs.writeFileSync(path.join(root, 'unrelated.txt'), 'advance main\n');
     seedGit(root, [
+      ['checkout', '-q', 'main'],
       ['add', 'unrelated.txt'],
       ['commit', '-qm', 'unrelated main change'],
-      ['checkout', '-q', branch],
-      ['rebase', '-q', 'main'],
+      ['rebase', '-q', 'main', branch],
     ]);
-    if (order === 'after') { bookkeeping(); }
 
     fs.mkdirSync(path.join(root, 'backlog'));
     fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: integration\n');
-    seedGit(root, [['add', 'backlog'], ['commit', '-qm', 'legacy backlog transition']]);
+    seedGit(root, [
+      ...(order === 'after' ? [bookkeeping()] : []),
+      ['add', 'backlog'],
+      ['commit', '-qm', 'legacy backlog transition'],
+    ]);
 
     const identity = createGitChangeIdentity(root);
-    assert.equal(missionApprovalCoverage(approval(approved), identity)?.kind, 'covers');
+    const review = approval(approved);
+    assert.equal(missionApprovalCoverage(review, identity)?.kind, 'covers');
     fs.writeFileSync(path.join(root, 'unrelated.txt'), 'unreviewed patch\n');
-    git(root, 'commit', '-qam', 'unreviewed change');
     fs.writeFileSync(path.join(root, 'feature.ts'), 'export const v = 2; // reformatted by hook\n');
-    git(root, 'commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook'));
-    assert.equal(missionApprovalCoverage(approval(approved), identity)?.kind, 'stale');
+    seedGit(root, [
+      ['commit', '-qm', 'unreviewed change', '--', 'unrelated.txt'],
+      ['commit', '-qam', bookkeepingCommitMessage('integration hook', 'pre-commit-hook')],
+    ]);
+    assert.equal(missionApprovalCoverage(review, identity)?.kind, 'stale');
   });
 }
 

@@ -293,34 +293,6 @@ it('bounded panel telemetry survives persistence without multiplying workflow co
 import { applyReviewerCommand, revokeApprovedDecision, currentReviewRound, startReview, changeRevision, ConfiguredReviewerEligibility } from '../../../src/domain/review.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 
-it('mechanical attribution survives SQLite reload without samples (TASK-2734)', async () => {
-  await withStatisticsDatabase(async ({ db }) => {
-    const store = new SqliteMissionStore(db), telemetry = new SqliteReviewClassificationStore(db);
-    const assessedAt = '2026-10-05T12:00:00Z';
-    const reviewer = agentFamily('codex'), implementer = agentFamily('custom');
-    let review = startReview({ change: { kind: 'pull-request', provider: 'forgejo', id: '1', url: null,
-      sourceBranch: 'mission/task-9734', targetBranch: 'main' }, revision: changeRevision('approved'), baseline: changeRevision('base') },
-    reviewer, implementer, '2026-10-04T12:00:00Z', ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' }));
-    review = applyReviewerCommand(review, { type: 'approve', revision: changeRevision('approved'), decidedAt: '2026-10-04T13:00:00Z', comment: 'reviewed', source: { kind: 'provider', provider: 'forgejo' } });
-    review = revokeApprovedDecision(review, 1, { revokedAt: '2026-10-05T10:00:00Z', revokedBy: 'parallix', reason: 'gate failed', cause: { kind: 'integration-gate-failure', gate: 'unit' } });
-    const source = { kind: 'mechanical-restoration' as const, approvedRevision: 'approved', candidateRevision: 'approved', failedGate: 'unit',
-      validationRevision: 'approved', validatedAt: '2026-10-05T11:00:00Z', validationReference: 'operational_history:42' } satisfies import("../../../src/domain/integration-repair-record.js").HistoricalMechanicalApprovalSource;
-    const current = currentReviewRound(review);
-    review = { ...review, rounds: [review.rounds[0], { ...current, subject: { ...current.subject, revision: changeRevision('round-start') }, integrationRepairAssessment: {
-      assessedAt, outcome: 'restored', approvedRevision: 'approved', candidateRevision: 'approved', failedGate: 'unit', source } }] };
-    review = { ...review, rounds: [review.rounds[0], { ...review.rounds[1], decision: { kind: 'approved', revision: changeRevision('approved'), decidedAt: assessedAt, comment: 'historical mechanical restoration', source } }] };
-    const mission = { ...fixtureMission('task-9734', { repositoryId: REPO }), status: 'integration' as const, closedAt: null, review };
-    await store.save(mission, null);
-    const first = await new SqliteClassifierStatisticsReader(db, telemetry, REPO).read();
-    const counts = reviewRounds(first, weeklyDecisionWindows('2026-10-06', 'UTC').current);
-    assert.equal(first.decisions.length, 2);
-    assert.equal(first.attempts.length, 0);
-    assert.deepEqual([counts.rounds, counts.mechanical, counts.reviewer, counts.jevDecisions], [2, 1, 1, 0]);
-    assert.equal(counts.coverage, 'partial');
-
-  });
-});
-
 it('classifier decision heads survive SQLite reload for both verdicts (TASK-2752)', async () => {
   await withStatisticsDatabase(async ({ db }) => {
     const store = new SqliteMissionStore(db);

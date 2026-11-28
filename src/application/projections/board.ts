@@ -311,7 +311,7 @@ function hasHumanOnlyAttentionBlocker(card: MissionCard, reason: AttentionReason
 function manualAttentionReason(card: MissionCard, reason: AttentionReason): string | null {
   const humanOnlyBlocker = hasHumanOnlyAttentionBlocker(card, reason);
   const reviewOwnsRecovery = card.lane === 'review' && card.reviewPhase !== 'fixing'
-    && !card.pendingApprovalRetention && !humanOnlyBlocker;
+    && !humanOnlyBlocker;
   const manualBlocker = humanOnlyBlocker || (!reviewOwnsRecovery && reason.kind === 'blocking'
     && !card.commands.some(action => action.command === 'active' && action.enabled));
   return manualBlocker ? reason.kind === 'none' ? 'operator action required' : reason.detail

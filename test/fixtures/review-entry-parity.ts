@@ -7,6 +7,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import { MissionLifecycleService } from '../../src/application/mission-lifecycle-service.js';
+import { MissionCheckpointService } from '../../src/application/mission-checkpoint-service.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
@@ -67,7 +68,8 @@ async function openState(scenario: ParityScenario, fixture: RepairFixture, store
 
 export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board', t: TestContext): Promise<ParityOutcome> {
   const pending = scenario === 'interrupted-pending-review' || scenario === 'human-intervention';
-  const fixture = await openRepairFixture({ slug: 'task-entry-parity', state: pending ? 'undecided-review' : 'approved-integration',
+  const slug = scenario === 'findings-resolution' ? 'px-2817' : 'task-entry-parity';
+  const fixture = await openRepairFixture({ slug, state: pending ? 'undecided-review' : 'approved-integration',
     verificationPolicy: fixturePolicyBinding(),
     // POMDP runs the required check for the revision before a candidate may reach integration,
     // so every parity scenario pins a passing gate; the case stays about entry-point parity.
@@ -94,7 +96,8 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
     invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
     resultPromise: (async () => {
-      const round = (await fixture.load()).review!.rounds.at(-1)!;
+      const mission = await fixture.load();
+      const round = mission.review!.rounds.at(-1)!;
       if (/^Mode: review\./m.test(prompt)) {
         launches.push('review');
         reviewLaunches += 1;
@@ -114,6 +117,12 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
         launches.push('implement');
         fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), 'fixed\n');
         seedGit(fixture.worktree, [['add', 'fix.txt'], ['commit', '-m', 'fix F1']]);
+        const proof = await new MissionCheckpointService(store).record({
+          operationId: 'parity-repair-proof', missionId: mission.id, capabilities: new Set(['checkpoint:record']),
+          expectedVersion: missionVersion(await fixture.version()), checkpoint: { missionId: mission.id,
+            name: 'CP-1', nextActionText: 'Independent review', goalCheck: [{ criterion: 'feature ships', evidence: 'fix.txt:1' }] },
+        });
+        assert.equal(proof.status, 'completed', proof.error?.message ?? 'repair evidence recorded');
         const resolved = await recordImplementerResolution(fixture.slug, {
           itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
           evidence: 'fixed in fix.txt', resultingRevision: fixture.git(fixture.worktree, ['rev-parse', 'HEAD']),
@@ -176,6 +185,8 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
         fs.writeFileSync(path.join(fixture.worktree, 'fix.txt'), 'fixed together\n');
         fixture.git(fixture.worktree, ['add', 'fix.txt']);
         fixture.git(fixture.worktree, ['commit', '-m', 'fix joined verification findings']);
+        assert.equal(await invoke(['checkpoint', 'record', '--slug', fixture.slug, '--name', 'CP-1',
+          '--next', 'Independent review', '--criterion', 'feature ships', '--evidence', 'fix.txt:1']), 0, messages.join('\n'));
         const round = (await fixture.load()).review!.rounds.at(-1)!;
         assert.equal(await invoke(['resolve', '--slug', fixture.slug, '--actor', round.implementer,
           '--finding', 'A1', '--fixed', 'joint repair prompt carried the gate and agent findings']), 0, messages.join('\n'));

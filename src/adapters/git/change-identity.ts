@@ -1,6 +1,7 @@
 import { git as defaultGit } from './git.js';
 import type { ChangeIdentityPort } from '../../application/approval-coverage.js';
 import { BOOKKEEPING_TRAILER, isBookkeepingKind } from '../../domain/approval-coverage.js';
+import { verificationEquivalentRevision } from './revision-equivalence.js';
 
 type GitFn = (_args: string[], _options?: Record<string, unknown>) => { status: number | null; stdout: string };
 
@@ -102,6 +103,8 @@ export function createGitChangeIdentity(
   }) ?? sha;
 
   return {
+    sameVerificationInputs: (from, to) => memo(`verification-inputs\0${from}\0${to}`,
+      () => verificationEquivalentRevision(root, from, to, gitFn)) ?? false,
     beginRead: () => { heads = null; },
     branchHead: (branch) => commit(headOf(branch) ?? ''),
     changeIdentity: (revision, target, changeOptions) => {

@@ -1,4 +1,4 @@
-import { integrationRepairNeedsReview } from '../../domain/integration-repair-policy.js';
+import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
 /**
  * The application-owned autonomous review loop.
  *
@@ -11,7 +11,7 @@ import { integrationRepairNeedsReview } from '../../domain/integration-repair-po
  */
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
-import { currentReviewRound, decidedRevisionOf, reviewStatus, type PullRequestReference } from '../../domain/review.js';
+import { currentReviewRound, decidedRevisionOf, type PullRequestReference } from '../../domain/review.js';
 import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
@@ -231,10 +231,7 @@ async function runAutomatedReview(context: LoopContext, round: ReviewRound,
     await abortConcurrentPolicyRound(context, round);
     throw error;
   });
-  const agent: ConcurrentAgentVerdict = 'outcome' in reviewed
-    ? reviewed.outcome === 'approved' ? 'passed' : 'stopped'
-    : reviewed.reviewState === 'APPROVED' ? 'passed' : 'failed';
-  const concurrent = await settleConcurrentPolicyRound(context, round, agent);
+  const concurrent = await settleConcurrentPolicyRound(context, round, concurrentAgentVerdict(reviewed));
   if (concurrent === 'stop') { return 'stop'; }
   if (concurrent === 'human-correction') {
     return await handleHumanCorrection(context, round, round.concurrentHumanCorrection!) ?? 'stop';
@@ -242,10 +239,16 @@ async function runAutomatedReview(context: LoopContext, round: ReviewRound,
   // A red join returns to the next-action owner: the same policy that scheduled the joint round decides
   // whether the candidate goes back to active for one repair, waits for a human, or stops.
   if (concurrent === 'red-join') { return await continueAfterVerdict(context, round, reviewed); }
-  if (concurrent === 'repair-routed') { return 'stop'; }
+  if (concurrent === 'retained') { return 'approved'; }
+  if (concurrent === 'repaired') { return 'repaired'; }
   if (concurrent !== 'joined' && 'outcome' in reviewed) { return reviewed.outcome; }
   if (resumesRepair && 'reviewState' in reviewed) { return await runImplementerPhase(context, round, reviewed.reviewState); }
   return await continueAfterVerdict(context, round, reviewed);
+}
+
+function concurrentAgentVerdict(reviewed: Awaited<ReturnType<typeof runReviewerPhase>>): ConcurrentAgentVerdict {
+  if ('outcome' in reviewed) { return reviewed.outcome === 'approved' ? 'passed' : 'stopped'; }
+  return reviewed.reviewState === 'APPROVED' ? 'passed' : 'failed';
 }
 
 /** Review owns the aggregate verdict; once durable, policy owns the next automatic action. */
@@ -385,11 +388,12 @@ async function runReviewRounds(context: LoopContext, request: ReviewLoopRequest,
     if (outcome === 'replan') { continue; }
     attempt += 1;
     if (outcome === 'stop') { return; }
-    // An approval is durable but is not the end of the decision: the policy chooses again on the approved state.
-    if (outcome === 'repaired') {
+    if (outcome === 'repaired' || outcome === 'next-round'
+      && await continuesReviewPreparation({ slug: context.slug, dryRun: context.dryRun, isContinue: true }, ports)) {
       await runOwnedReviewLoop(continuationRequest(context, request), ports, restarted);
       return;
     }
+    // The policy chooses the next action on the durable approved state.
     if (outcome === 'approved') {
       if (await settleApproval(context) === 'repaired') {
         await runOwnedReviewLoop(continuationRequest(context, request), ports, restarted);
@@ -455,21 +459,12 @@ async function prepareProviderStart(start: Start, ports: ReviewLoopPorts, out: O
   return { pullRequest };
 }
 
-async function continuesReviewPreparation(start: Start, ports: ReviewLoopPorts): Promise<boolean> {
+async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue'>, ports: ReviewLoopPorts): Promise<boolean> {
   const { slug, dryRun, isContinue } = start;
   const store = ports.missionStore;
   if (!store || !isContinue || dryRun) { return false; }
   const loaded = await store.load(missionId(slug));
-  if (loaded.kind !== 'found' || !['active', 'review'].includes(loaded.mission.status)) { return false; }
-  const mission = loaded.mission, review = mission.review;
-  if (!review) { return false; }
-  const status = reviewStatus(review);
-  // A recorded response needs the next round even if preparation already entered review.
-  if (status === 'ready-for-next-round') { return true; }
-  return status === 'awaiting-review' && (mission.status === 'active' || mission.reviewPreparationPending === true
-    // Retention opens the candidate-bound round before review preparation. A
-    // continuation still owes preparation even when that candidate is HEAD.
-    || integrationRepairNeedsReview(mission));
+  return loaded.kind === 'found' && reviewPreparationNeeded(loaded.mission);
 }
 
 function reviewStart(request: ReviewLoopRequest): Start {

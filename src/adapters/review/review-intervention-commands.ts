@@ -11,7 +11,8 @@ import type { MissionStore } from '../../application/domain-ports.js';
 import { repairReviewedTask } from '../../application/review-task-mirroring.js';
 import type { ReviewTaskMirror } from '../../application/ports/review-task-mirror.js';
 import { missionId } from '../../domain/mission.js';
-import { currentReviewRound, reviewStatus, resumeReview, invalidateBlocker, type Review, type ReviewStatus } from '../../domain/review.js';
+import { decideMission } from '../../domain/mission-workflow.js';
+import { currentReviewRound, reviewStatus, resumeReview, type Review, type ReviewStatus } from '../../domain/review.js';
 import { createEvent } from './review-events.js';
 import { flagValue } from './review-cli-flags.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
@@ -232,12 +233,9 @@ export async function continueReviewInvalidatesBlocker(
     }
   })();
 
-  const invalidated = invalidateBlocker(review, new Date().toISOString());
-  // The Review aggregate is the sole write authority (ADR 0053): persisting it
-  // clears the round's BLOCKED disposition and resets its phase to `reviewing`,
-  // so the relaunched loop re-polls the reviewer instead of relaunching the
-  // stuck implementer.
-  await store.save({ ...result.mission, review: invalidated }, result.version);
+  const updated = decideMission(result.mission, { type: 'clear-review-blocker', startedAt: new Date().toISOString() });
+  await store.save(updated, result.version);
+  const invalidated = updated.review!;
 
   const createEventFn = options.createEventFn ?? createEvent;
   await createEventFn(

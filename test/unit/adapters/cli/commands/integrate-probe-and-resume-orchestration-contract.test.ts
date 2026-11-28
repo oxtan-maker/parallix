@@ -201,27 +201,24 @@ describe("integrate orchestration and gates", () => {
     cleanup();
   });
 
-  test('integrate dry-run mode', async (t) => {
+  test('ready integrate dry-run leaves the receiving branch and mission checkout alone (PX-0079)', async (t) => {
     setupMocks();
+    t.after(cleanup);
+    fs.mkdirSync(WORKTREE, { recursive: true });
+    t.after(() => fs.rmSync(WORKTREE, { recursive: true, force: true }));
+    const gitCalls = mock.method(git, 'git', (_args: string[]) => ({ signal: null, status: 0, stdout: 'main', stderr: '' }));
+    const syncMerged = mock.method(forgejo, 'syncMerged', () => ({ ok: true as const }));
     mock.method(integrateGatesModule, 'captureFinalIntegrationTree', () => ({ ok: true, commit: 'abc123' }));
-    const integrate = loadIntegrate();
-    const originalLog = console.log;
-    const originalError = console.error;
-    let logLogged = false;
-    const messages: string[] = [];
-    console.log = (msg) => { messages.push(String(msg)); if (msg && msg.includes('Dry run complete')) logLogged = true; };
-    console.error = (msg) => { messages.push(String(msg)); };
-
-    try {
-      await integrate([TEST_SLUG, '--dry-run'], { missionServicesFn: composition.createMissionApplicationServices });
-    } catch {
-      // Expected to throw
-    }
-    assert.ok(logLogged, messages.join('\n'));
-
-    console.log = originalLog;
-    console.error = originalError;
-    cleanup();
+    const log = t.mock.method(console, 'log', (_message: string) => {});
+    const result = await loadIntegrate()([TEST_SLUG, '--dry-run'], { missionServicesFn: composition.createMissionApplicationServices });
+    assert.deepEqual(result, { exitCode: 0 });
+    const messages = log.mock.calls.map(call => call.arguments[0]);
+    assert.ok(messages.some(message => message.includes('Dry run complete')), messages.join('\n'));
+    const landingCommands = ['merge', 'commit', 'update-ref', 'push'];
+    assert.deepEqual(gitCalls.mock.calls.map(call => call.arguments[0]).filter(args =>
+      args.some(word => landingCommands.includes(word)) || args.includes('worktree') && args.includes('remove')), []);
+    assert.equal(syncMerged.mock.callCount(), 0);
+    assert.ok(fs.existsSync(WORKTREE));
   });
 
   test('resolveConflictsForMission - worktree missing', (t) => {

@@ -1,5 +1,3 @@
-import { pendingIntegrationApproval } from '../domain/integration-repair-policy.js';
-import { retentionEvidenceMatches } from '../domain/integration-approval-retention.js';
 import {
   assessApprovalCoverage,
   recordApprovalSuperseded,
@@ -27,6 +25,8 @@ export interface ChangeIdentityPort {
    * (TASK-2620); null when either side is not a readable commit.
    */
   onlyBookkeepingSince?(_from: string, _to: string): boolean | null;
+  /** Whether a revision differs only by verified, verification-neutral bookkeeping. */
+  sameVerificationInputs?(_from: string, _to: string): boolean;
 }
 
 /**
@@ -59,11 +59,8 @@ export function observeLandedChange(
     ? compare({ ignoreTrailingBookkeeping: true }) ?? false : sameChange };
 }
 
-/** Retention extends coverage without rewriting the judged revision. */
 function coverageRevision(round: import('../domain/review.js').ReviewRound | null) {
-  const decided = decidedRevisionOf(round), retained = round?.integrationRepairAssessment;
-  return retained?.outcome === 'retained' && retained.approvedRevision === decided && retentionEvidenceMatches(retained)
-    ? changeRevision(retained.candidateRevision) : decided;
+  return decidedRevisionOf(round);
 }
 
 /** Coverage of a mission's current effective approval, computed with no operator input. */
@@ -117,9 +114,6 @@ export async function recordBranchMove(request: {
 }): Promise<BranchMoveRecording> {
   const loaded = await request.store.load(missionId(request.slug));
   if (loaded.kind !== 'found' || loaded.mission.status === 'done') { return { outcome: 'no-approval' }; }
-  if (pendingIntegrationApproval(loaded.mission)) {
-    return { outcome: 'unverifiable', reason: 'integration repair coverage is assessed after rebase and verification' };
-  }
   const review = loaded.mission.review;
   const coverage = assessApprovalCoverage(review, observeLandedChange(review, request.identity, { landedRevision: request.landedRevision, movedFrom: request.movedFrom }));
   if (!coverage || !review) { return { outcome: 'no-approval' }; }

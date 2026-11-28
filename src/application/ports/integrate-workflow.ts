@@ -220,6 +220,9 @@ export interface IntegrationGateRoute {
   readonly repairedRevision?: string;
   /** The retraction outcome, named on the `revision-changed` route (TASK-2528). */
   readonly invalidation?: { readonly ok: boolean; readonly dismissed: readonly string[]; readonly errors: readonly string[] };
+  /** Failed gate recorded when a changed repair withdraws the local approval. */
+  readonly cause?: { readonly kind: 'integration-gate-failure'; readonly gate: string | null;
+    readonly command?: string | null; readonly log?: string | null };
   /** Actionable retained diagnostic when existing policy reserves the failure for a human. */
   readonly diagnostic?: string;
 }
@@ -241,12 +244,10 @@ export interface IntegrationGateFailureRequest {
   reportedStaleness?: string | null; realAgent?: string | null; realAgentModel?: string | null;
   startAgentFn: ReboundContext['startAgent'];
   transitionTaskFn: (slug: string) => unknown | Promise<unknown>;
-  assessRepairFn?: () => Promise<'retained' | 'changed' | 'blocked' | 'not-pending'>;
   reactivateMissionFn?: (slug: string) => unknown | Promise<unknown>;
   applyAgentFallbackFn?: ReboundContext['applyAgentFallback'];
   recordIntegrationValidationFailureFn?: (input: { missionId: string; sha: string; hooks: readonly string[] }) => Promise<void> | void;
   recordIntegrationValidationFn?: (input: { missionId: string; sha: string; hooks: readonly string[] }) => Promise<void> | void;
-  reReviewFollows?: boolean;
 }
 
 /** The gate-run writer's record of one integration gate phase: its identity, revision and per-hook results. */
@@ -266,9 +267,10 @@ export interface IntegrationGateRunRecord {
 export interface IntegrateGatesPort {
   /** Read the latest recorded gate run of a checkout; an observation, never landing authority. */
   readGateRun?(_checkout: string): IntegrationGateRunRecord | null;
+  /** Read the executor's settled result without judging coverage of the current checkout. */
+  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes'> | null;
   /** Existing approval-coverage authority for the checkout's current landed change. */
   approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
-  approvalEvidence?(_worktree: string): import('./integration-approval-evidence.js').IntegrationApprovalEvidencePort;
   invalidateApproval?: (_options: { slug: string; branch: string; approval: IntegrationApproval; summary: string; approvedRevision?: string; executionContext?: LiveMissionExecutionContext; missionStore?: MissionStore }) => Promise<{ ok: boolean; dismissed: string[]; errors: string[] }>;
 
   loadPhaseGates(_rootDir: string, _phase: 'preIntegration'): IntegrationGateDefinition[];

@@ -1,6 +1,6 @@
 import { sharedConflictHarness, run } from '../../helpers/rebase-conflict-fixture.js';
 import { agentFamily } from '../../../src/domain/agents.js';
-import { transitionRebaseRepair } from '../../../src/application/rebase-repair-lifecycle.js';
+import { resumeRebaseReview, transitionRebaseRepair } from '../../../src/application/rebase-repair-lifecycle.js';
 import type { StartAgentOptions } from '../../../src/adapters/agents/agent-launch-context.js';
 import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { startReview, changeRevision, ConfiguredReviewerEligibility, applyReviewerCommand, applyImplementerCommand, reviewFindingId } from '../../../src/domain/review.js';
@@ -140,6 +140,41 @@ describe("pinned conflict agent", () => {
     assert.match(h.lines.join('\n'), /Cannot activate mission for conflict resolution.*database locked/);
     assert.doesNotMatch(h.lines.join('\n'), /Cannot construct conflict-resolution task|cannot run conflict resolution|No eligible replacement/);
   });
+  for (const status of ['review', 'active'] as const) {
+    test(`shared rebase conflicts resolve with an approved round in ${status} (TASK-2872.03)`, async () => {
+      const slug = 'task-2503';
+      const implementer = agentFamily('codex');
+      const reviewer = agentFamily('custom');
+      const open = startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' },
+        revision: changeRevision('approved-head') }, reviewer, implementer, '2026-11-26T10:00:00Z',
+      ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' }));
+      const review = applyReviewerCommand(open, {
+        type: 'approve', revision: changeRevision('approved-head'), decidedAt: '2026-11-26T11:00:00Z', comment: null, source: { kind: 'local' },
+      });
+      const store = inMemoryTransitionStore(fixtureMission(slug, { status, assignee: implementer, review }));
+      const lifecycle = new MissionLifecycleService(store);
+      const bindings = {
+        missionServices: async () => ({ store, lifecycle }),
+        cwd: () => '/worktree',
+        transitionTask: () => assert.fail('rebase must leave the Backlog lane intact'),
+        reviewerEligibility: () => assert.fail('rebase must not consult reviewer eligibility for a decided round'),
+      };
+      const h = sharedConflictHarness({ missionServices: bindings.missionServices,
+        transitionTask: (id, lane, options) => transitionRebaseRepair(id, lane, options, bindings),
+        resumeReviewAfterRepair: (id, root, agent) => resumeRebaseReview(id, root, agent, bindings),
+      });
+      if (status === 'active') {
+        const launch = h.port.startAgent;
+        h.port.startAgent = async (step, options) => ({ ...await launch(step, options), agent: 'claude' });
+      }
+      await run(h);
+      assert.deepEqual(h.exitCodes, [0], h.lines.join('\n'));
+      assert.deepEqual(h.agentLaunches.map(({ step, options }) => [step, options.agent]), [['conflict-resolution', implementer]]);
+      assert.equal(store.mission().status, status);
+      assert.equal(store.mission().assignee, implementer);
+      assert.deepEqual(store.mission().review, review);
+    });
+  }
   test('first resolver preserves merge-failed ownership for mission paths in the index (px-0021 F11)', async () => {
     const owned = ['missions/task-2503/handoff.md', 'backlog/tasks/task-2503.md'];
     let files: string[] = [];

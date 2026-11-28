@@ -4,12 +4,13 @@ import { dismissStandingApprovals, readToken } from '../forgejo/forgejo.js';
 import { PARALLIX_FORGEJO_USER } from './setup-review-repository.js';
 import type { MissionStore } from '../../application/domain-ports.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
-import { currentIntegrationRepair, integrationGateWithdrawals } from '../../domain/integration-repair-policy.js';
+import { integrationGateWithdrawals, integrationRepairNeedsReview } from '../../domain/integration-repair-policy.js';
 import { missionId } from '../../domain/mission.js';
 import { createEvent, VALID_EVENT_TYPES } from './review-events.js';
 import { claimReviewPublication, governReviewPublication, markReviewPublication, parseReviewPublication, reviewPublicationKey, reviewPublicationReference } from './review-publication.js';
 import { postWorkflowComment } from './review-workflow-posting.js';
 import type { getComments, postComment } from './review-adapter.js';
+import type { ReviewStartPolicyPorts } from '../../application/ports/verification-policy.js';
 
 export interface ApprovalInvalidation {
   /** False when at least one standing approval could not be dismissed. */
@@ -17,6 +18,16 @@ export interface ApprovalInvalidation {
   /** Logins whose approval Parallix dismissed. */
   dismissed: string[];
   errors: string[];
+}
+
+/** Match provider verdicts to the same durable change identity used by the withdrawal writer. */
+export function createHumanWithdrawalFence(slug: string, policy?: Omit<ReviewStartPolicyPorts, 'diagnostic'>) {
+  if (!policy?.writer.isHumanReviewWithdrawn) { return undefined; }
+  return async (_mission: string, round: number, revision: string) => {
+    const changeIdentity = policy.identity.changeIdentity(revision, policy.targetBranch);
+    return changeIdentity !== null && await policy.writer.isHumanReviewWithdrawn!({ missionId: missionId(slug),
+      repositoryId: policy.repositoryId, changeIdentity, round });
+  };
 }
 
 function settledApprovalClaim(claim: Awaited<ReturnType<typeof claimReviewPublication>>): ApprovalInvalidation | null {
@@ -174,12 +185,12 @@ export async function recoverApprovalWithdrawal(opts: {
 }): Promise<ApprovalInvalidation> {
   const loaded = await opts.missionStore.load(missionId(opts.slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) { return { ok: true, dismissed: [], errors: [] }; }
-  const repair = currentIntegrationRepair(loaded.mission);
-  if (repair?.kind !== 'review-required') { return { ok: true, dismissed: [], errors: [] }; }
-  const revision = repair.withdrawn.decision.revision ? String(repair.withdrawn.decision.revision) : null;
+  if (!integrationRepairNeedsReview(loaded.mission)) { return { ok: true, dismissed: [], errors: [] }; }
+  const withdrawn = integrationGateWithdrawals(loaded.mission).at(-1);
+  const revision = withdrawn?.decision.revision ? String(withdrawn.decision.revision) : null;
   if (!revision) { return { ok: true, dismissed: [], errors: [] }; }
   const key = reviewPublicationKey({
-    slug: opts.slug, round: repair.withdrawn.number, actor: PARALLIX_FORGEJO_USER,
+    slug: opts.slug, round: withdrawn!.number, actor: PARALLIX_FORGEJO_USER,
     revision, eventType: VALID_EVENT_TYPES.BLOCKED_PUBLICATION, target: 'comment',
   });
   const completed = loaded.mission.review.reviewEvents.some(event => {

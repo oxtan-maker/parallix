@@ -2,7 +2,7 @@ import { buildIntegrationValidationMarker, type IntegrationValidationMarker } fr
 export * from '../../domain/integration-validation-policy.js';
 /**
  * Durable, sha-keyed marker of the high-level integration test hooks observed
- * while classifying or certifying an integration repair (TASK-2625).
+ * while recording a local integration result (TASK-2625).
  *
  * The marker is a whitelist of gate keys keyed on the validating commit SHA.
  * Repair and review-classification consumers use it as retained validation

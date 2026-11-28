@@ -175,12 +175,12 @@ export class SqliteMissionValueWriter {
            (mission_id, position, round_number, change_kind, provider,
             provider_change_id, provider_url, source_branch, target_branch,
             revision, review_baseline, reviewer, implementer, started_at, decision_kind,
-            decided_at, decided_revision, decision_comment, operator_author, classifier_source, integration_repair_assessment, mechanical_source, approval_source_kind,
+            decided_at, decided_revision, decision_comment, operator_author, classifier_source, approval_source_kind,
             approval_source_provider, revoked_at, revoked_by, revoked_reason, revoked_cause, revoked_gate, revoked_gate_command, revoked_gate_log,
                   superseded_at, superseding_revision, superseded_by, responded_at, resulting_revision,
             phase, disposition, reviewer_retry_count, implementer_retry_count,
             implementer_response_content, item_dispositions, blocked_reason, reviewer_results, reviewer_policy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [missionId, roundPosition, ...reviewIdentityColumns(round), ...reviewDecisionColumns(round), ...reviewApprovalColumns(round), ...reviewWithdrawalColumns(round), ...reviewSupersessionColumns(round), ...reviewResponseColumns(round)],
     );
 
@@ -254,7 +254,6 @@ function reviewDecisionColumns(round: ReviewRound): SqlParameter[] {
     decision?.comment ?? null,
     operatorAuthor(decision),
     decision?.classifier ? JSON.stringify(decision.classifier) : null,
-    round.integrationRepairAssessment ? JSON.stringify(round.integrationRepairAssessment) : null,
   ];
 }
 
@@ -262,8 +261,7 @@ function reviewApprovalColumns(round: ReviewRound): SqlParameter[] {
   const decision = round.decision;
   const approval = decision?.kind === 'approved' ? decision.source : null;
   return [
-    approval?.kind === 'mechanical-restoration' ? JSON.stringify(approval) : null,
-    approval?.kind === 'mechanical-restoration' ? 'local' : approval?.kind ?? null,
+    approval?.kind ?? null,
     approval?.kind === 'provider' ? approval.provider : null,
   ];
 }

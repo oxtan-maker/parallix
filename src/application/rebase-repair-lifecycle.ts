@@ -1,7 +1,7 @@
 import type { RebaseMissionServices, RebaseWorkflowPort } from './ports/rebase-workflow.js';
 import { transitionReviewRepair } from './review-repair-lifecycle.js';
-import { backlogMirrorOwnership, missionId } from '../domain/mission.js';
-import type { ConfiguredReviewerEligibility } from '../domain/review.js';
+import { backlogMirrorOwnership, missionId, type Mission } from '../domain/mission.js';
+import { reviewStatus, type ConfiguredReviewerEligibility } from '../domain/review.js';
 
 /** Effects used by application-owned rebase repair lifecycle decisions. */
 export interface RepairBindings {
@@ -9,6 +9,11 @@ export interface RepairBindings {
   cwd(): string;
   transitionTask: RebaseWorkflowPort['transitionTask'];
   reviewerEligibility(_root: string): ConfiguredReviewerEligibility;
+}
+
+/** Only a round waiting for review uses the review-to-implementation repair transition. */
+function keepsRebaseLane(mission: Mission): boolean {
+  return Boolean(mission.review && reviewStatus(mission.review) !== 'awaiting-review');
 }
 
 export async function transitionRebaseRepair(slug: string, status: string, transitionOptions: { rootDir?: string; log?: (message: string) => void }, bindings: RepairBindings) {
@@ -25,6 +30,7 @@ export async function transitionRebaseRepair(slug: string, status: string, trans
     if (loaded.mission.status === 'integration') {
       return project('ready-for-integration');
     }
+    if (keepsRebaseLane(loaded.mission)) { return; }
     const implementer = loaded.mission.assignee ?? loaded.mission.review?.rounds.at(-1)?.implementer;
     if (!implementer) { throw new Error(`Mission ${slug} has no implementer for rebase repair`); }
     await transitionReviewRepair(slug,
@@ -42,7 +48,7 @@ export async function resumeRebaseReview(slug: string, root: string, implementer
   const services = await bindings.missionServices(root);
   const loaded = await services.store.load(missionId(slug));
   if (loaded.kind !== 'found') { throw new Error(`Mission ${slug} is unavailable after rebase repair`); }
-  if (loaded.mission.status === 'active' && loaded.mission.review) {
+  if (loaded.mission.status === 'active' && loaded.mission.review && !keepsRebaseLane(loaded.mission)) {
     // AC12: reviewer eligibility always comes from the configured review step
     // of THIS mission's worktree, never from the prior round's reviewer.
     const reviewerEligibility = bindings.reviewerEligibility(root);

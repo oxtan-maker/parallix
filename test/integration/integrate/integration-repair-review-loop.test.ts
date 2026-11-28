@@ -7,8 +7,8 @@
 // work in the same invocation (the mission moves to `done`) — the defect.
 // After the fix the run repairs once through the bounded implementer budget,
 // re-reviews the repaired revision through `px review <slug>`, and then
-// STOPS in the integration lane for the human: no
-// merge, no `done`, no auto-restart.
+// stops in review for the human verdict. The policy has no merge action in
+// this fixture.
 //
 // Only external boundaries are mocked: the agent launcher, the Forgejo HTTP
 // layer (the fixture disables the review provider), and the gate runner (the
@@ -33,10 +33,11 @@ import * as path from 'node:path';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../../src/adapters/agents/agents.js';
 import { run } from '../../../src/composition/create-cli.js';
 import { fixturePolicyBinding, integrationRepairCheckpoint, openRepairFixture, seedGit } from '../../lib/integration-repair-fixture.js';
-import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
-import { revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
-import { pendingIntegrationApproval } from '../../../src/domain/integration-repair-policy.js';
+import { recordApproval, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
+import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
+import { reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
+import { createMissionAuthority } from '../../../src/composition/mission-authority.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
@@ -54,16 +55,22 @@ async function integrate(slug: string, worktree: string, args: string[] = []): P
   });
 }
 
-test('task-2620: a red integration gate repairs once, re-reviews, and stops in the integration lane', async (t) => {
-  const fixture = await openRepairFixture({ slug: 'task-2620', recordBaseline: true, verificationPolicy: fixturePolicyBinding() });
+test('TASK-2620, PX-0079: a red integration gate repairs once and re-reviews before human approval', async (t) => {
+  const fixture = await openRepairFixture({ slug: 'px-2620', recordBaseline: true, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
   // This contract asserts durable state and selected status output below; rendering
   // the workflow's otherwise-unobserved progress only consumes its finite CPU budget.
-  const originalLogger = setLogger({ log: () => {}, error: () => {} });
+  const output: string[] = [];
+  const originalLogger = setLogger({ log: line => { output.push(String(line)); }, error: line => { output.push(String(line)); } });
   t.after(() => setLogger(originalLogger));
   const originalMission = await fixture.load();
   const approvedRounds = originalMission.review!.rounds.length;
+  // The fake agent runs inside this process, so its writes share the CLI's
+  // connection while the policy's integration tests and reviewer run together.
+  const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
+  const reviewPorts = { missionStore: store, lifecycleService: lifecycle };
+  const finding = { id: reviewFindingId('A1'), summary: 'Repair the failed integration gate', location: null };
 
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
@@ -73,16 +80,17 @@ test('task-2620: a red integration gate repairs once, re-reviews, and stops in t
     resultPromise: (async () => {
       prompts[/^Mode: review\./m.test(prompt) ? 'review' : 'repair'].push(prompt);
       if (/^Mode: review\./m.test(prompt)) {
-        // The live re-review route: approve the repaired revision through the
-        // same `verdict` command a human reviewer would run.
+        // The public review entry launches the fixture agent. Publish its verdict
+        // through the same decision owner without bootstrapping another CLI entry.
         const mission = await fixture.load();
         const round = mission.review!.rounds.at(-1)!;
-        const verdict = prompts.review.length === 1
-          ? ['request-changes', '--finding', 'A1', '--summary', 'Repair the failed integration gate']
-          : ['approve'];
-        await run(['verdict', verdict[0], '--slug', fixture.slug, '--actor', round.reviewer, ...verdict.slice(1),
-          '--expected-version', String(await fixture.version()), '--comment', 'Repair verified'],
-        { baseCwd: fixture.worktree, log: () => '', error: () => '' });
+        const verdict = { comment: 'Repair verified', decidedAt: new Date().toISOString(),
+          revision: round.reviewerPolicy?.revision ?? round.subject.revision,
+          result: reviewerResultAttribution(round.reviewer, { status: 0 }) };
+        const result = prompts.review.length === 1
+          ? await recordRequestedChanges(fixture.slug, { ...verdict, findings: [finding] }, reviewPorts)
+          : await recordApproval(fixture.slug, { ...verdict, promotion: 'verdict' }, reviewPorts);
+        assert.deepEqual(result, { outcome: 'recorded' });
       } else {
         // The bounded implementer budget: one repair, committed so the gate
         // re-run verifies a finalized tree.
@@ -90,6 +98,13 @@ test('task-2620: a red integration gate repairs once, re-reviews, and stops in t
         seedGit(fixture.worktree, [['add', 'repaired.txt'], ['commit', '-m', 'repair']]);
         const current = await fixture.load();
         const round = current.review!.rounds.at(-1)!;
+        const proof = await new MissionCheckpointService(new SqliteMissionStore(fixture.database)).record({
+          operationId: 'review-repair-proof', missionId: current.id, capabilities: new Set(['checkpoint:record']),
+          expectedVersion: missionVersion(await fixture.version()), checkpoint: { missionId: current.id,
+            name: 'CP-1', goalCheck: [{ criterion: 'feature ships', evidence: 'repaired.txt; test -f repaired.txt' }],
+            nextActionText: 'Submit the repaired revision for review' },
+        });
+        assert.equal(proof.status, 'completed', proof.error?.message ?? 'record fix evidence before review preparation');
         assert.equal(await run(['resolve', '--slug', fixture.slug, '--actor', round.implementer,
           '--finding', 'A1', '--fixed', 'repaired.txt; focused verification passed'],
         { baseCwd: fixture.worktree, log: () => '', error: () => '' }), 0);
@@ -98,9 +113,10 @@ test('task-2620: a red integration gate repairs once, re-reviews, and stops in t
     })(),
   }));
 
-  const code = await run(['review', fixture.slug], { baseCwd: fixture.worktree, log: () => '', error: () => '' });
+  const code = await run(['review', fixture.slug], { baseCwd: fixture.worktree, log: () => '', error: line => { output.push(line); return ''; } });
   assert.equal(fixture.git(fixture.worktree, ['status', '--porcelain']), '',
     'retained runtime output leaves the finalized mission tree clean');
+  assert.ok(fs.existsSync(path.join(fixture.worktree, 'repaired.txt')), output.join('\n'));
   assert.equal(fixture.git(fixture.worktree, ['show', 'HEAD:repaired.txt']), 'ok',
     'the successful repair remains a committed verification input');
   const mission = await fixture.load();
@@ -108,19 +124,19 @@ test('task-2620: a red integration gate repairs once, re-reviews, and stops in t
 
   // The gate ran red and the bounded implementer budget attempted one repair.
   assert.equal(mission.review!.rounds.length, approvedRounds + 2,
-    'the direct review opens a fresh round and the repaired revision opens one re-review');
+    `the direct review opens a fresh round and the repaired revision opens one re-review\n${output.join('\n')}`);
   assert.ok(fs.existsSync(path.join(fixture.worktree, 'repaired.txt')), 'the bounded repair budget attempted one repair');
-  assert.deepEqual(mission.checkpoints.find(cp => cp.name === 'CP-1'),
-    originalMission.checkpoints.find(cp => cp.name === 'CP-1'),
-    'the repair leaves the earlier implementation checkpoint intact (TASK-2695)');
+  const history = await new SqliteMissionStore(fixture.database).checkpointHistory(mission.id);
+  assert.deepEqual(history.find(version => version.checkpoint.name === 'CP-1')?.checkpoint.goalCheck,
+    originalMission.checkpoints.find(cp => cp.name === 'CP-1')?.goalCheck,
+    'the new evidence leaves the earlier implementation checkpoint in history (TASK-2695)');
   assert.equal(mission.checkpoints.some(cp => cp.repair), false,
     'an operator-requested fresh round uses the normal policy repair instead of retaining an integration incident');
   // The repaired revision was re-reviewed and approved through the live route.
   assert.equal(reviewStatus(mission.review!), 'approved', 'the repaired revision was re-reviewed and approved');
-  // The run stops cleanly in the integration lane: no auto-merge, no `done`.
   assert.equal(code, 0, 'the run stops cleanly without failing');
-  assert.equal(mission.status, 'integration', 'the repaired-and-re-approved mission stays in the integration lane for the human');
-  assert.equal(events.at(-1)?.to_status, 'integration', 'the last lane event lands in the integration lane, not done');
+  assert.equal(mission.status, 'review', 'the re-approved mission waits for human review');
+  assert.equal(events.at(-1)?.to_status, 'review', 'agent approval cannot advance the lane');
 
   // AC3: the repair agent is told the story: approved revision, failed gate, command, logs.
   const repair = prompts.repair.join('\n');
@@ -134,8 +150,6 @@ test('task-2620: a red integration gate repairs once, re-reviews, and stops in t
   assert.match(review, /fullReviewArtifact/, 'the re-review points to the complete prior audit trail');
   const repairedBaseline = mission.review!.rounds.at(-1)!.subject.baseline;
   assert.ok(review.includes(`git diff ${repairedBaseline}..HEAD`), 'the re-review prompt names the repaired diff baseline');
-
-  void SqliteDatabaseAdapter;
 });
 
 test('persisted integration repair with retained gate debt resumes through review before landing (TASK-2859.12)', async (t) => {
@@ -216,7 +230,7 @@ test('persisted integration repair with retained gate debt resumes through revie
   assert.equal(repairs, 1, 'the review entry runs the actionable retained repair first');
   assert.equal(reviews, 1);
   assert.equal(restarted.checkpoints.find(checkpoint => checkpoint.name === 'CP-2')?.repair?.verified, true);
-  assert.equal(restarted.status, 'integration');
+  assert.equal(restarted.status, 'review');
   assert.equal(reviewStatus(restarted.review!), 'approved');
   const decidedRevision = String(restarted.review!.rounds.at(-1)!.decision?.revision);
   fixture.git(fixture.worktree, ['merge-base', '--is-ancestor', repairedRevision, decidedRevision]);
@@ -225,7 +239,7 @@ test('persisted integration repair with retained gate debt resumes through revie
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseHead, 'restart never lands the repair');
   assert.equal(fixture.git(fixture.worktree, ['status', '--porcelain']), '');
   assert.match(output.join('\n'), /re-reviewed and approved; stopping before integration/);
-  assert.match(output.join('\n'), /run px integrate task-2819 to land/);
+  assert.match(output.join('\n'), /run px integrate task-2819 to record human approval and request integration/);
 });
 
 test('public integrate dry-run reports readiness from recorded facts and records no gate run (TASK-2859.10, TASK-2872.02)', async (t) => {
@@ -249,11 +263,9 @@ test('public integrate dry-run reports readiness from recorded facts and records
   // Under the recorded-facts contract a dry run only reads: it selects no tests action, starts no
   // gate, records no approval and lands nothing, even where a policy artifact is configured.
   assert.equal(code, 1, output.join('\n'));
-  assert.match(output.join('\n'), /needs current passing tests/, 'dry-run reports readiness from the recorded run');
-  assert.match(output.join('\n'), new RegExp(`px review ${fixture.slug}`), 'the refusal names the entry that records the run');
+  assert.match(output.join('\n'), /POMDP has not authorized integration.*next action is human/, 'dry-run reports the decision from recorded facts');
   assert.equal(gateRun, null, 'dry-run records no integration gate run');
   assert.equal(rows.length, 0, 'dry-run records no tests action');
-  assert.equal(pendingIntegrationApproval(mission), null, 'dry-run records no human approval');
   assert.equal(mission.status, 'integration');
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseBefore, 'dry-run does not land');
 });

@@ -1,4 +1,4 @@
-import type { VerificationReadSnapshot } from './verification-read-snapshot.js';
+import { VerificationReadSnapshot } from './verification-read-snapshot.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -102,7 +102,7 @@ function covers(coverage: Coverage, gates: readonly Gate[]): boolean {
 /** Gate execution identity includes its plan, checkout branch, inputs and toolchain. */
 function runIdentity(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration, readSnapshot?: VerificationReadSnapshot) {
   const current = createActiveVerificationIdentity(JSON.stringify(gates.map(({ key, command }) => ({ key, command }))), root, { configuration }, readSnapshot);
-  return current.ok ? { identity: current.identity, toolchain: current.toolchain } : null;
+  return current.ok ? current : null;
 }
 
 function reusablePlan(coverage: Coverage | null, configured: readonly Gate[] | null, gates: readonly Gate[]): boolean {
@@ -119,11 +119,20 @@ function successfulOutcomes(pending: Pending, outcomes: readonly Outcome[]): boo
 
 /** The run's own identity, captured before its first gate. */
 function startedRun(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration,
-  owner: IntegrationRunOwner | null = null): RunMeta {
-  const inputs = runIdentity(root, gates, configuration);
+  owner: IntegrationRunOwner | null = null, snapshot?: VerificationReadSnapshot): RunMeta {
+  const inputs = runIdentity(root, gates, configuration, snapshot);
   return { gateRunId: randomUUID(), attempt: attemptOf(configuration), owner,
     startedAt: new Date().toISOString(), finishedAt: null,
     inputIdentity: inputs?.identity ?? null, toolchain: inputs?.toolchain ?? null };
+}
+
+function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration) {
+  const coverage = coverageFor(root);
+  const configured = configuredPlan(root);
+  const snapshot = reusablePlan(coverage, configured, gates) ? new VerificationReadSnapshot() : undefined;
+  const identity = snapshot && coverage ? createActiveVerificationIdentity(coverage.command, root, { configuration }, snapshot) : null;
+  return { coverage, configured: configured ?? gates, identity: identity?.ok ? identity : null,
+    plan: coverage && configured ? planDigest(configured, coverage) : null, snapshot };
 }
 
 /**
@@ -141,15 +150,10 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
   // Completed rebases can carry this run only when Git records them.
   try { ensureRebaseCompletionRecorder(root, { writeJson }); } catch { /* unusual layouts keep ordinary reruns */ }
   try {
-    const coverage = coverageFor(root);
-    const configured = configuredPlan(root);
-    const eligible = reusablePlan(coverage, configured, gates);
-    const identity = eligible ? createActiveVerificationIdentity(coverage!.command, root, { configuration }) : null;
+    const { snapshot, ...inputs } = prepareRunInputs(root, gates, configuration);
     const pending: Pending = {
-      root, file, coverage, configured: configured ?? gates, gates,
-      identity: identity && identity.ok ? identity : null,
-      plan: coverage && configured ? planDigest(configured, coverage) : null,
-      revision, run: startedRun(root, gates, configuration, owner),
+      root, file, gates, ...inputs,
+      revision, run: startedRun(root, gates, configuration, owner, snapshot),
     };
     writeJson(file, { policy: 'integration-verification-v1', status: 'running', run: pending.run, revision,
       gates: gates.map(({ key, command }) => ({ key, command })),
@@ -264,20 +268,16 @@ function storedGateRunId(data: StoredRun): string | null {
   return typeof gateRunId === 'string' && gateRunId ? gateRunId : null;
 }
 
-function movableRunTarget(data: StoredRun, inputs: ReturnType<typeof runIdentity>, exact: boolean,
-  revision: string, head: string | null): string | null {
-  return !exact && typeof data.run?.inputIdentity === 'string' && inputs !== null
-    && data.run.toolchain === inputs.toolchain && head !== null && head !== revision ? head : null;
-}
-
 /** Whether the run covers the current inputs, or completed rebases carried it there on the same toolchain. */
 function runCurrency(root: string, data: StoredRun, revision: string, gates: readonly Gate[],
   configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot) {
   const inputs = runIdentity(root, gates, configuration, snapshot);
   const storedIdentity = data.run?.inputIdentity;
   const exact = typeof storedIdentity === 'string' && storedIdentity === inputs?.identity;
-  const target = movableRunTarget(data, inputs, exact, revision, headRevision(root, snapshot));
-  if (!target) { return { current: exact, carried: null }; }
+  if (exact || typeof storedIdentity !== 'string' || !inputs || data.run?.toolchain !== inputs.toolchain || inputs.commit === revision) {
+    return { current: exact, carried: null };
+  }
+  const target = inputs.commit;
   if (verificationEquivalentRevision(root, revision, target, snapshot?.git ?? git)) {
     return { current: true, carried: null };
   }
@@ -285,8 +285,9 @@ function runCurrency(root: string, data: StoredRun, revision: string, gates: rea
     carried: completedRebaseLineageForCheckout(root, revision, target, snapshot?.git) };
 }
 
-/** Read the run record without reuse identity: an observation, not authority. */
-export function readIntegrationGateRun(root: string, configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot): IntegrationGateRun | null {
+type RecordedIntegrationGateRun = Omit<IntegrationGateRun, 'current' | 'carried'>;
+
+function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { data: StoredRun; run: RecordedIntegrationGateRun } | null {
   try {
     const file = evidencePath(root, snapshot);
     if (!file) { return null; }
@@ -303,8 +304,7 @@ export function readIntegrationGateRun(root: string, configuration?: ParallixCon
     const stored = data.run;
     const { startedAt, finishedAt } = runTimes(data, status);
     if (!startedAt) { return null; } // a record without run identity predates observation
-    return {
-      ...runCurrency(root, data, revision, observedGates, configuration, snapshot),
+    const run: RecordedIntegrationGateRun = {
       status, attempt: typeof stored?.attempt === 'string' ? stored.attempt : null,
       gateRunId: storedGateRunId(data),
       owner: runOwner(data),
@@ -314,7 +314,22 @@ export function readIntegrationGateRun(root: string, configuration?: ParallixCon
       configured: runConfiguredPlan(data, observedGates),
       outcomes,
     };
+    return { data, run };
   } catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }
+}
+
+/** Read the executor's recorded result when no checkout comparison is needed. */
+export function readIntegrationGateResult(root: string): RecordedIntegrationGateRun | null {
+  return readRecordedRun(root)?.run ?? null;
+}
+
+/** Read the run and assess whether its evidence still covers the checkout. */
+export function readIntegrationGateRun(root: string, configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot): IntegrationGateRun | null {
+  const observed = readRecordedRun(root, snapshot);
+  if (!observed) { return null; }
+  const { data, run } = observed;
+  try { return { ...run, ...runCurrency(root, data, run.revision, run.gates, configuration, snapshot) }; }
+  catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }
 }
 
 function matchesIdentity(proof: Evidence, current: Identity): boolean {
@@ -404,9 +419,9 @@ function publishReport(publisher: GateRunReportPublisher | undefined, root: stri
 }
 
 /** A run record still marked running when a new run replaces it never settled: it was interrupted. */
-function interruptedPriorRun(root: string, missionId: MissionId, configuration?: ParallixConfiguration): GateRunReport | null {
+function interruptedPriorRun(root: string, missionId: MissionId): GateRunReport | null {
   try {
-    const prior = readIntegrationGateRun(root, configuration);
+    const prior = readIntegrationGateResult(root);
     // The prior run is reported against the plan it started on, never the plan this checkout configures now.
     return prior?.status === 'running' ? gateRunReport(missionId, prior, 'interrupted', prior.configured) : null;
   } catch { return null; }
@@ -418,7 +433,7 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
   testsAction?: IntegrationTestsActionObservationPort,
   reports?: GateRunReportPublisher): IntegrationVerificationEvidencePort {
   return { start: async (root, gates, context) => {
-    const interrupted = reports ? interruptedPriorRun(root, context.missionId, configuration) : null;
+    const interrupted = reports ? interruptedPriorRun(root, context.missionId) : null;
     const pending = beginIntegrationRun(root, gates, configuration, owner);
     await publishReport(reports, root, interrupted);
     if (pending) {

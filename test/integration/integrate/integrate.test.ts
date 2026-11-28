@@ -1241,6 +1241,7 @@ test('provider-backed approval repair leaves integration preflight with review i
     runGitOrThrow(['commit', '-m', 'fixture'], { cwd: root });
 
     await submitReviewRound('task-2199', 'approve', 'LGTM', {
+      approvalPromotion: 'command',
       ...reviewVerdictFixture('task-2199'),
       getPrAuthorFn: () => 'different-author',
       configuration: resolveConfiguration(process.env),

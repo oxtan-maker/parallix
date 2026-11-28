@@ -173,7 +173,6 @@ describe("integration rebase state", async () => {
   test.afterEach(() => { onRebase = () => {}; mock.restoreAll(); });
 
   const { createIntegrationRebase } = await importFresh<typeof import('../../../../src/application/integrate/rebase.js')>('../../../../src/application/integrate/rebase.js', import.meta.url);
-  const { resumePendingIntegrationRepair } = await importFresh<typeof import('../../../../src/application/integrate/repair-resumption.js')>('../../../../src/application/integrate/repair-resumption.js', import.meta.url);
 
   const SLUG = 'task-2520-rebase';
   const MISSION_WORKTREE = `/tmp/mission-${SLUG}`;
@@ -268,96 +267,6 @@ describe("integration rebase state", async () => {
     assert.ok(aborted, 'a base that is not an ancestor of the mission aborts the integration rebase');
     assert.match(logs.join('\n'), /did not complete cleanly/,
       'the ancestry failure must surface as an incomplete rebase, not a clean completion');
-  });
-
-  test('interrupted repair rebases through the shared owner, then certifies from the recorded tests without a gate (TASK-2820, TASK-2872.02)', async () => {
-    let rebased = false, validatedSha = 'before-rebase', comparisons = 0;
-    const open = pendingReview(SLUG, '2026-10-25T08:00:00Z');
-    const round = open.rounds[0];
-    const review = applyReviewerCommand({ ...open, rounds: [{ ...round, subject: { ...round.subject, baseline: changeRevision('old-base') } }] },
-      { type: 'approve', revision: changeRevision('approved-A'), decidedAt: '2026-10-25T09:00:00Z', comment: null, source: { kind: 'local' } });
-    const active = decideMission(fixtureMission(SLUG, { status: 'integration', review, assignee: round.implementer }), {
-      type: 'rebound-to-active', agent: round.implementer, occurredAt: '2026-10-25T10:00:00Z', cause: { kind: 'integration-gate-failure', gate: 'unit' },
-    });
-    const store = inMemoryTransitionStore(active);
-    const services = integrationServices({ store, lifecycle: new MissionLifecycleService(store), operationalHistory: {
-      recordIntegrationValidation: async input => { validatedSha = input.sha; },
-    } });
-    onRebase = () => { rebased = true; };
-    const evidence = { now: () => '2026-10-25T12:00:00Z', reconcileHumanFeedback: async () => true,
-      samePatch: async (_approved: unknown, candidate: { baseline: string; revision: string }) => {
-        comparisons++; assert.equal(rebased, true); assert.deepEqual(candidate, { revision: 'rebased-B', baseline: 'new-base' }); return true;
-      }, validation: async () => ({ missionId: SLUG, sha: validatedSha, baseline: 'new-base', hooks: ['unit'],
-        createdAt: '2026-10-25T11:00:00Z', reference: 'history:1' }) };
-    const ports = stubIntegrateWorkflowPorts({ process: { cwd: () => MISSION_WORKTREE },
-      landing: { createAbort: () => Object.assign(new Error('Integration aborted'), { name: 'IntegrationAbort' }) },
-      missionPaths: { resolveWorktree: () => MISSION_WORKTREE, resolveMissionBaseBranch: () => 'main',
-        resolveBaseWorktree: () => BASE_WORKTREE, missionBranchName: () => `mission/${SLUG}`, conventionalWorktreePath: () => MISSION_WORKTREE },
-      rebase: { createRebaseWorkflowPort: options => { options.exitFn(0); return rebaseWorkflowFixture(); } },
-      git: { git: args => {
-        let stdout = '';
-        if (args.includes('rev-parse')) { stdout = args.at(-1) === 'main' ? 'new-base' : rebased ? 'rebased-B' : 'before-rebase'; }
-        if (args.includes('merge-base') && !args.includes('--is-ancestor')) { stdout = rebased ? 'new-base' : 'old-base'; }
-        return { status: 0, stdout, stderr: '' };
-      }, detectRebaseState: () => ({ inProgress: false, unmergedFiles: [] }) },
-      gates: { approvalEvidence: () => evidence, captureFinalIntegrationTree: () => ({ ok: true, commit: rebased ? 'rebased-B' : 'before-rebase' }),
-        loadPhaseGates: () => [{ key: 'unit', command: 'verify', order: 1 }],
-        // The tests action recorded a green run for the rebased head; certification only reads it.
-        readGateRun: () => rebased ? { gateRunId: 'run-1', revision: 'rebased-B', status: 'passed', current: true, carried: null,
-          gates: [{ key: 'unit', command: 'verify' }], outcomes: [{ key: 'unit', command: 'verify', exitCode: 0 }] } : null,
-        runPhaseGates: async () => { throw new Error('repair certification must not start a gate'); } },
-    });
-    const seams = { ...integrationBounceSeams({ transitionTaskFn: () => true }), routeIntegrationGateFailureFn: async () => { throw new Error('unexpected repair'); } };
-    await assert.rejects(resumePendingIntegrationRepair(SLUG, services, ports, missionExecutionContext({ missionId: SLUG }), seams), { name: 'IntegrationStopsForHuman' });
-    assert.equal(comparisons, 1); assert.equal(store.mission().status, 'integration');
-    assert.equal(store.mission().review!.rounds.length, 1);
-    assert.equal(store.mission().review!.rounds[0].decision?.revision, 'approved-A');
-  });
-
-  test('already-current repair leaves integration rebase absent when no rebase ran (PX-0055.03)', async () => {
-    let rebaseRuns = 0;
-    const observations: RebaseObservationInput[] = [];
-    const open = pendingReview(SLUG, '2026-10-25T08:00:00Z');
-    const round = open.rounds[0];
-    const review = applyReviewerCommand(open,
-      { type: 'approve', revision: changeRevision('approved-A'), decidedAt: '2026-10-25T09:00:00Z', comment: null, source: { kind: 'local' } });
-    const active = decideMission(fixtureMission(SLUG, { status: 'integration', review, assignee: round.implementer }), {
-      type: 'rebound-to-active', agent: round.implementer, occurredAt: '2026-10-25T10:00:00Z',
-      cause: { kind: 'integration-gate-failure', gate: 'unit' },
-    });
-    const store = inMemoryTransitionStore(active);
-    const services = integrationServices({ store, lifecycle: new MissionLifecycleService(store), operationalHistory: {
-      recordIntegrationValidation: async () => {},
-    } });
-    const evidence = { now: () => '2026-10-25T12:00:00Z', reconcileHumanFeedback: async () => true,
-      samePatch: async () => true, validation: async () => ({ missionId: SLUG, sha: 'repair-head', baseline: 'new-base',
-        hooks: ['unit'], createdAt: '2026-10-25T11:00:00Z', reference: 'history:1' }) };
-    const defaults = stubIntegrateWorkflowPorts();
-    const ports = stubIntegrateWorkflowPorts({ process: { cwd: () => MISSION_WORKTREE },
-      landing: { createAbort: () => Object.assign(new Error('Integration aborted'), { name: 'IntegrationAbort' }) },
-      missionPaths: { ...defaults.missionPaths, resolveWorktree: () => MISSION_WORKTREE, resolveMissionBaseBranch: () => 'main',
-        resolveBaseWorktree: () => BASE_WORKTREE, missionBranchName: () => `mission/${SLUG}`, conventionalWorktreePath: () => MISSION_WORKTREE },
-      rebase: { createRebaseWorkflowPort: options => rebaseWorkflowFixture({
-        rebaseObservationStage: options.rebaseObservationStage, newRebaseObservationId: () => 'repair-current',
-        observeRebase: async observation => { observations.push(observation); },
-      }) },
-      git: { ...defaults.git, git: args => {
-        if (args.includes('rev-parse')) { return { status: 0, stdout: args.at(-1) === 'main' ? 'new-base' : 'repair-head', stderr: '' }; }
-        if (args.includes('merge-base') && !args.includes('--is-ancestor')) { return { status: 0, stdout: 'new-base', stderr: '' }; }
-        return { status: 0, stdout: '', stderr: '' };
-      } },
-      gates: { ...defaults.gates, approvalEvidence: () => evidence,
-        captureFinalIntegrationTree: () => ({ ok: true, commit: 'repair-head' }),
-        loadPhaseGates: () => [{ key: 'unit', command: 'verify', order: 1 }], runPhaseGates: async () => ({ ok: true }) },
-    });
-    onRebase = () => { rebaseRuns++; };
-    const seams = { ...integrationBounceSeams({ transitionTaskFn: () => true }),
-      routeIntegrationGateFailureFn: async () => { throw new Error('unexpected repair'); } };
-    await resumePendingIntegrationRepair(SLUG, services, ports, missionExecutionContext({ missionId: SLUG }), seams).catch(error => {
-      if (!['IntegrationStopsForHuman', 'IntegrationAbort'].includes((error as Error).name)) { throw error; }
-    });
-    assert.equal(rebaseRuns, 0, 'an already-current repair does not run the shared rebase workflow');
-    assert.deepEqual(observations, [], 'an already-current repair does not manufacture a rebase observation');
   });
 
   test('integration rebase checks completion from rebase metadata, never a patch dump (TASK-2828.2)', async () => {

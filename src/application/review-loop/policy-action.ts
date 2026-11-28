@@ -42,8 +42,10 @@ export async function runPolicyTestsAction(context: LoopContext, afterRound = fa
   const selection = await ports.policyActions!.select({ missionId: missionId(slug), revision: revision! });
   context.selectionFailure ??= selection.failure;
   context.selectedAction = selection.action;
-  if (selection.action === 'tests') { return await runSelectedTests(context, revision!, afterRound); }
-  return await routeSelectedAction(context, selection.action, afterRound);
+  if (selection.action === 'tests' || (selection.action === 'repair-tests' && context.state.phase === 'approved')) {
+    return await runSelectedTests(context, revision!);
+  }
+  return await routeSelectedAction(context, selection.action);
 }
 
 /** What is decided before the policy is asked: an explicit command, no policy services, or a closed window. */
@@ -64,7 +66,7 @@ async function stepBeforeSelection(context: LoopContext, revision: string | null
 }
 
 /** Start the selected tests once and settle their outcome; the policy chooses again afterwards. */
-async function runSelectedTests(context: LoopContext, revision: string, afterRound: boolean): Promise<PolicyTestsStep> {
+async function runSelectedTests(context: LoopContext, revision: string): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
   const actions = ports.policyActions!;
   // A completed check is evidence, not a repeating action: re-selecting tests for the revision that
@@ -74,16 +76,19 @@ async function runSelectedTests(context: LoopContext, revision: string, afterRou
     return 'none';
   }
   if (!await startReviewAction(context, 'tests', `tests:${revision}:${context.actionCount + 1}`, revision)) { return 'stop'; }
-  const reselect = async (head: string) => {
+  const selectFor = async (head: string) => {
     const again = await actions.select({ missionId: missionId(slug), revision: head });
     context.selectionFailure ??= again.failure;
-    return again.action === 'tests';
+    return again.action;
   };
-  const outcome = await actions.runTests(reselect);
+  const outcome = await actions.runTests(async head => {
+    const action = await selectFor(head);
+    return action === 'tests' || (action === 'repair-tests' && context.state.phase === 'approved');
+  }, async head => await selectFor(head) !== 'repair-tests');
   // The tests took time: an empty reading is stale, while unconsumed feedback must still reach the round.
   if (context.reconciledFeedback === null) { context.reconciledFeedback = undefined; }
   if (outcome.kind === 'not-selected' && context.selectionFailure) {
-    return await routeSelectedAction(context, null, afterRound);
+    return await routeSelectedAction(context, null);
   }
   return await settleTestsAction(context, outcome, revision);
 }
@@ -115,7 +120,7 @@ export async function runPreparedPolicyRound(context: LoopContext, round: Review
   context.selectionFailure ??= selection.failure;
   if (selection.action === 'tests') { return 'replan'; }
   if (selection.action === 'agent' || (selection.action?.startsWith('repair-') ?? false)) { return 'agent'; }
-  await routeSelectedAction(context, selection.action, false);
+  await routeSelectedAction(context, selection.action);
   return 'stop';
 }
 
@@ -123,7 +128,7 @@ async function preparedPlanOutcome(context: LoopContext,
   planned: Awaited<ReturnType<typeof startPlannedRound>>): Promise<PreparedPolicyRound | null> {
   if (planned === 'started') { return 'concurrent'; }
   if (planned === 'stopped') { return 'stop'; }
-  if (planned === 'failed') { await routeSelectedAction(context, null, false); return 'stop'; }
+  if (planned === 'failed') { await routeSelectedAction(context, null); return 'stop'; }
   return null;
 }
 
@@ -170,8 +175,7 @@ async function policySchedulingEligibility(context: LoopContext, revision: strin
   return !(loaded?.kind === 'found' && loaded.mission.review?.intervention);
 }
 
-async function routeSelectedAction(context: LoopContext, action: PolicyActionName | null,
-  afterRound: boolean): Promise<PolicyTestsStep> {
+async function routeSelectedAction(context: LoopContext, action: PolicyActionName | null): Promise<PolicyTestsStep> {
   if (action === null) {
     const failure = context.selectionFailure;
     const detail = failure ? ` (${failure.kind}). ${failure.message}` : '.';
@@ -187,9 +191,8 @@ async function routeSelectedAction(context: LoopContext, action: PolicyActionNam
     return 'repair';
   }
   if (action === 'human' || action === 'merge') {
-    const promoted = await promoteApprovedReview(context);
-    if (!promoted) { return 'stop'; }
-    if (action === 'human' || afterRound) { await beginHumanTurn(context); }
+    if (action === 'human') { await beginHumanTurn(context); }
+    else if (await promoteApprovedReview(context) && !context.dryRun) { await context.ports.task.mirrorApproved(); }
     return 'stop';
   }
   return 'none';

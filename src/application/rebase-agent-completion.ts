@@ -11,7 +11,7 @@ export async function recoverAgentRebaseCompletion(
   const adopt = async (actual: string) => {
     if (port.missionServices) {
       const services = await port.missionServices(worktree);
-      await recordImplementerLaunch(slug, actual, services.store, services.lifecycle);
+      await recordImplementerLaunch(slug, actual, services.store, services.lifecycle, 'rebase');
     }
     return actual;
   };

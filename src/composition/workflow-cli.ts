@@ -12,7 +12,7 @@ import { inferSlug } from '../adapters/filesystem/mission-utils.js';
 import type { BoardCommandRequest } from '../application/controller/board-command.js';
 
 /** Closed CLI commands preserve their existing parser and flags inside the owner. */
-export function ownWorkflowCli(registry: Record<string, Command>, open: () => Promise<ProductionApplicationServices>, operatorReview = false): void {
+export function ownWorkflowCli(registry: Record<string, Command>, open: () => Promise<ProductionApplicationServices>, operatorInvocation = false): void {
   for (const command of ['draft', 'review', 'rebase', 'integrate'] as const) {
     const original = registry[command];
     registry[command] = async (args: string[], options: Record<string, unknown> = {}) => {
@@ -35,7 +35,7 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
       let failed = true;
       try {
         graph = await open();
-        await dispatchOwnedCli(command, args, slug, graph, cancellation, operatorReview);
+        await dispatchOwnedCli(command, args, slug, graph, cancellation, operatorInvocation);
         failed = false;
       } finally {
         if (failed && process.stdout.isTTY) { process.stdout.write('\x1b[?25h\x1b[?1049l\r\x1b[2K'); }
@@ -63,7 +63,7 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
 }
 
 async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integrate', args: string[], slug: string, graph: ProductionApplicationServices,
-  cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorReview: boolean): Promise<void> {
+  cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorInvocation: boolean): Promise<void> {
   const controller = graph.presentationCapabilities?.commandController;
   if (!controller) { throw new Error('Workflow admission is unavailable'); }
   // The opened graph binds inherited authority; an agent launch must not start
@@ -71,7 +71,9 @@ async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integr
   if (command === 'review' || command === 'integrate') { assertWorkflowControl(); }
   const kind = workflowKind(command);
   const request: BoardCommandRequest = { operationId: randomUUID(), missionId: slug, kind,
-    capabilities: new Set([kind]), cancellation, operatorInvocation: operatorReview && command === 'review', invocation: { command, args } };
+    capabilities: new Set([kind]), cancellation,
+    operatorInvocation: operatorInvocation && (command === 'review' || command === 'integrate'),
+    invocation: { command, args } };
   const result = await controller.dispatch(request);
   if (cancellation.requested) { throw new Error(result.error?.message ?? 'Workflow interrupted'); }
   if (result.status !== 'completed') { throw new Error(result.error?.message ?? result.status); }

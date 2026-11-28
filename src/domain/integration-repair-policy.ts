@@ -1,13 +1,9 @@
 import type { Mission } from './mission.js';
-import { currentReviewRound, decidedRevisionOf, reviewStatus, type Review, type ReviewRevocationCause, type ReviewRound } from './review.js';
+import { decidedRevisionOf, type Review, type ReviewRevocationCause, type ReviewRound } from './review.js';
 
 type WithdrawnApproval = ReviewRound & {
   readonly decision: Extract<NonNullable<ReviewRound['decision']>, { kind: 'approved' }>;
 };
-
-export type CurrentIntegrationRepair =
-  | { readonly kind: 'review-required'; readonly withdrawn: WithdrawnApproval }
-  | { readonly kind: 'approval-retention'; readonly round: ReviewRound };
 
 /** Approvals a red integration gate withdrew, oldest first. */
 export function integrationGateWithdrawals(mission: Pick<Mission, 'review'>): readonly WithdrawnApproval[] {
@@ -22,23 +18,14 @@ export function integrationGateWithdrawals(mission: Pick<Mission, 'review'>): re
  * repair range; missing display facts never waive the review requirement.
  */
 export function integrationRepairNeedsReview(mission: Mission): boolean {
-  return currentIntegrationRepair(mission)?.kind === 'review-required';
+  if (!['active', 'review'].includes(mission.status) || !mission.review) { return false; }
+  const withdrawn = integrationGateWithdrawals(mission).at(-1);
+  return Boolean(withdrawn && !repairApproval(mission.review, withdrawn));
 }
 
 /** A subsequent approval closes this repair even if a later correction withdraws it. */
 function repairApproval(review: Review, withdrawn: WithdrawnApproval): ReviewRound | undefined {
   return review.rounds.find(round => round.number > withdrawn.number && round.decision?.kind === 'approved');
-}
-
-/** The one current integration-repair obligation, excluding resolved history. */
-export function currentIntegrationRepair(mission: Pick<Mission, 'review' | 'status'>): CurrentIntegrationRepair | null {
-  if (!['active', 'review'].includes(mission.status) || !mission.review) { return null; }
-  if (reviewStatus(mission.review) === 'approved') {
-    const round = currentReviewRound(mission.review);
-    return round.integrationRepairAssessment?.repair ? { kind: 'approval-retention', round } : null;
-  }
-  const withdrawn = integrationGateWithdrawals(mission).at(-1);
-  return withdrawn && !repairApproval(mission.review, withdrawn) ? { kind: 'review-required', withdrawn } : null;
 }
 
 /**
@@ -65,8 +52,6 @@ export interface IntegrationRepairFacts {
 }
 
 export type IntegrationRepairTimelineEvent =
-  | { readonly kind: 'validation'; readonly actor: 'parallix gates'; readonly revision: string; readonly at: string; readonly reference: string; readonly carriedTo?: string }
-  | { readonly kind: 'assessment'; readonly actor: 'parallix'; readonly revision: string; readonly at: string; readonly outcome: string }
   | { readonly kind: 'withdrawal'; readonly actor: string; readonly revision: string; readonly at: string }
   | { readonly kind: 'review-handoff'; readonly actor: string; readonly revision: string; readonly at: string; readonly round: number }
   | { readonly kind: 'changes-requested'; readonly actor: string; readonly revision: string; readonly at: string; readonly round: number }
@@ -96,16 +81,6 @@ export function latestIntegrationRepair(mission: Mission): IntegrationRepairFact
 
 function integrationRepairTimeline(review: Review, withdrawn: WithdrawnApproval, through: ReviewRound): IntegrationRepairTimelineEvent[] {
   const events: IntegrationRepairTimelineEvent[] = [];
-  const assessment = withdrawn.integrationRepairAssessment;
-  if (assessment?.validation) {
-    events.push({ kind: 'validation', actor: 'parallix gates', revision: assessment.validation.sha,
-      at: assessment.validation.createdAt, reference: assessment.validation.reference,
-      ...(assessment.validation.carried ? { carriedTo: assessment.validation.carried.revision } : {}) });
-  }
-  if (assessment) {
-    events.push({ kind: 'assessment', actor: 'parallix', revision: assessment.candidateRevision,
-      at: assessment.assessedAt, outcome: assessment.outcome });
-  }
   events.push({ kind: 'withdrawal', actor: withdrawn.decision.revocation!.revokedBy,
     revision: String(withdrawn.decision.revision), at: withdrawn.decision.revocation!.revokedAt });
   for (const round of review.rounds.filter(item => item.number > withdrawn.number && item.number <= through.number)) {
@@ -140,10 +115,4 @@ function repairRevision(round: ReviewRound): string {
 function recordedWithdrawal(mission: Mission): WithdrawnApproval | undefined {
   const round = integrationGateWithdrawals(mission).at(-1);
   return decidedRevisionOf(round) ? round : undefined;
-}
-
-/** Retaining the judgment does not give an active repair permission to land. */
-export function pendingIntegrationApproval(mission: Pick<Mission, 'review' | 'status'>): ReviewRound | null {
-  const current = currentIntegrationRepair(mission);
-  return current?.kind === 'approval-retention' ? current.round : null;
 }

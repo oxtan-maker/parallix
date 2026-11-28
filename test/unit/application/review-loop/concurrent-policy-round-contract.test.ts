@@ -7,9 +7,10 @@ import { missionVersion } from '../../../../src/application/domain-ports.js';
 import type { PolicyActionPort, PolicyTestsOutcome } from '../../../../src/application/ports/verification-policy.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { Mission } from '../../../../src/domain/mission.js';
-import type { Review } from '../../../../src/domain/review.js';
+import { decideMission } from '../../../../src/domain/mission-workflow.js';
+import { changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, type Review } from '../../../../src/domain/review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
-import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
@@ -147,6 +148,20 @@ test('plain review stands down a stale approval and starts the fresh concurrent 
   const fake = fakeReviewLoopPorts({ slug: SLUG,
     missionStore: store, lifecycle,
     state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: 1, phase: 'approved' }),
+    reviewPreparation: { reviewPreparation: async () => {
+      order.push('preparation');
+      const loaded = await store.load();
+      assert.equal(loaded.mission.reviewPreparationPending, true);
+      const review = loaded.mission.review!;
+      const round = currentReviewRound(review);
+      const result = await lifecycle.transition({ operationId: 'prepare-fresh-review', missionId: missionId(SLUG),
+        expectedVersion: loaded.version, capabilities: new Set(['mission:transition']), actor: round.reviewer,
+        occurredAt: round.startedAt, command: { type: 'submit-for-review', gatesPassed: true, review,
+          preparedRevision: round.subject.revision,
+          reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: [round.reviewer], strategy: 'random' }) } });
+      assert.equal(result.status, 'completed', result.error?.message ?? 'fixture review round submitted');
+      return { ok: true };
+    } },
     policyActions: concurrentActions({
       runConcurrentTests: async () => { order.push('tests-start'); return passed; },
       withdrawHuman: async () => assert.fail('both checks pass'),
@@ -167,7 +182,7 @@ test('plain review stands down a stale approval and starts the fresh concurrent 
   } } });
   await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true, operatorInvocation: true,
     operatorActor: 'human', operatorAllowanceRecoveryRound: 1 }, fake.ports);
-  assert.deepEqual(order.slice(0, 4), ['revoke', 'human', 'tests-start', 'agent']);
+  assert.deepEqual(order.slice(0, 5), ['revoke', 'preparation', 'human', 'tests-start', 'agent']);
   assert.equal(store.mission().review?.rounds.at(-1)?.number, 2);
   assert.equal(fake.current()?.round, 2);
 });
@@ -356,6 +371,93 @@ test('reviewing-phase recovery at the default limit leaves a two-reviewer fresh 
   ]);
   assert.deepEqual(new Set(actionHistory.records.slice(3).map(record => record.configuredLimit)), new Set([49]));
   assert.deepEqual(fake.stops, [], 'the fresh concurrent join cannot stop after a partial reviewer fan-out');
+});
+
+test('only the POMDP-selected tests repair runs when the reviewer approves and the gates fail (PX-0079)', async () => {
+  for (const action of ['repair-tests', 'tests', null] as const) {
+    const gateCanRepair = action === 'repair-tests';
+    const order: string[] = [];
+    const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({
+      select: async () => { order.push('policy'); return { action, failure: null }; },
+      runConcurrentTests: async (beforeRepair, _sameRevision, deferRepair) => {
+        order.push('red gates');
+        assert.equal(await deferRepair('head-1'), !gateCanRepair);
+        if (gateCanRepair) { await beforeRepair(); order.push('gate repair'); }
+        return { kind: 'completed', verdict: 'failed', retryWithoutRepair: !gateCanRepair };
+      },
+      withdrawHuman: async () => { order.push('withdraw'); return true; },
+    }) });
+    const context = fakeLoopContext(fake, { slug: SLUG });
+    const round = new ReviewRound(1, context);
+    round.verifiedRevision = 'head-1';
+    assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
+    order.push('reviewer approved');
+    assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), gateCanRepair ? 'red-join' : 'joined');
+    assert.deepEqual(order, ['red gates', 'reviewer approved', 'policy', 'withdraw', ...(gateCanRepair ? ['gate repair'] : [])]);
+  }
+});
+
+test('changed-patch gate repair prepares the successor and asks POMDP in the same review invocation (PX-0079)', async () => {
+  const initialHead = 'fixture-revision';
+  let head = initialHead;
+  let testsStarted = false;
+  const order: string[] = [];
+  const withdrawnAt = '2026-11-27T13:27:10Z';
+  let mission = fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: pendingReview(SLUG) });
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+    missionStore: { load: async () => ({ kind: 'found', mission, version: missionVersion(1) }) } as never,
+    preReview: { head: () => head },
+    reviewPreparation: { reviewPreparation: async () => {
+      order.push('prepare repaired round');
+      assert.equal(mission.reviewPreparationPending, true);
+      const { review } = mission;
+      assert.ok(review);
+      const { reviewer } = currentReviewRound(review);
+      mission = decideMission(mission, {
+        type: 'submit-for-review', gatesPassed: true, review, preparedRevision: changeRevision(head),
+        reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' }),
+      });
+      return { ok: true };
+    } },
+    stateport: { read: async () => {
+      const round = currentReviewRound(mission.review!);
+      return new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: round.number });
+    } },
+    policyActions: concurrentActions({
+      select: async ({ revision }) => {
+        if (revision === 'repair-head') { order.push('select on repaired head'); return { action: 'human', failure: null }; }
+        return { action: testsStarted ? 'repair-tests' : 'agent', failure: null };
+      },
+      runConcurrentTests: async (beforeRepair, _sameRevision, deferRepair) => {
+        testsStarted = true;
+        assert.equal(await deferRepair(head), false);
+        await beforeRepair();
+        const approval = recordApprovalSuperseded(approvedReview(SLUG), {
+          supersededAt: withdrawnAt, supersedingRevision: 'repair-head', recordedBy: 'parallix integration repair',
+        });
+        const review = revokeApprovedDecision(approval, 1, {
+          revokedAt: withdrawnAt, revokedBy: 'workflow', reason: 'Integration repair changed the approved mission patch.',
+          cause: { kind: 'integration-gate-failure', gate: 'unit' },
+        });
+        mission = { ...mission, status: 'active', closedAt: null, review, reviewPreparationPending: true };
+        head = 'repair-head';
+        return { kind: 'completed', verdict: 'failed', repairRoute: { route: 'revision-changed',
+          rebounds: 1, approvedRevision: initialHead, repairedRevision: head, invalidation: { ok: true, dismissed: [], errors: [] } } };
+      },
+      withdrawHuman: async () => { order.push('withdraw old human request'); return true; },
+    }),
+    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }) },
+  });
+
+  await runReviewLoop({ slug: SLUG, skipReviewPreparation: true, operatorInvocation: true }, fake.ports);
+
+  assert.deepEqual(fake.errors, []);
+  assert.deepEqual(order, ['withdraw old human request', 'prepare repaired round', 'select on repaired head']);
+  assert.equal(mission.status, 'review');
+  assert.equal(currentReviewRound(mission.review!).decision, null);
+  assert.deepEqual(fake.stops, []);
+  assert.deepEqual(fake.exits, []);
 });
 
 test('dual automated failure withdraws human and releases exactly one joint repair route (TASK-2867.08)', async () => {

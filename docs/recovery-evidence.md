@@ -52,16 +52,6 @@ failures from prose. The fallback does not diagnose credentials or connectivity,
 certify a passing check, or change capture completeness. Inspect the original
 cause and machine facts before deciding how to resume.
 
-An integration repair with an effective approval resumes certification and
-approval-retention assessment before review preparation. Direct review, execute and integrate
-use the same owners; board and lead offer the safe execute continuation while
-that assessment is pending. Equivalent repairs retain the independent judgment
-and stop in the integration lane for human landing. Changed patches follow the
-existing approval-revocation and review path; from execute that means fresh
-review with the recorded implementer, not another execute agent. Unproven
-evidence stops explicitly. This assessment always runs before generic retained
-repair; a dry-run review only reports that it is pending.
-
 When several configured checks remain outstanding, restart reruns their
 authoritative configured phase once and requires a complete receipt for every
 failed command. Before that rerun, retained original failure evidence must still
@@ -135,7 +125,7 @@ Continuation omits an older repair diagnostic only when the harness has recorded
 explicit coverage of that failure occurrence after successful exact verification
 and accepted fresh checkpoint evidence. The receipt binds the command, Mission,
 worktree, locked gates and criteria, execution revision and verifier provenance.
-Coverage is committed atomically with repair certification; a conflicting write
+Coverage is committed atomically with exact repair verification; a conflicting write
 cannot leave partial success. Historical failures retain their original rows and
 identities. Reopening a failure creates a new occurrence that the earlier receipt
 does not cover, and changed gates or criteria cannot reuse that coverage.

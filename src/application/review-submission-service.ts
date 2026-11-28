@@ -1,6 +1,6 @@
 import { failureReason, StructuredFailure } from '../domain/failure-reason.js';
 import type { MissionVersion } from './domain-ports.js';
-import { integrationRepairNeedsReview } from '../domain/integration-repair-policy.js';
+import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { classifyReboundReason, type ReboundReason } from '../domain/rebound-policy.js';
 import { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
 import { transitionReviewRepair } from './review-repair-lifecycle.js';
@@ -160,6 +160,7 @@ export class ReviewSubmissionService {
     const transitionResult = await missionServices.lifecycle.transition({
       operationId: `review-preparation-transition-${slug}`,
       missionId: missionId(slug),
+      ...(existing.kind === 'found' ? { expectedVersion: existing.version } : {}),
       capabilities: new Set(['mission:transition']),
       command: {
         type: 'submit-for-review',
@@ -325,10 +326,8 @@ function bindCommittedReviewPreparationRepair(review: import('../domain/review.j
   const { reviewer, implementer } = assignment;
   const startedAt = context.occurredAt;
   const current = currentReviewRound(review);
-  const openedRound = priorReview !== null && current.number > currentReviewRound(priorReview).number;
-  if (priorReview && reviewStatus(review) === 'awaiting-review' && (openedRound
-    || existing.kind === 'found' && (existing.mission.status === 'active' || existing.mission.reviewPreparationPending
-      || integrationRepairNeedsReview(existing.mission)))) {
+  if (priorReview && existing.kind === 'found' && reviewStatus(review) === 'awaiting-review'
+    && reviewPreparationNeeded(existing.mission)) {
     review = {
       ...review, rounds: replaceCurrentRound(review, {
         ...current, subject: { ...current.subject, revision: changeRevision(reviewHeadSha) },

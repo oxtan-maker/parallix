@@ -1,4 +1,3 @@
-import { pendingIntegrationApproval } from './integration-repair-policy.js';
 import { isClosedMission, type Mission } from './mission.js';
 import { reviewStatus, currentReviewRound, sameReviewedRevision, type ReviewedRevision } from './review.js';
 import type { WorkflowCommand } from './workflow-operation.js';
@@ -23,13 +22,12 @@ function blockedByRepair(command: WorkflowCommand, mission: Mission, operatorInv
 }
 
 function reviewEligible(mission: Mission, reviewMode: ReviewOperation): boolean {
-  const integrationAllowed = !pendingIntegrationApproval(mission) || ['enter', 'status'].includes(reviewMode);
   const statusAllowed = ['active', 'review'].includes(mission.status) || mission.status === 'integration' && reviewMode === 'enter';
-  return integrationAllowed && statusAllowed;
+  return statusAllowed;
 }
 
 function executionEligible(mission: Mission): boolean {
-  return Boolean(pendingIntegrationApproval(mission)) || ['refined', 'active'].includes(mission.status)
+  return ['refined', 'active'].includes(mission.status)
     || mission.status === 'review' && mission.review?.rounds.at(-1)?.phase === 'fixing';
 }
 

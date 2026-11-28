@@ -1,4 +1,3 @@
-import { recognizedFailureReason } from './failure-reason.js';
 export interface InvalidContractBlocker {
   readonly command: string;
   readonly diagnostic: string;
@@ -168,7 +167,7 @@ export function classifyReboundReason(reason: ReboundReason): ReboundClassificat
   }
   if ('failureReason' in reason && reason.failureReason !== undefined) {
     const result = classifyFailure(reason.failureReason);
-    return classified(result.failureClass, result.dispatchAction, recognizedFailureReason(reason.failureReason)?.code === 'approval-retention-pending' ? false : result.dispatchAction !== DispatchAction.HumanOnly);
+    return classified(result.failureClass, result.dispatchAction);
   }
   switch (reason.kind) {
     case 'rebase-conflict': case 'hook-failure': return classified(FailureClass.GitBlockers, DispatchAction.AutoRepair);

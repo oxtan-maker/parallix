@@ -210,7 +210,7 @@ function createCommandRegistry(rootDir: string, configuration: ParallixConfigura
     }
     return result;
   });
-  ownWorkflowCli(registry, async () => attachWorkflowOperations(rootDir, configuration, await openServices(rootDir)), operatorReview);
+  ownWorkflowCli(registry, async () => attachWorkflowOperations(rootDir, configuration, await openServices(rootDir)), operatorInvocation);
   return registry;
 }
 

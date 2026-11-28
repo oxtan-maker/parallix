@@ -99,7 +99,7 @@ test('decided rounds ignore missing and undecided samples and use decision weeks
 test('deciders are exclusive and partial telemetry leaves decided share available (TASK-2758)', () => {
   const windows = weeklyDecisionWindows('2026-10-09', 'UTC');
   const at = '2026-10-08T12:00:00Z';
-  const decisions = (['classifier', 'mechanical', 'reviewer'] as const).map(source => ({
+  const decisions = (['classifier', 'reviewer'] as const).map(source => ({
     id: source,
     round: 2,
     source,
@@ -114,18 +114,18 @@ test('deciders are exclusive and partial telemetry leaves decided share availabl
   };
   const result = reviewRounds(input, windows.current, 're-review');
   assert.deepEqual(
-    [result.rounds, result.jevDecisions, result.mechanical, result.reviewer, result.called],
-    [3, 1, 1, 1, 1],
+    [result.rounds, result.jevDecisions, result.reviewer, result.called],
+    [2, 1, 1, 1],
   );
   assert.equal(result.coverage, 'partial');
   const report = renderClassifierStatistics(input, [windows.current, windows.previous]);
   const current = report.split('\n').find(line => line.startsWith('| This week'))!;
-  assert.match(current, /\|\s+3 \|\s+1 \|\s+1 \|\s+1 \|\s+33% \|/);
+  assert.match(current, /\|\s+2 \|\s+1 \|\s+1 \|\s+50% \|/);
   assert.match(current, /1 \(partial\)/);
   assert.match(report, /Sample coverage starts: 2026-10-08T12:00:00Z/);
   assert.match(
     report.split('\n').find(line => line.startsWith('| Last week'))!,
-    /\|\s+0 \|\s+0 \|\s+0 \|\s+0 \|\s+n\/a \|/,
+    /\|\s+0 \|\s+0 \|\s+0 \|\s+n\/a \|/,
   );
   assert.doesNotMatch(report, /Observed wrong|unobserved|Integration.repair|V5|preserves probability/);
   const complete = {

@@ -1,4 +1,3 @@
-import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
 import { fixedVerificationFacts, fixedVerificationNextAction, humanReviewDue, type FixedVerificationNextActionFacts, type HumanReviewDue } from '../verification-policy/fixed-next-action.js';
 import { invalidContractRecoveryCommands } from '../checkpoint-recovery-commands.js';
 import { workflowEligible } from '../../domain/workflow-command-policy.js';
@@ -177,7 +176,6 @@ export interface MissionCard {
   readonly reviewLiveness?: import('./review-liveness.js').ReviewLiveness | null;
   /** The one recovery decision for an orphaned or human-stopped Review; absent when not observed. */
   readonly reviewRecovery?: import('../review-recovery.js').ReviewRecovery | null;
-  readonly pendingApprovalRetention?: boolean;
   readonly verificationFacts: FixedVerificationNextActionFacts;
   readonly humanReviewDue: HumanReviewDue | null;
   readonly reviewDisposition: ReviewDisposition | null;
@@ -277,7 +275,7 @@ export function availableBoardCommands(
 ): CommandAvailability[] {
   const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) => workflowEligible(command, mission, 'status', false, facts.reviewApproval?.subject ?? null);
   const resumesFindings = mission.status === 'review' && mission.review?.rounds.at(-1)?.phase === 'fixing';
-  const activeLabel = pendingIntegrationApproval(mission) ? 'certify repair ▸' : resumesFindings ? 'findings ↩' : facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
+  const activeLabel = resumesFindings ? 'findings ↩' : facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
   return [
     availability('active', eligible('active:execute') && (!facts.currentWork || facts.currentWork.freshness === 'stale'), mission.status === 'backlog' ? 'Mission must be refined before it can be activated' : 'Execution requires refined or active work, or review findings', 'active', activeLabel),
     availability('review', eligible('review:submit'), 'Review requires an active mission or an existing review', 'review', 'review ▸'),
@@ -479,7 +477,6 @@ function cardReview(mission: Mission, facts: MissionOperationalFacts, reviewedSu
     pullRequest: reviewedChange?.kind === 'pull-request' ? reviewedChange : null,
     reviewApproved: reviewedRevisionIsApproved(facts, reviewedSubject),
     ...cardReviewRound(mission, currentRound),
-    pendingApprovalRetention: Boolean(pendingIntegrationApproval(mission)),
     approvalOwed: reviewApprovalOwed(mission.review),
     approvalCoverage: facts.approvalCoverage ?? null,
     reviewProgress: projectReviewProgress(mission, reviewActive, facts.blockingReason),

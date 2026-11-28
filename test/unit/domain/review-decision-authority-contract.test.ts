@@ -398,6 +398,21 @@ describe("SC3: review-commands.ts submitReviewRound approve path", () => {
   const reviewingState: NonNullable<NonNullable<Parameters<typeof submitReviewRound>[3]>["readReviewStateFn"]> = () =>
     new ReviewState('task-2398', { round: 1, phase: 'reviewing', reviewer: 'rev', implementer: 'impl' });
 
+  it('CLI human approval records the human pass without granting an agent pass or moving lanes (PX-0079)', async () => {
+    const { store, lifecycle } = await awaitingReview();
+    const human: string[][] = [];
+    await submitReviewRound('task-2398', 'approve', 'Human approved', {
+      executionContext: executionContext(), missionStore: store, lifecycleService: lifecycle,
+      revision: 'rev-1', readReviewStateFn: reviewingState, isReviewProviderEnabledFn: () => false,
+      recordHumanPass: async (revision, comment) => { human.push([revision, comment]); },
+      log: () => {}, error: assert.fail,
+    });
+    assert.deepEqual(human, [['rev-1', 'Human approved']]);
+    assert.equal(store.mission().review?.rounds[0].decision, null);
+    assert.equal(store.mission().status, 'review');
+    assert.deepEqual(store.events, []);
+  });
+
   it('provider=none: an illegal approve fails loudly with exit(1) and "could not be recorded"', async () => {
     let exited: { value: number | null } = { value: null };
     let recordCalled = false;
@@ -746,7 +761,7 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
         nominate: excluded => [reviewer, claude, implementer].find(family => !excluded.has(family)) ?? '', runtimeMatrix: () => [] },
       log: () => {}, error: message => errors.push(message), exit: code => assert.fail(`exit ${code}: ${errors.join('\n')}`),
     });
-    assert.equal(store.mission().status, 'integration', errors.join('\n'));
+    assert.equal(store.mission().status, 'review', errors.join('\n'));
     assert.deepEqual(currentReviewRound(store.mission().review!).reviewerPolicy?.selected, [reviewer]);
     assert.equal(currentReviewRound(store.mission().review!).reviewerPolicy?.requiredApprovals, 1);
     assert.equal(currentReviewRound(store.mission().review!).reviewerPolicy?.revision, revision);

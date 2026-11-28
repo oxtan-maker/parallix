@@ -1,5 +1,4 @@
 import { CLASSIFIER_POLICY_VERSION } from '../../../src/domain/classifier-review.js';
-import type { HistoricalMechanicalApprovalSource } from '../../../src/domain/integration-repair-record.js';
 import { fixtureMission, approvedReview } from '../../fixtures/mission-builders.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { makeCard } from '../../fixtures/board-projection.js';
@@ -437,11 +436,6 @@ describe("review projection queries", { concurrency: false }, () => {
           findingIds: ['finding-1'], policyVersion: CLASSIFIER_POLICY_VERSION,
           label: 'addresses', score: 0.99,
         };
-        const source: HistoricalMechanicalApprovalSource = {
-          kind: 'mechanical-restoration', approvedRevision: 'old-revision', candidateRevision: revision,
-          failedGate: 'unit', validationRevision: 'validation-revision',
-          validationReference: 'operational_history:7', validatedAt: '2026-08-04T10:20:00Z',
-        };
         const rounds: [ReviewRound, ...ReviewRound[]] = [
           { ...round, subject, decision: { ...round.decision, revision,
             source: { kind: 'provider', provider: 'forgejo' },
@@ -450,10 +444,6 @@ describe("review projection queries", { concurrency: false }, () => {
             supersession: { supersededAt: '2026-08-04T10:50:00Z', supersedingRevision: revision, recordedBy: 'px rebase' },
           } },
           { ...round, number: 2, subject, decision: { ...round.decision, revision, classifier } },
-          { ...round, number: 3, subject, decision: { ...round.decision, revision, source },
-            integrationRepairAssessment: { assessedAt: '2026-08-04T10:30:00Z',
-              approvedRevision: source.approvedRevision, candidateRevision: revision,
-              failedGate: source.failedGate, outcome: 'restored', source } },
         ];
         await store.save(fixtureMission(id, {
           status: 'review', review: { ...review, rounds,
@@ -492,18 +482,30 @@ describe("review projection queries", { concurrency: false }, () => {
     assert.equal(database.calls.length, 8);
   });
 
-  test('one unreadable persisted review history stays on its mission and leaves the others readable (px-0027)', async () => {
+  test('SQLite review histories ignore legacy assessments and isolate unreadable decisions (TASK-2872.03, px-0027)', async () => {
     const ids = [missionId('task-0027-bad'), missionId('task-0027-good')];
-    const base = countingDatabase();
-    const database = { async query<T>(sql: string, bound: readonly MissionId[]): Promise<T[]> {
-      const rows = await base.query<Record<string, unknown>>(sql, bound);
-      return rows.map(row => row.mission_id === ids[0] ? { ...row, integration_repair_assessment: '{"outcome":"bogus","failedGate":null}' } : row) as T[];
-    } };
-    const facts = await new SqliteReviewProjectionReader(database).loadReviews(ids);
-    assert.match(facts.get(ids[0])!.unreadable ?? '', /Review history unreadable: Invalid restoration assessment/);
-    assert.equal(facts.get(ids[0])!.review, null);
-    assert.equal(facts.get(ids[1])!.unreadable, undefined, 'the healthy mission is unaffected');
+    const loadWith = (overrides: Record<string, unknown>) => {
+      const base = countingDatabase();
+      return new SqliteReviewProjectionReader({
+        async query<T>(sql: string, bound: readonly MissionId[]): Promise<T[]> {
+          const rows = await base.query<Record<string, unknown>>(sql, bound);
+          return rows.map(row => row.mission_id === ids[0] ? { ...row, ...overrides } : row) as T[];
+        },
+      }).loadReviews(ids);
+    };
+    const legacy = { integration_repair_assessment: '{"outcome":"bogus","failedGate":null}' };
+    const facts = await loadWith(legacy);
+    assert.equal(facts.get(ids[0])!.unreadable, undefined);
+    assert.equal(facts.get(ids[0])!.review?.rounds.length, 1);
+    assert.equal(facts.get(ids[1])!.unreadable, undefined);
     assert.equal(facts.get(ids[1])!.review?.rounds.length, 1);
+
+    const withUnreadableDecision = await loadWith({ ...legacy, decision_kind: 'invalid-decision' });
+    const unreadable = withUnreadableDecision.get(ids[0])!;
+    assert.match(unreadable.unreadable ?? '', /Review history unreadable: Persisted reviewer decision is invalid/);
+    assert.equal(unreadable.review, null);
+    assert.equal(unreadable.approval, null);
+    assert.deepEqual(withUnreadableDecision.get(ids[1]), facts.get(ids[1]), 'the healthy mission is unaffected');
   });
 
   test('SQLite-backed board review projection never loads Mission aggregates', async () => {

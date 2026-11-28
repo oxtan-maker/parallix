@@ -41,6 +41,7 @@ export function createVerificationPolicyReaders(
     const gates = new VerificationGateEvidenceReader({ configuration,
       resolveWorktree: id => topology.resolveWorktree(id, { cwd: rootDir }),
       integrationValidation: id => validations.read(id), isProcessAlive: processLivenessProbe });
+    gates.beginRead();
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
       lifecycle: services.lifecycle, operations, identity },
     { repositoryId: services.repositoryId, missionId: missionId(slug) });

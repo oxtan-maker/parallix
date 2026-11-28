@@ -6,7 +6,7 @@ import { caseRoot, isCaseRoot } from './case-root.js';
 import { checkoutTestTmpdir, retireFixtureCheckoutTmpdir } from '../lib/test-tmpdir.js';
 
 /**
- * Immutable test-only entry; never added to the production CLI bundle.
+ * Immutable test-only entries for workflow processes and the in-process lifecycle CLI.
  *
  * The compiled entry is an immutable asset, so it follows the same lifetime as
  * tsx's per-checkout compile cache (see `test/fixtures/case-root.ts` and
@@ -26,10 +26,14 @@ const BUNDLE_CACHE_DIR = 'workflow-child-bundle';
 /** Bounded so branch switching cannot grow the shared cache without limit. */
 const BUNDLE_CACHE_KEEP = 3;
 
+const FIXTURE_ENTRIES = {
+  'workflow-child': 'test/fixtures/workflow-owner-child.ts',
+  'lifecycle-cli': 'test/fixtures/e2e-lifecycle-fake-agent-preload.ts',
+};
+
 const BUNDLE_OPTIONS = {
-  outExtension: { '.js': '.mjs' }, entryNames: 'workflow-child',
-  // Each real owner/observer loads this entry independently. Compact the
-  // immutable fixture to avoid repeatedly parsing the full source graph.
+  outExtension: { '.js': '.mjs' },
+  // Compact the fixtures to keep parsing costs low for each worker.
   // Lazy host chunks keep Fastify out of observer and worker startup.
   bundle: true, splitting: true, minify: true, platform: 'node', format: 'esm', packages: 'external',
 } as const;
@@ -48,7 +52,7 @@ function listFiles(root: string): string[] {
 
 function bundleCacheKey(checkout: string): string {
   const hash = crypto.createHash('sha256');
-  hash.update(JSON.stringify(BUNDLE_OPTIONS)).update('\0').update(checkout).update('\0');
+  hash.update(JSON.stringify([BUNDLE_OPTIONS, FIXTURE_ENTRIES])).update('\0').update(checkout).update('\0');
   for (const root of BUNDLE_INPUT_ROOTS) {
     for (const file of listFiles(path.join(checkout, root))) {
       hash.update(path.relative(checkout, file)).update('\0').update(String(fs.statSync(file).size)).update('\0').update(fs.readFileSync(file)).update('\0');
@@ -78,7 +82,9 @@ function pruneBundleCache(cacheRoot: string): void {
 async function buildSharedBundle(checkout: string, cacheRoot: string, shared: string): Promise<void> {
   const owned = caseRoot('workflow-child-bundle-');
   try {
-    await build({ ...BUNDLE_OPTIONS, entryPoints: [path.join(checkout, 'test/fixtures/workflow-owner-child.ts')], outdir: owned.root,
+    const entryPoints = Object.fromEntries(Object.entries(FIXTURE_ENTRIES)
+      .map(([name, file]) => [name, path.join(checkout, file)]));
+    await build({ ...BUNDLE_OPTIONS, entryPoints, outdir: owned.root,
       banner: { js: `import { createRequire as fixtureRequire } from 'node:module'; const require = fixtureRequire(${JSON.stringify(path.join(checkout, 'package.json'))});` },
       nodePaths: [path.join(checkout, 'node_modules')],
     });
@@ -113,6 +119,7 @@ export async function bundleWorkflowChild() {
   let closed = false;
   return {
     cli: { command: process.execPath, args: ['--v8-pool-size=1', entry] },
+    lifecycleCli: path.join(shared, 'lifecycle-cli.mjs'),
     close() {
       if (closed) { return; }
       closed = true;

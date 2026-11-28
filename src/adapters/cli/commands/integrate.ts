@@ -1,10 +1,6 @@
-import { createIntegrationApprovalEvidence } from '../../review/integration-approval-evidence.js';
-import { SqliteIntegrationValidationReader } from '../../sqlite/integration-validation-reader.js';
-import { initOperatorState } from '../../sqlite/adapter-factory.js';
-import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../verification/integration-verification-proof.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult } from '../../verification/integration-verification-proof.js';
 import { processIdentityForObservation } from '../../process/process-liveness.js';
 import { createGitChangeIdentity } from '../../git/change-identity.js';
-import { resolveCanonicalRepositoryId } from '../../git/repository-identity.js';
 import { missionApprovalCoverage } from '../../../application/approval-coverage.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
 import type { VerificationActionPolicyFactory } from '../../../application/ports/verification-policy.js';
@@ -48,9 +44,6 @@ import * as conflict from './integrate-conflict.js';
 import * as execution from '../../git/mission-execution-context.js';
 import * as post from './integrate-post.js';
 import type { IntegrateWorkflowPorts } from '../../../application/ports/integrate-workflow.js';
-import { OperationalHistoryService } from '../../../application/services/operational-history-service.js';
-import { SqliteOperationalHistoryRepository } from '../../sqlite/operational-history-repository.js';
-import { missionId } from '../../../domain/mission.js';
 
 function createIntegrationGateRunner(configuration: ParallixConfiguration | undefined,
   policyFactory: VerificationActionPolicyFactory | undefined,
@@ -73,6 +66,7 @@ function createSubmitApproval(configuration: ParallixConfiguration | undefined):
     await reviewCommands.submitReviewRound(slug, 'approve', message, {
       executionContext: options.executionContext, configuration,
       missionStore: options.missionServices.store, lifecycleService: options.missionServices.lifecycle,
+      approvalPromotion: 'command',
       revision: options.revision, reviewedRevision: options.reviewedRevision,
       exit: code => { exitCode = code; },
     });
@@ -84,17 +78,8 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
   runIntegrationGates: typeof repositoryGates.runPhaseGates): IntegrateWorkflowPorts['gates'] {
   return {
     readGateRun: checkout => readIntegrationGateRun(checkout, configuration),
+    readGateResult: readIntegrationGateResult,
     approvalCoverage: (checkout, review) => missionApprovalCoverage(review, createGitChangeIdentity(checkout)),
-    approvalEvidence: worktree => createIntegrationApprovalEvidence(worktree,
-      async slug => new SqliteIntegrationValidationReader((await initOperatorState({ configuration })).db).read(slug), configuration,
-      { providerEnabled: reviewAdapter.isProviderEnabled, fetchComments: reviewAdapter.getComments, tokenFor: reviewAdapter.readToken,
-        isHumanReviewWithdrawn: async (slug, round, revision) => {
-          const state = await initOperatorState({ configuration });
-          const identity = createGitChangeIdentity(worktree).changeIdentity(revision, missionUtils.getPrimaryBranch(worktree) || 'main');
-          return identity !== null && await new OperationalHistoryService(new SqliteOperationalHistoryRepository(state.db))
-            .isHumanReviewWithdrawn({ missionId: missionId(slug), repositoryId: resolveCanonicalRepositoryId(worktree),
-              changeIdentity: identity, round });
-        } }),
     invalidateApproval: options => integrationGateRebound.invalidateApprovedPrReview(options),
     loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
     loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),

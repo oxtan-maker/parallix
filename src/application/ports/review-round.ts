@@ -103,7 +103,7 @@ export interface ReviewStatePort {
   create(_identity: { reviewer?: string; implementer?: string }): ReviewLoopState;
   /** The persisted round as a mutable state value. */
   resume(_persisted: ReviewLoopState): ReviewLoopState;
-  /** Persist the round-open boundary; false after the diagnostic was emitted. */
+  /** Persist reviewer setup for a submitted round; false after a diagnostic. */
   openRound(_state: ReviewLoopState): Promise<boolean>;
   /** Record the reviewer identities, availability and required approval count decided for this round. */
   recordReviewerPolicy(_state: ReviewLoopState, _policy: ReviewerPolicy): Promise<void>;

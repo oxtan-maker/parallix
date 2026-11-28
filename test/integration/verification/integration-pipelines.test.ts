@@ -634,7 +634,6 @@ test('repo integration config keeps workflow gate on the targeted mission-lifecy
   assert.equal(config.gates.workflow.run_last, false, 'legacy scheduling must not defer workflow to run_last');
   assert.equal(canonicalWorkflow[0].command, 'npm run test:lifecycle');
   assert.deepEqual(canonicalWorkflow[0].after, ['build']);
-  assert.equal(canonicalWorkflow[0].resource, undefined, 'canonical workflow must not hold the shared test resource');
   const canonicalGate = (key: string) => preIntegration.find((gate: { key: string; }) => gate.key === key);
   assert.deepEqual(canonicalGate('coverage-merge')?.after, ['unit', 'integration-ci']);
   assert.deepEqual(canonicalGate('quality-gate')?.after, ['coverage-merge']);

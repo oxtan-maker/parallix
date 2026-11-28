@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createIntegrationGateStep, type GateStepRequest } from '../../../../src/application/integrate/gates.js';
+import { policyAllowsIntegration } from '../../../../src/application/integrate/policy-admission.js';
 import { setLogger } from '../../../../src/application/presentation/cli-format.js';
 import { createTestsActionExecutor, requireCurrentIntegrationTests } from '../../../../src/application/integrate/tests-action.js';
 import type { IntegrateWorkflowPorts, IntegrationGateFailureRequest, IntegrationGateRunResult } from '../../../../src/application/ports/integrate-workflow.js';
@@ -11,7 +12,8 @@ import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../
 import { missionVersion } from '../../../../src/application/domain-ports.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
-import { changeRevision, currentReviewRound, replaceCurrentRound } from '../../../../src/domain/review.js';
+import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
+import { changeRevision, currentReviewRound, replaceCurrentRound, revokeApprovedDecision } from '../../../../src/domain/review.js';
 import { integrationContext } from '../../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { approvedReview, fixtureMission, pendingReview } from '../../../fixtures/mission-builders.js';
@@ -81,6 +83,48 @@ async function quiet<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { setLogger(previous); }
 }
 
+test('live integration hands a non-merge POMDP selection to review after recording the operator pass (PX-0079)', async () => {
+  const slug = 'task-policy-admission';
+  const revision = '9'.repeat(40);
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'tests') };
+  const mission = fixtureMission(slug, { status: 'review', review: approvedReview(slug) });
+  const calls: string[] = [];
+  const factory = (): ReviewStartPolicyPorts => ({
+    configuration: { artifact: 'synthetic.json' }, repositoryId: mission.repositoryId, targetBranch: 'main', operationId: null,
+    loadPolicy: () => ({ kind: 'artifact', hash: 'synthetic-hash', artifact }),
+    readHistory: async () => {
+      calls.push('select');
+      const entries: VerificationHistoryEntry[] = [{ kind: 'verdict', check: 'human', passed: true }];
+      return { ok: true, entries, record: verificationHistoryRecord(entries), tests: 'unobserved' };
+    },
+    identity: { branchHead: () => revision, changeIdentity: () => revision, onlyBookkeepingSince: () => false },
+    writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async input => reviewEntryPin(input),
+      settleReviewStartOutcomes: async () => 0, recordHumanReviewPass: async pass => {
+        assert.deepEqual({ ...pass, comment: null }, { missionId: mission.id, repositoryId: mission.repositoryId,
+          round: 1, revision, comment: null });
+        calls.push('record');
+      } },
+    readOutcomeFacts: async () => ({ review: null, runs: [] }),
+    diagnostic: failure => { throw new Error(failure.message); },
+  });
+  const ports = stubIntegrateWorkflowPorts({
+    gates: { captureFinalIntegrationTree: () => ({ ok: true, commit: revision }) },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const select = (options: Parameters<typeof policyAllowsIntegration>[4]) => quiet(() => policyAllowsIntegration(
+    integrationContext({ slug }), { kind: 'found', mission, version: missionVersion(1) }, ports, factory, options));
+  assert.equal(await select({ record: true, dryRun: false, continueReview: async next => {
+    assert.equal(next, slug);
+    calls.push('review');
+  } }), false);
+  await assert.rejects(select({ dryRun: false }), /POMDP selected tests.*Run px review task-policy-admission to continue/);
+  await assert.rejects(select({ record: true, dryRun: true, continueReview: async () => assert.fail('preview continued review') }),
+    /POMDP has not authorized integration.*next action is tests/);
+  assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select']);
+});
+
 test('gate step executes the complete selected plan through the live runner (PX-0031)', async () => {
   const { step, request, observations } = await fixture(receipt());
   assert.equal(await quiet(() => step.runRequiredLocalGates(request)), '2 integration gate(s) passed');
@@ -98,6 +142,31 @@ test('gate step routes a repairable red receipt with exact failure evidence (PX-
   assert.equal(observations().repairRequests[0]?.failedGate?.stderr, 'bounded stderr');
   assert.deepEqual(observations().repairRequests[0]?.gates, gates, 'repair verification receives the complete configured plan');
   assert.equal(observations().unsuccessful.length, 1, 'the red run remains recorded as failed evidence');
+});
+
+test('a changed-patch repair with a durable review handoff returns to its owning review (PX-0079)', async () => {
+  const failedGate = { ...gates[0], exitCode: 1, stdout: '', stderr: 'unit defect' };
+  const { step, request } = await fixture(receipt({ ok: false, failedGate, outcomes: [failedGate], error: 'red gate' }));
+  const review = approvedReview(request.slug);
+  const decided = currentReviewRound(review);
+  const repairedRevision = 'e'.repeat(40);
+  const repairedAt = '2026-11-27T13:27:10Z';
+  const superseded = recordApprovalSuperseded(review, {
+    supersededAt: repairedAt, supersedingRevision: repairedRevision, recordedBy: 'parallix integration repair',
+  });
+  const repaired = revokeApprovedDecision(superseded, decided.number, {
+    revokedAt: repairedAt, revokedBy: 'workflow', reason: 'Integration repair changed the approved mission patch.',
+    cause: { kind: 'integration-gate-failure', gate: failedGate.key },
+  });
+  const load = async () => ({ kind: 'found' as const, version: missionVersion(1),
+    mission: fixtureMission(request.slug, { status: 'active', review: repaired, reviewPreparationPending: true }) });
+  const missionServices = integrationServices({ store: { load } });
+  const seams = { ...request.seams, routeIntegrationGateFailureFn: async () => ({ route: 'revision-changed' as const,
+    rebounds: 1, approvedRevision: String(decided.decision?.revision), repairedRevision,
+    invalidation: { ok: true, dismissed: [], errors: [] } }) };
+  const verification = { ...request, seams, missionServices };
+  await assert.rejects(quiet(() => step.runRequiredLocalGates(verification)), { name: 'IntegrationAbort' });
+  await quiet(() => step.runRequiredLocalGates({ ...verification, reviewOwnsContinuation: true }));
 });
 
 test('an aggregate red receipt records every failed gate while repair keeps the singular projection (px-0050.01)', async () => {
@@ -223,7 +292,8 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
       transitionTaskFn: async () => { throw new Error('the rebound kernel owns lifecycle changes'); },
       applyAgentFallbackFn: async () => { throw new Error('the rebound kernel owns fallback selection'); },
     } }));
-  return { run, calls, received, unsuccessful, executionContext, mission: () => mission, ports };
+  return { run, calls, received, unsuccessful, executionContext, mission: () => mission, ports,
+    setReview: (review: Mission['review']) => { mission = { ...mission, review }; } };
 }
 
 test('review and integration name the stale approval before missing gate evidence (PX-0077)', async () => {
@@ -387,6 +457,25 @@ test('a lifecycle refusal of the tests repair is a typed hand-off, never a compl
     detail: 'A review repair rebound requires an undecided review round' });
   assert.deepEqual(fixture.calls, ['rebase', 'gates', 'rebound', 'release']);
   assert.equal(fixture.mission().status, 'review', 'the refused repair leaves the mission unlanded where it was');
+});
+
+test('concurrent gate repair reads the approval settled after tests started (PX-0079)', async () => {
+  const failedGate = { ...gates[0], exitCode: 7, stdout: '', stderr: 'unit defect' };
+  const approved = approvedReview('px-tests-action');
+  const round = currentReviewRound(approved);
+  assert.equal(round.decision?.kind, 'approved');
+  if (round.decision?.kind !== 'approved') { return; }
+  const review = { ...approved, rounds: replaceCurrentRound(approved, {
+    ...round, decision: { ...round.decision, revision: changeRevision(HEAD) },
+  }) };
+  const fixture = await testsAction({ preparedRevision: HEAD,
+    result: receipt({ ok: false, executed: 1, failedGate, outcomes: [failedGate], error: 'red gate' }),
+    jointRepair: async () => { fixture.setReview(review); return false; },
+  });
+  const outcome = await fixture.run();
+  assert.equal(fixture.received.route?.approvedRevision, HEAD);
+  assert.equal(outcome.kind === 'completed' && outcome.evidence?.revision, HEAD);
+  assert.deepEqual(fixture.calls, ['gates', 'rebound', 'release']);
 });
 
 for (const [name, previous] of [

@@ -8,8 +8,8 @@ export function renderClassifierStatistics(input: ClassifierStatisticsInput | nu
     : `${value}${s.coverage === 'partial' ? ' (partial)' : ''}`;
   const rows = cells.map((s, i) => {
     const name = `${i === 0 ? 'This week' : 'Last week'} (${reportingRange(windows[i])})`;
-    if (!s) { return [name, 're-review', ...Array<string>(10).fill('unavailable')]; }
-    return [name, 're-review', String(s.rounds), String(s.jevDecisions), String(s.mechanical), String(s.reviewer),
+    if (!s) { return [name, 're-review', ...Array<string>(9).fill('unavailable')]; }
+    return [name, 're-review', String(s.rounds), String(s.jevDecisions), String(s.reviewer),
       s.rounds ? `${Math.round(100 * s.jevDecisions / s.rounds)}%` : 'n/a',
       count(s, s.notAttempted), count(s, s.fellBack), count(s, s.called), String(s.cleared), String(s.returned)];
   });
@@ -18,9 +18,9 @@ export function renderClassifierStatistics(input: ClassifierStatisticsInput | nu
   const firstSample = cells[0]?.firstSampleAt ?? 'none recorded';
   return [
     'PR Classification analysis',
-    ...table(['Period', 'Round kind', 'Decided rounds', 'Classifier', 'Mechanical restoration', 'General reviewer',
+    ...table(['Period', 'Round kind', 'Decided rounds', 'Classifier', 'General reviewer',
       'Classifier share of decisions', 'Classifier not attempted', 'Attempted, fell back', 'Classifier called', 'Classifier cleared', 'Classifier returned'], rows,
-    new Set([2, 3, 4, 5, 6, 7, 8, 9, 10, 11])),
+    new Set([2, 3, 4, 5, 6, 7, 8, 9, 10])),
     `Sample coverage starts: ${firstSample}. Partial applies to sample measurements only; samples use sample time.`,
     '',
     ...table(['Clears by omission evidence', 'This week', 'Last week'], [

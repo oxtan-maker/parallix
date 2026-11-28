@@ -1,14 +1,14 @@
 import { pollForReview } from '../../../../src/adapters/review/review-polling.js';
 import { providerReviewObservation } from '../../../../src/adapters/review/review-provider-observations.js';
 import { ReviewSubmissionService } from '../../../../src/application/review-submission-service.js';
-import { makePorts, makeRecorder } from '../../../helpers/review-preparation-ports.js';
+import { makePorts, makeRecorder, submitFixtureReview } from '../../../helpers/review-preparation-ports.js';
 import { assessApprovalCoverage } from '../../../../src/domain/approval-coverage.js';
 import { MissionStaleVersion } from '../../../../src/application/domain-ports.js';
 import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
 import { ReviewState, readReviewState, writeReviewState, assertReviewStatePersisted } from '../../../../src/adapters/review/review-state.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
-import { openReviewRound } from '../../../../src/adapters/review/review-round-open.js';
+import { persistReviewingRound } from '../../../../src/adapters/review/review-round-open.js';
 import { reviewFindingId } from '../../../../src/domain/review.js';
 import { persistReviewerRunAttribution, reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
 import { reviewPublicationBody } from '../../../../src/adapters/review/review-publication.js';
@@ -424,6 +424,7 @@ it('polled changes and resolution advance through their owners to round two (TAS
     let head = 'rev-1';
     let reviews = ['interrupted-request', 'human-ready-resume'].includes(scenario) ? 1 : 0;
     let fixes = 0;
+    let preparations = 0;
     const decisionTime = '2026-08-16T14:00:00.000Z';
     const responseTime = '2026-08-16T15:00:00.000Z';
     if (scenario === 'interrupted-request') {
@@ -443,12 +444,12 @@ it('polled changes and resolution advance through their owners to round two (TAS
     }
     const fake = fakeReviewLoopPorts({
       slug: String(MISSION), missionStore: store, lifecycle,
-      reviewPreparation: scenario === 'human-ready-resume' ? { reviewPreparation: prepareReady } : null,
+      reviewPreparation: { reviewPreparation: prepareReady },
       stateport: {
         read: () => readReviewState(String(MISSION), undefined, store),
         persist: async state => { assertReviewStatePersisted(await writeReviewState(String(MISSION), state, fake.ports.worktree, { missionStore: store }), { slug: String(MISSION), round: state.round }); },
         ...createReviewObservationRecorder(String(MISSION), () => head, true, { missionStore: store, lifecycleService: lifecycle }),
-        openRound: async state => (await openReviewRound(String(MISSION), state, { worktree: fake.ports.worktree, log: () => {}, error: message => { throw new Error(message); }, missionStore: store, lifecycleService: lifecycle })).ok,
+        openRound: async state => (await persistReviewingRound(String(MISSION), state, { worktree: fake.ports.worktree, log: () => {}, error: message => { throw new Error(message); }, missionStore: store })).ok,
       },
       provider: {
         openPullRequest: () => change,
@@ -466,12 +467,10 @@ it('polled changes and resolution advance through their owners to round two (TAS
     });
     let acknowledged = false;
     const human = scenario.startsWith('human-');
-    async function prepareReady(): Promise<{ ok: boolean }> {
-      const state = (await readReviewState(String(MISSION), '/fixture', store))!;
-      state.advanceRound();
-      assert.equal((await openReviewRound(String(MISSION), state, { worktree: fake.ports.worktree,
-        missionStore: store, lifecycleService: lifecycle, log: () => {}, error: message => { throw new Error(message); } })).ok, true);
-      return { ok: true };
+    async function prepareReady(implementerName: string): Promise<{ ok: boolean }> {
+      preparations++;
+      return await submitFixtureReview({ slug: String(MISSION), store, lifecycle, worktree: fake.ports.worktree,
+        revision: head, reviewer, implementer: implementerName, occurredAt: '2026-08-16T15:30:00.000Z' });
     }
     if (human) {
       fake.ports.humanFeedback.reconcile = async state => (state.round === 2 || scenario === 'human-ready-resume') && !acknowledged ? {
@@ -481,21 +480,25 @@ it('polled changes and resolution advance through their owners to round two (TAS
       fake.ports.humanFeedback.acknowledge = async () => { acknowledged = true; };
     }
     await runReviewLoop({ slug: String(MISSION), isContinue: true, actionLimit: 40 }, fake.ports);
+    assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
+    const mission = store.mission();
+    assert.equal(mission.status, 'review');
+    const approved = currentReviewRound(mission.review!).decision;
+    assert.equal(approved?.kind, 'approved');
+    assert.equal(approved?.revision, head);
+    assert.ok(fake.mirrors.includes('approved'), 'the policy starts the human turn');
     if (human) {
       assert.equal(acknowledged, true, `${scenario}: ${[...fake.errors, ...fake.logs].join('\n')}`);
-      assert.equal(store.mission().status, 'integration', fake.errors.join('\n'));
-      assert.equal(store.mission().review!.rounds.length, 3);
-      const decision = store.mission().review!.rounds[1].decision;
+      assert.equal(mission.review!.rounds.length, 3);
+      assert.equal(preparations, 2);
+      const decision = mission.review!.rounds[1].decision;
       assert.ok(decision?.kind === 'changes-requested');
       assert.deepEqual(decision.findings.map(f => f.id), ['human-review-7']);
-      assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
       assert.equal(store.events.filter(e => e.to === 'active').at(-1)?.agent, 'operator');
       continue;
     }
-    assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
-    const mission = store.mission();
-    assert.equal(mission.status, 'integration');
     assert.equal(mission.review?.rounds.length, 2);
+    assert.equal(preparations, 1);
     const first = mission.review!.rounds[0];
     assert.equal(first.decision?.kind, 'changes-requested');
     assert.equal(first.decision?.decidedAt, decisionTime);
@@ -504,7 +507,7 @@ it('polled changes and resolution advance through their owners to round two (TAS
     assert.deepEqual(first.response?.resolutions, [disposition === 'CHANGES_MADE'
       ? { findingId: 'F1', kind: 'fixed', evidence: 'Provider fix evidence' }
       : { findingId: 'F1', kind: 'disputed', rationale: 'pushed_back: Provider fix evidence' }]);
-    assert.deepEqual(store.events.map(event => [event.from, event.to]), [['review', 'active'], ['active', 'review'], ['review', 'integration']]);
+    assert.deepEqual(store.events.map(event => [event.from, event.to]), [['review', 'active'], ['active', 'review']]);
   }
 });
 
@@ -528,14 +531,17 @@ it('provider polling preserves the judged revision and submission time after HEA
   await runReviewLoop({ slug: String(MISSION), isContinue: true, actionLimit: 40 }, fake.ports);
   assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
   const review = store.mission().review!;
-  const decision = currentReviewRound(review).decision;
+  const round = currentReviewRound(review);
+  const decision = round.decision;
+  assert.equal(decision?.kind, 'approved');
   assert.equal(decision?.revision, 'rev-1');
   assert.equal(decision?.decidedAt, decidedAt);
   assert.equal(decision?.comment, 'Reviewed A');
   assert.equal(assessApprovalCoverage(review, { landedRevision: changeRevision('unreviewed-B'), sameChange: false })?.kind, 'stale');
-  await recorder.recordApproval(fake.current()!);
-  assert.deepEqual(currentReviewRound(store.mission().review!).decision, decision, 'replay preserves the original provider judgment');
-  assert.equal(store.events.length, 1);
+  assert.equal(await recorder.recordApproval(fake.current()!), 'recorded');
+  assert.deepEqual(currentReviewRound(store.mission().review!), round, 'replay preserves the original provider judgment and attribution');
+  assert.equal(store.mission().status, 'review');
+  assert.deepEqual(store.events, [], 'recording and replaying the verdict leave the lane unchanged');
 });
 
 it('ignores a recovered round-22 publication submitted after repair opens round 26 (TASK-2855)', async () => {
@@ -769,8 +775,8 @@ for (const lane of ['active', 'review'] as const) {
           persist: async state => { assertReviewStatePersisted(await writeReviewState(String(MISSION), state,
             fake.ports.worktree, { missionStore: store }), { slug: String(MISSION) }); },
           ...recorder,
-          openRound: async state => (await openReviewRound(String(MISSION), state, { worktree: fake.ports.worktree,
-            missionStore: store, lifecycleService: lifecycle, log: () => {}, error: assert.fail })).ok,
+          openRound: async state => (await persistReviewingRound(String(MISSION), state, { worktree: fake.ports.worktree,
+            missionStore: store, log: () => {}, error: assert.fail })).ok,
         },
         reviewPreparation: { reviewPreparation: async implementerName => {
           effects.push('preparation');
@@ -811,7 +817,11 @@ for (const lane of ['active', 'review'] as const) {
       await runReviewLoop({ slug: String(MISSION), isContinue: true }, fake.ports);
       assert.deepEqual(effects, ['preparation', 'rebase', 'gate', 'reviewer']);
       assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
-      assert.equal(store.mission().status, 'integration');
+      assert.equal(store.mission().status, 'review');
+      const decision = currentReviewRound(store.mission().review!).decision;
+      assert.equal(decision?.kind, 'approved');
+      assert.equal(decision?.revision, 'rev-2');
+      assert.ok(fake.mirrors.includes('approved'), 'the policy starts the human turn');
       assert.equal(store.mission().review!.rounds.length, 2);
       assert.deepEqual(store.mission().review!.rounds[0], resolved);
       assert.equal(store.events.filter(event => event.to === 'active').length, 1, 'no repeated request-changes lane event');

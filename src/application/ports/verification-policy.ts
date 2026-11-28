@@ -81,7 +81,7 @@ export interface ReviewStartDecision {
 }
 
 /** Who stood behind a recorded verdict. `reviewer` is the agent reviewer: a changes-requested decision with no operator source. */
-export type ReviewVerdictSource = 'reviewer' | 'classifier' | 'operator' | 'provider' | 'local' | 'mechanical-restoration';
+export type ReviewVerdictSource = 'reviewer' | 'classifier' | 'operator' | 'provider' | 'local';
 
 /** What one implementer response that disputed findings led to; null when the review answered none. */
 export interface ReviewRebuttalOutcome {
@@ -140,6 +140,16 @@ export interface HumanReviewWithdrawal {
 export type HumanReviewWithdrawalInput = Pick<HumanReviewWithdrawal,
   'missionId' | 'repositoryId' | 'changeIdentity' | 'round' | 'reason'>;
 
+export interface HumanReviewPass {
+  readonly missionId: MissionId;
+  readonly repositoryId: RepositoryId;
+  readonly round: number;
+  readonly revision: string;
+  readonly comment: string | null;
+}
+
+export const HUMAN_REVIEW_PASS_EVENT = 'verification.human-review-pass';
+
 export type ReviewStartOutcomeInput = Omit<ReviewStartOutcome, 'schemaVersion' | 'idempotencyKey' | 'recordedAt'>;
 
 /** The stored facts an outcome is settled from. */
@@ -197,6 +207,7 @@ export interface ReviewStartPolicyPorts {
     /** Exact round/change cancellation fence used by human-verdict consumers. */
     isHumanReviewWithdrawn?(_input: Pick<HumanReviewWithdrawalInput,
       'missionId' | 'repositoryId' | 'changeIdentity' | 'round'>): Promise<boolean>;
+    recordHumanReviewPass?(_input: HumanReviewPass): Promise<void>;
   };
   /** The stored review rounds and run records an outcome is settled from; unreadable is a throw, never empty. */
   readonly readOutcomeFacts: (_missionId: MissionId) => Promise<ReviewOutcomeFacts>;
@@ -239,7 +250,8 @@ export interface PolicyActionPort {
     readonly failure: ReviewStartFailure | null;
   }>;
   /** Run the integration tests through the integrate workflow's own claim, rebase and gate owners. */
-  runTests(_stillSelected: (_revision: string) => Promise<boolean>): Promise<PolicyTestsOutcome>;
+  runTests(_stillSelected: (_revision: string) => Promise<boolean>,
+    _deferRepair?: (_revision: string) => Promise<boolean>): Promise<PolicyTestsOutcome>;
   /** Rule-(a) tests run on the prepared revision. A red run waits for the agent verdict before choosing its one repair owner. */
   runConcurrentTests?(_beforeGateRepair: () => Promise<void>, _sameRevision: (_revision: string) => Promise<boolean>,
     _jointRepair: (_revision: string) => Promise<boolean>, _preparedRevision: string): Promise<PolicyTestsOutcome>;

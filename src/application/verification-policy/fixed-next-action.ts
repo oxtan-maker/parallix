@@ -1,6 +1,5 @@
 import type { Mission, MissionStatus } from '../../domain/mission.js';
 import { effectiveRepairObligations, isRetainedGateRepair, retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
-import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
 import { currentReviewRound, reviewStatus } from '../../domain/review.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 
@@ -13,8 +12,6 @@ export interface FixedVerificationNextActionFacts {
   readonly humanIntervention: boolean;
   readonly ownedAction: boolean;
   readonly humanOnlyReason: string | null;
-  /** An interrupted approval-retention repair waits for a recorded run before it can be certified. */
-  readonly approvalRetentionPending?: boolean;
   /** Exact-current evidence supplied by integrate; absent readers preserve unknown. */
   readonly agentReviewCurrent?: boolean | null;
   /** Exact-current complete integration-test evidence supplied by integrate. */
@@ -86,7 +83,6 @@ export function fixedVerificationFacts(input: FixedVerificationNextActionInput):
     humanIntervention: review ? reviewStatus(review) === 'human-intervention' : false,
     ownedAction: input.ownedAction ?? false,
     humanOnlyReason: input.humanOnlyReason ?? humanOnlyRepairReason(input.mission),
-    approvalRetentionPending: pendingIntegrationApproval(input.mission) !== null,
     agentReviewCurrent: input.agentReviewCurrent ?? null,
     testsCurrent: input.testsCurrent ?? null,
     testsConfigured: input.testsConfigured ?? null,
@@ -114,11 +110,6 @@ function integrationNextAction(facts: FixedVerificationNextActionFacts): FixedVe
 
 /** What an approved candidate in the active or review lane owes before a human lands it; null leaves it with agent review. */
 function approvedCandidateAction(facts: FixedVerificationNextActionFacts): FixedVerificationNextAction | null {
-  if (facts.approvalRetentionPending === true && facts.testsConfigured === true && facts.testsCurrent === false) {
-    // Retention certifies from the recorded run and integration never starts one, so the tests action
-    // owns it. The original approval is what retention assesses, so agent-review currency is not asked.
-    return { kind: 'tests', reason: 'tests-not-current' };
-  }
   if ((facts.status === 'active' || facts.status === 'review') && facts.reviewPhase === 'approved'
     && facts.agentReviewCurrent === true && facts.testsCurrent === true) {
     return { kind: 'human-review', reason: 'integrate-shortcut-eligible' };

@@ -13,9 +13,8 @@ import { gateFailureReasonFromProcess } from '../../../domain/failure-classifica
 //     be named.
 //  3. `revision-changed` — the repair worked but changed what the reviewer
 //     approved. Parallix dismisses the standing approval as its own `parallix`
-//     login, and the caller re-reviews the repaired revision; an approval stops
-//     the mission in the integration lane for the human. A staleness already
-//     reported before integration (TASK-2555) is named rather than rediscovered.
+//     login and returns the repaired revision to the caller for fresh review.
+//     A staleness already reported before integration (TASK-2555) is named.
 //
 // The dependency direction matches `integrate-gates.ts`: `integrate.ts` imports
 // from here, never the other way round.
@@ -57,8 +56,10 @@ export const INTEGRATION_GATE_REBOUND_ATTEMPTS_PER_INVOCATION = 2;
 export const INTEGRATION_GATE_REBOUND_EVENT = 'integration.gate-rebound';
 
 export type IntegrationGateRoute =
-  | { route: 'fixed' | 'retained' | 'blocked'; rebounds: number }
-  | { route: 'revision-changed'; rebounds: number; approvedRevision: string; repairedRevision: string; invalidation: ApprovalInvalidation }
+  | { route: 'fixed'; rebounds: number }
+  | { route: 'revision-changed'; rebounds: number; approvedRevision: string; repairedRevision: string;
+      cause: { kind: 'integration-gate-failure'; gate: string | null; command: string | null; log: string | null };
+      invalidation: ApprovalInvalidation }
   | { route: 'human-only'; rebounds: number; diagnostic: string }
   | { route: 'exhausted'; rebounds: number; diagnostic: string }
   | { route: 'limit-reached'; rebounds: number }
@@ -178,10 +179,7 @@ async function routeFixedIntegrationGateRebound({
   log(fmt.status('PASS', `Integration gate ${failedGate.key} repaired by ${outcome.implementer} and re-ran green (${rebounds}/${INTEGRATION_GATE_REBOUND_ATTEMPTS_PER_INVOCATION} integration-gate repairs allowed per integrate).`));
   const repairedTree = captureFinalTreeFn(opts.missionWorktree);
   const repairedRevision = committedRevision(repairedTree);
-  const retention = await opts.assessRepairFn?.();
-  if (retention === 'retained') { return { route: 'retained', rebounds }; }
-  if (retention === 'blocked') { return { route: 'blocked', rebounds }; }
-  if (retention !== 'changed' && preRepairRevision !== null && repairedRevision !== null && preRepairRevision === repairedRevision) {
+  if (preRepairRevision !== null && repairedRevision !== null && preRepairRevision === repairedRevision) {
     log(fmt.status('INFO', `The repair left the mission at ${preRepairRevision}, unchanged since the review approved it; the existing approval still covers what would land.`));
     return { route: 'fixed', rebounds };
   }
@@ -208,26 +206,13 @@ async function routeFixedIntegrationGateRebound({
   for (const problem of invalidation.errors) {
     error(fmt.status('WARN', `Provider approval was not updated: ${problem}. The old local decision remains invalid; the fresh review excludes it.`));
   }
-  reportFreshReviewRoute(opts, invalidation, repairedLabel, log, error);
-  return { route: 'revision-changed', rebounds, approvedRevision: approvedLabel, repairedRevision: repairedLabel, invalidation };
+  return { route: 'revision-changed', rebounds, approvedRevision: approvedLabel, repairedRevision: repairedLabel,
+    cause: { kind: 'integration-gate-failure', gate: failedGate.key, command: failedGate.command,
+      log: [failedGate.stdout, failedGate.stderr].filter(Boolean).join('\n').slice(-4000) || null }, invalidation };
 }
 
 function committedRevision(tree: ReturnType<typeof captureFinalIntegrationTree>): string | null {
   return tree.ok ? (tree.commit ?? null) : null;
-}
-
-function reportFreshReviewRoute(opts: IntegrationGateRouteOptions, invalidation: ApprovalInvalidation, repairedLabel: string, log: (_msg: string) => void, error: (_msg: string) => void): void {
-  if (!(opts.reReviewFollows && invalidation.ok)) {
-    error(fmt.status('INFO', `${opts.slug} must go back through review: run px review ${opts.slug} to review the repaired revision ${repairedLabel}; an approval returns it to the integration lane.`));
-  }
-  // TASK-2550: the consumer (the integration gate step) now resumes the
-  // review of the repaired revision automatically; the route no longer tells
-  // the operator to re-run px review by hand. It reports the fact, and the
-  // gate step reports the action it takes (or the fallback when no reviewer
-  // can be named).
-  if (opts.reReviewFollows && invalidation.ok) {
-    log(fmt.status('INFO', `The repair is recoverable: the workflow resumes review of the repaired revision ${repairedLabel} automatically (automatic revbounce).`));
-  }
 }
 
 // ── Route ────────────────────────────────────────────────────────────────────
@@ -258,14 +243,11 @@ export interface IntegrationGateRouteOptions {
   approval?: IntegrationApproval | null;
   /** Staleness already reported for this approval before integration (TASK-2555), named in the refusal. */
   reportedStaleness?: string | null;
-  /** The caller re-reviews a changed revision itself, so no manual instruction is printed. */
-  reReviewFollows?: boolean;
   realAgent?: string | null;
   realAgentModel?: string | null;
   startAgentFn: ReboundContext['startAgent'];
   transitionTaskFn: (_slug: string) => Promise<unknown> | unknown;
   /** Authoritative lifecycle transition followed by an optional Backlog mirror. */
-  assessRepairFn?: () => Promise<'retained' | 'changed' | 'blocked' | 'not-pending'>;
   reactivateMissionFn?: (_slug: string) => Promise<unknown> | unknown;
   applyAgentFallbackFn?: ReboundContext['applyAgentFallback'];
   // TASK-2625: when the verify rerun goes green against the fixed tree, record
@@ -442,9 +424,10 @@ async function recordRepairValidation(opts: IntegrationGateRouteOptions, sha: st
 
 async function withdrawChangedExhaustedRepair(opts: IntegrationGateRouteOptions, failedGate: GateRunOutcome,
   approvedRevision: string | null, captureFinalTreeFn: typeof captureFinalIntegrationTree, invalidateApprovalFn: typeof invalidateApprovedPrReview): Promise<void> {
-  if (await opts.assessRepairFn?.() !== 'changed') { return; }
+  const repairedRevision = committedRevision(captureFinalTreeFn(opts.missionWorktree));
+  if (repairedRevision === null || repairedRevision === approvedRevision) { return; }
   await invalidateApprovalFn({ slug: opts.slug, branch: opts.branch ?? `mission/${opts.slug}`, approval: opts.approval,
     approvedRevision: approvedRevision ?? undefined,
-    summary: staleApprovalSummary(opts.slug, approvedRevision ?? 'unknown', committedRevision(captureFinalTreeFn(opts.missionWorktree)) ?? 'unknown', failedGate.key),
+    summary: staleApprovalSummary(opts.slug, approvedRevision ?? 'unknown', repairedRevision, failedGate.key),
     executionContext: opts.executionContext, missionStore: opts.missionStore });
 }

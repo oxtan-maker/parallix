@@ -2,6 +2,7 @@ import type { IdempotentOperationalHistoryRepository, OperationalHistoryEntry } 
 import type { MissionId } from '../../domain/mission.js';
 import type { HumanReviewWithdrawalInput, ReviewEntryPin, ReviewEntryPinInput, ReviewStartDecision,
   ReviewStartDecisionInput, ReviewStartOutcome, ReviewStartOutcomeInput } from '../ports/verification-policy.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../ports/verification-policy.js';
 import { INTEGRATION_VALIDATION_EVENT_TYPE, INTEGRATION_VALIDATION_FAILED_EVENT_TYPE } from '../integrate/validation-marker.js';
 import { HUMAN_REVIEW_WITHDRAWAL_EVENT, REVIEW_ENTRY_PIN_EVENT, REVIEW_START_DECISION_EVENT, humanReviewWithdrawal, reviewEntryPin,
   reviewStartDecision } from '../verification-policy/review-start-decision.js';
@@ -144,6 +145,13 @@ export class OperationalHistoryService {
       eventData: JSON.stringify(withdrawal),
       createdAt: withdrawal.recordedAt,
     }, withdrawal.idempotencyKey);
+  }
+
+  async recordHumanReviewPass(input: HumanReviewPass): Promise<void> {
+    const key = [HUMAN_REVIEW_PASS_EVENT, input.repositoryId, input.missionId, input.round, input.revision]
+      .map(encodeURIComponent).join(':');
+    await this.repository.appendIdempotent({ eventType: HUMAN_REVIEW_PASS_EVENT,
+      eventData: JSON.stringify({ ...input, idempotencyKey: key }), createdAt: new Date().toISOString() }, key);
   }
 
   /** Refuse a later human verdict only for the exact request that was cancelled. */

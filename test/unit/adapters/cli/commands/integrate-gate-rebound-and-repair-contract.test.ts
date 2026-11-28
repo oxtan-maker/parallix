@@ -1,10 +1,9 @@
-import { pendingIntegrationApproval } from '../../../../../src/domain/integration-repair-policy.js';
 import { stubMissionServices } from '../../../../helpers/stub-mission-services.js';
 import { rebaseWorkflowFixture } from '../../../../helpers/rebase-workflow-fixture.js';
 import { draftMissionServicesFixture } from '../../../../helpers/draft-mission-services.js';
 import type { IntegrateWorkflowPorts, IntegrationAgentFallbackOptions, IntegrationGateFailureRequest, IntegrationGateRoute } from '../../../../../src/application/ports/integrate-workflow.js';
 import { phaseGateResult } from '../../../../helpers/phase-gate-result.js';
-import { noFactIntegrationRepairClassifier, fixtureMission, pendingReview, approvedReview, requestedChangesReview, inMemoryTransitionStore } from '../../../../fixtures/mission-builders.js';
+import { fixtureMission, pendingReview, approvedReview, requestedChangesReview, inMemoryTransitionStore } from '../../../../fixtures/mission-builders.js';
 import { missionVersion, type MissionVersion } from '../../../../../src/application/domain-ports.js';
 import { integrationServices } from '../../../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../../../fixtures/integration-context.js';
@@ -139,7 +138,7 @@ describe("rebound active mission context", () => {
     });
   });
 
-  test('PX-0063: rebound fallback records its active implementer without replaying retained approval', async () => {
+  test('PX-0063: unchanged rebound records its fallback implementer and returns the current approval to integration', async () => {
     const approved = approvedReview(slug);
     const round = { ...approved.rounds[0], number: 7, implementer: agentFamily('custom'), reviewer: agentFamily('codex') };
     const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'integration', assignee: agentFamily('custom'),
@@ -158,7 +157,7 @@ describe("rebound active mission context", () => {
       landing: { createAbort: () => new Error('abort') },
       verification: { formatVerificationCommand: () => 'npm test' },
     }));
-    await assert.rejects(runRequiredLocalGates({
+    await runRequiredLocalGates({
       slug, context: integrationContext({ baseWorktree: '/base', taskAssignee: 'claude', branch: `mission/${slug}`, approval: { ok: true }, configuredReviewer: null, task: taskResolution, reviewState: staleSnapshot }),
       missionLoad: await store.load(), missionServices: integrationServices({ store, lifecycle }),
       realAgent: null, realAgentModel: null,
@@ -176,11 +175,10 @@ describe("rebound active mission context", () => {
           return { route: 'fixed', rebounds: 1 };
         },
       },
-    }), /abort/);
+    });
     const mission = store.mission(), repaired = currentReviewRound(mission.review!);
-    assert.equal(mission.status, 'active'); assert.equal(mission.assignee, 'claude'); assert.equal(repaired.implementer, 'claude');
+    assert.equal(mission.status, 'integration'); assert.equal(mission.assignee, 'claude'); assert.equal(repaired.implementer, 'claude');
     assert.equal(repaired.phase, 'approved'); assert.equal(repaired.decision?.kind, 'approved');
-    assert.equal(repaired.integrationRepairAssessment?.outcome, 'pending');
   });
 
   test('TASK-2651: unavailable live aggregate keeps the fallback snapshot', async () => {
@@ -730,88 +728,6 @@ describe("integration repair", () => {
     } finally { setLogger(previous); }
   });
 
-  test('integration repair retains a no-fact classifier approval until patch change, survives review pingpong, and requests integration restart (TASK-2754)', async () => {
-    const fixture = memoryMission();
-    const prior = fixture.mission().review!.rounds.at(-1)!.decision!;
-    Object.assign(prior, { classifier: noFactIntegrationRepairClassifier(startedAt) });
-    Object.assign(currentReviewRound(fixture.mission().review!).subject, { baseline: changeRevision('base') });
-    let providerRetracted = false;
-    let gateRuns = 0;
-    let repaired = false;
-    const failedGate = { key: 'integration', command: 'gate', exitCode: 1, stdout: '', stderr: 'regression' };
-    const ports = {
-      git: { git: () => ({ status: 0, stdout: 'base', stderr: '' }) },
-      gates: {
-        approvalEvidence: () => ({ reconcileHumanFeedback: async () => true, samePatch: async () => false, validation: async () => null, now: () => new Date().toISOString() }),
-        resolveIntegrationVerificationWorktree: () => '/fixture',
-        captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/fixture', commit: repaired ? 'repair' : 'approved', tree: repaired ? 'repair' : 'approved' }),
-        loadPhaseGates: () => [{ key: 'integration', command: 'gate', order: 1 }],
-        loadRequirePreIntegration: () => true,
-        runPhaseGates: async () => { gateRuns++; return phaseGateResult(repaired ? { ok: true, gates: [{ key: failedGate.key, command: failedGate.command, order: 1 }], executed: 1, outcomes: [{ ...failedGate, exitCode: 0, stdout: '', stderr: '' }] } : { ok: false, failedGate, error: 'red' }); },
-      },
-      landing: { createAbort: () => Object.assign(new Error('aborted'), { name: 'IntegrationAbort' }) },
-      verification: { formatVerificationCommand: () => 'gate' },
-    };
-    const step = createIntegrationGateStep(stubIntegrateWorkflowPorts(ports));
-    const previous = setLogger({ log: () => {} });
-    try {
-      await assert.rejects(step.runRequiredLocalGates({
-        slug, context: integrationContext({ taskAssignee: implementer, baseWorktree: '/fixture', area: 'all', branch: `mission/${slug}`, baseBranch: 'main' }),
-        missionLoad: await fixture.store.load(), missionServices: integrationServices(fixture),
-        realAgent: null, realAgentModel: null,
-        seams: {
-          applyAgentFallbackFn: async () => implementer,
-          transitionTaskFn: async () => true,
-          startAgentFn: async () => {
-            const review = fixture.mission().review!;
-            assert.equal(fixture.mission().status, 'active');
-            assert.equal(reviewStatus(review), 'approved');
-            const decision = review.rounds[0].decision; assert.ok(decision?.kind === 'approved');
-            assert.equal(decision.revocation, undefined);
-            assert.equal(providerRetracted, false, 'provider approval is retained until patch change is established');
-            repaired = true;
-            return { agent: implementer, result: { status: 0 } };
-          },
-          routeIntegrationGateFailureFn: async options => routeIntegrationGateFailure({
-            ...options,
-            captureFinalTreeFn: ports.gates.captureFinalIntegrationTree,
-            runPhaseGatesFn: ports.gates.runPhaseGates,
-            invalidateApprovalFn: async () => { providerRetracted = true; return { ok: true as const, dismissed: ['custom'], errors: [] }; },
-            reboundFn: (async (reason, context) => {
-              assert.ok(context.transitionToImplementer); assert.equal(context.returnStage, 'integration-gates');
-              await context.transitionToImplementer(slug, context.returnStage);
-              await context.startAgent('execute', { prompt: 'Repair integration gate', worktree: '/fixture' });
-              assert.equal((await context.verify(1)).ok, true);
-              return { outcome: 'fixed' as const, implementer, attempts: 1, diagnostic: '', classification: { failureClass: 'GateFailure', dispatchAction: 'AutoRepair', isRelaunchable: true, label: 'gate' } };
-            }),
-          }),
-          reReviewFn: async () => {
-            let review = fixture.mission().review!;
-            const round = currentReviewRound(review);
-            const rounds: [typeof round, ...typeof round[]] = [...review.rounds];
-            rounds[rounds.length - 1] = { ...round, subject: { ...round.subject, revision: changeRevision('repair') } };
-            review = { ...review, rounds };
-            await transition(fixture, { type: 'submit-for-review', gatesPassed: true, review, reviewerEligibility: eligibility });
-            review = applyReviewerCommand(review, { type: 'request-changes', decidedAt: new Date().toISOString(), comment: null,
-              findings: [{ id: reviewFindingId('F1'), summary: 'one more repair', location: null }] });
-            await transition(fixture, { type: 'request-changes', review });
-            review = applyImplementerCommand(review, { type: 'submit-resolution', respondedAt: new Date().toISOString(),
-              resultingRevision: changeRevision('repair-2'), resolutions: [{ findingId: reviewFindingId('F1'), kind: 'fixed', evidence: 'fixed' }] });
-            review = beginNextReviewRound(review, reviewer, implementer, new Date().toISOString(), eligibility);
-            await transition(fixture, { type: 'submit-for-review', gatesPassed: true, review, reviewerEligibility: eligibility });
-            review = applyReviewerCommand(review, { type: 'approve', decidedAt: new Date().toISOString(), comment: null, source: { kind: 'local' } });
-            await transition(fixture, { type: 'approve', review });
-            return true;
-          },
-        },
-      }), error => (error as Error).name === 'IntegrationStopsForHuman');
-      assert.equal(fixture.mission().status, 'integration');
-      assert.ok(gateRuns > 0, 'a no-fact clear still executes mandatory gates and refuses on failure');
-      assert.equal(fixture.mission().review!.rounds.length, 3);
-      assert.equal(currentReviewRound(fixture.mission().review!).subject.revision, 'repair-2');
-      assert.deepEqual(fixture.history.map(event => event.trigger), ['rebound-to-active', 'submit-for-review', 'request-changes', 'submit-for-review', 'approve']);
-    } finally { setLogger(previous); }
-  });
   test('inferred operator entry clears escalation and permits an attempt even when its old round limit was exhausted (TASK-2810)', async () => {
     const fixture = memoryMission('review');
     const approved = fixture.mission().review!;
@@ -879,7 +795,7 @@ describe("integration repair", () => {
     assert.equal(fixture.mission().review!.rounds[0].subject.revision, 'approved-commit');
     assert.ok(recorder.transitions.includes('review'));
   });
-  test('integration excludes a legacy approval from an earlier round but retains its holder for retraction', () => {
+  test('integration excludes a legacy approval from an earlier round but keeps its holder identity for retraction', () => {
     const decision = getLatestReviewDecision(`mission/${slug}`, {
       token: 'fake', reviewerUser: 'claude', sinceIso: '2026-01-01T00:03:00Z',
       apiCall: forgejoApiFixture((_method: string, url: string) => ({ ok: true as const, data: url.includes('/reviews')
@@ -922,7 +838,6 @@ describe("integration repair", () => {
           },
         }), { name: 'IntegrationAbort' });
         assert.equal(integrationRepairNeedsReview(fixture.mission()), route === 'revision-changed');
-        assert.equal(Boolean(pendingIntegrationApproval(fixture.mission())), route === 'limit-reached');
         assert.equal(reviewed, route === 'revision-changed', 'failed provider retraction does not prevent the fresh review');
       } finally { setLogger(previous); }
     });

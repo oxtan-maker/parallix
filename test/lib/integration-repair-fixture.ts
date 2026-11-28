@@ -21,7 +21,7 @@ import * as path from 'node:path';
 
 import { agentFamily } from '../../src/domain/agents.js';
 import { reviewJoinPolicyArtifact, agentRepairPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
-import { missionId, missionLabels, type Mission } from '../../src/domain/mission.js';
+import { isDbOwnedPxIdentity, missionId, missionLabels, type Mission } from '../../src/domain/mission.js';
 import { repositoryId } from '../../src/domain/repository.js';
 import {
   applyReviewerCommand,
@@ -160,8 +160,10 @@ export async function openRepairFixture(options: {
   agentConfig.steps.review.eligible = ['codex', 'custom'];
   fs.writeFileSync(path.join(repo, 'config', 'agents.json'), JSON.stringify(agentConfig, null, 2));
   fs.writeFileSync(path.join(repo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
-  fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
-    `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ready-for-integration\nassignee: [custom]\nlabels: []\n---\n`);
+  if (!isDbOwnedPxIdentity(slug)) {
+    fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
+      `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ready-for-integration\nassignee: [custom]\nlabels: []\n---\n`);
+  }
   seedGit(repo, [
     ['init', '-b', 'main'],
     ['config', 'user.name', 'Fixture'],

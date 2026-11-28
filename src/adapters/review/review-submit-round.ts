@@ -14,7 +14,7 @@ import type { MissionStore } from '../../application/domain-ports.js';
 import type { MissionLifecycleService } from '../../application/mission-lifecycle-service.js';
 import { mirrorReviewOutcome } from '../../application/review-task-mirroring.js';
 import type { ReviewTaskMirror } from '../../application/ports/review-task-mirror.js';
-import { reviewFindingsFromMessage, recordRequestedChanges, recordApproval } from './review-round.js';
+import { reviewFindingsFromMessage, recordRequestedChanges, recordApproval, type ApprovalPromotion } from './review-round.js';
 import { approvalLegalDiagnostic } from './review-approval-legality.js';
 import { createEvent } from './review-events.js';
 import { reviewerResultAttribution } from './reviewer-result-attribution.js';
@@ -27,6 +27,7 @@ import { postWorkflowReview } from './review-artifacts.js';
 import { runPhaseGates } from '../config/repository-gates.js';
 import { repairStaleActiveTaskAfterReview } from './review-intervention-commands.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
+import { DEFAULT_FORGEJO_USER, resolveAuthorizedApproverUser } from '../forgejo/forgejo-auth.js';
 
 type SubmitReviewOptions = {
   executionContext: LiveMissionExecutionContext;
@@ -58,6 +59,8 @@ type SubmitReviewOptions = {
   lifecycleService?: Pick<MissionLifecycleService, 'transition'> | null;
   recordRequestedChangesFn?: typeof recordRequestedChanges;
   recordApprovalFn?: typeof recordApproval;
+  approvalPromotion?: ApprovalPromotion;
+  recordHumanPass?: (_revision: string, _comment: string) => Promise<void>;
 };
 
 /** Repository-configured pre-review gates block an approve (TASK-2457). Returns true when the outcome must stop. */
@@ -119,12 +122,18 @@ async function recordApprovalDecision(slug: string, outcome: string, message: st
   // The reviewer's own verdict counts toward the round's required approvals; it is attributed, never operator-directed.
   const { identityUser: identity, reviewState } = await resolveReviewIdentity(slug, worktree, { readReviewStateFn: options.readReviewStateFn });
   const revision = options.reviewedRevision ?? options.revision ?? headRevision(worktree);
+  if (options.recordHumanPass) {
+    if (!revision) { throw new Error(`Cannot record human approval for ${slug} without a review revision.`); }
+    await options.recordHumanPass(revision, message);
+    return { stop: false, awaitingApprovals: 0 };
+  }
   await refreshSubmittedReviewerAvailability(slug, worktree, revision, reviewState, options);
   const decision = await recordApprovalFn(slug, {
     comment: message || null,
     decidedAt: new Date().toISOString(),
     revision,
     source: providerBacked ? { kind: 'provider', provider: 'forgejo' } : { kind: 'local' },
+    promotion: options.approvalPromotion ?? 'verdict',
     result: reviewerResultAttribution(identity || 'reviewer', null),
   }, { missionStore: options.missionStore, lifecycleService: options.lifecycleService });
   if (decision.outcome === 'failed') {
@@ -139,6 +148,7 @@ async function recordApprovalDecision(slug: string, outcome: string, message: st
 
 /** Mirror an already-recorded verdict through the existing task projection owner. */
 async function mirrorSubmittedReview(slug: string, outcome: string, providerBacked: boolean, worktree: string, options: SubmitReviewOptions, log: (_msg: string) => void): Promise<void> {
+  if (outcome === 'approve' && options.approvalPromotion !== 'command') { return; }
   const transitionTaskFn = options.transitionTaskFn || transitionTask;
   const task = providerBacked ? (options.resolveTaskFileFn || resolveTaskFile)(slug, worktree) : null;
   const status = task?.ok ? (options.getTaskStatusFn || getTaskStatus)(task.taskFile!) : null;
@@ -183,11 +193,13 @@ export async function submitReviewRound(
   }
 
   const worktree = options.executionContext.missionWorktree;
+  if (outcome === 'approve' && options.recordHumanPass && !options.revision) {
+    options = { ...options, revision: headRevision(worktree) };
+  }
   const providerEnabled = isReviewProviderEnabledFn(worktree);
 
-  // Repository-configured pre-review gates (TASK-2457). The approve is the
-  // review -> integration transition; a configured gate that exits non-zero
-  // blocks it and leaves the mission in review. Runs from the review checkout
+  // Repository-configured pre-review gates (TASK-2457). A gate that exits
+  // non-zero blocks the approval. Runs from the review checkout
   // with the mission slug, checkout path, and exact phase in its environment.
   if (outcome === 'approve' && await runPreReviewApproveGates(slug, worktree, log, error)) {
     exit(1);
@@ -203,14 +215,9 @@ export async function submitReviewRound(
     return;
   }
 
-  // An approve is the integration gate itself. It is recorded on the aggregate
-  // in exactly one of the two paths below — for provider=none, immediately
-  // (there is no external POST to fail); for provider-backed, only after the
-  // POST succeeds — so a failed provider POST never leaves an approval behind
-  // that `px integrate` would merge with no approval on the pull request. A
-  // round that cannot legally reach `approved` (for example still in `fixing`
-  // after a request-changes) fails loudly in that branch instead of printing
-  // `[PASS]` after a swallowed transition.
+  // Provider-backed approval is recorded only after a successful publication.
+  // The approval is evidence for POMDP unless the integration owner already
+  // authorized the lane transition.
 
   // For provider=none (standalone), skip provider posting and only update review-state
   if (!providerEnabled) {
@@ -227,6 +234,7 @@ async function submitLocalReview(slug: string, outcome: string, message: string,
   // immediately — before the flat review-state write — mirroring the
   // provider-backed post-success recording.
   if (outcome === 'approve') {
+    if (options.recordHumanPass && await checkProviderApproveLegality(slug, options, error)) { exit(1); return; }
     const decision = await recordApprovalDecision(slug, outcome, message, options, log, error);
     if (decision.stop) { exit(1); return; }
     if (decision.awaitingApprovals > 0) {
@@ -247,19 +255,21 @@ function providerReviewBindings(options: SubmitReviewOptions) {
   return { transitionTaskFn, readReviewStateFn, resolveReviewUserFn, resolveTaskFileFn, getTaskStatusFn };
 }
 
-async function submitProviderReview(slug: string, outcome: string, message: string, worktree: string, options: SubmitReviewOptions, log: (_msg: string) => void, error: (_msg: string) => void, exit: (_code: number) => void): Promise<void> {
+async function providerSubmissionIdentity(slug: string, worktree: string, options: SubmitReviewOptions) {
   const { readReviewStateFn, resolveReviewUserFn } = providerReviewBindings(options);
-  // For provider-backed reviews, post through the adapter. Review-state is the normal source.
-  let reviewIdentity = (await resolveReviewIdentity(slug, worktree, {
-    readReviewStateFn,
-  })).identityUser;
+  const identity = options.recordHumanPass
+    ? resolveAuthorizedApproverUser(null, options.configuration) ?? DEFAULT_FORGEJO_USER
+    : (await resolveReviewIdentity(slug, worktree, { readReviewStateFn })).identityUser;
+  return identity ? resolveReviewUserFn(identity, options.configuration) : null;
+}
 
+async function submitProviderReview(slug: string, outcome: string, message: string, worktree: string, options: SubmitReviewOptions, log: (_msg: string) => void, error: (_msg: string) => void, exit: (_code: number) => void): Promise<void> {
+  const reviewIdentity = await providerSubmissionIdentity(slug, worktree, options);
   if (!reviewIdentity) {
     error(fmt.status('FAIL', `Cannot determine review identity for ${slug}. Start the review with px review ${slug}, or set FORGEJO_USER.`));
     exit(1);
     return;
   }
-  reviewIdentity = resolveReviewUserFn(reviewIdentity, options.configuration);
   // An approve is the integration gate itself: check legality *before* the
   // external POST so an illegal approve (for example still in `fixing` after a
   // request-changes) fails loudly without ever posting, and record the
@@ -306,7 +316,7 @@ async function submitProviderReview(slug: string, outcome: string, message: stri
     }
   }
 
-  if (result.skipped && result.reason === 'self-author') {
+  if (result.skipped && result.reason === 'self-author' && !options.recordHumanPass) {
     const { resolveTaskFileFn, getTaskStatusFn, transitionTaskFn } = providerReviewBindings(options);
     await repairStaleActiveTaskAfterReview(slug, {
       executionContext: options.executionContext, resolveTaskFileFn, getTaskStatusFn, transitionTaskFn, log, error,

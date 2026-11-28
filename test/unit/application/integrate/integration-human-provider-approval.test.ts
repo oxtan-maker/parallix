@@ -456,7 +456,7 @@ test('provider-disabled dry-run reports shortcut validation instead of claiming 
     approval: { ok: true, reviewState: 'APPROVED', source: 'mission-store', providerDisabled: true },
   }), { toVirtual: value => value, toActual: value => value });
   assert.equal(result.ok, true);
-  assert.match(result.message, /verify.*agent approval.*integration-test action/i);
+  assert.match(result.message, /checks.*agent approval.*passing integration tests/i);
   assert.doesNotMatch(result.message, /recovery would move the Mission to integration/);
 });
 

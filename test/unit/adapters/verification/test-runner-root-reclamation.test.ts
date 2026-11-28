@@ -217,6 +217,13 @@ test('legacy coverage scratch is reclaimed only with trusted ownership and confi
     const lines: string[] = [];
     reportUnresolvedTempRoots(report, line => lines.push(line));
     assert.deepEqual(lines.map(line => line.replace(/: .*/, '')), ['[temp-root-recovery] reclaimed 1 abandoned temporary root(s)', '[temp-root-recovery] kept 3 unresolved temporary root(s)']);
+    const overflow: string[] = [];
+    reportUnresolvedTempRoots({ reclaimed: [], unresolved: Array.from({ length: 3000 }, (_, index) => ({
+      root: `/tmp/unresolved-${index}`, reason: 'ownership is uncertain',
+    })) }, line => overflow.push(line));
+    assert.equal(overflow.length, 1);
+    assert.match(overflow[0], /kept 3000 unresolved temporary root\(s\).*2997 more$/);
+    assert.ok(overflow[0].length < 1000);
     const again = recoverRecordedTempRoots({ manifestDir: manifests, legacyCoverageBases: [base], ownerLiveness, nowMs });
     assert.deepEqual(again.reclaimed, [], 'repeated recovery is idempotent');
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }

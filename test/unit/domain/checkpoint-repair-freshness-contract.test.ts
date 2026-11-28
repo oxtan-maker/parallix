@@ -14,8 +14,6 @@ import { missionVersion, type MissionStore } from '../../../src/application/doma
 import { missionId, type Mission } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { reviewFindingId } from '../../../src/domain/review.js';
-import { integrationServices } from '../../helpers/stub-integration-services.js';
-import { verifyRestartedRepair } from '../../../src/application/integrate/repair-certification.js';
 
 describe('Checkpoint repair freshness', () => {
   // Rows remember the review round they were recorded in; repair rounds owe fresh rows.
@@ -709,80 +707,6 @@ describe('Exact repair success coverage', () => {
     await verification.certify();
     assert.deepEqual([scalarCalls, collectionCalls], [0, 1]);
     assert.equal(f.store.mission().checkpoints[1].repair?.exactSuccessCoverage?.command, 'npm test');
-  });
-
-  test('restart reruns one shared phase and atomically settles one or multiple gate checkpoints (TASK-2857)', async () => {
-    const worktree = '/isolated/restart-worktree';
-    const configured = [
-      { key: 'unit', command: 'npm test', order: 1 },
-      { key: 'integration-ci', command: 'npm run integration', order: 2 },
-    ];
-    for (const count of [1, 2]) {
-      const f = incidentFixture();
-      const gates = configured.slice(0, count);
-      await f.store.save({ ...f.store.mission(), declaredGates: gates.map(gate => gate.command) } as Mission);
-      for (const gate of gates) {
-        await f.repair.open({ slug: f.mission.id, incidentId: 'integration:failed-head', gateKey: gate.key,
-          command: gate.command, attempt: 1, worktree, failureRevision: 'failed-head', failureEvidenceId: `retained:${gate.key}` });
-      }
-      await f.record('CP-2');
-      if (count === 2) { await f.record('CP-3'); }
-      let reruns = 0;
-      const passed = await verifyRestartedRepair({ slug: f.mission.id, services: integrationServices({ store: f.store }),
-        worktree, revision: 'fixed-head', gates, head: () => 'fixed-head', run: async () => {
-          reruns++;
-          return { ok: true, phase: 'integration', gates, executed: gates.length, skipped: false, dryRun: false,
-            failedGate: null, failures: [], outcomes: gates.map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' })), error: null };
-        } });
-      assert.equal(passed, true);
-      assert.equal(reruns, 1);
-      assert.ok(f.store.mission().checkpoints.slice(1).every(cp => cp.repair?.verified
-        && cp.repair.exactSuccessCoverage?.command === cp.repair.command));
-    }
-  });
-
-  test('legacy gateKey-less restart certifies by command and occurrence without duplicating its checkpoint (TASK-2857)', async () => {
-    const f = incidentFixture();
-    const worktree = '/isolated/legacy-worktree';
-    await f.store.save({ ...f.store.mission(), declaredGates: ['npm test'] } as Mission);
-    await f.repair.open({ slug: f.mission.id, incidentId: 'legacy', command: 'npm test', attempt: 1,
-      worktree, failureRevision: 'failed-head', failureEvidenceId: 'retained:legacy' });
-    await f.record('CP-2');
-    const passed = await verifyRestartedRepair({ slug: f.mission.id, services: integrationServices({ store: f.store }),
-      worktree, revision: 'fixed-head', gates: [{ key: 'unit', command: 'npm test', order: 1 }],
-      head: () => 'fixed-head', run: async () => ({ ok: true }) });
-    assert.equal(passed, true);
-    assert.equal(f.store.mission().checkpoints.length, 2);
-    assert.equal(f.store.mission().checkpoints[1].repair?.gateKey, undefined);
-    assert.equal(f.store.mission().checkpoints[1].repair?.verified, true);
-  });
-
-  test('aggregate restart rejects removed gates, incomplete receipts and authority drift atomically (PX-0063)', async () => {
-    for (const fault of ['removed-gate', 'failed', 'partial', 'head', 'version'] as const) {
-      const f = incidentFixture(), worktree = '/isolated/restart-worktree';
-      const gates = [{ key: 'unit', command: 'npm test', order: 1 },
-        { key: 'integration-ci', command: 'npm run integration', order: 2 }];
-      await f.store.save({ ...f.store.mission(), declaredGates: gates.map(gate => gate.command) } as Mission);
-      for (const gate of gates) {
-        await f.repair.open({ slug: f.mission.id, incidentId: 'integration:failed-head', gateKey: gate.key,
-          command: gate.command, attempt: 1, worktree, failureRevision: 'failed-head', failureEvidenceId: `retained:${gate.key}` });
-      }
-      await f.record('CP-2'); await f.record('CP-3');
-      let head = 'fixed-head', reruns = 0;
-      const verify = () => verifyRestartedRepair({ slug: f.mission.id, services: integrationServices({ store: f.store }),
-        worktree, revision: 'fixed-head', gates: fault === 'removed-gate' ? gates.slice(0, 1) : gates, head: () => head,
-        run: async () => {
-          reruns++;
-          if (fault === 'head') { head = 'changed-head'; }
-          if (fault === 'version') { await f.store.save({ ...f.store.mission() } as Mission); }
-          const outcomes = fault === 'partial' ? gates.slice(0, 1) : gates;
-          return { ok: fault !== 'failed', phase: 'integration' as const, gates, executed: outcomes.length, skipped: false, dryRun: false,
-            failedGate: null, failures: [], outcomes: outcomes.map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' })), error: fault === 'failed' ? 'red' : null };
-        } });
-      if (fault === 'removed-gate') { await assert.rejects(verify(), /original authorized verifier/); assert.equal(reruns, 0); }
-      else { assert.equal(await verify(), false); assert.equal(reruns, 1); }
-      assert.deepEqual(f.store.mission().checkpoints.slice(1).map(cp => cp.repair?.verified), [false, false], fault);
-    }
   });
 
   test('reused success or an unrelated execution receipt cannot create occurrence coverage (TASK-2802)', async () => {

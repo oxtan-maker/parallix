@@ -21,8 +21,6 @@ import type { HumanReviewWithdrawalInput, ReviewStartDecision, ReviewStartDecisi
 import { attentionAction, attentionReason } from '../../../../src/application/projections/board.js';
 import { projectMissionCard, type MissionCard, type MissionOperationalFacts } from '../../../../src/application/projections/mission-board.js';
 import type { GateState } from '../../../../src/application/projections/gate-observation.js';
-import { missionVersion } from '../../../../src/application/domain-ports.js';
-import { assertRecoveredIntegrationHandoff } from '../../../../src/application/integrate/recovery.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { ApprovalCoverage } from '../../../../src/domain/approval-coverage.js';
 import type { CheckpointData } from '../../../../src/domain/checkpoint.js';
@@ -33,22 +31,17 @@ import { repositoryId } from '../../../../src/domain/repository.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { approvedReview, fixtureMission } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
-import { stubIntegrateWorkflowPorts } from '../../../helpers/stub-integrate-workflow-ports.js';
 import { syntheticPolicyArtifactV2 } from './policy-artifact.fixture.js';
 import { createPolicyArtifactLoader } from '../../../../src/adapters/config/verification-policy.js';
 import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../../../src/application/verification-policy/belief.js';
 import type { IntegrationTestsState } from '../../../../src/application/verification-policy/history-adapter.js';
 
-function reviewFor(phase: ReviewPhase, pending: boolean): NonNullable<Mission['review']> {
+function reviewFor(phase: ReviewPhase, approvedDecision: boolean): NonNullable<Mission['review']> {
   const fixture = repeatReview(), current = fixture.rounds.at(-1)!;
   const approved = { kind: 'approved' as const, revision: current.subject.revision,
     decidedAt: '2026-11-17T10:00:00Z', comment: null, source: { kind: 'local' as const } };
   return { ...fixture, rounds: [{ ...current, phase, response: null,
-    decision: pending ? approved : null,
-    ...(pending ? { integrationRepairAssessment: { assessedAt: '2026-11-17T10:01:00Z',
-      approvedRevision: current.subject.revision, candidateRevision: current.subject.revision,
-      failedGate: 'unit', outcome: 'pending' as const, repair: { startedAt: '2026-11-17T10:00:30Z',
-        cause: { kind: 'integration-gate-failure' as const, gate: 'unit' } } } } : {}) }] };
+    decision: approvedDecision ? approved : null }] };
 }
 
 test('fixed next-action owner resolves every reachable state to action, wait, or typed handoff (TASK-2859.12)', () => {
@@ -167,17 +160,6 @@ test('a policy selection or known-missing tests in the landing lane reach the te
     { testsConfigured: true, testsCurrent: null }, { testsConfigured: true, testsCurrent: true }] as const) {
     assert.deepEqual(decide('review', 'approved', facts), { kind: 'human-review', reason: 'agent-review-approved' }, JSON.stringify(facts));
   }
-  // TASK-2872.02 SC2: an interrupted approval-retention repair certifies only from a recorded run, so known-missing
-  // tests route it to the tests action whatever the agent-review currency; unknown evidence never does.
-  const retention = { approvalRetentionPending: true } as const;
-  assert.deepEqual(decide('active', 'approved', { ...retention, agentReviewCurrent: false, testsConfigured: true, testsCurrent: false }),
-    { kind: 'tests', reason: 'tests-not-current' });
-  for (const facts of [{}, { testsConfigured: true, testsCurrent: null }, { testsConfigured: false, testsCurrent: false }] as const) {
-    assert.equal(decide('active', 'approved', { ...retention, ...facts }).kind, 'agent-review', JSON.stringify(facts));
-  }
-  const pendingRepair = fixtureMission('task-retention-routing', { status: 'active', review: reviewFor('approved', true) });
-  assert.deepEqual(fixedVerificationNextAction({ mission: pendingRepair, testsConfigured: true, testsCurrent: false }),
-    { kind: 'tests', reason: 'tests-not-current' }, 'the pending repair is read from the mission, not asserted by the caller');
   assert.deepEqual(decide('integration', 'approved', { testsConfigured: true, testsCurrent: false, ownedAction: true }),
     { kind: 'wait', reason: 'action-owned' });
   const selected = { policySelection: 'tests' as const };
@@ -235,9 +217,6 @@ test('fixed owner limits historical repair debt to the lifecycle stage that can 
   const mission = fixtureMission(slug, { status: 'integration', checkpoints: [target, source] });
   assert.deepEqual(fixedVerificationNextAction({ mission }),
     { kind: 'integration-handoff', reason: 'fixed-sequence-complete' });
-  const ports = stubIntegrateWorkflowPorts({ landing: { createAbort: () => new Error('integration aborted') } });
-  assert.doesNotThrow(() => assertRecoveredIntegrationHandoff(
-    { kind: 'found', mission, version: missionVersion(3) }, ports.landing, slug));
 
   const historical: CheckpointData = { ...target, name: 'CP-legacy',
     repair: { ...target.repair!, incidentId: 'legacy', command: 'review-preparation', occurrence: undefined } };
@@ -248,8 +227,6 @@ test('fixed owner limits historical repair debt to the lifecycle stage that can 
     currentWork: null, blockingReason: null, flags: [] });
   assert.equal('pendingRepair' in legacyCard.verificationFacts, false, 'legacy repair storage is not a next-action verification fact');
   assert.equal(attentionAction(legacyCard, attentionReason(legacyCard))?.kind, 'integrate:merge');
-  assert.doesNotThrow(() => assertRecoveredIntegrationHandoff(
-    { kind: 'found', mission: legacyMission, version: missionVersion(1) }, ports.landing, 'task-legacy-workflow-repair'));
 
   const reviewed = fixtureMission('task-reviewed-gate-repair', {
     status: 'review', review: approvedReview('task-reviewed-gate-repair'),
@@ -262,8 +239,6 @@ test('fixed owner limits historical repair debt to the lifecycle stage that can 
   });
   assert.deepEqual(fixedVerificationNextAction({ mission: integrating }),
     { kind: 'integration-handoff', reason: 'fixed-sequence-complete' }, 'historical gate debt cannot override integration');
-  assert.doesNotThrow(() => assertRecoveredIntegrationHandoff(
-    { kind: 'found', mission: integrating, version: missionVersion(1) }, ports.landing, 'task-reviewed-gate-repair'));
 
   const preparation = fixtureMission('task-preparation-gate-repair', { status: 'review', review: reviewFor('reviewing', false),
     reviewPreparationPending: true, checkpoints: [{ ...target, missionId: missionId('task-preparation-gate-repair') }] });

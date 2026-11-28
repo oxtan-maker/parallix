@@ -50,7 +50,11 @@ function legacyCoverageBases(): string[] {
 function reportUnresolvedTempRoots(report: TempRootRecoveryReport, write: (_line: string) => void = line => { console.error(line); }): void {
   if (report.reclaimed.length > 0) { write(`[temp-root-recovery] reclaimed ${report.reclaimed.length} abandoned temporary root(s)`); }
   if (report.unresolved.length === 0) { return; }
-  write(`[temp-root-recovery] kept ${report.unresolved.length} unresolved temporary root(s): ${report.unresolved.map(({ root, reason }) => `${root} (${reason})`).join('; ')}`);
+  const examples = report.unresolved.slice(0, 3).map(({ root, reason }) => `${root} (${reason})`);
+  const omitted = report.unresolved.length - examples.length;
+  const preview = examples.join('; ');
+  const details = preview.length <= 800 ? preview : `${preview.slice(0, 799)}…`;
+  write(`[temp-root-recovery] kept ${report.unresolved.length} unresolved temporary root(s): ${details}${omitted > 0 ? `; ${omitted} more` : ''}`);
 }
 
 function signalExitCode(signal: NodeJS.Signals) {

@@ -5,7 +5,6 @@ import { parseResolutionDispositions, type Review, type ReviewDisposition, type 
 export interface ReviewRoundSummary {
   readonly startRevision?: string;
   readonly decidedRevision?: string | null;
-  readonly integrationRepairAssessment?: import('../../domain/integration-approval-retention.js').IntegrationRepairAssessment;
   readonly number: number;
   readonly reviewer: AgentFamily;
   readonly implementer: AgentFamily;
@@ -81,7 +80,6 @@ export function projectReviewHistory(review: Review | null): readonly ReviewRoun
     const { resolutions, hasResolutions, items } = roundResolutions(round, summary);
 
     return {
-      ...roundAssessment(round),
       number: round.number,
       ...roundRevisions(round),
       reviewer: round.reviewer,
@@ -128,9 +126,6 @@ function roundResolutions(round: HistoryRound, summary: HistoryEvent | undefined
       : summary ? parseResolutionDispositions(summary.content) : [];
 
   return { resolutions: resolutions ?? [], hasResolutions, items };
-}
-function roundAssessment(round: HistoryRound) {
-  return round.integrationRepairAssessment ? { integrationRepairAssessment: round.integrationRepairAssessment } : {};
 }
 function roundApprovalHistory(round: HistoryRound) {
   return {

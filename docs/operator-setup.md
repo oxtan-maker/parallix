@@ -514,7 +514,9 @@ branch, resolved local base and current Git conflicts. This applies to standalon
 pre-review and integration rebases, replacement agents and later conflict launches.
 Missing intent is reported explicitly. The normal implementation session remains
 available for ordinary work; conflict resolution does not resume its conversation
-or read or change its saved session marker.
+or read or change its saved session marker. Recorded review decisions and
+pending human review do not block the resolver. After Git finishes, approval
+coverage determines whether the rebased change needs fresh review.
 
 The resolver completes the Git rebase and runs the repository's verification
 against the final repaired tree. A failed repository check stops completion and
@@ -580,11 +582,8 @@ also repairs a stale `active` Backlog task to `review`; a verdict that leaves
 required reviewer approvals outstanding does not advance it.
 
 An integration-gate failure follows an automatic repair path. Before launching
-an implementer, Parallix moves the mission to active repair while retaining the
-original approval, bound to the revision it judged. Historical approval does not
-authorize landing: pending repair, failed or cancelled gates and uncommitted work
-block integration, including after interruption. Resume verification with
-`px integrate <slug>`.
+an implementer, Parallix moves the mission to active repair. The earlier decision
+remains in review history but does not authorize a changed candidate to land.
 Every failed gate, including a lone failure, opens one durable gate-keyed repair
 checkpoint before one implementer handoff. When one integration execution finds
 several independent failures, it opens one checkpoint for each failed gate.
@@ -595,12 +594,10 @@ before all checkpoints from that execution are certified together, live or after
 `px integrate` restarts. Retrying or restarting the same tested revision reuses
 the incident-and-gate checkpoints.
 `px review <slug>` and `px active <slug>` choose their next verification step
-from the current revision's agent review, test receipt and human review. They do
-not resume integration repair certification or pending patch assessment. When
+from the current revision's agent review, test receipt and human review. When
 tests are the missing step, the tests action owns gate execution; a red verdict
 enters one repair through the rebound path, and the green rerun is evaluated
-again from those three current facts. `px integrate <slug>` remains the command
-that resumes integration-owned repair certification.
+again from those three current facts.
 Evidence you already recorded for the identical failure (same gate attempt, worktree,
 failure revision and failure evidence) is kept on resume and goes to the exact check
 before any implementer launch; only a passing check certifies it, and a failing
@@ -609,50 +606,18 @@ Restart rebases onto the current base before comparison and certifies outstandin
 repair checkpoints through their authorized verifier. Missing repair evidence or
 a contract blocker requires recovery before integration.
 
-After verification, Parallix compares the approved and repaired mission patches
-against their recorded baselines. An equivalent patch retains the original
-decision only when green integration evidence names the failed gate and the exact
-committed candidate and its baseline. Backlog bookkeeping and recognized
-release-version-only hook changes are excluded from patch comparison. Missing revisions, baselines,
-evidence or unreadable Git state leave landing blocked. A changed mission patch
-makes the old approval stale: Parallix withdraws it and dismisses the provider
-approval, then enters the existing re-review workflow. A newer concurrent human
-decision is not overwritten by an assessment of an earlier version. Current human
-change requests and dismissed approvals are reconciled before retention and again
-before landing. A human dismissal invalidates an agent-authored provider approval
-too; missing matching approval or unavailable provider feedback leaves retention
-blocked. Dismissing a change request stops that request from blocking a standing
-approval. Dismissal is optional; it neither creates an approval nor replaces patch
-coverage, lifecycle or gate requirements. Unrelated base advancement during live
-repair does not change the mission patch comparison; subsequent integration still
-rebases and verifies its candidate.
+An unchanged repair keeps the recorded agent approval. A changed repair makes
+the old approval stale and requires fresh review of the repaired revision.
+The review workflow runs the configured `preIntegration` gates, rebasing first,
+and records their results. A repairable failure enters the repair workflow.
+POMDP evaluates current evidence after repair.
 
-When that assessment finds a changed mission patch, continuation creates or resumes
-an undecided round for the repaired revision and launches the normal independent
-repository reviewer with the recorded Mission instructions. It does not replay the
-old approval or ask the reviewer to assess integration bookkeeping. An interruption
-before review preparation resumes that round on the next `px review <slug>`.
-Other repair review routes retain their configured classification policy. All
-approvals still require the configured integration gates and provider protections. Retained and newly reviewed approvals stop in the integration lane;
-a human reads the PR and runs `px integrate <slug>` to land. Status shows the
-retention assessment and validation citation alongside the original judgment.
-When you record your approval with `px verdict approve` and the candidate sits in
-the integration lane without exact-current integration tests, the review step runs
-them automatically through the existing gate owner: it rebases first, runs the
-configured `preIntegration` gates and records the same gate execution receipt as a live
-integration gate pass, without landing or approving anything. `px review <slug>` on
-an already-approved candidate runs the same tests action. `px lead` runs no
-integration gates on its own. `px integrate <slug>` starts no gate: it lands only
-from a current recorded passing run, refuses naming tests when that run is missing
-or stale after a rebase or base advance, and `--dry-run` only reports readiness
-from the recorded facts. A repairable failure enters retained repair and, after
-green re-verification and any required fresh review, returns to the integration
-lane for the human decision.
-If no original approval round is recorded, retention stays blocked; run
-`px review <slug>` to establish a fresh review before integration.
-Historical mechanical-restoration provenance remains readable independently of
-later repair assessments. That label describes old decisions only; retention
-preserves the original approval and issues no restoration approval.
+`px review <slug> --submit-review approve` records the human pass on the current
+round and revision and returns to POMDP. `px integrate <slug>` can record the same
+human pass and land when POMDP selects merge and recorded tests cover the rebased
+candidate. When POMDP selects another action, integration hands it to the review
+workflow. `px integrate --dry-run` reports readiness from recorded evidence
+without writing the human decision.
 
 Every agent launch is marked as an agent launch, whether or not a workflow
 operation started it. An agent's child CLI can record its assigned evidence and
@@ -765,24 +730,23 @@ If the local base advances while a conflict agent is completing the rebase,
 review preparation rebases again in the same review round; that mechanical retry
 does not spend another agent-repair attempt.
 
-From the mission worktree, run `px review` to enter review. It prepares a known Mission or resumes its recorded round,
-intervention or unfinished repair. If an implementer response is already recorded,
-it prepares the next round even when the mission remains in review. Web review
-actions select that mission worktree automatically. Review preparation
-still requires completed success criteria and checkpoint evidence; entering
-review supplies neither evidence nor approval. Use `--status` to inspect the
+From the mission worktree, run `px review` to enter review. It prepares a known
+Mission or resumes its recorded round, intervention or unfinished repair. After
+an implementer response, the running loop and a resumed command both prepare the
+next round. Clearing a blocked or parked round or reopening a withdrawn approval
+also runs review preparation before the reviewer starts. Web review actions
+select the mission worktree automatically. Review preparation still requires
+completed success criteria and checkpoint evidence. Use `--status` to inspect the
 recorded Review and enabled provider PR status without running the workflow. `--start`, `--continue` and the stop-only `--resume`
 are no longer accepted. Append review-thread records with `px review-event`;
 legacy task import belongs to `px import-legacy`.
 
 If a request-changes review was interrupted and repaired by hand, the mission
-can be left active while its next round awaits review. A human reviewer
-approves that round with `px review --submit-review approve`; the one
-command records the approval and moves the mission to integration. An approve
-is still refused while the round awaits implementation, so the requested
-changes and their findings stay intact, and a round reopened by an
-integration-gate repair must pass normal review or the unchanged-patch
-restoration check first.
+can be left active while its next round awaits review. Record the human pass
+with `px review --submit-review approve`, then let POMDP continue the round.
+The command refuses approval while the round awaits implementation. A round
+reopened after an integration-gate repair changed the patch requires normal
+review before approval.
 
 Workflow-published provider reviews carry their original round, actor and
 reviewed revision. On resume, Parallix applies that evidence only when all three

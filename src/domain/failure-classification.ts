@@ -63,7 +63,6 @@ export type GitBlockerReason = 'dirty' | 'behind' | 'other';
 /** Classification accepts machine facts only. Diagnostic text is retained by callers. */
 const REASON_CLASSES: Readonly<Record<string, FailureClassType>> = {
   'state-machine': FailureClass.StateMachineViolation,
-  'approval-retention-pending': FailureClass.StateMachineViolation,
   'agent-quota': FailureClass.AgentCapacity,
   'provider-rate-limit': FailureClass.AgentCapacity,
   'mission-contract-incomplete': FailureClass.IncompleteEvidence,
@@ -93,7 +92,7 @@ export function classifyFailure(failureReason: unknown): { failureClass: Failure
   const typed = recognizedFailureReason(failureReason);
   const code = typed?.code;
   const failureClass = REASON_CLASSES[code ?? ''] ?? FailureClass.InfraBlocker;
-  return { failureClass, dispatchAction: code === 'approval-retention-pending' ? DispatchAction.AutoRepair : code === 'git-failed' || code === 'git-remote-missing' ? DispatchAction.HumanOnly : DISPATCH_TABLE[failureClass],
+  return { failureClass, dispatchAction: code === 'git-failed' || code === 'git-remote-missing' ? DispatchAction.HumanOnly : DISPATCH_TABLE[failureClass],
     ...(code === 'git-dirty' ? { reason: 'dirty' as const } : code === 'git-behind' ? { reason: 'behind' as const } : {}) };
 }
 

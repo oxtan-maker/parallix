@@ -198,7 +198,7 @@ test('standalone review loop completes a first round to APPROVED with no Forgejo
     const mocks = forgejo;
 
     assert.deepEqual(exitCodes, [], `loop must not exit(1); errors=${errors.join(' | ')}`);
-    assert.ok(logs.some(l => /reviewer approved/.test(l)), 'should stop on reviewer approval');
+    assert.ok(logs.some(l => /Reviewer approval recorded/.test(l)), 'should record the reviewer approval');
     assert.ok(
       logs.some(l => /Forgejo validation skipped/.test(l)),
       'should log that Forgejo validation was skipped'

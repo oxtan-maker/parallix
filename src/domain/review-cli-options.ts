@@ -8,7 +8,7 @@ export const REVIEW_OPTIONS = {
   '--comments': { value: null, purpose: 'Read provider comments.' },
   '--comment': { value: 'text', purpose: 'Post a provider comment.' },
   '--comment-file': { value: 'path', purpose: 'Read a provider comment from a file.' },
-  '--submit-review': { value: 'outcome', purpose: 'Submit an explicit provider review outcome and enforce approval gates.' },
+  '--submit-review': { value: 'outcome', purpose: 'Submit a review outcome and return a human approval to POMDP.' },
   '--message': { value: 'text', purpose: 'Supply the explicit provider review summary.' },
   '--message-file': { value: 'path', purpose: 'Read the explicit provider review summary from a file.' },
   '--close': { value: null, purpose: 'Close the mission PR without merging.' },

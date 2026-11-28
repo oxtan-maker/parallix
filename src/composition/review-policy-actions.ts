@@ -6,7 +6,7 @@ import type { PolicyActionPort, ReviewStartPolicyPorts, VerificationActionPolicy
 import { selectPolicyAction, selectPolicyRound } from '../application/verification-policy/review-start-decision.js';
 import { runPolicyTestsAction } from '../adapters/cli/commands/integrate.js';
 import { createReviewStartFailureDiagnostics } from '../adapters/review/review-start-observation.js';
-import { detectRebaseState } from '../adapters/git/git.js';
+import { hasUnfinishedRebase } from '../adapters/git/git.js';
 
 /**
  * The policy's choices for one review loop. An unusable input returns no choice,
@@ -27,8 +27,8 @@ export function createPolicyActionPort(input: {
   return {
     select: facts => selectPolicyAction(facts, { ...input.policy, diagnostic }),
     selectRound: facts => selectPolicyRound(facts, { ...input.policy, diagnostic }),
-    runTests: stillSelected => runPolicyTestsAction(input.slug, {
-      stillSelected,
+    runTests: (stillSelected, deferRepair) => runPolicyTestsAction(input.slug, {
+      stillSelected, jointRepair: deferRepair,
       executionContext: input.executionContext, configuration: input.configuration,
       missionServicesFn: async () => input.missionServices, verificationActionPolicy: input.policyFactory,
       operatorInvocation: false, integrationClaimHeld: input.integrationClaimHeld,
@@ -56,6 +56,6 @@ export function createPolicyActionPort(input: {
         repositoryId: input.policy.repositoryId, changeIdentity,
         round: facts.round, reason: 'automated-failure' });
     },
-    rebaseInProgress: () => detectRebaseState(input.executionContext.missionWorktree).inProgress,
+    rebaseInProgress: () => hasUnfinishedRebase(input.executionContext.missionWorktree),
   };
 }

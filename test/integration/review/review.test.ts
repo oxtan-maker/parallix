@@ -1678,6 +1678,7 @@ test('submitReviewRound records APPROVED on the current round after approve', as
 
   try {
     await submitReviewRound('task-persist-4', 'approve', 'LGTM', {
+      approvalPromotion: 'command',
       executionContext: missionExecutionContext({ missionId: 'task-persist-4', missionWorktree: '/tmp/visualBoard-task-persist-4' }),
       ...authority,
       getPrAuthorFn: () => 'different-author',
@@ -1716,6 +1717,7 @@ test('submitReviewRound promotes an active backlog task to review after provider
 
   try {
     await submitReviewRound('task-2197', 'approve', 'LGTM', {
+      approvalPromotion: 'command',
       executionContext: missionExecutionContext({ missionId: 'task-2197', missionWorktree: '/tmp/visualBoard-task-2197' }),
       ...reviewVerdictFixture('task-2197'),
       getPrAuthorFn: () => 'different-author',
@@ -1776,6 +1778,7 @@ test('submitReviewRound keeps YAML and rendered task status aligned when provide
     runGitOrThrow(['commit', '-m', 'fixture'], { cwd: root });
 
     await submitReviewRound('task-2198', 'approve', 'LGTM', {
+      approvalPromotion: 'command',
       executionContext: missionExecutionContext({ missionId: 'task-2198', missionWorktree: root }),
       ...reviewVerdictFixture('task-2198'),
       getPrAuthorFn: () => 'different-author',

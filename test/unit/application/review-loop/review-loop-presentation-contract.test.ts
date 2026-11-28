@@ -69,14 +69,14 @@ describe("review presentation", { concurrency: false }, () => {
     assert.equal(fake.errors.length, 0, `no errors on happy path: ${fake.errors.join(' | ')}`);
   });
 
-  test('verdict prominence: APPROVED emitted before the review-stopped transition line', async () => {
+  test('verdict prominence: APPROVED emitted before the policy handoff line', async () => {
     const fake = happyPath();
     await runReviewLoop({ slug: 'task-999', actionLimit: 40 }, fake.ports);
     const approvedIdx = fake.logs.findIndex((m) => /APPROVED/.test(m) && m.includes('===='));
-    const stopIdx = fake.logs.findIndex((m) => m.includes('Autonomous review stopped: reviewer approved'));
+    const stopIdx = fake.logs.findIndex((m) => m.includes('Reviewer approval recorded. POMDP'));
     assert.ok(approvedIdx !== -1, 'prominent APPROVED verdict is presented');
-    assert.ok(stopIdx !== -1, 'review-stopped transition line present');
-    assert.ok(approvedIdx < stopIdx, `verdict (${approvedIdx}) precedes the stop/transition line (${stopIdx})`);
+    assert.ok(stopIdx !== -1, 'the policy handoff line is present');
+    assert.ok(approvedIdx < stopIdx, `verdict (${approvedIdx}) precedes the policy handoff (${stopIdx})`);
   });
 
   test('non-APPROVED persisted state emits no APPROVED presentation', async () => {

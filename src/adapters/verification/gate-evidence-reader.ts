@@ -9,6 +9,7 @@ import type {
   GateResultEvidence,
   IntegrationGateEvidence,
   IntegrationGateOutcome,
+  IntegrationValidationRead,
   MissionGateEvidence,
   RunningIntegrationGate,
 } from '../../application/ports/gate-evidence.js';
@@ -22,14 +23,6 @@ import { readCheckoutCurrency } from './verification-proof-inputs.js';
 import { inspectActiveVerificationProof } from './active-verification-proof.js';
 import { readIntegrationGateRun, type IntegrationGateRun } from './integration-verification-proof.js';
 import { completedRebaseLineageForCheckout } from '../git/rebase-completion-recorder.js';
-
-/**
- * The newest sha-keyed integration validation record for a mission. `hooks` is
- * the whitelist this record validated; it never covers the plan by itself.
- */
-export type IntegrationValidationRead = (_missionId: MissionId) => Promise<{
-  readonly sha: string; readonly failed?: boolean; readonly hooks: readonly string[]; readonly createdAt: string;
-} | null>;
 
 export interface VerificationGateEvidenceOptions {
   /** Composition-owned runner, so one build's Git subprocesses share one snapshot and counter. */

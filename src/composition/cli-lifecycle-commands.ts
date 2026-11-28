@@ -1,7 +1,8 @@
 import { createBootstrapGitBindings } from './git-admission.js';
 import { bindReviewOperatorResume } from './review-operator-resume.js';
 import { commandInvocation } from './command-invocation.js';
-import { hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
+import { authorizeMissionWrite, hasMissionWriteAuthorization, inheritedMissionWrite } from '../application/ports/mission-write-authorization.js';
+import { prepareHumanReviewPass } from '../application/verification-policy/human-review-pass.js';
 import { createReviewClassification } from './review-classification.js';
 
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
@@ -59,7 +60,7 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
   const { rootDir, configuration, scope } = context;
   const { withGraph, withMissionFactories, withMissionAndGraph } = scope;
   const withActiveService = createActiveService(context);
-  const runReview = (args: string[], options: Record<string, unknown> = {}, borrowed?: Awaited<ReturnType<typeof createProductionApplicationServices>>) => withMissionAndGraph(async (missionServicesFn, services) => {
+  const runReview = (args: string[], options: Record<string, unknown> = {}, borrowed?: Awaited<ReturnType<typeof createProductionApplicationServices>>): Promise<unknown> => withMissionAndGraph(async (missionServicesFn, services) => {
       if (!services.mission) { throw new Error('mission services are unavailable'); }
       const mission = services.mission;
       const reviewerSessionPort = services.operatorState.db
@@ -73,9 +74,20 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       const reviewLiveness = createReviewLivenessReader(services, rootDir, configuration);
       const ownedOperation = configuration.runtime.workflowOperation && services.operatorState.db
         ? await new SqliteWorkflowOperationStore(services.operatorState.db, mission.repositoryId).get(configuration.runtime.workflowOperation) : null;
+      const operatorInvocation = context.operatorInvocation === true && options.operatorInvocation !== false;
       const adapter = createReviewWorkflowAdapter({
         ...options,
-        operatorInvocation: context.operatorInvocation === true,
+        operatorInvocation,
+        prepareHumanApproval: operatorInvocation && !inheritedMissionWrite() ? async slug => {
+          await authorizeMissionWrite(slug);
+          const history = mission.operationalHistory;
+          if (!history) { throw new Error(`Human approval for ${slug} requires available verification history.`); }
+          const record = await prepareHumanReviewPass(mission.store, slug, pass => history.recordHumanReviewPass(pass));
+          return async (revision, comment) => {
+            await record(revision, comment);
+            await runReview([slug], { operatorInvocation: false }, services);
+          };
+        } : undefined,
         configuration,
         rootDir,
         operatorResume: bindReviewOperatorResume(services.mission.store, context.operatorReview ?? false, options ?? {}, reviewLiveness, ownedOperation?.reviewOperatorResume),
@@ -105,12 +117,7 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
           performReviewPreparationFn: performReviewPreparationWithMissionServices(missionServicesFn, configuration),
         }, { mission, operatorState: services.operatorState, sessionMarker: reviewerSessionPort }),
       });
-      const result = await createReviewCommand(new ReviewCommandUseCase(adapter, services.currentWork))(args, options);
-      // TASK-2620: `px review` never chains into `px integrate`.
-      // On approval of a repaired revision the mission stays in the integration
-      // lane for the human to read the fresh PR and integrate; no path
-      // auto-restarts integration or merges.
-      return result;
+      return createReviewCommand(new ReviewCommandUseCase(adapter, services.currentWork))(args, options);
     }, { includePresentationCapabilities: false }, borrowed);
   const runIntegrated = createIntegrationRunner(context, runReview);
   return {
@@ -212,6 +219,12 @@ function createIntegrationRunner(context: CliCommandContext, runReview: (args: s
         if (code !== 0) { throw new Error(`Integration exited with status ${code}`); }
       }),
       missionServicesFn,
+      continueVerification: async (slug: string) => {
+        const status = await commandInvocation(exit => runReview([slug], {
+          operatorInvocation: false, integrationOwnsReview: true, nestedWork: innerOptions.nestedWork, exit,
+        }, services));
+        if (status !== 0) { throw new Error(`Review verification for ${slug} exited with status ${status}.`); }
+      },
       reReviewFn: (slug: string) => reReviewRepairedRevision(slug, services, innerOptions.nestedWork),
     }), services);
   const reReviewRepairedRevision = async (slug: string, services: Awaited<ReturnType<typeof createProductionApplicationServices>>, nestedWork?: unknown) => {
@@ -228,7 +241,7 @@ function createIntegrationRunner(context: CliCommandContext, runReview: (args: s
     });
     if (status !== 0) { return false; }
     const after = await services.mission.store.load(missionId(slug));
-    if (after.kind !== 'found' || after.mission.status !== 'integration' || !after.mission.review) { return false; }
+    if (after.kind !== 'found' || !['review', 'integration'].includes(after.mission.status) || !after.mission.review) { return false; }
     const rounds = after.mission.review.rounds;
     const current = rounds[rounds.length - 1];
     const approved = current.decision?.kind === 'approved' && !current.decision.revocation

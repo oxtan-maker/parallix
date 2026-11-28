@@ -69,6 +69,14 @@ export interface IntegrationGateEvidence {
   readonly running: RunningIntegrationGate | null;
 }
 
+/** Latest sha-keyed integration validation row supplied by persistence. */
+export type IntegrationValidationRead = (_missionId: MissionId) => Promise<{
+  readonly sha: string;
+  readonly failed?: boolean;
+  readonly hooks: readonly string[];
+  readonly createdAt: string;
+} | null>;
+
 /**
  * Typed read boundary over the verification authority: proofs written by the
  * gate executor, failure evidence captured before repair, and integration

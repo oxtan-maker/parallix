@@ -16,6 +16,10 @@ import { currentReviewRound, reviewStatus, type Review } from '../domain/review.
 import { RevokeReviewDecisionUseCase } from '../application/revoke-review-decision-use-case.js';
 import { createGitChangeIdentity } from '../adapters/git/change-identity.js';
 import { dismissProviderApproval } from '../adapters/review/review-adapter.js';
+import { prepareHumanReviewPass } from '../application/verification-policy/human-review-pass.js';
+import { OperationalHistoryService } from '../application/services/operational-history-service.js';
+import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operational-history-repository.js';
+import { submitReviewRound } from '../adapters/review/review-submit-round.js';
 
 type VerdictContinuation = (_slug: string) => Promise<void>;
 type ReviewRevocation = Pick<RevokeReviewDecisionUseCase, 'execute'>;
@@ -85,7 +89,8 @@ export function createReviewDecisionRevocationUseCase(rootDir: string, store: Mi
   }, createGitChangeIdentity(rootDir));
 }
 
-export function reviewVerbPorts(services: { rootDir: string; configuration: ParallixConfiguration; mission?: { store: MissionStore; lifecycle: MissionLifecycleService } | null; sourceRound?: number; continueVerificationAction?: VerdictContinuation; operatorInvocation?: boolean; revokeDecision?: ReviewRevocation }): ReviewVerbPorts {
+export function reviewVerbPorts(services: { rootDir: string; configuration: ParallixConfiguration; mission?: { store: MissionStore; lifecycle: MissionLifecycleService } | null; sourceRound?: number; continueVerificationAction?: VerdictContinuation; operatorInvocation?: boolean; revokeDecision?: ReviewRevocation;
+  humanReviewHistory?: Pick<OperationalHistoryService, 'recordHumanReviewPass'> }): ReviewVerbPorts {
   const missionStore = services.mission?.store ?? null;
   const lifecycleService = services.mission?.lifecycle ?? null;
   const persistence = bindReviewPersistence(missionStore, lifecycleService);
@@ -108,13 +113,25 @@ export function reviewVerbPorts(services: { rootDir: string; configuration: Para
     },
     consumeReviewerOutput: async (slug, reviewer, output, executionContext, expectedVersion) => {
       await authorizeMissionWrite(slug);
+      const humanHistory = services.humanReviewHistory;
+      if (operatorVerdict && output.verdict === 'approve' && missionStore && humanHistory) {
+        const recordHumanPass = await prepareHumanReviewPass(missionStore, slug, pass => humanHistory.recordHumanReviewPass(pass), expectedVersion);
+        let diagnostic: string | undefined;
+        let failed = false;
+        await submitReviewRound(slug, 'approve', output.comment ?? '', {
+          executionContext, missionStore, lifecycleService, configuration: services.configuration, recordHumanPass,
+          error: message => { diagnostic = message; }, exit: code => { failed = code !== 0; },
+        });
+        return { consumed: true, ok: !failed, diagnostic };
+      }
       const boundOutput = { ...output, authority: operatorVerdict ? 'operator' as const : 'reviewer' as const };
       const approval: StandingApprovalResult = missionStore && lifecycleService
         ? await reconcileStandingApproval({ slug, reviewer, output, expectedVersion, missionStore, operatorVerdict, revokeDecision })
         : { approvedReviewerVerdict: false,
           decisionVersion: expectedVersion === undefined ? undefined : missionVersion(expectedVersion), providerDiagnostic: null };
       if (approval.failure) { return { consumed: true, ok: false, diagnostic: approval.failure }; }
-      const consumed = await persistence.consumeReviewerArtifacts(slug, reviewer, { configuration: services.configuration, executionContext, output: boundOutput, expectedVersion: approval.decisionVersion });
+      const consumed = await persistence.consumeReviewerArtifacts(slug, reviewer, { configuration: services.configuration,
+        executionContext, output: boundOutput, expectedVersion: approval.decisionVersion });
       if (approval.approvedReviewerVerdict && consumed.ok) {
         return { ...consumed, ok: false, diagnostic: 'the standing approval remains authoritative; only a direct operator invocation may withdraw it (late reviewer evidence was retained)' };
       }
@@ -137,6 +154,7 @@ export function createReviewVerbCommands(rootDir: string, configuration: Paralli
       sourceRound: Number.isSafeInteger(sourceRound) && sourceRound > 0 ? sourceRound : undefined,
       continueVerificationAction,
       operatorInvocation,
+      ...(operatorInvocation ? { humanReviewHistory: new OperationalHistoryService(new SqliteOperationalHistoryRepository(mission.db)) } : {}),
     }))(args); }
     finally { await mission.store.drain?.(); }
   };

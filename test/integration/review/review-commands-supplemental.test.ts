@@ -237,7 +237,7 @@ test('submitReviewRound permits approve when the pre-review gate passes', async 
       error: () => {},
     });
     assert.equal(authority.currentDisposition(), 'APPROVED', 'a passing pre-review gate permits the approve');
-    assert.deepEqual(transitioned.value, { slug: mockSlug, status: 'approved' });
+    assert.equal(transitioned.value, null, 'the verdict leaves promotion to POMDP');
   } finally {
     fs.rmSync(checkout, { recursive: true, force: true });
   }
@@ -259,7 +259,7 @@ test('submitReviewRound handles approve for forgejo', async () => {
     error: () => {}
   });
   assert.equal(authority.currentDisposition(), 'APPROVED');
-  assert.deepEqual(transitioned.value, { slug: mockSlug, status: 'approved' });
+  assert.equal(transitioned.value, null, 'the provider verdict leaves promotion to POMDP');
 });
 
 test('submitReviewRound handles request-changes for forgejo', async () => {
@@ -295,7 +295,7 @@ test('submitReviewRound handles provider=none', async () => {
     error: () => {}
   });
   assert.equal(authority.currentDisposition(), 'APPROVED');
-  assert.equal(transitioned, true);
+  assert.equal(transitioned, false);
 });
 
 test('submitReviewRound holds the first of two approvals without reporting PASS or mirroring an approved task (PX-0046.03 F6)', async () => {
@@ -384,7 +384,7 @@ test('submitReviewRound records an exact-revision same-agent result when reviewe
   assert.deepEqual(transitions, ['review'], 'successful self-author verdict repairs the Backlog intake mirror (H17)');
   assert.equal(authority.currentDisposition(), 'APPROVED', 'verdict recorded to local review-state');
   assert.equal(authority.currentDecision()?.revision, 'review-head', 'the approval names the exact reviewed revision');
-  assert.equal(authority.missionStatus(), 'integration', 'the satisfied same-agent policy permits integration');
+  assert.equal(authority.missionStatus(), 'review', 'the satisfied reviewer policy records a verdict for POMDP');
   assert.deepEqual(authority.reviewerResults().map(result => ({
     family: result.agentFamily,
     revision: result.revision,

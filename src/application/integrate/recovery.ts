@@ -1,4 +1,3 @@
-import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
 import type { MissionLoadResult } from '../domain-ports.js';
 import type { IntegrationMissionServices, IntegrationMissionServicesFactory } from '../ports/integration-records.js';
 import type { Review, ReviewRound } from '../../domain/review.js';
@@ -31,15 +30,6 @@ export interface MissionRecoveryOptions {
 /** Whether a run still owes the delayed Backlog promotion at closeout: the lane was `review`, or an admission already retained the promotion it deferred. */
 export function retainsCloseoutBacklogPromotion(context: Pick<IntegrationContext, 'missionStatus' | 'promoteBacklogOnCloseout'>): boolean {
   return context.promoteBacklogOnCloseout === true || context.missionStatus === 'review';
-}
-
-export function assertRecoveredIntegrationHandoff(
-  recovered: MissionLoadResult,
-  landing: IntegrateWorkflowPorts['landing'],
-  slug: string,
-): void {
-  if (recovered.kind === 'found' && (recovered.mission.status === 'integration' || recovered.mission.status === 'done')) { return; }
-  throw abortWith(landing, `Mission ${slug} did not reach the integration lane after lifecycle recovery.`);
 }
 
 function composeMissionRecoveryDependencies(ports: IntegrateWorkflowPorts) {
@@ -251,7 +241,6 @@ class MissionRecovery {
       throw abortWith(this.dependencies.landing, `Mission ${slugId} is unavailable for lifecycle recovery.`);
     }
 
-    if (pendingIntegrationApproval(missionLoad.mission)) { throw abortWith(this.dependencies.landing, 'Pending integration repair cannot recover from historical approval.'); }
     if (missionLoad.mission.status === 'done') {
       // The existing landed-integration closeout path is idempotent and owns a
       // resumed done Mission. Do not create another lifecycle event here.

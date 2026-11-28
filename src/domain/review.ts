@@ -71,7 +71,7 @@ export type ReviewerDecision =
     readonly revision?: ChangeRevision | null;
     readonly decidedAt: string;
     readonly comment: string | null;
-    readonly source: ReviewApprovalSource | import('./integration-repair-record.js').HistoricalMechanicalApprovalSource;
+    readonly source: ReviewApprovalSource;
     /** Present only when this formerly-effective approval was withdrawn. */
     readonly revocation?: ReviewDecisionRevocation;
     /** Present once the branch moved to a change this approval does not cover. */
@@ -301,7 +301,6 @@ export function stageLaunchWindowsFrom(source: unknown): readonly StageLaunchWin
 }
 
 export interface ReviewRound {
-  readonly integrationRepairAssessment?: import('./integration-approval-retention.js').IntegrationRepairAssessment;
   readonly number: number;
   readonly subject: ReviewedRevision;
   readonly reviewer: AgentFamily;
@@ -564,8 +563,9 @@ function criteriaCitingFailedGate(
  * The open repair the implementer owes evidence for, from authoritative review
  * facts: the latest `changes-requested` round (reviewer-requested changes; the
  * repair is recorded in it, and review preparation begins the next round), or
- * a pending round that follows a revoked approval (automatic bounceback or
- * operator repair). `affected` lists the criteria the findings name (see
+ * a pending round that follows a repair-related withdrawal. An operator who
+ * withdraws approval to reopen review leaves repair findings to a review decision.
+ * `affected` lists the criteria the findings name (see
  * `criterionNumbersNamedBy`); a finding naming none leaves it empty. For a bounceback it is the
  * criteria whose recorded rows cite the failed gate or command, or were
  * recorded to repair it before (`gate` names it); when none do,
@@ -580,28 +580,33 @@ export function openRepairFromReview(
   const round = currentReviewRound(review);
   if (!round) { return null; }
   if (round.decision?.kind === 'changes-requested') {
-    const affected: string[] = [];
-    for (const finding of round.decision.findings) {
-      for (const index of criterionNumbersNamedBy(finding)) {
-        const criterion = successCriteria[index - 1];
-        if (criterion && !affected.includes(criterion)) { affected.push(criterion); }
-      }
-    }
-    return { round: round.number, affected };
+    return { round: round.number, affected: criteriaNamedByFindings(round.decision.findings, successCriteria) };
   }
   const previous = review.rounds[review.rounds.length - 2];
-  if (round.decision === null && previous?.decision?.kind === 'approved' && previous.decision.revocation) {
+  if (round.decision === null && previous?.decision?.kind === 'approved'
+    && previous.decision.revocation && previous.decision.revocation.cause?.kind !== 'operator') {
     return withdrawnRepairObligation(round, previous, previous.decision.revocation, successCriteria, recordedRows);
   }
   return null;
 }
 
+function criteriaNamedByFindings(findings: readonly ReviewFinding[], successCriteria: readonly string[]): readonly string[] {
+  const affected = new Set<string>();
+  for (const finding of findings) {
+    for (const index of criterionNumbersNamedBy(finding)) {
+      const criterion = successCriteria[index - 1];
+      if (criterion) { affected.add(criterion); }
+    }
+  }
+  return [...affected];
+}
+
 function withdrawnRepairObligation(round: ReviewRound, previous: ReviewRound, revocation: ReviewDecisionRevocation, successCriteria: readonly string[],
   recordedRows: readonly RecordedRow[]): NonNullable<ReturnType<typeof openRepairFromReview>> {
   const names = failedGateNames(revocation);
-  const incident = revocation.cause?.kind === 'integration-gate-failure' ? previous.integrationRepairAssessment?.repair : null;
+  const incident = revocation.cause?.kind === 'integration-gate-failure' ? revocation : null;
   return { round: round.number, affected: criteriaCitingFailedGate(names, successCriteria, recordedRows), gate: names[0],
-    ...(incident ? { integrationIncident: { round: previous.number, startedAt: incident.startedAt } } : {}) };
+    ...(incident ? { integrationIncident: { round: previous.number, startedAt: incident.revokedAt } } : {}) };
 }
 
 export function replaceCurrentRound(review: Review, round: ReviewRound): Review['rounds'] {
@@ -664,20 +669,9 @@ export function revokeApprovedDecision(
         ? { ...result, revokedAt: revocation.revokedAt } : result) } : {}),
   };
   const superseding = current.decision.supersession?.supersedingRevision;
-  const nextRound: ReviewRound = {
-    number: current.number + 1,
-    subject: superseding ? { ...current.subject, revision: superseding } : current.subject,
-    reviewer: current.reviewer,
-    implementer: current.implementer,
-    startedAt: revocation.revokedAt,
-    decision: null,
-    response: null,
-    phase: 'reviewing',
-    disposition: null,
-    reviewerRetryCount: 0,
-    implementerRetryCount: 0,
-  };
-  return { ...review, rounds: [...replaceCurrentRound(review, revokedRound), nextRound], intervention: null };
+  const subject = superseding ? { ...current.subject, revision: superseding } : current.subject;
+  return appendReviewRound({ ...review, rounds: replaceCurrentRound(review, revokedRound) },
+    subject, current.reviewer, current.implementer, revocation.revokedAt);
 }
 
 export { currentRevisionApprovals, effectiveReviewerResults, recordReviewerResult, validReviewerApprovals } from './reviewer-result.js';
@@ -718,6 +712,20 @@ export function requireSeparateReviewer(
   );
 }
 
+function newReviewRound(number: number, subject: ReviewedRevision, reviewer: AgentFamily,
+  implementer: AgentFamily, startedAt: string): ReviewRound {
+  return { number, subject, reviewer, implementer, startedAt, decision: null, response: null,
+    phase: 'reviewing', disposition: null, reviewerRetryCount: 0, implementerRetryCount: 0 };
+}
+
+function appendReviewRound(review: Review, subject: ReviewedRevision, reviewer: AgentFamily,
+  implementer: AgentFamily, startedAt: string): Review {
+  const current = currentReviewRound(review);
+  const next = { ...newReviewRound(current.number + 1, subject, reviewer, implementer, startedAt),
+    ...(current.reviewerResults ? { reviewerResults: [] } : {}) };
+  return { ...review, rounds: [...review.rounds, next], intervention: null };
+}
+
 export function startReview(
   subject: ReviewedRevision,
   reviewer: AgentFamily,
@@ -731,19 +739,7 @@ export function startReview(
   requireSeparateReviewer(reviewer, implementer, reviewerEligibility);
   if (!startedAt.trim()) { throw new Error('Review round requires a start time'); }
   return {
-    rounds: [{
-      number: 1,
-      subject,
-      reviewer,
-      implementer,
-      startedAt,
-      decision: null,
-      response: null,
-      phase: 'reviewing',
-      disposition: null,
-      reviewerRetryCount: 0,
-      implementerRetryCount: 0,
-    }],
+    rounds: [newReviewRound(1, subject, reviewer, implementer, startedAt)],
     intervention: null,
     stageLaunches: [],
     reviewEvents: [],
@@ -754,7 +750,7 @@ export function applyReviewerCommand(review: Review, command: ReviewerCommand): 
   if (reviewStatus(review) !== 'awaiting-review') {
     throw new Error(`Reviewer cannot ${command.type} while review is ${reviewStatus(review)}`);
   }
-  if (command.type === 'approve' && !['provider', 'local'].includes(command.source.kind)) { throw new Error('Mechanical restoration is historical; new approvals require local or provider review'); }
+  if (command.type === 'approve' && !['provider', 'local'].includes(command.source.kind)) { throw new Error('New approvals require local or provider review'); }
   if (!command.decidedAt.trim()) { throw new Error('Reviewer decision requires a time'); }
   if (command.type === 'request-changes') {
     if (command.findings.length === 0) {
@@ -949,26 +945,8 @@ export function beginNextReviewRound(
   if (!startedAt.trim()) { throw new Error('Review round requires a start time'); }
   const current = currentReviewRound(review);
   if (!current.response) { throw new Error('New review round requires an implementer resolution'); }
-  return {
-    ...review,
-    rounds: [...review.rounds, {
-      number: current.number + 1,
-      subject: {
-        change: current.subject.change,
-        revision: current.response.resultingRevision,
-      },
-      reviewer,
-      implementer,
-      startedAt,
-      decision: null,
-      response: null,
-      phase: 'reviewing',
-      disposition: null,
-      reviewerRetryCount: 0,
-      implementerRetryCount: 0,
-    }],
-    intervention: null,
-  };
+  const subject = { change: current.subject.change, revision: current.response.resultingRevision };
+  return appendReviewRound(review, subject, reviewer, implementer, startedAt);
 }
 
 export function requestReviewIntervention(
@@ -1009,22 +987,5 @@ export function invalidateBlocker(review: Review, startedAt: string): Review {
     throw new Error('Review is not blocked; nothing to invalidate');
   }
   if (!startedAt.trim()) { throw new Error('Continuing a blocked review requires a start time'); }
-  const invalidated: ReviewRound = {
-    ...round,
-    number: round.number + 1,
-    startedAt,
-    decision: null,
-    response: null,
-    disposition: null,
-    phase: 'reviewing',
-    reviewerRetryCount: 0,
-    implementerRetryCount: 0,
-    implementerResponseContent: undefined,
-    itemDispositions: undefined,
-    blockedReason: undefined,
-    // The preserved round keeps its results and policy; the fresh round owes its own reviews and requirement.
-    reviewerResults: round.reviewerResults ? [] : undefined,
-    reviewerPolicy: undefined,
-  };
-  return { ...review, rounds: [...review.rounds, invalidated], intervention: null, stageLaunches: [] };
+  return appendReviewRound({ ...review, stageLaunches: [] }, round.subject, round.reviewer, round.implementer, startedAt);
 }

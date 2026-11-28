@@ -397,6 +397,31 @@ describe("git pure helpers", () => {
 
   // ---------- detectRebaseState (injected gitRunner + fsModule) ----------
 
+  test('review scheduling reads only rebase markers and unresolved index entries (PX-0079)', () => {
+    const options = {
+      fsModule: { existsSync: (file: string) => file.endsWith('/rebase-apply') },
+      pathModule,
+      gitRunner(args: string[]) {
+        assert.deepEqual(args.slice(2), ['rev-parse', '--git-dir']);
+        return { stderr: '', signal: null, status: 0, stdout: '.git' };
+      },
+    };
+    assert.equal(git.hasUnfinishedRebase('/repo', options), true);
+
+    for (const stdout of ['', '100644 abc 1\tconflict.txt\0']) {
+      const calls: string[][] = [];
+      assert.equal(git.hasUnfinishedRebase('/repo', {
+        ...options,
+        fsModule: { existsSync: () => false },
+        gitRunner(args) {
+          calls.push(args.slice(2));
+          return { stderr: '', signal: null, status: 0, stdout: args.includes('--git-dir') ? '.git' : stdout };
+        },
+      }), Boolean(stdout));
+      assert.deepEqual(calls, [['rev-parse', '--git-dir'], ['ls-files', '-u', '-z']]);
+    }
+  });
+
   test('detectRebaseState reports in-progress when a rebase-merge directory exists', () => {
     const state = git.detectRebaseState('/nonexistent', {
       gitRunner: () => ({ stderr: '', signal: null,  status: 0, stdout: '.git' }),

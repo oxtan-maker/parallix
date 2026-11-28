@@ -1,4 +1,3 @@
-import { revokeApprovedDecision } from '../../../src/domain/review.js';
 import { SqliteWorkflowOperationStore } from '../../../src/adapters/sqlite/workflow-operation-store.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
 import { requireWorkflowOwner } from '../../../src/domain/workflow-operation.js';
@@ -30,6 +29,7 @@ import {
   type ReviewedChange,
 } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
+import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
 import type { MissionStore, MissionTransitionStore, MissionVersion } from '../../../src/application/domain-ports.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
@@ -39,7 +39,7 @@ import {
   recordImplementerResolution,
   recordRequestedChanges,
 } from '../../../src/adapters/review/review-round.js';
-import { openReviewRound } from '../../../src/adapters/review/review-round-open.js';
+import { persistReviewingRound } from '../../../src/adapters/review/review-round-open.js';
 import { ReviewState, writeReviewState } from '../../../src/adapters/review/review-state.js';
 import { bindReviewPersistence } from '../../../src/composition/review-persistence.js';
 import { gateFailureReason } from '../../../src/adapters/review/review-gate-handling.js';
@@ -60,8 +60,8 @@ import { resolveConfiguration } from '../../../src/composition/config.js';
 import { installReviewRepairAgent } from '../../fixtures/review-repair-agent-preload.js';
 import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { setWorkflowLaunchPort, setCommandPathProbe, setLauncherHealthProbe } from '../../../src/adapters/agents/agents.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 import { clearOperatorStateCache } from '../../../src/adapters/sqlite/adapter-factory.js';
-import { retainIntegrationApproval } from '../../../src/application/integrate/approval-retention.js';
 import { integrationRepairSummary, latestIntegrationRepair } from '../../../src/application/integration-repair-review.js';
 import { resolveFixturePxEntry } from '../../fixtures/source-cli-bundle.js';
 import { fixturePolicyBinding } from '../../lib/integration-repair-fixture.js';
@@ -215,38 +215,59 @@ test('integration gates stop in the integration lane on a successful re-review a
   }
 });
 
-test('integration repair retains judgment until a changed patch withdraws it, without duplicate approval events', async () => {
+test('gate closeout records changed-repair withdrawal before the fresh review (TASK-2872.03)', async () => {
   const fixture = await openFixture(seedMission('integration', strandedApprovedReview()));
   try {
-    const rebound = await fixture.lifecycle.transition({
-      operationId: 'integration-repair', missionId: missionId(SLUG), capabilities: new Set(['mission:transition']),
-      command: { type: 'rebound-to-active', agent: IMPLEMENTER, cause: { kind: 'integration-gate-failure', gate: 'unit' }, occurredAt: APPROVED_AT }, actor: IMPLEMENTER, occurredAt: APPROVED_AT,
-    });
-    assert.equal(rebound.status, 'completed');
-    const retained = await currentReviewOf(fixture);
-    const retainedDecision = currentReviewRound(retained).decision;
-    assert.ok(retainedDecision?.kind === 'approved');
-    assert.equal(retainedDecision.revocation, undefined);
-    const withdrawal = await fixture.lifecycle.transition({ operationId: 'changed-repair', missionId: missionId(SLUG), capabilities: new Set(['mission:transition']),
-      command: { type: 'revoke-approval', review: revokeApprovedDecision(retained, currentReviewRound(retained).number, { revokedAt: APPROVED_AT, revokedBy: 'workflow', reason: 'Repair changed patch', cause: { kind: 'integration-gate-failure', gate: 'unit' } }) }, actor: IMPLEMENTER, occurredAt: APPROVED_AT });
-    assert.equal(withdrawal.status, 'completed');
-    const review = await currentReviewOf(fixture);
-    const formerApproval = review.rounds.at(-2)?.decision;
-    assert.equal(formerApproval?.kind, 'approved');
-    assert.ok(formerApproval?.kind === 'approved' && formerApproval.revocation);
-    assert.equal(currentReviewRound(review).decision, null);
-    const rejected = await fixture.lifecycle.transition({
-      operationId: 'integration-repair-return', missionId: missionId(SLUG), capabilities: new Set(['mission:transition']),
-      command: { type: 'approve', review: strandedApprovedReview() }, actor: REVIEWER, occurredAt: APPROVED_AT,
-    });
-    assert.notEqual(rejected.status, 'completed');
-    assert.equal(await missionStatus(fixture), 'active');
-    await transitionReviewRepair(SLUG,
-      { destination: 'review', reviewerEligibility: REVIEWER_ELIGIBILITY }, IMPLEMENTER, fixture.store, fixture.lifecycle);
-    const approve = () => recordApproval(SLUG, { comment: null, decidedAt: APPROVED_AT, source: { kind: 'local' } }, {
+    const gate = { key: 'unit', command: 'npm test', order: 0 };
+    const cause = { kind: 'integration-gate-failure' as const, gate: gate.key, command: gate.command, log: 'AssertionError' };
+    const approve = () => recordApproval(SLUG, { comment: null, decidedAt: new Date().toISOString(), source: { kind: 'local' } }, {
       missionStore: fixture.store, lifecycleService: fixture.lifecycle,
     });
-    assert.equal((await approve()).outcome, 'recorded');
+    const step = createIntegrationGateStep(stubIntegrateWorkflowPorts({
+      gates: {
+        resolveIntegrationVerificationWorktree: () => fixture.root,
+        captureFinalIntegrationTree: () => ({ ok: true, rootDir: fixture.root, commit: 'rev-2', tree: 'tree' }),
+        loadPhaseGates: () => [gate],
+        loadRequirePreIntegration: () => true,
+        runPhaseGates: async () => phaseGateResult({ ok: false, failedGate: { ...gate, exitCode: 1 }, error: cause.log }),
+      },
+      verification: { formatVerificationCommand: () => gate.command },
+    }));
+    let freshReviewRan = false;
+    await assert.rejects(step.runRequiredLocalGates({
+      slug: SLUG, context: integrationContext({ baseWorktree: fixture.root, taskAssignee: IMPLEMENTER }),
+      missionLoad: await fixture.store.load(missionId(SLUG)),
+      missionServices: integrationServices({ store: fixture.store, lifecycle: fixture.lifecycle }),
+      realAgent: null, realAgentModel: null,
+      seams: {
+        startAgentFn: async () => assert.fail('launch belongs to the injected repair boundary'),
+        applyAgentFallbackFn: async () => IMPLEMENTER,
+        transitionTaskFn: async () => true,
+        routeIntegrationGateFailureFn: async ({ reactivateMissionFn }) => {
+          await reactivateMissionFn!(SLUG);
+          const judgment = currentReviewRound(await currentReviewOf(fixture)).decision;
+          assert.ok(judgment?.kind === 'approved' && !judgment.revocation);
+          return { route: 'revision-changed', rebounds: 1, approvedRevision: 'rev-2', repairedRevision: 'rev-3',
+            cause, invalidation: { ok: true, dismissed: [], errors: [] } };
+        },
+        reReviewFn: async () => {
+          const review = await currentReviewOf(fixture);
+          const formerApproval = review.rounds.at(-2)?.decision;
+          assert.ok(formerApproval?.kind === 'approved');
+          assert.equal(formerApproval.supersession?.supersedingRevision, 'rev-3');
+          assert.deepEqual(formerApproval.revocation?.cause, cause);
+          assert.equal(await missionStatus(fixture), 'active');
+          assert.equal(currentReviewRound(review).decision, null);
+          assert.equal(currentReviewRound(review).subject.revision, 'rev-3');
+          await transitionReviewRepair(SLUG,
+            { destination: 'review', reviewerEligibility: REVIEWER_ELIGIBILITY }, IMPLEMENTER, fixture.store, fixture.lifecycle);
+          assert.equal((await approve()).outcome, 'recorded');
+          freshReviewRan = true;
+          return true;
+        },
+      },
+    }), { name: 'IntegrationStopsForHuman' });
+    assert.equal(freshReviewRan, true);
     const events = await laneEvents(fixture);
     await approve();
     assert.equal(await missionStatus(fixture), 'integration');
@@ -254,28 +275,6 @@ test('integration repair retains judgment until a changed patch withdraws it, wi
     assert.deepEqual(events.map(event => [event.from_status, event.to_status, event.trigger]), [
       ['integration', 'active', 'rebound-to-active'], ['active', 'review', 'submit-for-review'], ['review', 'integration', 'approve'],
     ]);
-  } finally { await closeFixture(fixture); }
-});
-
-test('changed validated repair opens and reports review at its candidate revision (PX-0054.03)', async () => {
-  let approved = startReview({ change: PULL_REQUEST, revision: changeRevision('rev-1'), baseline: changeRevision('base') }, REVIEWER, IMPLEMENTER, HANDOFF_AT, REVIEWER_ELIGIBILITY);
-  approved = applyReviewerCommand(approved, { type: 'approve', revision: changeRevision('rev-1'), decidedAt: APPROVED_AT, comment: null, source: { kind: 'local' } });
-  const fixture = await openFixture(seedMission('integration', approved));
-  try {
-    const rebound = await fixture.lifecycle.transition({ operationId: 'validated-repair', missionId: missionId(SLUG), capabilities: new Set(['mission:transition']),
-      command: { type: 'rebound-to-active', agent: IMPLEMENTER, cause: { kind: 'integration-gate-failure', gate: 'unit' }, occurredAt: '2026-09-20T14:05:00Z' },
-      actor: IMPLEMENTER, occurredAt: '2026-09-20T14:05:00Z' });
-    assert.equal(rebound.status, 'completed');
-    const evidence = { reconcileHumanFeedback: async () => true, samePatch: async () => false, now: () => '2026-09-20T15:00:00Z',
-      validation: async () => ({ missionId: SLUG, sha: 'rev-2', baseline: 'base', hooks: ['unit'], createdAt: '2026-09-20T14:30:00Z', reference: 'operational_history:7' }) };
-    assert.equal(await retainIntegrationApproval({ slug: SLUG, services: integrationServices({ store: fixture.store, lifecycle: fixture.lifecycle }), evidence,
-      candidate: { revision: 'rev-2', baseline: 'base' }, head: () => 'rev-2' }), 'changed');
-    const changed = await currentReviewOf(fixture);
-    assert.equal(currentReviewRound(changed).subject.revision, 'rev-2');
-    const summary = integrationRepairSummary(latestIntegrationRepair((await fixture.store.load(missionId(SLUG)) as { kind: 'found'; mission: Mission }).mission)!);
-    assert.match(summary, /validated rev-2 at 2026-09-20T14:30:00Z/);
-    assert.match(summary, /fresh review round 2 handed to configured-reviewer for rev-2 at 2026-09-20T15:00:00Z/);
-    assert.doesNotMatch(summary, /validated rev-1/);
   } finally { await closeFixture(fixture); }
 });
 
@@ -384,7 +383,7 @@ test('operator correction of a stranded active approval preserves history and op
 });
 
 test('production CLI autonomous re-review and its decision owners keep authoritative lanes correct', async (t) => {
-  const slug = 'task-2582';
+  const slug = 'px-2582';
   const reviewer = agentFamily('codex');
   const implementer = agentFamily('custom');
   const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
@@ -401,7 +400,6 @@ test('production CLI autonomous re-review and its decision owners keep authorita
   const primaryRepo = path.join(root, 'repo');
   const repo = path.join(root, 'repo-mission');
   const stateHome = path.join(root, 'state');
-  fs.mkdirSync(path.join(primaryRepo, 'backlog', 'tasks'), { recursive: true });
   fs.mkdirSync(path.join(primaryRepo, 'config'), { recursive: true });
   // POMDP owns scheduling and an unusable artifact starts no work, so the fixture pins a usable synthetic one.
   const policy = fixturePolicyBinding();
@@ -421,16 +419,16 @@ test('production CLI autonomous re-review and its decision owners keep authorita
   // Match the product checkout: retained runtime output (gate-run records) is not mission input.
   fs.writeFileSync(path.join(primaryRepo, '.gitignore'), '.workflow/\n');
   fs.writeFileSync(path.join(primaryRepo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
-  fs.writeFileSync(path.join(primaryRepo, 'backlog', 'tasks', `${slug}.md`), `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: review\nassignee: [custom]\nlabels: []\n---\n`);
   const git = (args: string[]) => {
     const result = spawnSync('git', args, { cwd: primaryRepo, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
   };
-  git(['init', '-b', 'main']); git(['config', 'user.name', 'Fixture']); git(['config', 'user.email', 'fixture@example.com']);
-  git(['add', '.']); git(['commit', '-m', 'fixture']); git(['worktree', 'add', '-b', `mission/${slug}`, repo]);
+  seedGit(primaryRepo, [['init', '-b', 'main'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.com'],
+    ['add', '.'], ['commit', '-m', 'fixture'], ['worktree', 'add', '-b', `mission/${slug}`, repo]]);
   // The policy reads the change's identity against main, so the mission branch carries a real change.
   fs.writeFileSync(path.join(repo, 'feature.txt'), 'mission change\n');
-  git(['-C', repo, 'add', 'feature.txt']); git(['-C', repo, 'commit', '-m', 'mission change']);
+  const head = seedGit(repo, [['add', 'feature.txt'], ['commit', '-qm', 'mission change'], ['rev-parse', 'HEAD']]);
   fs.mkdirSync(stateHome, { recursive: true });
   // Eligibility is neutral; legacy blocklist discovery is a separate contract.
   fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n');
@@ -439,9 +437,14 @@ test('production CLI autonomous re-review and its decision owners keep authorita
   await database.open({ path: databasePath });
   const store = new SqliteMissionStore(database);
   // The policy reads change identity from git, so the seeded round names the mission branch's real head.
-  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
   const seed = seedMission('review', startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision(head) }, reviewer, implementer, HANDOFF_AT, eligibility));
-  await store.save({ ...seed, repositoryId: repositoryId('repo'), id: missionId(slug), checkpoints: seed.checkpoints.map(checkpoint => ({ ...checkpoint, missionId: missionId(slug) })), assignee: implementer }, null);
+  await store.save({ ...seed, repositoryId: repositoryId('repo'), id: missionId(slug), assignee: implementer,
+    brief: { goal: 'Review the fixture repair', why: 'Exercise round progression', scope: 'feature.txt', outOfScope: [] },
+    declaredGates: [':'], successCriteria: ['fixture change recorded'], completedSuccessCriteria: [0],
+    checkpoints: [{ missionId: missionId(slug), name: 'CP-1', nextActionText: 'Independent review',
+      goalCheck: [{ criterion: 'fixture change recorded', evidence: 'feature.txt:1' }],
+      recording: { recordedAt: HANDOFF_AT, recordedRound: 1, missionRevision: 1 } }],
+  }, null);
   // The review executor uses the production registry in-process. Verdict/resolve
   // still cross real pinned CLI processes, using the canonical bundle in prebuilt
   // lanes and a current-source fixture bundle in focused lanes.
@@ -470,13 +473,22 @@ test('production CLI autonomous re-review and its decision owners keep authorita
     requireWorkflowOwner(operation, 1);
   } });
   await installReviewRepairAgent({ resolve: async ({ slug: resolvedSlug, version, worktree }) => {
+    fs.writeFileSync(path.join(worktree, 'feature.txt'), 'repaired mission change\n');
+    git(['-C', worktree, 'commit', '-am', 'repair fixture deliverable']);
     const revision = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).stdout.trim();
+    const id = missionId(resolvedSlug);
+    const checkpoint = await new MissionCheckpointService(store).record({ operationId: 'fixture-repair-proof', missionId: id,
+      capabilities: new Set(['checkpoint:record']), expectedVersion: version as MissionVersion,
+      checkpoint: { missionId: id, name: 'CP-1', nextActionText: 'Independent review',
+        goalCheck: [{ criterion: 'fixture change recorded', evidence: 'feature.txt:1' }] } });
+    assert.equal(checkpoint.status, 'completed', checkpoint.error?.message ?? 'fixture checkpoint recorded');
     const resolved = await recordImplementerResolution(resolvedSlug, {
       itemDispositions: [{ kind: 'fixed', findingId: reviewFindingId('F1') }],
       evidence: 'Fixture repair recorded', resultingRevision: revision,
-      respondedAt: new Date().toISOString(), expectedVersion: version,
+      respondedAt: new Date().toISOString(), expectedVersion: checkpoint.value!.version,
     }, { missionStore: store });
     assert.deepEqual(resolved, { outcome: 'recorded' });
+    fs.writeFileSync(path.join(worktree, 'repair-notes.txt'), 'left uncommitted by the repair agent\n');
   }, approve: async ({ slug: approvedSlug, version }) => {
     const loaded = await store.load(missionId(approvedSlug));
     assert.equal(loaded.kind, 'found');
@@ -494,13 +506,14 @@ test('production CLI autonomous re-review and its decision owners keep authorita
     baseCwd: repo, environment, log: line => { output.push(String(line)); return null; }, error: line => { output.push(String(line)); return null; },
   });
   assert.equal(code, 0, output.join('\n'));
+  assert.equal(git(['-C', repo, 'show', 'HEAD:repair-notes.txt']), 'left uncommitted by the repair agent');
   const loaded = await store.load(missionId(slug));
-  assert.equal(loaded.kind === 'found' && loaded.mission.status, 'integration', output.join('\n'));
+  assert.equal(loaded.kind === 'found' && loaded.mission.status, 'review', output.join('\n'));
   const events = await database.query<LaneEventRow>('SELECT from_status, to_status, trigger FROM board_lane_events WHERE mission_id = ? ORDER BY id', [slug]);
-  assert.deepEqual(events.map(e => [e.from_status, e.to_status]), [['review', 'active'], ['active', 'review'], ['review', 'integration']]);
+  assert.deepEqual(events.map(e => [e.from_status, e.to_status]), [['review', 'active'], ['active', 'review']]);
   const observations = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(observations.map(o => [o.phase, o.status]), [['review', 'review'], ['review-complete', 'active'], ['repair', 'active'], ['repair-complete', 'active'], ['review', 'review'], ['review-complete', 'review']]);
-  // The reviewer records the verdict on the review lane; the policy scheduler then asks the lifecycle owner for integration.
+  // The recorded reviewer verdict leaves the lane at review for the human turn.
   assert.ok(observations.filter(o => o.entry).every(o => o.entry === entry && o.cli.startsWith(path.join(stateHome, 'cli'))));
   console.log('[task-2582-cli-proof]', JSON.stringify({ entry, observations, events: events.map(event => ({ ...event })) }));
 
@@ -699,23 +712,9 @@ test('request-changes -> fixes -> re-review -> approve moves the Mission active 
     }, { missionStore: fixture.store, lifecycleService: fixture.lifecycle });
     assert.equal(resolved.outcome, 'recorded', `implementer resolution records: ${resolved.outcome === 'failed' ? resolved.diagnostic : ''}`);
 
-    // 5. the loop opens round 2 at its handoff boundary — the same call the
-    //    autonomous loop makes, with the real store and lifecycle service.
-    const round2Open = await openReviewRound(SLUG, new ReviewState(SLUG, {
-      reviewer: REVIEWER,
-      implementer: IMPLEMENTER,
-      round: 2,
-      startedAt: ROUND_2_AT,
-    }, fixture.store), {
-      worktree: fixture.root,
-      log: () => undefined,
-      error: () => undefined,
-      missionStore: fixture.store,
-      lifecycleService: fixture.lifecycle,
-    });
-    if (round2Open.ok === false) {
-      return assert.fail(`the round-open boundary did not commit: ${round2Open.diagnostic}`);
-    }
+    // 5. Verified review preparation submits round 2 through the lifecycle boundary.
+    const round2Open = await submitVerifiedRound2(fixture.lifecycle, await currentReviewOf(fixture));
+    assert.equal(round2Open.status, 'completed', round2Open.error?.message ?? 'fixture review round submitted');
 
     // 6. the reviewer approves round 2 — the approval boundary.
     const approved = await recordApproval(SLUG, {
@@ -785,7 +784,17 @@ test('flat bookkeeping cannot settle an approved active Mission (TASK-2582, TASK
   }
 });
 
-test('a round-open boundary whose authoritative transition cannot commit stops the round', async () => {
+function submitVerifiedRound2(lifecycle: MissionLifecycleService, prior: Review) {
+  const review = beginNextReviewRound(prior, REVIEWER, IMPLEMENTER, ROUND_2_AT, REVIEWER_ELIGIBILITY);
+  return lifecycle.transition({
+    operationId: `review-preparation-${SLUG}`, missionId: missionId(SLUG), capabilities: new Set(['mission:transition']),
+    command: { type: 'submit-for-review', gatesPassed: true, review, reviewerEligibility: REVIEWER_ELIGIBILITY,
+      preparedRevision: currentReviewRound(review).subject.revision },
+    actor: REVIEWER, occurredAt: ROUND_2_AT,
+  });
+}
+
+test('a review submission whose authoritative transition cannot commit stops the round', async () => {
   const readyForNextRound = (() => {
     const round1 = startReview(
       { change: PULL_REQUEST, revision: changeRevision('rev-1') },
@@ -820,23 +829,9 @@ test('a round-open boundary whose authoritative transition cannot commit stops t
         throw new Error('lane event storage unavailable');
       },
     });
-    const state = new ReviewState(SLUG, {
-      reviewer: REVIEWER,
-      implementer: IMPLEMENTER,
-      round: 2,
-      startedAt: ROUND_2_AT,
-    }, refusingStore);
-    const result = await openReviewRound(SLUG, state, {
-      worktree: fixture.root,
-      log: () => undefined,
-      error: () => undefined,
-      missionStore: refusingStore,
-      lifecycleService: new MissionLifecycleService(refusingStore),
-    });
-    assert.equal(result.ok, false, 'the boundary reports the failed authoritative transition');
-    if (!result.ok) {
-      assert.match(result.diagnostic, /active → review transition failed/i, 'the diagnostic names the failed boundary');
-    }
+    const result = await submitVerifiedRound2(new MissionLifecycleService(refusingStore), readyForNextRound);
+    assert.equal(result.status, 'failed', 'the boundary reports the failed authoritative transition');
+    assert.match(result.error?.message ?? '', /lane event storage unavailable/i);
     // F8: a refused transition must not leave the advanced round persisted
     // over a still-active Mission — the round advance and the lane event
     // commit as one unit, so nothing landed before the failure.
@@ -977,13 +972,12 @@ test('a failing review-state persist at the round-open boundary stops the round'
       stage: 'write' as const,
       diagnostic: 'operator database write refused',
     });
-    const result = await openReviewRound(SLUG, state, {
+    const result = await persistReviewingRound(SLUG, state, {
       worktree: fixture.root,
       log: () => undefined,
       error: () => undefined,
       writeReviewStateFn: failingWrite as typeof writeReviewState,
       missionStore: fixture.store,
-      lifecycleService: fixture.lifecycle,
     });
     assert.equal(result.ok, false, 'the boundary reports the persist failure instead of opening the round');
     if (!result.ok) {
@@ -993,4 +987,3 @@ test('a failing review-state persist at the round-open boundary stops the round'
     await closeFixture(fixture);
   }
 });
-

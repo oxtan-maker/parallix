@@ -22,7 +22,6 @@ import { abortWith } from './support.js';
 import { integrationSeams } from '../integrate-entry.js';
 import type { IntegrateOptions } from '../integrate-workflow.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
-import { pendingIntegrationApproval } from '../../domain/integration-repair-policy.js';
 import { staleApprovalRecovery } from '../approval-coverage.js';
 
 export interface TestsActionRequest {
@@ -45,6 +44,7 @@ export interface TestsActionRequest {
 
 /** The gate-run writer's identity for the verdict: which run, on which revision, with which per-hook results. */
 export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'>;
+type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, 'status'>;
 
 export type TestsActionHandoffReason =
   | 'concurrent-entry' | 'mission-unavailable' | 'mission-checkout-unavailable' | 'rebase-dead-end'
@@ -66,8 +66,8 @@ export type TestsActionOutcome =
 /** How the gate-step owner settled the action; the record only supplies identity. */
 type GateStepDecision =
   | { readonly kind: 'passed' }
-  | { readonly kind: 'retry-selected'; readonly redRun: IntegrationGateRunRecord | null }
-  | { readonly kind: 'routed'; readonly route: IntegrationGateRoute; readonly redRun: IntegrationGateRunRecord | null }
+  | { readonly kind: 'retry-selected'; readonly redRun: RecordedGateResult | null }
+  | { readonly kind: 'routed'; readonly route: IntegrationGateRoute; readonly redRun: RecordedGateResult | null }
   | { readonly kind: 'repair-refused'; readonly detail: string }
   | { readonly kind: 'stopped'; readonly detail: string };
 
@@ -82,13 +82,13 @@ function handoff(reason: TestsActionHandoffReason, detail: string): TestsActionO
   return { kind: 'human-handoff', reason, detail };
 }
 
-function evidenceOf(run: IntegrationGateRunRecord): TestsActionEvidence {
+function evidenceOf(run: RecordedGateResult): TestsActionEvidence {
   return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes };
 }
 
 /** A run this action settled: identified, on the tested head, and not the record that existed before it. */
-function freshRun(run: IntegrationGateRunRecord | null, head: string | null, previous: IntegrationGateRunRecord | null,
-  status: IntegrationGateRunRecord['status']): run is IntegrationGateRunRecord {
+function freshRun(run: RecordedGateResult | null, head: string | null, previous: IntegrationGateRunRecord | null,
+  status: RecordedGateResult['status']): run is RecordedGateResult {
   return run !== null && run.status === status && run.gateRunId !== null && head !== null && run.revision === head
     && run.gateRunId !== previous?.gateRunId;
 }
@@ -117,7 +117,7 @@ function stoppedByGateStep(ports: IntegrateWorkflowPorts, error: unknown): boole
 }
 
 /** Map the gate step's own decision to a completion edge; the record never upgrades it. */
-async function settle(slug: string, decision: GateStepDecision, run: IntegrationGateRunRecord | null, tested: string | null,
+async function settle(slug: string, decision: GateStepDecision, run: RecordedGateResult | null, tested: string | null,
   previous: IntegrationGateRunRecord | null): Promise<TestsActionOutcome> {
   if (decision.kind === 'repair-refused') { return handoff('repair-refused', decision.detail); }
   if (decision.kind === 'retry-selected') {
@@ -150,6 +150,12 @@ function claimRefused(ports: IntegrateWorkflowPorts, slug: string): TestsActionO
 
 function readGateRun(ports: IntegrateWorkflowPorts, checkout: string): IntegrationGateRunRecord | null {
   try { return ports.gates.readGateRun?.(checkout) ?? null; } catch { return null; }
+}
+
+function readGateResult(ports: IntegrateWorkflowPorts, checkout: string): RecordedGateResult | null {
+  try {
+    return ports.gates.readGateResult ? ports.gates.readGateResult(checkout) : readGateRun(ports, checkout);
+  } catch { return null; }
 }
 
 function staleApprovalDetail(ports: IntegrateWorkflowPorts, slug: string, checkout: string, review?: Mission['review']): string | null {
@@ -215,13 +221,13 @@ async function runTestsActionGates(ports: IntegrateWorkflowPorts, dependencies: 
   request: TestsActionRequest, context: IntegrationContext, services: IntegrationMissionServices,
   checkout: string): Promise<GateStepDecision> {
   let route: IntegrationGateRoute | null = null;
-  let redRun: IntegrationGateRunRecord | null = null;
+  let redRun: RecordedGateResult | null = null;
   let routed = false;
   let retrySelected = false;
   const jointRepair = request.jointRepair;
   const seams: IntegrateSeams = { ...request.seams, routeIntegrationGateFailureFn: async failure => {
     routed = true;
-    redRun = readGateRun(ports, checkout);
+    redRun = readGateResult(ports, checkout);
     await request.beforeRepair?.();
     route = await request.seams.routeIntegrationGateFailureFn(failure);
     return route;
@@ -230,9 +236,9 @@ async function runTestsActionGates(ports: IntegrateWorkflowPorts, dependencies: 
   try {
     await dependencies.runRequiredLocalGates({ slug: request.slug, context, missionLoad, missionServices: services,
       realAgent: request.realAgent ?? null,
-      realAgentModel: request.realAgentModel ?? null, seams, configuration: request.configuration,
+      realAgentModel: request.realAgentModel ?? null, seams, configuration: request.configuration, reviewOwnsContinuation: true,
       ...(jointRepair ? { retryFailedTestsWithoutRepair: async revision => {
-        redRun = readGateRun(ports, checkout);
+        redRun = readGateResult(ports, checkout);
         retrySelected = await jointRepair(revision);
         return retrySelected;
       } } : {}) });
@@ -275,7 +281,6 @@ function lifecycleAllowsTests(mission: Mission): boolean {
 /** An approval whose reviewed head moved is refused here, naming the automatic fresh-review recovery. */
 function staleApprovalHandoff(ports: IntegrateWorkflowPorts, slug: string, context: IntegrationContext,
   mission: Mission): TestsActionOutcome | null {
-  if (pendingIntegrationApproval(mission)) { return null; }
   const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
   const detail = staleApprovalDetail(ports, slug, checkout, mission.review);
   return detail ? handoff('stale-approval', detail) : null;
@@ -316,7 +321,8 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
       return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true, repairRoute: null };
     }
     const decision = await runTestsActionGates(ports, dependencies, request, context, services, checkout);
-    return await settle(slug, decision, readGateRun(ports, checkout), tested, previous);
+    const settledRun = decision.kind === 'passed' || decision.kind === 'stopped' ? readGateResult(ports, checkout) : null;
+    return await settle(slug, decision, settledRun, tested, previous);
   }
 
   /** Run one policy-selected tests action under the mission's exclusive integration claim. */

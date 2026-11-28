@@ -191,7 +191,7 @@ async function reboundHookFailure(
         if (port.missionServices) {
           const services = await port.missionServices(executionRoot);
           const actual = launchResult?.agent || original;
-          await recordImplementerLaunch(slug, actual, services.store, services.lifecycle);
+          await recordImplementerLaunch(slug, actual, services.store, services.lifecycle, 'rebase');
           return actual;
         }
         const live = liveMissionExecutionContext(slug, port.resolveExecutionContext(slug, executionRoot));

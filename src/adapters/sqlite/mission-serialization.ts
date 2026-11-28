@@ -1,6 +1,5 @@
 import { operatorSourceFor, decisionSourceFor } from './review-decision-source.js';
 import { requireReviewPhase } from '../../domain/review-phase-policy.js';
-import { parseIntegrationRepairAssessment } from '../../domain/integration-repair-record.js';
 import { agentFamily } from '../../domain/agents.js';
 import type { CheckpointData, GoalCheckRow } from '../../domain/checkpoint.js';
 import { externalTaskRef, type ExternalTaskRef } from '../../domain/external-task.js';
@@ -133,8 +132,6 @@ export interface MissionReviewRoundRecord {
   readonly decision_comment: string | null;
   readonly operator_author?: string | null;
   readonly classifier_source?: string | null;
-  readonly integration_repair_assessment?: string | null;
-  readonly mechanical_source?: string | null;
   readonly approval_source_kind: string | null;
   readonly approval_source_provider: string | null;
   readonly revoked_at: string | null;
@@ -486,7 +483,6 @@ function reviewRoundFrom(
   const itemDispositions = parseItemDispositions(row.item_dispositions);
 
   return {
-    ...(row.integration_repair_assessment ? { integrationRepairAssessment: parseIntegrationRepairAssessment(row.integration_repair_assessment) } : {}),
     number: requiredInteger(row.round_number, 'review round number', 1),
     subject: { change, revision: changeRevision(row.revision), ...(row.review_baseline ? { baseline: changeRevision(row.review_baseline) } : {}) },
     reviewer: agentFamily(row.reviewer),

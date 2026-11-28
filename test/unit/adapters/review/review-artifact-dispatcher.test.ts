@@ -16,6 +16,7 @@ import { resolveConfiguration } from '../../../../src/composition/config.js';
 import type { MissionStore } from '../../../../src/application/domain-ports.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 
 const ARTIFACT_REBOUND_ATTEMPTS = DEFAULT_REBOUND_ATTEMPTS;
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
@@ -165,6 +166,23 @@ test('concurrent reviewer verdicts retry bounded automatic-version conflicts but
     });
     assert.equal(attempts, expectedVersion === undefined ? 2 : 1);
     assert.equal(result.ok, expectedVersion === undefined, 'an explicit stale version is never silently refreshed');
+  }
+});
+
+test('typed approval records a verdict and leaves promotion to POMDP (PX-0079)', async () => {
+  const slug = 'test-verdict-approval';
+  for (const authority of ['reviewer', 'operator'] as const) {
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review: pendingReview(slug) }));
+    const result = await consumeReviewerArtifacts(slug, 'claude', {
+      executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/isolated/mission' }),
+      providerEnabled: false, missionStore: store, lifecycleService: new MissionLifecycleService(store),
+      revision: 'fixture-revision', output: { findings: [], comment: 'approved', verdict: 'approve', authority },
+      readReviewStateFn: () => ({ round: 1, phase: 'reviewing' }), log: () => {}, error: assert.fail,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(store.mission().review?.rounds.at(-1)?.decision?.kind, 'approved');
+    assert.equal(store.mission().status, 'review', authority);
+    assert.deepEqual(store.events, []);
   }
 });
 

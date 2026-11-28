@@ -663,8 +663,8 @@ test('typed failure reason round-trips with process and completeness metadata wh
     const old = lookupRecoveryEvidence({ cwd: original.cwd, incidentId: original.incidentId, attempt: 1, fs: memory });
     assert.equal(old.ok, true);
     assert.equal(old.evidence?.failureReason, undefined);
-    const diagnostic = 'Integration repair must prove approval retention; Forgejo token expired is conflicting diagnostic text';
-    const reason = { version: 1, code: 'approval-retention-pending', source: 'lifecycle', context: { operation: 'submit-for-review' } } as const;
+    const diagnostic = 'Mission transition is invalid; Forgejo token expired is conflicting diagnostic text';
+    const reason = { version: 1, code: 'state-machine', source: 'lifecycle', context: { operation: 'submit-for-review' } } as const;
     const captured = await captureGateFailureEvidence({ kind: 'review-preparation-verification', error: diagnostic, failureReason: reason }, '/isolated-mission', {
       slug: 'task-retention', worktree: '/isolated-mission', implementer: 'codex', log: () => {}, error: () => {},
       startAgent: async () => assert.fail('capture does not launch'), verify: () => assert.fail('capture does not verify'),
@@ -675,7 +675,7 @@ test('typed failure reason round-trips with process and completeness metadata wh
     assert.deepEqual(reloaded.evidence?.failureReason, reason);
     const classified = classifyRecoveryReason({ kind: 'review-preparation-verification', error: 'rewritten wording', failureReason: reloaded.evidence?.failureReason });
     assert.equal(classified.failureClass, 'StateMachineViolation');
-    assert.equal(classified.dispatchAction, 'AutoRepair');
+    assert.equal(classified.dispatchAction, 'HumanOnly');
     assert.equal(classified.isRelaunchable, false);
     // A typed code cannot turn truncated output into complete capture.
     files.set(metadata, JSON.stringify({ ...legacy, failureReason: { version: 1, code: 'gate-failed' }, captureComplete: false, truncatedFrom: 'stdout' }));

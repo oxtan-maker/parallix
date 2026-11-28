@@ -293,7 +293,7 @@ function sequencerMetadata(gitDir: string, rebaseDir: string | null, fsModule: N
   return { branch, otherOperation };
 }
 
-export function detectRebaseState(cwd: string = process.cwd(), options: DetectRebaseOptions = {}): RebaseStateResult {
+function rebaseDirectories(cwd: string, options: DetectRebaseOptions) {
   const { gitRunner = git, fsModule = fsMod, pathModule = pathMod } = options;
   const gitDirResult = gitRunner(['-C', cwd, 'rev-parse', '--git-dir']);
   const resolvedGitDir = gitDirResult.status === 0
@@ -307,6 +307,23 @@ export function detectRebaseState(cwd: string = process.cwd(), options: DetectRe
   const rebaseDir = fsModule.existsSync(rebaseMergeDir)
     ? rebaseMergeDir
     : (fsModule.existsSync(rebaseApplyDir) ? rebaseApplyDir : null);
+  return { gitDir, rebaseDir };
+}
+
+function readUnmergedFiles(cwd: string, gitRunner: GitRunner): string[] {
+  const result = gitRunner(['-C', cwd, 'ls-files', '-u', '-z']);
+  return result.status === 0 ? parseUnmergedFiles(result.stdout) : [];
+}
+
+/** The scheduling guard also treats unresolved index entries as unfinished. */
+export function hasUnfinishedRebase(cwd: string, options: DetectRebaseOptions = {}): boolean {
+  const { rebaseDir } = rebaseDirectories(cwd, options);
+  return rebaseDir !== null || readUnmergedFiles(cwd, options.gitRunner ?? git).length > 0;
+}
+
+export function detectRebaseState(cwd: string = process.cwd(), options: DetectRebaseOptions = {}): RebaseStateResult {
+  const { gitRunner = git, fsModule = fsMod, pathModule = pathMod } = options;
+  const { gitDir, rebaseDir } = rebaseDirectories(cwd, options);
 
   const headResult = gitRunner(['-C', cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD']);
   const detached = headResult.status !== 0;
@@ -320,8 +337,7 @@ export function detectRebaseState(cwd: string = process.cwd(), options: DetectRe
   const rebaseHeadResult = gitRunner(['-C', cwd, 'rev-parse', '-q', '--verify', 'REBASE_HEAD']);
   const rebaseHead = rebaseHeadResult.status === 0 ? rebaseHeadResult.stdout.trim() : '';
 
-  const unmergedResult = gitRunner(['-C', cwd, 'ls-files', '-u', '-z']);
-  const unmergedFiles = unmergedResult.status === 0 ? parseUnmergedFiles(unmergedResult.stdout) : [];
+  const unmergedFiles = readUnmergedFiles(cwd, gitRunner);
 
   const inProgress = Boolean(rebaseDir || unmergedFiles.length > 0);
 

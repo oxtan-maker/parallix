@@ -110,7 +110,7 @@ function launchIdentityOptions(options: RebaseCommandOptions, launch: NonNullabl
     const services = options.missionIdentityServices ?? options.missionServicesFn;
     if (services) {
       const authority = await services(options.executionContext.missionWorktree);
-      await recordImplementerLaunch(String(launch.slug), event.agent, authority.store, authority.lifecycle);
+      await recordImplementerLaunch(String(launch.slug), event.agent, authority.store, authority.lifecycle, 'rebase');
     }
     await launch.onLaunch?.(event);
     } };

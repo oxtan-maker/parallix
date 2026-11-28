@@ -128,6 +128,7 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   'integration/sqlite/sqlite-operator-state.integration.test.ts',
   'integration/sqlite/sqlite-import-and-audit.integration.test.ts',
   'integration/sqlite/sqlite-mission-store.integration.test.ts',
+  'integration/sqlite/mission-review-round-compatibility.test.ts',
   // TASK-2706: exercises the transactional legacy adhoc id rewrite over real
   // SQLite. Real SQLite is a clean-runner dependency, so CI-safe.
   'integration/sqlite/legacy-adhoc-migration.integration.test.ts',
@@ -256,7 +257,6 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   // the integration layer rather than the CPU-budgeted unit tier.
   'integration/integrate/integration-repair-review-loop.test.ts',
   'integration/integrate/lead-review-forwarding.test.ts',
-  'integration/integrate/integration-approval-restoration.test.ts',
   // TASK-2525.03: reads repository configuration and creates a temporary Git
   // repository to prove local branch discovery. A clean GitHub runner provides
   // every dependency, so it is CI-safe.

@@ -115,6 +115,9 @@ test('TASK-2528: a post-integration-error repair that changes the mission diff c
     'a repair that changed the approved diff must not report the route the caller merges on',
   );
   assert.equal(route.route, 'revision-changed', 'the changed revision is its own operator-facing route');
+  assert.deepEqual(route.cause, {
+    kind: 'integration-gate-failure', gate: 'integration-suite', command: GATE_COMMAND, log: failedGate().stderr,
+  });
   assert.deepEqual(h.transitions, [SLUG], 'the mission is handed back to the implementer exactly once');
   assert.equal(h.invalidations.length, 1, 'the standing approval is invalidated exactly once');
   assert.deepEqual(h.invalidations[0], { slug: SLUG, branch: `mission/${SLUG}` });
@@ -130,17 +133,6 @@ test('TASK-2528: an unchanged retry after the same integration error still lands
 
   assert.equal(route.route, 'fixed', 'an unchanged retry keeps the route its still-current approval allows');
   assert.deepEqual(h.invalidations, [], 'an unchanged retry never retracts the approval');
-});
-
-test('a concurrent withdrawal cannot take the fixed route even when the tree is unchanged (TASK-2820)', async () => {
-  const h = harness();
-  const route = await routeIntegrationGateFailure({
-    ...routeArgs(h, false),
-    reactivateMissionFn: async () => true,
-    assessRepairFn: async () => 'blocked',
-  });
-  assert.equal(route.route, 'blocked');
-  assert.equal(h.invalidations.length, 0, 'the newer decision is not dismissed');
 });
 
 // ── Dismissal acts as the dedicated parallix login (TASK-2620) ───────────────

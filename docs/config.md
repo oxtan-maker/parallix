@@ -254,13 +254,12 @@ verification.
 
 Local integration validation follows the same completed-rebase rule. Wherever
 Parallix reuses a successful local integration result on its validated revision,
-such as repaired-gate validation at landing or repair resumption,
+such as current gate evidence at landing,
 integration-backed verification and the board, it
 also reuses it after a completed rebase, whatever the rebase brought in:
 upstream source, tests, dependencies or configuration, conflicts resolved in
 Parallix or a terminal, and chains of rebases. Reuse reports the original
-validated revision and time, and a retained approval also records the carried
-candidate and base. Only gates that passed are carried: a gate added upstream,
+validated revision and time. Only gates that passed are carried: a gate added upstream,
 a later failure, an unfinished rebase or an implementation commit outside a
 completed rebase still runs normally. Formal origin publication and CI verify
 the actual rebased candidate independently, so rebase-introduced problems are
@@ -741,8 +740,9 @@ that is, before the `review` → integration transition, not before the review
 itself. `preIntegration` gates run through the tests action that `px review` and
 `px active` enter for an approved candidate, or that a verification policy
 selects; `px integrate` never starts them. Integration admits and lands only
-from the current recorded passing run and refuses naming tests when that run is
-missing or stale, including after a rebase or base advance. `px integrate <slug>
+from the current recorded passing run. A fresh review of a repaired revision can
+use a passing run that already covers that revision. Integration refuses and
+names tests when the run is missing or stale, including after a rebase or base advance. `px integrate <slug>
 --dry-run` reports that readiness from recorded facts and runs no gate.
 Repairable failures of a tests-action run enter one retained integration repair
 handoff with a checkpoint per failed gate and must rerun the complete configured
@@ -948,10 +948,9 @@ Undecided rounds are excluded; decisions without classifier samples still count.
 First-review totals use the same rule, although the displayed comparison is for
 re-reviews.
 
-Each decided round has one decider: classifier, mechanical restoration or general
-reviewer. Classifier share divides classifier-decided rounds by all decided
-rounds; an empty period shows n/a. Mechanical restorations have their own column
-and do not contribute to the classifier numerator.
+Each decided round has one decider: classifier or general reviewer. Classifier
+share divides classifier-decided rounds by all decided rounds; an empty period
+shows n/a.
 
 Attempted, fell-back, called, omission-evidence and fallback-reason measurements
 come from samples, grouped by round and attributed by the latest sample time.

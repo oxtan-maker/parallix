@@ -241,7 +241,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
     onLaunch: async ({ agent }: { agent: string }) => {
       if (port.missionServices) {
         const services = await port.missionServices(executionRoot);
-        await recordImplementerLaunch(slug, agent, services.store, services.lifecycle);
+        await recordImplementerLaunch(slug, agent, services.store, services.lifecycle, 'rebase');
       }
     },
   };

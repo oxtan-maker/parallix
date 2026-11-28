@@ -447,6 +447,23 @@ test('public integration wrapper continues its admitted owner without readmissio
   finally { configureMissionWriteAuthorization(null); }
 });
 
+test('owned integration preserves approval authority only for a direct operator request (PX-0079)', async () => {
+  const requests: BoardCommandRequest[] = [];
+  const graph = { presentationCapabilities: { commandController: { dispatch: async (request: BoardCommandRequest) => {
+    requests.push(request);
+    return completed({});
+  } } }, operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
+  for (const operatorInvocation of [true, false]) {
+    const registry = { integrate: async () => {} } as Record<string, Command>;
+    ownWorkflowCli(registry, async () => graph, operatorInvocation);
+    await registry.integrate(['task-test']);
+  }
+  assert.deepEqual(requests.map(({ kind, operatorInvocation }) => ({ kind, operatorInvocation })), [
+    { kind: 'integrate:merge', operatorInvocation: true },
+    { kind: 'integrate:merge', operatorInvocation: false },
+  ]);
+});
+
 test('an agent-marked launch cannot start review preparation or integration through the workflow owner (TASK-2860)', async t => {
   t.after(() => configureMissionWriteAuthorization(null));
   const dispatched: BoardCommandRequest[] = [];
