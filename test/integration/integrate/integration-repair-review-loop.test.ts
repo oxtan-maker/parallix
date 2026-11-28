@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { format } from 'node:util';
 
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../../src/adapters/agents/agents.js';
 import { run } from '../../../src/composition/create-cli.js';
@@ -40,11 +41,14 @@ import { createMissionAuthority } from '../../../src/composition/mission-authori
 import { missionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
-import { readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
-import { syntheticPolicyArtifactV2 } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
+import { reviewJoinPolicyArtifact, syntheticPolicyArtifactV2 } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
+import { fakeLifecycleAgent } from '../../fixtures/e2e-lifecycle-fake-agent.js';
 import { captureRecoveryEvidence } from '../../../src/application/recovery-evidence.js';
 import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
+import { OperationalHistoryService } from '../../../src/application/services/operational-history-service.js';
+import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
 
 async function integrate(slug: string, worktree: string, args: string[] = []): Promise<number> {
   return await run(['integrate', slug, ...args], {
@@ -287,5 +291,51 @@ test('public integrate dry-run reports readiness from recorded facts and records
   assert.equal(rows.length, 0, 'dry-run records no tests action');
   assert.equal(mission.status, 'integration');
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseBefore, 'dry-run does not land');
+});
+
+test('fresh approval retains green tests and ready integrate dry-run preserves the checkout (PX-0079)', async t => {
+  const slug = 'px-9902';
+  const artifact = reviewJoinPolicyArtifact();
+  artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 9) });
+  const gate = { key: 'unit', command: ':', order: 1 };
+  const fixture = await openRepairFixture({ slug, gateCommand: gate.command, recordBaseline: true,
+    postIntegrateCommand: 'printf ran > .git/post-integrate-ran',
+    verificationPolicy: { artifact: 'merge-policy.json', content: JSON.stringify(artifact) } });
+  t.after(() => fixture.close());
+  setCommandPathProbe(() => '/fixture-agent');
+  setLauncherHealthProbe(() => ({ ok: true as const }));
+  setWorkflowLaunchPort(fakeLifecycleAgent);
+  t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
+  fixture.git(fixture.repo, ['checkout', '-qb', 'feature/dry-run-base']);
+  fixture.git(fixture.repo, ['config', `branch.mission/${slug}.parallixBase`, 'feature/dry-run-base']);
+  const refs = ['rev-parse', 'main', 'feature/dry-run-base'];
+  const before = fixture.git(fixture.repo, refs);
+  const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(fixture.database));
+  const mission = await fixture.load();
+  const configuration = resolveConfiguration(process.env);
+  const receipt = await createIntegrationVerificationEvidencePort(configuration).start(fixture.worktree, [gate], { missionId: mission.id, operatorInvocation: false });
+  assert.ok(receipt);
+  receipt.complete([{ ...gate, exitCode: 0 }], 'passed');
+  const recorded = readIntegrationGateResult(fixture.worktree);
+  assert.equal(recorded?.status, 'passed');
+  await history.recordIntegrationValidation({ missionId: mission.id, sha: fixture.approvedRevision, hooks: [gate.key] });
+
+  const output: string[] = [];
+  const log = (...args: unknown[]) => { output.push(format(...args)); return ''; };
+  const previousLogger = setLogger({ log, error: log });
+  t.after(() => setLogger(previousLogger));
+  const runCommand = (args: string[]) => run(args, { baseCwd: fixture.worktree, log, error: log });
+  assert.equal(await runCommand(['review', slug]), 0, output.join('\n'));
+  assert.match(output.join('\n'), /stood down the approval.*continuing in the fresh review round/);
+  assert.match(output.join('\n'), /Reviewer approval recorded/);
+  const rereviewed = await fixture.load();
+  assert.equal(reviewStatus(rereviewed.review!), 'approved');
+  assert.deepEqual(readIntegrationGateResult(fixture.worktree), recorded);
+
+  assert.equal(await runCommand(['review', slug, '--submit-review', 'approve']), 0, output.join('\n'));
+  assert.equal(await runCommand(['integrate', slug, '--dry-run']), 0, output.join('\n'));
+  assert.ok(fs.existsSync(fixture.worktree));
+  assert.equal(fixture.git(fixture.repo, refs), before);
+  assert.equal(fs.existsSync(path.join(fixture.repo, '.git', 'post-integrate-ran')), false);
 });
 

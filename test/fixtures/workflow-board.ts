@@ -19,7 +19,7 @@ import { processStartIdentity } from '../../src/adapters/process/process-livenes
 
 /** Isolated real store/host/process fixture shared by retained and manual checks. */
 export async function workflowBoard(count = 2, options: { cli?: CliInvocation; inProcess?: boolean; providers?: boolean; worktrees?: boolean;
-  historicalHold?: boolean; subscription?: WebHostOptions['subscription'] } = {}) {
+  historicalHold?: boolean; subscription?: WebHostOptions['subscription']; beforeProjection?: () => Promise<void> } = {}) {
   const fixture = await openMigratedMissionStore();
   const root = fixture.root;
   const hosts = new Map<number, string>();
@@ -69,6 +69,7 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
     path.join(root, 'parallix.db'), async () => 'codex', cli);
   const held = new Map<string, () => void>();
   const entered = new Set<string>();
+  const allWorkersHeld = Promise.withResolvers<boolean>();
   const executions: Promise<void>[] = [];
   let service = owned.service;
   const operations = options.inProcess ? new SqliteWorkflowOperationStore(fixture.database, repository) : owned.operations;
@@ -76,7 +77,10 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
     service = new WorkflowOperationService(operations, fixture.store,
       { canExecute: () => true, async dispatch<T>(request: { missionId: string }) {
         entered.add(request.missionId);
-        await new Promise<void>(resolve => { held.set(request.missionId, resolve); });
+        await new Promise<void>(resolve => {
+          held.set(request.missionId, resolve);
+          if (slugs.every(slug => held.has(slug))) { allWorkersHeld.resolve(true); }
+        });
         return completed({} as T);
       } },
       { identity: () => ({ pid: process.pid, identity: processStartIdentity(process.pid)! }),
@@ -120,9 +124,14 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
     // and assets out of their setup, as the child entry already does.
     const { createWebHost } = await import('../../src/interfaces/web/host.js');
     const { loadWebAssets } = await import('../../src/adapters/web/asset-store.js');
+    const buildProjection = options.inProcess ? () => graph.presentationCapabilities!.boardProjection.build() : observation.board;
+    const { beforeProjection } = options;
     const inProcess = createWebHost({
       assets: loadWebAssets(path.resolve('build/web')),
-      buildProjection: options.inProcess ? () => graph.presentationCapabilities!.boardProjection.build() : observation.board,
+      buildProjection: beforeProjection ? async () => {
+        await beforeProjection();
+        return buildProjection();
+      } : buildProjection,
       commandDispatcher: () => service,
       missionTerminal: () => observation.terminal,
       // Integration cases synchronize on the real detector contract without
@@ -135,12 +144,15 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
   let closed = false;
   return {
     root, slugs, configuration, terminal, hostEvents, store: fixture.store, database: fixture.database, service, operations, observation, start,
+    allWorkersHeld: allWorkersHeld.promise,
     probeEntered: () => fs.existsSync(path.join(root, 'terminal-probe.entered')),
     releaseProbe: () => fs.writeFileSync(path.join(root, 'terminal-probe.release'), 'release'),
     release(slug: string) { held.get(slug)?.(); fs.writeFileSync(path.join(root, `${slug}.release`), 'release'); },
     entered(slug: string) { return entered.has(slug) || fs.existsSync(path.join(root, `${slug}.entered`)); },
     async close() {
       if (closed) { return; } closed = true;
+      // Unblock any pending HTTP projection before closing the host.
+      allWorkersHeld.resolve(false);
       try {
         fs.writeFileSync(path.join(root, 'terminal-probe.release'), 'release');
         // Release every entered provider/gate before awaiting HTTP or owner shutdown.
@@ -153,7 +165,7 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
         for (const slug of slugs) { await service.stop(slug).catch(() => {}); held.get(slug)?.(); }
         await Promise.all(executions);
         for (const slug of slugs) {
-          await until(() => { try { terminal.retire(slug); return true; } catch { return false; } }, 'terminal retirement', 3000);
+          await until(() => { try { terminal.retire(slug); return true; } catch { return false; } }, `terminal retirement for ${slug}`, 3000);
         }
       } finally {
         emergencyCleanup(); process.removeListener('exit', emergencyCleanup);

@@ -1,9 +1,9 @@
 import "./review-preparation-reviewer-selection.cases.js";
-import { fixtureMission } from '../../fixtures/mission-builders.js';
+import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
+import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { missionVersion, type MissionStore } from '../../../src/application/domain-ports.js';
 import { stubMissionServices } from '../../helpers/stub-mission-services.js';
-import { reviewPreparationTransitionValue } from "../../helpers/review-preparation-ports.js";
 import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 /**
  * Hermetic mocked-port tests for the re-homed handoff workflow (TASK-2332.09).
@@ -20,7 +20,7 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { ReviewPreparationCommandUseCase } from '../../../src/application/review-preparation-command-use-case.js';
 import {
   SLUG, ROOT, BRANCH, MISSION_DIR, RECORDED_MISSION_LOAD, LEGACY_MISSION_LOAD,
-  makeRecorder, makePorts, runOptions,
+  makeRecorder, makePorts, runOptions, reviewPreparationTransitionValue,
 } from "../../helpers/review-preparation-ports.js";
 import { classifyError } from '../../../src/application/failure-classification.js';
 import type { ReviewPreparationWorkflowPorts } from '../../../src/application/ports/review-preparation-workflow.js';
@@ -707,25 +707,25 @@ test("review preparation fails closed when no mission services are configured (T
   assert.deepEqual(recorder.transitions, []);
 });
 
-test('a failing declared gate returns its process evidence and blocks review (TASK-2668.01)', async () => {
+test('a failing declared gate returns its process evidence and blocks review (TASK-2668.01)', async t => {
   const recorder = makeRecorder();
+  const store = inMemoryTransitionStore(RECORDED_MISSION_LOAD.mission);
   const ports = makePorts(recorder, {
-    process: {
-      run: async (_cmd: string, args: string[]) => {
-        recorder.spawned.push(args[1]);
-        return { status: 2, stdout: ' gate stdout ', stderr: ' gate stderr ' };
-      },
-    },
+    missionServices: stubMissionServices({ store, lifecycle: new MissionLifecycleService(store) }),
+    process: { run: async () => ({ status: 2, stdout: ' gate stdout ', stderr: ' gate stderr ' }) },
   });
+  const run = t.mock.method(ports.process, 'run');
   const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'gate-failed');
   assert.deepEqual(result.gateOutput, { stdout: 'gate stdout', stderr: 'gate stderr' });
   assert.deepEqual(result.gateFailure, {
     failureReason: { version: 1, code: 'gate-failed' }, signal: null,
-    area: 'declared gate', command: recorder.spawned[0], cwd: ROOT, exitCode: 2,
+    area: 'declared gate', command: 'npm run typecheck', cwd: ROOT, exitCode: 2,
     stdout: 'gate stdout', stderr: 'gate stderr',
   });
+  assert.deepEqual(run.mock.calls.map(call => call.arguments[1][1]), ['npm run typecheck']);
+  assert.deepEqual(store.mission(), { ...RECORDED_MISSION_LOAD.mission, reviewPreparationPending: true }, 'the Mission stays active with preparation pending and no Review');
   assert.deepEqual(recorder.transitions, []);
 });
 

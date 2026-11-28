@@ -9,10 +9,31 @@ import { workflowBoard, until } from '../../fixtures/workflow-board.js';
 import { workflowHttp } from '../../fixtures/workflow-http.js';
 import { validateWebBoardSnapshot } from '../../../src/interfaces/web/transport.js';
 import { manualTimers } from '../presentation/web-host.integration.fixture.js';
+import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
+import { missionId } from '../../../src/domain/mission.js';
+import { agentFamily } from '../../../src/domain/agents.js';
+
+function admitBurst(slugs: readonly string[], post: (_slug: string, _requestKey: string) => Promise<Response>): Promise<string[]> {
+  return Promise.all(slugs.map(async (slug, index) => {
+    const response = await post(slug, `delivery-${index}`);
+    assert.equal(response.status, 202, response.status === 202 ? '' : `${slug}: ${await response.text()}`);
+    const { value }: { value: { operationId: string } } = await response.json();
+    return value.operationId;
+  }));
+}
 
 test('ten admissions commit active, one lane event and preparing before held work; retries join and competitors conflict (TASK-2750)', { timeout: 10_000 }, async t => {
   const timers = manualTimers();
-  const fixture = await workflowBoard(10, { inProcess: true, worktrees: false, subscription: timers.options }); t.after(() => fixture.close());
+  let admitting = false;
+  const fixture = await workflowBoard(10, {
+    inProcess: true, worktrees: false, subscription: timers.options,
+    async beforeProjection() {
+      if (admitting && !await fixture.allWorkersHeld) {
+        throw new Error('Fixture closed before all admitted workers were held');
+      }
+    },
+  });
+  t.after(() => fixture.close());
   // This admission contract holds its workers at an in-process boundary;
   // unrelated host sessions do not contribute to its projected operation facts.
   const bin = path.join(fixture.root, '.fixture-bin');
@@ -24,6 +45,7 @@ test('ten admissions commit active, one lane event and preparing before held wor
     if (previousPath === undefined) { delete process.env.PATH; }
     else { process.env.PATH = previousPath; }
   });
+  const activity = new SqliteExecutionActivityStore(fixture.database, resolveCanonicalRepositoryId(fixture.root));
   const host = await fixture.start();
   await timers.tick();
   await until(() => timers.scheduled, 'initial projection completion');
@@ -33,19 +55,19 @@ test('ten admissions commit active, one lane event and preparing before held wor
   const reader = events.body!.getReader(); t.after(() => reader.cancel().catch(() => {}));
   // Consume the initial projection frame before admission so a later change satisfies the wait.
   assert.match(new TextDecoder().decode((await reader.read()).value), /invalidate/);
-  const ids: string[] = [];
+  // Read the real projection once the admission burst is held at the worker port.
+  admitting = true;
+  const ids = await admitBurst(fixture.slugs, http.post);
+  admitting = false;
   for (const [index, slug] of fixture.slugs.entries()) {
-    const response = await http.post(slug, `delivery-${index}`);
-    assert.equal(response.status, 202, response.status === 202 ? '' : await response.text());
-    ids.push((await response.json()).value.operationId);
-    await until(() => fixture.entered(slug), 'held preparation');
+    assert.ok(fixture.entered(slug), `${slug} entered held preparation before the response`);
     const loaded = await fixture.store.load(slug as never);
     assert.equal(loaded.kind === 'found' && loaded.mission.status, 'active');
     const lane = await fixture.database.query('SELECT * FROM board_lane_events WHERE mission_id = ?', [slug]);
     assert.equal(lane.length, 1);
     const operation = await fixture.service.operation(ids[index]);
     assert.equal(operation?.phase, 'executing', 'the claimed command owns execution while preparation is held');
-    assert.match((await new SqliteExecutionActivityStore(fixture.database, resolveCanonicalRepositoryId(fixture.root)).loadMissionCurrentWork(slug as never))[0]?.frames.at(-1)?.event.summary ?? '', /preparing/, 'preparation is activity, not another execution phase');
+    assert.match((await activity.loadMissionCurrentWork(missionId(slug)))[0]?.frames.at(-1)?.event.summary ?? '', /preparing/, 'preparation is activity, not another execution phase');
   }
   // Advance detection once after every worker reached its held preparation state.
   await timers.tick();
@@ -67,4 +89,70 @@ test('ten admissions commit active, one lane event and preparing before held wor
   for (const card of cards) { assert.equal(card.status, 'active'); assert.match(card.activity.work.summary, /preparing/); }
   for (const slug of fixture.slugs) { fixture.release(slug); }
   for (const id of ids) { await until(async () => (await fixture.service.operation(id))?.phase === 'completed', 'completion after barrier release'); }
+});
+
+test('a refused admission surfaces while another response waits for workers (px-0082.03)', { timeout: 10_000 }, async t => {
+  const timers = manualTimers();
+  const projectionWaiting = Promise.withResolvers<void>();
+  let admitting = false;
+  const fixture = await workflowBoard(2, {
+    inProcess: true, worktrees: false, subscription: timers.options,
+    async beforeProjection() {
+      if (admitting) {
+        projectionWaiting.resolve();
+        if (!await fixture.allWorkersHeld) { throw new Error('Fixture closed before all admitted workers were held'); }
+      }
+    },
+  });
+  t.after(() => fixture.close());
+  const http = await workflowHttp(await fixture.start());
+  await http.snapshot();
+
+  admitting = true;
+  const missing = 'task-missing-worker';
+  await assert.rejects(admitBurst([fixture.slugs[0], missing], async (slug, key) => {
+    if (slug === missing) { await projectionWaiting.promise; }
+    return http.post(slug, key);
+  }), {
+    actual: 503,
+    expected: 202,
+    message: /task-missing-worker: .*Mission authority could not find this mission/,
+  });
+  assert.equal(await fixture.service.current(missing), null, 'the refused request never acquired an operation');
+  await fixture.close();
+  assert.equal(fs.existsSync(fixture.root), false);
+});
+
+test('review from an agent with no operation is refused before admission (wr-agent-nested-review-no-fence)', { timeout: 10_000 }, async t => {
+  const fixture = await workflowBoard(1, { inProcess: true });
+  t.after(async () => {
+    configureMissionWriteAuthorization(null);
+    await fixture.close();
+  });
+  const [slug] = fixture.slugs;
+  const id = missionId(slug);
+  const seeded = await fixture.store.load(id);
+  if (seeded.kind !== 'found') { assert.fail(`Expected fixture Mission ${slug}, got ${seeded.kind}`); }
+  assert.equal(seeded.mission.status, 'refined');
+  await fixture.store.save({ ...seeded.mission, status: 'active', rawStatus: 'active', assignee: agentFamily('codex') }, seeded.version);
+  const before = await fixture.store.load(id);
+  const errors: string[] = [];
+
+  const { run } = await import('../../../src/composition/create-cli.js');
+  const exit = await run(['review', slug], {
+    baseCwd: path.join(fixture.root, 'worktrees', slug),
+    environment: {
+      ...fixture.configuration.forwardedEnvironment,
+      PARALLIX_AGENT_LAUNCH: '1',
+      PARALLIX_WORKFLOW_OPERATION: undefined,
+      PARALLIX_WORKFLOW_GENERATION: undefined,
+    },
+    error: line => { errors.push(line); return line; },
+  });
+
+  assert.equal(exit, 1, errors.join('\n'));
+  assert.match(errors.join('\n'), /parent workflow owns/);
+  assert.deepEqual(await fixture.store.load(id), before, 'the active Mission, version and absence of a Review are retained');
+  assert.deepEqual(await fixture.database.query('SELECT id FROM workflow_operations'), [], 'review never acquired an operation');
+  assert.deepEqual(await fixture.database.query('SELECT id FROM board_lane_events'), [], 'review never recorded a lane transition');
 });

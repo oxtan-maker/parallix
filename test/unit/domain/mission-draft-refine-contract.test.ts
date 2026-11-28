@@ -7,9 +7,10 @@ import { integrationServices } from '../../helpers/stub-integration-services.js'
 import { integrationBounceSeams } from '../../helpers/integration-bounce-seams.js';
 import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { createIntegrateWorkflow } from '../../../src/application/integrate-workflow.js';
-import { approvedReview } from '../../fixtures/mission-builders.js';
+import { approvedReview, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { revokeApprovedDecision } from '../../../src/domain/review.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
+import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import type { GateStepRequest } from '../../../src/application/integrate/gates.js';
 import type { IntegrationGateRoute } from '../../../src/application/ports/integrate-workflow.js';
 import type { DraftMissionServices } from '../../../src/application/ports/cli-workflows.js';
@@ -27,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDraftWorkflowAdapter, DRAFT_CONTRACT_REPAIR_ATTEMPTS } from '../../../src/adapters/cli/commands/draft-stats.js';
-import { recordDraftRefinement } from '../../../src/adapters/cli/commands/draft-workflow-support.js';
+import { recordDraftRefinement, type repairDraftContract } from '../../../src/adapters/cli/commands/draft-workflow-support.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { buildContractRepairPrompt, buildDraftPrompt, normalizeDraftClassification, buildRestartPrompt } from '../../../src/adapters/cli/commands/draft-prompts.js';
 import { decideMission } from '../../../src/domain/mission-workflow.js';
@@ -58,7 +59,7 @@ function quietly<T>(run: () => Promise<T>): Promise<T> {
 
 // --- draft bounce-back budget -------------------------------------------------------
 
-function draftContext(transition: DraftMissionServices['lifecycle']['transition'], repair: () => Promise<boolean>): DraftWorkflowContext {
+function draftContext(transition: DraftMissionServices['lifecycle']['transition'], repair: typeof repairDraftContract): DraftWorkflowContext {
   return {
     exited: false, slug: 'task-x', mainRepo: '/repo', targetWorktree: '/repo-task-x',
     missionFile: '/repo-task-x/missions/task-x/MISSION.md', recordedBase: null, syntheticTask: null,
@@ -84,16 +85,33 @@ function draftAdapter(record: { logs: string[]; errors: string[]; exits: number[
 
 test('a contract the agent never completes fails after the bounded budget, naming what is missing', async () => {
   const record = { logs: [] as string[], errors: [] as string[], exits: [] as number[] };
-  let repairs = 0;
-  const refusal = 'Cannot refine task-x: its mission contract is incomplete. Missing at least one verification gate (`px gate add`).';
-  await quietly(async () => draftAdapter(record).finalTransition(draftContext(
-    async () => ({ status: 'failed', durableEvidence: [], error: { kind: 'validation', message: refusal, failureReason: { version: 1, code: 'mission-contract-incomplete', source: 'lifecycle' } } }),
-    async () => { repairs += 1; return true; },
-  )));
+  const mission = fixtureMission('task-x', {
+    status: 'backlog',
+    labels: missionLabels(['ai_sdlc']),
+    brief: { goal: 'Fix the draft', why: 'It needs a gate', scope: 'Draft validation', outOfScope: [] },
+    successCriteria: ['Draft validates'],
+    predictedNelBucket: 'Small',
+    declaredGates: [],
+  });
+  const store = inMemoryTransitionStore(mission);
+  const lifecycle = new MissionLifecycleService(store);
+  const before = await store.load();
+  const repairMessages: string[] = [];
+  const ctx = draftContext(lifecycle.transition.bind(lifecycle), async (_slug, _worktree, _agent, refusal) => {
+    repairMessages.push(refusal);
+    return true;
+  });
+  await quietly(async () => draftAdapter(record).finalTransition({
+    ...ctx,
+    missionServicesFn: async () => draftMissionServicesFixture({ store, lifecycle }),
+  }));
 
-  assert.equal(repairs, DRAFT_CONTRACT_REPAIR_ATTEMPTS);
+  assert.equal(repairMessages.length, DRAFT_CONTRACT_REPAIR_ATTEMPTS);
+  for (const message of repairMessages) { assert.match(message, /mission contract is incomplete.*px gate add/s); }
   assert.deepEqual(record.exits, [1]);
   assert.ok(record.errors.some((line) => line.includes('px gate add')), 'the failure names the missing part');
+  assert.deepEqual(await store.load(), before, 'failed refinement leaves the recorded backlog Mission and version intact');
+  assert.deepEqual(store.events, [], 'failed refinement records no lane transition');
   const repair = record.logs.find((line) => line.startsWith('Repair:')) ?? '';
   assert.doesNotMatch(repair, /database/);
   assert.match(repair, /px status task-x/);

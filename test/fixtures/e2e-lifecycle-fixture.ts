@@ -14,7 +14,7 @@ import { mkdtemp } from '../helpers/temp-dir.js';
 const { lifecycleCli } = await bundleWorkflowChild();
 const {
   run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId,
-  readIntegrationGateResult, clearOperatorStateCache, readFixtureReview,
+  readIntegrationGateResult, clearOperatorStateCache,
 }: typeof import('./e2e-lifecycle-fake-agent-preload.js') = await import(pathToFileURL(lifecycleCli).href);
 
 export { readIntegrationGateResult };
@@ -368,7 +368,6 @@ interface LifecycleFixture {
   discoverAdhocSlug(): string | null;
   pauseAfterWorktree(worktree: string): void;
   postIntegrateHookLines(): string[];
-  readReview(slug: string, worktree: string): ReturnType<typeof readFixtureReview>;
 }
 
 // Callbacks run serially because the in-process CLI temporarily owns cwd,
@@ -398,7 +397,6 @@ export async function withLifecycleFixture<T>(
       discoverAdhocSlug: () => discoverAdhocSlug(repoRoot),
       pauseAfterWorktree: worktree => pauseAfterWorktreeFixture(tmpRoot, repoRoot, worktree),
       postIntegrateHookLines: () => postIntegrateHookLines(repoRoot),
-      readReview: (slug, worktree) => readFixtureReview(slug, worktree, env),
     });
   } finally {
     try {

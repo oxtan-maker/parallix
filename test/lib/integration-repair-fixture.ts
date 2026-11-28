@@ -127,6 +127,7 @@ export async function openRepairFixture(options: {
   /** Opt out of the configured placeholder when the contract exercises the real integration plan. */
   configuredVerification?: boolean;
   recordBaseline?: boolean;
+  postIntegrateCommand?: string;
   reviewActionLimit?: number;
   extraGates?: Array<{ key: string; command: string; order: number; retries?: number }>;
   /** `undecided-review`: a review-lane mission whose round awaits a reviewer decision. */
@@ -152,6 +153,7 @@ export async function openRepairFixture(options: {
       review: { provider: 'none' },
       verification: options.configuredVerification === false ? {} : { command: ':' },
       agents: { models: { custom: 'fixture' } },
+      ...(options.postIntegrateCommand ? { integrate: { postIntegrateCommand: options.postIntegrateCommand } } : {}),
       gates: {
         requirePreIntegration: true,
         preIntegration: [

@@ -157,7 +157,7 @@ test('the tests action records the gate run and integrate refuses it without sta
 test('feature-branch lifecycle drafts, activates, reviews and integrates through the public CLI', async t => {
   const backlogSlug = 'task-2001';
   await withLifecycleFixture({ slug: backlogSlug, title: 'Completed Backlog Intake' }, async fixture => {
-    const { repoRoot, stateHome, cli, worktreePath, discoverAdhocSlug, pauseAfterWorktree, postIntegrateHookLines, readReview } = fixture;
+    const { repoRoot, stateHome, cli, worktreePath, discoverAdhocSlug, pauseAfterWorktree, postIntegrateHookLines } = fixture;
     let slug = '';
     let worktree = '';
     let mainHeadBefore = '';
@@ -213,29 +213,13 @@ test('feature-branch lifecycle drafts, activates, reviews and integrates through
       assert.deepEqual(checkpointFiles(worktree, slug), []);
     });
 
-    await t.test('fresh approval keeps the passing run for the same revision (PX-0079)', async () => {
+    await t.test('approval keeps the passing run for the same revision (PX-0079)', () => {
       const run = readIntegrationGateResult(worktree);
       assert.equal(run?.status, 'passed');
       assert.equal(run.revision, runGit(worktree, ['rev-parse', 'HEAD']));
       assert.deepEqual(run.outcomes.map(({ key, exitCode }) => ({ key, exitCode })), [
         { key: 'lifecycle-gate', exitCode: 0 },
       ]);
-      const review = await cli(['review', slug], { cwd: worktree });
-      assert.match(review.stdout, /stood down the approval.*continuing in the fresh review round/);
-      assert.match(review.stdout, /Reviewer approval recorded/);
-      assert.equal((await readReview(slug, worktree))?.phase, 'approved');
-      assert.deepEqual(readIntegrationGateResult(worktree), run);
-    });
-
-    await t.test('integration dry-run preserves the checkout', async () => {
-      // A dry run only reads policy evidence, so submit the human pass first.
-      await cli(['review', slug, '--submit-review', 'approve'], { cwd: worktree });
-      const refs = ['rev-parse', 'main', 'feature/e2e-base'];
-      const headsBeforeDryRun = runGit(repoRoot, refs);
-      await cli(['integrate', slug, '--dry-run'], { cwd: worktree, invokeFromTarget: true });
-      assert.ok(fs.existsSync(worktree), 'passing dry-run must preserve the mission worktree');
-      assert.equal(runGit(repoRoot, refs), headsBeforeDryRun, 'passing dry-run must not advance main or the feature base');
-      assert.deepEqual(postIntegrateHookLines(), [], 'passing dry-run must not run the post-integrate hook');
     });
 
     await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
