@@ -1,9 +1,10 @@
 ---
 id: TASK-2878
-title: Reconcile active repair state before resuming POMDP verification
+title: Resume review through existing lifecycle after a verified repair
 status: backlog
 assignee: []
 created_date: '2026-11-28 08:43'
+updated_date: '2026-11-28 08:45'
 labels:
   - bug
 dependencies: []
@@ -13,19 +14,21 @@ priority: high
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-During `px review px-0082.02`, covered `integration-ci` failed and the review workflow ended with `Loop bookkeeping cannot approve the Mission while it is active; record the reviewer decision through the review workflow` for round 2. `px status px-0082.02` showed an active Mission with round 2 still projected as approved. Round 2 judged `69b427e0f`. The repair branch later moved to `4d27519fa`. The retained failure is at `run:workflow-f111177b-ec99-472c-a0c8-f9e0f5357dfe:stdout@13954318+54`. The gate failure triggered the sequence. The exact caller of the rejected write remains to be reproduced.
+A Mission belongs in `active` while an implementer repairs it. After the existing repair workflow verifies a changed candidate, the Mission must leave `active` through normal review preparation and continue POMDP scheduling on the admitted round and revision. A completed repair can leave an awaiting-review round in `active` until that handoff runs. Reproduce the continuation and identify where the existing handoff is skipped or lost.
 
-An integration-gate rebound can move the Mission to `active` and retain the same review round and decision (`src/domain/mission-workflow.ts`, `reboundReview` and `reboundMission`). A verified repair that changes the patch can open an awaiting-review round while the Mission remains active until review preparation admits it. The review loop can still hold its earlier `approved` snapshot. Its round-number checks miss a lane or repair-state change within the same round. Replay the failed or exhausted rebound and the verified changed-revision continuation in the existing review-loop contract suite. Trace the action dispatch and bookkeeping edges against the persisted Mission, current round, revision and repair outcome.
+The incident that prompted this report was `px review px-0082.02`. After covered `integration-ci` failed, the workflow reported `Loop bookkeeping cannot approve the Mission while it is active; record the reviewer decision through the review workflow` for round 2. The retained output is at `run:workflow-f111177b-ec99-472c-a0c8-f9e0f5357dfe:stdout@13954318+54`. Round 2 judged `69b427e0f`, and the repair branch later moved to `4d27519fa`. Use this evidence to guide a focused replay of a successful repair through the existing continuation. The incident alone leaves completion of the automatic repair and the exact caller of the rejected write unconfirmed.
 
-Keep POMDP as the scheduling owner and use the existing lifecycle authority to admit each action. TASK-2877 covers test-verdict replay and dispatch of `repair-tests`. This bug concerns the lifecycle handoff after a repair has already taken ownership.
+Reuse the existing gate-repair closeout in `src/application/integrate/gate-repair-closeout.ts`, the review-loop continuation through `continuesReviewPreparation` and `prepareStart`, and the existing `reviewPreparationNeeded` and `submit-for-review` lifecycle authority. Where an unchanged repair retains valid approval, reuse the existing integration closeout. Keep POMDP as the sole scheduling owner. Do not add a parallel repair, review-entry, approval, or scheduling path. TASK-2877 covers verdict replay and dispatch of `repair-tests`; this ticket starts after the existing repair has verified its result.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A focused regression reproduces the approval → red tests → active same-round repair → failed or exhausted repair → resume sequence on the parent. With the fix, the workflow reports a typed repair outcome, preserves the original gate failure and leaves the repair state resumable.
-- [ ] #2 A verified repair that changes the patch rejoins POMDP using the persisted state. The selected review or tests action starts once, through its existing lifecycle admission, on the correct round and revision. The earlier approval cannot approve the repaired revision.
-- [ ] #3 Pause or retry during the handoff and verify that stale loop state cannot write approval or dispatch a duplicate repair, review or tests action.
+- [ ] #1 A focused red-to-green regression in the existing review-loop contract replays repair entering active, verification passing on a changed revision, and continuation admitting that revision to review through the existing preparation and lifecycle owners.
+- [ ] #2 When repair completes, POMDP continues from the persisted round and repaired revision. The selected action starts once through its existing owner. Approval of the earlier revision cannot authorize the repaired patch.
+- [ ] #3 Retrying the completed-repair handoff after interruption resumes through the same owners without opening a duplicate round or dispatching duplicate repair, review, or tests work.
 <!-- AC:END -->
+
+
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
