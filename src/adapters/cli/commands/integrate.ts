@@ -39,7 +39,7 @@ import * as reviewAdapter from '../../review/review-adapter.js';
 import * as rebaseWorkflow from '../../rebase/rebase-workflow-adapter.js';
 import * as repositoryGates from '../../config/repository-gates.js';
 import * as gates from './integrate-gates.js';
-import * as integrationGateRebound from './integrate-gate-rebound.js';
+import { invalidateApprovedPrReview } from '../../review/integration-approval-invalidation.js';
 import * as conflict from './integrate-conflict.js';
 import * as execution from '../../git/mission-execution-context.js';
 import * as post from './integrate-post.js';
@@ -80,14 +80,13 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
     readGateRun: checkout => readIntegrationGateRun(checkout, configuration),
     readGateResult: readIntegrationGateResult,
     approvalCoverage: (checkout, review, revision) => missionApprovalCoverage(review, createGitChangeIdentity(checkout), revision),
-    invalidateApproval: options => integrationGateRebound.invalidateApprovedPrReview(options),
+    invalidateApproval: invalidateApprovedPrReview,
     loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
     loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
     runPhaseGates: (phase, options) => runIntegrationGates(phase, options),
     captureFinalIntegrationTree: rootDir => gates.captureFinalIntegrationTree(rootDir),
     resolveIntegrationVerificationWorktree: (slug, options) => gates.resolveIntegrationVerificationWorktree(slug, options),
     isIntendedPayloadAtHead: (rootDir, paths, options) => gates.isIntendedPayloadAtHead(rootDir, paths, options),
-    routeIntegrationGateFailure: options => integrationGateRebound.routeIntegrationGateFailure({ ...options, runPhaseGatesFn: runIntegrationGates }),
   };
 }
 

@@ -751,6 +751,15 @@ test('round selection returns the pinned concurrent rule (TASK-2867.08)', async 
   assert.deepEqual(selected, { plan: parsedArtifact.roundPlan, failure: null });
 });
 
+test('a test repair recommendation leaves the concurrent tests leg unscheduled (TASK-2877.01)', async () => {
+  const artifact = { ...parsedArtifact, vectors: [{ action: 'repair-tests' as const, values: parsedArtifact.states.map(() => 20) }] };
+  const active = policyPorts({ configuration: policyConfiguration,
+    loadPolicy: () => ({ kind: 'artifact', hash: 'pinned-hash', artifact }),
+    readHistory: async () => policyHistory([{ kind: 'verdict', check: 'tests', passed: false }], 'failed') });
+  assert.equal((await selectPolicyAction(SELECTION_FACTS, active.ports)).action, 'repair-tests');
+  assert.deepEqual(await selectPolicyRound(SELECTION_FACTS, active.ports), { plan: null, failure: null });
+});
+
 test('a transient selection failure is carried to the action-start record instead of a re-derived reason (TASK-2859.19)', async () => {
   const slow = policyPorts({ configuration: policyConfiguration, readHistory: () => new Promise<never>(() => {}) });
   const selection = await selectPolicyAction(SELECTION_FACTS, slow.ports);

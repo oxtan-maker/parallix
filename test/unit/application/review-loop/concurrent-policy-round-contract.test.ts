@@ -388,31 +388,29 @@ test('reviewing-phase recovery at the default limit leaves a two-reviewer fresh 
   assert.deepEqual(fake.stops, [], 'the fresh concurrent join cannot stop after a partial reviewer fan-out');
 });
 
-test('only the POMDP-selected tests repair runs when the reviewer approves and the gates fail (PX-0079)', async () => {
-  for (const action of ['repair-tests', 'tests', null] as const) {
-    const gateCanRepair = action === 'repair-tests';
-    const order: string[] = [];
-    const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({
-      select: async () => { order.push('policy'); return { action, failure: null }; },
-      runConcurrentTests: async (beforeRepair, _sameRevision, deferRepair) => {
-        order.push('red gates');
-        assert.equal(await deferRepair('head-1'), !gateCanRepair);
-        if (gateCanRepair) { await beforeRepair(); order.push('gate repair'); }
-        return { kind: 'completed', verdict: 'failed', retryWithoutRepair: !gateCanRepair };
-      },
-      withdrawHuman: async () => { order.push('withdraw'); return true; },
-    }) });
-    const context = fakeLoopContext(fake, { slug: SLUG });
-    const round = new ReviewRound(1, context);
-    round.verifiedRevision = 'head-1';
-    assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
-    order.push('reviewer approved');
-    assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), gateCanRepair ? 'red-join' : 'joined');
-    assert.deepEqual(order, ['red gates', 'reviewer approved', 'policy', 'withdraw', ...(gateCanRepair ? ['gate repair'] : [])]);
-  }
+test('concurrent red gates settle and fence the human request before the next policy decision (TASK-2877.01)', async () => {
+  const order: string[] = [];
+  const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({
+    select: async () => { assert.fail('the tests mechanism does not select another action'); },
+    runConcurrentTests: async revision => {
+      assert.equal(revision, 'head-1');
+      order.push('red gates');
+      return { kind: 'completed', verdict: 'failed', repairBrief: 'failed case output' };
+    },
+    withdrawHuman: async () => { order.push('withdraw'); return true; },
+  }) });
+  const context = fakeLoopContext(fake, { slug: SLUG });
+  const round = new ReviewRound(1, context);
+  round.verifiedRevision = 'head-1';
+  assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
+  order.push('reviewer approved');
+  assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), 'joined');
+  assert.deepEqual(order, ['red gates', 'reviewer approved', 'withdraw']);
+  assert.match(round.jointRepair, /failed case output/);
+  assert.deepEqual(fake.launches, []);
 });
 
-test('changed-patch gate repair prepares the successor and asks POMDP in the same review invocation (PX-0079)', async () => {
+test('changed-patch selected repair prepares the successor and asks POMDP in the same review invocation (PX-0079)', async () => {
   const initialHead = 'fixture-revision';
   let head = initialHead;
   let testsStarted = false;
@@ -444,31 +442,43 @@ test('changed-patch gate repair prepares the successor and asks POMDP in the sam
         if (revision === 'repair-head') { order.push('select on repaired head'); return { action: 'human', failure: null }; }
         return { action: testsStarted ? 'repair-tests' : 'agent', failure: null };
       },
-      runConcurrentTests: async (beforeRepair, _sameRevision, deferRepair) => {
+      runConcurrentTests: async revision => {
         testsStarted = true;
-        assert.equal(await deferRepair(head), false);
-        await beforeRepair();
+        assert.equal(revision, initialHead);
+        return { kind: 'completed', verdict: 'failed', repairBrief: 'unit case failed' };
+      },
+      retainedTestsFailure: () => ({ kind: 'ready', brief: 'unit case failed',
+        failedGate: { key: 'unit', command: 'test', exitCode: 1, diagnostics: 'unit case failed' } }),
+      completeApprovedTestsRepair: async (_repair, revision) => {
+        assert.equal(revision, 'repair-head');
         const approval = recordApprovalSuperseded(approvedReview(SLUG), {
-          supersededAt: withdrawnAt, supersedingRevision: 'repair-head', recordedBy: 'parallix integration repair',
+          supersededAt: withdrawnAt, supersedingRevision: revision, recordedBy: 'parallix integration repair',
         });
         const review = revokeApprovedDecision(approval, 1, {
           revokedAt: withdrawnAt, revokedBy: 'workflow', reason: 'Integration repair changed the approved mission patch.',
           cause: { kind: 'integration-gate-failure', gate: 'unit' },
         });
         mission = { ...mission, status: 'active', closedAt: null, review, reviewPreparationPending: true };
-        head = 'repair-head';
-        return { kind: 'completed', verdict: 'failed', repairRoute: { route: 'revision-changed',
-          rebounds: 1, approvedRevision: initialHead, repairedRevision: head, invalidation: { ok: true, dismissed: [], errors: [] } } };
       },
       withdrawHuman: async () => { order.push('withdraw old human request'); return true; },
     }),
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }) },
+    agents: { launch: async launch => {
+      if (launch.role === 'implementer') {
+        order.push('shared implementer');
+        head = 'repair-head';
+      }
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    artifacts: {
+      consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }),
+      consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE' }),
+    },
   });
 
   await runReviewLoop({ slug: SLUG, skipReviewPreparation: true, operatorInvocation: true }, fake.ports);
 
   assert.deepEqual(fake.errors, []);
-  assert.deepEqual(order, ['withdraw old human request', 'prepare repaired round', 'select on repaired head']);
+  assert.deepEqual(order, ['withdraw old human request', 'shared implementer', 'prepare repaired round', 'select on repaired head']);
   assert.equal(mission.status, 'review');
   assert.equal(currentReviewRound(mission.review!).decision, null);
   assert.deepEqual(fake.stops, []);
@@ -480,15 +490,14 @@ test('dual automated failure withdraws human and releases exactly one joint repa
   let head = 'head-1';
   let selections = 0;
   const actions = concurrentActions({
-    select: async () => ({ action: selections++ === 0 ? 'agent' : 'repair-tests', failure: null }),
-    runConcurrentTests: async (_beforeGateRepair, sameRevision, jointRepair, preparedRevision) => {
+    select: async () => {
+      order.push('policy selection');
+      return { action: selections++ === 0 ? 'agent' : 'repair-agent', failure: null };
+    },
+    runConcurrentTests: async preparedRevision => {
       order.push('tests-failed');
       assert.equal(preparedRevision, 'head-1');
-      assert.equal(await sameRevision('head-1'), true);
-      assert.equal(await jointRepair('head-1'), true);
-      order.push('joint-repair');
-      return { kind: 'completed', verdict: 'failed', retryWithoutRepair: true,
-        repairBrief: 'Integration tests failed: gate finding' };
+      return { kind: 'completed', verdict: 'failed', repairBrief: 'Integration tests failed: gate finding' };
     },
     withdrawHuman: async () => { order.push('human-withdrawn'); return true; },
   });
@@ -513,53 +522,11 @@ test('dual automated failure withdraws human and releases exactly one joint repa
   Object.assign(fake.ports.preReview, { head: () => head });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 5, skipReviewPreparation: true }, fake.ports);
   assert.deepEqual(order.filter(item => item === 'human-withdrawn'), ['human-withdrawn']);
-  assert.deepEqual(order.filter(item => item === 'joint-repair'), ['joint-repair']);
-  assert.ok(order.indexOf('joint-repair') > order.indexOf('agent-failed'), 'repair waits for both automated verdicts');
+  assert.ok(order.lastIndexOf('policy selection') > order.indexOf('agent-failed'), 'the next decision waits for both verdicts');
   assert.equal(fake.launches.filter(launch => launch.role === 'implementer').length, 1,
     'both automated failures enter one implementer attempt');
-  assert.match(order.find(item => item.startsWith('implementer:')) ?? '', /gate finding.*A1: agent finding/,
+  assert.match(order.find(item => item.startsWith('implementer:')) ?? '', /gate finding[\s\S]*A1: agent finding/,
     'the one repair input carries gate and agent findings');
-});
-
-test('a human request submitted during the round reaches the same repair before withdrawal (PX-0077)', async () => {
-  let submitted = false;
-  let head = 'head-1';
-  const acknowledged: string[] = [];
-  const feedback = { source: 'forgejo:review:4706', author: 'operator', state: 'current' as const,
-    disposition: 'REQUEST_CHANGES' as const, approval: false, reason: 'shorten the configuration guide',
-    findings: [{ id: 'H1', summary: 'shorten the configuration guide' }] };
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG, state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-    policyActions: concurrentActions({
-      runConcurrentTests: async (_beforeRepair, _sameRevision, jointRepair) => {
-        assert.equal(await jointRepair('head-1'), true, 'a submitted human verdict requires the joined repair');
-        return { kind: 'completed', verdict: 'failed', retryWithoutRepair: true, repairBrief: 'gate finding' };
-      },
-      withdrawHuman: async () => assert.fail('an answered human request cannot be withdrawn'),
-    }),
-    preReview: { head: () => head },
-    humanFeedback: {
-      reconcile: async () => submitted ? feedback : null,
-      acknowledge: async (_state, current) => { acknowledged.push(current.source); submitted = false; },
-    },
-    artifacts: {
-      consumeReviewer: async () => {
-        submitted = true;
-        return { consumed: true, ok: true, reviewState: 'REQUEST_CHANGES',
-          reviewFindings: [{ id: 'A1', summary: 'agent finding' }] };
-      },
-      consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE', changedRevision: true }),
-    },
-    agents: { launch: async launch => {
-      if (launch.role === 'implementer') { head = 'head-2'; }
-      return { agent: launch.agent, result: { status: 0 } };
-    } },
-  });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 5, skipReviewPreparation: true }, fake.ports);
-  const [repair] = fake.launches.filter(launch => launch.role === 'implementer');
-  assert.deepEqual(acknowledged, [feedback.source]);
-  assert.match(repair?.prompt?.humanFeedback ?? '', /shorten the configuration guide/);
-  assert.match(repair?.prompt?.jointRepair ?? '', /gate finding.*agent finding/);
 });
 
 test('a reviewer settlement throw drains the concurrent gate and withdraws before propagating (TASK-2867.08)', async () => {
@@ -567,11 +534,11 @@ test('a reviewer settlement throw drains the concurrent gate and withdraws befor
   let selections = 0;
   const actions = concurrentActions({
     select: async () => ({ action: selections++ === 0 ? 'agent' : 'repair-tests', failure: null }),
-    runConcurrentTests: async (_beforeGateRepair, _sameRevision, jointRepair) => {
+    runConcurrentTests: async () => {
       order.push('tests-failed');
-      assert.equal(await jointRepair('head-1'), true, 'reviewer cleanup releases the red gate without a gate-only repair');
+      await Promise.resolve();
       order.push('tests-drained');
-      return { kind: 'completed', verdict: 'failed', retryWithoutRepair: true };
+      return { kind: 'completed', verdict: 'failed' };
     },
     withdrawHuman: async () => { order.push('human-withdrawal-attempted'); throw new Error('withdrawal writer failed'); },
   });
@@ -608,15 +575,14 @@ test('an unsettled concurrent test run withdraws human and preserves its typed h
   assert.deepEqual(fake.stops, ['CONCURRENT_TESTS_GATE_EVIDENCE_UNAVAILABLE']);
 });
 
-test('a gate repair that changes HEAD retains its exhausted outcome (PX-0077)', async () => {
+test('a concurrent candidate that drifts after tests started is refused (PX-0077)', async () => {
   let head = 'head-1';
   const fake = fakeReviewLoopPorts({
     slug: SLUG, preReview: { head: () => head },
     policyActions: concurrentActions({
-      runConcurrentTests: async beforeRepair => {
-        await beforeRepair();
+      runConcurrentTests: async () => {
         head = 'repair-head';
-        return { kind: 'completed', verdict: 'failed', repairRoute: { route: 'exhausted', diagnostic: 'gate still red' } };
+        return { kind: 'completed', verdict: 'failed' };
       },
       withdrawHuman: async () => true,
     }),
@@ -626,6 +592,5 @@ test('a gate repair that changes HEAD retains its exhausted outcome (PX-0077)', 
   round.verifiedRevision = 'head-1';
   assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
   assert.equal(await settleConcurrentPolicyRound(context, round, 'failed'), 'stop');
-  assert.deepEqual(fake.errors, ['gate still red']);
-  assert.deepEqual(fake.stops, ['CONCURRENT_TESTS_REPAIR_EXHAUSTED']);
+  assert.deepEqual(fake.stops, ['CONCURRENT_REVIEW_REVISION_DRIFT']);
 });

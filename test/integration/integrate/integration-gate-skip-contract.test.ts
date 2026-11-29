@@ -1,7 +1,5 @@
 import type { IntegrateWorkflowPorts, IntegrationGateRunRecord } from '../../../src/application/ports/integrate-workflow.js';
-import { missionVersion } from '../../../src/application/domain-ports.js';
 import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
-import { classifyReboundReason } from '../../../src/domain/rebound-policy.js';
 import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
@@ -31,7 +29,6 @@ import {
 import { captureFinalIntegrationTree } from '../../../src/adapters/cli/commands/integrate-gates.js';
 import { createTestsActionExecutor, requireCurrentIntegrationTests } from '../../../src/application/integrate/tests-action.js';
 import { createIntegrationGateStep } from '../../../src/application/integrate/gates.js';
-import { routeIntegrationGateFailure } from '../../../src/adapters/cli/commands/integrate-gate-rebound.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import type { OperationalHistoryService } from '../../../src/application/services/operational-history-service.js';
 import { openRepairFixture } from '../../lib/integration-repair-fixture.js';
@@ -255,13 +252,7 @@ test('a complete green policy tests receipt survives agent and human approval an
       runIntegrationRebase: async () => {},
       runRequiredLocalGates: request => createIntegrationGateStep(ports).runRequiredLocalGates(request),
     }).runTestsAction({ slug: SLUG, missionServicesFn: async () => services,
-      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' },
-      seams: {
-        routeIntegrationGateFailureFn: async () => { throw new Error('green tests must not enter repair'); },
-        startAgentFn: async () => { throw new Error('green tests must not launch a repair agent'); },
-        transitionTaskFn: async () => true,
-        applyAgentFallbackFn: async () => 'custom',
-      } });
+      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' } });
     if (outcome.kind !== 'completed' || outcome.verdict !== 'passed') { assert.fail(JSON.stringify(outcome)); }
     const originalRunId = runState.receipt?.gateRunId;
     assert.ok(originalRunId);
@@ -340,63 +331,6 @@ const REBOUND_GATES = [
   { key: 'integration-ci', command: 'i', order: 2 },
 ];
 
-function completeGreenReboundResult() {
-  return phaseGateResult({
-    gates: REBOUND_GATES,
-    executed: REBOUND_GATES.length,
-    outcomes: REBOUND_GATES.map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' })),
-  });
-}
-
-test('rebound verify rerun green records the skip marker keyed on the fix commit (SC1)', async () => {
-  let recorded: { value: { missionId: string; sha: string; hooks: string[] } | null } = { value: null };
-  const route = await routeIntegrationGateFailure({
-    slug: SLUG,
-    missionWorktree: '/fw',
-    failedGate: { key: 'integration-ci', command: 'int', exitCode: 1, stdout: '', stderr: '' },
-    gates: REBOUND_GATES,
-    implementer: 'custom',
-    repositoryId: 'unknown',
-    // The kernel bounces the mission active, the implementer fixes, and the
-    // verify seam re-runs the identical gate set green. Replaying context.verify()
-    // drives the real verify seam (my injected runPhaseGatesFn + captureFinalTreeFn)
-    // so the marker is recorded, then report the bounce fixed.
-    runPhaseGatesFn: async () => completeGreenReboundResult(),
-    captureFinalTreeFn: () => ({ ok: true as const, rootDir: '/fw', commit: 'fixsha123', tree: 't' }),
-    reboundFn: async (reason, ctx) => { await ctx.verify(1); return { attempts: 1, outcome: 'fixed', diagnostic: '', implementer: ctx.implementer, classification: classifyReboundReason(reason) }; },
-    startAgentFn: async () => ({ agent: 'custom', result: { status: 0 } }),
-    transitionTaskFn: async () => true,
-    recordIntegrationValidationFn: async (input) => {
-      recorded.value = { missionId: input.missionId, sha: input.sha, hooks: [...input.hooks] };
-    },
-  });
-  assert.equal(route.route, 'fixed', 'routing reports the bounce fixed');
-  assert.ok(recorded.value, 'the rebound green-validation path persisted the skip marker');
-  assert.equal(recorded.value!.missionId, SLUG);
-  assert.equal(recorded.value!.sha, 'fixsha123', 'keyed on the fix commit, not the pre-rebase head');
-  assert.deepEqual(recorded.value!.hooks.sort(), ['integration-ci', 'unit'], 'every validated hook is whitelisted');
-});
-
-test('rebound verify rerun green with no recording store leaves the full suite to run next time', async () => {
-  const route = await routeIntegrationGateFailure({
-    slug: SLUG,
-    missionWorktree: '/fw',
-    failedGate: { key: 'integration-ci', command: 'int', exitCode: 1, stdout: '', stderr: '' },
-    gates: REBOUND_GATES,
-    implementer: 'custom',
-    repositoryId: 'unknown',
-    runPhaseGatesFn: async () => completeGreenReboundResult(),
-    captureFinalTreeFn: () => ({ ok: true as const, rootDir: '/fw', commit: 'fixsha123', tree: 't' }),
-    startAgentFn: async () => { throw new Error('Unexpected launch'); },
-    transitionTaskFn: async () => { throw new Error('Unexpected transition'); },
-    // Replaying verify drives the real seam; with no recordIntegrationValidationFn
-    // injected the seam short-circuits the record, so an unavailable store is inert.
-    reboundFn: async (reason, ctx) => { await ctx.verify(1); return { attempts: 1, outcome: 'fixed', diagnostic: '', implementer: ctx.implementer, classification: classifyReboundReason(reason) }; },
-  });
-  assert.equal(route.route, 'fixed');
-});
-
-
 // ── TASK-2872.02: integrate reads the recorded receipt over real git movement ──
 
 /** Landing ports over a real checkout: the production reader decides whether the receipt is current or carried. */
@@ -473,23 +407,14 @@ test('runRequiredLocalGates records failure without green validation when the su
   });
   const previous = setLogger({ log: () => {}, error: () => {} });
   try {
-    await assert.rejects(
-      step.runRequiredLocalGates({
-        slug: SLUG,
-        context: integrationContext({ missionHeadSha: 'validating-sha', baseWorktree: '/fw', area: 'all', branch: `mission/${SLUG}` }),
-        missionLoad: { kind: 'found', version: missionVersion(1), mission: fixtureMission(SLUG, { status: 'integration', review: null }) },
-        missionServices: integrationServices({ operationalHistory }),
-        realAgent: null,
-        realAgentModel: null,
-        seams: {
-          transitionTaskFn: async () => true,
-          startAgentFn: async () => { throw new Error('no launch'); },
-          applyAgentFallbackFn: async () => 'custom',
-          routeIntegrationGateFailureFn: async () => { throw Object.assign(new Error('red gate'), { name: 'IntegrationAbort' }); },
-        },
-      }),
-      (error: Error) => error.name === 'IntegrationAbort',
-    );
+    const verdict = await step.runRequiredLocalGates({
+      slug: SLUG,
+      context: integrationContext({ missionHeadSha: 'validating-sha', baseWorktree: '/fw', area: 'all', branch: `mission/${SLUG}` }),
+      missionServices: integrationServices({ operationalHistory }),
+      realAgent: null,
+      realAgentModel: null,
+    });
+    assert.equal(verdict, 'failed');
     assert.equal(recorded.filter(marker => !marker.failed).length, 0, 'no green marker recorded on a red suite');
     assert.deepEqual(recorded, [{ missionId: SLUG, sha: 'final', hooks: ['unit'], failed: true }],
       'the failed hook invalidates earlier green evidence');

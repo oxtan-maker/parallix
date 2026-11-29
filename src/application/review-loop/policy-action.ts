@@ -2,10 +2,11 @@ import { missionId } from '../../domain/mission.js';
 import { currentReviewRound, reviewStatus } from '../../domain/review.js';
 import type { PolicyActionPort, PolicyTestsOutcome } from '../ports/verification-policy.js';
 import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
-import { durableRoundMoved, operatorOverridesRound, type LoopContext, type ReviewRound } from './round.js';
+import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, type LoopContext, type ReviewRound } from './round.js';
 import { startReviewAction } from './action-limit.js';
 import { startConcurrentPolicyRound } from './concurrent-policy-round.js';
 import { beginHumanTurn } from './reviewer-outcome.js';
+import { runImplementerPhase, stopTestsRepair } from './implementer-phase.js';
 
 /**
  * How a policy-selected integration-test action ended for the loop:
@@ -13,7 +14,7 @@ import { beginHumanTurn } from './reviewer-outcome.js';
  * policy chooses again, `repair` dispatches the existing fixing round, and
  * `stop` ends this entry.
  */
-export type PolicyTestsStep = 'none' | 'agent' | 'ran' | 'repaired' | 'repair' | 'stop';
+export type PolicyTestsStep = 'none' | 'agent' | 'ran' | 'repaired' | 'repair' | 'repair-tests' | 'stop';
 export type PreparedPolicyRound = 'concurrent' | 'replan' | 'agent' | 'stop';
 
 function schedulableRevision(context: LoopContext): string | null {
@@ -35,7 +36,7 @@ export async function runPolicyTestsAction(context: LoopContext, afterRound = fa
   // Start from the judged revision after a verdict. If the tests executor rebased
   // and settled a pass on the current head, continue from that exact receipt.
   const head = schedulableRevision(context);
-  const revision = afterRound && context.testsPassedRevision !== head ? reviewedRevision ?? head : head;
+  const revision = afterRound && (context.policyTestsRevision ?? context.testsPassedRevision) !== head ? reviewedRevision ?? head : head;
   const decided = await stepBeforeSelection(context, revision, round, afterRound);
   if (decided) { return decided; }
   // Each step is a new selection; a transient fallback it meets is kept until an action start records it.
@@ -43,9 +44,8 @@ export async function runPolicyTestsAction(context: LoopContext, afterRound = fa
   const selection = await ports.policyActions!.select({ missionId: missionId(slug), revision: revision! });
   context.selectionFailure ??= selection.failure;
   context.selectedAction = selection.action;
-  if (selection.action === 'tests' || (selection.action === 'repair-tests' && context.state.phase === 'approved')) {
-    return await runSelectedTests(context, revision!);
-  }
+  if (selection.action === 'tests') { return await runSelectedTests(context, revision!); }
+  if (selection.action === 'repair-tests') { context.selectedTestsRepairRevision = revision!; return 'repair-tests'; }
   return await routeSelectedAction(context, selection.action);
 }
 
@@ -77,21 +77,49 @@ async function runSelectedTests(context: LoopContext, revision: string): Promise
     return 'none';
   }
   if (!await startReviewAction(context, 'tests', `tests:${revision}:${context.actionCount + 1}`, revision)) { return 'stop'; }
-  const selectFor = async (head: string) => {
+  let replannedRevision: string | undefined;
+  const outcome = await actions.runTests(async head => {
     const again = await actions.select({ missionId: missionId(slug), revision: head });
     context.selectionFailure ??= again.failure;
-    return again.action;
-  };
-  const outcome = await actions.runTests(async head => {
-    const action = await selectFor(head);
-    return action === 'tests' || (action === 'repair-tests' && context.state.phase === 'approved');
-  }, async head => await selectFor(head) !== 'repair-tests');
+    if (again.action === 'tests') { return true; }
+    replannedRevision = head;
+    return false;
+  });
   // The tests took time: an empty reading is stale, while unconsumed feedback must still reach the round.
   if (context.reconciledFeedback === null) { context.reconciledFeedback = undefined; }
   if (outcome.kind === 'not-selected' && context.selectionFailure) {
     return await routeSelectedAction(context, null);
   }
+  if (outcome.kind === 'not-selected' && replannedRevision) {
+    context.policyTestsRevision = replannedRevision;
+    return 'ran';
+  }
   return await settleTestsAction(context, outcome, revision);
+}
+
+/** Deliver the retained failure to the same implementer that answers review findings. */
+export async function runSelectedTestsRepair(context: LoopContext, round: ReviewRound, reviewState: unknown) {
+  const { ports, slug, selectedTestsRepairRevision: revision } = context;
+  const actions = ports.policyActions!;
+  if (!revision || schedulableRevision(context) !== revision) {
+    return await stopTestsRepair(context, 'STALE', `The candidate changed before test repair for ${slug}.`);
+  }
+  const failure = actions.retainedTestsFailure?.(revision);
+  if (!failure) { return await stopTestsRepair(context, 'MISSING', `Retained integration failure evidence is unavailable for ${slug}.`); }
+  if (failure.kind !== 'ready') {
+    return await stopTestsRepair(context, failure.kind === 'stale' ? 'STALE' : 'MISSING', failure.detail);
+  }
+  if (context.state.phase === 'approved') {
+    if (!actions.completeApprovedTestsRepair) {
+      return await stopTestsRepair(context, 'REFUSED', `Approved test repair authority is unavailable for ${slug}.`);
+    }
+    round.approvedTestsRepair = { round: round.attempt, testedRevision: revision, failedGate: failure.failedGate };
+  }
+  round.testsRepairRevision = revision;
+  const findings = round.jointAgentFindings || await repairAgentFindings(context, round);
+  round.jointRepair = failure.brief + (findings ? `\n\nJoint agent findings: ${findings}` :
+    `\n\nFor a tests-only repair, submit the response with px resolve --slug ${slug} --actor ${context.identities.implementer} --finding TESTS --fixed "<evidence>".`);
+  return await runImplementerPhase(context, round, reviewState);
 }
 
 /**
@@ -119,7 +147,7 @@ export async function runPreparedPolicyRound(context: LoopContext, round: Review
   if (context.selectedAction === 'tests') { return 'stop'; }
   const selection = await actions.select({ missionId: missionId(context.slug), revision });
   context.selectionFailure ??= selection.failure;
-  if (selection.action === 'tests') { return 'replan'; }
+  if (selection.action === 'tests' || selection.action === 'repair-tests') { return 'replan'; }
   if (selection.action === 'agent' || (selection.action?.startsWith('repair-') ?? false)) { return 'agent'; }
   await routeSelectedAction(context, selection.action);
   return 'stop';
@@ -229,9 +257,9 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
     case 'not-selected': return 'none';
     case 'completed':
       ports.output.log(`Policy-selected integration tests ${outcome.verdict} for ${slug}.`);
-      if (outcome.verdict === 'passed') { context.testsPassedRevision = outcome.evidence?.revision ?? revision; return 'ran'; }
-      // A failed check is evidence: select again. When the gate-step owner's one bounded repair opened
-      // the next round, this loop no longer owns the durable round and review restarts on it.
+      context.policyTestsRevision = outcome.evidence?.revision ?? revision;
+      if (outcome.verdict === 'passed') { context.testsPassedRevision = context.policyTestsRevision; return 'ran'; }
+      // A failed check is evidence for the next selection. A concurrent round move needs a fresh entry.
       if (outcome.verdict === 'failed') { return await durableRoundMoved(context) ? 'repaired' : 'ran'; }
       await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_CANCELLED`);
       return 'stop';

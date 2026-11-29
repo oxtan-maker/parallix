@@ -1,10 +1,6 @@
 import { SqliteWorkflowOperationStore } from '../../../src/adapters/sqlite/workflow-operation-store.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
 import { requireWorkflowOwner } from '../../../src/domain/workflow-operation.js';
-import { phaseGateResult } from '../../helpers/phase-gate-result.js';
-import { integrationServices } from '../../helpers/stub-integration-services.js';
-import { integrationContext } from '../../fixtures/integration-context.js';
-import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -30,7 +26,7 @@ import {
 } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
-import { missionVersion, type MissionStore, type MissionTransitionStore, type MissionVersion } from '../../../src/application/domain-ports.js';
+import { missionVersion, type MissionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
@@ -41,12 +37,10 @@ import {
 } from '../../../src/adapters/review/review-round.js';
 import { persistReviewingRound } from '../../../src/adapters/review/review-round-open.js';
 import { ReviewState, writeReviewState } from '../../../src/adapters/review/review-state.js';
-import { bindReviewPersistence } from '../../../src/composition/review-persistence.js';
 import { gateFailureReason } from '../../../src/adapters/review/review-gate-handling.js';
 import { repairPreReviewFailure } from '../../../src/application/review-loop/pre-review.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../test/helpers/review-loop-ports.js';
 import { transitionReviewRepair } from '../../../src/application/review-repair-lifecycle.js';
-import { createIntegrationGateStep } from '../../../src/application/integrate/gates.js';
 import { RevokeReviewDecisionUseCase } from '../../../src/application/revoke-review-decision-use-case.js';
 import { createRebaseWorkflowPort } from '../../../src/adapters/rebase/rebase-workflow-adapter.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
@@ -167,132 +161,6 @@ test('repair rebound refuses an approved review rather than fabricating a return
       assert.deepEqual(await laneEvents(fixture), []);
     } finally { await closeFixture(fixture); }
   }
-});
-
-test('integration gates stop in the integration lane on a successful re-review and abort on a refused one', async () => {
-  for (const refuseReview of [false, true]) {
-    const fixture = await openFixture(seedMission('active', null));
-    try {
-      const step = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-        gates: {
-          resolveIntegrationVerificationWorktree: () => fixture.root,
-          captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: fixture.root, commit: 'rev-2', tree: 'tree' }),
-          loadPhaseGates: () => [{ key: 'unit', command: 'npm test', order: 0 }],
-          loadRequirePreIntegration: () => true,
-          runPhaseGates: async () => (phaseGateResult({ ok: false as const, failedGate: { key: 'unit', command: 'npm test', exitCode: 1 }, error: 'AssertionError' })),
-        },
-        verification: { formatVerificationCommand: () => 'npm test' },
-        landing: { createAbort: () => new Error('integration aborted') },
-      }));
-      const run = step.runRequiredLocalGates({
-        slug: SLUG, context: integrationContext({ baseWorktree: fixture.root, taskAssignee: IMPLEMENTER }),
-        missionLoad: await fixture.store.load(missionId(SLUG)),
-        missionServices: integrationServices({ store: fixture.store, lifecycle: fixture.lifecycle }),
-        realAgent: null, realAgentModel: null,
-        seams: {
-          startAgentFn: async () => assert.fail('launch belongs to the injected repair boundary'),
-          applyAgentFallbackFn: async () => IMPLEMENTER,
-          transitionTaskFn: async () => true,
-          routeIntegrationGateFailureFn: async () => ({
-            route: 'revision-changed', rebounds: 1, approvedRevision: 'rev-1', repairedRevision: 'rev-2', invalidation: { ok: true, dismissed: [], errors: [] },
-          }),
-          // The injected live re-review route: approve (refuse) the repaired
-          // revision. The gate step owns the lane decision from the result.
-          reReviewFn: async () => !refuseReview,
-        },
-      });
-      if (refuseReview) {
-        // Re-review refused: the repair is not approved, so integration aborts
-        // before any merge.
-        await assert.rejects(run, /integration aborted/);
-      } else {
-        // Re-review approved: the repaired revision is re-reviewed through the
-        // single live route and integration stops in the integration lane for
-        // the human (no auto-restart, no merge).
-        await assert.rejects(run, error => (error as Error).name === 'IntegrationStopsForHuman');
-      }
-    } finally { await closeFixture(fixture); }
-  }
-});
-
-test('integration repair refuses bookkeeping approval and settles through a fresh reviewer (wr-integ-bookkeeping-tries-approve, TASK-2872.03)', async () => {
-  const original = strandedApprovedReview();
-  const fixture = await openFixture(seedMission('integration', original));
-  try {
-    const gate = { key: 'unit', command: 'npm test', order: 0 };
-    const cause = { kind: 'integration-gate-failure' as const, gate: gate.key, command: gate.command, log: 'AssertionError' };
-    const approve = () => recordApproval(SLUG, { comment: null, decidedAt: new Date().toISOString(), source: { kind: 'local' }, revision: 'rev-3' }, {
-      missionStore: fixture.store, lifecycleService: fixture.lifecycle,
-    });
-    const step = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-      gates: {
-        resolveIntegrationVerificationWorktree: () => fixture.root,
-        captureFinalIntegrationTree: () => ({ ok: true, rootDir: fixture.root, commit: 'rev-2', tree: 'tree' }),
-        loadPhaseGates: () => [gate],
-        loadRequirePreIntegration: () => true,
-        runPhaseGates: async () => phaseGateResult({ ok: false, failedGate: { ...gate, exitCode: 1 }, error: cause.log }),
-      },
-      verification: { formatVerificationCommand: () => gate.command },
-    }));
-    let freshReviewRuns = 0;
-    await assert.rejects(step.runRequiredLocalGates({
-      slug: SLUG, context: integrationContext({ baseWorktree: fixture.root, taskAssignee: IMPLEMENTER }),
-      missionLoad: await fixture.store.load(missionId(SLUG)),
-      missionServices: integrationServices({ store: fixture.store, lifecycle: fixture.lifecycle }),
-      realAgent: null, realAgentModel: null,
-      seams: {
-        startAgentFn: async () => assert.fail('launch belongs to the injected repair boundary'),
-        applyAgentFallbackFn: async () => IMPLEMENTER,
-        transitionTaskFn: async () => true,
-        routeIntegrationGateFailureFn: async ({ reactivateMissionFn }) => {
-          await reactivateMissionFn!(SLUG);
-          const before = await fixture.store.load(missionId(SLUG));
-          const events = await laneEvents(fixture);
-          // TASK-2582 and TASK-2821 exercised this flat bookkeeping write.
-          const bound = bindReviewPersistence(fixture.store, fixture.lifecycle);
-          const bookkeeping = new ReviewState(SLUG, { reviewer: REVIEWER, implementer: IMPLEMENTER,
-            round: 2, startedAt: ROUND_2_AT, phase: 'approved', disposition: 'APPROVED' }, fixture.store);
-          assert.equal((await bound.writeReviewState(SLUG, bookkeeping, fixture.root)).outcome, 'validation-failed');
-          assert.equal(await missionStatus(fixture), 'active');
-          assert.deepEqual(await currentReviewOf(fixture), original);
-          assert.deepEqual(await fixture.store.load(missionId(SLUG)), before, 'refused bookkeeping changes no persisted data');
-          assert.deepEqual(await laneEvents(fixture), events);
-          assert.equal(freshReviewRuns, 0);
-          return { route: 'revision-changed', rebounds: 1, approvedRevision: 'rev-2', repairedRevision: 'rev-3',
-            cause, invalidation: { ok: true, dismissed: [], errors: [] } };
-        },
-        reReviewFn: async () => {
-          freshReviewRuns++;
-          const review = await currentReviewOf(fixture);
-          const formerApproval = review.rounds.at(-2)?.decision;
-          assert.ok(formerApproval?.kind === 'approved');
-          assert.equal(formerApproval.supersession?.supersedingRevision, 'rev-3');
-          assert.deepEqual(formerApproval.revocation?.cause, cause);
-          assert.equal(await missionStatus(fixture), 'active');
-          assert.equal(currentReviewRound(review).decision, null);
-          assert.equal(currentReviewRound(review).subject.revision, 'rev-3');
-          await transitionReviewRepair(SLUG,
-            { destination: 'review', reviewerEligibility: REVIEWER_ELIGIBILITY }, IMPLEMENTER, fixture.store, fixture.lifecycle);
-          assert.equal(await missionStatus(fixture), 'review');
-          assert.equal(currentReviewRound(await currentReviewOf(fixture)).decision, null);
-          assert.equal((await approve()).outcome, 'recorded');
-          return true;
-        },
-      },
-    }), { name: 'IntegrationStopsForHuman' });
-    assert.equal(freshReviewRuns, 1);
-    const events = await laneEvents(fixture);
-    await approve();
-    assert.equal(await missionStatus(fixture), 'integration');
-    const settled = currentReviewRound(await currentReviewOf(fixture));
-    assert.equal(settled.number, 3);
-    assert.equal(settled.decision?.kind, 'approved');
-    assert.equal(settled.decision?.revision, 'rev-3');
-    assert.deepEqual(await laneEvents(fixture), events);
-    assert.deepEqual(events.map(event => [event.from_status, event.to_status, event.trigger]), [
-      ['integration', 'active', 'rebound-to-active'], ['active', 'review', 'submit-for-review'], ['review', 'integration', 'approve'],
-    ]);
-  } finally { await closeFixture(fixture); }
 });
 
 test('composed rebase conflict repair commits active before its agent and review after verified completion', () => conflictRepair('review'));

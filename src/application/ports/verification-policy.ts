@@ -3,7 +3,6 @@ import type { RepositoryId } from '../../domain/repository.js';
 import type { ChangeIdentityPort } from '../approval-coverage.js';
 import type { BeliefFailureKind } from '../verification-policy/belief.js';
 import type { PolicyHistory } from '../verification-policy/history-adapter.js';
-import type { IntegrationGateRoute } from './integrate-workflow.js';
 import type { PerAction, PolicyAction, PolicyActionName, PolicyArtifact, PolicyRejection } from '../verification-policy/policy-artifact.js';
 
 export interface VerificationPolicyConfiguration {
@@ -229,13 +228,20 @@ export type PolicyTestsOutcome =
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
     /** The gate owner's durable evidence identifies the revision actually tested after rebase. */
     readonly evidence?: { readonly revision: string } | null;
-    /** True only when the post-failure policy selection chose tests again before rebound began. */
-    readonly retryWithoutRepair?: boolean;
-    /** The gate owner already attempted the repair when this route is present. */
-    readonly repairRoute?: IntegrationGateRoute | null;
     /** Pinned failed-run identity included in the one joined repair prompt. */
     readonly repairBrief?: string }
   | { readonly kind: 'human-handoff'; readonly reason: string; readonly detail: string };
+
+export type RetainedTestsFailure =
+  | { readonly kind: 'ready'; readonly brief: string;
+      readonly failedGate: import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome }
+  | { readonly kind: 'missing' | 'stale'; readonly detail: string };
+
+export interface ApprovedTestsRepair {
+  readonly round: number;
+  readonly testedRevision: string;
+  readonly failedGate: Extract<RetainedTestsFailure, { kind: 'ready' }>['failedGate'];
+}
 
 /** The policy choice: the sole scheduling decision, or null with the typed reason no work may start. */
 export interface PolicySelection {
@@ -254,11 +260,13 @@ export interface PolicyActionPort {
     readonly failure: ReviewStartFailure | null;
   }>;
   /** Run the integration tests through the integrate workflow's own claim, rebase and gate owners. */
-  runTests(_stillSelected: (_revision: string) => Promise<boolean>,
-    _deferRepair?: (_revision: string) => Promise<boolean>): Promise<PolicyTestsOutcome>;
-  /** Rule-(a) tests run on the prepared revision. A red run waits for the agent verdict before choosing its one repair owner. */
-  runConcurrentTests?(_beforeGateRepair: () => Promise<void>, _sameRevision: (_revision: string) => Promise<boolean>,
-    _jointRepair: (_revision: string) => Promise<boolean>, _preparedRevision: string): Promise<PolicyTestsOutcome>;
+  runTests(_stillSelected: (_revision: string) => Promise<boolean>): Promise<PolicyTestsOutcome>;
+  /** Read the failed run for the selected candidate without executing its commands. */
+  retainedTestsFailure?(_revision: string): RetainedTestsFailure;
+  /** Use the integration repair authority to withdraw approval after the repair changes HEAD. */
+  completeApprovedTestsRepair?(_repair: ApprovedTestsRepair, _revision: string): Promise<void>;
+  /** Rule-(a) tests settle on the prepared revision. The loop owns the join and repair selection. */
+  runConcurrentTests?(_preparedRevision: string): Promise<PolicyTestsOutcome>;
   /** Fence and durably record cancellation of the human request for this round. */
   withdrawHuman?(_facts: { readonly missionId: MissionId; readonly revision: string; readonly round: number }): Promise<boolean>;
   /** A rebase stopped on conflicts is outside the model: no decision while it is open. */

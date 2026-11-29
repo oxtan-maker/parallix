@@ -118,17 +118,15 @@ test('the tests action records the gate run and integrate refuses it without sta
       assert.equal(recorded.revision, testedRevision, 'the failed receipt identifies the revision seen by the gate');
     });
 
-    await t.test('integrate preserves the red run and direct review resumes retained repair (TASK-2872.02, PX-0077, PX-0081)', async () => {
+    await t.test('integrate routes a red run through review and preserves its evidence (TASK-2872.02, TASK-2877.01)', async () => {
       const recorded = readIntegrationGateResult(worktree);
       assert.equal(recorded?.status, 'failed');
       const gateCalls = independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8'));
       const mainHeadBefore = runGit(repoRoot, ['rev-parse', 'main']);
       const candidateBefore = runGit(worktree, ['rev-parse', 'HEAD']);
-      // Refuse the landing before a direct review can stand down the approved round and resume repair.
       const integrate = await cli(['integrate', slug], { cwd: worktree, allowFailure: true, invokeFromTarget: true });
       const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;
-      assert.notEqual(integrate.status, 0, 'a red recorded run must not admit integration');
-      assert.match(integrateOutput, /Retained verification.*waiting for a direct operator review/);
+      assert.match(integrateOutput, /POMDP selected repair-tests .* continuing through review/);
       assert.doesNotMatch(integrateOutput, /Repository gate \(integration\): /, 'px integrate must not start an integration gate');
       assert.deepEqual(fs.readdirSync(markers).sort(), independentMarkers, 'px integrate started no additional gate');
       assert.deepEqual(independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8')), gateCalls,
@@ -143,9 +141,6 @@ test('the tests action records the gate run and integrate refuses it without sta
 
       const testsRun = await cli(['review', slug], { cwd: worktree, allowFailure: true });
       const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
-      assert.match(testsOutput, /stood down the approval.*continuing in the fresh review round/);
-      assert.match(testsOutput, /Retained verification repair failed/);
-      assert.match(testsOutput, /second-defect/);
       assert.doesNotMatch(testsOutput, /Repository gate \(integration\): .* started/);
       assert.deepEqual(readIntegrationGateResult(worktree), recorded, 'retained repair does not replace the recorded tests verdict');
       assert.deepEqual(fs.readdirSync(markers).sort(), independentMarkers,

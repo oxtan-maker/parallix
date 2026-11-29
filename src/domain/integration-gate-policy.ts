@@ -1,21 +1,8 @@
 /** Gate outcomes are ordered; a plan never claims execution. */
 export function integrationGateDisposition(facts: {
   skipped?: boolean; required: boolean; ok: boolean; cancelled?: boolean;
-}): 'mandatory-missing' | 'unconfigured' | 'passed' | 'cancelled' | 'recover' {
+}): 'mandatory-missing' | 'unconfigured' | 'passed' | 'cancelled' | 'failed' {
   if (facts.skipped) { return facts.required ? 'mandatory-missing' : 'unconfigured'; }
   if (facts.ok) { return 'passed'; }
-  return facts.cancelled ? 'cancelled' : 'recover';
+  return facts.cancelled ? 'cancelled' : 'failed';
 }
-
-/** A failed repair withdraws landing eligibility; changed revisions owe fresh review. */
-export function integrationRepairRoute(route: string, reReviewAvailable: boolean): 'resume' | 're-review' | 'stop' {
-  if (route === 'fixed') { return 'resume'; }
-  return route === 'revision-changed' && reReviewAvailable ? 're-review' : 'stop';
-}
-
-export function integrationRepairMustReactivate(route: string, status: string): boolean {
-  return route !== 'fixed' && route !== 'human-only' && status === 'integration';
-}
-
-export function repairedRevisionReviewEligible(invalidated: boolean, reviewDebt: boolean): boolean { return invalidated || reviewDebt; }
-export function repairCanResumeIntegration(status: string): boolean { return status === 'integration'; }

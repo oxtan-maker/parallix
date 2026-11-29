@@ -212,45 +212,6 @@ export interface IntegrationGateRunResult {
   readonly proofReusable?: boolean;
 }
 
-export interface IntegrationGateRoute {
-  readonly route: string;
-  readonly rebounds?: number;
-  /** The revision the approval covered, named on the `revision-changed` route (TASK-2528). */
-  readonly approvedRevision?: string;
-  /** The post-repair revision, named on the `revision-changed` route (TASK-2550). */
-  readonly repairedRevision?: string;
-  /** The retraction outcome, named on the `revision-changed` route (TASK-2528). */
-  readonly invalidation?: { readonly ok: boolean; readonly dismissed: readonly string[]; readonly errors: readonly string[] };
-  /** Failed gate recorded when a changed repair withdraws the local approval. */
-  readonly cause?: { readonly kind: 'integration-gate-failure'; readonly gate: string | null;
-    readonly command?: string | null; readonly log?: string | null };
-  /** Actionable retained diagnostic when existing policy reserves the failure for a human. */
-  readonly diagnostic?: string;
-}
-
-export interface IntegrationGateFailureRequest {
-  slug: string; missionWorktree: string; verificationCommand?: string | null;
-  executionContext: LiveMissionExecutionContext;
-  missionStore: MissionStore;
-  failedGate: IntegrationFailedGate | null | undefined; gateError?: string | null;
-  /** Every gate that actually ran and failed in the same integration execution. */
-  failedGates?: readonly IntegrationFailedGate[];
-  /** Finalized revision all failures were observed against. */
-  testedRevision?: string | null;
-  /** Non-failures retained for truthful aggregate status, never repair obligations. */
-  blockedGates?: readonly { readonly key: string; readonly command: string; readonly blockedBy: readonly string[] }[];
-  cancelledGates?: readonly string[];
-  gates: IntegrationGateDefinition[]; implementer: string; repositoryId: string;
-  approvedRevision?: string | null; branch?: string | null; approval?: IntegrationApproval;
-  reportedStaleness?: string | null; realAgent?: string | null; realAgentModel?: string | null;
-  startAgentFn: ReboundContext['startAgent'];
-  transitionTaskFn: (slug: string) => unknown | Promise<unknown>;
-  reactivateMissionFn?: (slug: string) => unknown | Promise<unknown>;
-  applyAgentFallbackFn?: ReboundContext['applyAgentFallback'];
-  recordIntegrationValidationFailureFn?: (input: { missionId: string; sha: string; hooks: readonly string[] }) => Promise<void> | void;
-  recordIntegrationValidationFn?: (input: { missionId: string; sha: string; hooks: readonly string[] }) => Promise<void> | void;
-}
-
 /** The gate-run writer's record of one integration gate phase: its identity, revision and per-hook results. */
 export interface IntegrationGateRunRecord {
   readonly gateRunId: string | null;
@@ -262,8 +223,7 @@ export interface IntegrationGateRunRecord {
   readonly carried: import('../../domain/integration-validation-policy.js').CompletedRebaseLineage | null;
   readonly gates: readonly { readonly key: string; readonly command: string }[];
   readonly configured?: readonly { readonly key: string; readonly command: string }[];
-  readonly outcomes: readonly { readonly key: string; readonly command: string; readonly exitCode: number | null;
-    readonly result?: 'passed' | 'failed' | 'blocked' | 'cancelled' }[];
+  readonly outcomes: readonly import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome[];
 }
 
 export interface IntegrateGatesPort {
@@ -282,7 +242,6 @@ export interface IntegrateGatesPort {
   resolveIntegrationVerificationWorktree(_slug: string, _options: { baseWorktree: string }): string;
   isIntendedPayloadAtHead(_rootDir: string, _paths: Iterable<string>, _options: { gitRunner: IntegrateGitRunner }): boolean;
   runStagedTierGuards?(_rootDir: string, _paths: ReadonlySet<string>): { ok: boolean; error?: string; tree?: string };
-  routeIntegrationGateFailure(_options: IntegrationGateFailureRequest): Promise<IntegrationGateRoute>;
 }
 
 export interface IntegrateCheckoutPort {

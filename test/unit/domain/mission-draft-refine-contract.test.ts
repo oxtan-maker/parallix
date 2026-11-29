@@ -1,18 +1,13 @@
 import type { ReviewPreparationWorkflowPorts } from '../../../src/application/ports/review-preparation-workflow.js';
 import { draftMissionServicesFixture } from '../../helpers/draft-mission-services.js';
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
-import { integrationContext } from '../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
-import { integrationBounceSeams } from '../../helpers/integration-bounce-seams.js';
-import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { createIntegrateWorkflow } from '../../../src/application/integrate-workflow.js';
 import { approvedReview, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { revokeApprovedDecision } from '../../../src/domain/review.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
-import type { GateStepRequest } from '../../../src/application/integrate/gates.js';
-import type { IntegrationGateRoute } from '../../../src/application/ports/integrate-workflow.js';
 import type { DraftMissionServices } from '../../../src/application/ports/cli-workflows.js';
 import { forgejoApiFixture } from '../../fixtures/forgejo-api.js';
 // Mission draft refine contract (TASK-2622.07 behavior-owned suite; was test/task-2561-lifecycle-unblock.test.ts).
@@ -38,12 +33,10 @@ import { validateWorkflowConfig } from '../../../src/adapters/config/product-con
 import { runPreDraftHook, storeStateFromOutput } from '../../../src/adapters/process/pre-draft-hook.js';
 import { buildWorkflowConfig } from '../../../src/adapters/review/setup-review-config.js';
 import { ReviewPreparationCommandUseCase } from '../../../src/application/review-preparation-command-use-case.js';
-import { createIntegrationGateStep } from '../../../src/application/integrate/gates.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { getPrStatus } from '../../../src/adapters/forgejo/forgejo.js';
 import { createStatusAgentAdapter } from '../../../src/adapters/cli/commands/status-adapter.js';
 import type { DraftWorkflowContext } from '../../../src/application/ports/cli-workflows.js';
-import type { IntegrateWorkflowPorts } from '../../../src/application/ports/integrate-workflow.js';
 import type { AgentBlocklistRepository } from '../../../src/application/ports/agent-blocklist.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { createGateCommand } from '../../../src/interfaces/cli/mission-writes.js';
@@ -370,56 +363,6 @@ test("a non-gate rebase failure before review preparation keeps the rebase messa
   const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
   assert.match(result.error ?? '', /Rebase failed before review preparation/);
   assert.equal(result.gateFailure, undefined);
-});
-
-// --- integration re-review routes --------------------------------------------------------
-
-function gateStep(route: IntegrationGateRoute, gateResult: NonNullable<Parameters<typeof phaseGateResult>[0]> = { ok: false, error: 'failed', failedGate: { key: 'quality-gate' } }) {
-  return createIntegrationGateStep(stubIntegrateWorkflowPorts({
-    gates: {
-      resolveIntegrationVerificationWorktree: () => '/wt',
-      captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/wt', commit: 'c', tree: 't' }),
-      loadPhaseGates: () => [{ key: 'quality-gate', command: 'npm run quality', order: 1 }],
-      loadRequirePreIntegration: () => true,
-      runPhaseGates: async () => phaseGateResult(gateResult),
-      routeIntegrationGateFailure: async () => route,
-    },
-    landing: { createAbort: () => Object.assign(new Error('aborted'), { name: 'IntegrationAbort' }), isAbort: () => true },
-    verification: { formatVerificationCommand: () => './scripts/verify-local.sh all' },
-  }));
-}
-
-test('operator cancellation aborts integration without sending a gate failure to repair', async () => {
-  const request = gateRequest({ route: 'unused' });
-  request.seams.routeIntegrationGateFailureFn = async () => { throw new Error('must not route cancellation'); };
-  await assert.rejects(quietly(() => gateStep({ route: 'unused' }, { ok: false, cancelled: true, error: 'cancelled', failedGate: { key: 'quality-gate' } }).runRequiredLocalGates(request)),
-    { name: 'IntegrationAbort' });
-});
-
-function gateRequest(route: IntegrationGateRoute, reReviewFn?: () => Promise<boolean>): GateStepRequest {
-  return {
-    slug: 'task-x', context: integrationContext({ baseWorktree: '/repo', area: 'all', branch: 'mission/task-x' }),
-    missionServices: integrationServices(),
-    missionLoad: { kind: 'found', mission: fixtureMission('task-x', { repositoryId: repositoryId('parallix') }), version: missionVersion(1) },
-    realAgent: null, realAgentModel: null,
-    seams: {
-      startAgentFn: async () => { throw new Error('Unexpected transition'); }, transitionTaskFn: () => true, applyAgentFallbackFn: async () => 'codex',
-      routeIntegrationGateFailureFn: async () => route,
-      ...(reReviewFn ? { reReviewFn } : {}),
-    },
-  };
-}
-
-test('a re-review that does not approve the repaired revision aborts before merge', async () => {
-  const route = { route: 'revision-changed', repairedRevision: 't2', invalidation: { ok: true, dismissed: [], errors: [] } };
-  await assert.rejects(quietly(() => gateStep(route).runRequiredLocalGates(gateRequest(route, async () => false))), { name: 'IntegrationAbort' });
-});
-
-test('an approval that could not be retracted is never re-reviewed automatically', async () => {
-  const route = { route: 'revision-changed', repairedRevision: 't2', invalidation: { ok: false, dismissed: [], errors: [] } };
-  let reviewed = false;
-  await assert.rejects(quietly(() => gateStep(route).runRequiredLocalGates(gateRequest(route, async () => { reviewed = true; return true; }))), { name: 'IntegrationAbort' });
-  assert.equal(reviewed, false);
 });
 
 for (const outcome of ['approved', 'rejected', 'throws', 'unavailable'] as const) {

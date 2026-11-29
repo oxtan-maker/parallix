@@ -14,7 +14,7 @@ import { ConfiguredReviewerEligibility, currentReviewRound, type Review } from '
 import { agentFamily } from '../../domain/agents.js';
 import type { AgentLaunchResult } from '../ports/agent-launch-result.js';
 import { DEFAULT_REBOUND_ATTEMPTS, type ReboundContext, type ReboundStartAgent } from '../rebound-kernel.js';
-import type { PolicyTestsOutcome, ReviewStartFailure } from '../ports/verification-policy.js';
+import type { ApprovedTestsRepair, PolicyTestsOutcome, ReviewStartFailure } from '../ports/verification-policy.js';
 import type { PolicyRoundPlan } from '../verification-policy/policy-artifact.js';
 import type { HumanReviewFeedback, ProviderApproval, ReviewLoopPorts, ReviewLoopState, ReviewPromptFacts, ReviewRole } from '../ports/review-round.js';
 import { effectiveReviewActionLimit, ReviewActionLimitReached, startReviewAction } from './action-limit.js';
@@ -32,6 +32,17 @@ export async function durableRoundMoved(context: LoopContext): Promise<boolean> 
   const loaded = await context.ports.missionStore?.load(missionId(context.slug));
   return loaded?.kind === 'found' && loaded.mission.review !== null
     && currentReviewRound(loaded.mission.review).number > context.state.round;
+}
+
+/** Read the original agent findings when a fixing round is resumed without its scratch state. */
+export async function repairAgentFindings(context: LoopContext, round: ReviewRound): Promise<string> {
+  let findings: readonly { id: string; summary: string }[] = round.blockingFindings;
+  if (findings.length === 0) {
+    const loaded = await context.ports.missionStore?.load(missionId(context.slug));
+    const recorded = loaded?.kind === 'found' ? loaded.mission.review?.rounds.at(-1) : null;
+    if (recorded?.number === round.attempt && recorded.decision?.kind === 'changes-requested') { findings = recorded.decision.findings; }
+  }
+  return findings.map(finding => `${finding.id}: ${finding.summary}`).join('; ');
 }
 
 /** Everything a round needs that outlives it. */
@@ -67,6 +78,9 @@ export interface LoopContext {
   selectionFailure?: ReviewStartFailure | null;
   /** Revision whose policy-selected tests already passed in this entry; a re-selection is not re-dispatched. */
   testsPassedRevision?: string | null;
+  /** A tested revision or the revision at which the tests executor observed a different selection. */
+  policyTestsRevision?: string;
+  selectedTestsRepairRevision?: string;
   /** This private context owns one selected slot in a parallel reviewer batch. */
   readonly parallelReviewer?: boolean;
   readonly state: ReviewLoopState;
@@ -112,12 +126,14 @@ export class ReviewRound {
   concurrentHumanFeedbackError?: string;
   /** Gate evidence appended to the one implementer prompt after both automated verdicts join. */
   jointRepair = '';
-  /** In-flight rule-(a) mechanisms for this round; the gate repair waits on the joined agent verdict. */
+  jointAgentFindings = '';
+  testsRepairRevision?: string;
+  approvedTestsRepair?: ApprovedTestsRepair;
+  /** In-flight rule-(a) mechanisms for this round. */
   concurrentVerification?: {
     readonly plan: PolicyRoundPlan;
     readonly revision: string;
     readonly tests: Promise<PolicyTestsOutcome>;
-    readonly settleAgent: (_verdict: import('./concurrent-policy-round.js').ConcurrentAgentVerdict) => void;
     readonly withdraw: () => Promise<boolean>;
   };
 

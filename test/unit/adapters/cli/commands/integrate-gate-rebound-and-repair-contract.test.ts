@@ -1,14 +1,12 @@
 import { stubMissionServices } from '../../../../helpers/stub-mission-services.js';
 import { rebaseWorkflowFixture } from '../../../../helpers/rebase-workflow-fixture.js';
 import { draftMissionServicesFixture } from '../../../../helpers/draft-mission-services.js';
-import type { IntegrateWorkflowPorts, IntegrationAgentFallbackOptions, IntegrationGateFailureRequest, IntegrationGateRoute } from '../../../../../src/application/ports/integrate-workflow.js';
-import { phaseGateResult } from '../../../../helpers/phase-gate-result.js';
-import { fixtureMission, pendingReview, approvedReview, requestedChangesReview, inMemoryTransitionStore } from '../../../../fixtures/mission-builders.js';
+import type { IntegrationAgentFallbackOptions } from '../../../../../src/application/ports/integrate-workflow.js';
+import { fixtureMission } from '../../../../fixtures/mission-builders.js';
 import { missionVersion, type MissionVersion } from '../../../../../src/application/domain-ports.js';
 import { integrationServices } from '../../../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../../../fixtures/integration-context.js';
 import { stubIntegrateWorkflowPorts } from '../../../../helpers/stub-integrate-workflow-ports.js';
-import { repositoryId as fixtureRepositoryId } from '../../../../../src/domain/repository.js';
 import { forgejoApiFixture, forgejoAsyncApiFixture } from '../../../../fixtures/forgejo-api.js';
 // Historical regression provenance: TASK-2565, TASK-2603, TASK-2369.05, TASK-1124, TASK-2561, TASK-2543, TASK-1268.
 // Behavior-owned suite (TASK-2622.09): integration-gate failure rebound and repair — lifecycle
@@ -20,7 +18,6 @@ import { integrationGateCheckpointCases } from './integration-gate-repair-checkp
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { mockModule, installModuleMocks } from '../../../../lib/module-mock.js';
 import type { DraftWorkflowContext } from '../../../../../src/application/ports/cli-workflows.js';
 import type { RebaseWorkflowPort } from '../../../../../src/application/ports/rebase-workflow.js';
@@ -29,15 +26,12 @@ import type { Mission } from '../../../../../src/domain/mission.js';
 import { MissionLifecycleService } from '../../../../../src/application/mission-lifecycle-service.js';
 import { mkdtemp as registeredMkdtemp } from '../../../../helpers/temp-dir.js';
 import { fakeReviewLoopPorts } from '../../../../helpers/review-loop-ports.js';
-import { IntegrationGateRouteOptions } from '../../../../../src/adapters/cli/commands/integrate-gate-rebound.js';
 mockModule('../../../../../src/adapters/cli/commands/repair-review-preparation.js', import.meta.url);
 mockModule('../../../../../src/adapters/agents/runtime-matrix.js', import.meta.url);
 mockModule('../../../../../src/adapters/verification/verification.js', import.meta.url);
 mockModule('../../../../../src/adapters/review/review-gate-handling.js', import.meta.url);
 await installModuleMocks();
-const { routeIntegrationGateFailure } = await import('../../../../../src/adapters/cli/commands/integrate-gate-rebound.js');
-integrationGateCheckpointCases(routeIntegrationGateFailure);
-const { createIntegrationGateStep } = await import('../../../../../src/application/integrate/gates.js');
+integrationGateCheckpointCases();
 const { createSquashLanding } = await import('../../../../../src/application/integrate/squash.js');
 const gates = await import('../../../../../src/adapters/cli/commands/integrate-gates.js');
 const integrate = await import('../../../../../src/adapters/cli/commands/integrate.js');
@@ -48,45 +42,13 @@ const { setLogger } = await import('../../../../../src/application/presentation/
 const { agentFamily } = await import('../../../../../src/domain/agents.js');
 const { missionId, missionLabels } = await import('../../../../../src/domain/mission.js');
 const { repositoryId } = await import('../../../../../src/domain/repository.js');
-const { applyReviewerCommand, applyImplementerCommand, beginNextReviewRound, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, requestReviewIntervention, reviewFindingId, reviewStatus, startReview } = await import('../../../../../src/domain/review.js');
-const { integrationRepairNeedsReview } = await import('../../../../../src/application/integration-repair-review.js');
+const { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, requestReviewIntervention, startReview } = await import('../../../../../src/domain/review.js');
 const { createReviewWorkflowAdapter } = await import('../../../../../src/adapters/review/review-workflow-adapter.js');
 const { bindReviewOperatorResume } = await import('../../../../../src/composition/review-operator-resume.js');
 const { reviewStateDataFrom } = await import('../../../../../src/adapters/review/review-state-mapping.js');
 const { ReviewState } = await import('../../../../../src/adapters/review/review-state.js');
 const { applyAgentFallback } = await import('../../../../../src/adapters/review/review-agent-fallback.js');
 const { getLatestReviewForPr, getLatestReviewDecision } = await import('../../../../../src/adapters/forgejo/forgejo.js');
-// ---- task-2565 gate rebound lifecycle (consolidated from test/task-2565-lifecycle-repro.test.ts, TASK-2622.09) ----
-describe("gate rebound lifecycle", () => {
-  test('TASK-2565: integration-gate rebound reactivates through the lifecycle path', async () => {
-    let lifecycleTransitions = 0;
-    let backlogTransitions = 0;
-
-    await routeIntegrationGateFailure({
-      slug: 'task-2565-fixture',
-      missionWorktree: '/tmp/mission',
-      verificationCommand: 'npm test',
-      failedGate: { key: 'unit', command: 'npm test', exitCode: 1, stdout: '', stderr: '' },
-      gateError: 'unit failed',
-      gates: [],
-      implementer: 'codex',
-      repositoryId: 'fixture',
-      startAgentFn: async () => ({ result: { status: 0 } }),
-      transitionTaskFn: async () => { backlogTransitions += 1; },
-      reactivateMissionFn: async () => { lifecycleTransitions += 1; },
-      captureFinalTreeFn: () => ({ ok: true as const, rootDir: '/tmp/mission', commit: 'commit', tree: 'tree' }),
-      runPhaseGatesFn: async () => ({ ok: true as const, phase: 'integration' as const, gates: [], executed: 0, skipped: false, dryRun: false, failedGate: null, error: null }),
-      reboundFn: async (_reason, context) => {
-        assert.equal(context.returnStage, 'integration-gates'); await context.transitionToImplementer?.('task-2565-fixture', context.returnStage);
-        return { outcome: 'fixed' as const, attempts: 1, diagnostic: '', classification: { failureClass: 'GateFailure', dispatchAction: 'AutoRepair', isRelaunchable: true, label: 'gate' }, implementer: 'codex' };
-      },
-    });
-
-    assert.equal(lifecycleTransitions, 1);
-    assert.equal(backlogTransitions, 0, 'the Backlog mirror must not choose the Mission lifecycle');
-  });
-});
-
 // ---- task-2603 rebound active mission context (consolidated from test/task-2603-repro.test.ts, TASK-2622.09) ----
 describe("rebound active mission context", () => {
   // TASK-2603 — integration rebounds must retain the identity persistence context
@@ -108,101 +70,6 @@ describe("rebound active mission context", () => {
     assert.equal((options.launchResult as { agent: string }).agent, 'codex');
     return 'codex';
   }
-
-  test('TASK-2603/TASK-2651: integration-gate rebound binds active mission context and preserves its snapshot when no live review aggregate exists', async () => {
-    const { runRequiredLocalGates } = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-      gates: {
-        resolveIntegrationVerificationWorktree: () => '/mission-worktree',
-        captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/mission-worktree', commit: 'c', tree: 't' }),
-        loadPhaseGates: () => [{ key: 'required', command: 'false', order: 1 }],
-        loadRequirePreIntegration: () => false,
-        runPhaseGates: async () => (phaseGateResult({ ok: false as const, skipped: false, cancelled: false, failedGate: { key: 'required' }, error: 'red' })),
-      },
-      landing: { createAbort: () => new Error('abort') },
-      verification: { formatVerificationCommand: () => 'npm test' },
-    }));
-
-    await runRequiredLocalGates({
-      slug, context: integrationContext({ baseWorktree: '/base', taskAssignee: 'claude', branch: `mission/${slug}`, approval: { ok: true }, configuredReviewer: null, task: taskResolution, reviewState }),
-      missionLoad: { kind: 'found', mission: fixtureMission(slug, { repositoryId: fixtureRepositoryId('repo') }), version: missionVersion(1) }, missionServices: integrationServices({ store: missionStore, lifecycle: { transition: async () => ({ durableEvidence: [],  status: 'completed' as const }) } }),
-      realAgent: null, realAgentModel: null,
-      seams: {
-        startAgentFn: async () => ({ agent: 'codex', result: { status: 0 } }), transitionTaskFn: () => true,
-        applyAgentFallbackFn: (options: IntegrationAgentFallbackOptions) => assertFallbackContext(options, '/fixture/mission'),
-        routeIntegrationGateFailureFn: async (options: IntegrationGateFailureRequest) => {
-          assert.ok(options.applyAgentFallbackFn);
-          await options.applyAgentFallbackFn({ original: 'claude', launchResult: { agent: 'codex' } });
-          return { route: 'fixed', rebounds: 1 };
-        },
-      },
-    });
-  });
-
-  test('PX-0063: unchanged rebound records its fallback implementer and returns the current approval to integration', async () => {
-    const approved = approvedReview(slug);
-    const round = { ...approved.rounds[0], number: 7, implementer: agentFamily('custom'), reviewer: agentFamily('codex') };
-    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'integration', assignee: agentFamily('custom'),
-      repositoryId: fixtureRepositoryId('repo'), review: { ...approved, rounds: [round] } }));
-    const lifecycle = new MissionLifecycleService(store);
-    const staleSnapshot = { implementer: 'custom', reviewer: 'codex', phase: 'approved', round: 6 };
-    const { runRequiredLocalGates } = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-      gates: {
-        resolveIntegrationVerificationWorktree: () => '/mission-worktree',
-        captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/mission-worktree', commit: 'c', tree: 't' }),
-        loadPhaseGates: () => [{ key: 'required', command: 'false', order: 1 }],
-        loadRequirePreIntegration: () => false,
-        runPhaseGates: async () => (phaseGateResult({ ok: false as const, skipped: false, cancelled: false, failedGate: { key: 'required' }, error: 'red' })),
-      },
-      review: { readReviewState: async () => reviewStateDataFrom(store.mission().review!) },
-      landing: { createAbort: () => new Error('abort') },
-      verification: { formatVerificationCommand: () => 'npm test' },
-    }));
-    await runRequiredLocalGates({
-      slug, context: integrationContext({ baseWorktree: '/base', taskAssignee: 'claude', branch: `mission/${slug}`, approval: { ok: true }, configuredReviewer: null, task: taskResolution, reviewState: staleSnapshot }),
-      missionLoad: await store.load(), missionServices: integrationServices({ store, lifecycle }),
-      realAgent: null, realAgentModel: null,
-      seams: {
-        startAgentFn: async () => ({ agent: 'claude', result: { status: 0 } }), transitionTaskFn: () => true,
-        applyAgentFallbackFn: options => {
-          assert.notStrictEqual(options.state, staleSnapshot); assert.equal(options.state.round, 7);
-          assert.equal(options.state.phase, 'approved'); assert.equal(options.state.implementer, 'claude');
-          return applyAgentFallback(options as Parameters<typeof applyAgentFallback>[0]);
-        },
-        routeIntegrationGateFailureFn: async (options: IntegrationGateFailureRequest) => {
-          await options.reactivateMissionFn!(slug);
-          const applyFallback = options.applyAgentFallbackFn; assert.ok(applyFallback);
-          await applyFallback({ original: 'custom', launchResult: { agent: 'claude' } });
-          return { route: 'fixed', rebounds: 1 };
-        },
-      },
-    });
-    const mission = store.mission(), repaired = currentReviewRound(mission.review!);
-    assert.equal(mission.status, 'integration'); assert.equal(mission.assignee, 'claude'); assert.equal(repaired.implementer, 'claude');
-    assert.equal(repaired.phase, 'approved'); assert.equal(repaired.decision?.kind, 'approved');
-  });
-
-  test('TASK-2651: unavailable live aggregate keeps the fallback snapshot', async () => {
-    let reads = 0;
-    const snapshot = { implementer: 'claude', reviewer: 'codex', phase: 'approved', round: 7 };
-    const store = { load: async () => {
-      reads += 1;
-      if (reads === 1) throw new Error('temporary review aggregate read failure');
-      return { kind: 'found' as const, mission: fixtureMission(slug, { status: 'integration' }), version: missionVersion(1) };
-    } };
-    const { runRequiredLocalGates } = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-      gates: { resolveIntegrationVerificationWorktree: () => '/mission-worktree', captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/mission-worktree', commit: 'c', tree: 't' }), loadPhaseGates: () => [{ key: 'required', command: 'false', order: 1 }], loadRequirePreIntegration: () => false, runPhaseGates: async () => (phaseGateResult({ ok: false as const, skipped: false, cancelled: false, failedGate: { key: 'required' }, error: 'red' })) },
-      landing: { createAbort: () => new Error('abort') }, verification: { formatVerificationCommand: () => 'npm test' },
-    }));
-    await runRequiredLocalGates({
-      slug, context: integrationContext({ baseWorktree: '/base', taskAssignee: 'claude', branch: `mission/${slug}`, approval: { ok: true }, configuredReviewer: null, task: taskResolution, reviewState: snapshot }),
-      missionLoad: { kind: 'found', mission: fixtureMission(slug, { repositoryId: fixtureRepositoryId('repo') }), version: missionVersion(1) }, missionServices: integrationServices({ store, lifecycle: { transition: async () => ({ durableEvidence: [],  status: 'completed' as const }) } }),
-      realAgent: null, realAgentModel: null,
-      seams: { startAgentFn: async () => ({ agent: 'codex', result: { status: 0 } }), transitionTaskFn: () => true,
-        applyAgentFallbackFn: (options: IntegrationAgentFallbackOptions) => { assert.strictEqual(options.state, snapshot); return 'codex'; },
-        routeIntegrationGateFailureFn: async (options: IntegrationGateFailureRequest) => { assert.ok(options.applyAgentFallbackFn);
-          await options.applyAgentFallbackFn({ original: 'claude', launchResult: { agent: 'codex' } }); return { route: 'fixed', rebounds: 1 }; } },
-    });
-  });
 
   test('TASK-2603: squash-hook rebound binds the same active mission context before persisting a fallback implementer', async () => {
     let commits = 0;
@@ -547,48 +414,6 @@ describe("review preparation and push-gate regressions", () => {
     assert.match(result.gateFailure?.stderr ?? '', /tsx: not found/);
   });
 
-  // --- (d) integration-gate repair re-review ----------------------------------------
-
-  function gateStepPorts(route: IntegrationGateRoute): IntegrateWorkflowPorts {
-    return stubIntegrateWorkflowPorts({
-      gates: {
-        resolveIntegrationVerificationWorktree: () => '/wt',
-        captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/wt', commit: 'c1', tree: 't1' }),
-        loadPhaseGates: () => [{ key: 'quality-gate', command: 'npm run quality', order: 1 }],
-        loadRequirePreIntegration: () => true,
-        runPhaseGates: async () => (phaseGateResult({ ok: false as const, error: 'quality-gate failed', failedGate: { key: 'quality-gate' } })),
-        routeIntegrationGateFailure: async () => route,
-      },
-      landing: { createAbort: () => new Error('integration aborted'), isAbort: () => true },
-      verification: { formatVerificationCommand: () => './scripts/verify-local.sh all' },
-    });
-  }
-
-  const REVISION_CHANGED = { route: 'revision-changed', rebounds: 2, repairedRevision: 't2', invalidation: { ok: true, dismissed: [], errors: [] } };
-
-  function gateRequest(reReviewFn?: () => Promise<boolean>): Parameters<ReturnType<typeof createIntegrationGateStep>['runRequiredLocalGates']>[0] {
-    return {
-      slug: 'task-2547', context: integrationContext({ baseWorktree: '/repo', area: 'all', branch: 'mission/task-2547' }),
-      missionLoad: { kind: 'found', mission: fixtureMission('task-2547'), version: missionVersion(1) }, missionServices: integrationServices(),
-      realAgent: null, realAgentModel: null,
-      seams: {
-        startAgentFn: async () => ({}), transitionTaskFn: () => true, applyAgentFallbackFn: async () => 'claude',
-        routeIntegrationGateFailureFn: async () => REVISION_CHANGED,
-        ...(reReviewFn ? { reReviewFn } : {}),
-      },
-    };
-  }
-
-  test('(d) a gate repair that changed the approved revision is re-reviewed, then integration stops in the integration lane for the human', async () => {
-    const reviewed: string[] = [];
-    const { runRequiredLocalGates } = createIntegrationGateStep(gateStepPorts(REVISION_CHANGED));
-    await assert.rejects(
-      quietly(() => runRequiredLocalGates(gateRequest(async () => { reviewed.push('task-2547'); return true; }))),
-      (error: unknown) => (error as Error).name === 'IntegrationStopsForHuman',
-    );
-    assert.deepEqual(reviewed, ['task-2547'], 'the repaired revision was re-reviewed through the single live route');
-  });
-
   test('(e) the gatekeeper does not demand CP-*.md from a mission whose checkpoints are recorded in Mission state', async () => {
     const recorder = makeRecorder();
     const gatekeeperOptions: NonNullable<Parameters<ReturnType<typeof makePorts>['gatekeeper']['runGatekeeper']>[1]>[] = [];
@@ -681,53 +506,6 @@ describe("integration repair", () => {
     assert.equal(result.status, 'completed', String(result.error ?? ''));
   }
 
-  test('an unchanged transient integration-gate retry stays approved and continues landing (TASK-2644)', async () => {
-    const fixture = memoryMission();
-    let gateRuns = 0;
-    let launches = 0;
-    const taskTransitions: string[] = [];
-    const failedGate = { key: 'agent-smoke', command: 'agent-smoke', exitCode: 1, stdout: '', stderr: 'temporary model capacity' };
-    const ports = {
-      gates: {
-        resolveIntegrationVerificationWorktree: () => '/fixture',
-        captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/fixture', commit: 'approved', tree: 'approved' }),
-        loadPhaseGates: () => [{ key: 'agent-smoke', command: 'agent-smoke', order: 1 }],
-        loadRequirePreIntegration: () => true,
-        runPhaseGates: async () => phaseGateResult(++gateRuns === 1 ? { ok: false, failedGate, error: 'temporary model capacity' } : { ok: true, gates: [{ key: failedGate.key, command: failedGate.command, order: 1 }], executed: 1, outcomes: [{ ...failedGate, exitCode: 0, stdout: '', stderr: '' }] }),
-      },
-      landing: { createAbort: () => Object.assign(new Error('aborted'), { name: 'IntegrationAbort' }) },
-      verification: { formatVerificationCommand: () => 'agent-smoke' },
-    };
-    const step = createIntegrationGateStep(stubIntegrateWorkflowPorts(ports));
-    const previous = setLogger({ log: () => {} });
-    try {
-      const result = await step.runRequiredLocalGates({
-        slug, context: integrationContext({ taskAssignee: implementer, baseWorktree: '/fixture', area: 'all', branch: `mission/${slug}`, approval: { ok: true } }),
-        missionLoad: await fixture.store.load(), missionServices: integrationServices(fixture),
-        realAgent: null, realAgentModel: null,
-        seams: {
-          applyAgentFallbackFn: async () => implementer,
-          transitionTaskFn: async (_slug: string, status: string) => { taskTransitions.push(status); return true; },
-          startAgentFn: async () => { launches += 1; return { agent: implementer, result: { status: 0 } }; },
-          routeIntegrationGateFailureFn: async (options) => routeIntegrationGateFailure({
-            ...options,
-            captureFinalTreeFn: ports.gates.captureFinalIntegrationTree,
-            runPhaseGatesFn: ports.gates.runPhaseGates,
-            invalidateApprovalFn: async () => { throw new Error('unchanged transient retry must not retract approval'); },
-          }),
-        },
-      });
-
-      assert.equal(result, '1 integration gate(s) passed after 0 integration-gate rebound(s)');
-      assert.equal(gateRuns, 2, 'the outer failure and unchanged retry both ran');
-      assert.equal(launches, 0, 'a green transient retry does not launch an implementer');
-      assert.equal(fixture.mission().status, 'integration');
-      assert.equal(reviewStatus(fixture.mission().review!), 'approved');
-      assert.deepEqual(fixture.history, []);
-      assert.deepEqual(taskTransitions, ['ready-for-integration']);
-    } finally { setLogger(previous); }
-  });
-
   test('inferred operator entry clears escalation and permits an attempt even when its old round limit was exhausted (TASK-2810)', async () => {
     const fixture = memoryMission('review');
     const approved = fixture.mission().review!;
@@ -805,43 +583,7 @@ describe("integration repair", () => {
     assert.equal(decision.reviewerApproved, false);
     assert.equal(decision.reviewState, null);
   });
-  for (const route of ['limit-reached', 'revision-changed'] as const) {
-    test(`a ${route} repair route blocks landing and keeps the correct continuation available`, async () => {
-      const fixture = memoryMission();
-      let reviewed = false;
-      const step = createIntegrationGateStep(stubIntegrateWorkflowPorts({
-        gates: {
-          resolveIntegrationVerificationWorktree: () => '/fixture',
-          captureFinalIntegrationTree: () => ({ ok: true as const, rootDir: '/fixture', commit: 'old', tree: 'old' }),
-          loadPhaseGates: () => [{ key: 'gate', command: 'gate', order: 1 }],
-          loadRequirePreIntegration: () => true,
-          runPhaseGates: async () => (phaseGateResult({ ok: false as const, failedGate: { key: 'gate' }, error: 'red' })),
-        },
-        landing: { createAbort: () => Object.assign(new Error('aborted'), { name: 'IntegrationAbort' }) },
-        verification: { formatVerificationCommand: () => 'gate' },
-      }));
-      const previous = setLogger({ log: () => {} });
-      try {
-        await assert.rejects(step.runRequiredLocalGates({
-          slug, context: integrationContext({ taskAssignee: implementer, area: 'all', baseWorktree: '/fixture' }),
-          missionLoad: await fixture.store.load(), missionServices: integrationServices(fixture),
-          realAgent: null, realAgentModel: null,
-          seams: {
-            transitionTaskFn: async () => true, startAgentFn: async () => { throw new Error('no launch'); },
-            applyAgentFallbackFn: async () => implementer,
-            routeIntegrationGateFailureFn: async options => {
-              if (route === 'revision-changed') { await options.reactivateMissionFn!(slug);
-                await transition(fixture, { type: 'revoke-approval', review: revokeApprovedDecision(fixture.mission().review!, 1, { revokedAt: new Date().toISOString(), revokedBy: 'workflow', reason: 'Repair changed patch', cause: { kind: 'integration-gate-failure', gate: 'gate' } }) }); }
-              return { route, rebounds: 2, repairedRevision: 'new', invalidation: { ok: false, dismissed: [], errors: ['provider failure'] } };
-            },
-            reReviewFn: async () => { reviewed = true; return false; },
-          },
-        }), { name: 'IntegrationAbort' });
-        assert.equal(integrationRepairNeedsReview(fixture.mission()), route === 'revision-changed');
-        assert.equal(reviewed, route === 'revision-changed', 'failed provider retraction does not prevent the fresh review');
-      } finally { setLogger(previous); }
-    });
-  }
+
 });
 // ---- task-1268 diff-scoped gate area (consolidated from test/task-1268-diff-scoped-area.test.ts, TASK-2622.09) ----
 describe("diff-scoped gate area", () => {

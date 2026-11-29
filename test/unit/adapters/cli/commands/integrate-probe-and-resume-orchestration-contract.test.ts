@@ -419,7 +419,6 @@ describe("integrate orchestration and gates", () => {
 
       const integrate = loadIntegrate();
       let result = null;
-      let routed = false;
       const mergeCalls: string[] = [];
       const gitRunner = git.git;
       mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
@@ -430,22 +429,13 @@ describe("integrate orchestration and gates", () => {
         result = await integrate([TEST_SLUG], {
           missionServicesFn: composition.createMissionApplicationServices,
           exitFn: () => {},
-          // Rebound persistence and agent launch are external boundaries. Their
-          // routing has its own tests; this test verifies the merge guard wiring.
-          routeIntegrationGateFailureFn: async (options: Parameters<typeof import('../../../../../src/adapters/cli/commands/integrate-gate-rebound.js').routeIntegrationGateFailure>[0]) => {
-            routed = true;
-            assert.equal(options.slug, TEST_SLUG);
-            assert.equal(options.missionWorktree, checkout);
-            assert.equal(options.failedGate?.key, 'smoke');
-            return { route: 'exhausted', rebounds: 1, diagnostic: 'pre-integration gate failed' };
-          },
+
         });
       } catch {
         // integrate() converts a gate abort into a non-zero exit code, not a throw.
       }
       assert.ok(result && result.exitCode === 1, 'integration aborts when the pre-integration gate fails');
       assert.equal(gateStarts, 0, 'integrate reads the failed receipt without starting a gate');
-      assert.equal(routed, false, 'recorded test refusal does not launch integration-gate repair');
       assert.deepEqual(mergeCalls, [], 'a failed recorded run must stop before any merge');
     } finally {
       fs.rmSync(checkout, { recursive: true, force: true });

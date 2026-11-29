@@ -4,7 +4,6 @@ import { classifyRecoveryReason } from '../../../src/application/rebound-classif
 import { classifyError, gateFailureReasonFromProcess } from '../../../src/application/failure-classification.js';
 import { recognizedFailureReason } from '../../../src/domain/failure-reason.js';
 import { gateFailureReason } from '../../../src/adapters/review/review-gate-handling.js';
-import { integrationGateFailureReason } from '../../../src/adapters/cli/commands/integrate-gate-rebound.js';
 import { rebound, type GateFailureReason } from '../../../src/application/rebound-kernel.js';
 
 // Cohesive owner for versioned reason precedence and fail-closed fallback at the application boundary.
@@ -14,15 +13,14 @@ const base: GateFailureReason = { kind: 'gate-failure', area: 'unit', command: '
 
 test('gate writers annotate CPU failure and preserve termination facts (TASK-2663)', () => {
   const preReview = gateFailureReason({ ok: false, area: 'unit', command: 'npm test', exitCode: 1, stdout: cpu, stderr: '', failureReason: { version: 1, code: 'cpu-budget-exceeded' } });
-  const integration = integrationGateFailureReason({ key: 'unit', command: 'npm test', exitCode: 1, stdout: cpu, stderr: '', failureReason: { version: 1, code: 'cpu-budget-exceeded' } });
-  for (const reason of [preReview, integration, base]) {
+  for (const reason of [preReview, base]) {
     const logs: string[] = [];
     assert.equal(classifyRecoveryReason(reason, line => logs.push(line)).failureClass, 'GateFailure');
     assert.equal(classifyRecoveryReason(reason, () => {}).isRelaunchable, true);
     assert.equal(logs.length, reason === base ? 1 : 0);
   }
   assert.deepEqual(preReview.failureReason, { version: 1, code: 'cpu-budget-exceeded' });
-  const signalled = integrationGateFailureReason({ key: 'unit', command: 'npm test', exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '' });
+  const signalled = gateFailureReason({ ok: false, area: 'unit', command: 'npm test', exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '' });
   assert.equal(signalled.signal, 'SIGTERM');
   assert.deepEqual(signalled.failureReason, { version: 1, code: 'process-terminated' });
   assert.equal(gateFailureReasonFromProcess({ status: 0 }), undefined);
@@ -65,7 +63,7 @@ test('kernel routes typed CPU versus infrastructure and logs fallback before rou
 test('runner-health gate producers preserve infrastructure precedence and diagnostics (TASK-2815)', () => {
   const diagnostic = '[runner-health] infrastructure: operation=check-filesystem-capacity; resource=/run/user/1000; observedAt=2026-11-01T12:00:00Z; remediation=restore capacity; missing required file';
   const result = { ok: false as const, area: 'unit', key: 'unit', command: './scripts/verify-local.sh all', exitCode: 75, stdout: '', stderr: diagnostic };
-  for (const reason of [gateFailureReason(result), integrationGateFailureReason(result)]) {
+  for (const reason of [gateFailureReason(result)]) {
     assert.deepEqual(reason.failureReason, { version: 1, code: 'infrastructure' });
     assert.equal(reason.stderr, diagnostic);
     assert.equal(classifyRecoveryReason(reason).failureClass, 'InfraBlocker');

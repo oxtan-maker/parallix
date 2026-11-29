@@ -19,124 +19,15 @@
 // ---------------------------------------------------------------------------
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  invalidateApprovedPrReview,
-  routeIntegrationGateFailure,
-  staleApprovalSummary,
-  type IntegrationGateRouteOptions,
-} from '../../../../../src/adapters/cli/commands/integrate-gate-rebound.js';
-import { recoverApprovalWithdrawal } from '../../../../../src/adapters/review/integration-approval-invalidation.js';
-import type { GateRunOutcome } from '../../../../../src/adapters/config/repository-gates.js';
+import { invalidateApprovedPrReview, recoverApprovalWithdrawal } from '../../../../../src/adapters/review/integration-approval-invalidation.js';
 import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../../fixtures/mission-execution-context.js';
 import { claimReviewPublication, parseReviewPublication, reviewPublicationReference } from '../../../../../src/adapters/review/review-publication.js';
 import { changeRevision, revokeApprovedDecision } from '../../../../../src/domain/review.js';
 import { recordApprovalSuperseded } from '../../../../../src/domain/approval-coverage.js';
-import { reboundWithGateRepairEvidence } from '../../../../helpers/gate-repair-rebound.js';
 
 const SLUG = 'task-2528-fixture';
-const GATE_COMMAND = 'npm run test:integration';
 const REVIEWER = 'qwen';
-
-const failedGate = (): GateRunOutcome => ({
-  key: 'integration-suite',
-  command: GATE_COMMAND,
-  exitCode: 1,
-  stdout: '',
-  stderr: 'test/integration/landing.test.ts:42 failed',
-});
-
-interface Harness {
-  /** The mission worktree HEAD, as the gate runner and the recovery observe it. */
-  head: { commit: string; tree: string };
-  transitions: string[];
-  invalidations: Array<{ slug: string; branch: string }>;
-  messages: string[];
-}
-
-function harness(): Harness {
-  return {
-    head: { commit: 'approved-commit', tree: 'approved-tree' },
-    transitions: [],
-    invalidations: [],
-    messages: [],
-  };
-}
-
-/**
- * One post-integration-error retry.
- *
- * `repairChangesDiff` decides what the implementer relaunch does to the
- * mission worktree: a real repair advances HEAD to a new commit and tree, a
- * no-op retry (a flaky gate that passes on the second run) leaves it alone.
- */
-function routeArgs(h: Harness, repairChangesDiff: boolean): IntegrationGateRouteOptions {
-  return {
-    slug: SLUG,
-    missionWorktree: '/tmp/mission',
-    branch: `mission/${SLUG}`,
-    verificationCommand: './scripts/verify-local.sh all',
-    failedGate: failedGate(),
-    gateError: 'Repository gate "integration-suite" exited with code 1 for integration.',
-    gates: [{ key: 'integration-suite', command: GATE_COMMAND, order: 3 }],
-    implementer: 'codex',
-    repositoryId: 'parallix',
-    // The standing approval the reviewer gave to `approved-tree`.
-    approval: { ok: true, reviewState: 'APPROVED', reviewerApproved: true, reviewerApprovedAt: '2026-09-16T10:00:00Z' },
-    startAgentFn: (async () => {
-      if (repairChangesDiff) { h.head = { commit: 'repaired-commit', tree: 'repaired-tree' }; }
-      return { agent: 'codex', result: { status: 0 } };
-    }),
-    transitionTaskFn: async (slug: string) => { h.transitions.push(slug); return true; },
-    captureFinalTreeFn: (() => ({ ok: true as const, rootDir: '/tmp/mission', commit: h.head.commit, tree: h.head.tree })),
-    // The identical gate set re-runs green once the repair is in place.
-    runPhaseGatesFn: (async (_phase, o) => ({
-      ok: true as const, phase: 'integration' as const, gates: o.gates ?? [], executed: 1, skipped: false, dryRun: false, failedGate: null,
-      outcomes: (o.gates ?? []).map(gate => ({ ...gate, exitCode: 0, stdout: '', stderr: '' })), error: null,
-    })),
-    invalidateApprovalFn: (async opts => {
-      h.invalidations.push({ slug: opts.slug, branch: opts.branch });
-      return { ok: true as const, dismissed: [REVIEWER], errors: [] };
-    }),
-    log: (m: string) => h.messages.push(m),
-    error: (m: string) => h.messages.push(m),
-    gateRunLog: (m: string) => h.messages.push(m),
-    gateRunError: (m: string) => h.messages.push(m),
-    reboundFn: reboundWithGateRepairEvidence,
-  };
-}
-
-test('TASK-2528: a post-integration-error repair that changes the mission diff cannot land on the prior approval', async () => {
-  const h = harness();
-  const route = await routeIntegrationGateFailure(routeArgs(h, true));
-
-  assert.notEqual(
-    route.route,
-    'fixed',
-    'a repair that changed the approved diff must not report the route the caller merges on',
-  );
-  assert.equal(route.route, 'revision-changed', 'the changed revision is its own operator-facing route');
-  assert.deepEqual(route.cause, {
-    kind: 'integration-gate-failure', gate: 'integration-suite', command: GATE_COMMAND, log: failedGate().stderr,
-  });
-  assert.deepEqual(h.transitions, [SLUG], 'the mission is handed back to the implementer exactly once');
-  assert.equal(h.invalidations.length, 1, 'the standing approval is invalidated exactly once');
-  assert.deepEqual(h.invalidations[0], { slug: SLUG, branch: `mission/${SLUG}` });
-  const said = h.messages.join('\n');
-  assert.match(said, /re-review|review/i, 'the operator is told the mission must be re-reviewed');
-  assert.match(said, /approved-commit/, 'the approved commit is named as evidence');
-  assert.match(said, /repaired-commit/, 'the repaired commit is named as evidence');
-});
-
-test('TASK-2528: an unchanged retry after the same integration error still lands on its existing approval', async () => {
-  const h = harness();
-  const route = await routeIntegrationGateFailure(routeArgs(h, false));
-
-  assert.equal(route.route, 'fixed', 'an unchanged retry keeps the route its still-current approval allows');
-  assert.deepEqual(h.invalidations, [], 'an unchanged retry never retracts the approval');
-});
-
-// ── Dismissal acts as the dedicated parallix login (TASK-2620) ───────────────
 
 test('TASK-2620: a stale approval is dismissed as parallix; no review is posted as the reviewer', async () => {
   const dismissals: Array<{ branch: string; user: string; token: string; reason: string }> = [];
@@ -155,7 +46,7 @@ test('TASK-2620: a stale approval is dismissed as parallix; no review is posted 
     approvedRevision: 'approved-commit',
     executionContext: missionExecutionContext({ missionId: SLUG, missionWorktree: '/tmp/mission' }),
     missionStore,
-    summary: staleApprovalSummary(SLUG, 'approved-commit', 'repaired-commit', 'integration-suite'),
+    summary: 'Integration repair changed approved-commit to repaired-commit and requires a fresh review.',
     readTokenFn: ((user: string) => `token-for-${user}`),
     getCommentsFn: async () => comments.map((body, index) => ({
       kind: 'comment', id: String(index + 1), user: 'parallix', isBot: true,
@@ -309,7 +200,7 @@ test('restart recovery rechecks dismissal before publishing an interrupted withd
   assert.equal(parseReviewPublication(store.mission().review?.reviewEvents.at(-1)?.followUpReference)?.state, 'completed');
 });
 
-test('TASK-2528: an approval that cannot be retracted is reported and still refuses the merge', async () => {
+test('TASK-2528: an approval that cannot be retracted is reported', async () => {
   const result = await invalidateApprovedPrReview({
     slug: SLUG,
     branch: `mission/${SLUG}`,
@@ -323,14 +214,7 @@ test('TASK-2528: an approval that cannot be retracted is reported and still refu
   assert.deepEqual(result.dismissed, []);
   assert.match(result.errors.join('\n'), /no Forgejo token for parallix/);
 
-  // The merge refusal does not depend on the retraction succeeding.
-  const h = harness();
-  const route = await routeIntegrationGateFailure({
-    ...routeArgs(h, true),
-    invalidateApprovalFn: (async () => ({ ok: false as const, dismissed: [], errors: ['provider rejected the dismissal'] })),
-  });
-  assert.equal(route.route, 'revision-changed', 'a failed retraction still refuses to land the changed revision');
-  assert.match(h.messages.join('\n'), /Provider approval was not updated/);
+
 });
 
 test('review entry recovers the provider withdrawal for its exact historical approval once (PX-0081)', async () => {

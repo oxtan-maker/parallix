@@ -278,7 +278,8 @@ export async function selectPolicyRound(facts: PolicyEvaluationFacts,
     const selected = await Promise.race([(async () => {
       const concluded = await evaluatePolicy(facts, ports, controller.signal);
       if (!concluded) { return null; }
-      return { plan: concluded.failureReason || concluded.recommendedAction === null ? null : concluded.roundPlan,
+      return { plan: concluded.failureReason || concluded.recommendedAction === null
+        || concluded.recommendedAction === 'repair-tests' ? null : concluded.roundPlan,
         failure: concluded.failureReason };
     })(), timeout]);
     if (!selected) { try { ports.diagnostic(lost); } catch { /* diagnostic only */ } return { plan: null, failure: lost }; }

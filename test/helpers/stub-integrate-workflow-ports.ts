@@ -111,7 +111,6 @@ export function stubIntegrateWorkflowPorts(overrides: IntegrateWorkflowPortOverr
       captureFinalIntegrationTree: () => { throw new Error('Unexpected integrate boundary: gates.captureFinalIntegrationTree'); },
       resolveIntegrationVerificationWorktree: () => { throw new Error('Unexpected integrate boundary: gates.resolveIntegrationVerificationWorktree'); },
       isIntendedPayloadAtHead: () => { throw new Error('Unexpected integrate boundary: gates.isIntendedPayloadAtHead'); },
-      routeIntegrationGateFailure: () => { throw new Error('Unexpected integrate boundary: gates.routeIntegrationGateFailure'); },
       ...overrides.gates,
     },
     checkout: {

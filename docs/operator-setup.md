@@ -592,41 +592,26 @@ contract lives in the database. A successful single-family self-author review
 also repairs a stale `active` Backlog task to `review`; a verdict that leaves
 required reviewer approvals outstanding does not advance it.
 
-An integration-gate failure follows an automatic repair path. Before launching
-an implementer, Parallix moves the mission to active repair. The earlier decision
-remains in review history but does not authorize a changed candidate to land.
-Every failed gate, including a lone failure, opens one durable gate-keyed repair
-checkpoint before one implementer handoff. When one integration execution finds
-several independent failures, it opens one checkpoint for each failed gate.
-Blocked and cancelled gates remain visible execution status but are not repair
-obligations. Every failed-gate checkpoint needs fresh authorized evidence, and
-the same authorized rerun of the complete configured integration plan must pass
-before all checkpoints from that execution are certified together, live or after
-`px integrate` restarts. Retrying or restarting the same tested revision reuses
-the incident-and-gate checkpoints.
+On resume, Parallix keeps evidence already recorded against an identical repair
+checkpoint failure and checks it with the checkpoint's authorized verifier.
+Restart rebases onto the current base before comparing that evidence. Missing
+repair evidence or a contract blocker requires recovery before integration.
+
 `px review <slug>` and `px active <slug>` choose their next verification step
-from the current revision's agent review, test receipt and human review. When
-tests are the missing step, the tests action owns gate execution; a red verdict
-enters one repair through the rebound path, and the green rerun is evaluated
-again from those three current facts.
-Evidence you already recorded for the identical failure (same gate attempt, worktree,
-failure revision and failure evidence) is kept on resume and goes to the exact check
-before any implementer launch; only a passing check certifies it, and a failing
-check withdraws it and runs the ordinary repair.
-Restart rebases onto the current base before comparison and certifies outstanding
-repair checkpoints through their authorized verifier. Missing repair evidence or
-a contract blocker requires recovery before integration.
-
+from the current revision's agent review, test receipt and human review.
 When POMDP selects tests, the review workflow rebases the candidate, runs the
-configured `preIntegration` gates as needed, and records their results.
-Applicable agent and human approvals stay in effect. A complete passing
-receipt is reused while it covers the candidate.
+configured `preIntegration` gates as needed, and returns the settled run to
+POMDP. A complete passing receipt is reused while it covers the candidate.
 
-An unchanged repair keeps the recorded agent approval. A changed repair makes
-the old approval stale and requires fresh review of the repaired revision.
-When the running review owns the tests action, it records the withdrawal,
-carries forward gate evidence verified on the repaired revision, and continues
-into the fresh round. POMDP evaluates current evidence after repair.
+If POMDP selects `repair-tests`, review reads the retained failure for the
+current revision, including the failed case output. The shared implementer can
+address that failure alongside outstanding agent and human findings in one pass.
+The same dispatch applies when `px review` resumes an approved round. Missing or
+stale failure evidence stops the action before any gates or implementer start.
+Once the implementer commits a changed candidate, any approval of the prior
+candidate is withdrawn and POMDP decides what to run on the new revision.
+If no reviewer has given a verdict yet, review prepares the repaired candidate
+in the existing round before POMDP selects the next action.
 
 `px review <slug> --submit-review approve` records the human pass on the current
 round and revision and returns to POMDP. `px integrate <slug>` can record the same

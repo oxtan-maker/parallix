@@ -4,8 +4,6 @@ import { repairCheckpointCases } from './rebound-repair-checkpoint.cases.js';
 repairCheckpointCases();
 import { launchFailureCases } from './rebound-launch-failure.cases.js';
 launchFailureCases();
-import { integrationGateReboundCases } from './rebound-integration-gate.cases.js';
-integrationGateReboundCases();
 import { transientRetryAllowed, reboundRequiresHuman, repairStrategy, launchRecoveryAction, repairBudgetAllows, reboundExhaustion } from '../../../src/domain/rebound-policy.js';
 // Rebound kernel contract: the single repair loop (classification, per-occurrence budget, fix prompts,
 // root-failure dossier, output elision) shared by every automatic bounce.

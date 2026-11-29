@@ -1,23 +1,4 @@
-import type { IntegrationGateFailureRequest, IntegrationGateRoute } from '../../../src/application/ports/integrate-workflow.js';
-// ---------------------------------------------------------------------------
-// TASK-2492 / TASK-2872.02 — the integration tests action (the only owner of gate
-// execution; `px integrate` starts none) wires a failed integration gate through
-// the routing module instead of dead-ending in `IntegrationAbort`.
-//
-// The routing module's four outcomes are covered by
-// `test/unit/application/rebound-kernel-contract.test.ts` with injected seams. This
-// file proves the tests-action wiring: that a red `runPhaseGates('integration', …)`
-// result calls `routeIntegrationGateFailure` with the failed gate, the gate
-// error, the configured gate set, a named implementer, and a transition seam.
-// Re-review after a repaired candidate is owned by the review loop and its
-// integration suites, not by integrate.
-//
-// Nothing here launches an agent, opens a database, or executes a gate: the
-// routing seam is injected and returns a configurable route, the integration
-// gate itself is a seam returning a fixed failed outcome, and the Git/Forgejo/
-// worktree/verification boundaries are doubled exactly as the squash-hook
-// bounce test does.
-// ---------------------------------------------------------------------------
+// The composed tests CLI returns retained evidence to the review scheduler (TASK-2877.01).
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -34,12 +15,13 @@ const verification = mockModule<typeof import('../../../src/adapters/verificatio
 const repositoryGates = mockModule<typeof import('../../../src/adapters/config/repository-gates.js')>('../../../src/adapters/config/repository-gates.js', import.meta.url);
 mockModule('../../../src/adapters/git/mission-execution-context.js', import.meta.url);
 const executionContext = mockModule<typeof import('../../../src/adapters/git/mission-execution-context.js')>('../../../src/adapters/git/mission-execution-context.js', import.meta.url);
+const verificationProof = mockModule<typeof import('../../../src/adapters/verification/integration-verification-proof.js')>('../../../src/adapters/verification/integration-verification-proof.js', import.meta.url);
+const agents = mockModule<typeof import('../../../src/adapters/agents/agents.js')>('../../../src/adapters/agents/agents.js', import.meta.url);
 const integrate = mockModule<typeof import('../../../src/adapters/cli/commands/integrate.js')>('../../../src/adapters/cli/commands/integrate.js', import.meta.url);
 await installModuleMocks();
 
 import { MissionIntegrationService } from '../../../src/application/mission-integration-service.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
-import { reviewStatistics } from '../../../src/application/services/review-statistics.js';
 import type { MissionStatus } from '../../../src/domain/mission.js';
 import { approvedReview, inMemoryTransitionStore, integrateCommandMission } from '../../fixtures/mission-builders.js';
 import { currentReviewRound, changeRevision, type Review } from '../../../src/domain/review.js';
@@ -77,12 +59,7 @@ const FAILED_GATE = {
   stderr: 'test/review-identity-placeholder.test.ts:20 failed',
 };
 
-interface Scenario {
-  /** Route the injected routing seam returns for a red gate. */
-  route: 'fixed' | 'exhausted' | 'mainline' | 'limit-reached' | 'stranded';
-}
-
-async function runTestsAction(scenario: Scenario) {
+async function runTestsAction(recorded: 'matching' | 'absent' | 'stale') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-2492g-'));
   fs.mkdirSync(path.join(root, 'backlog', 'tasks'), { recursive: true });
   fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
@@ -92,9 +69,7 @@ async function runTestsAction(scenario: Scenario) {
   fs.writeFileSync(taskFile, 'status: approved\n');
   const services = servicesFor();
   const launches: string[] = [];
-  const seamLaunches: string[] = [];
   const logs: string[] = [];
-  const captured: IntegrationGateFailureRequest[] = [];
 
   mock.method(process.stdout, 'write', (chunk: string | Uint8Array) => {
     logs.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
@@ -152,8 +127,7 @@ async function runTestsAction(scenario: Scenario) {
   mock.method(verification, 'captureVerifiedTreeProof', () => ({ ok: true as const, proof: { rootDir: root } }));
   mock.method(verification, 'assertVerifiedTreeProof', () => ({ ok: true as const }));
   mock.method(process, 'cwd', () => root);
-  let exitCode: number | undefined;
-  mock.method(process, 'exit', (code?: number) => { exitCode = code; });
+  mock.method(agents, 'startAgent', async () => { launches.push('launched'); return assert.fail('Unexpected repair launch'); });
 
   // The integration gate itself is a seam: a red outcome drives the failure
   // branch. The real gate never runs in the test.
@@ -161,74 +135,45 @@ async function runTestsAction(scenario: Scenario) {
     { key: 'integration-suite', command: FAILED_GATE.command, order: 1 },
   ]);
   mock.method(repositoryGates, 'loadRequirePreIntegration', () => false);
-  mock.method(repositoryGates, 'runPhaseGates', async () => ({
+  let runs = 0;
+  mock.method(repositoryGates, 'runPhaseGates', async () => { runs++; return {
     ok: false,
     skipped: false,
     failedGate: FAILED_GATE,
     error: `Repository gate "${FAILED_GATE.key}" exited with code 1 for integration.`,
-  }));
-
-  const routeIntegrationGateFailureFn = mock.fn(async (args: IntegrationGateFailureRequest): Promise<IntegrationGateRoute> => {
-    captured.push(args);
-    if (scenario.route === 'fixed') {
-      // A recoverable mission-regression route transitions the task back to
-      // the implementer and relaunches exactly once.
-      await args.transitionTaskFn(args.slug);
-      seamLaunches.push('launched');
-      return { route: 'fixed', rebounds: 1 };
-    }
-    return { route: scenario.route, rebounds: 0 };
+  }; });
+  mock.method(verificationProof, 'readIntegrationGateResult', () => recorded === 'absent' ? null : {
+    status: 'failed', gateRunId: 'fixture-red',
+    revision: recorded === 'matching' ? LANDED_SHA : 'f'.repeat(40),
+    attempt: null, owner: null, startedAt: '2026-09-26T10:00:00Z', finishedAt: '2026-09-26T10:00:01Z',
+    gates: [FAILED_GATE], configured: [FAILED_GATE],
+    outcomes: [{ key: FAILED_GATE.key, command: FAILED_GATE.command, exitCode: 1, result: 'failed', diagnostics: FAILED_GATE.stderr }],
   });
-
-  let error: Error | undefined;
   try {
-    await integrate.runPolicyTestsAction(SLUG, {
+    const result = await integrate.runPolicyTestsAction(SLUG, {
       executionContext: missionExecutionContext({ missionId: SLUG, missionWorktree: root, baseWorktree: root, baseBranch: 'main' }),
       missionServicesFn: async () => services,
-      startAgentFn: async () => { launches.push('launched'); return { agent: 'codex', result: { status: 0 } }; },
-      transitionTaskFn: async () => { launches.push('transitioned'); return true; },
-      applyAgentFallbackFn: async ({ original }: { original: string }) => original,
-      routeIntegrationGateFailureFn: routeIntegrationGateFailureFn,
     });
-  } catch (e) {
-    error = e as Error;
+    assert.equal(runs, 1);
+    assert.deepEqual(launches, []);
+    assert.deepEqual(services.store.events, []);
+    return result;
   } finally {
     mock.reset();
     fs.rmSync(root, { recursive: true, force: true });
   }
-  const mission = services.store.mission();
-  return { error, exitCode, launches, seamLaunches, logs, captured, mission,
-    laneEvents: services.store.events.map(event => `${event.from}>${event.to}:${event.trigger}`),
-    statistics: reviewStatistics(mission.review).total };
 }
 
-// A red integration gate calls the routing seam with the failed gate, the gate
-// error, the configured gate set, a named implementer, and a working transition
-// seam. Only a `fixed` route lets the merge proceed.
-test('TASK-2492: a red integration gate routes through the seam with the failed gate and a named implementer', async () => {
-  const result = await runTestsAction({ route: 'fixed' });
-  assert.equal(result.captured.length, 1, 'the routing seam is called exactly once on a red gate');
-  const args = result.captured[0]!;
-  assert.ok(args.failedGate, 'the failed gate is passed through');
-  assert.equal(args.failedGate.key, 'integration-suite');
-  assert.match(String(args.gateError), /integration/i, 'the gate error is passed through');
-  assert.ok(Array.isArray(args.gates), 'the configured gate set is passed through');
-  assert.equal(args.implementer, 'codex', 'the named implementer is passed through');
-  assert.equal(typeof args.transitionTaskFn, 'function', 'a transition seam is wired');
-  assert.equal(typeof args.startAgentFn, 'function', 'a launch seam is wired');
-  assert.equal(result.seamLaunches.length, 1, 'a fixed route relaunches the implementer once');
-  assert.doesNotMatch(result.logs.join('\n'), /Aborting before merge/, 'a fixed route proceeds past the gate rather than aborting');
+test('a failed gates action returns the matching case output without starting a repair (TASK-2877.01)', async () => {
+  const result = await runTestsAction('matching');
+  assert.ok(result.kind === 'completed' && result.verdict === 'failed', JSON.stringify(result));
+  assert.deepEqual(result.evidence, { gateRunId: 'fixture-red', revision: LANDED_SHA,
+    outcomes: [{ key: FAILED_GATE.key, command: FAILED_GATE.command, exitCode: 1, result: 'failed', diagnostics: FAILED_GATE.stderr }] });
 });
 
-test('TASK-2492: a non-fixed route aborts before merge (IntegrationAbort → exit 1)', async () => {
-  const result = await runTestsAction({ route: 'exhausted' });
-  assert.equal(result.captured.length, 1);
-  assert.match(result.logs.join('\n'), /Aborting before merge/, 'a non-fixed route aborts before the merge');
-  assert.equal(result.seamLaunches.length, 0, 'the seam did not relaunch for a non-fixed route');
-});
-
-test('TASK-2492: a limit-reached route aborts before merge', async () => {
-  const result = await runTestsAction({ route: 'limit-reached' });
-  assert.match(result.logs.join('\n'), /Aborting before merge/);
-  assert.equal(result.seamLaunches.length, 0);
-});
+for (const state of ['absent', 'stale'] as const) {
+  test(`a failed gates action refuses a ${state} record before scheduling any repair (TASK-2877.01)`, async () => {
+    const result = await runTestsAction(state);
+    assert.equal(result.kind === 'human-handoff' && result.reason, 'gate-evidence-unavailable', JSON.stringify(result));
+  });
+}

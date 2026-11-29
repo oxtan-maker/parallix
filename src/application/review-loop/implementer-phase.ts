@@ -4,11 +4,12 @@ import { recordProviderResolution } from './provider-observations.js';
  * its disposition, and decide the next step — another review round, a stop for
  * a blocked/parked implementer, or human escalation when no new revision exists.
  */
-import { currentReviewRound } from '../../domain/review.js';
+import { currentReviewRound, reviewStatus } from '../../domain/review.js';
 import { startReviewAction } from './action-limit.js';
 import { missionId } from '../../domain/mission.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isArtifactInfraFailure, isPollTimeout, type ImplementerArtifactFacts } from '../ports/review-round.js';
+import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 
 const CONTINUE_DISPOSITIONS = new Set(['BLOCKED', 'PARKED']);
@@ -25,7 +26,13 @@ interface Disposition {
   providerObserved: boolean;
 }
 
-type Step = 'stop' | 'next-round';
+type Step = 'stop' | 'next-round' | 'repaired';
+
+export async function stopTestsRepair(context: LoopContext, reason: 'MISSING' | 'STALE' | 'REFUSED', detail: string): Promise<'stop'> {
+  context.ports.output.error(detail);
+  await context.escalateToHumanReview(`REPAIR_TESTS_${reason}`);
+  return 'stop';
+}
 
 /**
  * A continuation re-enters its round with a disposition check: an existing
@@ -80,7 +87,14 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
       context.emit({ kind: 'acting-on-finding', id: finding.id, summary: finding.summary });
     }
   }
-  await ports.task.mirror('active', identities.implementer);
+  // A selected test repair keeps the exact tested candidate through launch.
+  if (round.testsRepairRevision) {
+    if (ports.preReview.head() !== round.testsRepairRevision) {
+      return await stopTestsRepair(context, 'STALE', `The candidate changed before implementer launch for ${context.slug}.`);
+    }
+  } else {
+    await ports.task.mirror('active', identities.implementer);
+  }
   if (identities.implementer === 'autonomous' && !ports.provider) {
     context.emit({ kind: 'autonomous-implementer', attempt: round.attempt });
     return null;
@@ -88,7 +102,9 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
   context.emit({ kind: 'implementer-launching', attempt: round.attempt, implementer: identities.implementer });
   let launch;
   try {
-    launch = await ports.agents.launch({ role: 'implementer', agent: identities.implementer, exclude: [identities.reviewer], prompt: round.promptFacts(reviewState) });
+    launch = await ports.agents.launch({ role: 'implementer', agent: identities.implementer,
+      exclude: [identities.reviewer], prompt: round.promptFacts(reviewState),
+      ...(round.approvedTestsRepair ? { pinnedAgent: true } : {}) });
   } catch (err: unknown) {
     context.emit({ kind: 'implementer-launch-failed', implementer: identities.implementer, message: (err as Error).message });
     context.exit(1);
@@ -256,6 +272,20 @@ async function recordObservedResolution(context: LoopContext, disposition: Dispo
   if (disposition.providerObserved) { await recordProviderResolution(context, value, disposition.sinceIso); }
 }
 
+async function finishApprovedTestsRepair(context: LoopContext, round: ReviewRound, previous: string | null,
+  revision: string | null): Promise<Step> {
+  if (!revision || revision === previous) {
+    return await stopTestsRepair(context, 'REFUSED', 'The test repair did not leave a readable new revision.');
+  }
+  try {
+    await context.ports.policyActions!.completeApprovedTestsRepair!(round.approvedTestsRepair!, revision);
+    context.emit({ kind: 'revision-recorded', attempt: round.attempt, revisedHead: revision });
+    return 'repaired';
+  } catch (error) {
+    return await stopTestsRepair(context, 'REFUSED', String(error));
+  }
+}
+
 /** Turn the final disposition into the next step. */
 async function applyDisposition(context: LoopContext, round: ReviewRound, disposition: Disposition, preFixHead: string | null): Promise<Step> {
   const { ports, state } = context;
@@ -263,6 +293,7 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
   context.emit({ kind: 'implementer-disposition', attempt: round.attempt, value: value });
   state.disposition = value;
   if (value === 'PUSHBACK_ALL') {
+    if (round.approvedTestsRepair) { return await stopTestsRepair(context, 'REFUSED', 'The implementer disputed the retained test failure.'); }
     await recordObservedResolution(context, disposition, value);
     if (state.phase !== 'reviewing') { state.transitionTo('reviewing'); }
     await ports.state.persist(state);
@@ -286,6 +317,12 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     return 'stop';
   }
   await recordObservedResolution(context, disposition, value);
+  if (round.approvedTestsRepair) { return await finishApprovedTestsRepair(context, round, preFixHead, postFixHead); }
+  return await publishImplementerRevision(context, round, preFixHead);
+}
+
+async function publishImplementerRevision(context: LoopContext, round: ReviewRound, preFixHead: string | null): Promise<Step> {
+  const { ports, state } = context;
   if (state.phase !== 'reviewing') { state.transitionTo('reviewing'); }
   const pushed = ports.provider?.publishRevision() ?? null;
   if (pushed) {
@@ -297,15 +334,30 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
   if (revisedHead && preFixHead && revisedHead !== preFixHead) {
     context.emit({ kind: 'revision-recorded', attempt: round.attempt, revisedHead: revisedHead });
   }
+  const store = ports.missionStore;
+  if (round.testsRepairRevision && store) {
+    const loaded = await store.load(missionId(context.slug));
+    const review = loaded.kind === 'found' ? loaded.mission.review : null;
+    if (review && currentReviewRound(review).number === round.attempt && reviewStatus(review) === 'awaiting-review') {
+      // No verdict exists to advance. Preparation binds the existing undecided round to the repaired commit.
+      try {
+        await transitionReviewRepair(context.slug, { destination: 'active', sourceStage: 'agent-review' },
+          context.identities.implementer, store, ports.lifecycle);
+      } catch (error) {
+        return await stopTestsRepair(context, 'REFUSED', String(error));
+      }
+      return 'repaired';
+    }
+  }
   context.emit({ kind: 'implementer-next-round', attempt: round.attempt });
   return 'next-round';
 }
 
-/** Run the implementer half for a round whose reviewer did not approve. */
+/** Run the implementer answer to the current round's findings. */
 export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown): Promise<Step> {
   const preFixHead = context.ports.preReview.head();
   const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
-  await existingDispositionOnContinue(context, round, disposition);
+  if (!round.testsRepairRevision) { await existingDispositionOnContinue(context, round, disposition); }
   if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
   if (disposition.value) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });

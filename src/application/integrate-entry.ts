@@ -25,7 +25,6 @@ export function integrationSeams(options: IntegrateOptions, ports: IntegrateWork
     applyAgentFallbackFn: options.applyAgentFallbackFn ?? ports.agents.applyAgentFallback,
     selectAgentFn: options.selectAgentFn ?? ports.agents.selectAgent,
     workflowLauncherStatusFn: options.workflowLauncherStatusFn ?? ports.agents.workflowLauncherStatus,
-    routeIntegrationGateFailureFn: options.routeIntegrationGateFailureFn ?? ports.gates.routeIntegrationGateFailure,
     // TASK-2620: the single live re-review route. Absent, a changed
     // revision stops integration for the operator to re-review; nothing
     // auto-restarts integration or merges.

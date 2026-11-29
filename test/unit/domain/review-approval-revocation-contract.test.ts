@@ -1,5 +1,4 @@
 import { missionVersion } from '../../../src/application/domain-ports.js';
-import { phaseGateResult } from '../../helpers/phase-gate-result.js';
 import { fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
 import { forgejoApiFixture, forgejoAsyncApiFixture } from '../../fixtures/forgejo-api.js';
 // review approval revocation contract.
@@ -31,7 +30,6 @@ import { MissionLifecycleService } from '../../../src/application/mission-lifecy
 import {
   missionApprovalCoverage,
   recordBranchMove,
-  reportedApprovalStaleness,
   staleApprovalRecovery,
   type ChangeIdentityPort,
 } from '../../../src/application/approval-coverage.js';
@@ -40,16 +38,11 @@ import { type StatusResult } from '../../../src/application/status-command-use-c
 import { createStatusBoardAdapter } from '../../../src/adapters/cli/commands/status-adapter.js';
 import { renderStatus, statusJson } from '../../../src/interfaces/cli/status.js';
 import {
-  routeIntegrationGateFailure,
-  type IntegrationGateRouteOptions,
-} from '../../../src/adapters/cli/commands/integrate-gate-rebound.js';
-import {
   assessApprovalCoverage,
   recordApprovalSuperseded,
   staleApprovalSentence,
 } from '../../../src/domain/approval-coverage.js';
 import { type MissionTransitionStore } from '../../../src/application/domain-ports.js';
-import { reboundWithGateRepairEvidence } from '../../helpers/gate-repair-rebound.js';
 
 // Regression provenance: TASK-2543.
 describe("revoke review", { concurrency: false }, () => {
@@ -459,61 +452,6 @@ describe("stand down", { concurrency: false }, () => {
       findings: [{ id: reviewFindingId('new-finding'), summary: 'Further change needed', location: 'provider' }],
     });
     assert.equal(missionApprovalCoverage(adverse, checkout), null);
-  });
-
-  // --- the integration gate's refusal ---------------------------------------
-
-  const SLUG = 'task-2555-fixture';
-  function routeArgs(messages: string[], reportedStaleness: string | null): IntegrationGateRouteOptions {
-    let head = { commit: 'approved-commit', tree: 'approved-tree' };
-    return {
-      slug: SLUG,
-      missionWorktree: '/tmp/mission',
-      branch: `mission/${SLUG}`,
-      verificationCommand: './scripts/verify-local.sh all',
-      failedGate: { key: 'integration-suite', command: 'npm run test:integration', exitCode: 1, stdout: '', stderr: 'failed' },
-      gateError: 'integration-suite exited with code 1',
-      gates: [{ key: 'integration-suite', command: 'npm run test:integration', order: 1 }],
-      implementer: 'codex',
-      repositoryId: 'parallix',
-      approval: { ok: true, reviewState: 'APPROVED', reviewerApproved: true },
-      reportedStaleness,
-      startAgentFn: (async () => { head = { commit: 'repaired-commit', tree: 'repaired-tree' }; return { agent: 'codex', result: { status: 0 } }; }),
-      transitionTaskFn: async () => true,
-      captureFinalTreeFn: (() => ({ ok: true as const, rootDir: '/tmp/mission', commit: head.commit, tree: head.tree })),
-      runPhaseGatesFn: (async () => phaseGateResult({ gates: [{ key: 'integration-suite', command: 'npm run test:integration', order: 1 }], executed: 1, outcomes: [{ key: 'integration-suite', command: 'npm run test:integration', exitCode: 0, stdout: '', stderr: '' }] })),
-      invalidateApprovalFn: (async () => ({ ok: true as const, dismissed: ['qwen'], errors: [] })),
-      log: (m: string) => messages.push(m),
-      error: (m: string) => messages.push(m),
-      gateRunLog: () => {},
-      gateRunError: () => {},
-      reboundFn: reboundWithGateRepairEvidence,
-    };
-  }
-
-  test('the revision-changed refusal names a staleness px rebase already reported', async () => {
-    const superseded = recordApprovalSuperseded(approved, { supersededAt: '2026-09-22T01:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' });
-    const reported = reportedApprovalStaleness(missionApprovalCoverage(superseded, identity('b2b2b2b', {})));
-    assert.ok(reported);
-    const messages: string[] = [];
-    const route = await routeIntegrationGateFailure(routeArgs(messages, reported));
-    assert.equal(route.route, 'revision-changed');
-    const text = messages.join('\n');
-    assert.match(text, /requires a fresh review: prior approved revision approved-commit, repaired revision repaired-commit/);
-    assert.match(text, /already reported as no longer covering the branch before integration \(px status task-2555-fixture\): Approval from round 1 covers revision a1a1a1a, no longer what the branch would land \(b2b2b2b\) \(recorded by px rebase/);
-  });
-
-  test('without a reported staleness the existing refusal is unchanged', async () => {
-    const superseded = recordApprovalSuperseded(approved, { supersededAt: '2026-09-22T01:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' });
-    const carried = missionApprovalCoverage(superseded, { ...identity('c3c3c3c', {}), completedRebaseCovers: () => true });
-    assert.equal(carried?.kind, 'covers');
-    assert.equal(reportedApprovalStaleness(carried), null);
-    const messages: string[] = [];
-    const route = await routeIntegrationGateFailure(routeArgs(messages, null));
-    assert.equal(route.route, 'revision-changed');
-    const text = messages.join('\n');
-    assert.match(text, /requires a fresh review/);
-    assert.doesNotMatch(text, /already reported/);
   });
 
   test('operator withdrawal of a carried approval opens a round on the live revision (TASK-2879)', async () => {

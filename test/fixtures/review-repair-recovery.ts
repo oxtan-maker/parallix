@@ -114,7 +114,7 @@ export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestCont
   const original = await fixture.load();
   const bounced = revokeApprovedDecision(original.review!, 1, {
     revokedAt: '2026-10-01T12:00:00Z', revokedBy: 'workflow', reason: 'gate failed',
-    cause: { kind: 'integration-gate-failure', gate: command },
+    cause: { kind: 'review-repair' },
   });
   const stopped = requestReviewIntervention(bounced, {
     requestedAt: '2026-10-01T13:00:00Z', requestedBy: 'workflow', reason: 'REPAIR_EXHAUSTED',

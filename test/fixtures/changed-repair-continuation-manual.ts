@@ -16,7 +16,6 @@ import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } fr
 import { configureMissionWriteAuthorization } from '../../src/application/ports/mission-write-authorization.js';
 import type { ReviewStartDecision } from '../../src/application/ports/verification-policy.js';
 import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
-import { fixedVerificationNextAction } from '../../src/application/verification-policy/fixed-next-action.js';
 import { run } from '../../src/composition/create-cli.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
@@ -27,23 +26,32 @@ const equivalent = process.argv.includes('--equivalent');
 const failingCheck = process.argv.includes('--failing-check');
 // The retained review resume scenario runs in its own disposable home before the approved-continuation scenario.
 const resumeScenario = equivalent && process.argv.includes('--resume-scenario');
-const policyTestsActive = process.argv.includes('--policy-tests-active');
-const undecidedReview = process.argv.includes('--policy-tests-repair') || policyTestsActive || resumeScenario;
+const retainedPolicyRepair = process.argv.includes('--retained-policy-tests-repair');
+const undecidedTestsRepair = process.argv.includes('--undecided-policy-tests-repair');
+const undecidedReview = undecidedTestsRepair || resumeScenario;
 const aggregateMode = process.argv.includes('--aggregate-review') || process.argv.includes('--aggregate-execute');
 const aggregateExecute = process.argv.includes('--aggregate-execute');
 const reviewStartPolicy = process.argv.includes('--review-start-policy');
 const parallelReviewers = process.argv.includes('--parallel-reviewers');
-const policyTestsRepair = process.argv.includes('--policy-tests-repair') || policyTestsActive;
-const policyTestsBlocked = policyTestsRepair && process.argv.includes('--policy-tests-blocked');
+const policyTestsRepair = retainedPolicyRepair || undecidedTestsRepair;
 const reviewFamilies = parallelReviewers ? ['custom', 'claude'] : ['custom'];
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-changed-repair-manual-'));
 const exactCommand = `test -f ${temporary}/allow-check`;
 // The policy rehearsal's integration gate stays red until the launched repair actor writes this marker.
-const gateCommand = `test -f ${temporary}/gate-green`;
+const caseOutput = 'FAIL invoice preview totals: expected 12, received 10';
+const gateCountPath = path.join(temporary, 'gate-runs');
+const gateCommand = `echo gate >> '${gateCountPath}'; test -f '${temporary}/gate-green' || { echo '${caseOutput}' >&2; exit 7; }`;
 const gateKey = 'integration-ci';
 /** A SYNTHETIC beta_1 > 0 artifact whose value vectors make `tests` the best permitted action on the prior state. */
-const testsFirstArtifact = () => syntheticPolicyArtifactV2(
-  Array.from({ length: 8 }, (_unused, mask) => v2State(mask)), [...ALL_ACTIONS], 0.25);
+const testsFirstArtifact = () => {
+  const artifact = syntheticPolicyArtifactV2(Array.from({ length: 8 }, (_unused, mask) => v2State(mask)), [...ALL_ACTIONS], 0.25);
+  artifact.vectors.push({ action: 'repair-tests', values: artifact.states.map(() => 20) });
+  if (undecidedTestsRepair) {
+    const tests = artifact.vectors.find((vector: { action: string }) => vector.action === 'tests')!;
+    tests.values = artifact.states.map(() => 15);
+  }
+  return artifact;
+};
 const aggregateCommands = [`test -f ${temporary}/allow-static`, `test -f ${temporary}/allow-integration`];
 const repo = path.join(temporary, 'repo');
 const worktree = path.join(temporary, 'repo-task-manual-repair');
@@ -66,7 +74,7 @@ try {
   fs.mkdirSync(path.join(repo, 'config'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'backlog', 'tasks'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'workflow.config.json'), JSON.stringify({ product: { name: 'manual-repair', targetUser: 'probe' },
-    ...(policyTestsRepair ? { reviewActionLimit: 2 } : {}),
+    ...(policyTestsRepair ? { reviewActionLimit: 7 } : {}),
     ...(policyTestsRepair ? { verificationPolicy: { artifact: 'policy.json' } }
       : reviewStartPolicy ? { verificationPolicy: { artifact: 'missing-policy.json' } } : {}), adapters: {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
@@ -84,6 +92,7 @@ try {
   } }));
   fs.writeFileSync(path.join(repo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
   fs.writeFileSync(path.join(repo, 'README.md'), '# Disposable repair exercise\n');
+  if (policyTestsRepair) { fs.writeFileSync(path.join(repo, '.gitignore'), '.workflow/\n'); }
   if (policyTestsRepair) { fs.writeFileSync(path.join(repo, 'policy.json'), `${JSON.stringify(testsFirstArtifact(), null, 2)}\n`); }
   fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Manual repair.md`), `---\nid: ${slug}\ntitle: Manual repair\nstatus: review\nassignee: [codex]\nlabels: [ai_sdlc]\n---\n\nRead the recorded Mission.\n`);
   git(repo, 'init', '-b', 'main');
@@ -96,7 +105,11 @@ try {
   git(worktree, 'add', '.'); git(worktree, 'commit', '-qm', 'original reviewed change');
   const approvedRevision = git(worktree, 'rev-parse', 'HEAD');
   if (!equivalent) { fs.writeFileSync(path.join(worktree, 'deliverable.txt'), 'repaired behavior\n'); }
-  git(worktree, 'add', '.'); git(worktree, 'commit', '--allow-empty', '-qm', 'committed repair candidate');
+  if (!policyTestsRepair) {
+    git(worktree, 'add', '.'); git(worktree, 'commit', '--allow-empty', '-qm', 'committed repair candidate');
+  } else {
+    git(worktree, 'restore', 'deliverable.txt');
+  }
   const repairedRevision = git(worktree, 'rev-parse', 'HEAD');
   process.env.PARALLIX_HOME = path.join(temporary, 'state');
   process.env.PARALLIX_CUSTOM_ADMISSION_HOME = process.env.PARALLIX_HOME;
@@ -120,10 +133,10 @@ try {
     predictedNelBucket: 'Small',
     brief: { goal: 'Review repaired behavior', why: 'Avoid historical approval replay', scope: 'deliverable.txt', outOfScope: ['Landing'] },
     successCriteria: ['The deliverable is repaired'], completedSuccessCriteria: [0], declaredGates: aggregateMode ? aggregateCommands
-      : policyTestsActive ? [':'] : policyTestsRepair ? [gateCommand] : resumeScenario ? [exactCommand] : [':'],
+      : resumeScenario ? [exactCommand] : [':'],
     checkpoints: [{ missionId: missionId(slug), name: 'CP-1', goalCheck: [{ criterion: 'The deliverable is repaired', evidence: 'deliverable.txt:1', recordedRound: 1 }], nextActionText: 'Independent review',
       recording: { recordedAt: '2026-10-02T09:00:00Z', recordedRound: 1, missionRevision: 2 },
-      ...(undecidedReview ? {} : {
+      ...(undecidedReview || retainedPolicyRepair ? {} : {
         repair: { incidentId: 'manual-successful-repair', command: ':', attempt: 1, authorizedGates: [':'],
           authorizedCriteria: ['The deliverable is repaired'], evidenceRecorded: true, verified: true } }) }],
   });
@@ -131,8 +144,8 @@ try {
     cause: { kind: 'integration-gate-failure', gate: aggregateMode ? 'static-analysis' : policyTestsRepair ? gateKey : 'unit',
       command: aggregateMode ? aggregateCommands[0] : policyTestsRepair ? gateCommand : ':' }, occurredAt: '2026-10-01T10:00:00Z' });
   // The policy rehearsal starts from an unblocked review turn: no pending repair may precede its decision.
-  const seededMission = undecidedReview ? approved : active;
-  await services.store.save({ ...seededMission, status: policyTestsActive ? 'active' : undecidedReview ? 'review' : equivalent || aggregateMode && !aggregateExecute ? 'review' : lane,
+  const seededMission = undecidedReview || retainedPolicyRepair ? approved : active;
+  await services.store.save({ ...seededMission, status: undecidedReview || retainedPolicyRepair ? 'review' : equivalent || aggregateMode && !aggregateExecute ? 'review' : lane,
     ...(equivalent ? { reviewPreparationPending: true } : {}), closedAt: null }, null);
   if (policyTestsRepair) {
     // The policy joins every retained rebase observation to its admitted workflow operation; without one the
@@ -308,114 +321,71 @@ try {
       lane: after.mission.status, verified: after.mission.checkpoints.at(-1)?.repair?.verified, launches,
       originalDecisionPreserved: true, originalFailurePreserved: true, exactCommand }));
   } else if (policyTestsRepair) {
-    // CP-2 rehearsal: the policy selects the tests action, its configured gate is red,
-    // the repair owner takes the failure, and the loop stops at one typed boundary.
-    const launches: Array<{ role: string | null; worktree: string; promptHead: string }> = [];
-    let ordinaryExecuteLaunches = 0;
+    const { createTestsActionPolicyFactory } = await import('../../src/composition/review-start-observation.js');
+    const { resolveConfiguration } = await import('../../src/composition/config.js');
+    const { SqliteBoardLaneEventRepository } = await import('../../src/adapters/sqlite/board-lane-event-repository.js');
+    const { runPolicyTestsAction } = await import('../../src/adapters/cli/commands/integrate.js');
+    const countGates = () => fs.readFileSync(gateCountPath, 'utf8').trim().split('\n').length;
+    const command = ['review', slug];
+    let implementers = 0;
+    let reviewers = 0;
+    let gatesAtRepair: number | null = null;
     setCommandPathProbe(() => '/disposable-review-or-repair-actor');
     setLauncherHealthProbe(() => ({ ok: true }));
     setWorkflowLaunchPort(input => ({
       invocation: { command: 'disposable-review-or-repair-actor', args: [], options: { cwd: input.worktree } },
       resultPromise: (async () => {
-        if (policyTestsActive && /Mode: execute after lock\./.test(input.prompt)) {
-          ordinaryExecuteLaunches++;
-          return { status: 0, stdout: '', stderr: '' };
-        }
-        launches.push({ role: input.role ?? null, worktree: input.worktree, promptHead: input.prompt.slice(0, 60).replace(/\s+/g, ' ') });
         if (/Mode: review\./.test(input.prompt)) {
+          reviewers += 1;
           assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
-          return { status: 0, stdout: '', stderr: '' };
+        } else {
+          implementers += 1;
+          gatesAtRepair = countGates();
+          assert.equal(gatesAtRepair, 1, 'repair launch reuses the previous gate run');
+          assert.equal(git(worktree, 'rev-parse', 'HEAD'), approvedRevision);
+          assert.ok(input.prompt.includes(caseOutput), 'the existing act-on-review prompt includes failed case output');
+          const retained = readIntegrationGateRun(worktree);
+          assert.equal(retained?.status, 'failed');
+          assert.equal(retained.revision, approvedRevision);
+          assert.equal(retained.outcomes[0]?.diagnostics, caseOutput);
+          fs.writeFileSync(path.join(temporary, 'gate-green'), 'green\n');
+          fs.writeFileSync(path.join(worktree, 'deliverable.txt'), 'repaired behavior\n');
+          git(worktree, 'add', 'deliverable.txt');
+          git(worktree, 'commit', '-qm', 'repair invoice preview totals');
+          assert.equal(await run(['resolve', '--slug', slug, '--actor', 'codex', '--finding', 'TESTS',
+            '--fixed', 'Corrected invoice preview totals.'], { baseCwd: input.worktree }), 0);
         }
-        if (policyTestsBlocked) { return { status: 0, stdout: '', stderr: '' }; }
-        fs.writeFileSync(path.join(temporary, 'gate-green'), 'green\n');
-        fs.writeFileSync(path.join(input.worktree, 'deliverable.txt'), 'repaired behavior\n');
-        git(input.worktree, 'add', '.'); git(input.worktree, 'commit', '--allow-empty', '-qm', 'disposable repair candidate');
-        // A repair only counts when the actor records fresh authorized evidence on the open repair checkpoint.
-        const open = await services.store.load(missionId(slug));
-        if (open.kind !== 'found') { throw new Error('missing disposable mission during repair'); }
-        const pending = open.mission.checkpoints.find(checkpoint => checkpoint.repair && !checkpoint.repair.verified);
-        assert.ok(pending, 'the failed check must leave an open repair checkpoint');
-        assert.equal(await run(['checkpoint', 'record', '--name', pending!.name, '--criterion', 'The deliverable is repaired',
-          '--evidence', 'deliverable.txt', '--next', 'Rerun the failed integration gate'], { baseCwd: input.worktree }), 0);
         return { status: 0, stdout: '', stderr: '' };
       })(),
     }));
-    const command = policyTestsActive ? ['active', slug, '--reviewer', 'custom'] : ['review', slug, '--reviewer', 'custom'];
+    const configuration = resolveConfiguration(process.env);
+    const { db } = await initOperatorState({ homeDir: process.env.PARALLIX_HOME });
+    const policyFactory = createTestsActionPolicyFactory(configuration, { db, store: services.store,
+      history: services.operationalHistory, lifecycle: new SqliteBoardLaneEventRepository(db), repositoryId: services.repositoryId });
+    if (retainedPolicyRepair) {
+      const previous = await runPolicyTestsAction(slug, {
+        configuration, preparedRevision: approvedRevision, verificationActionPolicy: policyFactory,
+        executionContext: { missionId: slug, missionWorktree: worktree, missionBranch: `mission/${slug}`, baseWorktree: repo, baseBranch: 'main' },
+        missionServicesFn: async () => services,
+      });
+      assert.ok(previous.kind === 'completed' && previous.verdict === 'failed', JSON.stringify(previous));
+      assert.deepEqual([countGates(), implementers, reviewers], [1, 0, 0]);
+    }
     console.log(`COMMAND: px ${command.join(' ')}`);
-    // Exercise the public workflow invocation while leaving policy evaluation enabled.
-    const code = await run(command, { baseCwd: worktree, operatorInvocation: false });
-    const result = await services.store.load(missionId(slug));
-    assert.equal(result.kind, 'found');
-    if (result.kind !== 'found') { throw new Error('missing disposable mission'); }
-    const gateRun = readIntegrationGateRun(worktree);
-    const repairs = result.mission.checkpoints.flatMap(checkpoint => checkpoint.repair ? [checkpoint.repair] : [])
-      .filter(repair => repair.gateKey === gateKey);
+    assert.equal(await run(command, { baseCwd: worktree, operatorInvocation: retainedPolicyRepair }), 0);
     const decisions = (await services.operationalHistory.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, missionId(slug)))
       .map(entry => JSON.parse(entry.eventData) as ReviewStartDecision).sort((left, right) => left.actionSequence - right.actionSequence);
-    const actions = decisions.map(decision => decision.actualAction);
-    const repair = repairs[0];
-    // Dispatch: the policy's own recommendation is what ran, and each run is joined to a durable gate run.
-    assert.deepEqual(decisions.filter(decision => decision.actualAction === 'tests')
-      .every(decision => decision.recommendedAction === 'tests' && decision.gateRunId !== null), true);
-    assert.equal(actions[0], 'tests', 'the policy-selected tests action is the first action the loop takes');
-    assert.ok(gateRun?.outcomes.some(outcome => outcome.key === gateKey), 'the tests action leaves a durable gate outcome');
-    // Repair ownership: the failed check opens one repair checkpoint and the implementer, not the reviewer, is launched for it.
-    assert.equal(repairs.length, 1, 'the failed integration gate opens exactly one repair checkpoint');
-    assert.ok(repair.occurrence?.failureEvidenceId, 'the failed check keeps its recovery evidence reference');
-    assert.equal(launches[0]?.role, 'execute', 'the repair owner launches the implementer for the failed check');
-    assert.equal(launches[0]?.promptHead, 'PRE-REVIEW GATE FAILURE — FRESH-CONTEXT DIAGNOSTIC REPAIR RE');
-    assert.equal(git(repo, 'rev-parse', 'HEAD'), baseline, 'human landing never ran');
-    if (policyTestsBlocked) {
-      // A repair actor that records no fresh evidence cannot verify: the loop stops inside its attempt budget.
-      assert.equal(code, 1);
-      assert.equal(repair.verified, false, 'an unevidenced repair stays unverified');
-      assert.ok(repair.maxAttempts !== undefined && (repair.attemptsUsed ?? 0) <= repair.maxAttempts, 'the repair stops within its attempt budget');
-      assert.equal(result.mission.status, 'active', 'the blocked check returns the Mission to the implementer lane');
-      assert.equal(currentReviewRound(result.mission.review!).decision, null, 'a blocked check records no verdict');
-      assert.deepEqual(actions, ['tests'], 'the typed stop runs no further action');
-    } else {
-      // The evidenced repair re-runs the same check green. The bounded next action then exposes
-      // the fixed next action without allowing another policy-selected gate run.
-      assert.equal(code, policyTestsActive ? 1 : 0,
-        'px active surfaces the deliberate action-limit handoff while px review returns after recording it');
-      assert.equal(repair.verified, true, 'fresh evidence plus a green rerun verifies the repair');
-      assert.equal(repair.attemptsUsed, 1);
-      assert.ok(repair.maxAttempts !== undefined && (repair.attemptsUsed ?? 0) <= repair.maxAttempts);
-      assert.equal(currentReviewRound(result.mission.review!).decision, null, 'the test repair fabricates no agent or human review');
-      assert.deepEqual(actions, ['tests', 'tests'], 'the bounded restart records its selection before stopping at the action limit');
-      assert.equal(launches.length, 1, 'one rebound repair is the only repair or review launch');
-    }
-    const guardedNextAction = fixedVerificationNextAction({ mission: result.mission });
-    assert.deepEqual(guardedNextAction, { kind: 'human-handoff', reason: 'human-intervention' });
-    const verificationNextAction = fixedVerificationNextAction({
-      status: result.mission.status,
-      reviewPhase: currentReviewRound(result.mission.review!).phase,
-      checkpointRepairPending: false,
-      humanIntervention: false,
-      ownedAction: false,
-      humanOnlyReason: null,
-      agentReviewCurrent: false,
-      testsCurrent: true,
-      testsConfigured: true,
-      policySelection: null,
-    });
-    assert.deepEqual(verificationNextAction, { kind: 'agent-review', reason: 'review-unfinished' });
-    console.log(JSON.stringify({ observation: policyTestsBlocked ? 'policy tests action blocked repair' : 'policy tests action failure and repair',
-      publicCommand: policyTestsActive ? 'px active' : 'px review', ordinaryExecuteLaunches,
-      code, launches, lane: result.mission.status, round: currentReviewRound(result.mission.review!).number,
-      decision: currentReviewRound(result.mission.review!).decision?.kind ?? null,
-      guardedNextAction, verificationNextAction,
-      gateRun: gateRun && { status: gateRun.status, revision: gateRun.revision, gateRunId: gateRun.gateRunId,
-        outcomes: gateRun.outcomes.map(outcome => ({ key: outcome.key, exitCode: outcome.exitCode })) },
-      repair: { gateKey: repair.gateKey, command: repair.command, attempt: repair.attempt, attemptsUsed: repair.attemptsUsed,
-        maxAttempts: repair.maxAttempts, evidenceRecorded: repair.evidenceRecorded, verified: repair.verified,
-        failureRevision: repair.occurrence?.failureRevision ?? null, failureEvidenceId: repair.occurrence?.failureEvidenceId ?? null },
-      decisions: decisions.map(decision => ({ actual: decision.actualAction, recommended: decision.recommendedAction,
-        gateRunId: decision.gateRunId, failure: decision.failureReason?.kind ?? null,
-        sequence: decision.actionSequence, verdictCorrelation: decision.verdictCorrelation })),
-      syntheticBeta1: 0.25,
-      head: git(worktree, 'rev-parse', 'HEAD'), baseHead: git(repo, 'rev-parse', 'HEAD'), baseline,
-      boundaries: 'disposable Git worktree + PARALLIX_HOME; real gate process; stubbed agent launches; no landing' }, null, 1));
+    const next = decisions.find(decision => decision.actualAction === 'tests' && decision.gateRunId === readIntegrationGateRun(worktree)?.gateRunId);
+    assert.equal(implementers, 1);
+    assert.equal(next?.recommendedAction, 'tests');
+    const rerun = readIntegrationGateRun(worktree);
+    assert.ok(rerun?.status === 'passed' && rerun.gateRunId === next.gateRunId);
+    assert.equal(git(worktree, 'show', `${rerun.revision}:deliverable.txt`), 'repaired behavior');
+    assert.equal(countGates(), 2);
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), baseline);
+    console.log(JSON.stringify({ observation: retainedPolicyRepair ? 'resumed policy tests repair' : 'undecided policy tests repair', priorGates: 1, gatesAtRepair, totalGates: countGates(),
+      implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction }));
+
   } else {
   console.log(JSON.stringify({ observation: 'seeded repaired Mission', lane, approvedRevision, repairedRevision }));
   const seeded = await services.store.load(missionId(slug));

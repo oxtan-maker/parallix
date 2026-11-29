@@ -40,7 +40,6 @@ function restartFixture() {
     },
     missionPaths: { inferSlug: explicit => explicit ?? null },
     gates: {
-      routeIntegrationGateFailure: async () => { calls.repair++; return assert.fail('restart must not launch another repair'); },
       runPhaseGates: async () => { calls.gates++; return assert.fail('review handoff must stop before gates'); },
     },
     landing: {

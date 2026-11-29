@@ -770,7 +770,6 @@ describe("exclusive integrate claim", () => {
       landing: { isAbort: () => false },
       agents: { startAgent: async () => assert.fail('Unexpected agent launch'), selectAgent: () => null, workflowLauncherStatus: () => null, applyAgentFallback: () => assert.fail('Unexpected agent fallback') },
       backlog: { transitionTask: () => {} },
-      gates: { routeIntegrationGateFailure: async () => assert.fail('Unexpected gate repair') },
     }));
     const options = {
       missionServicesFn: async () => {
@@ -816,9 +815,9 @@ describe("exclusive integrate claim", () => {
       git: { git: () => ({ signal: null,  status: branchRemains ? 0 : 1, stdout: '', stderr: '' }) },
       checkout: { findLandedSquashOnBaseBranch: () => 'abc123456789' },
       landing: { isAbort: (error: unknown) => error === abort, createAbort: () => abort },
+      gates: { runPhaseGates: async () => { gateCalls++; return assert.fail('Unexpected gate run'); } },
       agents: { startAgent: async () => assert.fail('Unexpected agent launch'), selectAgent: () => null, workflowLauncherStatus: () => null, applyAgentFallback: () => assert.fail('Unexpected agent fallback') },
       backlog: { transitionTask: () => {} },
-      gates: { routeIntegrationGateFailure: async () => { gateCalls++; return assert.fail('Unexpected gate repair'); } },
     }));
     const result = await workflow.integrate(['task-closed'], {
       missionServicesFn: async () => integrationServices({ store: { load: async () => ({ kind: 'found', mission: fixtureMission('task-closed', { status: 'done', closedAt: '2026-09-27T20:50:34Z' }), version: missionVersion(1) }) } }),
@@ -856,7 +855,6 @@ describe("exclusive integrate claim", () => {
       landing: { isAbort: (error: unknown) => error === abort, createAbort: () => abort },
       agents: { startAgent: async () => assert.fail('Unexpected agent launch'), selectAgent: () => null, workflowLauncherStatus: () => null, applyAgentFallback: () => assert.fail('Unexpected agent fallback') },
       backlog: { transitionTask: () => assert.fail('Unexpected backlog transition') },
-      gates: { routeIntegrationGateFailure: async () => assert.fail('Unexpected gate repair') },
     }));
     const result = await workflow.integrate(['task-closed'], {
       missionServicesFn: async () => {
