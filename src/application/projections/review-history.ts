@@ -1,5 +1,8 @@
 import type { AgentFamily } from '../../domain/agents.js';
 import { parseResolutionDispositions, type Review, type ReviewDisposition, type ReviewPhase } from '../../domain/review.js';
+import type { ReviewDecisionSupersession } from '../../domain/review-decision-source.js';
+
+type SupersessionSummary = { readonly revision: string; readonly by: string; readonly at: string };
 
 /** One past round, flattened for display and for handing to the next reviewer. */
 export interface ReviewRoundSummary {
@@ -15,7 +18,8 @@ export interface ReviewRoundSummary {
   readonly pushbacks: readonly string[];
   readonly fixes: readonly string[];
   readonly revocation?: { readonly by: string; readonly reason: string; readonly at: string };
-  readonly supersession?: { readonly revision: string; readonly by: string; readonly at: string };
+  readonly supersession?: SupersessionSummary;
+  readonly priorSupersessions?: readonly SupersessionSummary[];
 }
 
 function outcomeComment(content: string): string | null {
@@ -128,14 +132,18 @@ function roundResolutions(round: HistoryRound, summary: HistoryEvent | undefined
   return { resolutions: resolutions ?? [], hasResolutions, items };
 }
 function roundApprovalHistory(round: HistoryRound) {
+  const approval = round.decision?.kind === 'approved' ? round.decision : null;
   return {
-    ...(round.decision?.kind === 'approved' && round.decision.revocation
-      ? { revocation: { by: round.decision.revocation.revokedBy, reason: round.decision.revocation.reason, at: round.decision.revocation.revokedAt } }
+    ...(approval?.revocation
+      ? { revocation: { by: approval.revocation.revokedBy, reason: approval.revocation.reason, at: approval.revocation.revokedAt } }
       : {}),
-    ...(round.decision?.kind === 'approved' && round.decision.supersession
-      ? { supersession: { revision: round.decision.supersession.supersedingRevision, by: round.decision.supersession.recordedBy, at: round.decision.supersession.supersededAt } }
-      : {}),
+    ...(approval?.supersession ? { supersession: summarizeSupersession(approval.supersession) } : {}),
+    ...(approval?.priorSupersessions ? { priorSupersessions: approval.priorSupersessions.map(summarizeSupersession) } : {}),
   };
+}
+
+function summarizeSupersession(supersession: ReviewDecisionSupersession): SupersessionSummary {
+  return { revision: supersession.supersedingRevision, by: supersession.recordedBy, at: supersession.supersededAt };
 }
 
 function roundRevisions(round: HistoryRound) {

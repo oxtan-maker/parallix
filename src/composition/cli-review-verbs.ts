@@ -5,6 +5,7 @@ import type { Command } from '../interfaces/cli/runtime.js';
 import { createResolveCommand, createVerdictCommand, type ReviewerVerdictOutput, type ReviewVerbPorts } from '../interfaces/cli/review-verbs.js';
 import { inferSlug } from '../adapters/filesystem/mission-paths.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
+import { resolveWorktree } from '../adapters/git/worktree.js';
 import { readReviewState } from '../adapters/review/review-state.js';
 import { bindReviewPersistence } from './review-persistence.js';
 import { createMissionAuthority } from './mission-authority.js';
@@ -86,7 +87,7 @@ export function createReviewDecisionRevocationUseCase(rootDir: string, store: Mi
       await dismissProviderApproval(`mission/${mission.id}`, decision.decidedAt, reason,
         { rootDir, configuration, expectedRevision: decision.revision ?? undefined });
     },
-  }, createGitChangeIdentity(rootDir));
+  }, slug => createGitChangeIdentity(resolveWorktree(slug, { cwd: rootDir }) ?? rootDir));
 }
 
 export function reviewVerbPorts(services: { rootDir: string; configuration: ParallixConfiguration; mission?: { store: MissionStore; lifecycle: MissionLifecycleService } | null; sourceRound?: number; continueVerificationAction?: VerdictContinuation; operatorInvocation?: boolean; revokeDecision?: ReviewRevocation;

@@ -899,8 +899,9 @@ test('status renders ordered verification-policy history, a fixed fallback, and 
 test('status reports integration tests only from the durable gate run for the current change, naming the human wait (PX-0072)', () => {
   const humanReviewDue = { reason: 'agent-review-approved' as const,
     detail: 'Human review is due because agent review approved the current change.' };
-  const gates = (proof: IntegrationGateEvidence['gates'][number]['proof']): IntegrationGateEvidence => ({
-    checkout: { kind: 'present', revision: 'r', clean: true }, configured: ['e2e'], running: null,
+  const gates = (proof: IntegrationGateEvidence['gates'][number]['proof'],
+    receipt: IntegrationGateEvidence['receipt'] = null): IntegrationGateEvidence => ({
+    checkout: { kind: 'present', revision: 'r', clean: true }, configured: ['e2e'], running: null, receipt,
     gates: [{ key: 'e2e', proof, failure: null }] });
   const render = (evidence: IntegrationGateEvidence) => {
     const history = adaptVerificationHistory(null, evidence);
@@ -917,5 +918,7 @@ test('status reports integration tests only from the durable gate run for the cu
   assert.match(render(gates({ state: 'stale', revision: 'old', observedAt: '2026-08-04T08:00:00Z' })), /integration tests not current \(evidence does not cover the current verification inputs\)/);
   assert.match(render(gates({ state: 'stale', revision: 'r', observedAt: '2026-08-04T08:00:00Z' })), /integration tests not current/, 'stale inputs at the same revision are not current either');
   assert.match(render(gates({ state: 'current', revision: 'other', observedAt: '2026-08-04T08:00:00Z' })), /integration tests not current/);
-  assert.match(render(gates({ state: 'current', revision: 'r', observedAt: '2026-08-04T08:00:00Z' })), /integration tests passed\n/);
+  const proof = { state: 'current', revision: 'r', observedAt: '2026-08-04T08:00:00Z' } as const;
+  assert.match(render(gates(proof)), /integration tests not current/, 'a current display marker without a receipt still gives no verdict');
+  assert.match(render(gates(proof, { id: 'run-1', revision: proof.revision, observedAt: proof.observedAt, passed: true })), /integration tests passed\n/);
 });

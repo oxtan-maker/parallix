@@ -44,7 +44,7 @@ function gate(command: string, evidence: Partial<Omit<DeclaredGateEvidence, 'com
 }
 
 function reader(declared: MissionGateEvidence | Error,
-  integration: IntegrationGateEvidence | Error = { checkout: present, configured: [], gates: [], running: null }): GateEvidenceReader & { reads: number } {
+  integration: IntegrationGateEvidence | Error = { checkout: present, configured: [], gates: [], running: null, receipt: null }): GateEvidenceReader & { reads: number } {
   const evidence = {
     reads: 0,
     async readDeclaredGates() { evidence.reads += 1; if (declared instanceof Error) { throw declared; } return declared; },
@@ -167,7 +167,7 @@ test('read failures and a missing in-flight checkout are unavailable, not absent
 test('integration observes the configured plan per gate, never the workflow phase (TASK-2775)', async () => {
   const unused = { checkout: { kind: 'absent' } as const, gates: [] };
   const plan = (keys: readonly string[], overrides: Partial<IntegrationGateEvidence> = {}) =>
-    reader(unused, { checkout: present, configured: keys, gates: keys.map(key => ({ key, proof: { state: 'absent' as const }, failure: null })), running: null, ...overrides });
+    reader(unused, { checkout: present, configured: keys, gates: keys.map(key => ({ key, proof: { state: 'absent' as const }, failure: null })), running: null, receipt: null, ...overrides });
   const pass = (key: string, state: 'current' | 'stale' = 'current') => ({ key, proof: proof(state), failure: null });
   const fail = (key: string, state: 'current' | 'stale' = 'current') => ({ key, proof: { state: 'absent' as const }, failure: failure(state) });
   assert.equal(await observe(plan([]), mission('integration')), 'unconfigured', 'no configured plan');
@@ -189,7 +189,7 @@ test('integration observes the configured plan per gate, never the workflow phas
 
 test('a live integration run from the shared evidence read reports running for a mission that has a checkout (PX-0052)', async () => {
   const declared = { checkout: present, gates: [gate(GATE, { proof: proof('current') })] };
-  const running: IntegrationGateEvidence = { checkout: present, configured: ['unit'], gates: [],
+  const running: IntegrationGateEvidence = { checkout: present, configured: ['unit'], gates: [], receipt: null,
     running: { attempt: null, startedAt: '2026-10-18T09:00:00.000Z' } };
   const idlePlan: IntegrationGateEvidence = { ...running, running: null };
   assert.equal(await observe(reader(declared, running), mission('review')), 'running', 'a dry-run has no workflow operation');

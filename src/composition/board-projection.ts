@@ -425,6 +425,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
       currentWork,
       isProcessAlive: processLivenessProbe,
       changeIdentity,
+      changeIdentityForMission: id => changeIdentity.forRebaseCheckout(() => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null),
       completedMissionRetentionDays,
       reviewActions: {
         get limit() { return resolveReviewActionLimit(deps.rootDir); },

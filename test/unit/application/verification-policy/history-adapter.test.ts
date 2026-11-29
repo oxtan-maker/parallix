@@ -18,7 +18,6 @@ import { fixtureMission, pendingReview } from '../../../fixtures/mission-builder
 import type { IntegrationGateEvidence } from '../../../../src/application/ports/gate-evidence.js';
 import type { CheckpointData } from '../../../../src/domain/checkpoint.js';
 import { HUMAN_REVIEW_PASS_EVENT } from '../../../../src/application/ports/verification-policy.js';
-import type { RebaseMeasurement } from '../../../../src/application/projections/verification-observation-reader.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
 import { createPolicyArtifactLoader } from '../../../../src/adapters/config/verification-policy.js';
 import { REVIEW_START_DECISION_EVENT, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
@@ -70,11 +69,13 @@ function failedReview(): Review {
     { revokedAt: at(11), revokedBy: 'workflow', reason: 'gate', cause });
 }
 
-function gate(state: 'pass' | 'fail' | 'stale', revision = 'r', checkoutRevision = 'r', observedAt = at(13)): IntegrationGateEvidence {
-  return { checkout: { kind: 'present', revision: checkoutRevision, clean: true }, configured: ['e2e'], running: null,
-    gates: [{ key: 'e2e', proof: state === 'pass' ? { state: 'current', revision, observedAt }
-      : { state: state === 'stale' ? 'stale' : 'absent', ...(state === 'stale' ? { revision: 'old', observedAt: at(8) } : {}) } as never,
-    failure: state === 'fail' ? { state: 'current', revision, observedAt, exitCode: 1 } : null }] };
+function gate(state: 'pass' | 'fail' | 'stale' | 'absent', revision = 'r', checkoutRevision = 'r',
+  observedAt = at(13), id = `snapshot-${observedAt}`): IntegrationGateEvidence {
+  const passed = state === 'pass';
+  const receipt = passed || state === 'fail' ? { id, revision, observedAt, passed } : null;
+  return { checkout: { kind: 'present', revision: checkoutRevision, clean: true }, configured: ['e2e'], running: null, receipt,
+    gates: [{ key: 'e2e', proof: passed || state === 'stale' ? { state: passed ? 'current' : 'stale', revision, observedAt } : { state: 'absent' },
+      failure: state === 'fail' ? { state: 'current', revision, observedAt, exitCode: 1 } : null }] };
 }
 
 const mapped = (review: Review | null, gates: IntegrationGateEvidence | null = null,
@@ -97,7 +98,7 @@ function retryHistory(policy?: string) {
     } });
   const revision = rev('b');
   const review = renewed(repair(decide(start(), 'request-changes')), 'approved', revision);
-  const mission = fixtureMission(runScope.missionId, { review });
+  const mission = fixtureMission(runScope.missionId, { repositoryId: runScope.repositoryId, review });
   const identity = { branchHead: () => null, changeIdentity: (head: string) => head };
   const configuration = { artifact: 'config/verification-policy/time-policy.json' };
   const loadPolicy = createPolicyArtifactLoader(process.cwd(), configuration, policy === undefined ? undefined : () => policy);
@@ -133,8 +134,7 @@ function retryHistory(policy?: string) {
     }) });
   };
   const setSnapshot = (value: IntegrationGateEvidence) => { snapshot = value; };
-  const observeSnapshot = (sequence: number, state: 'pass' | 'fail') => setSnapshot({ ...gate(state, revision, revision, at(14 + sequence)),
-    run: { id: `run-${sequence}`, status: state === 'pass' ? 'passed' : 'failed' } });
+  const observeSnapshot = (sequence: number, state: 'pass' | 'fail') => setSnapshot(gate(state, revision, revision, at(14 + sequence), `run-${sequence}`));
   return { appended, readHistory, select, addRun, revision, setSnapshot, observeSnapshot, loadPolicy };
 }
 
@@ -178,9 +178,9 @@ test('tests replay joins only distinct settled runs on the requested change and 
   assert.deepEqual(await fixture.readHistory(), first);
   assert.deepEqual(fixture.appended, retained);
 
-  fixture.setSnapshot({ ...gate('fail', fixture.revision, fixture.revision), run: { id: 'run-5', status: 'cancelled' } });
+  fixture.setSnapshot(gate('absent', fixture.revision, fixture.revision));
   assert.deepEqual(testsVerdicts(await fixture.readHistory()), testsVerdicts(first), 'a cancelled snapshot adds no verdict');
-  fixture.setSnapshot({ ...gate('fail', fixture.revision, fixture.revision), run: { id: 'run-4', status: 'running' } });
+  fixture.setSnapshot({ ...gate('absent', fixture.revision, fixture.revision), running: { attempt: null, startedAt: at(17) } });
   assert.deepEqual(testsVerdicts(await fixture.readHistory()), testsVerdicts(first), 'a running snapshot adds no verdict');
 });
 
@@ -194,11 +194,12 @@ test('a selected green rerun adds a third verdict while current status and landi
   assert.equal((await fixture.select()).action, 'tests');
   fixture.addRun(3, true);
   const { revision } = fixture;
-  const green = { ...gate('pass', revision, revision), run: { id: 'run-3', status: 'passed' as const } };
-  fixture.setSnapshot({ ...green, configured: ['e2e', 'types'] });
+  const green = gate('pass', revision, revision, at(17), 'run-3');
+  fixture.setSnapshot({ ...green, configured: ['e2e', 'types'], receipt: null });
   const partial = await fixture.readHistory();
   assert.ok(partial.ok);
-  assert.equal(partial.tests, 'unobserved');
+  assert.equal(partial.tests, 'not-current');
+  assert.equal(partial.record.passed.includes('tests'), false);
 
   fixture.setSnapshot(green);
   const complete = await fixture.readHistory();
@@ -206,7 +207,7 @@ test('a selected green rerun adds a third verdict while current status and landi
   assert.equal(complete.tests, 'passed');
   assert.deepEqual(testsVerdicts(complete), [testVerdict(false), testVerdict(false), testVerdict(true)]);
   const configured = [{ key: 'e2e', command: 'test -f feature' }];
-  const receipt = { gateRunId: green.run.id, revision, status: green.run.status, current: true, carried: null, gates: configured };
+  const receipt = { gateRunId: green.receipt!.id, revision, status: 'passed' as const, current: true, carried: null, gates: configured };
   assert.equal(passingIntegrationReceiptApplies({ ...receipt, outcomes: [] }, revision, configured, 'equivalent'), false);
   assert.equal(passingIntegrationReceiptApplies({ ...receipt, outcomes: [{ ...configured[0], exitCode: 0 }] }, revision, configured, 'equivalent'), true);
 });
@@ -223,7 +224,7 @@ test('a newer durable gate snapshot is visible before its outcome write catches 
 test('a recorded tests failure shares the revocation evidence and keeps repair before the green result (TASK-2877.02)', () => {
   const revision = rev('a');
   const time = (hour: number) => Date.parse(at(hour));
-  const history = mapped(failedReview(), { ...gate('pass', revision, revision), run: { id: 'green', status: 'passed' } },
+  const history = mapped(failedReview(), gate('pass', revision, revision, at(12), 'green'),
     [row('repair', 'pass', 13)], [cp('repair', 'e2e')], {
       identity: { branchHead: () => null, changeIdentity: head => head },
       testsRuns: [
@@ -240,7 +241,7 @@ test('a settled green run during a rejected review leaves the repair and later r
   const time = (hour: number) => Date.parse(at(hour));
   const reviewed = rev('a'), repaired = rev('b');
   const review = renewed(repair(decide(start(), 'request-changes')), 'approved', repaired);
-  const history = mapped(review, { ...gate('pass', repaired, repaired), run: { id: 'after-repair', status: 'passed' } }, [], [], {
+  const history = mapped(review, gate('pass', repaired, repaired, at(14), 'after-repair'), [], [], {
     identity: { branchHead: () => null, changeIdentity: head => head },
     testsRuns: [
       { id: 'before-repair', changeIdentity: reviewed, startedAt: time(9), settledAt: time(10) + 1, passed: true },
@@ -265,10 +266,10 @@ test('concurrent agent and human approvals reappear when a green rerun clears th
       { id: 'retry', changeIdentity: revision, startedAt: time(11), settledAt: time(12), passed: false },
     ],
   };
-  const failed = mapped(review, { ...gate('fail', revision, revision), run: { id: 'retry', status: 'failed' } }, [], [], facts);
+  const failed = mapped(review, gate('fail', revision, revision, at(12), 'retry'), [], [], facts);
   assert.deepEqual(entries(failed), [testVerdict(false), testVerdict(false)]);
 
-  const green = mapped(review, { ...gate('pass', revision, revision), run: { id: 'green', status: 'passed' } }, [], [], {
+  const green = mapped(review, gate('pass', revision, revision, at(14), 'green'), [], [], {
     ...facts, testsRuns: [...facts.testsRuns!,
       { id: 'green', changeIdentity: revision, startedAt: time(13), settledAt: time(14), passed: true }],
   });
@@ -308,7 +309,8 @@ test('only a human pass covering the current review round and revision can compl
   const evidence = gate('pass', rev('a'), rev('a'));
   const pass = { eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: at(12),
     eventData: JSON.stringify({ round: 1, revision: rev('a') }) };
-  const current = mapped(review, evidence, [], [], { humanPasses: [pass] });
+  const identity = { branchHead: () => null, changeIdentity: (revision: string) => revision };
+  const current = mapped(review, evidence, [], [], { humanPasses: [pass], identity });
   assert.ok(current.ok);
   assert.deepEqual(current.record, { passed: ['tests', 'agent', 'human'], failed: [] });
   const stale = mapped(review, gate('pass', rev('b'), rev('b')), [], [], { humanPasses: [pass] });
@@ -373,9 +375,7 @@ test('history replays a stale approval before its authority ends and leaves its 
   const moved = recordApprovalSuperseded(approved, { supersedingRevision: rev('b'), supersededAt: at(14), recordedBy: 'px rebase' });
   const revoked = revokeApprovedDecision(moved, 1, { revokedAt: at(15), revokedBy: 'operator', reason: 'patch changed',
     cause: { kind: 'stale-approval' } });
-  const receipt = gate('pass', rev('a'));
-  const oldEvidence: IntegrationGateEvidence = { ...receipt, checkout: { kind: 'present', revision: rev('b'), clean: true },
-    gates: receipt.gates.map(item => ({ ...item, proof: { state: 'stale', revision: rev('a'), observedAt: at(13) } })) };
+  const oldEvidence = gate('stale', rev('a'), rev('b'));
   const history = mapped(revoked, oldEvidence);
   assert.deepEqual(entries(history), [{ kind: 'verdict', check: 'agent', passed: true }, { kind: 'unmodelled-change' }]);
   assert.equal(history.ok && history.tests, 'not-current');
@@ -385,38 +385,32 @@ test('history replays a stale approval before its authority ends and leaves its 
   assert.deepEqual(oldEvidence.gates[0].proof, { state: 'stale', revision: rev('a'), observedAt: at(13) });
 });
 
-test('maps landing failure and its verdict record, while exact and multi-gate repairs clear that record (TASK-2859.08, TASK-2867.02, TASK-2867.04)', () => {
-  assert.deepEqual(entries(mapped(null, gate('pass'))), [{ kind: 'verdict', check: 'tests', passed: true }]);
-  assert.deepEqual(mapped(null, gate('stale')), { ok: true, entries: [], record: { passed: [], failed: [] }, tests: 'not-current' });
-  assert.deepEqual(entries(mapped(null, gate('pass', 'other'))), [{ kind: 'unmodelled-change' }]);
-  const testsState = (gates: IntegrationGateEvidence | null) => { const value = mapped(null, gates); return value.ok ? value.tests : value.failure.kind; };
-  assert.equal(testsState(gate('pass')), 'passed');
-  assert.equal(testsState(gate('fail')), 'failed');
-  assert.equal(testsState(gate('pass', 'other')), 'not-current', 'a changed-identity pass is not current');
-  assert.equal(testsState({ ...gate('pass'), checkout: { kind: 'present', revision: 'r', clean: false },
-    gates: [{ ...gate('stale').gates[0], proof: { state: 'stale', revision: 'r', observedAt: at(8) } }] }), 'not-current', 'same-revision stale inputs are not current');
-  assert.equal(testsState(gate('none' as never)), 'unobserved', 'a configured gate with no run or receipt is no pass (PX-0072)');
-  assert.equal(testsState({ ...gate('pass'), gates: [] }), 'unobserved', 'a configured gate with no recorded outcome is no pass');
-  const gateRow = (key: string, proof: IntegrationGateEvidence['gates'][number]['proof'], failed?: { revision: string; observedAt: string }) =>
-    ({ key, proof, failure: failed ? { state: 'current' as const, exitCode: 1, ...failed } : null });
-  const two = (...gates: IntegrationGateEvidence['gates'][number][]): IntegrationGateEvidence => ({ ...gate('pass'), configured: ['e2e', 'docs'], gates });
-  const current = (revision: string, observedAt = at(10)) => ({ state: 'current' as const, revision, observedAt });
-  assert.equal(testsState(two(gateRow('e2e', { state: 'absent' }, { revision: 'r', observedAt: at(10) }), gateRow('docs', current('other')))), 'failed',
-    'a matching durable failure outranks another gate whose evidence covers a different identity');
-  assert.equal(testsState({ ...gate('pass'), gates: [gateRow('e2e', current('r', at(10)), { revision: 'other', observedAt: at(11) })] }), 'passed',
-    'a newer failure from another identity cannot discard a current pass');
-  assert.equal(testsState({ ...gate('pass'), gates: [gateRow('e2e', current('other', at(10)), { revision: 'r', observedAt: at(11) })] }), 'failed',
-    'a matching failure still reports when the pass belongs to another identity');
-  const partial = (state: 'pass' | 'fail' | 'stale') => ({ ...gate(state), configured: ['e2e', 'docs'] });
-  assert.equal(testsState(partial('fail')), 'failed', 'a durable failure still counts when another configured gate has no row');
-  assert.equal(testsState(partial('stale')), 'not-current', 'stale evidence still counts when another configured gate has no row');
-  assert.equal(testsState(partial('pass')), 'unobserved', 'a pass for one of two configured gates is no pass');
-  assert.equal(testsState({ ...gate('pass'), configured: [] }), 'unobserved');
-  assert.equal(testsState({ ...gate('pass'), checkout: { kind: 'absent' } }), 'unobserved');
+test('policy verdicts require a current executor receipt even when gate rows were observed (PX-0072)', () => {
+  const testsState = (gates: IntegrationGateEvidence) => {
+    const history = mapped(null, gates);
+    assert.ok(history.ok);
+    return history.tests;
+  };
+  const pass = gate('pass');
+  const fail = gate('fail');
+  assert.deepEqual(entries(mapped(null, pass)), [testVerdict(true)]);
+  assert.deepEqual(entries(mapped(null, fail)), [testVerdict(false)]);
+  assert.deepEqual(mapped(null, fail), { ok: true, entries: [testVerdict(false)], record: { passed: [], failed: ['tests'] }, tests: 'failed' });
+  for (const withoutReceipt of [
+    gate('stale', 'other'),
+    { ...gate('stale'), checkout: { kind: 'present' as const, revision: 'r', clean: false } },
+    { ...pass, configured: ['e2e', 'docs'], receipt: null },
+    { ...fail, receipt: null },
+  ]) {
+    assert.deepEqual(mapped(null, withoutReceipt), { ok: true, entries: [], record: { passed: [], failed: [] }, tests: 'not-current' });
+  }
+  assert.equal(testsState(gate('absent')), 'unobserved');
+  assert.equal(testsState({ ...gate('absent'), gates: [] }), 'unobserved');
+  assert.equal(testsState({ ...gate('absent'), configured: [] }), 'unobserved');
+  assert.equal(testsState({ ...gate('absent'), checkout: { kind: 'absent' } }), 'unobserved');
+});
 
-  const pending = mapped(null, gate('fail'));
-  assert.deepEqual(pending.ok && pending.record, { passed: [], failed: ['tests'] });
-
+test('exact and multi-gate incident repairs clear the recorded failure (TASK-2859.08, TASK-2867.02, TASK-2867.04)', () => {
   const failed = failedReview();
   const exact = mapped(failed, null, [row('same', 'advance'), row('same', 'pass', 13)], [cp('same', 'e2e')]);
   assert.deepEqual(entries(exact), [
@@ -434,12 +428,9 @@ test('maps landing failure and its verdict record, while exact and multi-gate re
     { kind: 'verdict', check: 'tests', passed: false },
     { kind: 'repair', check: 'tests' },
   ]);
-  assert.deepEqual(entries(mapped(failed, gate('pass', 'other'), [], [],
-    { identity: { branchHead: () => null, changeIdentity: revision => revision } })), [
-    { kind: 'verdict', check: 'agent', passed: true },
-    { kind: 'verdict', check: 'tests', passed: false },
-    { kind: 'unmodelled-change' },
-  ]);
+  const stale = mapped(failed, gate('stale', 'other'));
+  assert.deepEqual(entries(stale), [{ kind: 'verdict', check: 'agent', passed: true }, testVerdict(false)]);
+  assert.equal(stale.ok && stale.tests, 'not-current');
 });
 
 test('a joint agent and human repair records both repaired checks but applies the last verdict transition once (TASK-2867.04)', async () => {
@@ -449,7 +440,7 @@ test('a joint agent and human repair records both repaired checks but applies th
     outcome: 'completed', status: 0, publishedAt: at(9) });
   const jointlyFailed = decide(agentFailed, 'request-changes', { kind: 'operator', author: 'magnus' });
   const jointlyRepaired = repair(jointlyFailed);
-  const mission = fixtureMission('task-x', { review: jointlyRepaired });
+  const mission = fixtureMission('task-x', { repositoryId: repositoryId('repo'), review: jointlyRepaired });
   const history = await readVerificationHistory({
     store: { load: async () => ({ kind: 'found' as const, mission, version: 1 as never }) },
     gates: { readIntegrationGates: async () => gate('stale') },
@@ -494,15 +485,15 @@ test('replays an integration repair before its current green proof and marks a d
   assert.deepEqual(entries(current), [...repaired, { kind: 'verdict', check: 'tests', passed: true }]);
   assert.equal(current.ok && current.tests, 'passed');
   assert.equal(deriveBelief(parsed.artifact, entries(current)).ok, true);
-  const different = mapped(review, gate('pass', rev('c'), rev('d')), repairs, checkpoints, facts);
+  const different = mapped(review, gate('stale', rev('c'), rev('d')), repairs, checkpoints, facts);
   assert.deepEqual(entries(different), repaired, 'different-checkout evidence observed before repair cannot interrupt replay');
   assert.equal(different.ok && different.tests, 'not-current');
   assert.equal(deriveBelief(parsed.artifact, entries(different)).ok, true);
 
   const earlierRepair = [row('repair', 'pass', 12)];
   assert.deepEqual(entries(mapped(review, gate('pass', rev('c'), rev('c')), earlierRepair, checkpoints, facts)), entries(current));
-  const laterMismatch = mapped(review, gate('pass', rev('c'), rev('d')), earlierRepair, checkpoints, facts);
-  assert.deepEqual(entries(laterMismatch), [...repaired, { kind: 'unmodelled-change' }]);
+  const laterMismatch = mapped(review, gate('stale', rev('c'), rev('d')), earlierRepair, checkpoints, facts);
+  assert.deepEqual(entries(laterMismatch), repaired, 'a stale gate row cannot insert a history reset after repair');
   assert.equal(laterMismatch.ok && laterMismatch.tests, 'not-current');
   assert.equal(deriveBelief(parsed.artifact, entries(laterMismatch)).ok, true);
 });
@@ -522,7 +513,7 @@ test('the green repair run remains current after the repaired revision gets a fr
   const checkpoints = [cp('repair', 'e2e')];
   const current = mapped(review, gate('pass', candidate, candidate), repairs, checkpoints, facts);
   assert.deepEqual(current.ok && current.record, { passed: ['tests', 'agent', 'human'], failed: [] });
-  const stale = mapped(review, gate('pass', rev('e'), candidate), repairs, checkpoints, facts);
+  const stale = mapped(review, gate('stale', rev('e'), candidate), repairs, checkpoints, facts);
   assert.ok(stale.ok);
   assert.equal(stale.record.passed.includes('tests'), false);
 });
@@ -537,31 +528,16 @@ test('replays a new current test failure after an earlier test repair (PX-0077)'
   assert.deepEqual(earlier.ok && earlier.record, { passed: [], failed: [] },
     'a failure observed before its repair completed does not reopen that repair');
 
-  const failure = { ...evidence.gates[0].failure!, observedAt: at(15) };
-  const later = mapped(review, { ...evidence, gates: [{ ...evidence.gates[0], failure }] }, repairs, checkpoints);
+  const later = mapped(review, gate('fail', candidate, candidate, at(15)), repairs, checkpoints);
   assert.deepEqual(later.ok && later.record, { passed: [], failed: ['tests'] });
   const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
   assert.ok(parsed.ok);
   assert.equal(deriveBelief(parsed.artifact, entries(later)).ok, true);
 });
 
-function rebase(outcome: RebaseMeasurement['outcome'], before: string | null, after: string | null, id = 'rb'): RebaseMeasurement {
-  return { id, repositoryId: 'repo', missionId: 'task-x', operationId: 'op', generation: 1, sourceId: id,
-    stage: 'direct-rebase', attempt: 1, outcome, baseBranch: 'main', revisionBefore: before, revisionAfter: after,
-    conflicts: [], occurredAt: at(12) };
-}
-
-test('uses stable change identity for rebases and marks re-scope or unmodelled revision movement (TASK-2859.08)', () => {
-  const ids: Record<string, string> = { before: 'same', clean: 'same', changed: 'different',
-    [rev('b')]: 'round-change', [rev('c')]: 'round-change' };
+test('uses stable change identity and marks re-scope or unmodelled revision movement (TASK-2859.08)', () => {
+  const ids: Record<string, string> = { [rev('b')]: 'round-change', [rev('c')]: 'round-change' };
   const identity = { branchHead: () => null, changeIdentity: (revision: string) => ids[revision] ?? null };
-  assert.deepEqual(entries(mapped(null, null, [], [],
-    { identity, rebases: [rebase('clean', 'before', 'clean')] })), []);
-  // Rebases are outside the model (PX-0074.01): even one that changed the patch leaves the judged state as it was.
-  assert.deepEqual(entries(mapped(null, null, [], [],
-    { identity, rebases: [rebase('resolved', 'before', 'changed')] })), []);
-  assert.deepEqual(entries(mapped(null, null, [], [],
-    { identity, rebases: [rebase('clean', 'missing', 'clean')] })), []);
   const approved = decide(start(), 'approve');
   const currentGateHistory = entries(mapped(approved, gate('pass', rev('c'), rev('c')), [], [], { identity }));
   assert.deepEqual(currentGateHistory, [
@@ -569,7 +545,7 @@ test('uses stable change identity for rebases and marks re-scope or unmodelled r
     { kind: 'verdict', check: 'tests', passed: true },
   ]);
   assert.deepEqual(entries(mapped(approved, gate('pass', rev('b'), rev('c')), [], [],
-    { identity, rebases: [rebase('clean', rev('b'), rev('c'))] })), currentGateHistory);
+    { identity })), currentGateHistory);
 
   const first = repair(decide(start(), 'request-changes')).rounds[0];
   const stableRound = (subjectRevision: ReturnType<typeof rev>): ReviewRound => ({ ...first,
@@ -601,20 +577,12 @@ test('current approval survives a clean rebase and drops on an identity-changing
   const approved = decide(start(), 'approve');
   const standing = [{ kind: 'verdict', check: 'agent', passed: true }, { kind: 'verdict', check: 'tests', passed: true }];
   assert.deepEqual(entries(mapped(approved, gate('pass', rev('b'), rev('c')), [], [],
-    { identity, rebases: [rebase('clean', rev('b'), rev('c'))] })), standing, 'the clean rebase carried the judged revision');
-  const changed = mapped(approved, gate('pass', rev('b'), rev('d')), [], [],
-    { identity, rebases: [rebase('resolved', rev('b'), rev('d'))] });
-  assert.deepEqual(entries(changed),
-    [{ kind: 'verdict', check: 'agent', passed: true }, { kind: 'unmodelled-change' }],
-    'an identity-changing rebase invalidates the approval and gate result');
+    { identity })), standing, 'the clean rebase carried the judged revision');
+  const changed = mapped(approved, gate('stale', rev('b'), rev('d')), [], [],
+    { identity });
+  assert.deepEqual(entries(changed), [{ kind: 'verdict', check: 'agent', passed: true }],
+    'the approval remains in history after the checkout loses coverage');
   assert.deepEqual(changed.ok && changed.record, { passed: [], failed: [] });
-  // An agent that left the rebase unfinished and completed it by hand: the next rebase observation starts from the head it left.
-  const unfinished = [{ ...rebase('failed', rev('b'), rev('b'), 'run-1'), occurredAt: at(11) },
-    { ...rebase('no-op', rev('c'), rev('c'), 'run-2'), occurredAt: at(12) }];
-  assert.deepEqual(entries(mapped(approved, gate('pass', rev('b'), rev('c')), [], [], { identity, rebases: unfinished })), standing,
-    'a failed rebase that was later completed restores the judged state');
-  assert.deepEqual(entries(mapped(approved, gate('pass', rev('b'), rev('d')), [], [], { identity, rebases: unfinished.slice(0, 1) })),
-    [{ kind: 'verdict', check: 'agent', passed: true }, { kind: 'unmodelled-change' }], 'an unfinished rebase explains no movement by itself');
   const [round] = approved.rounds;
   const switched: typeof approved = { ...approved, rounds: [{ ...round, implementer: agentFamily('codex'), reviewer: agentFamily('custom') }] };
   assert.deepEqual(entries(mapped(switched, null, [], [], { identity })), entries(mapped(approved, null, [], [], { identity })));
@@ -628,12 +596,12 @@ test('policy keeps all three passes after a clean integration rebase followed by
   const review = decide(start(), 'approve');
   const identity = {
     branchHead: () => null,
-    changeIdentity: (revision: string) => revision === rebased ? reviewed : revision,
+    changeIdentity: (revision: string, _target: string, options?: { ignoreTrailingBookkeeping?: boolean }) =>
+      revision === rebased || (revision === bumped && options?.ignoreTrailingBookkeeping) ? reviewed : revision,
     sameReviewedChange: (from: string, to: string) => from === reviewed && to === bumped,
   };
   const facts = {
     identity,
-    rebases: [rebase('clean', reviewed, rebased)],
     humanPasses: [{ eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: at(11),
       eventData: JSON.stringify({ round: 1, revision: reviewed }) }],
   };
@@ -642,10 +610,60 @@ test('policy keeps all three passes after a clean integration rebase followed by
   assert.equal(current.tests, 'passed');
   assert.deepEqual(current.record, { passed: ['tests', 'agent', 'human'], failed: [] });
 
-  const changed = mapped(review, gate('pass', reviewed, edited), [], [], facts);
+  const changed = mapped(review, gate('stale', reviewed, edited), [], [], facts);
   assert.ok(changed.ok);
   assert.equal(changed.tests, 'not-current');
   assert.deepEqual(changed.record, { passed: [], failed: [] });
+});
+
+test('policy admits original round and receipt through completed lineage, with current verdict and scope checks (TASK-2879)', () => {
+  const review = decide(start(), 'approve');
+  const [round] = review.rounds;
+  const { sourceBranch } = round.subject.change;
+  const [judged, waypoint, candidate] = [rev('a'), rev('b'), rev('c')];
+  const superseded = recordApprovalSuperseded(review, { supersedingRevision: waypoint, supersededAt: at(15), recordedBy: 'px rebase' });
+  const identity = {
+    branchHead: () => candidate,
+    changeIdentity: (revision: string) => revision,
+    sameReviewedChange: (from: string, to: string, _target: string, source?: string) =>
+      from === judged && to === candidate && source === sourceBranch,
+    completedRebaseCovers: (from: string, to: string, source: string, through?: string) =>
+      from === judged && to === candidate && source === sourceBranch && through === waypoint,
+  };
+  const human = { eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: at(11),
+    eventData: JSON.stringify({ ...runScope, round: 1, revision: judged }) };
+  const tested = gate('pass', judged, candidate, at(13), 'original');
+  const facts = { scope: runScope, identity, humanPasses: [human] };
+  const replay = mapped(superseded, tested, [], [], facts);
+  assert.ok(replay.ok);
+  assert.deepEqual(replay.record, { passed: ['tests', 'agent', 'human'], failed: [] });
+  assert.deepEqual(replay.entries.filter(entry => entry.kind === 'verdict' && entry.check === 'tests'), [testVerdict(true)]);
+
+  const archivedRun = { id: 'original', changeIdentity: candidate, startedAt: Date.parse(at(12)), settledAt: Date.parse(at(13)), passed: true };
+  const missing = mapped(superseded, { ...tested, receipt: null }, [], [], { ...facts, testsRuns: [archivedRun] });
+  assert.ok(missing.ok);
+  assert.deepEqual(missing.record.passed, ['agent', 'human']);
+  assert.equal(missing.tests, 'not-current');
+  const failed = mapped(superseded, gate('fail', candidate, candidate, at(16), 'retry'), [], [], { ...facts, testsRuns: [archivedRun] });
+  assert.ok(failed.ok);
+  assert.equal(failed.tests, 'failed');
+  assert.deepEqual(failed.record, { passed: ['agent', 'human'], failed: ['tests'] });
+
+  const foreign = mapped(superseded, tested, [], [], { ...facts, humanPasses: [{ ...human,
+    eventData: JSON.stringify({ ...runScope, repositoryId: 'other', round: 1, revision: judged }) }, { ...human,
+    eventData: JSON.stringify({ ...runScope, round: 2, revision: judged }) }] });
+  assert.ok(foreign.ok);
+  assert.deepEqual(foreign.record.passed, ['tests', 'agent']);
+  const withdrawn = revokeApprovedDecision(superseded, 1, { revokedAt: at(16), revokedBy: 'operator', reason: 'withdrawn' });
+  const afterWithdrawal = mapped(withdrawn, tested, [], [], facts);
+  assert.ok(afterWithdrawal.ok);
+  assert.deepEqual(afterWithdrawal.record.passed, ['tests']);
+  const withoutWaypoint = mapped(superseded, tested, [], [], { ...facts, identity: { ...identity, completedRebaseCovers: () => false } });
+  assert.ok(withoutWaypoint.ok);
+  assert.deepEqual(withoutWaypoint.record.passed, ['tests', 'human']);
+  const missingCheckout = mapped(superseded, { checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }, [], [], facts);
+  assert.ok(missingCheckout.ok);
+  assert.deepEqual(missingCheckout.record.passed, []);
 });
 
 test('declared-gates returns reset history and malformed facts fall back with typed reasons (TASK-2859.08)', () => {
@@ -654,13 +672,6 @@ test('declared-gates returns reset history and malformed facts fall back with ty
     returnIdentity: { stage: 'declared-gates' as const, operationId: 'op', operationGeneration: 1 } };
   assert.deepEqual(entries(mapped(null, null, [], [], { lifecycle: [lane] })), [{ kind: 'unmodelled-change' }]);
   assert.equal(failure(mapped(null, null, [{ ...row('x', 'pass'), eventData: '{' }])), 'invalid');
-  const both = gate('pass');
-  const withFailure = (observedAt: string) => mapped(null, { ...both, gates: [{ ...both.gates[0],
-    failure: { state: 'current', revision: 'r', observedAt, exitCode: 1 } }] });
-  const outcome = (value: ReturnType<typeof withFailure>) => ({ tests: value.ok ? value.tests : value.failure.kind, entries: entries(value) });
-  assert.deepEqual(outcome(withFailure(at(12))), { tests: 'passed', entries: [{ kind: 'verdict', check: 'tests', passed: true }] }, 'a rerun pass after a failure is the newest result');
-  assert.deepEqual(outcome(withFailure(at(14))), { tests: 'failed', entries: [{ kind: 'verdict', check: 'tests', passed: false }] }, 'a failure after the pass is the newest result');
-  assert.equal(outcome(withFailure(at(13))).tests, 'passed', 'a tie keeps the pass, as the board gate does');
 });
 
 test('a repaired declared check does not certify its original integration test run (PX-0077)', () => {
@@ -699,12 +710,10 @@ test('replays the next review when a declared-gate recovery interrupted a human 
   ]);
 });
 
-test('replays the next review when not-current gate evidence interrupted a human repair (PX-0077)', () => {
+test('keeps the human repair and next review when a stale gate row has no receipt (PX-0077)', () => {
   const human = decide(start(), 'request-changes', { kind: 'operator', author: 'magnus' });
   const review = renewed(repair(human), 'changes-requested', rev('b'));
-  const stale = gate('pass', 'other');
-  const gates: IntegrationGateEvidence = { ...stale, gates: [{ ...stale.gates[0],
-    proof: { state: 'current', revision: 'other', observedAt: '2026-08-04T10:30:00Z' } }] };
+  const gates = gate('stale', 'other', 'r', '2026-08-04T10:30:00Z');
   const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
   assert.ok(parsed.ok);
   const history = entries(mapped(review, gates));
@@ -712,13 +721,13 @@ test('replays the next review when not-current gate evidence interrupted a human
   assert.equal(belief.ok, true, JSON.stringify(belief));
   assert.deepEqual(history, [
     { kind: 'verdict', check: 'human', passed: false },
-    { kind: 'unmodelled-change' },
+    { kind: 'repair', check: 'human' },
     { kind: 'verdict', check: 'agent', passed: false },
   ]);
 });
 
 test('typed read uses every existing owner once and does not mutate existing statistics (TASK-2859.08)', async () => {
-  const mission = fixtureMission('task-x', { review: failedReview(), checkpoints: [cp('read', 'e2e')] });
+  const mission = fixtureMission('task-x', { repositoryId: repositoryId('repo'), review: failedReview(), checkpoints: [cp('read', 'e2e')] });
   const calls: string[] = [];
   const statistics = { rounds: 7, sendBacks: 2 };
   const ports = {
@@ -759,7 +768,7 @@ test('persisted repair history joins its operation so the policy can still selec
       baseBranch: 'main', revisionBefore: 'a', revisionAfter: 'b', conflicts: [], occurredAt: at(11) }) });
   const ports = (generation: number | null) => ({
     store: { load: async () => ({ kind: 'found' as const,
-      mission: fixtureMission('task-x', { review: failedReview(), checkpoints: [cp('read', 'e2e')] }), version: 1 as never }) },
+      mission: fixtureMission('task-x', { repositoryId: repositoryId('repo'), review: failedReview(), checkpoints: [cp('read', 'e2e')] }), version: 1 as never }) },
     gates: { readIntegrationGates: async () => gate('stale') },
     history: { loadAllByTypeForMission: async (type: string) => type === 'rebound.repair' ? [row('read', 'pass')]
       : type === 'flow.rebase' ? [rebaseRow(generation)] : [] },
@@ -818,8 +827,8 @@ test('a synthetic rebuttal sequence read through the typed history owner reaches
   const rebutted = rebuttal(decide(start(), 'request-changes'));
   const readBelief = async (review: Review) => {
     const ports = {
-      store: { load: async () => ({ kind: 'found' as const, mission: fixtureMission('task-x', { review }), version: 1 as never }) },
-      gates: { readIntegrationGates: async () => gate('stale') }, history: { loadAllByTypeForMission: async () => [] },
+      store: { load: async () => ({ kind: 'found' as const, mission: fixtureMission('task-x', { repositoryId: repositoryId('repo'), review }), version: 1 as never }) },
+      gates: { readIntegrationGates: async () => gate('stale', rev('0'), rev('a')) }, history: { loadAllByTypeForMission: async () => [] },
       lifecycle: { findByMissionId: async () => [] }, operations: { all: async () => [] },
       identity: { branchHead: () => null, changeIdentity: (revision: string) => revision },
     };

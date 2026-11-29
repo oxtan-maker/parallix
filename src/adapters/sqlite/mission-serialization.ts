@@ -144,6 +144,7 @@ export interface MissionReviewRoundRecord {
   readonly superseded_at?: string | null;
   readonly superseding_revision?: string | null;
   readonly superseded_by?: string | null;
+  readonly prior_supersessions?: string | null;
   readonly responded_at: string | null;
   readonly resulting_revision: string | null;
   readonly phase: string;
@@ -267,7 +268,20 @@ function approvalSupersession(row: MissionReviewRoundRecord) {
     supersededAt: requiredText(row.superseded_at, 'supersession time'),
     supersedingRevision: changeRevision(requiredText(row.superseding_revision ?? '', 'superseding revision')),
     recordedBy: requiredText(row.superseded_by ?? '', 'superseding operation'),
-  } };
+  }, ...(row.prior_supersessions ? { priorSupersessions: priorSupersessions(row.prior_supersessions) } : {}) };
+}
+
+function priorSupersessions(value: string) {
+  const parsed: unknown = JSON.parse(value);
+  if (!Array.isArray(parsed)) { throw new Error('Persisted prior supersessions must be an array'); }
+  return parsed.map((entry: unknown) => {
+    const { supersededAt, supersedingRevision, recordedBy } = entry as Record<string, unknown>;
+    if (typeof supersededAt !== 'string' || typeof supersedingRevision !== 'string' || typeof recordedBy !== 'string') {
+      throw new Error('Persisted prior supersession is invalid');
+    }
+    return { supersededAt: requiredText(supersededAt, 'supersession time'),
+      supersedingRevision: changeRevision(supersedingRevision), recordedBy: requiredText(recordedBy, 'superseding operation') };
+  });
 }
 
 function requiredText(value: string, field: string): string {

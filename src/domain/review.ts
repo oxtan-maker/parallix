@@ -1,4 +1,4 @@
-import { operatorDecisionSource, type OperatorReviewSource, type ReviewApprovalSource, type ReviewDecisionRevocation, type ReviewDecisionSupersession } from './review-decision-source.js';
+import { operatorDecisionSource, revocationSuccessorRevision, type ApprovalRevocationCandidate, type OperatorReviewSource, type ReviewApprovalSource, type ReviewDecisionRevocation, type ReviewDecisionSupersession } from './review-decision-source.js';
 export { operatorDecisionSource } from './review-decision-source.js';
 export type { OperatorReviewSource, ReviewApprovalSource, ReviewDecisionRevocation, ReviewDecisionSupersession, ReviewRevocationCause } from './review-decision-source.js';
 import { assertReviewPhaseTransition, type ReviewPhase } from './review-phase-policy.js';
@@ -77,6 +77,7 @@ export type ReviewerDecision =
     readonly revocation?: ReviewDecisionRevocation;
     /** Present once the branch moved to a change this approval does not cover. */
     readonly supersession?: ReviewDecisionSupersession;
+    readonly priorSupersessions?: readonly ReviewDecisionSupersession[];
   }
   | {
     readonly kind: 'changes-requested';
@@ -647,7 +648,7 @@ export function revokeApprovedDecision(
   review: Review,
   roundNumber: number,
   revocation: ReviewDecisionRevocation,
-  staleCandidate?: ChangeRevision,
+  candidate?: ApprovalRevocationCandidate,
 ): Review {
   requireRevocationIdentity(roundNumber, revocation);
   const current = currentReviewRound(review);
@@ -670,11 +671,9 @@ export function revokeApprovedDecision(
       result.decision === 'approved' && result.revision === current.decision!.revision
         ? { ...result, revokedAt: revocation.revokedAt } : result) } : {}),
   };
-  if (staleCandidate && (revocation.cause?.kind !== 'stale-approval' || !current.decision.supersession)) {
-    throw new Error('A fresh candidate requires a proven stale approval');
-  }
-  const superseding = staleCandidate ?? current.decision.supersession?.supersedingRevision;
-  const subject = superseding ? { ...current.subject, revision: superseding } : current.subject;
+  const revision = revocationSuccessorRevision(current.subject.revision, current.decision.supersession, revocation.cause, candidate);
+  if (!revision) { throw new Error('A fresh candidate requires proven approval coverage'); }
+  const subject = { ...current.subject, revision };
   return appendReviewRound({ ...review, rounds: replaceCurrentRound(review, revokedRound) },
     subject, current.reviewer, current.implementer, revocation.revokedAt);
 }

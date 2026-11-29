@@ -394,7 +394,7 @@ test('board review actions use repository scope and retain legacy rows when ids 
       usageRepo: new MockUsageRepo(), knownAgentFamilies: [], launcherProbe: () => ({ available: true, detail: null }),
       readAgentConfig: () => null, detectRunningSessions: () => null, gitFn: () => ({ status: 0, stdout: '', stderr: '' }),
       gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
-        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null }) } }).builder;
+        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) } }).builder;
     const card = (await builder.build()).stages.flatMap(stage => stage.cards).find(value => value.id === id);
     assert.deepEqual(card?.reviewActions, { used: 3, limit: 40, limitHit: null });
     assert.ok(history.scopedReads.some(read => read.types.includes('review.action-started')
@@ -422,7 +422,7 @@ test('board FLOW retains recovered returns outside its cached analytical event f
       launcherProbe: () => ({ available: true, detail: null }), readAgentConfig: () => null, detectRunningSessions: () => null,
       providerExecution: { observe: () => ({ observedAt: closedAt, complete: true, invocations: [], limitations: [] }) },
       gitFn: () => ({ status: 0, stdout: '', stderr: '' }), gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
-        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null }) } }).builder;
+        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) } }).builder;
     const current = await builder.build();
     assert.equal(current.metrics.analytics?.freshness, 'unavailable');
     await new Promise(resolve => setImmediate(resolve));
@@ -467,7 +467,7 @@ function composeRepairBoard(rootDir: string, fixture: ReturnType<typeof repaired
     providerExecution: { observe: () => ({ observedAt: fixture.closedAt, complete: true, invocations: [], limitations: [] }) },
     gitFn: () => ({ status: 0, stdout: '', stderr: '' }),
     gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
-      readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null }) } }).builder;
+      readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) } }).builder;
 }
 
 test('board analytical read selects compact repair facts and never a retained repair transcript (TASK-2854.02)', async () => {
@@ -541,7 +541,7 @@ test('a board build shares its worktree topology with running-session detection 
       listRunningProcesses: async () => [{ pid: 4242, elapsedSeconds: 45, args: `node ${worktree}/node_modules/.bin/px review` }],
       providerExecution: { observe: () => ({ observedAt: new Date().toISOString(), complete: true, invocations: [], limitations: [] }) },
       gitFn, gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
-        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null }) },
+        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) },
     }).builder;
     const board = await builder.build();
     const card = board.stages.flatMap(stage => stage.cards).find(entry => entry.id === id);
@@ -576,7 +576,7 @@ test('a failed shared worktree listing keeps running-session evidence unknown (P
         return { status: 0, stdout: '', stderr: '' };
       },
       gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
-        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null }) },
+        readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) },
     }).builder;
     const board = await builder.build();
     const card = board.stages.flatMap(stage => stage.cards).find(entry => entry.id === id);

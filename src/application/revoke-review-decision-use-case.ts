@@ -2,10 +2,11 @@ import { completed, failure, type ApplicationOutcome } from './contracts.js';
 import type { MissionStore } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
 import { missionId, type Mission } from '../domain/mission.js';
-import { changeRevision, currentReviewRound, revokeApprovedDecision, reviewStatus, type Review, type ReviewFinding } from '../domain/review.js';
+import { changeRevision, revokeApprovedDecision, reviewStatus, type Review, type ReviewFinding } from '../domain/review.js';
 import { applyOperatorCorrection } from '../domain/operator-review-correction.js';
-import { recordApprovalSuperseded, type ApprovalCoverage } from '../domain/approval-coverage.js';
-import { missionApprovalCoverage, type ChangeIdentityPort, type StaleApprovalTarget } from './approval-coverage.js';
+import { assessApprovalCoverage, recordApprovalSuperseded, type ApprovalCoverage } from '../domain/approval-coverage.js';
+import type { ApprovalRevocationCandidate } from '../domain/review-decision-source.js';
+import { observeLandedChange, type ChangeIdentityPort, type StaleApprovalTarget } from './approval-coverage.js';
 import { durableHumanHandoff } from './review-recovery.js';
 
 export interface RevokeReviewDecisionRequest {
@@ -42,7 +43,7 @@ export class RevokeReviewDecisionUseCase {
     private readonly _store: MissionStore,
     private readonly _lifecycle: Pick<MissionLifecycleService, 'transition'>,
     private readonly _provider: ReviewProviderRevocationPort | null = null,
-    private readonly _changeIdentity: ChangeIdentityPort | null = null,
+    private readonly _changeIdentity: ChangeIdentityPort | ((_slug: string) => ChangeIdentityPort) | null = null,
   ) { }
 
   /** A staleness observed but never recorded (the branch moved outside px rebase) is recorded now. */
@@ -50,7 +51,7 @@ export class RevokeReviewDecisionUseCase {
     if (coverage?.kind !== 'stale' || coverage.recorded) { return review; }
     return recordApprovalSuperseded(review, {
       supersededAt: occurredAt, supersedingRevision: coverage.landedRevision, recordedBy,
-    });
+    }, true);
   }
 
   async execute(request: RevokeReviewDecisionRequest): Promise<ApplicationOutcome<RevokeReviewDecisionResult>> {
@@ -93,20 +94,26 @@ export class RevokeReviewDecisionUseCase {
   }
 
   private buildRevocation(mission: Mission, review: Review, request: RevokeReviewDecisionRequest) {
-    const coverage = this._changeIdentity && missionApprovalCoverage(review, this._changeIdentity);
+    const identity = typeof this._changeIdentity === 'function' ? this._changeIdentity(request.slug) : this._changeIdentity;
+    const observation = identity && observeLandedChange(review, identity, { preferCompletedRebase: !request.staleApproval });
+    const coverage = identity && assessApprovalCoverage(review, observation);
     const observed = this.withObservedSupersession(review, coverage, request.occurredAt, request.recordedBy);
-    if (!request.staleApproval) { return { review: revokeWithOperatorCorrection(observed, request) }; }
+    if (!request.staleApproval) {
+      const candidate: ApprovalRevocationCandidate | undefined = coverage?.kind === 'covers'
+        && observation?.completedRebase && observation.landedRevision
+        ? { kind: 'carried', revision: observation.landedRevision } : undefined;
+      return { review: revokeWithOperatorCorrection(observed, request, candidate), candidate };
+    }
     const blocked = durableHumanHandoff(mission);
     if (blocked) { throw new Error(blocked); }
-    this.requireStaleApproval(review, request.round, request.staleApproval, coverage);
-    const staleCandidate = changeRevision(request.staleApproval.candidateRevision);
-    return { review: revokeWithOperatorCorrection(observed, request, staleCandidate), staleCandidate };
+    this.requireStaleApproval(request.round, request.staleApproval, coverage, observation?.landedRevision);
+    const candidate = { kind: 'stale' as const, revision: changeRevision(request.staleApproval.candidateRevision) };
+    return { review: revokeWithOperatorCorrection(observed, request, candidate), candidate };
   }
 
-  private requireStaleApproval(review: Review, round: number, target: StaleApprovalTarget, coverage: ApprovalCoverage | null): void {
-    const source = currentReviewRound(review).subject.change.sourceBranch;
+  private requireStaleApproval(round: number, target: StaleApprovalTarget, coverage: ApprovalCoverage | null, head?: string | null): void {
     if (coverage?.kind !== 'stale' || coverage.round !== round || coverage.approvedRevision !== target.approvedRevision
-      || this._changeIdentity?.branchHead(source) !== target.candidateRevision) {
+      || head !== target.candidateRevision) {
       throw new Error('Approval coverage or the candidate changed during review entry');
     }
   }
@@ -124,13 +131,13 @@ export class RevokeReviewDecisionUseCase {
   }
 }
 
-function revokeWithOperatorCorrection(review: Review, request: RevokeReviewDecisionRequest, staleCandidate?: ReturnType<typeof changeRevision>): Review {
+function revokeWithOperatorCorrection(review: Review, request: RevokeReviewDecisionRequest, candidate?: ApprovalRevocationCandidate): Review {
   const revoked = revokeApprovedDecision(review, request.round, {
     revokedAt: request.occurredAt,
     revokedBy: request.operator,
     reason: request.reason,
-    cause: { kind: staleCandidate ? 'stale-approval' : 'operator' },
-  }, staleCandidate);
+    cause: { kind: candidate?.kind === 'stale' ? 'stale-approval' : 'operator' },
+  }, candidate);
   return request.correction ? applyOperatorCorrection(revoked, {
     ...request.correction,
     source: { kind: 'operator', author: request.operator },

@@ -248,7 +248,8 @@ class IntegrationGateStep {
       approvedRevision: approvedRevisionOf(missionLoad),
       // TASK-2555: a staleness px rebase already recorded is named, so this
       // refusal is not the first place it appears.
-      reportedStaleness: missionLoad.kind === 'found' ? reportedApprovalStaleness(missionLoad.mission.review) : null,
+      reportedStaleness: missionLoad.kind === 'found' ? reportedApprovalStaleness(
+        this.dependencies.gates.approvalCoverage?.(checkout, missionLoad.mission.review, finalTree.commit ?? undefined) ?? null) : null,
       realAgent,
       realAgentModel,
       startAgentFn: seams.startAgentFn,
@@ -283,7 +284,8 @@ class IntegrationGateStep {
           }
         : undefined,
     });
-    return completeGateRepairRoute({ request, ports: this.dependencies, configured, checkout, route, reactivateMission });
+    return completeGateRepairRoute({ request, ports: this.dependencies, configured, checkout, route, reactivateMission,
+      testedRevision: finalTree.commit ?? undefined });
   }
 
   private async reactivateRepair(bounceSlug: string, implementer: string, missionServices: IntegrationMissionServices,

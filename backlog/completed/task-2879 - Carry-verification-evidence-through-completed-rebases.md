@@ -1,8 +1,8 @@
 ---
 id: TASK-2879
 title: Carry verification evidence through completed rebases
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-11-29 08:37'
 labels:
   - bug

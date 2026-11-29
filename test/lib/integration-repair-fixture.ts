@@ -128,6 +128,7 @@ export async function openRepairFixture(options: {
   configuredVerification?: boolean;
   preCommitCommand?: string;
   baseFiles?: Readonly<Record<string, string>>;
+  featureFiles?: Readonly<Record<string, string>>;
   recordBaseline?: boolean;
   postIntegrateCommand?: string;
   reviewActionLimit?: number;
@@ -196,9 +197,14 @@ export async function openRepairFixture(options: {
     ['commit', '-m', 'fixture'],
     ['worktree', 'add', '-b', `mission/${slug}`, worktree],
   ]);
-  fs.writeFileSync(path.join(worktree, 'feature.txt'), 'approved feature\n');
+  const featureFiles = { 'feature.txt': 'approved feature\n', ...options.featureFiles };
+  for (const [name, contents] of Object.entries(featureFiles)) {
+    const file = path.join(worktree, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, contents);
+  }
   const approvedRevision = seedGit(worktree, [
-    ['add', 'feature.txt'], ['commit', '-qm', `${slug}: approved feature`], ['rev-parse', 'HEAD'],
+    ['add', ...Object.keys(featureFiles)], ['commit', '-qm', `${slug}: approved feature`], ['rev-parse', 'HEAD'],
   ]);
 
   // The fixture owns its operator state. Inheriting the worker's

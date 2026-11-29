@@ -36,8 +36,8 @@ export function isBookkeepingKind(value: string): value is BookkeepingKind {
  * land (TASK-2555).
  *
  * An approval is given to a reviewed change.  When the branch later moves — a
- * rebase whose conflicts were resolved differently, a re-scope, a repair — the
- * approval is not unfounded, it is simply about different code.  This is a
+ * substantive edit outside completed rebase lineage, a re-scope, a repair — the
+ * approval remains in history as a decision about its judged code. This is a
  * mechanical fact about recorded revisions, so it is computed, never asked of
  * an operator, and it is never a request for changes: nothing is owed a
  * resolution, the new revision simply has to be reviewed.
@@ -66,6 +66,10 @@ export type ApprovalCoverage =
 export interface LandedChangeObservation {
   readonly landedRevision: ChangeRevision | null;
   readonly sameChange: boolean | null;
+  /** Completed worktree lineage covers the judged revision through to the live candidate. */
+  readonly completedRebase?: true;
+  /** Proof may cover the recorded supersession even when the live revision has moved beyond it. */
+  readonly supersession?: 'carried' | 'historical';
 }
 
 /** The current round's approval while it is still the effective decision. */
@@ -97,12 +101,20 @@ function resultBackedApprovalCoverage(
     landedRevision: observation.landedRevision, recorded: null };
 }
 
+function supersessionCoverage(round: number, approvedRevision: ChangeRevision, recorded: ReviewDecisionSupersession | null,
+  observation: LandedChangeObservation | null): ApprovalCoverage | null {
+  if (!recorded || observation?.supersession === 'carried') { return null; }
+  if (observation?.supersession === 'historical' && observation.landedRevision) {
+    return { kind: 'stale', round, approvedRevision, landedRevision: observation.landedRevision, recorded: null };
+  }
+  return { kind: 'stale', round, approvedRevision, landedRevision: recorded.supersedingRevision, recorded };
+}
+
 /**
  * Assess the current effective approval against the observed branch.  Returns
  * `null` when there is no effective approval to cover anything.  A recorded
- * supersession is authoritative: once the branch moved away from the approved
- * change, moving back does not silently restore an approval that was reported
- * as no longer covering the work.
+ * supersession stands unless completed lineage proves it was mechanical and
+ * still connects the judged revision to the candidate.
  */
 export function assessApprovalCoverage(
   review: Review | null,
@@ -114,17 +126,16 @@ export function assessApprovalCoverage(
   const approvedRevision = effective.decision.revision ?? null;
   if (!approvedRevision) { return { kind: 'unverifiable', round, approvedRevision: null, reason: 'the decided revision was not recorded' }; }
   const recorded = effective.decision.supersession ?? null;
-  if (recorded) {
-    return { kind: 'stale', round, approvedRevision, landedRevision: recorded.supersedingRevision, recorded };
-  }
   const observation = typeof observe === 'function' ? observe() : observe;
+  const supersession = supersessionCoverage(round, approvedRevision, recorded, observation);
+  if (supersession) { return supersession; }
   if (!observation?.landedRevision) {
     return { kind: 'unverifiable', round, approvedRevision, reason: 'the branch revision cannot be read' };
   }
   if (effective.round.reviewerResults !== undefined) {
     return resultBackedApprovalCoverage(review!, { ...observation, landedRevision: observation.landedRevision }, round, approvedRevision);
   }
-  if (observation.landedRevision === approvedRevision || observation.sameChange === true) {
+  if (observation.sameChange === true || (!recorded && observation.landedRevision === approvedRevision)) {
     return { kind: 'covers', round, approvedRevision };
   }
   if (observation.sameChange === null) {
@@ -136,16 +147,18 @@ export function assessApprovalCoverage(
 /**
  * Record that a branch move superseded the current effective approval.  The
  * approval stays effective and in history; only a direct operator `px review`
- * stands it down and opens the new round. Recording twice keeps the
- * first move: that is the moment the approval stopped covering the work.
+ * stands it down and opens the new round. A recorded move stays effective
+ * until proven reconciled, then a later move can supersede it in the audit.
  */
 export function recordApprovalSuperseded(
   review: Review,
   supersession: { readonly supersededAt: string; readonly supersedingRevision: string; readonly recordedBy: string },
+  supersedesReconciled = false,
 ): Review {
   const effective = effectiveApproval(review);
   if (!effective) { throw new Error('Only a current effective approval can be superseded'); }
-  if (effective.decision.supersession) { return review; }
+  const previous = effective.decision.supersession;
+  if (previous && (!supersedesReconciled || previous.recordedBy !== 'px rebase')) { return review; }
   if (!supersession.supersededAt.trim() || !supersession.recordedBy.trim()) {
     throw new Error('A supersession requires a time and the operation that moved the branch');
   }
@@ -153,6 +166,7 @@ export function recordApprovalSuperseded(
     ...effective.round,
     decision: {
       ...effective.decision,
+      ...(previous ? { priorSupersessions: [...(effective.decision.priorSupersessions ?? []), previous] } : {}),
       supersession: {
         supersededAt: supersession.supersededAt,
         supersedingRevision: changeRevision(supersession.supersedingRevision),

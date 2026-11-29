@@ -2,8 +2,8 @@ import type { MissionLoadResult } from '../domain-ports.js';
 import type { IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
 import type { IntegrationMissionServices } from '../ports/integration-records.js';
 import { missionId, type Mission } from '../../domain/mission.js';
-import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass, type VerificationActionPolicyFactory } from '../ports/verification-policy.js';
-import { recordHumanReviewPass } from '../verification-policy/human-review-pass.js';
+import { HUMAN_REVIEW_PASS_EVENT, type VerificationActionPolicyFactory } from '../ports/verification-policy.js';
+import { currentHumanReviewPass, recordHumanReviewPass } from '../verification-policy/human-review-pass.js';
 import { selectPolicyAction } from '../verification-policy/review-start-decision.js';
 import * as fmt from '../presentation/cli-format.js';
 import type { IntegrationContext } from './context.js';
@@ -43,10 +43,11 @@ async function admitCandidate(context: IntegrationContext, mission: Mission, rev
     // Legacy entry keeps the approval and lifecycle checks in the landing workflow.
     return { tests: tests.summary, revision };
   }
-  if (record && !dryRun) { await recordOperatorPass(context, mission, revision, history, ports); }
-  const missing = await missingVerification(context, mission, revision, tests, history, ports);
+  const humanPass = await hasCurrentHumanPass(context, mission, revision, history, ports, record && !dryRun);
+  const approval = ports.gates.approvalCoverage?.(context.missionWorktree, mission.review, revision);
+  const missing = [approval?.kind !== 'covers' && 'agent review', tests.kind === 'missing' && 'passing tests', !humanPass && 'human approval']
+    .filter(Boolean);
   if (missing.length === 0 && tests.kind !== 'missing') { return { tests: tests.summary, revision }; }
-
   const reason = `Integration of ${context.slug} needs current ${missing.join(', ')} for revision ${revision}.`;
   return await scheduleMissingVerification(context, mission, revision, reason, ports, factory, continueReview, dryRun);
 }
@@ -59,25 +60,22 @@ async function recordOperatorPass(context: IntegrationContext, mission: Mission,
   await recordHumanReviewPass(mission, revision, 'Approved by the operator through px integrate.', history.recordHumanReviewPass.bind(history));
 }
 
-async function missingVerification(context: IntegrationContext, mission: Mission, revision: string,
-  tests: ReturnType<typeof readIntegrationTestsForCandidate>, history: IntegrationHistory, ports: IntegrateWorkflowPorts): Promise<string[]> {
-  const approval = ports.gates.approvalCoverage?.(context.missionWorktree, mission.review);
-  const missing = [];
-  if (approval?.kind !== 'covers') { missing.push('agent review'); }
-  if (tests.kind === 'missing') { missing.push('passing tests'); }
-  if (!await hasCurrentHumanPass(context, mission, revision, history, ports)) { missing.push('human approval'); }
-  return missing;
+async function hasCurrentHumanPass(context: IntegrationContext, mission: Mission, revision: string,
+  history: IntegrationHistory, ports: IntegrateWorkflowPorts, record?: boolean): Promise<boolean> {
+  if (await readCurrentHumanPass(context, mission, revision, history, ports)) { return true; }
+  if (!record) { return false; }
+  await recordOperatorPass(context, mission, revision, history, ports);
+  return await readCurrentHumanPass(context, mission, revision, history, ports);
 }
 
-async function hasCurrentHumanPass(context: IntegrationContext, mission: Mission, revision: string,
+async function readCurrentHumanPass(context: IntegrationContext, mission: Mission, revision: string,
   history: IntegrationHistory, ports: IntegrateWorkflowPorts): Promise<boolean> {
-  const round = mission.review?.rounds.at(-1);
-  const humanPasses = await history?.loadAllByTypeForMission?.(HUMAN_REVIEW_PASS_EVENT, mission.id);
-  return humanPasses?.some(row => {
-    const pass = JSON.parse(row.eventData) as HumanReviewPass;
-    return pass.repositoryId === mission.repositoryId && pass.missionId === mission.id && pass.round === round?.number
-      && (pass.revision === revision || ports.git.sameReviewedChange?.(context.missionWorktree, pass.revision, revision, context.baseBranch) === true);
-  }) ?? false;
+  try {
+    const rows = await history?.loadAllByTypeForMission?.(HUMAN_REVIEW_PASS_EVENT, mission.id) ?? [];
+    return currentHumanReviewPass(mission.review, revision, rows,
+      (from, to, target, source) => ports.git.sameReviewedChange?.(context.missionWorktree, from, to, target, source) === true,
+      { missionId: mission.id, repositoryId: mission.repositoryId }) !== undefined;
+  } catch { throw abortWith(ports.landing, `Human review evidence is unreadable for ${context.slug}.`); }
 }
 
 async function scheduleMissingVerification(context: IntegrationContext, mission: Mission, revision: string, reason: string,
@@ -109,7 +107,7 @@ export async function recheckIntegrationAfterApproval(context: IntegrationContex
     `The verified revision for ${context.slug} moved before landing. Retry px integrate ${context.slug}.`);
   if (head.status !== 0) { throw moved(); }
   if (revision === verified.revision) { return verified; }
-  if (!ports.git.sameReviewedChange?.(context.missionWorktree, verified.revision, revision, context.baseBranch)) { throw moved(); }
+  if (!ports.git.sameReviewedChange?.(context.missionWorktree, verified.revision, revision, context.baseBranch, context.branch)) { throw moved(); }
   const admitted = await checkIntegrationVerification(context, await services.store.load(missionId(context.slug)),
     ports, services.operationalHistory, undefined, { dryRun: false });
   if (admitted?.revision !== revision) { throw moved(); }

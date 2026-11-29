@@ -253,31 +253,27 @@ manifest change is the expected patch-version increment; dependency, script,
 configuration or formatting changes remain substantive and require fresh
 verification.
 
-Local integration validation follows the same completed-rebase rule. Wherever
-Parallix reuses a successful local integration result on its validated revision,
-such as current gate evidence at landing,
-integration-backed verification and the board, it
-also reuses it after a completed rebase with the same configured gate keys
-and commands, even when the rebase brings upstream source, tests, dependencies
-or other configuration changes. This covers conflicts resolved in Parallix
-or a terminal and chains of rebases. Reuse reports the original validated
-revision and time. A changed gate plan, a later failure, an unfinished rebase
-or an implementation commit outside a completed rebase requires fresh proof.
-Formal origin publication and CI verify
-the actual rebased candidate independently, so rebase-introduced problems are
-caught there. Missing, malformed, failed or incomplete evidence, dirty inputs
-or Git lookup failures cause normal verification. Starting another integration
-run clears earlier integration-backed evidence, so failed or partial retries
-cannot reuse it. When the policy tests action has already completed the entire
-configured gate plan successfully, landing consumes that original run receipt
-under these same equivalence rules instead of starting the plan again. The
-receipt keeps its original run and verdict identity. If the receipt is missing,
-partial, stale, failed, cancelled or superseded, return to `px review` to
-record a passing run for the current candidate and plan.
-Downstream origin CI still validates the exact landed candidate and is the
-residual safeguard for changes introduced by an accepted completed rebase.
-Review approval, required integration gates and exact publication proof checks
-retain their own authorization requirements.
+Parallix can carry eligible agent and human approvals and a complete passing
+integration receipt to a clean candidate after a completed rebase. Git must
+record the completed rebase in the same mission worktree and branch. The
+record can cover conflict resolutions made in Parallix or a terminal, and
+can link multiple rebases. Only verification-neutral bookkeeping may bridge
+gaps in that chain. An unfinished rebase, a substantive edit outside the
+chain or missing lineage prevents this reuse.
+
+Policy replay and landing use the original judged revisions, review round,
+and gate-run identity and times. A mechanical supersession remains in review
+history and can be reconciled when the completed lineage reaches its recorded
+revision and the current candidate. A withdrawn approval or a newer
+applicable adverse decision still requires fresh approval. A changed gate
+plan or toolchain, a newer failure, or a missing, incomplete or cancelled
+receipt requires a current passing run through `px review`.
+
+Starting a new integration run replaces earlier integration-backed evidence.
+Dirty checkout inputs require normal verification.
+
+Origin publication and CI independently verify the exact publication
+candidate, including changes introduced during a rebase.
 
 Captured external commands show terminal progress and completion marks with
 elapsed time. Bash commands identify the shell payload or script being invoked,

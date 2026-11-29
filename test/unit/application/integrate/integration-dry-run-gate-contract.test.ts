@@ -10,13 +10,15 @@ import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../../../src/application/verification-policy/belief.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
+import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
 import { changeRevision, currentReviewRound, replaceCurrentRound, revokeApprovedDecision } from '../../../../src/domain/review.js';
 import { integrationContext } from '../../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
-import { approvedReview, fixtureMission, pendingReview } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { integrationServices } from '../../../helpers/stub-integration-services.js';
 import { stubIntegrateWorkflowPorts } from '../../../helpers/stub-integrate-workflow-ports.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
@@ -44,7 +46,7 @@ function receipt(overrides: Partial<IntegrationGateRunResult> = {}): Integration
   };
 }
 
-async function fixture(result: IntegrationGateRunResult, configured = gates) {
+async function fixture(result: IntegrationGateRunResult, configured = gates, approvalCoverage?: IntegrateWorkflowPorts['gates']['approvalCoverage']) {
   let repairRoutes = 0;
   const repairRequests: IntegrationGateFailureRequest[] = [];
   let runnerDryRun: boolean | undefined;
@@ -58,6 +60,7 @@ async function fixture(result: IntegrationGateRunResult, configured = gates) {
     gates: {
       resolveIntegrationVerificationWorktree: () => '/fixture/mission',
       captureFinalIntegrationTree: () => ({ ok: true, rootDir: '/fixture/mission', commit: 'a'.repeat(40), tree: 'b'.repeat(40) }),
+      approvalCoverage,
       loadPhaseGates: () => configured,
       loadRequirePreIntegration: () => true,
       runPhaseGates: async (_phase, options) => { runnerDryRun = options.dryRun; targetBranch = options.targetBranch; return result; },
@@ -242,6 +245,40 @@ test('a changed-patch repair with a durable review handoff returns to its owning
   const verification = { ...request, seams, missionServices };
   await assert.rejects(quiet(() => step.runRequiredLocalGates(verification)), { name: 'IntegrationAbort' });
   await quiet(() => step.runRequiredLocalGates({ ...verification, reviewOwnsContinuation: true }));
+});
+
+test('gate repair of a carried approval names the repaired head and retains the earlier marker (TASK-2879)', async () => {
+  const slug = 'px-dry-run';
+  const tested = 'a'.repeat(40), waypoint = 'b'.repeat(40), repaired = 'e'.repeat(40);
+  const approved = approvedReview(slug);
+  const round = currentReviewRound(approved);
+  assert.equal(round.decision?.kind, 'approved');
+  const judged = changeRevision('c'.repeat(40));
+  const reviewed = { ...approved, rounds: replaceCurrentRound(approved, { ...round, subject: { ...round.subject, revision: judged },
+    decision: { ...round.decision, revision: judged } }) };
+  const before = recordApprovalSuperseded(reviewed, { supersededAt: '2026-11-27T13:27:10Z', supersedingRevision: waypoint, recordedBy: 'px rebase' });
+  const failedGate = { ...gates[0], exitCode: 1, stdout: '', stderr: 'unit defect' };
+  const { step, request } = await fixture(receipt({ ok: false, failedGate, outcomes: [failedGate], error: 'red gate' }), gates,
+    (_checkout, review, revision) => missionApprovalCoverage(review, { branchHead: () => repaired, changeIdentity: () => null,
+      completedRebaseCovers: (_from, to, _branch, through) => to === tested && through === waypoint }, revision));
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', review: before }));
+  const missionServices = integrationServices({ store, lifecycle: new MissionLifecycleService(store) });
+  const missionLoad = await store.load();
+  const result = await quiet(() => step.runRequiredLocalGates({ ...request, missionLoad, missionServices, reviewOwnsContinuation: true,
+    seams: { ...request.seams, routeIntegrationGateFailureFn: async input => {
+      assert.equal(input.reportedStaleness, null);
+      assert.equal(input.testedRevision, tested);
+      return { route: 'revision-changed', repairedRevision: repaired, rebounds: 1,
+        cause: { kind: 'integration-gate-failure', gate: failedGate.key }, invalidation: { ok: true, dismissed: [], errors: [] } };
+    } },
+  }));
+  assert.equal(result, 'Integration repair verified; fresh review required');
+  const [withdrawn, successor] = store.mission().review!.rounds;
+  assert.equal(successor?.subject.revision, repaired);
+  assert.equal(withdrawn.decision?.kind, 'approved');
+  assert.equal(withdrawn.decision.revocation?.cause?.kind, 'integration-gate-failure');
+  assert.equal(withdrawn.decision.supersession?.supersedingRevision, repaired);
+  assert.equal(withdrawn.decision.priorSupersessions?.[0]?.supersedingRevision, waypoint);
 });
 
 test('an aggregate red receipt records every failed gate while repair keeps the singular projection (px-0050.01)', async () => {

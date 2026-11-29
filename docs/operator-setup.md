@@ -384,18 +384,21 @@ addressing the reported cause.
 
 ## Re-reviewing an approval the branch moved away from
 
-A stale approval is different from an unfounded one. The reviewer approved real
-work, and then the branch changed: a rebase resolved conflicts differently, a
-dependency landed part of the change first, or the mission was re-scoped. The
-approval is not wrong. It is about code that would no longer land.
+An approval can still cover the branch after a completed rebase changes the
+reviewed patch. This includes conflict resolution and upstream commits that
+already contain part of the reviewed work. Parallix uses the mission
+worktree's recorded Git lineage to carry the original judgment. See the
+[completed-rebase evidence rules](config.md#verification) for the
+conditions that apply.
 
-Parallix detects this itself. An approval covers the branch while the branch
-would land the same change: the diff from its target, ignoring Backlog lifecycle
-commits. An equivalent rebase and tagged Parallix bookkeeping at the branch
-tip preserve approval, including when combined. A change to the reviewed
-patch makes the approval stale. `px status`, `px status --json` and the board report
-a stale approval as soon as the branch moves. `px rebase` also records the move
-against the approval, naming the revision that superseded it.
+If you withdraw a carried approval, the next review round starts on the
+rebased candidate. Parallix records any operator findings against that revision.
+
+An approval becomes stale when the branch would land a different change and
+the recorded evidence cannot carry the review to that candidate. `px status`,
+`px status --json` and the board show staleness for the current candidate.
+When `px rebase` records a move that makes approval stale, the superseding
+revision stays in review history.
 
 When a proven stale approval blocks the next verification step, direct
 `px review <slug>` withdraws it, dismisses any matching standing provider

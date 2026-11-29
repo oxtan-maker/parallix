@@ -17,7 +17,6 @@ import { composeProductionCapabilities } from '../../src/composition/production-
 import { resolveConfiguration } from '../../src/composition/config.js';
 import { NO_EXECUTION_ACTIVITY } from '../../src/application/recording/execution-activity-recorder.js';
 import { agentFamily } from '../../src/domain/agents.js';
-import { repositoryId } from '../../src/domain/repository.js';
 import { makeExecutePorts } from './execute-mission-ports.js';
 import { emptyBoardRepositories } from '../helpers/empty-board-repositories.js';
 import { captureRecoveryEvidence } from '../../src/application/recovery-evidence.js';
@@ -79,7 +78,7 @@ type ReviewEntry = 'cli' | 'board';
 export async function enterReviewVia(entry: ReviewEntry, fixture: RepairFixture, store: SqliteMissionStore, messages: string[], invoke: (_args: string[]) => Promise<number>, reviewArgs: readonly string[] = []): Promise<number> {
   if (entry === 'cli') { return await invoke(['review', fixture.slug, ...reviewArgs]); }
   const repos = emptyBoardRepositories();
-  const capabilities = composeProductionCapabilities(fixture.worktree, repositoryId('parallix'),
+  const capabilities = composeProductionCapabilities(fixture.worktree, (await fixture.load()).repositoryId,
     { agentBlocklist: repos.blocklistRepo, operationalHistory: repos.historyRepo, boardLaneEvents: repos.laneEventRepo, usage: repos.usageRepo },
     makeExecutePorts().ports, store, NO_EXECUTION_ACTIVITY, undefined, fixture.database,
     { configuration: resolveConfiguration(process.env) });

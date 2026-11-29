@@ -354,7 +354,7 @@ function declaredEvidence(checkout: MissionGateEvidence['checkout'], gate: Parti
     async readDeclaredGates(_scope, commands) {
       return { checkout, gates: commands.map(command => ({ command, proof: { state: 'absent' as const }, failure: null, ...gate })) };
     },
-    async readIntegrationGates() { return { checkout, configured: [], gates: [], running: null }; },
+    async readIntegrationGates() { return { checkout, configured: [], gates: [], running: null, receipt: null }; },
   };
 }
 
@@ -387,7 +387,7 @@ test('board integration gate reports a pass only from the durable run for the cu
   const integrationEvidence = (gate: Partial<IntegrationGateEvidence['gates'][number]> | null): GateEvidenceReader => ({
     ...declaredEvidence(CURRENT_CHECKOUT),
     async readIntegrationGates() {
-      return { checkout: CURRENT_CHECKOUT, configured: ['e2e'], running: null,
+      return { checkout: CURRENT_CHECKOUT, configured: ['e2e'], running: null, receipt: null,
         gates: gate ? [{ key: 'e2e', proof: { state: 'absent' as const }, failure: null, ...gate }] : [] };
     },
   });
@@ -415,7 +415,7 @@ test('production composition starts a fresh gate evidence view on each build (TA
   const evidence: GateEvidenceReader = {
     beginRead: () => { reads++; },
     readDeclaredGates: async () => ({ checkout: CURRENT_CHECKOUT, gates: [] }),
-    readIntegrationGates: async () => ({ checkout: CURRENT_CHECKOUT, configured: [], gates: [], running: null }),
+    readIntegrationGates: async () => ({ checkout: CURRENT_CHECKOUT, configured: [], gates: [], running: null, receipt: null }),
   };
   try {
     const mission = gateMission('active', ['true']);

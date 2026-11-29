@@ -152,6 +152,7 @@ export interface BoardProjectionOptions {
    * covers it (TASK-2555). Omitted means only a recorded branch move is shown.
    */
   changeIdentity?: ChangeIdentityPort;
+  changeIdentityForMission?: (_mission: MissionId) => ChangeIdentityPort | null;
   /** Recorded review actions and the configured limit; omitted means actions used are unknown, never zero. */
   reviewActions?: ReviewActionReadAdapter;
 }
@@ -396,7 +397,8 @@ export class BoardProjectionBuilder {
     owner: WorkflowOperation | null,
     reviewActions: ReviewActionFacts | null,
   ): MissionCard {
-    const identity = this._options?.changeIdentity;
+    const identity = !isClosedMission(mission)
+      ? this._options?.changeIdentityForMission?.(mission.id) ?? this._options?.changeIdentity : null;
     const approvalCoverage = isClosedMission(mission) ? null
       : identity ? missionApprovalCoverage(reviewFact.review, identity)
         : recordedApprovalCoverage(reviewFact.review);

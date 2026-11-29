@@ -23,7 +23,9 @@ const CHANGE_IDENTITY_DIFF_MAX_BYTES = 16 * 1024 * 1024;
  * resolves conflicts differently, a re-scope or a repair produces a new one.
  */
 export interface GitChangeIdentity extends ChangeIdentityPort {
-  sameReviewedChange(_from: string, _to: string, _targetBranch: string): boolean;
+  sameReviewedChange(_from: string, _to: string, _targetBranch: string, _sourceBranch?: string): boolean;
+  /** Share repository reads while scoping approval lineage to a mission checkout. */
+  forRebaseCheckout(_checkout: () => string | null): ChangeIdentityPort;
   /**
    * Start a new read: the next branch lookup re-reads every local branch head
    * with one git call and answers all lookups of this read from that snapshot.
@@ -104,16 +106,17 @@ export function createGitChangeIdentity(
   const identity: GitChangeIdentity = {
     sameVerificationInputs: (from, to) => memo(`verification-inputs\0${from}\0${to}`,
       () => verificationEquivalentRevision(root, from, to, gitFn)) ?? false,
-    sameReviewedChange: (from, to, target) => {
-      const samePatch = (left: string, right: string) => {
-        const before = identity.changeIdentity(left, target);
-        return before !== null && before === identity.changeIdentity(right, target);
-      };
-      if (identity.sameVerificationInputs?.(from, to) || samePatch(from, to)) { return true; }
-      // A test receipt can carry across a completed rebase even when the reviewed
-      // patch changed. Approval coverage additionally requires the same patch.
-      const lineage = completedRebaseLineageForCheckout(root, from, to, gitFn);
-      return lineage !== null && lineage.every(step => samePatch(step.from, step.to));
+    completedRebaseCovers: (from, to, sourceBranch, through) =>
+      completedRebaseLineageForCheckout(root, from, to, gitFn, { sourceBranch, through }) !== null,
+    forRebaseCheckout: checkout => ({ ...identity, completedRebaseCovers: (from, to, sourceBranch, through) => {
+      const worktree = checkout();
+      return worktree !== null && completedRebaseLineageForCheckout(worktree, from, to, gitFn, { sourceBranch, through }) !== null;
+    } }),
+    sameReviewedChange: (from, to, target, source) => {
+      if (identity.sameVerificationInputs?.(from, to)) { return true; }
+      const before = identity.changeIdentity(from, target);
+      return (before !== null && before === identity.changeIdentity(to, target))
+        || completedRebaseLineageForCheckout(root, from, to, gitFn, { sourceBranch: source }) !== null;
     },
     beginRead: () => { heads = null; },
     branchHead: branch => {

@@ -24,7 +24,7 @@ function stateDirectory(root: string, gitRunner: RebaseGitReader = git): string 
   return path.join(gitText(root, ['rev-parse', '--absolute-git-dir'], gitRunner), 'parallix');
 }
 
-export function rebaseInProgress(root: string, gitRunner: GitReader = git): boolean {
+export function rebaseInProgress(root: string, gitRunner: RebaseGitReader = git): boolean {
   const gitDirectory = path.dirname(stateDirectory(root, gitRunner));
   return ['rebase-merge', 'rebase-apply'].some(name => fs.existsSync(path.join(gitDirectory, name)));
 }
@@ -38,33 +38,47 @@ export function readRebaseCompletions(root: string, gitRunner: RebaseGitReader =
 
 const revision = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value);
 
+function recordedStep(branch: string, record: RebaseCompletion): boolean {
+  return Boolean(record) && revision(record.from) && revision(record.to) && record.from !== record.to
+    && record.branch === branch && Array.isArray(record.mappings);
+}
+
 /**
  * The completed rebases of `branch` that carry `from` to `to`, or null. Each
  * step must start where the previous coverage ended, up to bookkeeping, so an
  * implementation edit outside a rebase breaks the lineage. Rebase content is
  * not compared: upstream changes and resolved conflicts are carried.
  */
-export function completedRebaseLineage(root: string, branch: string, from: string, to: string, gitRunner: RebaseGitReader = git): CompletedRebaseLineage | null {
+export function completedRebaseLineage(root: string, branch: string, from: string, to: string,
+  gitRunner: RebaseGitReader = git, through?: string): CompletedRebaseLineage | null {
   let covered = from;
+  let reachedWaypoint = through === undefined;
   const steps: { from: string; to: string }[] = [];
   for (const record of readRebaseCompletions(root, gitRunner)) {
-    if (!record || !revision(record.from) || !revision(record.to) || record.branch !== branch || !Array.isArray(record.mappings)
-      || !verificationEquivalentRevision(root, covered, record.from, gitRunner)) { continue; }
+    if (!recordedStep(branch, record) || !verificationEquivalentRevision(root, covered, record.from, gitRunner)
+      || gitRunner(['-C', root, 'rev-list', '--no-walk', `${record.from}^{commit}`, `${record.to}^{commit}`]).status !== 0) { continue; }
     // Git invokes post-rewrite only after completion. It may drop already
     // upstream commits, so the covered HEAD need not occur in its mapping list.
     covered = record.to;
     steps.push({ from: record.from, to: record.to });
-    if (verificationEquivalentRevision(root, covered, to, gitRunner)) { return steps; }
+    if (!reachedWaypoint && through && verificationEquivalentRevision(root, covered, through, gitRunner)) {
+      reachedWaypoint = true;
+      covered = through;
+    }
+    if (reachedWaypoint && verificationEquivalentRevision(root, covered, to, gitRunner)) { return steps; }
   }
   return null;
 }
 
-/** Lineage from `from` to the checked-out branch HEAD; null when detached or unreadable. */
-export function completedRebaseLineageForCheckout(root: string, from: string, to: string, gitRunner: RebaseGitReader = git): CompletedRebaseLineage | null {
+/** Lineage on the checked-out branch, with the optional source branch pinned by the review. */
+export function completedRebaseLineageForCheckout(root: string, from: string, to: string,
+  gitRunner: RebaseGitReader = git, options: { sourceBranch?: string; through?: string } = {}): CompletedRebaseLineage | null {
   try {
     const branch = gitRunner(['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD']);
-    if (branch.status !== 0 || !branch.stdout.trim() || !revision(from) || !revision(to)) { return null; }
-    return completedRebaseLineage(root, branch.stdout.trim(), from, to, gitRunner);
+    const checkedOut = branch.stdout.trim();
+    if (branch.status !== 0 || !checkedOut || (options.sourceBranch !== undefined && checkedOut !== options.sourceBranch)
+      || !revision(from) || !revision(to) || rebaseInProgress(root, gitRunner)) { return null; }
+    return completedRebaseLineage(root, checkedOut, from, to, gitRunner, options.through);
   } catch { return null; }
 }
 

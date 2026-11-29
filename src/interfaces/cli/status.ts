@@ -208,6 +208,7 @@ function logReviewRound(round: StatusMissionData['reviewHistory'][number], log: 
   log(`    start revision: ${round.startRevision ?? 'unknown'}; decided revision: ${round.decidedRevision ?? 'unknown'}`);
   if (round.comment) { log(`    comment: ${round.comment}`); }
   if (round.revocation) { log(`    revoked by ${round.revocation.by}: ${round.revocation.reason} (${round.revocation.at})`); }
+  for (const entry of round.priorSupersessions ?? []) { log(`    prior supersession ${entry.revision} (${entry.by}, ${entry.at})`); }
   if (round.supersession) { log(`    superseded by revision ${round.supersession.revision} (${round.supersession.by}, ${round.supersession.at})`); }
   for (const summary of round.findingSummaries) { log(`    finding: ${summary}`); }
   for (const fix of round.fixes) { log(`    fixed: ${fix}`); }

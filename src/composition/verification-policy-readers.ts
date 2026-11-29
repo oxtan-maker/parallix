@@ -43,22 +43,19 @@ export function createVerificationPolicyReaders(
   const readHistoryFor = async (slug: string, _signal?: AbortSignal) => {
     const snapshot = new VerificationReadSnapshot();
     const validations = new SqliteIntegrationValidationReader(services.db);
-    const gates = new VerificationGateEvidenceReader({ configuration,
-      resolveWorktree: id => {
-        // An operation already knows its checkout. Confirm its branch using
-        // the same live status result that the gate reader will use below.
-        if (missionCheckout?.slug === id && fs.existsSync(path.join(rootDir, '.git'))) {
-          const currency = readCheckoutCurrency(rootDir, snapshot.git);
-          if (currency?.status === 0 && currency.branch === missionCheckout.branch) { return rootDir; }
-        }
-        return snapshotWorktreeTopology({ cwd: rootDir }).resolveWorktree(id, { cwd: rootDir });
-      },
+    const id = missionId(slug);
+    const currency = missionCheckout?.slug === id && fs.existsSync(path.join(rootDir, '.git'))
+      ? readCheckoutCurrency(rootDir, snapshot.git) : null;
+    const worktree = currency?.status === 0 && currency.branch === missionCheckout?.branch ? rootDir
+      : snapshotWorktreeTopology({ cwd: rootDir }).resolveWorktree(id, { cwd: rootDir });
+    const historyIdentity = worktree && worktree !== rootDir ? createGitChangeIdentity(worktree, snapshot.git) : identity;
+    const gates = new VerificationGateEvidenceReader({ configuration, resolveWorktree: () => worktree,
       integrationValidation: id => validations.read(id), isProcessAlive: processLivenessProbe });
     gates.beginRead(snapshot);
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
-      lifecycle: services.lifecycle, operations, identity,
+      lifecycle: services.lifecycle, operations, identity: historyIdentity,
       targetBranch: () => missionCheckout?.targetBranch ?? resolveMissionBaseBranch(slug, rootDir, { gitFn: snapshot.git }) },
-    { repositoryId: services.repositoryId, missionId: missionId(slug) });
+    { repositoryId: services.repositoryId, missionId: id });
   };
   return {
     configuration: policy,

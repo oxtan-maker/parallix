@@ -79,7 +79,7 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
   return {
     readGateRun: checkout => readIntegrationGateRun(checkout, configuration),
     readGateResult: readIntegrationGateResult,
-    approvalCoverage: (checkout, review) => missionApprovalCoverage(review, createGitChangeIdentity(checkout)),
+    approvalCoverage: (checkout, review, revision) => missionApprovalCoverage(review, createGitChangeIdentity(checkout), revision),
     invalidateApproval: options => integrationGateRebound.invalidateApprovedPrReview(options),
     loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
     loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
@@ -105,7 +105,7 @@ export function createIntegratePorts(configuration?: ParallixConfiguration,
     fileSystem: composeIntegrationFileSystem(),
     git: {
       git: (args, options) => git.git(args, options),
-      sameReviewedChange: (checkout, from, to, target) => createGitChangeIdentity(checkout).sameReviewedChange(from, to, target),
+      sameReviewedChange: (checkout, from, to, target, source) => createGitChangeIdentity(checkout).sameReviewedChange(from, to, target, source),
       getCurrentBranch: root => git.getCurrentBranch(root),
       detectRebaseState: rootDir => git.detectRebaseState(rootDir),
     },

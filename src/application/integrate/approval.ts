@@ -233,7 +233,7 @@ function agentReviewCurrency(context: IntegrationContext,
   }
   const head = tree.commit ?? null;
   return { ok: true, checkout, head, agentReviewCurrent: agentReviewCoversRevision(mission.review, head,
-    ports.gates.approvalCoverage?.(checkout, mission.review) ?? null) };
+    ports.gates.approvalCoverage?.(checkout, mission.review, head ?? undefined) ?? null) };
 }
 
 function integrationShortcutEvidence(context: IntegrationContext,

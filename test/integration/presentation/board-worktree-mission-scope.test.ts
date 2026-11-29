@@ -13,6 +13,8 @@ import type { MissionStore } from '../../../src/application/domain-ports.js';
 import type { Mission, MissionId, MissionStatus } from '../../../src/domain/mission.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
+import { changeRevision } from '../../../src/domain/review.js';
+import { approvedReview } from '../../fixtures/mission-builders.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../../../src/application/ports/verification-observation.js';
 
 const repository = repositoryId('task-2438-repository');
@@ -59,7 +61,7 @@ const store: MissionStore = {
 // CLI, launcher probes, or the OS process scan (each ~50-100 ms per call).
 const gitDouble: NonNullable<NonNullable<Parameters<typeof composeBoardProjection>[0]>["gitFn"]> = () => ({ status: 0, stdout: '', stderr: '' });
 
-function board(rootDir: string) {
+function board(rootDir: string, overrides: Partial<Pick<Parameters<typeof composeBoardProjection>[0], 'missionStore' | 'gitFn'>> = {}) {
   return composeBoardProjection({
     rootDir,
     missionStore: store,
@@ -74,8 +76,78 @@ function board(rootDir: string) {
     detectRunningSessions: () => null,
     providerExecution: { observe: () => ({ observedAt: new Date().toISOString(), complete: true, invocations: [], limitations: [] }) },
     gitFn: gitDouble,
+    ...overrides,
   });
 }
+
+test('board refresh reuses immutable review Git reads and checks lineage in the linked checkout (TASK-2879)', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'board-review-identity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const checkout = path.join(root, 'linked');
+  const lineageDirectory = path.join(checkout, '.git', 'parallix');
+  fs.mkdirSync(lineageDirectory, { recursive: true });
+  const id = missionId('task-reviewed');
+  const branch = `mission/${id}`;
+  const judged = changeRevision('a'.repeat(40));
+  const landed = 'b'.repeat(40);
+  const base = 'c'.repeat(40);
+  const before = 'd'.repeat(40);
+  const resolved = 'e'.repeat(40);
+  const completions = path.join(lineageDirectory, 'rebase-completions.jsonl');
+  const recordCompletion = (from: string, to: string) => {
+    fs.appendFileSync(completions, JSON.stringify({ from, to, branch, mappings: [[from, to]] }) + '\n');
+  };
+  recordCompletion(before, landed);
+  let head = landed;
+  const review = approvedReview(id);
+  const [round] = review.rounds;
+  assert.equal(round.decision?.kind, 'approved');
+  const stored: Mission = { ...mission(id, 'integration'), review: { ...review, rounds: [
+    { ...round, subject: { ...round.subject, revision: judged }, decision: { ...round.decision, revision: judged } },
+  ] } };
+  const calls: string[][] = [];
+  const gitFn: typeof gitDouble = (args, options) => {
+    calls.push(args);
+    const command = args[2];
+    if (command === 'worktree') { return { status: 0, stderr: '', stdout: `worktree ${checkout}\nbranch refs/heads/${branch}\n` }; }
+    if (command === 'for-each-ref') { return { status: 0, stderr: '', stdout: `${head} refs/heads/${branch}\n${base} refs/heads/main\n` }; }
+    if (command === 'rev-parse' && args[3] === '--verify') {
+      return { status: 0, stderr: '', stdout: args.at(-1)!.replace(/\^\{commit\}$/, '') };
+    }
+    if (command === 'symbolic-ref') { return { status: 0, stderr: '', stdout: branch }; }
+    if (command === 'rev-parse' && args[3] === '--absolute-git-dir') { return { status: 0, stderr: '', stdout: path.join(checkout, '.git') }; }
+    if (command === 'merge-base' && args[3] === '--is-ancestor') { return { status: 1, stderr: '', stdout: '' }; }
+    if (command === 'merge-base') { return { status: 0, stderr: '', stdout: base }; }
+    if (command === 'diff' && args[3] === '--name-only') {
+      return { status: 0, stderr: '', stdout: args.includes(before) ? 'backlog/tasks/task-reviewed.md\0' : 'feature.txt\0' };
+    }
+    if (command === 'diff' && args[3] === '--binary') { return { status: 0, stderr: '', stdout: args.includes(resolved) ? 'resolved' : 'original' }; }
+    if (command === 'patch-id' && options && 'input' in options) {
+      return { status: 0, stderr: '', stdout: String(options.input) };
+    }
+    return { status: 0, stderr: '', stdout: '' };
+  };
+  const { builder } = board(root, { gitFn, missionStore: { ...store,
+    load: async () => ({ kind: 'found', mission: stored, version: fixtureVersion(1) }),
+    loadByRepository: async () => [stored],
+  } });
+  assert.equal((await builder.buildMissionCard(id))?.approvalCoverage?.kind, 'covers');
+  assert.ok(calls.some(args => args[2] === 'patch-id'));
+  calls.length = 0;
+  assert.equal((await builder.buildMissionCard(id))?.approvalCoverage?.kind, 'covers');
+  assert.deepEqual(calls.filter(args => ['merge-base', 'diff', 'patch-id', 'log', 'rev-list', 'symbolic-ref'].includes(args[2])
+    || (args[2] === 'rev-parse' && args[3] === '--absolute-git-dir')), []);
+  assert.deepEqual(calls.filter(args => args[2] === 'for-each-ref').map(args => args[1]), [root]);
+
+  head = resolved;
+  assert.equal((await builder.buildMissionCard(id))?.approvalCoverage?.kind, 'stale');
+  calls.length = 0;
+  recordCompletion(landed, resolved);
+  assert.equal((await builder.buildMissionCard(id))?.approvalCoverage?.kind, 'covers');
+  assert.ok(calls.some(args => args[1] === checkout && args[2] === 'symbolic-ref'));
+  assert.ok(calls.some(args => args[1] === checkout && args[2] === 'diff' && args[3] === '--name-only'));
+  assert.ok(calls.some(args => args[1] === checkout && args[2] === 'rev-list' && args[3] === '--no-walk'));
+});
 
 function writeTask(root: string, directory: string, id: string, status: string, title = id): void {
   const file = path.join(root, 'backlog', directory, `${id}.md`);

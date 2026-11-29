@@ -5,7 +5,7 @@ export const REVIEW_ROUND_COLUMNS = [
   'revision, review_baseline, reviewer, implementer, started_at, decision_kind',
   'decided_at, decided_revision, decision_comment, operator_author, classifier_source, approval_source_kind',
   'approval_source_provider, revoked_at, revoked_by, revoked_reason, revoked_cause, revoked_gate, revoked_gate_command, revoked_gate_log',
-  'superseded_at, superseding_revision, superseded_by, responded_at, resulting_revision',
+  'superseded_at, superseding_revision, superseded_by, prior_supersessions, responded_at, resulting_revision',
   'phase, disposition, reviewer_retry_count, implementer_retry_count',
   'implementer_response_content, item_dispositions, blocked_reason',
   'reviewer_results, reviewer_policy',

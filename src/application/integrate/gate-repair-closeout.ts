@@ -2,7 +2,7 @@ import { reviewBeforeIntegration } from './review-before-integration.js';
 import { missionId } from '../../domain/mission.js';
 import { integrationRepairMustReactivate, integrationRepairRoute, repairedRevisionReviewEligible, repairCanResumeIntegration } from '../../domain/integration-gate-policy.js';
 import { integrationRepairNeedsReview } from '../integration-repair-review.js';
-import { currentReviewRound, decidedRevisionOf, reviewStatus, revokeApprovedDecision, type ReviewRound } from '../../domain/review.js';
+import { currentReviewRound, decidedRevisionOf, reviewStatus, revokeApprovedDecision, type Review, type ReviewRound } from '../../domain/review.js';
 import { recordApprovalSuperseded } from '../../domain/approval-coverage.js';
 import { abortWith, projectBacklogTransition } from './support.js';
 import * as fmt from '../presentation/cli-format.js';
@@ -12,10 +12,11 @@ import type { GateStepRequest, IntegrateSeams } from './gates.js';
 
 interface GateRepairCompletion {
   request: GateStepRequest;
-  ports: Pick<IntegrateWorkflowPorts, 'landing'>;
+  ports: Pick<IntegrateWorkflowPorts, 'landing' | 'gates'>;
   configured: IntegrationGateDefinition[];
   checkout: string;
   route: IntegrationGateRoute;
+  testedRevision?: string;
   reactivateMission: (slug: string) => Promise<unknown>;
 }
 
@@ -25,7 +26,17 @@ function approvalMatchesRepair(loaded: GateStepRequest['missionLoad'], current: 
   return original.number === current.number && decidedRevisionOf(original) === decidedRevisionOf(current);
 }
 
-async function prepareRepairReview({ request, ports, route }: GateRepairCompletion): Promise<boolean> {
+function recordSupersedingRepair(review: Review, repairedRevision: string, occurredAt: string,
+  { checkout, testedRevision, ports }: GateRepairCompletion): Review {
+  const reconciled = testedRevision !== undefined
+    && ports.gates.approvalCoverage?.(checkout, review, testedRevision)?.kind === 'covers';
+  return recordApprovalSuperseded(review, {
+    supersededAt: occurredAt, supersedingRevision: repairedRevision, recordedBy: 'parallix integration repair',
+  }, reconciled);
+}
+
+async function prepareRepairReview(completion: GateRepairCompletion): Promise<boolean> {
+  const { request, ports, route } = completion;
   const { slug, missionServices } = request;
   const { landing } = ports;
   const current = await missionServices.store.load(missionId(slug));
@@ -36,9 +47,7 @@ async function prepareRepairReview({ request, ports, route }: GateRepairCompleti
       throw abortWith(landing, `The approved round changed while repairing ${slug}. Run px review ${slug} to reconcile the current decision.`);
     }
     const occurredAt = new Date().toISOString();
-    const superseded = recordApprovalSuperseded(current.mission.review, {
-      supersededAt: occurredAt, supersedingRevision: route.repairedRevision, recordedBy: 'parallix integration repair',
-    });
+    const superseded = recordSupersedingRepair(current.mission.review, route.repairedRevision, occurredAt, completion);
     const revoked = revokeApprovedDecision(superseded, round.number, {
       revokedAt: occurredAt, revokedBy: 'workflow', reason: 'Integration repair changed the approved mission patch.', cause: route.cause,
     });

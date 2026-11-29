@@ -430,6 +430,37 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(recordApprovalSuperseded(superseded, { supersededAt: 'later', supersedingRevision: 'd4d4d4d', recordedBy: 'px rebase' }), superseded);
   });
 
+  test('completed lineage reconciles only the effective approval through its recorded superseding revision (TASK-2879)', async () => {
+    const supersession = { supersededAt: '2026-01-02T00:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' };
+    const superseded = recordApprovalSuperseded(approved, supersession);
+    const memory = memoryStore({ ...mission, review: superseded });
+    const checkout: ChangeIdentityPort = {
+      ...identity('c3c3c3c', {}),
+      completedRebaseCovers: (from, to, branch, through) => from === 'a1a1a1a' && to === 'c3c3c3c'
+        && branch === approved.rounds[0].subject.change.sourceBranch && through === 'b2b2b2b',
+    };
+    const covers = { kind: 'covers', round: 1, approvedRevision: changeRevision('a1a1a1a') };
+    assert.deepEqual(missionApprovalCoverage(superseded, checkout), covers);
+    assert.equal((await recordBranchMove({ store: memory.store, slug, identity: checkout, landedRevision: 'c3c3c3c',
+      movedFrom: 'c3c3c3c', recordedBy: 'px rebase', occurredAt: '2026-01-03T00:00:00Z' })).outcome, 'covers');
+    assert.equal(memory.saves, 0);
+    assert.deepEqual(memory.current.review, superseded);
+    assert.deepEqual(missionApprovalCoverage(memory.current.review, checkout), covers);
+    const gap = recordApprovalSuperseded(approved, { ...supersession, supersedingRevision: 'd4d4d4d' });
+    assert.equal(missionApprovalCoverage(gap, checkout)?.kind, 'stale');
+    const nonMechanical = recordApprovalSuperseded(approved, { ...supersession, recordedBy: 'integration gate repair' });
+    assert.equal(missionApprovalCoverage(nonMechanical, checkout)?.kind, 'stale');
+    const withdrawn = revokeApprovedDecision(superseded, 1, {
+      reason: 'Withdrawn by the operator', revokedBy: 'operator', revokedAt: '2026-01-04T00:00:00Z',
+    });
+    assert.equal(missionApprovalCoverage(withdrawn, checkout), null);
+    const adverse = applyReviewerCommand(withdrawn, {
+      type: 'request-changes', decidedAt: '2026-01-05T00:00:00Z', comment: null,
+      findings: [{ id: reviewFindingId('new-finding'), summary: 'Further change needed', location: 'provider' }],
+    });
+    assert.equal(missionApprovalCoverage(adverse, checkout), null);
+  });
+
   // --- the integration gate's refusal ---------------------------------------
 
   const SLUG = 'task-2555-fixture';
@@ -462,7 +493,7 @@ describe("stand down", { concurrency: false }, () => {
 
   test('the revision-changed refusal names a staleness px rebase already reported', async () => {
     const superseded = recordApprovalSuperseded(approved, { supersededAt: '2026-09-22T01:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' });
-    const reported = reportedApprovalStaleness(superseded);
+    const reported = reportedApprovalStaleness(missionApprovalCoverage(superseded, identity('b2b2b2b', {})));
     assert.ok(reported);
     const messages: string[] = [];
     const route = await routeIntegrationGateFailure(routeArgs(messages, reported));
@@ -473,13 +504,73 @@ describe("stand down", { concurrency: false }, () => {
   });
 
   test('without a reported staleness the existing refusal is unchanged', async () => {
-    assert.equal(reportedApprovalStaleness(approved), null);
+    const superseded = recordApprovalSuperseded(approved, { supersededAt: '2026-09-22T01:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' });
+    const carried = missionApprovalCoverage(superseded, { ...identity('c3c3c3c', {}), completedRebaseCovers: () => true });
+    assert.equal(carried?.kind, 'covers');
+    assert.equal(reportedApprovalStaleness(carried), null);
     const messages: string[] = [];
     const route = await routeIntegrationGateFailure(routeArgs(messages, null));
     assert.equal(route.route, 'revision-changed');
     const text = messages.join('\n');
     assert.match(text, /requires a fresh review/);
     assert.doesNotMatch(text, /already reported/);
+  });
+
+  test('operator withdrawal of a carried approval opens a round on the live revision (TASK-2879)', async () => {
+    const before = recordApprovalSuperseded(approved, { supersededAt: '2026-01-02T00:00:00Z', supersedingRevision: 'b2b2b2b', recordedBy: 'px rebase' });
+    const memory = memoryStore({ ...mission, review: before });
+    const checkout = { ...identity('c3c3c3c', {}), completedRebaseCovers: (from: string, to: string, _source: string, through?: string) =>
+      from === 'a1a1a1a' && to === 'c3c3c3c' && through === 'b2b2b2b' };
+    const useCase = new RevokeReviewDecisionUseCase(memory.store, new MissionLifecycleService(memory.store), null, checkout);
+    const result = await useCase.execute({ slug, round: 1, operator: 'operator', reason: 'Withdraw my approval', occurredAt: '2026-01-05T00:00:00Z' });
+    assert.equal(result.status, 'completed', result.error?.message ?? 'withdrawal completes');
+    const [withdrawn, successor] = memory.current.review!.rounds;
+    assert.equal(successor?.subject.revision, 'c3c3c3c');
+    assert.equal(successor?.decision, null);
+    assert.equal(withdrawn.decision?.kind === 'approved' && withdrawn.decision.supersession?.supersedingRevision, 'b2b2b2b');
+    assert.equal(withdrawn.decision?.kind === 'approved' && withdrawn.decision.revocation?.cause?.kind, 'operator');
+  });
+
+  test('operator findings bind to the completed conflict rebase without a supersession (TASK-2879)', async () => {
+    const memory = memoryStore(mission);
+    const source = approved.rounds[0].subject.change.sourceBranch;
+    const checkout: ChangeIdentityPort = {
+      ...identity('c3c3c3c', { a1a1a1a: 'approved patch', c3c3c3c: 'resolved patch' }),
+      completedRebaseCovers: (from, to, branch, through) =>
+        from === 'a1a1a1a' && to === 'c3c3c3c' && branch === source && through === undefined,
+    };
+    assert.equal(missionApprovalCoverage(approved, checkout)?.kind, 'covers');
+    const useCase = new RevokeReviewDecisionUseCase(memory.store, new MissionLifecycleService(memory.store), null, checkout);
+    const findings = [{ id: reviewFindingId('resolved-code'), summary: 'Revise the resolved code', location: 'feature.txt' }];
+    const result = await useCase.execute({ slug, round: 1, operator: 'operator', reason: 'Re-review the resolution',
+      occurredAt: '2026-09-23T00:00:00Z', correction: { findings, comment: 'Reviewed the rebased candidate' } });
+    assert.equal(result.status, 'completed', result.error?.message ?? 'correction completes');
+    const [withdrawn, successor] = memory.current.review!.rounds;
+    assert.equal(successor?.subject.revision, 'c3c3c3c');
+    assert.equal(successor?.decision?.revision, 'c3c3c3c');
+    assert.equal(successor?.decision?.kind, 'changes-requested');
+    assert.deepEqual(successor.decision.findings, findings);
+    assert.deepEqual(successor.decision.source, { kind: 'operator', author: 'operator' });
+    assert.equal(withdrawn.decision?.kind, 'approved');
+    assert.equal(withdrawn.decision.revision, 'a1a1a1a');
+    assert.equal(withdrawn.decision.supersession, undefined);
+    assert.equal(withdrawn.decision.revocation?.cause?.kind, 'operator');
+    assert.equal(missionApprovalCoverage(memory.current.review, checkout), null);
+  });
+
+  test('same-patch withdrawal follows the live revision only with completed lineage (TASK-2879)', async () => {
+    for (const completed of [false, true]) {
+      const memory = memoryStore(mission);
+      const checkout: ChangeIdentityPort = {
+        ...identity('c3c3c3c', { a1a1a1a: 'same', c3c3c3c: 'same' }),
+        completedRebaseCovers: () => completed,
+      };
+      const useCase = new RevokeReviewDecisionUseCase(memory.store, new MissionLifecycleService(memory.store), null, checkout);
+      const result = await useCase.execute({ slug, round: 1, operator: 'operator', reason: 'Withdraw approval',
+        occurredAt: '2026-09-23T00:00:00Z' });
+      assert.equal(result.status, 'completed', result.error?.message ?? 'withdrawal completes');
+      assert.equal(memory.current.review?.rounds[1]?.subject.revision, completed ? 'c3c3c3c' : 'a1a1a1a');
+    }
   });
 
   // --- px status, px status --json and the board ------------------------------

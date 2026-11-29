@@ -67,8 +67,8 @@ export interface IntegrationGateEvidence {
   readonly configured: readonly string[];
   readonly gates: readonly IntegrationGateOutcome[];
   readonly running: RunningIntegrationGate | null;
-  /** Identity of the recorded run covering this checkout, for correlating policy history. */
-  readonly run?: { readonly id: string; readonly status: 'running' | 'passed' | 'failed' | 'cancelled' };
+  /** Verdict of the executor receipt for this checkout and plan, independent of per-gate display markers. */
+  readonly receipt: { readonly id: string; readonly revision: string; readonly observedAt: string; readonly passed: boolean } | null;
 }
 
 /** Latest sha-keyed integration validation row supplied by persistence. */

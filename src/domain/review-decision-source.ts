@@ -45,6 +45,22 @@ export interface ReviewDecisionSupersession {
   readonly recordedBy: string;
 }
 
+export type ApprovalRevocationCandidate = {
+  readonly kind: 'stale' | 'carried';
+  readonly revision: ChangeRevision;
+};
+
+/** The withdrawal use case attests a carried candidate using completed worktree lineage. */
+export function revocationSuccessorRevision(original: ChangeRevision, supersession: ReviewDecisionSupersession | undefined,
+  cause: ReviewRevocationCause | undefined, candidate?: ApprovalRevocationCandidate): ChangeRevision | null {
+  if (!candidate) { return supersession?.supersedingRevision ?? original; }
+  if (candidate.kind === 'stale' && supersession && cause?.kind === 'stale-approval') { return candidate.revision; }
+  if (candidate.kind === 'carried' && cause?.kind === 'operator' && (!supersession || supersession.recordedBy === 'px rebase')) {
+    return candidate.revision;
+  }
+  return null;
+}
+
 export interface OperatorReviewSource { readonly kind: 'operator'; readonly author: string }
 
 /** Preserve checked human attribution without assigning a source to reviewer decisions. */

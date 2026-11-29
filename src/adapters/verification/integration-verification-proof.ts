@@ -23,7 +23,7 @@ type Identity = Extract<ReturnType<typeof createActiveVerificationIdentity>, { o
 interface Coverage { command: string; checks: Record<string, string[]> }
 type RunStatus = 'running' | 'passed' | 'failed' | 'cancelled';
 /** The executor's own record of one integration gate phase attempt. */
-interface RunMeta { gateRunId: string; attempt: string | null; owner: IntegrationRunOwner | null; startedAt: string; finishedAt: string | null; inputIdentity: string | null; toolchain?: string | null }
+interface RunMeta { gateRunId: string; attempt: string | null; owner: IntegrationRunOwner | null; startedAt: string; finishedAt: string | null; inputIdentity: string | null; toolchain?: string | null; scope?: string | null }
 interface Evidence {
   policy: 'integration-verification-v1';
   scope: string;
@@ -117,7 +117,7 @@ function startedRun(root: string, gates: readonly Gate[], configuration?: Parall
   const inputs = runIdentity(root, gates, configuration, snapshot);
   return { gateRunId: randomUUID(), attempt: attemptOf(configuration), owner,
     startedAt: new Date().toISOString(), finishedAt: null,
-    inputIdentity: inputs?.identity ?? null, toolchain: inputs?.toolchain ?? null };
+    inputIdentity: inputs?.identity ?? null, toolchain: inputs?.toolchain ?? null, scope: inputs?.scope ?? null };
 }
 
 function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration) {
@@ -270,13 +270,17 @@ function storedGateRunId(data: StoredRun): string | null {
   return typeof gateRunId === 'string' && gateRunId ? gateRunId : null;
 }
 
+function compatibleRunScope(data: StoredRun, inputs: Identity): boolean {
+  return data.run?.toolchain === inputs.toolchain && (data.run.scope === undefined || data.run.scope === inputs.scope);
+}
+
 /** Whether the run covers the current inputs, or completed rebases carried it there on the same toolchain. */
 function runCurrency(root: string, data: StoredRun, revision: string, gates: readonly Gate[],
   configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot) {
   const inputs = runIdentity(root, gates, configuration, snapshot);
   const storedIdentity = data.run?.inputIdentity;
   const exact = typeof storedIdentity === 'string' && storedIdentity === inputs?.identity;
-  if (exact || typeof storedIdentity !== 'string' || !inputs || data.run?.toolchain !== inputs.toolchain || inputs.commit === revision) {
+  if (exact || typeof storedIdentity !== 'string' || !inputs || !compatibleRunScope(data, inputs) || inputs.commit === revision) {
     return { current: exact, carried: null };
   }
   const target = inputs.commit;

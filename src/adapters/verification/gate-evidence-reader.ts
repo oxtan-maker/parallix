@@ -16,7 +16,7 @@ import type {
 import { listRecoveryEvidence } from '../../application/recovery-evidence.js';
 import type { RecoveryFileSystem } from '../../application/recovery-evidence-types.js';
 import type { MissionId } from '../../domain/mission.js';
-import { sameIntegrationGatePlan } from '../../domain/integration-validation-policy.js';
+import { passingIntegrationReceiptApplies, sameIntegrationGatePlan } from '../../domain/integration-validation-policy.js';
 import { loadPhaseGates } from '../config/repository-gates.js';
 import { recoveryEvidenceFileSystem } from '../filesystem/recovery-evidence-fs.js';
 import { git, type GitReader } from '../git/git.js';
@@ -107,8 +107,12 @@ function runningAttempt(run: IntegrationGateRun | null, operation: Pick<Workflow
   return live ? { attempt: null, startedAt: run.startedAt } : null;
 }
 
-function integrationRunIdentity(run: IntegrationGateRun | null): Pick<IntegrationGateEvidence, 'run'> {
-  return run?.gateRunId && (run.current || run.carried) ? { run: { id: run.gateRunId, status: run.status } } : {};
+function integrationReceipt(run: IntegrationGateRun | null, configured: IntegrationGateRun['configured'],
+  checkout: Extract<GateCheckout, { kind: 'present' }>): IntegrationGateEvidence['receipt'] {
+  if (!checkout.clean || !run?.gateRunId || !run.finishedAt || (!run.current && !run.carried?.length)) { return null; }
+  const failed = run.status === 'failed';
+  if (!failed && !passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent')) { return null; }
+  return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed };
 }
 
 /**
@@ -177,12 +181,12 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
    */
   async readIntegrationGates(scope: GateEvidenceScope, operation: Pick<WorkflowOperation, 'id' | 'generation' | 'phase'> | null): Promise<IntegrationGateEvidence> {
     const worktree = this._options.resolveWorktree(scope.missionId);
-    if (!worktree) { return { checkout: { kind: 'absent' }, configured: [], gates: [], running: null }; }
+    if (!worktree) { return { checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }; }
     const checkout = this.checkout(worktree);
     // One validated read: a configuration that cannot be read has no observable
     // plan, and it must not fall back to the empty plan of the built-in defaults.
     const configured = this.integrationPlan(worktree);
-    if (configured.length === 0) { return { checkout, configured: [], gates: [], running: null }; }
+    if (configured.length === 0) { return { checkout, configured: [], gates: [], running: null, receipt: null }; }
     if (!this._options.integrationValidation) { throw new Error('Integration validation history is unavailable'); }
     const observed = readIntegrationGateRun(worktree, this._options.configuration, this._snapshot);
     const run = applyPlanCurrency(observed, configured);
@@ -195,6 +199,6 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
       && completedRebaseLineageForCheckout(worktree, marker.sha, checkout.revision, this._snapshot?.git ?? this._options.gitRunner));
     const gates = configured.map(gate => integrationOutcome(gate, checkout, run, marker, markerCarried));
     const running = runningAttempt(run, operation, checkout, this._options.isProcessAlive);
-    return { checkout, configured: configured.map(gate => gate.key), gates, running, ...integrationRunIdentity(run) };
+    return { checkout, configured: configured.map(gate => gate.key), gates, running, receipt: integrationReceipt(run, configured, checkout) };
   }
 }

@@ -83,7 +83,7 @@ export interface PassingIntegrationGateReceipt {
   readonly gates: readonly IntegrationGateCommand[];
   /** The plan in effect when the run began. Older records only have the executed gates. */
   readonly configured?: readonly IntegrationGateCommand[];
-  readonly outcomes: readonly (IntegrationGateCommand & { readonly exitCode: number | null })[];
+  readonly outcomes: readonly (IntegrationGateCommand & { readonly exitCode: number | null; readonly result?: string })[];
 }
 
 /**
@@ -107,5 +107,6 @@ export function passingIntegrationReceiptApplies(
     || (receipt.configured && !sameIntegrationGatePlan(receipt.configured, configured))
     || receipt.outcomes.length !== configured.length) { return false; }
   return configured.every(gate =>
-    receipt.outcomes.filter(outcome => outcome.key === gate.key && outcome.command === gate.command && outcome.exitCode === 0).length === 1);
+    receipt.outcomes.filter(outcome => outcome.key === gate.key && outcome.command === gate.command && outcome.exitCode === 0
+      && (outcome.result === undefined || outcome.result === 'passed')).length === 1);
 }

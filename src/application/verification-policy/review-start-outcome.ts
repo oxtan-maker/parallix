@@ -72,13 +72,13 @@ export function settledTestsRuns(scope: GateEvidenceScope, startRows: readonly O
 
 /** Include earlier reviewed changes while their recorded reviews or repairs still explain the replay. */
 export function testsRunsForChanges(runs: readonly SettledTestsRun[], checkout: GateCheckout | undefined,
-  rounds: readonly ReviewRound[], identity: ChangeIdentityPort | undefined, targetBranch?: string): readonly SettledTestsRun[] {
+  rounds: readonly ReviewRound[], identity: ChangeIdentityPort | undefined, targetBranch?: string, receiptId?: string): readonly SettledTestsRun[] {
   if (runs.length === 0 || !identity) { return []; }
   const latest = rounds.at(-1);
   const target = targetBranch ?? latest?.subject.change.targetBranch;
   const current = target && checkout?.kind === 'present' ? identity.changeIdentity(checkout.revision, target) : null;
   return runs.filter(run => {
-    if (run.changeIdentity === current) { return true; }
+    if (run.id === receiptId || run.changeIdentity === current) { return true; }
     const round = rounds.findLast(item => Date.parse(item.startedAt) <= run.startedAt);
     if (!round || (round === latest && !(round.decision?.kind === 'approved' && round.decision.revocation))) { return false; }
     return run.changeIdentity === identity.changeIdentity(round.subject.revision, round.subject.change.targetBranch);

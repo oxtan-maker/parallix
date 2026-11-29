@@ -51,6 +51,13 @@ import { OperationalHistoryService } from '../../../src/application/services/ope
 import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
 import { runPolicyTestsAction } from '../../../src/adapters/cli/commands/integrate.js';
 import { createMissionApplicationServices } from '../../../src/composition/mission-services.js';
+import { createVerificationPolicyReaders } from '../../../src/composition/verification-policy-readers.js';
+import { SqliteBoardLaneEventRepository } from '../../../src/adapters/sqlite/board-lane-event-repository.js';
+import { HUMAN_REVIEW_PASS_EVENT } from '../../../src/application/ports/verification-policy.js';
+import { recordHumanReviewPass } from '../../../src/application/verification-policy/human-review-pass.js';
+import { recordApprovalSuperseded } from '../../../src/domain/approval-coverage.js';
+import { missionApprovalCoverage, recordBranchMove } from '../../../src/application/approval-coverage.js';
+import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
 
 async function integrate(slug: string, worktree: string, args: string[] = []): Promise<number> {
   return await run(['integrate', slug, ...args], {
@@ -539,4 +546,94 @@ test('public integrate rechecks the receipt after approval commits the Backlog m
   assert.ok(output.join('\n').includes(`passed in recorded run ${tests.evidence.gateRunId}`));
   assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'unit\n');
   assert.equal(git(repo, ['show', 'main:feature.txt']), 'approved feature');
+});
+
+test('policy replay and integration admit the same evidence after completed conflict rebase and no-op retry (TASK-2879)', async t => {
+  const slug = 'task-2879';
+  const fixture = await openRepairFixture({ slug, recordBaseline: true,
+    gateCommand: 'test -f feature.txt && echo unit >> ../gate-runs', verificationPolicy: fixturePolicyBinding(),
+    baseFiles: { 'contract.txt': 'base contract\n' }, featureFiles: { 'contract.txt': 'mission contract\n' } });
+  t.after(() => fixture.close());
+  const { repo, worktree, git, approvedRevision, database } = fixture;
+  const output: string[] = [];
+  const capture = (value: unknown) => { output.push(String(value)); return ''; };
+  const previousLogger = setLogger({ log: capture, error: capture });
+  t.after(() => setLogger(previousLogger));
+  const runCommand = (args: string[]) => run(args, { baseCwd: worktree, log: capture, error: capture });
+  const configuration = resolveConfiguration(process.env);
+  const mission = await fixture.load();
+  const services = await createMissionApplicationServices(worktree);
+  const tests = await runPolicyTestsAction(slug, { configuration, preparedRevision: approvedRevision,
+    executionContext: { missionId: slug, missionWorktree: worktree, missionBranch: `mission/${slug}`, baseWorktree: repo, baseBranch: 'main' },
+    missionServicesFn: async () => services });
+  assert.ok(tests.kind === 'completed' && tests.verdict === 'passed');
+  const originalReceipt = readIntegrationGateResult(worktree);
+  assert.equal(originalReceipt?.gateRunId, tests.evidence.gateRunId);
+  const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(database));
+  await recordHumanReviewPass(mission, approvedRevision, 'Original operator approval', pass => history.recordHumanReviewPass(pass));
+  const humanRows = () => history.loadAllByTypeForMission(HUMAN_REVIEW_PASS_EVENT, mission.id);
+  const originalHuman = await humanRows();
+  assert.equal(originalHuman.length, 1);
+
+  fs.appendFileSync(path.join(worktree, 'backlog', 'tasks', `${slug} - Fixture.md`), '\nReady for integration.\n');
+  git(worktree, ['commit', '-qam', 'backlog transition']);
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'approved feature\n');
+  fs.writeFileSync(path.join(repo, 'contract.txt'), 'upstream contract\n');
+  seedGit(repo, [['add', '.'], ['commit', '-qm', 'upstream absorbs feature and changes contract']]);
+  assert.throws(() => git(worktree, ['rebase', 'main']));
+  assert.equal(git(worktree, ['diff', '--name-only', '--diff-filter=U']), 'contract.txt');
+  fs.writeFileSync(path.join(worktree, 'contract.txt'), 'resolved contract\n');
+  git(worktree, ['add', 'contract.txt']);
+  assert.equal(await runCommand(['rebase', slug]), 0, output.join('\n'));
+  const candidate = git(worktree, ['rev-parse', 'HEAD']);
+  assert.notEqual(candidate, approvedRevision);
+
+  const store = new SqliteMissionStore(database);
+  const loaded = await store.load(mission.id);
+  assert.equal(loaded.kind, 'found');
+  assert.deepEqual(loaded.mission.review, mission.review, 'new rebases do not record false supersessions');
+  const legacyReview = recordApprovalSuperseded(mission.review!, {
+    supersedingRevision: candidate, supersededAt: new Date().toISOString(), recordedBy: 'px rebase',
+  });
+  await store.save({ ...loaded.mission, review: legacyReview }, loaded.version);
+
+  const replay = () => createVerificationPolicyReaders(repo, configuration, {
+    db: database, store: new SqliteMissionStore(database), history,
+    lifecycle: new SqliteBoardLaneEventRepository(database), repositoryId: mission.repositoryId,
+  }).readHistoryFor(slug);
+  const first = await replay();
+  assert.ok(first.ok, JSON.stringify(first));
+  assert.equal(first.tests, 'passed');
+  assert.deepEqual([...first.record.passed].sort(), ['agent', 'human', 'tests']);
+  assert.deepEqual(first.record.failed, []);
+  assert.equal(await runCommand(['rebase', slug]), 0, output.join('\n'));
+  assert.equal(git(worktree, ['rev-parse', 'HEAD']), candidate);
+  assert.deepEqual(await replay(), first);
+  assert.equal(await runCommand(['integrate', slug, '--dry-run']), 0, output.join('\n'));
+  assert.match(output.join('\n'), new RegExp(`passed in recorded run ${originalReceipt?.gateRunId}`));
+  assert.deepEqual((await fixture.load()).review, legacyReview, 'the recovered approval keeps its audit trail');
+  assert.deepEqual(await humanRows(), originalHuman);
+  assert.deepEqual(readIntegrationGateResult(worktree), originalReceipt);
+  assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'unit\n');
+
+  fs.appendFileSync(path.join(worktree, 'contract.txt'), 'substantive edit outside rebase\n');
+  const edited = seedGit(worktree, [['commit', '-qam', 'substantive edit'], ['rev-parse', 'HEAD']]);
+  const identity = createGitChangeIdentity(worktree);
+  assert.deepEqual(missionApprovalCoverage(legacyReview, identity), { kind: 'stale', round: 1,
+    approvedRevision, landedRevision: edited, recorded: null });
+  const record = () => recordBranchMove({ store, slug, identity, landedRevision: edited, movedFrom: candidate,
+    recordedBy: 'px rebase', occurredAt: '2026-11-29T10:00:00.000Z' });
+  const newlyRecorded = await record();
+  assert.equal(newlyRecorded.outcome, 'recorded');
+  assert.equal(newlyRecorded.outcome === 'recorded' && newlyRecorded.coverage.recorded?.supersedingRevision, edited);
+  const version = await fixture.version();
+  assert.deepEqual(await record(), newlyRecorded);
+  assert.equal(await fixture.version(), version);
+  const decision = (await fixture.load()).review?.rounds[0].decision;
+  assert.equal(decision?.kind, 'approved');
+  assert.equal(decision.revision, approvedRevision);
+  assert.equal(decision.supersession?.supersedingRevision, edited);
+  const legacyDecision = legacyReview.rounds[0].decision;
+  assert.equal(legacyDecision?.kind, 'approved');
+  assert.deepEqual(decision.priorSupersessions, [legacyDecision.supersession]);
 });

@@ -5,15 +5,15 @@ import {
   staleApprovalSentence,
   type LandedChangeObservation,
 } from '../domain/approval-coverage.js';
-import { changeRevision, currentReviewRound, decidedRevisionOf, type Review } from '../domain/review.js';
+import { changeRevision, currentReviewRound, decidedRevisionOf, type ChangeRevision, type Review, type ReviewDecisionSupersession } from '../domain/review.js';
 import { missionId } from '../domain/mission.js';
 import type { MissionStore } from './domain-ports.js';
 
 /**
  * Repository reads the staleness rule needs.  A change identity names what a
  * revision would land relative to its target branch, so a clean rebase that
- * replays the identical change keeps its identity while a rebase that resolves
- * conflicts differently, a re-scope, or a repair does not.
+ * replays the identical change keeps its identity. Completed-rebase proof can
+ * cover a candidate even when this identity changes.
  */
 export interface ChangeIdentityPort {
   /** The commit the branch points at, or null when it cannot be read. */
@@ -28,7 +28,9 @@ export interface ChangeIdentityPort {
   /** Whether a revision differs only by verified, verification-neutral bookkeeping. */
   sameVerificationInputs?(_from: string, _to: string): boolean;
   /** Compare a reviewed change across rebases and verified bookkeeping. */
-  sameReviewedChange?(_from: string, _to: string, _targetBranch: string): boolean;
+  sameReviewedChange?(_from: string, _to: string, _targetBranch: string, _sourceBranch?: string): boolean;
+  /** Prove a completed rebase on the source worktree, optionally through the recorded superseding revision. */
+  completedRebaseCovers?(_from: string, _to: string, _sourceBranch: string, _through?: string): boolean;
 }
 
 /** The approved revision and live candidate that authorize an automatic stand-down. */
@@ -45,35 +47,59 @@ export interface StaleApprovalTarget {
 export function observeLandedChange(
   review: Review | null,
   identity: ChangeIdentityPort,
-  move: { readonly landedRevision?: string | null; readonly movedFrom?: string | null } = {},
+  move: { readonly landedRevision?: string | null; readonly movedFrom?: string | null; readonly preferCompletedRebase?: boolean } = {},
 ): LandedChangeObservation | null {
-  const round = review ? currentReviewRound(review) : null;
-  const revision = coverageRevision(round);
-  if (!round || !revision) { return null; }
-  const { change } = round.subject;
-  const landed = move.landedRevision ?? identity.branchHead(change.sourceBranch);
+  if (!review) { return null; }
+  const round = currentReviewRound(review);
+  const revision = decidedRevisionOf(round);
+  if (!revision) { return null; }
+  const { change: { sourceBranch, targetBranch } } = round.subject;
+  const landed = move.landedRevision ?? identity.branchHead(sourceBranch);
   if (!landed) { return { landedRevision: null, sameChange: null }; }
-  if (landed === revision || identity.onlyBookkeepingSince?.(revision, landed) === true) {
-    return { landedRevision: changeRevision(landed), sameChange: true };
+  const landedRevision = changeRevision(landed);
+  if (round.decision?.kind === 'approved' && round.decision.supersession) {
+    return observeSupersession(sourceBranch, round.decision.supersession, identity, revision, landedRevision);
   }
+  if (landed === revision) { return { landedRevision, sameChange: true }; }
+  const equivalentChange = () => identity.onlyBookkeepingSince?.(revision, landed) === true
+    || compareApprovedPatch(identity, revision, landed, targetBranch, move.movedFrom);
+  // Board reads can reuse the patch memo. Operator withdrawal needs lineage
+  // provenance even when the rebased patch is identical.
+  const sameChange = move.preferCompletedRebase ? null : equivalentChange();
+  if (sameChange !== true && identity.completedRebaseCovers?.(revision, landed, sourceBranch) === true) {
+    return { landedRevision, sameChange: true, completedRebase: true };
+  }
+  return { landedRevision, sameChange: move.preferCompletedRebase ? equivalentChange() : sameChange };
+}
+
+function observeSupersession(source: string, supersession: ReviewDecisionSupersession, identity: ChangeIdentityPort,
+  judged: string, landedRevision: ChangeRevision): LandedChangeObservation {
+  if (supersession.recordedBy === 'px rebase') {
+    const waypoint = supersession.supersedingRevision;
+    if (identity.completedRebaseCovers?.(judged, landedRevision, source, waypoint)) {
+      return { landedRevision, sameChange: true, completedRebase: true, supersession: 'carried' };
+    }
+    if (landedRevision !== waypoint && identity.completedRebaseCovers?.(judged, waypoint, source, waypoint)) {
+      return { landedRevision, sameChange: false, supersession: 'historical' };
+    }
+  }
+  return { landedRevision, sameChange: false };
+}
+
+function compareApprovedPatch(identity: ChangeIdentityPort, revision: string, landed: string, targetBranch: string, movedFrom?: string | null) {
   const compare = (options?: Parameters<ChangeIdentityPort['changeIdentity']>[2]) => {
-    const approvedId = identity.changeIdentity(revision, change.targetBranch, options)
-      ?? (move.movedFrom ? identity.changeIdentity(move.movedFrom, change.targetBranch, options) : null);
-    const landedId = approvedId === null ? null : identity.changeIdentity(landed, change.targetBranch, options);
+    const approvedId = identity.changeIdentity(revision, targetBranch, options)
+      ?? (movedFrom ? identity.changeIdentity(movedFrom, targetBranch, options) : null);
+    const landedId = approvedId === null ? null : identity.changeIdentity(landed, targetBranch, options);
     return approvedId === null || landedId === null ? null : approvedId === landedId;
   };
   const sameChange = compare();
-  return { landedRevision: changeRevision(landed), sameChange: sameChange === false
-    ? compare({ ignoreTrailingBookkeeping: true }) ?? false : sameChange };
-}
-
-function coverageRevision(round: import('../domain/review.js').ReviewRound | null) {
-  return decidedRevisionOf(round);
+  return sameChange === false ? compare({ ignoreTrailingBookkeeping: true }) ?? false : sameChange;
 }
 
 /** Coverage of a mission's current effective approval, computed with no operator input. */
-export function missionApprovalCoverage(review: Review | null, identity: ChangeIdentityPort): ApprovalCoverage | null {
-  return assessApprovalCoverage(review, () => observeLandedChange(review, identity));
+export function missionApprovalCoverage(review: Review | null, identity: ChangeIdentityPort, landedRevision?: string): ApprovalCoverage | null {
+  return assessApprovalCoverage(review, () => observeLandedChange(review, identity, { landedRevision }));
 }
 
 /** Coverage known without reading the repository: only a recorded branch move. */
@@ -87,14 +113,14 @@ export function agentReviewCoversRevision(review: Review | null, revision: strin
   observed: ApprovalCoverage | null): boolean {
   if (revision === null || !review?.rounds.length) { return false; }
   const decision = currentReviewRound(review).decision;
-  return decision?.kind === 'approved'
-    && (String(decision.revision) === revision || observed?.kind === 'covers');
+  return decision?.kind === 'approved' && !decision.revocation
+    && (observed ? observed.kind === 'covers' : !decision.supersession && String(decision.revision) === revision
+      && currentReviewRound(review).reviewerResults === undefined);
 }
 
 /** The staleness already reported for the effective approval, as an operator sentence, or null. */
-export function reportedApprovalStaleness(review: Review | null): string | null {
-  const coverage = recordedApprovalCoverage(review);
-  return coverage?.kind === 'stale' ? staleApprovalSentence(coverage) : null;
+export function reportedApprovalStaleness(coverage: ApprovalCoverage | null): string | null {
+  return coverage?.kind === 'stale' && coverage.recorded ? staleApprovalSentence(coverage) : null;
 }
 
 export type BranchMoveRecording =
@@ -133,7 +159,7 @@ export async function recordBranchMove(request: {
     supersededAt: request.occurredAt,
     supersedingRevision: coverage.landedRevision,
     recordedBy: request.recordedBy,
-  });
+  }, true);
   await request.store.save({ ...loaded.mission, review: superseded }, loaded.version);
   const recorded = assessApprovalCoverage(superseded, null);
   return { outcome: 'recorded', coverage: recorded as Extract<ApprovalCoverage, { kind: 'stale' }> };

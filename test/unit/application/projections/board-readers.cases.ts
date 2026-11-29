@@ -969,7 +969,7 @@ test('board and focused reads observe the gate with the owning workflow (TASK-27
   const gates = new VerificationGateObserver({
     async readDeclaredGates(scope) { reads.push(scope.missionId); return { checkout: { kind: 'present', revision: 'a'.repeat(40), clean: true }, gates: [] }; },
     async readIntegrationGates() {
-      return { checkout: { kind: 'present', revision: 'a'.repeat(40), clean: true }, configured: [], gates: [], running: null };
+      return { checkout: { kind: 'present', revision: 'a'.repeat(40), clean: true }, configured: [], gates: [], running: null, receipt: null };
     },
   });
   const builder = new BoardProjectionBuilder(

@@ -70,7 +70,7 @@ export interface IntegrateFileSystemPort {
 
 export interface IntegrateGitPort {
   git: IntegrateGitRunner;
-  sameReviewedChange?(_checkout: string, _from: string, _to: string, _targetBranch: string): boolean;
+  sameReviewedChange?(_checkout: string, _from: string, _to: string, _targetBranch: string, _sourceBranch?: string): boolean;
   getCurrentBranch(_rootDir?: string): string;
   /** `inProgress` also covers unmerged index entries; only a non-null `rebaseDir` is rebase metadata. */
   detectRebaseState(_rootDir: string): { inProgress: boolean; rebaseHead?: string | null; unmergedFiles: string[]; rebaseDir?: string | null };
@@ -272,7 +272,7 @@ export interface IntegrateGatesPort {
   /** Read the executor's settled result without judging coverage of the current checkout. */
   readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes'> | null;
   /** Existing approval-coverage authority for the checkout's current landed change. */
-  approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
+  approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null, _revision?: string): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
   invalidateApproval?: (_options: { slug: string; branch: string; approval: IntegrationApproval; summary: string; approvedRevision?: string; executionContext?: LiveMissionExecutionContext; missionStore?: MissionStore }) => Promise<{ ok: boolean; dismissed: string[]; errors: string[] }>;
 
   loadPhaseGates(_rootDir: string, _phase: 'preIntegration'): IntegrationGateDefinition[];

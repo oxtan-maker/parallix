@@ -285,9 +285,52 @@ test('a completed rebase cannot credit an old command to the same gate key (px-0
     });
     const projected = await reader.readIntegrationGates({ missionId: missionId(slug), repositoryId: repositoryId('fixture') }, null);
     assert.equal(passingIntegrationReceiptApplies(run, candidate, revisedGates, 'equivalent'), false);
+    assert.equal(projected.receipt, null, 'the changed plan supplies no policy verdict');
     assert.deepEqual({
       verificationReused: readActiveVerificationProof(command, root).ok,
       gateProof: projected.gates[0].proof.state,
     }, { verificationReused: false, gateProof: 'stale' });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('completed lineage keeps receipt currency subject to toolchain, plan completion and the latest attempt (TASK-2879)', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'integration-carried-receipt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const gates = [{ key: 'unit', order: 1, command: 'true' }, { key: 'types', order: 2, command: 'true' }];
+  const repo = initCommittedRepository(root, { 'workflow.config.json': JSON.stringify({ adapters: { gates: { preIntegration: gates } } }) });
+  const slug = missionId('task-2879');
+  const start = (plan = gates) => createIntegrationVerificationEvidencePort().start(root, plan, { missionId: slug, operatorInvocation: false });
+  const scope = { missionId: slug, repositoryId: repositoryId('fixture') };
+  const view = (configuration?: ReturnType<typeof resolveConfiguration>) => new VerificationGateEvidenceReader({ configuration,
+    resolveWorktree: () => root, integrationValidation: async () => null }).readIntegrationGates(scope, null);
+  seedGit(root, [['checkout', '-b', `mission/${slug}`], ['commit', '--allow-empty', '-m', 'mission']]);
+  const original = await start();
+  await original?.complete(gates.map(gate => ({ ...gate, exitCode: 0 })), 'passed');
+  const tested = readIntegrationGateRun(root);
+  assert.ok(tested?.gateRunId && tested.finishedAt);
+  fs.writeFileSync(path.join(root, 'upstream.txt'), 'upstream\n');
+  seedGit(root, [['checkout', 'main'], ['add', 'upstream.txt'], ['commit', '-m', 'upstream'], ['rebase', 'main', `mission/${slug}`]]);
+  const candidate = repo.git('rev-parse', 'HEAD').trim();
+  assert.equal(readIntegrationGateRun(root)?.carried?.length, 1);
+  assert.deepEqual((await view()).receipt, { id: tested.gateRunId, revision: tested.revision, observedAt: tested.finishedAt, passed: true });
+  const bin = path.join(root, '.git', 'alternate-bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const configuration = resolveConfiguration(process.env);
+  const alternate = { ...configuration, agents: { ...configuration.agents, searchPath: bin } };
+  assert.equal((await view(alternate)).receipt, null);
+  assert.equal(passingIntegrationReceiptApplies(readIntegrationGateRun(root, alternate), candidate, gates, 'equivalent'), false);
+
+  for (const disposition of ['passed', 'cancelled', 'failed'] as const) {
+    const [gate] = gates;
+    const retry = await start([gate]);
+    await retry?.complete([{ ...gate, exitCode: disposition === 'passed' ? 0 : 7 }], disposition);
+    const latest = readIntegrationGateRun(root);
+    assert.ok(latest?.gateRunId && latest.gateRunId !== tested.gateRunId);
+    assert.equal(passingIntegrationReceiptApplies(latest, candidate, gates, 'equivalent'), false);
+    assert.equal((await view()).receipt?.passed ?? null, disposition === 'failed' ? false : null);
+  }
+  fs.unlinkSync(path.join(root, '.git', 'integration-verification-proof.json'));
+  assert.equal((await view()).receipt, null);
+  assert.equal(readIntegrationGateRun(root), null);
 });

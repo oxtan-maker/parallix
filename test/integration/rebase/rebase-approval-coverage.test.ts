@@ -1,9 +1,5 @@
 import { integrationContext } from '../../fixtures/integration-context.js';
-// TASK-2555 reproduction: an approved mission whose branch is rebased onto a
-// main that already landed part of its change. `px rebase` must record, at the
-// moment the branch moves, that the approval no longer covers the branch; the
-// approval stays in history naming the superseding revision, and no review row
-// is deleted. Real Git and real SQLite, so this is an integration-ci test.
+// Real Git and SQLite contracts for approval coverage and supersession after rebase.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -20,8 +16,14 @@ import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import type { GitRunner } from '../../../src/application/ports/rebase-workflow.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
+import { ensureRebaseCompletionRecorder } from '../../../src/adapters/git/rebase-completion-recorder.js';
+import { writeJson } from '../../../src/adapters/storage/storage.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
+import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
+import { OperationalHistoryService } from '../../../src/application/services/operational-history-service.js';
+import { recordHumanReviewPass } from '../../../src/application/verification-policy/human-review-pass.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { missionApprovalCoverage } from '../../../src/application/approval-coverage.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
@@ -42,11 +44,12 @@ function git(root: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-function repository(name: string): { root: string; approved: string } {
+function repository(name: string, configuration?: object): { root: string; approved: string } {
   const root = path.join(tmp, name);
   fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v1\n');
   fs.writeFileSync(path.join(root, 'contract.txt'), 'contract v1\n');
+  if (configuration) { fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify(configuration)); }
   seedGit(root, [
     ['init', '-q', '-b', 'main'],
     ['config', 'user.email', 'test@example.invalid'],
@@ -56,14 +59,15 @@ function repository(name: string): { root: string; approved: string } {
   ]);
   fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v2\n');
   fs.writeFileSync(path.join(root, 'contract.txt'), 'contract v2\n');
-  // Lifecycle bookkeeping after approval never changes what was approved.
-  fs.mkdirSync(path.join(root, 'backlog'));
-  fs.writeFileSync(path.join(root, 'backlog', 'task.md'), 'status: ready-for-integration\n');
-  const approved = seedGit(root, [
-    ['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD'],
-    ['add', '.'], ['commit', '-qm', 'backlog transition'],
-  ]);
+  const approved = seedGit(root, [['commit', '-qam', 'mission change'], ['rev-parse', 'HEAD']]);
+  if (!configuration) { backlogTransition(root); }
   return { root, approved };
+}
+
+function backlogTransition(root: string): string {
+  fs.mkdirSync(path.join(root, 'backlog', 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'backlog', 'tasks', 'task.md'), 'status: ready-for-integration\n');
+  return seedGit(root, [['add', 'backlog'], ['commit', '-qm', 'backlog transition'], ['rev-parse', 'HEAD']]);
 }
 
 async function approvedMission(root: string, approved: string) {
@@ -102,7 +106,107 @@ async function rebase(root: string, store: SqliteMissionStore, gitFn?: GitRunner
   return code;
 }
 
-test('px rebase records that the approval no longer covers the branch, keeping it in history', async () => {
+test('a completed conflict rebase carries the judged approval when upstream absorbs a reviewed hunk (TASK-2875)', async t => {
+  const gate = { key: 'unit', command: 'true' };
+  const { root, approved } = repository('conflict-carry', { adapters: {
+    verification: { command: 'true', integrationCoverage: { command: 'true', checks: { unit: ['unit'] } } },
+    gates: { preIntegration: [gate] },
+  } });
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(`${root}.db`, { force: true });
+  });
+  const { database, store } = await approvedMission(root, approved);
+  try {
+    const loaded = await store.load(missionId(slug));
+    assert.equal(loaded.kind, 'found');
+    const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(database));
+    await recordHumanReviewPass(loaded.mission, approved, 'Reviewed by the operator', pass => history.recordHumanReviewPass(pass));
+    const run = await createIntegrationVerificationEvidencePort().start(root, [gate], { missionId: missionId(slug), operatorInvocation: false });
+    assert.equal(await run?.complete([{ ...gate, exitCode: 0 }], 'passed'), true);
+    const receipt = readIntegrationGateResult(root);
+    assert.equal(receipt?.status, 'passed');
+    assert.equal(receipt.revision, approved);
+    const transition = backlogTransition(root);
+
+    git(root, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v2\n');
+    fs.writeFileSync(path.join(root, 'contract.txt'), 'upstream contract\n');
+    git(root, 'commit', '-qam', 'upstream absorbs importer change and edits contract');
+    git(root, 'checkout', '-q', branch);
+    const paused = spawnSync('git', ['-C', root, 'rebase', 'main'], { encoding: 'utf8' });
+    assert.equal(paused.status, 1, paused.stderr);
+    assert.equal(git(root, 'diff', '--name-only', '--diff-filter=U'), 'contract.txt');
+    fs.writeFileSync(path.join(root, 'contract.txt'), 'upstream contract with mission change\n');
+    git(root, 'add', 'contract.txt');
+    assert.equal(await rebase(root, store), 0);
+    const candidate = git(root, 'rev-parse', 'HEAD');
+    const identity = createGitChangeIdentity(root);
+    const approvedPatch = identity.changeIdentity(approved, 'main');
+    const candidatePatch = identity.changeIdentity(candidate, 'main');
+    assert.ok(approvedPatch && candidatePatch);
+    assert.notEqual(approvedPatch, candidatePatch);
+    assert.deepEqual(readIntegrationGateRun(root), { ...receipt, current: false, carried: [{ from: transition, to: candidate }] });
+    const after = await store.load(missionId(slug));
+    assert.equal(after.kind, 'found');
+    assert.deepEqual(missionApprovalCoverage(after.mission.review, identity), { kind: 'covers', round: 1, approvedRevision: approved });
+  } finally {
+    await database.close();
+  }
+});
+
+test('completed rebase lineage rejects substantive gaps, a different checkout and missing records (TASK-2879)', t => {
+  const { root, approved } = repository('lineage-boundaries');
+  const other = path.join(tmp, 'other-checkout');
+  t.after(() => {
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const identity = createGitChangeIdentity(root);
+  const head = () => git(root, 'rev-parse', 'HEAD');
+  const covers = (from: string, to: string) => identity.completedRebaseCovers?.(from, to, branch);
+  const advanceBase = (name: string) => {
+    git(root, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(root, name), `${name}\n`);
+    git(root, 'add', name);
+    git(root, 'commit', '-qm', name);
+    git(root, 'checkout', '-q', branch);
+  };
+  ensureRebaseCompletionRecorder(root, { writeJson });
+  advanceBase('first-upstream');
+  git(root, 'rebase', 'main');
+  const first = head();
+  assert.equal(covers(approved, first), true);
+  fs.writeFileSync(path.join(root, 'importer.txt'), 'substantive edit outside rebase\n');
+  git(root, 'commit', '-qam', 'substantive gap');
+  const edited = head();
+  assert.equal(covers(approved, edited), false, 'edit after the first rebase');
+  advanceBase('second-upstream');
+  git(root, 'rebase', 'main');
+  const second = head();
+  assert.equal(covers(approved, second), false, 'substantive gap between otherwise completed rebases');
+  assert.equal(covers(first, second), false, 'substantive gap before the second rebase');
+  assert.equal(covers(edited, second), true);
+  assert.equal(identity.completedRebaseCovers?.(edited, second, branch, first), false, 'gap at superseding revision');
+
+  const rebaseDirectory = path.join(root, '.git', 'rebase-merge');
+  fs.mkdirSync(rebaseDirectory);
+  assert.equal(covers(edited, second), false, 'unfinished rebase');
+  fs.rmdirSync(rebaseDirectory);
+  git(root, 'checkout', '-qb', 'another-branch');
+  assert.equal(covers(edited, second), false, 'wrong attached branch');
+  git(root, 'worktree', 'add', '-q', other, branch);
+  assert.equal(createGitChangeIdentity(other).completedRebaseCovers?.(edited, second, branch), false, 'same branch in another worktree');
+  git(root, 'worktree', 'remove', other);
+  git(root, 'checkout', '-q', branch);
+  const records = path.join(root, '.git', 'parallix', 'rebase-completions.jsonl');
+  fs.writeFileSync(records, 'unreadable\n');
+  assert.equal(covers(edited, second), false);
+  fs.unlinkSync(records);
+  assert.equal(covers(edited, second), false);
+});
+
+test('px rebase records an unproven patch-changing move, keeping the approval in history', async () => {
   const { root, approved } = repository('stale');
   // A dependency landed half of the mission's change on main first.
   git(root, 'checkout', '-q', 'main');
@@ -181,7 +285,7 @@ test('a refused stand-down leaves the mission, its review rows and its Backlog s
     assert.equal(await rebase(root, store), 0);
     const before = await store.load(missionId(slug));
     const rowsBefore = await database.query('SELECT * FROM mission_review_rounds WHERE mission_id = ? ORDER BY position', [slug]);
-    const backlogBefore = fs.readFileSync(path.join(root, 'backlog', 'task.md'), 'utf8');
+    const backlogBefore = fs.readFileSync(path.join(root, 'backlog', 'tasks', 'task.md'), 'utf8');
     const refused = await new RevokeReviewDecisionUseCase(store, new MissionLifecycleService(store), null, createGitChangeIdentity(root)).execute({
       slug, round: 1, reason: 'stale version', operator: 'operator', occurredAt: '2026-09-22T02:00:00Z',
       expectedVersion: (before.kind === 'found' ? before.version : 0) + 5,
@@ -189,7 +293,7 @@ test('a refused stand-down leaves the mission, its review rows and its Backlog s
     assert.equal(refused.status, 'failed');
     assert.deepEqual(await store.load(missionId(slug)), before);
     assert.deepEqual(await database.query('SELECT * FROM mission_review_rounds WHERE mission_id = ? ORDER BY position', [slug]), rowsBefore);
-    assert.equal(fs.readFileSync(path.join(root, 'backlog', 'task.md'), 'utf8'), backlogBefore);
+    assert.equal(fs.readFileSync(path.join(root, 'backlog', 'tasks', 'task.md'), 'utf8'), backlogBefore);
     assert.equal(git(root, 'status', '--porcelain'), '');
   } finally {
     await database.close();
