@@ -73,9 +73,9 @@ function fixture(draftInput = false, wait?: { now(): number; timeoutMs: number }
     async launch(id) { launches.push(id); if (failLaunch) { throw new Error('spawn failed'); } },
     async alive() { return live; }, async effectsSettled() { return effectsSettled; }, async stop() { return stopped; },
   };
-  const publications: string[] = [];
+  const publications: Array<Parameters<typeof activity.publish>[0] & { sourceId: string }> = [];
   const publish = activity.publish;
-  activity.publish = async (event, source) => { publications.push(event.summary); await publish(event, source); };
+  activity.publish = async (event, sourceId) => { publications.push({ ...event, sourceId }); await publish(event, sourceId); };
   const openService = () => new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
     repositoryId('parallix'), preparation.select ?? (async () => 'codex'), async () => {}, preparation.draft ?? (draftInput ? async () => ({ title: 'Backlog source', labels: [], status: 'backlog' }) : undefined), undefined, wait, preparation.eligible ?? (async () => true), preparation.revision,
     preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })));
@@ -603,7 +603,7 @@ test('admission commits activation, lane event and preparing before execution (T
   assert.equal(admitted.status, 'accepted');
   assert.equal(f.missions.get('task-one')?.status, 'active');
   assert.deepEqual(f.events, ['refined:active']);
-  assert.deepEqual(f.publications, ['preparing workflow']);
+  assert.deepEqual(f.publications.map(event => event.summary), ['preparing workflow']);
   const queued = (await f.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.frames.at(-1)?.event;
   assert.deepEqual([queued?.state, queued?.actor, queued?.timeState, queued?.operationGeneration],
     ['running', 'parallix', 'waiting', 0], 'accepted intent is the explicit queue/admission boundary');
@@ -743,7 +743,7 @@ test('failed spawn retains accepted intent and recovery uses the same command id
   assert.deepEqual(f.events, ['refined:active']);
 });
 
-test('uncertain external execution keeps ownership until reconciliation confirms stop (TASK-2750)', async () => {
+test('uncertain external execution keeps ownership until reconciliation confirms stop (TASK-2750, TASK-2875)', async () => {
   const f = fixture(); await f.service.admit(request());
   let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
   const running = f.service.run('request-one', async () => { await gate; return completed({}); });
@@ -753,6 +753,10 @@ test('uncertain external execution keeps ownership until reconciliation confirms
     assert.equal(f.activity.snapshots()[0]?.pendingTermination?.workflowBoundary, 'ownership-uncertain');
     assert.equal((await f.service.operation('request-one'))?.phase, 'stopping');
     assert.equal((await f.service.admit({ ...request('replacement'), missionStatusAtRequest: 'active' })).status, 'failed');
+    f.processes.stopEffects = async () => false;
+    assert.match((await f.service.stop('task-one')).error!.message, /attributed execution termination is unconfirmed/);
+    assert.equal((await f.service.operation('request-one'))?.generation, 1);
+    f.processes.stopEffects = async () => true;
     assert.equal((await f.service.stop('task-one')).status, 'failed');
     assert.match((await f.service.current('task-one'))!.reason!, /Stop is pending.*(unconfirmed|not yet reconciled)/);
     f.setEffectsSettled(true); assert.equal((await f.service.stop('task-one')).status, 'completed');
@@ -952,13 +956,6 @@ test('prelaunch compensation restores the recorded assignee through the executio
   }
 });
 
-function recordPublications(f: ReturnType<typeof fixture>) {
-  const events: Array<Parameters<typeof f.activity.publish>[0] & { sourceId: string }> = [];
-  const publish = f.activity.publish;
-  f.activity.publish = async (event, sourceId) => { events.push({ ...event, sourceId }); await publish(event, sourceId); };
-  return events;
-}
-
 async function publishNestedReview(f: ReturnType<typeof fixture>) {
   const event = { missionId: missionId('task-one'), operationId: 'request-one', operationGeneration: 1,
     phase: 'review', state: 'running', summary: 'nested review', agent: null, processId: 100,
@@ -971,30 +968,33 @@ test('every retained workflow activity joins its operation, including admission,
   const { workflowObservationAuthorization } = await import('../../../src/domain/workflow-operation.js');
   let checkout: string | null = 'abc123';
   const f = fixture(false, undefined, { revision: () => checkout });
-  const published = recordPublications(f);
   await f.service.admit(request());
   const admitted = (await f.service.operation('request-one'))!;
-  assert.equal(workflowObservationAuthorization(admitted, { ...admitted, operationId: admitted.id, generation: 0 }, published[0]), 'authorized');
-  assert.equal(published[0]?.workflowBoundary, 'admission');
+  assert.equal(workflowObservationAuthorization(admitted, { ...admitted, operationId: admitted.id, generation: 0 }, f.publications[0]), 'authorized');
+  assert.equal(f.publications[0]?.workflowBoundary, 'admission');
   await f.service.run('request-one', async () => { checkout = null; return completed({}); });
   const finished = await f.service.operation('request-one');
-  const join = (event: typeof published[number]) => workflowObservationAuthorization(finished, {
+  const join = (event: typeof f.publications[number]) => workflowObservationAuthorization(finished, {
     repositoryId: finished!.repositoryId, missionId: finished!.missionId, operationId: finished!.id, generation: event.operationGeneration }, event);
-  const completion = published.at(-1)!;
+  const completion = f.publications.at(-1)!;
   assert.equal(completion.summary, 'workflow completed');
   assert.equal(completion.revision, 'abc123', 'a completion published after the checkout is gone keeps the last revision the workflow observed');
   assert.equal(join(completion), 'authorized');
-  assert.equal(join(published[0]!), 'authorized', 'the admission activity precedes the claim and stays joinable');
+  assert.equal(join(f.publications[0]!), 'authorized', 'the admission activity precedes the claim and stays joinable');
 
-  const g = fixture(); const stopped = recordPublications(g); await g.service.admit(request());
+  const g = fixture();
+  await g.service.admit(request());
   const release = Promise.withResolvers<void>();
   const run = g.service.run('request-one', async () => { await release.promise; return completed({}); });
-  await g.operations.transaction(async () => {});
-  assert.equal((await g.service.stop('task-one')).status, 'completed');
-  const stoppedOperation = await g.service.operation('request-one');
-  const stop = stopped.at(-1)!;
-  assert.equal(stop.summary, 'workflow stopped; mission retained');
-  assert.equal(workflowObservationAuthorization(stoppedOperation, { repositoryId: stoppedOperation!.repositoryId, missionId: stoppedOperation!.missionId,
-    operationId: stoppedOperation!.id, generation: stop.operationGeneration }, stop), 'authorized', 'the stop retains the fence it revoked');
-  release.resolve(); await run;
+  try {
+    await g.operations.transaction(async () => {});
+    assert.equal((await g.service.stop('task-one')).status, 'completed');
+    const stoppedOperation = await g.service.operation('request-one');
+    const stop = g.publications.at(-1)!;
+    assert.equal(stop.summary, 'workflow stopped; mission retained');
+    assert.equal(workflowObservationAuthorization(stoppedOperation, { repositoryId: stoppedOperation!.repositoryId, missionId: stoppedOperation!.missionId,
+      operationId: stoppedOperation!.id, generation: stop.operationGeneration }, stop), 'authorized', 'the stop retains the fence it revoked');
+  } finally {
+    release.resolve(); await run;
+  }
 });

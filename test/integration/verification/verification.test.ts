@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
 import { captureVerifiedTreeProof, NO_GATE_NOTICE, formatVerificationCommand, resolveVerificationAdapter, readPublishedTreeState, runVerificationGate, createVerificationProofIdentity, readReusableVerificationProof, writeReusableVerificationProof, } from '../../../src/adapters/verification/verification.js';
 function withTempDir(fn: (_arg0: string) => void) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-verification-'));
@@ -104,7 +105,7 @@ test('runVerificationGate executes the configured command via bash', () => {
     const calls: { command: string; args: string[]; options: ReviewPreparationGitOptions | undefined; }[] = [];
     const result = runVerificationGate('docs', {
       rootDir: root,
-      env: { PATH: '/bin', PARALLIX_WORKFLOW_OPERATION: 'parent', PARALLIX_WORKFLOW_GENERATION: '1' },
+      env: resolveConfiguration({ PATH: '/bin', PARALLIX_WORKFLOW_OPERATION: 'parent', PARALLIX_WORKFLOW_GENERATION: '1' }).forwardedEnvironment,
       runFn(command, args, options) {
         calls.push({ command, args, options });
         return { signal: null, stdout: '', stderr: '',  status: 0 };
@@ -115,7 +116,8 @@ test('runVerificationGate executes the configured command via bash', () => {
     assert.deepEqual(calls, [{
       command: 'bash',
       args: ['-c', 'npm test'],
-      options: { cwd: root, stdio: 'inherit', progressLabel: 'Repository verification (docs)', env: { PATH: '/bin' } },
+      options: { cwd: root, stdio: 'inherit', progressLabel: 'Repository verification (docs)',
+        env: { PATH: '/bin', PARALLIX_VERIFICATION_WORKFLOW: '1:parent' } },
     }]);
   });
 });

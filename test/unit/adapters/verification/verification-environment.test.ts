@@ -4,7 +4,7 @@ import test, { mock } from 'node:test';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import assert from 'node:assert/strict';
 import { verificationEnvironment } from '../../../../src/adapters/config/verification-environment.js';
-import { resolveConfiguration } from '../../../../src/composition/config.js';
+import { resolveConfiguration, workflowExecutionConfiguration } from '../../../../src/composition/config.js';
 import { inheritWorkflowAuthorization } from '../../../../src/composition/workflow-authorization.js';
 import { authorizedOperationId, configureMissionWriteAuthorization } from '../../../../src/application/ports/mission-write-authorization.js';
 
@@ -20,6 +20,7 @@ test.afterEach(() => mock.restoreAll());
 
 const inherited = { PATH: '/toolchain/bin', HOME: '/operator', NODE_OPTIONS: '--max-old-space-size=1024',
   PARALLIX_WORKFLOW_OPERATION: 'parent-workflow', PARALLIX_WORKFLOW_GENERATION: '3' };
+const configured = resolveConfiguration(inherited);
 
 test('retained repair verification isolates its write fence and preserves command and failure evidence (TASK-2750)', async () => {
   // Output capture belongs to runToExit, which returns when the check itself exits (TASK-2806).
@@ -28,7 +29,7 @@ test('retained repair verification isolates its write fence and preserves comman
     assert.deepEqual(args, ['-lc', 'npm test']);
     assert.equal(options.cwd, '/checkout');
     assert.equal(options.stdio, undefined);
-    assert.deepEqual(options.env, verificationEnvironment(inherited));
+    assert.deepEqual(options.env, verificationEnvironment(configured.forwardedEnvironment));
     return { status: 1, stdout: 'failed assertion', stderr: 'diagnostic' };
   });
   const port = retainedRepairPort('task-parent', '/checkout', {} as never, resolveConfiguration(inherited));
@@ -55,9 +56,10 @@ test('retained verification whose stream cannot be captured is a failed gate, no
 
 for (const phase of ['handoff', 'review', 'integration'] as const) {
   test(`configured ${phase} verification does not inherit a workflow write fence (TASK-2750)`, () => {
-    const env = buildGateEnv(phase, 'task-parent', '/checkout', inherited);
+    const env = buildGateEnv(phase, 'task-parent', '/checkout', configured.forwardedEnvironment);
     assert.equal(env.PARALLIX_WORKFLOW_OPERATION, undefined);
     assert.equal(env.PARALLIX_WORKFLOW_GENERATION, undefined);
+    assert.equal(env.PARALLIX_VERIFICATION_WORKFLOW, '3:parent-workflow');
     assert.equal(env.PATH, inherited.PATH);
     assert.equal(env.HOME, inherited.HOME);
     assert.equal(env.NODE_OPTIONS, inherited.NODE_OPTIONS);
@@ -65,13 +67,26 @@ for (const phase of ['handoff', 'review', 'integration'] as const) {
   });
 }
 
-test('verification children compose isolated services while workflow children retain fencing (TASK-2750)', () => {
+test('verification children preserve cleanup attribution while composing isolated services (TASK-2750, TASK-2875)', () => {
   try {
-    inheritWorkflowAuthorization(resolveConfiguration(verificationEnvironment(inherited)), null);
+    const environment = verificationEnvironment(resolveConfiguration({ ...inherited, PARALLIX_AGENT_LAUNCH: '1' }).forwardedEnvironment);
+    assert.deepEqual(environment, {
+      PATH: inherited.PATH, HOME: inherited.HOME, NODE_OPTIONS: inherited.NODE_OPTIONS, PARALLIX_VERIFICATION_WORKFLOW: '3:parent-workflow',
+    });
+    assert.deepEqual(verificationEnvironment(environment), environment);
+    inheritWorkflowAuthorization(resolveConfiguration(environment), null);
     assert.equal(authorizedOperationId(), null);
     assert.throws(() => inheritWorkflowAuthorization(resolveConfiguration(inherited), null), /unavailable/);
     assert.deepEqual(verificationEnvironment({ PATH: '/toolchain' }), { PATH: '/toolchain' });
   } finally { configureMissionWriteAuthorization(null); }
+});
+
+test('a claimed workflow supplies its producer tag without changing the inherited configuration (TASK-2875)', () => {
+  const owned = workflowExecutionConfiguration(configured, 'new-workflow', 4);
+  assert.equal(owned.runtime.workflowOperation, 'new-workflow');
+  assert.equal(owned.runtime.workflowGeneration, 4);
+  assert.equal(verificationEnvironment(owned.forwardedEnvironment).PARALLIX_VERIFICATION_WORKFLOW, '4:new-workflow');
+  assert.equal(configured.forwardedEnvironment.PARALLIX_VERIFICATION_WORKFLOW, '3:parent-workflow');
 });
 
 test('declared review preparation gates keep their command and checkout without parent ownership (TASK-2750)', async () => {
@@ -81,7 +96,7 @@ test('declared review preparation gates keep their command and checkout without 
   mock.method(git, 'runToExit', (bin: string, args: string[], options: GitOptions) => {
     calls.push([bin, args, options.cwd]);
     assert.equal(options.stdio, undefined);
-    assert.deepEqual(options.env, verificationEnvironment(inherited));
+    assert.deepEqual(options.env, verificationEnvironment(configuration.forwardedEnvironment));
     return { status: 0, stdout: '', stderr: '' };
   });
   // Application process port is backed by the injected runToExit double above.
@@ -94,7 +109,7 @@ test('declared review preparation gates keep their command and checkout without 
 test('repository verification preserves command, toolchain and output mode (TASK-2750)', () => {
   mock.method(product, 'loadAdapterConfig', () => ({ verification: { command: 'verify {{area}}', defaultArea: 'all' } }));
   let calls = 0;
-  const result = runVerificationGate('integration', { rootDir: '/checkout', env: inherited, stdio: 'pipe',
+  const result = runVerificationGate('integration', { rootDir: '/checkout', env: configured.forwardedEnvironment, stdio: 'pipe',
     runFn: (bin, args, options) => {
       calls++;
       assert.equal(bin, 'bash');
@@ -102,7 +117,7 @@ test('repository verification preserves command, toolchain and output mode (TASK
       assert.ok(options);
       assert.equal(options.cwd, '/checkout');
       assert.equal(options.stdio, 'pipe');
-      assert.deepEqual(options.env, verificationEnvironment(inherited));
+      assert.deepEqual(options.env, verificationEnvironment(configured.forwardedEnvironment));
       return { status: 7, stdout: '', stderr: 'gate failed' };
     },
   });
@@ -122,11 +137,12 @@ test('a repository gate whose output exceeds the capture limit fails closed inst
 });
 
 test('integration environment retains changed areas and dry-run policy without writer authority (TASK-2750)', () => {
-  const env: NodeJS.ProcessEnv = buildIntegrationGateEnv('task-parent', { processEnv: inherited, baseWorktree: '/checkout', baseBranch: 'main', dryRun: true,
+  const env: NodeJS.ProcessEnv = buildIntegrationGateEnv('task-parent', { processEnv: configured.forwardedEnvironment, baseWorktree: '/checkout', baseBranch: 'main', dryRun: true,
     gitRunner: () => ({ status: 0, stdout: 'test/unit/service.test.ts\n', stderr: '' }),
   });
   assert.equal(env.PARALLIX_WORKFLOW_OPERATION, undefined);
   assert.equal(env.PARALLIX_WORKFLOW_GENERATION, undefined);
+  assert.equal(env.PARALLIX_VERIFICATION_WORKFLOW, '3:parent-workflow');
   assert.equal(env.INTEGRATE_DRY_RUN, 'true');
   assert.equal(env.PARALLIX_EXECUTION_ROOT, '/checkout');
   assert.equal(env.INTEGRATE_CHANGED_AREAS, 'workflow');

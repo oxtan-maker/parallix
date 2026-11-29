@@ -1,7 +1,26 @@
 import path from 'node:path';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
+import { VERIFICATION_WORKFLOW_ENV, verificationWorkflowTag } from '../adapters/config/verification-environment.js';
 
 type Source = Readonly<Record<string, string | undefined>>;
+
+/** Verification inherits cleanup attribution even after its write fence is stripped. */
+function tagWorkflowEnvironment(source: Source, operation: string | undefined, generation: string | undefined): Source {
+  return operation && generation ? { ...source, [VERIFICATION_WORKFLOW_ENV]: verificationWorkflowTag(operation, generation) } : source;
+}
+
+export function workflowExecutionConfiguration(configuration: ParallixConfiguration, operation: string, generation: number): ParallixConfiguration {
+  const generationValue = String(generation);
+  return {
+    ...configuration,
+    runtime: { ...configuration.runtime, workflowOperation: operation, workflowGeneration: generation },
+    forwardedEnvironment: tagWorkflowEnvironment({
+      ...configuration.forwardedEnvironment,
+      PARALLIX_WORKFLOW_OPERATION: operation,
+      PARALLIX_WORKFLOW_GENERATION: generationValue,
+    }, operation, generationValue),
+  };
+}
 
 /** Finite non-negative number, or null when unset, empty or invalid. */
 function milliseconds(value: string | undefined): number | null {
@@ -29,6 +48,8 @@ function optOut(value: string | undefined): boolean {
  */
 export function resolveConfiguration(source: Source): ParallixConfiguration {
   const e = (name: string): string | undefined => source[name];
+  const workflowOperation = e('PARALLIX_WORKFLOW_OPERATION');
+  const workflowGeneration = e('PARALLIX_WORKFLOW_GENERATION');
   return Object.freeze({
     forgejo: Object.freeze({
       url: e('FORGEJO_URL'), repo: e('FORGEJO_REPO'), user: e('FORGEJO_USER'),
@@ -82,7 +103,7 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
     }),
     runtime: Object.freeze({
       gitAdmissionMarkers: gitAdmissionMarkers(e('PARALLIX_GIT_ADMISSION')),
-      workflowOperation: e('PARALLIX_WORKFLOW_OPERATION'), workflowGeneration: positiveInteger(e('PARALLIX_WORKFLOW_GENERATION')),
+      workflowOperation, workflowGeneration: positiveInteger(workflowGeneration),
       agentLaunch: e('PARALLIX_AGENT_LAUNCH') === '1',
       resourceBoundary: e('PARALLIX_RESOURCE_BOUNDARY'),
       gitIdentity: resolveGitIdentity(source),
@@ -102,7 +123,7 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
       agentUsers: e('WORKFLOW_SETUP_AGENT_USERS'), ownerPassword: e('WORKFLOW_SETUP_OWNER_PASSWORD'),
       agentPassword: e('WORKFLOW_SETUP_AGENT_PASSWORD'), reviewRemote: e('WORKFLOW_SETUP_REVIEW_REMOTE'),
     }),
-    forwardedEnvironment: source,
+    forwardedEnvironment: tagWorkflowEnvironment(source, workflowOperation, workflowGeneration),
   });
 }
 

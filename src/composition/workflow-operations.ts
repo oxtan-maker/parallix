@@ -1,7 +1,7 @@
 import { retainedRecoveryOutcome, workflowFailureEvidence } from './workflow-failure-evidence.js';
 import { listRecoveryEvidence } from '../application/recovery-evidence.js';
 import { REBOUND_OUTCOME_EVENT, type ReboundOutcomeRecord } from '../application/rebound-telemetry.js';
-import { requireWorkflowOwner } from '../domain/workflow-operation.js';
+import { requireWorkflowOwner, type WorkflowOperation } from '../domain/workflow-operation.js';
 import { resolveDatabasePath } from '../adapters/sqlite/database-path-resolver.js';
 import { ACTIVE_WORKFLOW_OBSERVATION_MS, type workflowCliObserver } from './workflow-cli.js';
 import type { createMissionTerminalCapability } from './mission-terminal-capability.js';
@@ -31,6 +31,7 @@ import { createMissionStore } from './mission-persistence.js';
 import { startWorkflowRecovery } from './workflow-recovery.js';
 import { git } from '../adapters/git/git.js';
 import { createReviewLivenessReader } from './review-liveness.js';
+import { workflowExecutionConfiguration } from './config.js';
 
 /** Admission owns a dedicated connection, never the HTTP graph's shared handle. */
 export async function composeWorkflowOperations(root: string, configuration: ParallixConfiguration, dispatcher: BoardCommandDispatcher,
@@ -51,16 +52,20 @@ export async function composeWorkflowOperations(root: string, configuration: Par
   // reconcile. An empty intent store must not initialize provider rendering.
   const terminalFactory = observe === false ? undefined : (await import('./mission-terminal-capability.js')).createMissionTerminalCapability;
   const observedTerminal = () => terminal ??= terminalFactory!(root, configuration);
+  const retainedAgents = async (operation: WorkflowOperation) => {
+    const history = (await loadTerminal()).history(operation.missionId);
+    if (!history.ok) { return null; }
+    return history.runs.filter(({ record }) => record.operationId === operation.id && record.captureKind === 'agent'
+      // Legacy captures carry the operation ID without its producer generation.
+      && (record.operationGeneration ?? operation.generation) === operation.generation);
+  };
   const processes: WorkflowProcessAdapter = new WorkflowProcessAdapter(cli, root, configuration, async operation => {
-    const history = (await loadTerminal()).history(operation.missionId);
-    if (!history.ok) { return false; }
-    return history.runs.filter(run => run.record.operationId === operation.id && run.record.captureKind === 'agent')
-      .every(run => run.execution === 'stopped' && !run.executionProbeUnavailable);
+    const agents = await retainedAgents(operation);
+    return agents !== null && agents.every(run => run.execution === 'stopped' && !run.executionProbeUnavailable);
   }, async operation => {
-    const history = (await loadTerminal()).history(operation.missionId);
-    if (!history.ok) { return false; }
-    const settled = await Promise.all(history.runs.filter(run => run.record.operationId === operation.id
-      && run.record.captureKind === 'agent' && (run.execution !== 'stopped' || run.executionProbeUnavailable)).map(async run => {
+    const agents = await retainedAgents(operation);
+    if (!agents) { return false; }
+    const settled = await Promise.all(agents.filter(run => run.execution !== 'stopped' || run.executionProbeUnavailable).map(async run => {
       const execution = run.record.execution;
       return Boolean(execution?.processIdentity && await processes.stop({ pid: execution.pid, identity: execution.processIdentity }));
     }));
@@ -188,10 +193,7 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
   createGraph: typeof createProductionApplicationServices) {
   const current = await service.operation(id);
   if (!current) { throw new Error('Workflow ownership missing'); }
-  configuration = { ...configuration,
-    runtime: { ...configuration.runtime, workflowOperation: id, workflowGeneration: current.generation },
-    forwardedEnvironment: { ...configuration.forwardedEnvironment, PARALLIX_WORKFLOW_OPERATION: id, PARALLIX_WORKFLOW_GENERATION: String(current.generation) },
-  };
+  configuration = workflowExecutionConfiguration(configuration, id, current.generation);
   // Bind progress when composing the application service: the controller's
   // service delegate owns these events, rather than its fallback renderer.
   const { renderActiveProgress } = await import('../adapters/cli/commands/active.js');

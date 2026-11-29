@@ -26,12 +26,13 @@ A CLI interrupt does not stop an independently started web workflow or another
 Mission. Use `px stop <slug>` to explicitly settle that Mission's workflow.
 The stop result names the Mission and reports confirmed shutdown or a pending
 stop; a successful signal delivery alone does not confirm shutdown.
-Cleanup escalates to forced termination when needed, with two confirmation
-stages of up to two seconds of polling per owned process tree, plus process
-inspection time. Attributed detached executions are also settled. If termination
-cannot be confirmed, Parallix reports a pending stop and refuses replacement;
-inspect the retained history and retry `px stop` after resolving the surviving
-execution.
+Stop also settles attributed detached executions. On Linux, that includes test
+workers from the stopped generation that outlive their launcher and run outside
+the workflow's original process groups. Cleanup escalates to forced termination
+when needed and checks again for surviving processes. Each confirmation stage
+polls for up to two seconds, plus process inspection time. If termination cannot
+be confirmed, Parallix reports a pending stop and refuses replacement. Inspect
+the retained history and retry `px stop` after the surviving execution exits.
 
 Review has a detached owner. Once admitted, closing the foreground `px review`
 client, Ctrl+C or SIGTERM ends observation while the owner and reviewer continue

@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { recordApproval, parseReviewFindings, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
 import { postWorkflowReview } from '../../../src/adapters/review/review-artifacts.js';
-import { submitReviewRound } from '../../../src/adapters/review/review-commands.js';
+import { installModuleMocks, mockModule } from '../../lib/module-mock.js';
 import { hasNegativeResult } from '../../../src/domain/reviewer-policy.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId } from '../../../src/domain/mission.js';
@@ -28,6 +28,14 @@ import {
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+
+const gateRunner = mockModule<typeof import('../../../src/adapters/config/gate-command-runner.js')>(
+  '../../../src/adapters/config/gate-command-runner.js', import.meta.url);
+mockModule('../../../src/adapters/config/repository-gates.js', import.meta.url);
+const reviewSubmit = mockModule<typeof import('../../../src/adapters/review/review-submit-round.js')>(
+  '../../../src/adapters/review/review-submit-round.js', import.meta.url);
+await installModuleMocks();
+const { submitReviewRound } = reviewSubmit;
 
 // Regression provenance: TASK-2398.
 // TASK-2398 — approve on a fixing round.
@@ -411,6 +419,34 @@ describe("SC3: review-commands.ts submitReviewRound approve path", () => {
     assert.equal(store.mission().review?.rounds[0].decision, null);
     assert.equal(store.mission().status, 'review');
     assert.deepEqual(store.events, []);
+  });
+
+  it('review approval gates launch with workflow cleanup attribution and isolated write authority (TASK-2875)', async t => {
+    const worktree = registeredMkdtemp('review-approval-gate-');
+    t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
+      adapters: { gates: { preReview: [{ key: 'approval-check', command: 'npm test' }] } },
+    }));
+    const configuration = resolveConfiguration({
+      PATH: '/toolchain', PARALLIX_WORKFLOW_OPERATION: 'integration-workflow',
+      PARALLIX_WORKFLOW_GENERATION: '3', PARALLIX_AGENT_LAUNCH: '1',
+    });
+    const launch = t.mock.method(gateRunner, 'runGateCommand', async () => ({ status: 0, stdout: '', stderr: '', signal: null }));
+    const { store, lifecycle } = await awaitingReview();
+    await submitReviewRound('task-2398', 'approve', 'LGTM', {
+      configuration, executionContext: missionExecutionContext({ missionId: 'task-2398', missionWorktree: worktree }),
+      missionStore: store, lifecycleService: lifecycle, revision: 'rev-1', readReviewStateFn: reviewingState,
+      isReviewProviderEnabledFn: () => false, recordHumanPass: async () => {}, log: () => {}, error: assert.fail,
+    });
+    assert.equal(launch.mock.callCount(), 1);
+    const [command, , options] = launch.mock.calls[0].arguments;
+    assert.equal(command, 'npm test');
+    assert.ok(options);
+    assert.equal(options.cwd, worktree);
+    assert.equal(options.env.PARALLIX_VERIFICATION_WORKFLOW, '3:integration-workflow');
+    assert.equal(options.env.PARALLIX_WORKFLOW_OPERATION, undefined);
+    assert.equal(options.env.PARALLIX_WORKFLOW_GENERATION, undefined);
+    assert.equal(options.env.PARALLIX_AGENT_LAUNCH, undefined);
   });
 
   it('provider=none: an illegal approve fails loudly with exit(1) and "could not be recorded"', async () => {

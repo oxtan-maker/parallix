@@ -1,8 +1,8 @@
 ---
 id: TASK-2875
 title: Stop orphaned test workers when cancelling a workflow
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-11-25 16:34'
 labels:
   - bug

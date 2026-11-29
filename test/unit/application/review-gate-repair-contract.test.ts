@@ -12,6 +12,7 @@ import { makePorts, makeRecorder } from "../../helpers/review-preparation-ports.
 import test, { describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { runPreReviewGate, gateFailureReason } from '../../../src/adapters/review/review-gate-handling.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
 import { preReviewRebaseFacts } from '../../../src/adapters/review/review-loop.js';
 import { runReviewLoop } from '../../../src/application/review-loop/review-loop.js';
 import { resumeRetainedRepair } from '../../../src/application/review-loop/retained-repair.js';
@@ -173,6 +174,33 @@ describe("pre review gate", { concurrency: false }, () => {
       assert.equal(result.area, 'docs');
       assert.equal(result.exitCode, 0);
       assert.ok(result.command.includes('echo ok'));
+    });
+  });
+
+  test('pre-review gate without admission carries cleanup attribution without write authority (TASK-2875)', async () => {
+    await withTempDir(async root => {
+      fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+        adapters: { verification: { command: 'echo ok', defaultArea: 'docs' } },
+      }));
+      const configuration = resolveConfiguration({
+        PATH: '/toolchain', PARALLIX_WORKFLOW_OPERATION: 'review-operation',
+        PARALLIX_WORKFLOW_GENERATION: '3', PARALLIX_AGENT_LAUNCH: '1',
+      });
+      const result = await runPreReviewGate('task-1385', root, {
+        configuration,
+        resolveEffectiveAreaFn: () => 'docs',
+        runFn: (command, args, options) => {
+          assert.equal(command, 'bash');
+          assert.deepEqual(args, ['-lc', 'echo ok']);
+          assert.deepEqual(options?.env, {
+            PATH: '/toolchain', PARALLIX_VERIFICATION_WORKFLOW: '3:review-operation',
+            PARALLIX_WORKFLOW_OPERATION: undefined, PARALLIX_WORKFLOW_GENERATION: undefined, PARALLIX_AGENT_LAUNCH: undefined,
+          });
+          return { signal: null, status: 0, stdout: 'ok\n', stderr: '' };
+        },
+        log: () => {},
+      });
+      assert.equal(result.stdout, 'ok\n');
     });
   });
 

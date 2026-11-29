@@ -300,6 +300,7 @@ test('owned execution scopes writes and provider progress to its claimed generat
   const graph: typeof import('../../../src/composition/application-services.js').createProductionApplicationServices = async (_root, _progress, options) => {
     assert.equal(options?.configuration?.runtime.workflowGeneration, 2);
     assert.equal(options?.configuration?.forwardedEnvironment.PARALLIX_WORKFLOW_OPERATION, 'operation');
+    assert.equal(options?.configuration?.forwardedEnvironment.PARALLIX_VERIFICATION_WORKFLOW, '2:operation');
     return { operatorState: { close: async () => { events.push('graph closed'); } }, presentationCapabilities: { commandController: { dispatch: async () => {
       await authorizeMissionWrite('task-test');
       await authorizeMissionWrite('task-test', async () => operation);

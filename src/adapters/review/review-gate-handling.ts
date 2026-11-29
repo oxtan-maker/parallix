@@ -1,6 +1,7 @@
 import { failureReasonFromCause } from '../../domain/failure-reason.js';
 import { gateFailureReasonFromProcess } from '../../domain/failure-classification.js';
 import { usesAdmittedVerification } from '../config/product-config.js';
+import { verificationEnvironment } from '../config/verification-environment.js';
 import { runConfiguredVerification } from '../verification/configured-verification.js';
 /**
  * Pre-review Gate Handling (ADR 0048 Control C1)
@@ -116,7 +117,8 @@ async function executePreReviewGate(
   configuration: ParallixConfiguration | undefined,
   runFn: CommandRunner,
 ) {
-  return usesAdmittedVerification(worktree) ? await runConfiguredVerification(area, worktree, configuration) : runGateCaptured(area, worktree, command, runFn);
+  return usesAdmittedVerification(worktree) ? await runConfiguredVerification(area, worktree, configuration)
+    : runGateCaptured(area, worktree, command, runFn, configuration);
 }
 
 /**
@@ -124,11 +126,12 @@ async function executePreReviewGate(
  * retained stream is incomplete. Report it as a failed gate carrying the reason rather than
  * letting a truncated stream reach the `status === 0` pass branch.
  */
-async function runGateCaptured(area: string, worktree: string, command: string, runFn: CommandRunner) {
+async function runGateCaptured(area: string, worktree: string, command: string, runFn: CommandRunner, configuration?: ParallixConfiguration) {
   try {
     return await runFn('bash', ['-lc', command], {
       progressLabel: `Pre-review verification (${area})`,
       cwd: worktree,
+      env: verificationEnvironment(configuration?.forwardedEnvironment ?? { ...process.env }, { overridesProcessEnv: true }),
       maxBuffer: 10 * 1024 * 1024, // 10MB buffer
     });
   } catch (error) {

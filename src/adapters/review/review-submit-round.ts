@@ -64,10 +64,12 @@ type SubmitReviewOptions = {
 };
 
 /** Repository-configured pre-review gates block an approve (TASK-2457). Returns true when the outcome must stop. */
-async function runPreReviewApproveGates(slug: string, worktree: string, log: (_msg: string) => void, error: (_msg: string) => void): Promise<boolean> {
+async function runPreReviewApproveGates(slug: string, worktree: string, configuration: ParallixConfiguration | undefined,
+  log: (_msg: string) => void, error: (_msg: string) => void): Promise<boolean> {
   const preReviewResult = await runPhaseGates('review', {
     slug,
     checkoutPath: worktree,
+    configuration,
     log: (/** @type {string} */ msg: string) => log(msg),
     error: (/** @type {string} */ msg: string) => error(msg),
   });
@@ -201,7 +203,7 @@ export async function submitReviewRound(
   // Repository-configured pre-review gates (TASK-2457). A gate that exits
   // non-zero blocks the approval. Runs from the review checkout
   // with the mission slug, checkout path, and exact phase in its environment.
-  if (outcome === 'approve' && await runPreReviewApproveGates(slug, worktree, log, error)) {
+  if (outcome === 'approve' && await runPreReviewApproveGates(slug, worktree, options.configuration, log, error)) {
     exit(1);
     return;
   }
