@@ -261,6 +261,7 @@ export interface IntegrationGateRunRecord {
   /** Completed rebases that carried the run to the checked-out HEAD; null when none. */
   readonly carried: import('../../domain/integration-validation-policy.js').CompletedRebaseLineage | null;
   readonly gates: readonly { readonly key: string; readonly command: string }[];
+  readonly configured?: readonly { readonly key: string; readonly command: string }[];
   readonly outcomes: readonly { readonly key: string; readonly command: string; readonly exitCode: number | null;
     readonly result?: 'passed' | 'failed' | 'blocked' | 'cancelled' }[];
 }

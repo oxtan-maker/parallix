@@ -65,14 +65,25 @@ export interface CompletedRebaseStep {
  */
 export type CompletedRebaseLineage = readonly CompletedRebaseStep[];
 
+type IntegrationGateCommand = { readonly key: string; readonly command: string };
+
+/** Gate keys name checks, and their commands identify what actually ran. */
+export function sameIntegrationGatePlan(recorded: readonly IntegrationGateCommand[],
+  configured: readonly IntegrationGateCommand[]): boolean {
+  return recorded.length === configured.length && configured.every(gate =>
+    recorded.filter(prior => prior.key === gate.key && prior.command === gate.command).length === 1);
+}
+
 export interface PassingIntegrationGateReceipt {
   readonly gateRunId: string | null;
   readonly revision: string;
   readonly status: 'running' | 'passed' | 'failed' | 'cancelled';
   readonly current: boolean;
   readonly carried: CompletedRebaseLineage | null;
-  readonly gates: readonly { readonly key: string; readonly command: string }[];
-  readonly outcomes: readonly { readonly key: string; readonly command: string; readonly exitCode: number | null }[];
+  readonly gates: readonly IntegrationGateCommand[];
+  /** The plan in effect when the run began. Older records only have the executed gates. */
+  readonly configured?: readonly IntegrationGateCommand[];
+  readonly outcomes: readonly (IntegrationGateCommand & { readonly exitCode: number | null })[];
 }
 
 /**
@@ -85,15 +96,16 @@ export interface PassingIntegrationGateReceipt {
 export function passingIntegrationReceiptApplies(
   receipt: PassingIntegrationGateReceipt | null | undefined,
   finalizedCommit: string | null | undefined,
-  configured: readonly { readonly key: string; readonly command: string }[],
+  configured: readonly IntegrationGateCommand[],
   mode: 'exact' | 'equivalent',
 ): receipt is PassingIntegrationGateReceipt {
   if (!receipt || receipt.status !== 'passed' || !receipt.gateRunId || !finalizedCommit || configured.length === 0) { return false; }
   const revisionCovered = mode === 'exact'
     ? receipt.current && receipt.revision === finalizedCommit
     : receipt.current || Boolean(receipt.carried?.length);
-  if (!revisionCovered || receipt.gates.length !== configured.length || receipt.outcomes.length !== configured.length) { return false; }
+  if (!revisionCovered || !sameIntegrationGatePlan(receipt.gates, configured)
+    || (receipt.configured && !sameIntegrationGatePlan(receipt.configured, configured))
+    || receipt.outcomes.length !== configured.length) { return false; }
   return configured.every(gate =>
-    receipt.gates.filter(ran => ran.key === gate.key && ran.command === gate.command).length === 1
-    && receipt.outcomes.filter(outcome => outcome.key === gate.key && outcome.command === gate.command && outcome.exitCode === 0).length === 1);
+    receipt.outcomes.filter(outcome => outcome.key === gate.key && outcome.command === gate.command && outcome.exitCode === 0).length === 1);
 }

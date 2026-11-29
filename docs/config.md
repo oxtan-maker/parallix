@@ -244,7 +244,8 @@ the validated and covered revisions when reusing it.
 Integration-backed reuse requires the same checkout, branch, resolved command
 and runtime/npm toolchain. Configuration and tracked substantive inputs must
 also match, unless completed rebases, recorded the same way as for
-active/review verification, carried the evidence to the current SHA. Otherwise
+active/review verification, carried the evidence to the current SHA. Reuse
+still requires the same gate plan and coverage mapping. Otherwise
 a different SHA requires a successful Git diff containing only `backlog/tasks/`
 or `backlog/completed/` bookkeeping paths. A genuine release hook commit is
 also verification-neutral when its bookkeeping trailer is present and its only
@@ -256,12 +257,13 @@ Local integration validation follows the same completed-rebase rule. Wherever
 Parallix reuses a successful local integration result on its validated revision,
 such as current gate evidence at landing,
 integration-backed verification and the board, it
-also reuses it after a completed rebase, whatever the rebase brought in:
-upstream source, tests, dependencies or configuration, conflicts resolved in
-Parallix or a terminal, and chains of rebases. Reuse reports the original
-validated revision and time. Only gates that passed are carried: a gate added upstream,
-a later failure, an unfinished rebase or an implementation commit outside a
-completed rebase still runs normally. Formal origin publication and CI verify
+also reuses it after a completed rebase with the same configured gate keys
+and commands, even when the rebase brings upstream source, tests, dependencies
+or other configuration changes. This covers conflicts resolved in Parallix
+or a terminal and chains of rebases. Reuse reports the original validated
+revision and time. A changed gate plan, a later failure, an unfinished rebase
+or an implementation commit outside a completed rebase requires fresh proof.
+Formal origin publication and CI verify
 the actual rebased candidate independently, so rebase-introduced problems are
 caught there. Missing, malformed, failed or incomplete evidence, dirty inputs
 or Git lookup failures cause normal verification. Starting another integration
@@ -269,8 +271,9 @@ run clears earlier integration-backed evidence, so failed or partial retries
 cannot reuse it. When the policy tests action has already completed the entire
 configured gate plan successfully, landing consumes that original run receipt
 under these same equivalence rules instead of starting the plan again. The
-receipt keeps its original run and verdict identity. Missing, partial, stale,
-failed, cancelled or superseded receipts run the configured gates normally.
+receipt keeps its original run and verdict identity. If the receipt is missing,
+partial, stale, failed, cancelled or superseded, return to `px review` to
+record a passing run for the current candidate and plan.
 Downstream origin CI still validates the exact landed candidate and is the
 residual safeguard for changes introduced by an accepted completed rebase.
 Review approval, required integration gates and exact publication proof checks

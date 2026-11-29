@@ -223,7 +223,6 @@ async function promoteApprovedReview(context: LoopContext): Promise<boolean> {
   return false;
 }
 
-/** True when the durable Review holds a round newer than the one this loop is running. */
 async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutcome, revision: string): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
   switch (outcome.kind) {
@@ -236,18 +235,22 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
       if (outcome.verdict === 'failed') { return await durableRoundMoved(context) ? 'repaired' : 'ran'; }
       await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_CANCELLED`);
       return 'stop';
-    case 'human-handoff':
-      if (outcome.reason === 'stale-approval') {
-        const recovered = await context.recoverApprovalAfterPreparation?.();
-        if (recovered === 'recovered') { return 'repaired'; }
-        if (recovered === 'stop') { return 'stop'; }
-      }
-      ports.output.error(outcome.detail);
-      if (outcome.reason === 'stale-approval' || outcome.reason === 'unknown-approval-coverage') { context.exit(1); return 'stop'; }
-      // Another actor owns the action: refuse without escalating a mission nobody abandoned.
-      if (outcome.reason !== 'concurrent-entry') {
-        await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_${outcome.reason.toUpperCase().replaceAll('-', '_')}`);
-      }
-      return 'stop';
+    case 'human-handoff': return await settleTestsHandoff(context, outcome);
   }
+}
+
+async function settleTestsHandoff(context: LoopContext,
+  { reason, detail }: Extract<PolicyTestsOutcome, { kind: 'human-handoff' }>): Promise<'repaired' | 'stop'> {
+  if (reason === 'stale-approval') {
+    const recovered = await context.recoverApprovalAfterPreparation?.();
+    if (recovered === 'recovered') { return 'repaired'; }
+    if (recovered === 'stop') { return 'stop'; }
+  }
+  context.ports.output.error(detail);
+  if (reason === 'stale-approval' || reason === 'unknown-approval-coverage') { context.exit(1); return 'stop'; }
+  // Another actor owns the action: refuse without escalating a mission nobody abandoned.
+  if (reason !== 'concurrent-entry') {
+    await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_${reason.toUpperCase().replaceAll('-', '_')}`);
+  }
+  return 'stop';
 }

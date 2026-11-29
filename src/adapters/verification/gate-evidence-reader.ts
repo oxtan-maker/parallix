@@ -16,6 +16,7 @@ import type {
 import { listRecoveryEvidence } from '../../application/recovery-evidence.js';
 import type { RecoveryFileSystem } from '../../application/recovery-evidence-types.js';
 import type { MissionId } from '../../domain/mission.js';
+import { sameIntegrationGatePlan } from '../../domain/integration-validation-policy.js';
 import { loadPhaseGates } from '../config/repository-gates.js';
 import { recoveryEvidenceFileSystem } from '../filesystem/recovery-evidence-fs.js';
 import { git, type GitReader } from '../git/git.js';
@@ -46,12 +47,15 @@ function readCheckout(worktree: string, gitRunner: GitReader = git): Extract<Gat
   return { kind: 'present', revision: currency.commit, clean: currency.clean };
 }
 
-/** A recorded gate outcome covers the checkout on its revision and command, or
- * by key once completed rebases carried the run to the clean checkout. */
+/** Match the command that ran on the checkout or on a carried revision. */
 function coversCheckout(run: IntegrationGateRun, gate: { key: string; command: string }, checkout: Extract<GateCheckout, { kind: 'present' }>): boolean {
-  if (!checkout.clean) { return false; }
-  if (run.carried) { return run.gates.some(candidate => candidate.key === gate.key); }
-  return run.current && run.gates.find(candidate => candidate.key === gate.key)?.command === gate.command;
+  return checkout.clean && (run.current || Boolean(run.carried?.length))
+    && run.gates.some(candidate => candidate.key === gate.key && candidate.command === gate.command);
+}
+
+function applyPlanCurrency(run: IntegrationGateRun | null, configured: IntegrationGateRun['configured']): IntegrationGateRun | null {
+  if (!run || sameIntegrationGatePlan(run.configured, configured)) { return run; }
+  return { ...run, current: false, carried: null };
 }
 
 function newerResult<T extends GateResultEvidence>(prior: T | null, candidate: T): T {
@@ -176,11 +180,12 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
     const configured = this.integrationPlan(worktree);
     if (configured.length === 0) { return { checkout, configured: [], gates: [], running: null }; }
     if (!this._options.integrationValidation) { throw new Error('Integration validation history is unavailable'); }
-    const run = readIntegrationGateRun(worktree, this._options.configuration, this._snapshot);
+    const observed = readIntegrationGateRun(worktree, this._options.configuration, this._snapshot);
+    const run = applyPlanCurrency(observed, configured);
     const recordedMarker = await this._options.integrationValidation(scope.missionId);
     // A retry supersedes earlier marker coverage, including cancelled and
     // partially executed runs on the same inputs.
-    const marker = (run?.current || run?.carried) && recordedMarker && Date.parse(run.startedAt) >= Date.parse(recordedMarker.createdAt)
+    const marker = (observed?.current || observed?.carried) && recordedMarker && Date.parse(observed.startedAt) >= Date.parse(recordedMarker.createdAt)
       ? null : recordedMarker;
     const markerCarried = Boolean(marker && checkout.clean && marker.sha !== checkout.revision
       && completedRebaseLineageForCheckout(worktree, marker.sha, checkout.revision, this._snapshot?.git ?? this._options.gitRunner));

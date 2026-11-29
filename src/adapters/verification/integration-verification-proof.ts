@@ -11,7 +11,7 @@ import type { MissionId } from '../../domain/mission.js';
 import { loadAdapterConfig } from '../config/product-config.js';
 import { git } from '../git/git.js';
 import { completedRebaseLineage, ensureRebaseCompletionRecorder } from '../git/rebase-completion-recorder.js';
-import type { CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
+import { sameIntegrationGatePlan, type CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
 import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
 import { createActiveVerificationIdentity } from './active-verification-identity.js';
@@ -102,8 +102,7 @@ function runIdentity(root: string, gates: readonly Gate[], configuration?: Paral
 
 function reusablePlan(coverage: Coverage | null, configured: readonly Gate[] | null, gates: readonly Gate[]): boolean {
   return coverage !== null && configured !== null && covers(coverage, configured)
-    && gates.length === configured.length
-    && gates.every(gate => configured.some(expected => expected.key === gate.key && expected.command === gate.command));
+    && sameIntegrationGatePlan(gates, configured);
 }
 
 function successfulOutcomes(pending: Pending, outcomes: readonly Outcome[]): boolean {
@@ -351,11 +350,6 @@ function matchesCoverage(proof: Evidence, gates: readonly Gate[], coverage: Cove
       && outcome.command === gate.command && outcome.exitCode === 0));
 }
 
-/** After completed rebases, each configured gate is carried by its own successful outcome. */
-function carriedCoverage(proof: Evidence, gates: readonly Gate[]): boolean {
-  return Array.isArray(proof.outcomes) && gates.every(gate => proof.outcomes.some(outcome => outcome && outcome.key === gate.key && outcome.exitCode === 0));
-}
-
 /** The configured coverage and a passed proof of the same scope and toolchain, or null. */
 function storedProof(command: string, root: string, current: Identity, snapshot?: VerificationReadSnapshot) {
   const coverage = coverageFor(root);
@@ -377,13 +371,14 @@ export function readIntegrationVerificationProof(command: string, root: string, 
     const stored = storedProof(command, root, current, snapshot);
     if (!stored) { return miss; }
     const { coverage, gates, file, proof } = stored;
+    if (!matchesCoverage(proof, gates, coverage)) { return miss; }
     const diagnostic = (suffix: string) => `Repository verification passed by reuse of integration evidence ${file}; validated ${proof.verifiedCommit}, covered ${current.commit}${suffix}.`;
-    if (proof.inputFingerprint === current.inputFingerprint && matchesCoverage(proof, gates, coverage)
+    if (proof.inputFingerprint === current.inputFingerprint
       && verificationEquivalentRevision(root, proof.verifiedCommit, current.commit, snapshot?.git ?? git)) {
       return { ok: true as const, proof, diagnostic: diagnostic('') };
     }
     const lineage = completedRebaseLineage(root, current.branch, proof.verifiedCommit, current.commit, snapshot?.git);
-    if (!lineage || !carriedCoverage(proof, gates)) { return miss; }
+    if (!lineage) { return miss; }
     return { ok: true as const, proof, lineage, diagnostic: diagnostic(` after ${lineage.length} completed rebase(s)`) };
   } catch { return miss; }
 }

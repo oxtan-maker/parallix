@@ -76,6 +76,7 @@ const MIN_TMP_FREE_BYTES = Number(process.env.PARALLIX_REAL_AGENT_MIN_TMP_BYTES 
 // The fixture seeds this in its base checkout; the pre-draft hook writes a
 // separate copy into each mission worktree. Verification requires it in both.
 const PROVISIONED_MARKER = '.pre-draft-provisioned';
+const SMOKE_GATE_COMMAND = './scripts/verify-local.sh all';
 
 function runCommand(command: string, args: readonly string[], options: Omit<childProcess.SpawnSyncOptionsWithStringEncoding, 'encoding'> & { encoding?: BufferEncoding } = {}) {
   const result = childProcess.spawnSync(command, args, { encoding: 'utf8', ...options });
@@ -514,7 +515,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
       agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom, models: model ? { [agent]: model } : {}, runners: agent === 'custom' ? { custom: runner } : {} },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       verification: { command: './scripts/verify-local.sh {{area}}', defaultArea: 'all' },
-      gates: { preIntegration: [{ key: 'smoke-verification', command: './scripts/verify-local.sh all', order: 1 }] },
+      gates: { preIntegration: [{ key: 'smoke-verification', command: SMOKE_GATE_COMMAND, order: 1 }] },
       draft: { preDraftCommand: `touch ${PROVISIONED_MARKER}` },
       review: { provider: 'none', tmpDir: '.workflow/review-artifacts' }
     }
@@ -555,7 +556,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     '# Smoke repository',
     'This disposable repository contains one executable Bash program, hello.sh.',
     'Read hello.sh for the greeting task. There are no package dependencies or additional source trees.',
-    'The existing repository gate is ./scripts/verify-local.sh all; it checks worktree provisioning.',
+    `The existing repository gate is ${SMOKE_GATE_COMMAND}; it checks worktree provisioning.`,
     'Use px status --json to inspect recorded Mission state, including labels; use the public px commands for writes.',
     'Runner state and the operator database are infrastructure, not task source files.',
     ''
@@ -600,7 +601,8 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     'Fix the typo in hello.sh so it prints Hello, World!',
     '',
     'Repository context: hello.sh is the only program; it is already executable. Read it before planning the change.',
-    'The existing gate is ./scripts/verify-local.sh all (worktree provisioning). There are no package dependencies.',
+    `Declare ${SMOKE_GATE_COMMAND} as the sole Mission gate. It checks worktree provisioning and there are no package dependencies.`,
+    'For greeting evidence, run ./hello.sh directly and record its output in the implementation checkpoint.',
     'Recorded Mission classification is available through px status --json; use public px commands for Mission state.',
     'Parallix commits lifecycle updates to the Backlog task mirror. Those workflow-owned metadata changes are expected; constrain the implementation source diff to hello.sh without requiring the entire branch diff to omit lifecycle commits.',
     ''
@@ -914,7 +916,11 @@ async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
     const missing: string[] = (['goal', 'why', 'scope'] as const).filter((field) => !recorded.brief?.[field]);
     if ((recorded.successCriteria ?? []).length === 0) { missing.push('success criteria'); }
     if ((recorded.checkpoints ?? []).length === 0) { missing.push('checkpoint plan'); }
-    if ((recorded.declaredGates ?? []).length === 0) { missing.push('gates'); }
+    assert.deepEqual(
+      recorded.declaredGates,
+      [SMOKE_GATE_COMMAND],
+      '[parallix-workflow-failure] the draft must declare the fixture provisioning gate exactly as supplied',
+    );
     if (!recorded.predictedNelBucket) { missing.push('predicted NEL bucket'); }
     const recordedIntent = [
       recorded.brief?.goal,
