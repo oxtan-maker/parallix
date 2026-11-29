@@ -43,6 +43,88 @@ test('a resumed parent closes its child in historical ownership as in the activi
   assert.equal(report.elapsedOwnership?.unexplainedMs, 2);
 });
 
+test('elapsed ownership uses each nested bracket and closes only on matching workflow settlement (PX-0068.01)', () => {
+  const publish = (ms: number, sourceId: string, generation: number, state: string, actor: string, summary = '', extra = {}) =>
+    history(ms, ms, 'mission.current-work', { operationId: 'op', operationGeneration: generation, sourceId,
+      revision: 'rev', phase: 'execute', state, actor, summary, timeState: 'working', ...extra });
+  const reason = 'Workflow owner exited; reconcile external effects before explicitly resuming';
+  const base = [
+    publish(1, 'op', 0, 'running', 'parallix', 'preparing workflow', { timeState: 'waiting' }),
+    publish(2, 'op', 1, 'running', 'parallix'),
+    publish(3, 'foreign', 0, 'running', 'external'),
+    publish(4, 'stale', 2, 'running', 'external'),
+    publish(5, 'child', 1, 'running', 'codex'),
+    publish(6, 'child', 1, 'ended', 'codex'),
+    publish(7, 'sibling', 1, 'running', 'custom'),
+    publish(8, 'op', 1, 'running', 'parallix', 'waiting for owned workflow to stop'),
+  ];
+  const uncertain = publish(8, 'op', 1, 'blocked', 'unattributed',
+    'Workflow ownership is uncertain; replacement is refused until termination is confirmed');
+  const retry = publish(11, 'op', 1, 'running', 'parallix', 'waiting for owned workflow to stop');
+  for (const [phase, generation, tail, childMs] of [
+    ['stopped', 2, [base.at(-1)!, publish(12, 'op', 2, 'cancelled', 'parallix', 'workflow stopped; mission retained')], 1],
+    ['stopped', 2, [uncertain, retry, publish(12, 'op', 1, 'cancelled', 'parallix', 'workflow stopped; mission retained')], 1],
+    ['interrupted', 1, [publish(10, 'op', 1, 'interrupted', 'parallix', reason)], 3],
+  ] as const) {
+    const report = verificationStatistics({ repositoryId: 'repo', history: [...base.slice(0, -1), ...tail],
+      operations: [{ ...completedOperation('op'), phase, generation, reason, updatedAt: tail.at(-1)!.createdAt }],
+      lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 14, 'done', 2]]) });
+    assert.deepEqual(owned(report)?.map(row => [row.actor, row.durationMs]),
+      [['parallix', 1], ['parallix', 3], ['codex', 1], ['parallix', 1], ['custom', childMs]]);
+    assert.equal(report.elapsedOwnership?.unexplainedMs, 8 - childMs);
+  }
+  const replacement = completedOperation('replacement');
+  const replaced = verificationStatistics({ repositoryId: 'repo',
+    operations: [{ ...completedOperation('op'), phase: 'stopped', generation: 2, updatedAt: instant(10) }, replacement],
+    history: [...base.slice(0, -1), publish(8, replacement.id, 1, 'running', 'lead', '', { operationId: replacement.id }),
+      publish(9, 'op', 1, 'running', 'parallix', 'waiting for owned workflow to stop'),
+      publish(10, 'op', 2, 'cancelled', 'parallix', 'workflow stopped; mission retained'),
+      publish(13, replacement.id, 1, 'ended', 'lead', '', { operationId: replacement.id })],
+    lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 14, 'done', 2]]) });
+  assert.deepEqual(owned(replaced)?.filter(row => row.actor === 'lead').map(row => row.durationMs), [5]);
+  assert.equal(replaced.elapsedOwnership?.terminalStates.cancelled, 0);
+});
+
+test('ownership retains lead handoffs and bounded partial terminal states (TASK-2835)', () => {
+  let activitySequence = 0;
+  const activity = (sourceId: string, at: number, state: string, actor: string, summary?: string) => ({
+    id: ++activitySequence, eventType: 'mission.current-work', createdAt: instant(at), eventData: JSON.stringify({ repositoryId: 'repo',
+      missionId: 'px-1', operationId: sourceId, operationGeneration: 1, sourceId, revision: 'rev', summary,
+      phase: 'recovery', state, actor, model: actor === 'lead' ? 'operator-model' : null,
+      timeState: state === 'blocked' ? 'held' : 'working' }),
+  });
+  const lifecycle = [
+    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'backlog', toStatus: 'refined', occurredAt: instant(0), trigger: 'refine', agent: 'human', idempotencyKey: 'refined' },
+    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'refined', toStatus: 'active', occurredAt: instant(5), trigger: 'activate', agent: 'codex', idempotencyKey: 'active' },
+    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'review', toStatus: 'integration', occurredAt: instant(35), trigger: 'approve', agent: 'human', idempotencyKey: 'approved' },
+    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'integration', toStatus: 'done', occurredAt: instant(40), trigger: 'land', agent: 'codex', idempotencyKey: 'done' },
+  ];
+  const reason = 'Workflow owner exited; reconcile external effects before explicitly resuming';
+  const operations: WorkflowOperation[] = [
+    { ...completedOperation('lead'), phase: 'interrupted', reason, updatedAt: instant(20) },
+    { ...completedOperation('human', 'px-1', 2), phase: 'stopped', updatedAt: instant(30) },
+  ];
+  const report = verificationStatistics({ repositoryId: 'repo', operations, lifecycle, history: [
+    activity('lead', 5, 'running', 'lead'), activity('lead', 20, 'interrupted', 'lead', reason),
+    activity('human', 20, 'running', 'human'), activity('human', 20, 'blocked', 'human'),
+    activity('human', 30, 'cancelled', 'human', 'workflow stopped; mission retained'),
+    { eventType: 'lead.operator-judgment', createdAt: instant(30), eventData: JSON.stringify({
+      repositoryId: 'repo', missionId: 'px-1', action: 'escalate', summary: 'operator required', evidenceRefs: ['progress:blocked'], invocations: 1,
+    }) },
+    { eventType: 'lead.operator-judgment', createdAt: instant(31), eventData: JSON.stringify({
+      missionId: 'px-1', action: 'escalate', summary: 'operator required again', evidenceRefs: ['progress:blocked'], invocations: 2,
+    }) },
+  ] });
+  assert.equal(report.elapsedOwnership?.unexplainedMs, 5, 'lane state alone does not fabricate a human-held owner');
+  assert.deepEqual(report.elapsedOwnership?.terminalStates, { blocked: 1, interrupted: 1, cancelled: 1 });
+  assert.deepEqual(report.elapsedOwnership?.rows, [
+    { step: 'recovery', actor: 'lead', model: 'operator-model', state: 'working', durationMs: 15 },
+    { step: 'recovery', actor: 'human', model: null, state: 'held', durationMs: 10 },
+    { step: 'lead-escalation', actor: 'human', model: null, state: 'held', durationMs: 10 },
+  ]);
+  assert.equal(report.flowMissions[0]?.lead.escalations, 1, 'legacy repeats for one evidence incident count once');
+});
+
 test('a closed activity source cannot reopen through an ignored audit publication (PX-0055.02)', () => {
   const publication = (ms: number, id: number, state: string) => history(ms, id, 'mission.current-work',
     { ...work(state, 'execute', 'codex'), operationGeneration: 1 });
@@ -70,7 +152,7 @@ test('an audit publication rejected by the admitted activity owner receives no e
   const publication = (ms: number, id: number, operationId: string, state: string, actor: string, ownerAccepted: boolean) =>
     history(ms, id, 'mission.current-work', { ...work(state, 'execute', actor), operationId,
       sourceId: operationId, operationGeneration: 1, ownerAccepted });
-  const report = verificationStatistics({ repositoryId: 'repo', operations: [],
+  const report = verificationStatistics({ repositoryId: 'repo', operations: [completedOperation('admitted')],
     lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 10, 'done', 2]]), history: [
       publication(1, 1, 'admitted', 'running', 'codex', true),
       publication(3, 2, 'rejected', 'running', 'custom', false),
@@ -145,9 +227,9 @@ test('workflow lifecycle authorization, not activity acceptance, owns completion
   const wrongGeneration = verificationStatistics({ ...input,
     operations: [completedOperation('op-1', 'px-1', 2), completedOperation('op-2')] });
   assert.deepEqual(owned(wrongGeneration)?.map(row => [row.step, row.actor, row.durationMs]), [
-    ['implement', 'codex', 1], ['implement', 'custom', 2],
-  ], 'the durable workflow operation must authorize the observed generation');
-  assert.equal(wrongGeneration.elapsedOwnership?.unexplainedMs, 7);
+    ['implement', 'custom', 2],
+  ], 'the durable workflow operation must authorize the observed work and completion generations');
+  assert.equal(wrongGeneration.elapsedOwnership?.unexplainedMs, 8);
 });
 
 test('lead-published lifecycle completion preserves the proven external handoff (PX-0055.02 F18)', () => {

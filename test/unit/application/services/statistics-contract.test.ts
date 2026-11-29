@@ -310,40 +310,6 @@ test('fresh run resources preserve units and deduplicate nested waited trees on 
     'typed mission defects are not echoed through the legacy verification unknowns surface');
 });
 
-test('ownership retains lead handoffs and bounded partial terminal states (TASK-2835)', () => {
-  let activitySequence = 0;
-  const activity = (sourceId: string, at: number, state: string, actor: string, dependencies: string[] = []) => ({
-    id: ++activitySequence, eventType: 'mission.current-work', createdAt: instant(at), eventData: JSON.stringify({ repositoryId: 'repo',
-      missionId: 'px-1', operationId: 'lead-op', operationGeneration: 1, sourceId, dependencies, revision: 'rev',
-      phase: 'recovery', state, actor, model: actor === 'lead' ? 'operator-model' : null,
-      timeState: state === 'blocked' ? 'held' : 'working' }),
-  });
-  const lifecycle = [
-    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'backlog', toStatus: 'refined', occurredAt: instant(0), trigger: 'refine', agent: 'human', idempotencyKey: 'refined' },
-    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'refined', toStatus: 'active', occurredAt: instant(5), trigger: 'activate', agent: 'codex', idempotencyKey: 'active' },
-    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'review', toStatus: 'integration', occurredAt: instant(35), trigger: 'approve', agent: 'human', idempotencyKey: 'approved' },
-    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'integration', toStatus: 'done', occurredAt: instant(40), trigger: 'land', agent: 'codex', idempotencyKey: 'done' },
-  ];
-  const report = verificationStatistics({ repositoryId: 'repo', operations: [], lifecycle, history: [
-    activity('lead', 5, 'running', 'lead'), activity('lead', 20, 'interrupted', 'lead'),
-    activity('human', 20, 'blocked', 'human'), activity('human', 30, 'cancelled', 'human'),
-    { eventType: 'lead.operator-judgment', createdAt: instant(30), eventData: JSON.stringify({
-      repositoryId: 'repo', missionId: 'px-1', action: 'escalate', summary: 'operator required', evidenceRefs: ['progress:blocked'], invocations: 1,
-    }) },
-    { eventType: 'lead.operator-judgment', createdAt: instant(31), eventData: JSON.stringify({
-      missionId: 'px-1', action: 'escalate', summary: 'operator required again', evidenceRefs: ['progress:blocked'], invocations: 2,
-    }) },
-  ] });
-  assert.equal(report.elapsedOwnership?.unexplainedMs, 5, 'lane state alone does not fabricate a human-held owner');
-  assert.deepEqual(report.elapsedOwnership?.terminalStates, { blocked: 1, interrupted: 1, cancelled: 1 });
-  assert.deepEqual(report.elapsedOwnership?.rows, [
-    { step: 'recovery', actor: 'lead', model: 'operator-model', state: 'working', durationMs: 15 },
-    { step: 'recovery', actor: 'human', model: null, state: 'held', durationMs: 10 },
-    { step: 'lead-escalation', actor: 'human', model: null, state: 'held', durationMs: 10 },
-  ]);
-  assert.equal(report.flowMissions[0]?.lead.escalations, 1, 'legacy repeats for one evidence incident count once');
-});
-
 test('dependency path scopes mission ownership and never sums concurrent cohort windows (TASK-2835 review F2/F3)', () => {
   const lifecycle = ['m1', 'm2'].flatMap(missionId => [
     { repositoryId: 'repo', missionId, fromStatus: 'backlog', toStatus: 'refined', occurredAt: instant(0), trigger: 'refine', agent: 'human', idempotencyKey: `${missionId}:refined` },

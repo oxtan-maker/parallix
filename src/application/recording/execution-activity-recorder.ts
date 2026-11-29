@@ -2,7 +2,7 @@ import { authorizeMissionWrite, reportAuthorizedActivity, inheritedMissionWrite,
 import type { ExecutionActivityStore } from '../ports/execution-activity.js';
 import { agentFamily, type AgentFamily } from '../../domain/agents.js';
 import { missionId, type MissionId } from '../../domain/mission.js';
-import type { ExecutionActivity, ExecutionActivityActor, ExecutionActivityStage, ExecutionActivityState, ExecutionTimeState } from '../../domain/execution-activity.js';
+import type { ExecutionActivity, ExecutionActivityActor, ExecutionActivityStage, ExecutionActivityState, ExecutionTimeState, WorkflowActivityBoundary } from '../../domain/execution-activity.js';
 export type { ExecutionActivity, ExecutionActivityStage, ExecutionActivityState } from '../../domain/execution-activity.js';
 import type { OperationalHistoryEntry } from '../ports/operation-history.js';
 
@@ -28,6 +28,7 @@ export function executionActivityToEntry(event: ExecutionActivity, sourceId?: st
       purpose: event.purpose,
       operationId: event.operationId,
       operationGeneration: event.operationGeneration,
+      workflowBoundary: event.workflowBoundary,
       revision: event.revision,
       attempt: event.attempt,
       dependencies: event.dependencies,
@@ -64,10 +65,12 @@ export function parseExecutionActivityEntry(entry: OperationalHistoryEntry): Exe
 export function parseExecutionActivityData(data: Record<string, unknown>, occurredAt: string, sequence?: number): ExecutionActivity | null {
   const identity = parsedActivityIdentity(data);
   if (!identity) { return null; }
+  const boundary = workflowBoundary(data.workflowBoundary);
   return {
     ...activityPurpose(data.purpose),
     ...identity,
     operationGeneration: numberOrNull(data.operationGeneration),
+    ...(boundary === undefined ? {} : { workflowBoundary: boundary }),
     revision: stringOrNull(data.revision),
     attempt: numberOrNull(data.attempt),
     dependencies: stringArrayOrNull(data.dependencies),
@@ -102,6 +105,10 @@ function stringArrayOrNull(value: unknown): string[] | null {
 }
 
 function validOperationId(value: unknown): value is string { return typeof value === 'string' && Boolean(value.trim()); }
+function workflowBoundary(value: unknown): WorkflowActivityBoundary | undefined {
+  return value === 'admission' || value === 'stop-request' || value === 'ownership-uncertain' || value === 'settlement'
+    ? value : undefined;
+}
 function activityPurpose(value: unknown): Pick<ExecutionActivity, 'purpose'> {
   return value === 'repair' ? { purpose: value } : {};
 }
@@ -408,12 +415,12 @@ export class ExecutionActivityRecorder implements ExecutionActivityPort {
   ): Promise<void> {
     if (inheritedMissionWrite()) { return; }
     const sourceId = publication.sourceId ?? publication.operationId;
-    publication = { ...publication, operationId: authorizedOperationId() ?? publication.operationId };
+    const operationId = authorizedOperationId() ?? publication.operationId;
     await authorizeMissionWrite(publication.missionId);
     const event: ExecutionActivity = {
       ...activityPurpose(publication.purpose),
       missionId: publication.missionId,
-      operationId: publication.operationId,
+      operationId,
       operationGeneration: authorizedOperationGeneration(),
       revision: this.revision,
       attempt: publication.attempt ?? null,
@@ -435,7 +442,7 @@ export class ExecutionActivityRecorder implements ExecutionActivityPort {
       occurredAt: this.now().toISOString(),
     };
     if (!await reportAuthorizedActivity(event, sourceId)) { await this._activity.publish(event, sourceId); }
-    try { this.onPublication?.(publication); } catch { /* Capture cannot block current-work publication. */ }
+    try { this.onPublication?.({ ...publication, operationId }); } catch { /* Capture cannot block current-work publication. */ }
   }
 }
 

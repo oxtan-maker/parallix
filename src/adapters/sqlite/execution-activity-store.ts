@@ -1,6 +1,6 @@
 import type { ExecutionActivityStore } from '../../application/ports/execution-activity.js';
 import { executionActivityToEntry, parseExecutionActivityEntry, EXECUTION_ACTIVITY_EVENT_TYPE } from '../../application/recording/execution-activity-recorder.js';
-import { reconcileExecutionActivity, type ExecutionActivity, type ExecutionActivitySnapshot } from '../../domain/execution-activity.js';
+import { isPendingTermination, reconcileExecutionActivity, type ActivityFrame, type ExecutionActivity, type ExecutionActivitySnapshot } from '../../domain/execution-activity.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { RepositoryId } from '../../domain/repository.js';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
@@ -52,11 +52,14 @@ function readSnapshot(json: string, mission: string): ExecutionActivitySnapshot 
   const value = JSON.parse(json) as ExecutionActivitySnapshot;
   const eventValid = (event: ExecutionActivity | null): boolean => event === null || Boolean(event && event.missionId === mission
     && parseExecutionActivityEntry({ eventType: EXECUTION_ACTIVITY_EVENT_TYPE, eventData: JSON.stringify(event), createdAt: event.occurredAt }));
+  const frameValid = (frame: ActivityFrame): boolean => Boolean(frame && typeof frame.sourceId === 'string' && frame.sourceId.trim()
+    && frame.event && frame.event.operationId === value.operationId && eventValid(frame.event));
+  const pendingValid = (pending: ExecutionActivity | undefined): boolean => pending === undefined
+    || Boolean(pending && pending.operationId === value.operationId && eventValid(pending) && isPendingTermination(pending.workflowBoundary));
   if (!value || value.missionId !== mission || typeof value.operationId !== 'string' || !value.operationId.trim()
     || !Array.isArray(value.frames) || !validIds(value.closedSources) || !validIds(value.supersededOperations)
-    || !value.frames.every(frame => frame && typeof frame.sourceId === 'string' && frame.sourceId.trim()
-      && frame.event && frame.event.operationId === value.operationId && eventValid(frame.event))
-    || !eventValid(value.retainedBlocker) || !eventValid(value.terminal)) {
+    || !value.frames.every(frameValid)
+    || !eventValid(value.retainedBlocker) || !eventValid(value.terminal) || !pendingValid(value.pendingTermination)) {
     throw new Error(`Invalid stored execution activity for ${mission}`);
   }
   return value;

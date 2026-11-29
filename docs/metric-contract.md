@@ -148,6 +148,13 @@ Failures retain their typed classification; infrastructure failures remain a
 separate count. Starts without terminal observations are incomplete, with no
 invented finish time or CPU value.
 
+FLOW joins accepted intent to its admission source and work to its claimed
+generation. Nested completion closes the source that published it. A stop
+request or uncertain termination ends measured work at the first recorded
+boundary. Sources remain open for diagnostics until confirmed settlement.
+Time awaiting confirmation stays unattributed unless independent
+observations establish ownership.
+
 The configured parallel round appears in FLOW and the shared FLOW section of
 `px stats`. Configuration selects an artifact path; there is no separate policy
 mode setting. The display reports whether that artifact validated or why it could not, including the retained reason;

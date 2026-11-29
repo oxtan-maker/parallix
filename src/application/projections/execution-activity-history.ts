@@ -1,5 +1,23 @@
 import { reconcileExecutionActivity, type ExecutionActivity, type ExecutionActivitySnapshot } from '../../domain/execution-activity.js';
 import { compareCodeUnits } from '../../domain/comparators.js';
+import { workflowActivityBoundary, workflowObservationAuthorization, type WorkflowActivityObservation,
+  type WorkflowObservationReference, type WorkflowOperation } from '../../domain/workflow-operation.js';
+
+/** Both history consumers use the lifecycle join before applying activity transitions. */
+export function authorizeHistoricalActivity(operation: WorkflowOperation | undefined, identity: WorkflowObservationReference,
+  activity: WorkflowActivityObservation, ownerAccepted?: boolean) {
+  const boundary = workflowActivityBoundary(activity, identity.generation);
+  const authorization = workflowObservationAuthorization(operation, identity, activity);
+  if (authorization === 'authorized') {
+    // Older owners could reject a real settlement when its root already closed.
+    return { boundary, authorization, accepted: ownerAccepted !== false || boundary === 'settlement' };
+  }
+  // Legacy source brackets can still be diagnostic and measurable. A checked
+  // row naming a generation needs its durable operation, as do all admin events.
+  const legacy = !operation && !boundary && ownerAccepted !== false
+    && (ownerAccepted === undefined || identity.generation === null || identity.generation === undefined);
+  return { boundary, authorization, accepted: legacy };
+}
 
 export interface HistoricalActivityPublication {
   readonly at: number;
@@ -53,6 +71,12 @@ export function historicalActivityReplay(publications: readonly HistoricalActivi
       break;
     }
     states = advanced;
+    // A termination request fences the producer while its sources remain open.
+    if (states.some(state => state.snapshot?.pendingTermination)) {
+      intervals.push({ start: at, end: until, owner: null });
+      start = next;
+      continue;
+    }
     const frames = states.map(state => state.snapshot?.frames.at(-1) ?? null);
     const first = frames[0];
     const unanimous = frames.every(frame => frame?.event === first?.event && frame?.sourceId === first?.sourceId);
@@ -116,6 +140,7 @@ function distinct(states: readonly ReplayState[], tokens: ReadonlyMap<ExecutionA
       operationId: snapshot.operationId, frames: snapshot.frames.map(frame => [frame.sourceId, identity(frame.event)]),
       closed: [...snapshot.closedSources].sort(compareCodeUnits), superseded: [...snapshot.supersededOperations].sort(compareCodeUnits),
       blocker: identity(snapshot.retainedBlocker), terminal: identity(snapshot.terminal),
+      pendingTermination: identity(snapshot.pendingTermination ?? null),
     });
     const prior = unique.get(key);
     unique.set(key, prior ? { snapshot: prior.snapshot,

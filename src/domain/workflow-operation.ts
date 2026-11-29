@@ -1,5 +1,6 @@
 import type { MissionId, MissionStatus } from './mission.js';
 import type { RepositoryId } from './repository.js';
+import type { WorkflowActivityBoundary } from './execution-activity.js';
 
 /** One admitted command, encompassing preparation, launches and verification. */
 export type WorkflowCommand = 'active:execute' | 'draft:create' | 'review:submit' | 'rebase:run' | 'integrate:merge';
@@ -71,22 +72,94 @@ export interface WorkflowObservationReference {
 
 export type WorkflowObservationAuthorization = 'authorized' | 'incomplete' | 'unavailable' | 'rejected';
 
+export interface WorkflowActivityObservation {
+  readonly sourceId: string | null | undefined;
+  readonly state: string;
+  readonly summary?: string;
+  readonly occurredAt: string;
+  readonly workflowBoundary?: WorkflowActivityBoundary;
+}
+
+/** Recognize publications retained before the workflow boundary was stored explicitly. */
+export function workflowActivityBoundary(activity: WorkflowActivityObservation, generation: number | null | undefined): WorkflowActivityBoundary | undefined {
+  if (activity.workflowBoundary) { return activity.workflowBoundary; }
+  if (activity.state === 'cancelled' || activity.state === 'interrupted') { return 'settlement'; }
+  if (activity.state === 'running' && activity.summary === 'waiting for owned workflow to stop') { return 'stop-request'; }
+  if (activity.state === 'blocked' && activity.summary === 'Workflow ownership is uncertain; replacement is refused until termination is confirmed') {
+    return 'ownership-uncertain';
+  }
+  if (activity.state === 'running' && generation === ADMISSION_GENERATION) { return 'admission'; }
+  return undefined;
+}
+
 /**
- * One owner for every current or historical observation-to-operation authorization. Only an `activity` observation may
- * carry the admission generation; gate and rebase measurements run after a claim and need the exact claimed generation.
+ * Join retained evidence to the operation that admitted, produced or settled it.
+ * Current writes still use requireWorkflowOwner.
  */
 export function workflowObservationAuthorization(operation: WorkflowOperation | null | undefined,
-  identity: WorkflowObservationReference, kind: 'activity' | 'measurement' = 'measurement'): WorkflowObservationAuthorization {
+  identity: WorkflowObservationReference, activity?: WorkflowActivityObservation): WorkflowObservationAuthorization {
   if (!identity.repositoryId || !identity.missionId || !identity.operationId
-    || identity.generation === null || identity.generation === undefined) {
+    || identity.generation === null || identity.generation === undefined || activity && !activity.sourceId?.trim()) {
     return 'incomplete';
   }
   if (!operation) { return 'unavailable'; }
-  return operation.id === identity.operationId
-    && operation.repositoryId === identity.repositoryId
-    && operation.missionId === identity.missionId
-    && (kind === 'activity' && identity.generation === ADMISSION_GENERATION || historicalObservationGeneration(operation) === identity.generation)
-    ? 'authorized' : 'rejected';
+  if (operation.id !== identity.operationId || operation.repositoryId !== identity.repositoryId || operation.missionId !== identity.missionId) {
+    return 'rejected';
+  }
+  const matches = activity ? matchesActivity(operation, identity.generation, activity)
+    : historicalObservationGeneration(operation) === identity.generation;
+  return matches ? 'authorized' : 'rejected';
+}
+
+function matchesActivity(operation: WorkflowOperation, generation: number, activity: WorkflowActivityObservation): boolean {
+  const boundary = workflowActivityBoundary(activity, generation);
+  const at = Date.parse(activity.occurredAt);
+  const transition = Date.parse(operation.updatedAt);
+  const settled = operation.phase === 'stopped' || operation.phase === 'interrupted';
+  if (!Number.isFinite(at)) { return false; }
+  if (boundary !== 'settlement' && settled && at > transition) { return false; }
+  if (boundary === undefined) { return matchesProducerActivity(operation, generation, activity); }
+  if (activity.sourceId !== operation.id) { return false; }
+  switch (boundary) {
+    case 'settlement':
+      return at >= transition && matchesSettlement(operation, generation, activity);
+    case 'admission':
+      return matchesAdmission(generation, activity);
+    case 'stop-request':
+      return activity.state === 'running' && matchesTerminationRequest(operation, generation);
+    case 'ownership-uncertain':
+      return activity.state === 'blocked' && matchesTerminationRequest(operation, generation);
+  }
+}
+
+function matchesAdmission(generation: number, activity: WorkflowActivityObservation): boolean {
+  return generation === ADMISSION_GENERATION && activity.state === 'running'
+    && (!activity.summary || activity.summary === 'preparing workflow' || activity.workflowBoundary === 'admission');
+}
+
+function matchesTerminationRequest(operation: WorkflowOperation, generation: number): boolean {
+  if (operation.phase === 'stopping') { return generation === operation.generation; }
+  return operation.phase === 'stopped' && generation === operation.generation - 1;
+}
+
+function matchesProducerActivity(operation: WorkflowOperation, generation: number, activity: WorkflowActivityObservation): boolean {
+  // Startup can fail before a process claims the admitted operation.
+  if (generation === ADMISSION_GENERATION) {
+    return operation.generation === generation && operation.phase === 'blocked' && activity.sourceId === operation.id
+      && activity.state === 'blocked' && Date.parse(activity.occurredAt) >= Date.parse(operation.updatedAt)
+      && activity.summary === operation.reason;
+  }
+  return historicalObservationGeneration(operation) === generation;
+}
+
+function matchesSettlement(operation: WorkflowOperation, generation: number, activity: WorkflowActivityObservation): boolean {
+  if (activity.state === 'cancelled') {
+    return operation.phase === 'stopped' && operation.generation >= 1
+      && (generation === operation.generation || generation === operation.generation - 1)
+      && (activity.workflowBoundary === 'settlement' || activity.summary === 'workflow stopped; mission retained');
+  }
+  return activity.state === 'interrupted' && operation.phase === 'interrupted' && operation.generation > 0
+    && generation === operation.generation && Boolean(operation.reason) && activity.summary === operation.reason;
 }
 
 /** Distinguishes ownership rejection from validation or persistence failures. */

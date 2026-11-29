@@ -653,9 +653,11 @@ test('recovery dispatches accepted intent and never replays a crashed external w
   const run = f.service.run('request-one', async () => { await barrier; return completed({}); });
   try {
     await f.operations.transaction(async () => {});
+    await publishNestedReview(f);
     f.setLive(false); await f.service.recover();
     assert.equal((await f.service.operation('request-one'))?.phase, 'interrupted');
     assert.equal((await f.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.terminal?.state, 'interrupted');
+    assert.deepEqual(f.activity.snapshots()[0]?.frames, []);
     assert.equal(f.launches.length, 2);
   } finally { release(); await run; }
   assert.equal((await f.service.operation('request-one'))?.phase, 'interrupted');
@@ -668,17 +670,21 @@ test('stop refuses unconfirmed replacement and fences delayed writes after a set
   const run = f.service.run('request-one', async () => { await barrier; return completed({}); });
   try {
     await f.operations.transaction(async () => {});
+    await publishNestedReview(f);
     f.setStopped(false);
     const pending = await f.service.stop('task-one');
     assert.equal(pending.status, 'failed');
     assert.match(pending.error!.message, /Inspect px history task-one/);
     assert.match(pending.error!.message, /verifying its current start identity matches/);
     assert.match(pending.error!.message, /rerun px stop task-one/);
+    assert.equal(f.activity.snapshots()[0]?.frames.at(-1)?.sourceId, 'review-child');
+    assert.equal(f.activity.snapshots()[0]?.pendingTermination?.workflowBoundary, 'stop-request');
     assert.equal((await f.service.admit({ ...request('replacement'), missionStatusAtRequest: 'active' })).status, 'failed');
     f.setStopped(true); assert.equal((await f.service.stop('task-one')).status, 'completed');
     const stoppedOperation = await f.service.operation('request-one');
     assert.equal(stoppedOperation?.generation, 2);
     assert.equal(stoppedOperation?.phase, 'stopped');
+    assert.deepEqual(f.activity.snapshots()[0]?.frames, []);
     const retainedMission = f.missions.get('task-one');
     const retainedOperation = await f.service.operation('request-one');
     assert.deepEqual(await f.service.stop('task-one'), completed({ stopped: true }), 'a repeated stop is a completed no-op');
@@ -707,7 +713,6 @@ test('startup and prelaunch failure safely compensate; later failures retain act
   assert.equal((await late.service.operation('request-one'))?.reason, 'Gate failed after launch');
 });
 
-
 test('a supervisor startup reason is the board command outcome, naming the mission and unresolved fact (TASK-2777)', async () => {
   const f = fixture();
   const reason = 'Mission task-one: mission worktree /work/repo-task-one is on main, expected mission/task-one.';
@@ -727,7 +732,6 @@ test('backlog draft intake and ownership are admitted together before preparatio
   assert.equal((await f.service.current('task-new'))?.command, 'draft:create');
 });
 
-
 test('failed spawn retains accepted intent and recovery uses the same command identity (TASK-2750)', async () => {
   const f = fixture(); f.setLaunchFailure(true);
   assert.equal((await f.service.admit(request())).status, 'accepted');
@@ -746,6 +750,7 @@ test('uncertain external execution keeps ownership until reconciliation confirms
   try {
     await f.operations.transaction(async () => {});
     f.setLive(false); f.setEffectsSettled(false); await f.service.recover();
+    assert.equal(f.activity.snapshots()[0]?.pendingTermination?.workflowBoundary, 'ownership-uncertain');
     assert.equal((await f.service.operation('request-one'))?.phase, 'stopping');
     assert.equal((await f.service.admit({ ...request('replacement'), missionStatusAtRequest: 'active' })).status, 'failed');
     assert.equal((await f.service.stop('task-one')).status, 'failed');
@@ -764,7 +769,6 @@ test('provider-capacity waiting remains admitted, visible and exclusively owned 
   });
 });
 
-
 test('only one supervisor reserves capture and dispatch for repeated accepted delivery (TASK-2750)', async () => {
   const f = fixture(); await f.service.admit(request());
   const reserved = await Promise.all([f.service.reserveLaunch('request-one'), f.service.reserveLaunch('request-one')]);
@@ -772,7 +776,6 @@ test('only one supervisor reserves capture and dispatch for repeated accepted de
   f.setLive(false);
   assert.equal(await f.service.reserveLaunch('request-one'), true, 'an unclaimed intent recovers a dead launcher');
 });
-
 
 test('fallback progress changes the attributed family without changing command ownership (TASK-2750)', async () => {
   const f = fixture(); await f.service.admit(request());
@@ -784,7 +787,6 @@ test('fallback progress changes the attributed family without changing command o
   });
   assert.deepEqual(f.events, ['refined:active']);
 });
-
 
 test('recovery cannot steal a stop while process termination is held (TASK-2750 F2)', async () => {
   const f = fixture(); await f.service.admit(request());
@@ -800,10 +802,6 @@ test('recovery cannot steal a stop while process termination is held (TASK-2750 
   assert.equal((await f.service.operation('request-one'))?.reason, 'Stopped by operator');
   assert.equal((await f.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.terminal?.state, 'cancelled');
 });
-
-
-
-
 test('CLI waiting ends on stopping or deadline without cancelling independent work (TASK-2750 F4)', async () => {
   let time = 0;
   const timed = fixture(false, { now: () => time++, timeoutMs: 2 });
@@ -827,10 +825,6 @@ test('one-shot evidence writes are not admitted as long-running execution (TASK-
   assert.equal(f.launches.length, 0);
 });
 
-
-
-
-
 test('activation refusal preserves its validation error and admits no owner (TASK-2750 F8)', async () => {
   const f = fixture();
   f.missions.set('task-one', fixtureMission('task-one', { status: 'refined', labels: missionLabels(['ai_sdlc']), brief: missionBrief({ goal: 'goal', why: 'why', scope: null, outOfScope: [] }) }));
@@ -839,7 +833,6 @@ test('activation refusal preserves its validation error and admits no owner (TAS
   assert.equal(await f.service.current('task-one'), null);
   assert.equal(f.events.length, 0);
 });
-
 
 for (const phase of ['execute', 'review', 'waiting'] as const) {
   test(`foreground cancellation settles ${phase} before retry and fences late completion (TASK-2771)`, async () => {
@@ -887,7 +880,6 @@ test('foreground cancellation cannot stop a replacement or an independent workfl
   assert.equal(stops, 0);
 });
 
-
 test('normal active continuation retains the authoritative implementer (TASK-2793)', async () => {
   let selections = 0;
   const f = fixture(false, undefined, { select: async () => { selections++; return 'custom'; } });
@@ -898,7 +890,6 @@ test('normal active continuation retains the authoritative implementer (TASK-279
   assert.equal(f.missions.get('task-one')?.assignee, 'codex');
   assert.equal(selections, 0);
 });
-
 
 test('first activation selects once and execution uses the admitted family (TASK-2793)', async () => {
   let selections = 0;
@@ -937,7 +928,6 @@ test('stop and new invocation retain ownership but override and ineligible owner
   assert.equal(selections, 1);
 });
 
-
 test('explicit web family and pin survive durable admission for the executor', async () => {
   const f = fixture();
   const outcome = await f.service.admit({ ...request(), agent: 'custom-family', pinnedAgent: true });
@@ -963,10 +953,18 @@ test('prelaunch compensation restores the recorded assignee through the executio
 });
 
 function recordPublications(f: ReturnType<typeof fixture>) {
-  const events: Array<{ summary: string; revision?: string | null; operationGeneration?: number | null }> = [];
+  const events: Array<Parameters<typeof f.activity.publish>[0] & { sourceId: string }> = [];
   const publish = f.activity.publish;
-  f.activity.publish = async (event, source) => { events.push(event); await publish(event, source); };
+  f.activity.publish = async (event, sourceId) => { events.push({ ...event, sourceId }); await publish(event, sourceId); };
   return events;
+}
+
+async function publishNestedReview(f: ReturnType<typeof fixture>) {
+  const event = { missionId: missionId('task-one'), operationId: 'request-one', operationGeneration: 1,
+    phase: 'review', state: 'running', summary: 'nested review', agent: null, processId: 100,
+    blockedReason: null, occurredAt: new Date().toISOString() } as const;
+  await assert.rejects(f.service.activity('request-one', 1, { ...event, operationGeneration: 2 }, 'review-child'), /claimed workflow generation/);
+  await f.service.activity('request-one', 1, event, 'review-child');
 }
 
 test('every retained workflow activity joins its operation, including admission, stop and a completion after the checkout is gone (TASK-2867.07)', async () => {
@@ -975,15 +973,18 @@ test('every retained workflow activity joins its operation, including admission,
   const f = fixture(false, undefined, { revision: () => checkout });
   const published = recordPublications(f);
   await f.service.admit(request());
+  const admitted = (await f.service.operation('request-one'))!;
+  assert.equal(workflowObservationAuthorization(admitted, { ...admitted, operationId: admitted.id, generation: 0 }, published[0]), 'authorized');
+  assert.equal(published[0]?.workflowBoundary, 'admission');
   await f.service.run('request-one', async () => { checkout = null; return completed({}); });
   const finished = await f.service.operation('request-one');
-  const join = (event: { operationGeneration?: number | null }) => workflowObservationAuthorization(finished, {
-    repositoryId: finished!.repositoryId, missionId: finished!.missionId, operationId: finished!.id, generation: event.operationGeneration }, 'activity');
+  const join = (event: typeof published[number]) => workflowObservationAuthorization(finished, {
+    repositoryId: finished!.repositoryId, missionId: finished!.missionId, operationId: finished!.id, generation: event.operationGeneration }, event);
   const completion = published.at(-1)!;
   assert.equal(completion.summary, 'workflow completed');
   assert.equal(completion.revision, 'abc123', 'a completion published after the checkout is gone keeps the last revision the workflow observed');
   assert.equal(join(completion), 'authorized');
-  assert.equal(join({ operationGeneration: 0 }), 'authorized', 'the admission activity precedes the claim and stays joinable');
+  assert.equal(join(published[0]!), 'authorized', 'the admission activity precedes the claim and stays joinable');
 
   const g = fixture(); const stopped = recordPublications(g); await g.service.admit(request());
   const release = Promise.withResolvers<void>();
@@ -994,6 +995,6 @@ test('every retained workflow activity joins its operation, including admission,
   const stop = stopped.at(-1)!;
   assert.equal(stop.summary, 'workflow stopped; mission retained');
   assert.equal(workflowObservationAuthorization(stoppedOperation, { repositoryId: stoppedOperation!.repositoryId, missionId: stoppedOperation!.missionId,
-    operationId: stoppedOperation!.id, generation: stop.operationGeneration }), 'authorized', 'the stop is stamped with the generation it fenced');
+    operationId: stoppedOperation!.id, generation: stop.operationGeneration }, stop), 'authorized', 'the stop retains the fence it revoked');
   release.resolve(); await run;
 });

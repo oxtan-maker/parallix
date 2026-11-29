@@ -118,11 +118,11 @@ test('a running event for a lower activity frame ends the frames above it, so th
     eventData: JSON.stringify({ repositoryId: 'repo', missionId: 'px-1', operationId: 'op', operationGeneration: 1, sourceId, revision: 'rev',
       dependencies: [], phase, state, actor: 'parallix', model: null, timeState: 'working' }) });
   const stopped = verificationStatistics({ repositoryId: 'repo', operations: [operation()], lifecycle: [], history: [
-    event('op', 'running', 1, 'waiting'), event('draft:px-1:a', 'running', 2), event('op', 'running', 3, 'waiting'), event('op', 'cancelled', 4, 'waiting'),
+    event('op', 'running', 1, 'waiting'), event('draft:px-1:a', 'running', 2), event('op', 'running', 3, 'waiting'), event('op', 'ended', 4, 'waiting'),
   ] });
   assert.equal(stopped.unknowns.some(value => value.includes('Open activity intervals excluded')), false, 'nothing is left open');
   const lingering = verificationStatistics({ repositoryId: 'repo', operations: [operation()], lifecycle: [], history: [
-    event('op', 'running', 1, 'waiting'), event('draft:px-1:a', 'running', 2), event('op', 'cancelled', 4, 'waiting'),
+    event('op', 'running', 1, 'waiting'), event('draft:px-1:a', 'running', 2), event('op', 'ended', 4, 'waiting'),
   ] });
   assert.equal(lingering.unknowns.some(value => value.includes('Open activity intervals excluded')), true, 'a frame above a closed frame stays open until something lower runs');
 });
@@ -141,4 +141,72 @@ test('only an activity may carry the admission generation; a gate attempt needs 
       actor: 'parallix', model: null, timeState: 'waiting' }) }] });
   assert.equal(activity(0).unknowns.some(value => value.includes('Activity workflow identity rejected')), false, 'the admission activity joins its operation');
   assert.equal(activity(5).unknowns.some(value => value.includes('Activity workflow identity rejected')), true, 'other generations still need the exact one');
+});
+
+test('FLOW joins admission and exact settlement and leaves pending or foreign sources open (PX-0068.01)', () => {
+  const reason = 'Workflow owner exited; reconcile external effects before explicitly resuming';
+  const activity = (id: number, sourceId: string, operationGeneration: number, state: string, summary: string,
+    identity: object = {}) => ({ id, eventType: 'mission.current-work', createdAt: instant(id),
+    eventData: JSON.stringify({ repositoryId: 'repo', missionId: 'px-1', operationId: 'op', sourceId, operationGeneration,
+      revision: 'rev', phase: 'execute', state, summary, actor: 'parallix', timeState: 'working', ...identity }) });
+  const history = [
+    activity(1, 'op', 0, 'running', 'preparing workflow'),
+    activity(2, 'op', 1, 'running', 'preparing workflow'),
+    activity(3, 'sibling', 1, 'running', 'nested work'),
+    activity(4, 'child', 1, 'running', 'nested work'),
+    activity(5, 'child', 1, 'ended', 'nested completion'),
+    activity(6, 'op', 1, 'running', 'waiting for owned workflow to stop'),
+  ];
+  const flow = (phase: WorkflowOperation['phase'], generation: number, tail: OperationalHistoryEntry[] = [], base = history) =>
+    verificationStatistics({ repositoryId: 'repo', operations: [{ ...operation(), phase, generation,
+      updatedAt: instant(10), reason: phase === 'interrupted' ? reason : null }], history: [...base, ...tail], lifecycle: [] });
+  const cancel = (generation: number, identity: object = {}) =>
+    activity(10, 'op', generation, 'cancelled', 'workflow stopped; mission retained', identity);
+  for (const terminal of [cancel(2), cancel(1)]) {
+    const report = flow('stopped', 2, [terminal]);
+    assert.ok(!report.unknowns.some(value => /identity rejected|Open activity intervals/.test(value)));
+  }
+  const rootEnded = activity(7, 'op', 1, 'ended', 'root bracket ended');
+  const other = activity(8, 'other', 1, 'running', 'other operation', { operationId: 'other' });
+  const after = flow('stopped', 2, [rootEnded, other, cancel(2, { ownerAccepted: false })], history.slice(0, -1));
+  assert.deepEqual(after.unknowns.filter(value => value.includes('Activity remains running')),
+    ['Activity remains running for px-1 operation other source other']);
+  const interruption = activity(10, 'op', 1, 'interrupted', reason);
+  assert.ok(!flow('interrupted', 1, [interruption]).unknowns.includes('Open activity intervals excluded'));
+  for (const report of [flow('stopping', 1, [cancel(1)]), flow('stopped', 2, [cancel(2, { sourceId: 'foreign' })]),
+    flow('stopped', 2, [cancel(2, { missionId: 'foreign' })]), flow('stopped', 2, [cancel(2, { repositoryId: 'foreign' })]),
+    flow('interrupted', 1, [activity(9, 'op', 1, 'interrupted', reason)])]) {
+    assert.ok(report.unknowns.includes('Open activity intervals excluded'));
+  }
+  const stale = activity(11, 'sibling', 2, 'running', 'stale work');
+  assert.ok(flow('stopped', 2, [cancel(2), stale]).unknowns.some(value => /identity rejected.*source sibling/.test(value)));
+});
+
+test('pending termination leaves diagnostics open and stops measuring nested work (PX-0068.01 F1)', () => {
+  const event = (id: number, sourceId: string, details: object) => ({ id, eventType: 'mission.current-work', createdAt: instant(id),
+    eventData: JSON.stringify({ repositoryId: 'repo', missionId: 'px-1', operationId: 'op', sourceId, operationGeneration: 1,
+      revision: 'rev', phase: 'review', state: 'running', ...details }) });
+  const request = { workflowBoundary: 'stop-request' };
+  const uncertain = { workflowBoundary: 'ownership-uncertain', state: 'blocked' };
+  for (const pending of [request, uncertain]) {
+    const history = [event(1, 'op', {}), event(2, 'review-child', {}), event(3, 'repair-child', { purpose: 'repair' }),
+      event(5, 'op', pending), event(20, 'op', request), event(21, 'repair-child', { state: 'ended' })];
+    const open = verificationStatistics({ repositoryId: 'repo', operations: [{ ...operation(), phase: 'stopping' }],
+      history, lifecycle: [] });
+    assert.ok(open.unknowns.some(value => value.endsWith('source repair-child')));
+    const settled = verificationStatistics({ repositoryId: 'repo', operations: [{ ...operation(), phase: 'stopped', generation: 2 }],
+      history: [...history, event(40, 'op', { state: 'cancelled', workflowBoundary: 'settlement' })], lifecycle: [] });
+    assert.equal(settled.repairMs, 2);
+    assert.equal(settled.reReviewMs, 3);
+    assert.ok(!settled.unknowns.includes('Open activity intervals excluded'));
+  }
+});
+
+test('a malformed retained activity reports an unknown measurement', () => {
+  const report = verificationStatistics({ repositoryId: 'repo', operations: [operation()], lifecycle: [],
+    history: [{ eventType: 'mission.current-work', createdAt: instant(1), eventData: JSON.stringify({
+      repositoryId: 'repo', missionId: 'px-1', operationId: 'op', operationGeneration: 1,
+      sourceId: 'op', phase: 'review', state: 'invalid', revision: 'rev',
+    }) }] });
+  assert.ok(report.unknowns.includes('Malformed activity observation for px-1'));
 });

@@ -1,4 +1,6 @@
-/** Closed activity intervals of one repository's history, kept in the order the activity transition owner applies them. */
+import { reconcileExecutionActivity, type ExecutionActivity, type ExecutionActivitySnapshot } from '../../domain/execution-activity.js';
+
+/** Closed activity intervals of one repository's history, kept in publication order. */
 export type Interval = readonly [number, number];
 
 export function interval(start: string | null, end: string | null): Interval[] {
@@ -6,40 +8,48 @@ export function interval(start: string | null, end: string | null): Interval[] {
   return Number.isFinite(a) && Number.isFinite(b) && b >= a ? [[a, b]] : [];
 }
 
-export type ActivityEvent = { repositoryId?: string; missionId: string; operationId: string;
-  operationGeneration?: number | null; sourceId?: string; revision?: string | null; attempt?: number | null;
-  phase: string; state: string; purpose?: 'repair' };
+export type ActivityEvent = ExecutionActivity & { readonly sourceId: string };
+type OpenSource = { phase: string; start: string; event: ActivityEvent };
 
 export class ActivityCosts {
-  readonly sources = new Map<string, { phase: string; start: string; event: ActivityEvent }>();
+  readonly sources = new Map<string, OpenSource>();
   readonly repair: Interval[] = [];
   readonly review: Interval[] = [];
   readonly waiting: Interval[] = [];
   private readonly seenReview = new Set<string>();
-  /** Source keys of each operation, bottom frame first: the stack the activity transition owner keeps. */
-  private readonly stacks = new Map<string, string[]>();
-  accept(event: ActivityEvent, at: string): void {
-    const key = JSON.stringify([event.operationId, event.sourceId]);
-    const stack = this.stacks.get(event.operationId ?? '') ?? [];
-    this.stacks.set(event.operationId ?? '', stack);
-    const index = stack.indexOf(key);
-    // As in the transition owner, a running event for a frame closes every frame above it: the owner of the lower
-    // frame took the work back, so the frames above it ended without publishing a terminal of their own.
-    if (event.state === 'running' && index >= 0) {
-      for (const above of stack.splice(index + 1)) { this.closeSource(above, at); }
+  // Keep an unfinished operation diagnostic even when a later operation starts.
+  private readonly operations = new Map<string, ExecutionActivitySnapshot>();
+  accept(event: ActivityEvent): void {
+    const operation = JSON.stringify([event.missionId, event.operationId]);
+    const previous = this.operations.get(operation) ?? null;
+    const { sourceId } = event;
+    const outcome = reconcileExecutionActivity(previous, event, sourceId);
+    if (!outcome.accepted || !outcome.snapshot) { return; }
+    const snapshot = outcome.snapshot;
+    // Pre-fence history reused a source for separate, explicitly ended brackets.
+    const legacySource = event.operationGeneration === null || event.operationGeneration === undefined;
+    this.operations.set(operation, legacySource && event.state === 'ended'
+      ? { ...snapshot, closedSources: snapshot.closedSources.filter(source => source !== sourceId) } : snapshot);
+    this.measureSources(operation, previous, snapshot, event);
+  }
+  private measureSources(operation: string, previous: ExecutionActivitySnapshot | null, snapshot: ExecutionActivitySnapshot, event: ActivityEvent): void {
+    const { sourceId, occurredAt } = event;
+    const key = (source: string) => JSON.stringify([operation, source]);
+    const prior = this.sources.get(key(sourceId));
+    const continuing = new Set(snapshot.frames.map(frame => frame.event));
+    const measuredUntil = previous?.pendingTermination?.occurredAt ?? occurredAt;
+    for (const frame of previous?.frames ?? []) {
+      if (continuing.has(frame.event)) { continue; }
+      const frameKey = key(frame.sourceId);
+      const open = this.sources.get(frameKey);
+      if (open) { this.close(open, measuredUntil); this.sources.delete(frameKey); }
     }
-    const prior = this.sources.get(key);
-    if (prior) { this.close(prior, at); }
-    if (event.state !== 'running') { this.sources.delete(key); if (index >= 0) { stack.splice(index, 1); } return; }
-    const phase = this.reviewPhase(event, prior?.phase);
-    this.sources.set(key, { phase, start: at, event });
-    if (index < 0) { stack.push(key); }
+    if (continuing.has(event) && event.state === 'running') {
+      const phase = this.reviewPhase(event, prior?.phase);
+      this.sources.set(key(sourceId), { phase, start: occurredAt, event });
+    }
   }
-  private closeSource(key: string, at: string): void {
-    const open = this.sources.get(key);
-    if (open) { this.close(open, at); this.sources.delete(key); }
-  }
-  private close(prior: { phase: string; start: string }, at: string): void {
+  private close(prior: OpenSource, at: string): void {
     const times = interval(prior.start, at);
     if (['repair', 'review-response', 'recovery'].includes(prior.phase)) { this.repair.push(...times); }
     if (prior.phase === 're-review') { this.review.push(...times); }

@@ -1,7 +1,7 @@
 import type { OperationalHistoryEntry, BoardLaneEventEntry, ReboundRepairHistoryEntry } from '../ports/operation-history.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
 import type { ReportingWindow } from '../../domain/decision-window.js';
-import { workflowObservationAuthorization, type WorkflowOperation } from '../../domain/workflow-operation.js';
+import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import { flowElapsedOwnership, type FlowElapsedOwnership } from './flow-elapsed-ownership.js';
 import { observedFlowMissions, type ObservedFlowMission } from './flow-mission-facts.js';
 import type { ObservationDiagnostic } from './verification-diagnostic.js';
@@ -15,6 +15,8 @@ import { completeDependencyNodes, longestDependencyPath, type DependencyNode } f
 import { verificationModelStatistics, type PolicyModelValues, type VerificationModelStatistics } from './verification-model-statistics.js';
 import { firstByKey, groupByKey } from './population-index.js';
 import { ActivityCosts, interval, type ActivityEvent, type Interval } from './verification-activity-costs.js';
+import { authorizeHistoricalActivity } from './execution-activity-history.js';
+import { parseExecutionActivityData } from '../recording/execution-activity-recorder.js';
 import { REVIEW_START_DECISION_EVENT } from '../verification-policy/review-start-decision.js';
 import { HUMAN_REVIEW_WITHDRAWAL_EVENT } from '../verification-policy/review-start-decision.js';
 import { REVIEW_START_OUTCOME_EVENT } from '../verification-policy/review-start-outcome.js';
@@ -259,12 +261,13 @@ function activityCosts(input: VerificationStatisticsInput, missions: ReadonlySet
   const publications = new Set<string>();
   for (const entry of input.history) {
     if (entry.eventType !== 'mission.current-work') { continue; }
-    const event = readActivityEvent(entry.eventData, input.repositoryId, missions, operations, unknowns, diagnostics);
+    const event = readActivityEvent(entry, input.repositoryId, missions, operations, unknowns, diagnostics);
     if (!event?.sourceId) { continue; }
-    const publication = JSON.stringify([event.operationId, event.operationGeneration, event.sourceId, event.phase, event.state, entry.createdAt]);
+    const publication = JSON.stringify([event.missionId, event.operationId, event.operationGeneration, event.sourceId,
+      event.workflowBoundary, event.phase, event.state, entry.createdAt]);
     if (publications.has(publication)) { continue; }
     publications.add(publication);
-    costs.accept(event, entry.createdAt);
+    costs.accept(event);
   }
   if (costs.sources.size) { unknowns.add('Open activity intervals excluded'); }
   for (const { phase, event } of costs.sources.values()) {
@@ -280,41 +283,47 @@ function activityCosts(input: VerificationStatisticsInput, missions: ReadonlySet
     reReviewMs: costs.review.length ? intervalUnionMs(costs.review) : null, waiting: costs.waiting };
 }
 
-function readActivityEvent(eventData: string, repositoryId: string, missions: ReadonlySet<string> | undefined,
+function readActivityEvent(entry: OperationalHistoryEntry, repositoryId: string, missions: ReadonlySet<string> | undefined,
   operations: ReadonlyMap<string, WorkflowOperation>,
   unknowns: Set<string>, diagnostics: ObservationDiagnostic[]): ActivityEvent | null {
-  let event: ActivityEvent;
-  try { event = JSON.parse(eventData) as ActivityEvent; }
+  const event = decodeActivityRow(entry, repositoryId, missions, unknowns, diagnostics);
+  if (!event?.sourceId) { return null; }
+  const parsed = parseExecutionActivityData(event, entry.createdAt, entry.id);
+  if (!parsed) {
+    unknowns.add(`Malformed activity observation for ${event.missionId}`);
+    return null;
+  }
+  const operation = operations.get(parsed.operationId);
+  const observed = authorizeHistoricalActivity(operation, { repositoryId, missionId: parsed.missionId,
+    operationId: parsed.operationId, generation: parsed.operationGeneration }, { ...parsed, sourceId: event.sourceId }, event.ownerAccepted);
+  if (operation && observed.authorization !== 'authorized') {
+    unknowns.add(`Activity workflow identity rejected for ${parsed.missionId} operation ${parsed.operationId} source ${event.sourceId}`);
+  }
+  if (observed.authorization === 'unavailable') {
+    unknowns.add(`Activity workflow join unavailable for ${parsed.missionId} operation ${parsed.operationId} source ${event.sourceId}`);
+  }
+  return observed.accepted ? { ...parsed, sourceId: event.sourceId, workflowBoundary: observed.boundary } : null;
+}
+
+function decodeActivityRow(entry: OperationalHistoryEntry, repositoryId: string, missions: ReadonlySet<string> | undefined,
+  unknowns: Set<string>, diagnostics: ObservationDiagnostic[]): ActivityIdentity | null {
+  let event: ActivityIdentity;
+  try { event = JSON.parse(entry.eventData) as ActivityIdentity; }
   catch { unknowns.add('Unreadable activity boundaries'); return null; }
-  if (event.repositoryId !== repositoryId) { return null; }
+  if (!event || event.repositoryId !== repositoryId) { return null; }
   if (missions && !missions.has(event.missionId)) { return null; }
   if (incompleteActivityIdentity(event)
     && !recordActivityIdentityDiagnostic(event, repositoryId, unknowns, diagnostics)) { return null; }
-  const operation = event.operationId ? operations.get(event.operationId) : undefined;
-  if (!authorizedActivityEvent(event, repositoryId, operation, unknowns)) { return null; }
-  return event;
+  return typeof event.sourceId === 'string' && event.sourceId.trim() ? event : null;
 }
 
-/** An activity boundary belongs to the durable operation it names, and to a generation that operation authorizes. */
-function authorizedActivityEvent(event: ActivityEvent, repositoryId: string, operation: WorkflowOperation | undefined,
-  unknowns: Set<string>): boolean {
-  const authorization = workflowObservationAuthorization(operation, { repositoryId,
-    missionId: event.missionId, operationId: event.operationId, generation: event.operationGeneration }, 'activity');
-  if (operation && authorization !== 'authorized') {
-    unknowns.add(`Activity workflow identity rejected for ${event.missionId || 'unknown mission'} operation ${event.operationId || 'unknown'} source ${event.sourceId ?? 'unknown'}`);
-    return false;
-  }
-  if (authorization === 'unavailable') {
-    unknowns.add(`Activity workflow join unavailable for ${event.missionId || 'unknown mission'} operation ${event.operationId} source ${event.sourceId ?? 'unknown'}`);
-  }
-  return true;
-}
-
+type ActivityIdentity = Record<string, unknown> & { repositoryId?: string; missionId: string; operationId: string;
+  operationGeneration?: number | null; sourceId?: string; revision?: string | null; phase: string; state: string; ownerAccepted?: boolean };
 /** A boundary without a source, operation and generation cannot be joined to one workflow run. */
-const incompleteActivityIdentity = (event: ActivityEvent): boolean => !event.sourceId || !event.operationId
+const incompleteActivityIdentity = (event: ActivityIdentity): boolean => typeof event.sourceId !== 'string' || !event.sourceId.trim() || !event.operationId
   || event.operationGeneration === null || event.operationGeneration === undefined
   || event.state === 'running' && !event.revision;
-function recordActivityIdentityDiagnostic(event: ActivityEvent, repositoryId: string, unknowns: Set<string>,
+function recordActivityIdentityDiagnostic(event: ActivityIdentity, repositoryId: string, unknowns: Set<string>,
   diagnostics: ObservationDiagnostic[]): boolean {
   const message = `Activity identity incomplete for ${event.missionId || 'unknown mission'} operation ${event.operationId || 'unknown'} source ${event.sourceId ?? 'unknown'}`;
   const recovery = 'inspect the retained activity and workflow identities';

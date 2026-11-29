@@ -31,6 +31,11 @@ export type ExecutionActivityStage =
 export type ExecutionActivityState = 'running' | 'ended' | 'blocked' | 'interrupted' | 'cancelled';
 export type ExecutionActivityActor = 'parallix' | 'lead' | 'human' | 'external' | 'unattributed' | AgentFamily;
 export type ExecutionTimeState = 'working' | 'waiting' | 'held';
+export type WorkflowActivityBoundary = 'admission' | 'stop-request' | 'ownership-uncertain' | 'settlement';
+
+export function isPendingTermination(boundary: WorkflowActivityBoundary | undefined): boolean {
+  return boundary === 'stop-request' || boundary === 'ownership-uncertain';
+}
 
 export interface ExecutionActivity {
   readonly purpose?: 'repair';
@@ -38,6 +43,7 @@ export interface ExecutionActivity {
   /** Correlates the events of one operation. Not a durable run identity. */
   readonly operationId: string;
   readonly operationGeneration?: number | null;
+  readonly workflowBoundary?: WorkflowActivityBoundary;
   readonly revision?: string | null;
   readonly attempt?: number | null;
   readonly dependencies?: readonly string[] | null;
@@ -123,6 +129,8 @@ export interface ExecutionActivitySnapshot {
   readonly supersededOperations: readonly string[];
   readonly retainedBlocker: ExecutionActivity | null;
   readonly terminal: ExecutionActivity | null;
+  /** The first recorded termination boundary, while its sources still await settlement. */
+  readonly pendingTermination?: ExecutionActivity;
 }
 
 export interface ExecutionActivityAdvance {
@@ -153,11 +161,40 @@ export function reconcileExecutionActivity(
 ): ExecutionActivityAdvance {
   requireActivityIdentity(previous, event, sourceId);
   if (!mayPublishActivity(previous, event, admittedExecutionId)) { return { snapshot: previous, accepted: false }; }
+  if (sourceId === event.operationId && isPendingTermination(event.workflowBoundary)) {
+    return markPendingTermination(previous, event);
+  }
   if (previous && previous.operationId !== event.operationId && event.state !== 'running') {
     return { snapshot: previous, accepted: false };
   }
   const state = previous?.operationId === event.operationId ? previous : beginActivity(previous, event);
-  if (state.closedSources.includes(sourceId)) { return { snapshot: state, accepted: false }; }
+  if (state.terminal?.workflowBoundary === 'settlement') { return { snapshot: state, accepted: false }; }
+  if (isWorkflowSettlement(event, sourceId)) {
+    return { accepted: true, snapshot: settleActivity(state, event, sourceId) };
+  }
+  return applySourceActivity(state, event, sourceId);
+}
+
+function isWorkflowSettlement(event: ExecutionActivity, sourceId: string): boolean {
+  return sourceId === event.operationId && event.workflowBoundary === 'settlement'
+    && (event.state === 'cancelled' || event.state === 'interrupted');
+}
+
+function markPendingTermination(previous: ExecutionActivitySnapshot | null, event: ExecutionActivity): ExecutionActivityAdvance {
+  if (previous?.operationId !== event.operationId || previous.terminal?.workflowBoundary === 'settlement') {
+    return { snapshot: previous, accepted: false };
+  }
+  return { accepted: true, snapshot: { ...previous, pendingTermination: previous.pendingTermination ?? event } };
+}
+
+function settleActivity(state: ExecutionActivitySnapshot, event: ExecutionActivity, sourceId: string): ExecutionActivitySnapshot {
+  const { pendingTermination: _pending, ...settled } = state;
+  return { ...settled, frames: [], retainedBlocker: null, terminal: event,
+    closedSources: [...new Set([...state.closedSources, ...state.frames.map(frame => frame.sourceId), sourceId])] };
+}
+
+function applySourceActivity(state: ExecutionActivitySnapshot, event: ExecutionActivity, sourceId: string): ExecutionActivityAdvance {
+  if (state.pendingTermination || state.closedSources.includes(sourceId)) { return { snapshot: state, accepted: false }; }
   const index = state.frames.findIndex(frame => frame.sourceId === sourceId);
   if (event.state === 'blocked' && index < 0 && state.frames.length) {
     return { snapshot: state, accepted: false };
@@ -218,7 +255,7 @@ export function projectExecutionActivity(
 }
 
 function observeActivity(snapshot: ExecutionActivitySnapshot, options: ActivityObservation): ObservedExecutionFacts {
-  const event = snapshot.frames.at(-1)?.event ?? snapshot.terminal;
+  const event = snapshot.pendingTermination ?? snapshot.frames.at(-1)?.event ?? snapshot.terminal;
   const blocker = snapshot.retainedBlocker;
   if (!event || ['ended', 'interrupted', 'cancelled'].includes(event.state)) {
     return { operationId: snapshot.operationId, currentWork: null, blockingReason: blocker?.blockedReason ?? null };

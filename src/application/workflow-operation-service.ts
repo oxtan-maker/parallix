@@ -335,8 +335,12 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
       if (!current) { throw new Error('Workflow owner is missing'); }
       requireWorkflowOwner(current, generation);
       if (event.operationId !== current.id || event.missionId !== current.missionId) { throw new Error('Activity belongs to another execution'); }
-      const observed = event.processId === current.owner!.pid && !event.processIdentity
-        ? { ...event, processIdentity: current.owner!.identity } : event;
+      if (event.workflowBoundary || event.state === 'cancelled' || event.state === 'interrupted'
+        || (event.operationGeneration ?? generation) !== generation) {
+        throw new Error('Activity does not match the claimed workflow generation or producer state');
+      }
+      const observed = { ...event, operationGeneration: generation,
+        processIdentity: event.processId === current.owner!.pid ? event.processIdentity ?? current.owner!.identity : event.processIdentity };
       await this._operations.activity.publish(observed, sourceId);
     });
   }
@@ -422,7 +426,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
       if (!current || current.generation !== stopping.generation || current.phase !== 'stopping') { throw new Error('Stop ownership changed'); }
       const stopped = { ...current, ...settleWorkflowStop(current, new Date().toISOString()) };
       await this._operations.replace(stopped, current.generation);
-      // The stop is produced by the generation it fenced, not by the advanced fence it leaves behind.
+      // Retain the fence that the administrative settlement revoked.
       await this.publish({ ...stopped, generation: current.generation }, 'cancelled', 'workflow stopped; mission retained');
     });
     return completed({ stopped: true, operationId: stopping.id });
@@ -460,12 +464,20 @@ function actionableBlocker(snapshots: readonly ExecutionActivitySnapshot[], oper
 function executionActivity(operation: WorkflowOperation, state: ExecutionActivity['state'], summary: string,
   publisher = operation.owner, revision: string | null = null): ExecutionActivity {
   return { missionId: operation.missionId, operationId: operation.id, operationGeneration: operation.generation,
+    workflowBoundary: activityBoundary(operation, state),
     revision,
     phase: operationPhase(operation.command),
     state, summary, actor: operation.activityActor ?? activityActor(state), model: null,
     timeState: operationTimeState(state, publisher, summary),
     agent: operation.agent ? agentFamily(operation.agent) : null, processId: publisher?.pid ?? null, processIdentity: publisher?.identity ?? null,
     blockedReason: state === 'blocked' ? summary : null, occurredAt: new Date().toISOString() };
+}
+
+function activityBoundary(operation: WorkflowOperation, state: ExecutionActivity['state']): ExecutionActivity['workflowBoundary'] {
+  if (operation.phase === 'accepted') { return 'admission'; }
+  if (operation.phase === 'stopped' || operation.phase === 'interrupted') { return 'settlement'; }
+  if (operation.phase === 'stopping') { return state === 'blocked' ? 'ownership-uncertain' : 'stop-request'; }
+  return undefined;
 }
 
 function operationPhase(command: WorkflowOperation['command']): ExecutionActivity['phase'] {

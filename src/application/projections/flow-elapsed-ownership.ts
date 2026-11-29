@@ -1,9 +1,10 @@
 import { parseExecutionActivityData } from '../recording/execution-activity-recorder.js';
-import { historicalActivityReplay, type HistoricalActivityInterval,
+import { authorizeHistoricalActivity, historicalActivityReplay, type HistoricalActivityInterval,
   type HistoricalActivityPublication } from './execution-activity-history.js';
 import type { LifecycleHistoryEntry, OperationalHistoryEntry } from '../ports/operation-history.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
 import { workflowObservationAuthorization, type WorkflowOperation } from '../../domain/workflow-operation.js';
+import type { ExecutionActivity } from '../../domain/execution-activity.js';
 
 export type FlowTimeState = 'working' | 'waiting' | 'held';
 export interface FlowOwnershipRow {
@@ -42,8 +43,9 @@ type MissionWindow = { readonly missionId: string; readonly start: number; reado
   readonly laneEvents: readonly LifecycleHistoryEntry[] };
 type IndexedHistoryEntry = { readonly entry: OperationalHistoryEntry; readonly value: Record<string, unknown> };
 type HistoryIndex = ReadonlyMap<string, ReadonlyMap<string, readonly IndexedHistoryEntry[]>>;
+type AcceptedActivity = IndexedHistoryEntry & { readonly event: ExecutionActivity };
 type ActivityReplay = { readonly intervals: readonly HistoricalActivityInterval[];
-  readonly accepted: readonly IndexedHistoryEntry[]; readonly operation: readonly IndexedHistoryEntry[] };
+  readonly accepted: readonly AcceptedActivity[]; readonly operation: readonly IndexedHistoryEntry[] };
 
 /**
  * Reconcile refined-to-first-delivery wall time from existing durable owners.
@@ -79,10 +81,9 @@ export function flowElapsedOwnership(input: {
   });
   const terminalStates = { blocked: 0, interrupted: 0, cancelled: 0 };
   for (const window of windows) {
-    for (const { value } of activity.get(window.missionId)!.accepted) {
-      const activity = value as Activity;
-      if (activity.state && activity.state in terminalStates) {
-        terminalStates[activity.state as keyof typeof terminalStates]++;
+    for (const { event } of activity.get(window.missionId)!.accepted) {
+      if (event.workflowBoundary !== 'ownership-uncertain' && event.state in terminalStates) {
+        terminalStates[event.state as keyof typeof terminalStates]++;
       }
     }
   }
@@ -151,13 +152,19 @@ function replayActivity(repositoryId: string, history: HistoryIndex, operations:
     if (typeof value.sourceId !== 'string' || !value.sourceId.trim()) {
       defects.add(`Activity source identity missing for ${window.missionId}`); return [];
     }
-    const event = parseExecutionActivityData(value, entry.createdAt, entry.id);
-    if (!event) { defects.add(`Malformed activity observation for ${window.missionId}`); return []; }
+    const parsed = parseExecutionActivityData(value, entry.createdAt, entry.id);
+    if (!parsed) { defects.add(`Malformed activity observation for ${window.missionId}`); return []; }
+    const observed = authorizeHistoricalActivity(operations.get(parsed.operationId), { repositoryId,
+      missionId: parsed.missionId, operationId: parsed.operationId, generation: parsed.operationGeneration },
+      { ...parsed, sourceId: value.sourceId }, typeof value.ownerAccepted === 'boolean' ? value.ownerAccepted : undefined);
+    if (!observed.accepted) { return []; }
+    const event = { ...parsed, workflowBoundary: observed.boundary };
     return [{ at, id: entry.id, sourceId: value.sourceId, event, indexed: { entry, value } }];
   }).sort((a, b) => a.at - b.at);
   const replay = historicalActivityReplay(publications, window.end, defects);
   return { intervals: replay.intervals,
-    accepted: publications.filter(publication => replay.accepted.has(publication.event)).map(publication => publication.indexed),
+    accepted: publications.filter(publication => replay.accepted.has(publication.event))
+      .map(({ event, indexed }) => ({ ...indexed, event })),
     operation: publications.filter(publication => isWorkflowCompletion(publication.event)
       ? replay.currentTerminals.has(publication.event)
         && workflowCompletionAuthorized(repositoryId, operations, publication)
@@ -174,7 +181,7 @@ function workflowCompletionAuthorized(repositoryId: string, operations: Readonly
   const operation = operations.get(event.operationId);
   return publication.sourceId === event.operationId && operation?.phase === 'completed'
     && workflowObservationAuthorization(operation, { repositoryId, missionId: event.missionId,
-      operationId: event.operationId, generation: event.operationGeneration }, 'activity') === 'authorized';
+      operationId: event.operationId, generation: event.operationGeneration }) === 'authorized';
 }
 
 function activitySegments(window: MissionWindow, defects: Set<string>, intervals: readonly HistoricalActivityInterval[]): Segment[] {
@@ -249,10 +256,9 @@ function rebaseSegments(repositoryId: string, history: HistoryIndex, window: Mis
 }
 
 function leadHandoffSegments(repositoryId: string, history: HistoryIndex, window: MissionWindow,
-  currentWork: readonly IndexedHistoryEntry[]): Segment[] {
-  const running = sortedByInstant(currentWork.flatMap(({ entry, value }) => {
-    const activity = value as Activity;
-    return activity.state === 'running'
+  currentWork: readonly AcceptedActivity[]): Segment[] {
+  const running = sortedByInstant(currentWork.flatMap(({ entry, event }) => {
+    return event.state === 'running' && event.workflowBoundary !== 'stop-request'
       ? [{ at: Date.parse(entry.createdAt), id: entry.id }] : [];
   }).filter(event => Number.isFinite(event.at)), event => event.at, event => event.id, () => true);
   return indexed(history, 'lead.operator-judgment', window.missionId).flatMap(({ entry, value: raw }) => {
@@ -439,8 +445,5 @@ function indexHistory(entries: readonly OperationalHistoryEntry[]): HistoryIndex
 }
 
 function indexed(history: HistoryIndex, eventType: string, missionId: string): readonly IndexedHistoryEntry[] {
-  const entries = history.get(eventType)?.get(missionId) ?? [];
-  return eventType === 'mission.current-work'
-    ? entries.filter(({ value }) => value.ownerAccepted !== false)
-    : entries;
+  return history.get(eventType)?.get(missionId) ?? [];
 }
