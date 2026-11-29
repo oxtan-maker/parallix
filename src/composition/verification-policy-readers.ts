@@ -10,7 +10,7 @@ import type { RepositoryId } from '../domain/repository.js';
 import { loadEffectiveConfig } from '../adapters/config/product-config.js';
 import { createPolicyArtifactLoader } from '../adapters/config/verification-policy.js';
 import { createGitChangeIdentity } from '../adapters/git/change-identity.js';
-import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
+import { resolveMissionBaseBranch, snapshotWorktreeTopology } from '../adapters/git/worktree.js';
 import { processLivenessProbe } from '../adapters/process/process-liveness.js';
 import type { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { SqliteIntegrationValidationReader } from '../adapters/sqlite/integration-validation-reader.js';
@@ -33,7 +33,7 @@ export function createVerificationPolicyReaders(
   rootDir: string,
   configuration: ParallixConfiguration,
   services: VerificationPolicyReaderServices,
-  missionCheckout?: { readonly slug: string; readonly branch: string },
+  missionCheckout?: { readonly slug: string; readonly branch: string; readonly targetBranch: string },
 ): Pick<ReviewStartPolicyPorts, 'configuration' | 'loadPolicy' | 'identity'> & {
   readonly readHistoryFor: (_slug: string, _signal?: AbortSignal) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
 } {
@@ -56,7 +56,8 @@ export function createVerificationPolicyReaders(
       integrationValidation: id => validations.read(id), isProcessAlive: processLivenessProbe });
     gates.beginRead(snapshot);
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
-      lifecycle: services.lifecycle, operations, identity },
+      lifecycle: services.lifecycle, operations, identity,
+      targetBranch: () => missionCheckout?.targetBranch ?? resolveMissionBaseBranch(slug, rootDir, { gitFn: snapshot.git }) },
     { repositoryId: services.repositoryId, missionId: missionId(slug) });
   };
   return {

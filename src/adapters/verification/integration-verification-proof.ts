@@ -106,7 +106,7 @@ function reusablePlan(coverage: Coverage | null, configured: readonly Gate[] | n
 }
 
 function successfulOutcomes(pending: Pending, outcomes: readonly Outcome[]): boolean {
-  return pending.gates.length === pending.configured.length && outcomes.length === pending.gates.length
+  return sameIntegrationGatePlan(pending.gates, pending.configured) && outcomes.length === pending.gates.length
     && pending.gates.every(gate => outcomes.some(outcome => outcome.key === gate.key
       && outcome.command === gate.command && outcome.exitCode === 0));
 }
@@ -180,8 +180,7 @@ function reusableEvidence(pending: Pending, outcomes: readonly Outcome[], finish
 }
 
 function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], disposition: 'passed' | 'failed' | 'cancelled',
-  configuration?: ParallixConfiguration): boolean {
-  const finishedAt = new Date().toISOString();
+  finishedAt: string, configuration?: ParallixConfiguration): boolean | null {
   try {
     const evidence = disposition === 'passed' ? reusableEvidence(pending, outcomes, finishedAt, configuration) : null;
     if (evidence) {
@@ -197,7 +196,7 @@ function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], di
       configured: pending.configured.map(({ key, command }) => ({ key, command })),
       outcomes: [...outcomes] } satisfies RunRecord, { mode: 0o600 });
     return false;
-  } catch { return false; }
+  } catch { return null; }
 }
 
 /** The executor's integration run observation for this checkout, if any. */
@@ -445,17 +444,20 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
         operatorInvocation: context.operatorInvocation }).catch(() => undefined);
     }
     if (!pending) { return null; }
-    return { complete: (outcomes, disposition) => {
-      const reusable = finishIntegrationRun(pending, outcomes, disposition, configuration);
-      // Best effort and unawaited: the gate executor settles synchronously and a lost write is an unknown outcome, never a wrong one.
-      if (testsAction && disposition !== 'cancelled') {
-        void testsAction.settle({ missionId: context.missionId, gateRunId: pending.run.gateRunId, passed: disposition === 'passed' }).catch(() => undefined);
+    return { complete: async (outcomes, disposition) => {
+      const finishedAt = new Date().toISOString();
+      const reusable = finishIntegrationRun(pending, outcomes, disposition, finishedAt, configuration);
+      // Await the bounded observer so the next selection can use this run's durable verdict.
+      if (testsAction && reusable !== null && (disposition === 'failed'
+        || (disposition === 'passed' && successfulOutcomes(pending, outcomes)))) {
+        await testsAction.settle({ missionId: context.missionId, gateRunId: pending.run.gateRunId,
+          passed: disposition === 'passed', finishedAt }).catch(() => undefined);
       }
-      if (!reports) { return reusable; }
-      // The settlement is awaited by the executor so a short-lived command still delivers its terminal result.
-      return publishReport(reports, root, gateRunReport(context.missionId,
-        { ...pending.run, finishedAt: new Date().toISOString(), revision: pending.revision, gates: pending.gates, outcomes }, disposition, pending.configured))
-        .then(() => reusable);
+      if (reports) {
+        await publishReport(reports, root, gateRunReport(context.missionId,
+          { ...pending.run, finishedAt, revision: pending.revision, gates: pending.gates, outcomes }, disposition, pending.configured));
+      }
+      return reusable ?? false;
     } };
   } };
 }

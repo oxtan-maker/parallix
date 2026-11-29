@@ -3,6 +3,9 @@ import type { Review, ReviewRound, ReviewerDecision } from '../../domain/review.
 import { isEffectiveReviewerResult } from '../../domain/reviewer-result.js';
 import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
 import type { MissionId } from '../../domain/mission.js';
+import type { GateCheckout, GateEvidenceScope } from '../ports/gate-evidence.js';
+import type { OperationalHistoryEntry } from '../ports/operation-history.js';
+import type { ChangeIdentityPort } from '../approval-coverage.js';
 import type { ReviewOutcomeFacts, ReviewRebuttalOutcome, ReviewStartDecision, ReviewStartFailure,
   ReviewStartOutcome, ReviewStartOutcomeInput, ReviewStartPolicyPorts, ReviewVerdictSource } from '../ports/verification-policy.js';
 
@@ -13,6 +16,73 @@ export function reviewStartOutcomeKey(startKey: string): string { return `review
 
 export function reviewStartOutcome(input: ReviewStartOutcomeInput): ReviewStartOutcome {
   return { ...input, schemaVersion: 1, idempotencyKey: reviewStartOutcomeKey(input.startKey), recordedAt: new Date().toISOString() };
+}
+
+export interface SettledTestsRun {
+  readonly id: string;
+  readonly changeIdentity: string;
+  readonly startedAt: number;
+  readonly settledAt: number;
+  readonly passed: boolean;
+}
+
+function testsOutcomesInScope(scope: GateEvidenceScope, outcomeRows: readonly OperationalHistoryEntry[]): Map<string, ReviewStartOutcome> {
+  const outcomes = new Map<string, ReviewStartOutcome>();
+  for (const row of outcomeRows) {
+    const outcome = JSON.parse(row.eventData) as ReviewStartOutcome;
+    if (outcome?.missionId === scope.missionId && (outcome.repositoryId ?? scope.repositoryId) === scope.repositoryId
+      && outcome.actualAction === 'tests' && typeof outcome.passed === 'boolean' && !outcomes.has(outcome.startKey)) {
+      outcomes.set(outcome.startKey, outcome);
+    }
+  }
+  return outcomes;
+}
+
+/** Join the binary outcome to its originating tests start before replaying a run. */
+export function settledTestsRuns(scope: GateEvidenceScope, startRows: readonly OperationalHistoryEntry[],
+  outcomeRows: readonly OperationalHistoryEntry[]): SettledTestsRun[] {
+  const outcomes = testsOutcomesInScope(scope, outcomeRows);
+  const starts = startRows.map(row => JSON.parse(row.eventData) as ReviewStartDecision)
+    .filter((start): start is ReviewStartDecision & { gateRunId: string; changeIdentity: string } =>
+      start?.missionId === scope.missionId && start.repositoryId === scope.repositoryId && start.actualAction === 'tests'
+      && typeof start.gateRunId === 'string' && start.gateRunId.length > 0
+      && typeof start.changeIdentity === 'string' && start.changeIdentity.length > 0)
+    .sort((left, right) => Date.parse(left.recordedAt) - Date.parse(right.recordedAt) || left.actionSequence - right.actionSequence);
+  const runs = new Map<string, SettledTestsRun>();
+  for (const start of starts) {
+    const outcome = outcomes.get(start.idempotencyKey);
+    if (typeof outcome?.passed !== 'boolean' || outcome.changeIdentity !== start.changeIdentity) { continue; }
+    const { gateRunId: id, changeIdentity } = start;
+    if (runs.has(id)) { continue; }
+    const startedAt = Date.parse(start.recordedAt);
+    const settledAt = Date.parse(outcome.gateFinishedAt ?? outcome.recordedAt);
+    if (!Number.isFinite(startedAt) || !Number.isFinite(settledAt) || settledAt < startedAt) { continue; }
+    runs.set(id, { id, changeIdentity, startedAt, settledAt, passed: outcome.passed });
+  }
+  const ordered = [...runs.values()];
+  // Older outcomes record append time. A delayed write cannot move the verdict past the next run on the same change.
+  const nextStart = new Map<string, number>();
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    const run = ordered[index];
+    ordered[index] = { ...run, settledAt: Math.min(run.settledAt, nextStart.get(run.changeIdentity) ?? Infinity) };
+    nextStart.set(run.changeIdentity, run.startedAt);
+  }
+  return ordered;
+}
+
+/** Include earlier reviewed changes while their recorded reviews or repairs still explain the replay. */
+export function testsRunsForChanges(runs: readonly SettledTestsRun[], checkout: GateCheckout | undefined,
+  rounds: readonly ReviewRound[], identity: ChangeIdentityPort | undefined, targetBranch?: string): readonly SettledTestsRun[] {
+  if (runs.length === 0 || !identity) { return []; }
+  const latest = rounds.at(-1);
+  const target = targetBranch ?? latest?.subject.change.targetBranch;
+  const current = target && checkout?.kind === 'present' ? identity.changeIdentity(checkout.revision, target) : null;
+  return runs.filter(run => {
+    if (run.changeIdentity === current) { return true; }
+    const round = rounds.findLast(item => Date.parse(item.startedAt) <= run.startedAt);
+    if (!round || (round === latest && !(round.decision?.kind === 'approved' && round.decision.revocation))) { return false; }
+    return run.changeIdentity === identity.changeIdentity(round.subject.revision, round.subject.change.targetBranch);
+  });
 }
 
 /** Elapsed milliseconds between two stored instants; null unless both parse and are in order. */
@@ -231,9 +301,10 @@ function ownedByOtherRepository(start: ReviewStartDecision, ports: Pick<ReviewSt
 }
 
 /** An integration tests action has no review round: its outcome is the verdict of the gate run it started, matched by gate run id. */
-function testsOutcome(start: ReviewStartDecision, passed: boolean): ReviewStartOutcomeInput {
+function testsOutcome(start: ReviewStartDecision, passed: boolean, gateFinishedAt?: string): ReviewStartOutcomeInput {
   return { startKey: start.idempotencyKey, repositoryId: start.repositoryId, missionId: start.missionId,
-    changeIdentity: start.changeIdentity, actualAction: 'tests', runDurationMs: null, reviewMs: null, humanWaitMs: null, findingCount: null, verdictSource: null, passed, rebuttal: null };
+    changeIdentity: start.changeIdentity, actualAction: 'tests', runDurationMs: null, reviewMs: null, humanWaitMs: null, findingCount: null, verdictSource: null, passed, rebuttal: null,
+    ...(gateFinishedAt ? { gateFinishedAt } : {}) };
 }
 
 /**
@@ -241,11 +312,11 @@ function testsOutcome(start: ReviewStartDecision, passed: boolean): ReviewStartO
  * its start stays an unknown outcome. Failure-isolated and bounded like every other settlement.
  */
 export async function settleTestsStartOutcome(missionId: MissionId, gateRunId: string, passed: boolean,
-  ports: ReviewStartPolicyPorts, deadlineMs: number): Promise<void> {
+  ports: ReviewStartPolicyPorts, deadlineMs: number, gateFinishedAt?: string): Promise<void> {
   await settleWithin(ports, deadlineMs, 'tests outcome settlement', async () => {
     await ports.writer.settleReviewStartOutcomes(missionId, start =>
       start.actualAction === 'tests' && start.gateRunId === gateRunId && !ownedByOtherRepository(start, ports)
-        ? testsOutcome(start, passed) : null);
+        ? testsOutcome(start, passed, gateFinishedAt) : null);
   });
 }
 

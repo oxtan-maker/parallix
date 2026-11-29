@@ -500,6 +500,11 @@ before the human-attributed findings.
 A direct `px review` can stand down a standing approval to start a fresh round.
 Landing stays an explicit operator handoff.
 
+Each completed integration test run on the same change contributes its own
+verdict to the next policy decision. A failed rerun can move the decision from
+`tests` to `repair-tests`. Use `px status <slug>` to see the recorded verdicts
+and the current integration test status.
+
 `px integrate <slug>` can complete that human turn when the current change
 already has both an agent approval and a complete passing integration-test
 action. The command records one human approval and moves the mission to

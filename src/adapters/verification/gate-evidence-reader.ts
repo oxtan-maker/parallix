@@ -107,6 +107,10 @@ function runningAttempt(run: IntegrationGateRun | null, operation: Pick<Workflow
   return live ? { attempt: null, startedAt: run.startedAt } : null;
 }
 
+function integrationRunIdentity(run: IntegrationGateRun | null): Pick<IntegrationGateEvidence, 'run'> {
+  return run?.gateRunId && (run.current || run.carried) ? { run: { id: run.gateRunId, status: run.status } } : {};
+}
+
 /**
  * Reads gate evidence where the gate executor leaves it: active verification
  * proofs for passing declared gates, recovery evidence captured for failing
@@ -191,6 +195,6 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
       && completedRebaseLineageForCheckout(worktree, marker.sha, checkout.revision, this._snapshot?.git ?? this._options.gitRunner));
     const gates = configured.map(gate => integrationOutcome(gate, checkout, run, marker, markerCarried));
     const running = runningAttempt(run, operation, checkout, this._options.isProcessAlive);
-    return { checkout, configured: configured.map(gate => gate.key), gates, running };
+    return { checkout, configured: configured.map(gate => gate.key), gates, running, ...integrationRunIdentity(run) };
   }
 }

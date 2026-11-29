@@ -35,7 +35,7 @@ function createVerificationActionPolicyPorts(
   services: ReviewStartObservationServices,
 ): Omit<ReviewStartPolicyPorts, 'diagnostic'> {
   const readers = createVerificationPolicyReaders(rootDir, configuration, services,
-    { slug, branch: missionBranchName(slug, rootDir) });
+    { slug, branch: missionBranchName(slug, rootDir), targetBranch });
   return {
     configuration: readers.configuration,
     repositoryId: services.repositoryId,

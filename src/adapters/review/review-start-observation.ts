@@ -43,7 +43,8 @@ export function testsActionObservationBinding(policy: Omit<ReviewStartPolicyPort
   return {
     observe: async facts => { await observePolicyTestsStart(facts, { ...policy, diagnostic }); },
     settle: async facts => {
-      await settleTestsStartOutcome(facts.missionId, facts.gateRunId, facts.passed, { ...policy, diagnostic }, REVIEW_START_OBSERVATION_DEADLINE_MS);
+      await settleTestsStartOutcome(facts.missionId, facts.gateRunId, facts.passed, { ...policy, diagnostic },
+        REVIEW_START_OBSERVATION_DEADLINE_MS, facts.finishedAt);
     },
   };
 }

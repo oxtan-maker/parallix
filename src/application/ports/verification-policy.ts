@@ -122,6 +122,8 @@ export interface ReviewStartOutcome {
    * (a human handoff ended by merge leaves no decision); absent on rows recorded before it was kept.
    */
   readonly passed?: boolean | null;
+  /** The integration gate run's durable finish time, when recorded at settlement. */
+  readonly gateFinishedAt?: string;
   readonly rebuttal: ReviewRebuttalOutcome | null;
   readonly recordedAt: string;
 }
