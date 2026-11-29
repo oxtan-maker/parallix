@@ -340,7 +340,7 @@ function loadSmokeHelpers() {
       // These direct commands are synthetic capture/timeout fixtures. Keep
       // coverage on this worker and the real helper, but never let a 30 ms
       // timeout interrupt a fixture's V8 write into the suite collector.
-      if (options.directCommand) { delete childEnv.NODE_V8_COVERAGE; }
+      if (options.directCommand) { childEnv.NODE_V8_COVERAGE = ''; }
       return smokeHelpers.runWorkflowAllowFail(root, childEnv, args, timeout, options);
     },
   };
@@ -350,9 +350,13 @@ test('synthetic smoke-capture children leave the suite coverage directory untouc
   const tempRoot = fs.mkdtempSync(path.join(originalTmpdir(), 'smoke-capture-coverage-'));
   const coverageRoot = path.join(tempRoot, 'coverage');
   fs.mkdirSync(coverageRoot);
+  const previousCoverage = process.env.NODE_V8_COVERAGE;
   try {
+    // Simulate the coverage environment on the test worker. Node can copy
+    // this value into a spawn environment that omits it.
+    process.env.NODE_V8_COVERAGE = coverageRoot;
     const { runWorkflowAllowFail } = loadSmokeHelpers();
-    const result = await runWorkflowAllowFail(tempRoot, { ...process.env, NODE_V8_COVERAGE: coverageRoot },
+    const result = await runWorkflowAllowFail(tempRoot, process.env,
       [process.execPath, '-e', 'process.stdout.write("synthetic capture fixture")'], 1000,
       { directCommand: true });
     assert.equal(result.status, 0);
@@ -360,6 +364,8 @@ test('synthetic smoke-capture children leave the suite coverage directory untouc
     assert.deepEqual(fs.readdirSync(coverageRoot), [],
       'synthetic scripts must not contribute raw payloads that timeout can truncate');
   } finally {
+    if (previousCoverage === undefined) { delete process.env.NODE_V8_COVERAGE; }
+    else { process.env.NODE_V8_COVERAGE = previousCoverage; }
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

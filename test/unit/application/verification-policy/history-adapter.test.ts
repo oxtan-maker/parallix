@@ -253,7 +253,7 @@ test('replays an integration repair before its current green proof and marks a d
   const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
   assert.ok(parsed.ok);
   const review = failedReview();
-  const repairs = [row('repair', 'pass', 12)];
+  const repairs = [row('repair', 'pass', 14)];
   const checkpoints = [cp('repair', 'e2e')];
   const facts = { identity: { branchHead: () => null, changeIdentity: (revision: string) => revision } };
   const repaired = [
@@ -263,11 +263,19 @@ test('replays an integration repair before its current green proof and marks a d
   ];
   const current = mapped(review, gate('pass', rev('c'), rev('c')), repairs, checkpoints, facts);
   assert.deepEqual(entries(current), [...repaired, { kind: 'verdict', check: 'tests', passed: true }]);
+  assert.equal(current.ok && current.tests, 'passed');
   assert.equal(deriveBelief(parsed.artifact, entries(current)).ok, true);
   const different = mapped(review, gate('pass', rev('c'), rev('d')), repairs, checkpoints, facts);
-  assert.deepEqual(entries(different), [...repaired, { kind: 'unmodelled-change' }]);
+  assert.deepEqual(entries(different), repaired, 'different-checkout evidence observed before repair cannot interrupt replay');
   assert.equal(different.ok && different.tests, 'not-current');
   assert.equal(deriveBelief(parsed.artifact, entries(different)).ok, true);
+
+  const earlierRepair = [row('repair', 'pass', 12)];
+  assert.deepEqual(entries(mapped(review, gate('pass', rev('c'), rev('c')), earlierRepair, checkpoints, facts)), entries(current));
+  const laterMismatch = mapped(review, gate('pass', rev('c'), rev('d')), earlierRepair, checkpoints, facts);
+  assert.deepEqual(entries(laterMismatch), [...repaired, { kind: 'unmodelled-change' }]);
+  assert.equal(laterMismatch.ok && laterMismatch.tests, 'not-current');
+  assert.equal(deriveBelief(parsed.artifact, entries(laterMismatch)).ok, true);
 });
 
 test('the green repair run remains current after the repaired revision gets a fresh approval (PX-0079)', () => {

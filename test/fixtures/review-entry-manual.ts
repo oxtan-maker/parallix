@@ -3,10 +3,12 @@
 // Run: node --import tsx --import ./test/bootstrap-parallix-home.ts test/fixtures/review-entry-manual.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { retainedRepairCase } from './review-repair-recovery.js';
-import { openRepairFixture, fixturePolicyBinding } from '../lib/integration-repair-fixture.js';
+import { openRepairFixture, fixturePolicyBinding, integrationGateCommand } from '../lib/integration-repair-fixture.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
@@ -17,6 +19,11 @@ import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
 import { REVIEW_START_OUTCOME_EVENT } from '../../src/application/verification-policy/review-start-outcome.js';
 import type { ReviewStartDecision } from '../../src/application/ports/verification-policy.js';
+import { missionVersion } from '../../src/application/domain-ports.js';
+import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
+import { INTEGRATION_VALIDATION_EVENT_TYPE } from '../../src/application/integrate/validation-marker.js';
+import { REBOUND_REPAIR_EVENT } from '../../src/application/rebound-telemetry.js';
+import { currentReviewRound, revokeApprovedDecision } from '../../src/domain/review.js';
 
 for (const scenario of [
   { label: 'inferred first entry refuses missing diagnostics and evidence', phase: 'acknowledgment', inferred: true, first: true },
@@ -133,3 +140,79 @@ for (const scenario of ['tests-only', 'blocking-stale'] as const) {
     t.diagnostic(`blocking-stale: next policy work ${successorStarts.map(start => start.actualAction).join(', ')}; round 1 approval revoked and retained in history; round 2 reviewed and approved ${candidate}; one reviewer launch and no duplicate round on repeat entry.`);
   });
 }
+
+test('manual px review: proof recorded before repair completion (TASK-2874)', { timeout: 60_000 }, async t => {
+  const fixture = await openRepairFixture({ slug: 'px-9826', verificationPolicy: fixturePolicyBinding('agent-repair') });
+  t.after(() => fixture.close());
+  const { worktree, slug, approvedRevision, database } = fixture;
+  const gateKey = 'unit';
+  const command = integrationGateCommand();
+  const check = () => spawnSync('bash', ['-c', command], { cwd: worktree, encoding: 'utf8', timeout: 2_000 });
+  assert.equal(check().status, 1, 'the original checkout fails the configured gate');
+  fs.writeFileSync(path.join(worktree, 'repaired.txt'), 'repaired\n');
+  fixture.git(worktree, ['add', 'repaired.txt']);
+  fixture.git(worktree, ['commit', '-m', 'complete the fixture repair']);
+  const proofRevision = fixture.git(worktree, ['rev-parse', 'HEAD']);
+  assert.equal(check().status, 0, 'the repaired checkout passes the same gate');
+
+  const failedAt = '2026-11-25T09:29:50.542Z';
+  const proofAt = '2026-11-25T10:18:55.457Z';
+  const repairedAt = '2026-11-25T10:18:55.596Z';
+  const occurrenceId = 'manual-pre-completion-proof';
+  const mission = await fixture.load();
+  assert.ok(mission.status === 'integration', 'the fixture begins with an open integration mission');
+  assert.ok(mission.declaredGates, 'the fixture provides the authorized gate list');
+  assert.ok(mission.successCriteria, 'the fixture provides the authorized success criteria');
+  const review = revokeApprovedDecision(mission.review!, 1, { revokedAt: failedAt, revokedBy: 'workflow',
+    reason: 'fixture gate failed', cause: { kind: 'integration-gate-failure', gate: gateKey } });
+  const [checkpoint] = mission.checkpoints;
+  const version = await fixture.version();
+  await new SqliteMissionStore(database).save({ ...mission, status: 'review', rawStatus: 'review', review,
+    checkpoints: [{ ...checkpoint,
+      goalCheck: [{ criterion: 'feature ships', evidence: 'repaired.txt', recordedRound: 2 }],
+      recording: { recordedAt: proofAt, recordedRound: 2, missionRevision: version + 1 },
+      repair: { incidentId: occurrenceId, gateKey, command, attempt: 1,
+      authorizedGates: mission.declaredGates, authorizedCriteria: mission.successCriteria, evidenceRecorded: true, verified: true } }],
+  }, missionVersion(version));
+  const history = new SqliteOperationalHistoryRepository(database);
+  await history.append({ eventType: INTEGRATION_VALIDATION_EVENT_TYPE, createdAt: proofAt,
+    eventData: JSON.stringify({ missionId: slug, sha: proofRevision, hooks: [gateKey] }) });
+  await history.append({ eventType: REBOUND_REPAIR_EVENT, createdAt: repairedAt, eventData: JSON.stringify({
+    missionId: slug, repositoryId: mission.repositoryId, occurrenceId, reasonKind: 'gate-failure',
+    area: 'integration gates', outcome: 'pass',
+  }) });
+
+  const entry = fileURLToPath(new URL('../../src/entry/px.ts', import.meta.url));
+  const stub = new URL('./e2e-lifecycle-fake-agent-preload.ts', import.meta.url).href;
+  const px = (...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', stub, entry, ...args], {
+    cwd: worktree, encoding: 'utf8', timeout: 25_000,
+    env: { HOME: fixture.root, PATH: '/usr/bin:/bin', PRIMARY_WORKTREE: fixture.repo,
+      PARALLIX_HOME: process.env.PARALLIX_HOME, PARALLIX_CUSTOM_ADMISSION_HOME: process.env.PARALLIX_HOME,
+      PARALLIX_NO_BUBBLEWRAP: '1', PARALLIX_NO_TUI: '1', PARALLIX_TEST_NO_FORGEJO: '1', NO_COLOR: '1' },
+  });
+  const before = px('status', slug);
+  assert.equal(before.status, 0, before.stderr);
+  const reviewLine = (output: string) => output.match(/^Review:.*$/m)?.[0];
+  const reviewBefore = reviewLine(before.stdout);
+  assert.equal(reviewBefore, 'Review: round 2, phase reviewing, disposition none');
+  const verificationHistory = before.stdout.match(/^Verification policy history:.*(?:\n  \d+\..*)*/m)?.[0];
+  assert.equal(verificationHistory, [
+    'Verification policy history: 4 entries; integration tests passed',
+    '  1. agent verdict passed', '  2. tests verdict failed', '  3. tests repair', '  4. tests verdict passed',
+  ].join('\n'));
+  const result = px('review', slug, '--reviewer', 'codex');
+  const reviewOutput = `${result.stdout}\n${result.stderr}`;
+  assert.equal(result.status, 0, reviewOutput);
+  assert.match(reviewOutput, /Launching: in-process-fake-agent/);
+  const after = px('status', slug);
+  assert.equal(after.status, 0, after.stderr);
+  const reviewAfter = reviewLine(after.stdout);
+  assert.equal(reviewAfter, 'Review: round 2, phase approved, disposition APPROVED');
+  const reviewedRevision = currentReviewRound((await fixture.load()).review!).decision?.revision;
+  assert.equal(reviewedRevision, proofRevision, 'the stub review covers the tested revision');
+  assert.equal(fixture.git(worktree, ['rev-parse', 'HEAD']), proofRevision, 'review leaves the tested revision in place');
+  t.diagnostic(JSON.stringify({ worktree, database: path.join(process.env.PARALLIX_HOME!, 'parallix.db'),
+    checkoutRevision: proofRevision, failedRevision: approvedRevision, failedAt, occurrenceId,
+    proofRevision, proofAt, repairedAt, gateKey, verificationHistory, reviewBefore, reviewAfter,
+    reviewedRevision, reviewExit: result.status }));
+});

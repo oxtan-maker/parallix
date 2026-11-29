@@ -2,7 +2,7 @@
 import childProcess from 'child_process';
 import fs from 'fs';
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import os from 'os';
 import path from 'path';
 import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
@@ -20,63 +20,70 @@ import { passingIntegrationReceiptApplies } from '../../../src/domain/integratio
 import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 
-for (const movement of ['direct equivalence', 'completed rebase'] as const) {
-  test(`real gate receipt currency preserves ${movement} through a version hook (TASK-2867.09)`, async t => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'integration-receipt-equivalence-'));
-    try {
-      const manifests = (version: string, dependency = false) => ({
-        'package.json': `${JSON.stringify({ version, ...(dependency ? { dependencies: { x: '2' } } : {}) }, null, 2)}\n`,
-        'package-lock.json': `${JSON.stringify({ version, packages: { '': { version } } }, null, 2)}\n`,
-      });
-      const repo = initCommittedRepository(root, { ...manifests('1.0.0'), 'src/input.ts': 'export const value = 1;\n' });
-      repo.git('checkout', '-b', 'mission');
-      const gates = [{ key: 'unit', order: 1, command: 'true' }];
-      assert.equal((await runPhaseGates('integration', { slug: 'task-2867.09', checkoutPath: root, gates,
-        verificationEvidence: createIntegrationVerificationEvidencePort(),
-        commandRunner: () => ({ status: 0, stdout: '', stderr: '' }), log: () => {}, error: () => {} })).ok, true);
-      const original = readIntegrationGateRun(root);
-      assert.ok(original?.gateRunId);
-      assert.equal(original.current, true);
-
-      fs.mkdirSync(path.join(root, 'backlog/tasks'), { recursive: true });
-      fs.writeFileSync(path.join(root, 'backlog/tasks/task.md'), 'status: review\n');
-      seedGit(root, [['add', '.'], ['commit', '-m', 'record task']]);
-      if (movement === 'direct equivalence') {
-        assert.equal(readIntegrationGateRun(root)?.current, true, 'Backlog-only movement is directly equivalent');
-      }
-
-      const commitHook = (files: Record<string, string>, message: string) => {
-        for (const [file, text] of Object.entries(files)) { fs.writeFileSync(path.join(root, file), text); }
-        repo.git('commit', '-am', bookkeepingCommitMessage(message, 'pre-commit-hook'));
-      };
-      commitHook(manifests('1.0.1'), 'release hook');
-      if (movement === 'completed rebase') {
-        fs.writeFileSync(path.join(root, 'src/upstream.ts'), 'export const upstream = true;\n');
-        seedGit(root, [
-          ['checkout', 'main'],
-          ['add', '.'],
-          ['commit', '-m', 'upstream source'],
-          ['rebase', 'main', 'mission'],
-        ]);
-        commitHook(manifests('1.0.2'), 'release hook after rebase');
-      }
-      const candidate = repo.git('rev-parse', 'HEAD').trim();
-      const afterHook = readIntegrationGateRun(root);
-      assert.equal(afterHook?.current, movement === 'direct equivalence');
-      assert.equal(afterHook?.carried?.length ?? 0, movement === 'completed rebase' ? 1 : 0);
-      assert.equal(afterHook?.gateRunId, original.gateRunId, 'the original run identity survives every equivalent move');
-      assert.equal(passingIntegrationReceiptApplies(afterHook, candidate, gates, 'equivalent'), true);
-      t.diagnostic(`tested=${original.revision} candidate=${candidate} run=${original.gateRunId} unit: true (exit 0)`);
-
-      if (movement === 'completed rebase') {
-        commitHook(manifests('1.0.3', true), 'substantive manifest edit');
-        const substantive = readIntegrationGateRun(root);
-        assert.equal(substantive?.current, false);
-        assert.equal(substantive?.carried, null, 'dependency movement after the carried candidate requires fresh gates');
-      }
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+async function openReceiptFixture(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'integration-receipt-equivalence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const manifests = (version: string, dependency = false) => ({
+    'package.json': `${JSON.stringify({ version, ...(dependency ? { dependencies: { x: '2' } } : {}) }, null, 2)}\n`,
+    'package-lock.json': `${JSON.stringify({ version, packages: { '': { version } } }, null, 2)}\n`,
   });
+  const repo = initCommittedRepository(root, { ...manifests('1.0.0'), 'src/input.ts': 'export const value = 1;\n' });
+  repo.git('checkout', '-qb', 'mission');
+  const gates = [{ key: 'unit', order: 1, command: 'true' }];
+  assert.equal((await runPhaseGates('integration', { slug: 'task-2867.09', checkoutPath: root, gates,
+    verificationEvidence: createIntegrationVerificationEvidencePort(),
+    commandRunner: () => ({ status: 0, stdout: '', stderr: '' }), log: () => {}, error: () => {} })).ok, true);
+  const original = readIntegrationGateRun(root);
+  assert.equal(original?.current, true);
+  assert.ok(original?.gateRunId);
+  const versionHook = (version: string, message: string, dependency = false) => {
+    for (const [file, text] of Object.entries(manifests(version, dependency))) { fs.writeFileSync(path.join(root, file), text); }
+    repo.git('commit', '-qam', bookkeepingCommitMessage(message, 'pre-commit-hook'));
+  };
+  return { root, repo, gates, original, versionHook };
 }
+
+test('real gate receipt currency preserves direct equivalence through a version hook (TASK-2867.09)', async t => {
+  const { root, repo, gates, original, versionHook } = await openReceiptFixture(t);
+  fs.mkdirSync(path.join(root, 'backlog/tasks'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'backlog/tasks/task.md'), 'status: review\n');
+  seedGit(root, [['add', 'backlog/tasks/task.md'], ['commit', '-qm', 'record task']]);
+  assert.equal(readIntegrationGateRun(root)?.current, true, 'Backlog-only movement is directly equivalent');
+
+  versionHook('1.0.1', 'release hook');
+  const candidate = repo.git('rev-parse', 'HEAD').trim();
+  const equivalent = readIntegrationGateRun(root);
+  assert.equal(equivalent?.current, true, 'the genuine tagged version hook is directly equivalent');
+  assert.equal(equivalent?.carried?.length ?? 0, 0);
+  assert.equal(equivalent?.gateRunId, original.gateRunId);
+  assert.equal(passingIntegrationReceiptApplies(equivalent, candidate, gates, 'equivalent'), true);
+  t.diagnostic(`tested=${original.revision} candidate=${candidate} run=${original.gateRunId} unit: true (exit 0)`);
+});
+
+test('real gate receipt currency preserves completed rebase through a version hook (TASK-2867.09)', async t => {
+  const { root, repo, gates, original, versionHook } = await openReceiptFixture(t);
+  versionHook('1.0.1', 'release hook');
+  fs.writeFileSync(path.join(root, 'src/upstream.ts'), 'export const upstream = true;\n');
+  seedGit(root, [
+    ['checkout', '-q', 'main'],
+    ['add', 'src/upstream.ts'],
+    ['commit', '-qm', 'upstream source'],
+    ['rebase', '-q', 'main', 'mission'],
+  ]);
+  versionHook('1.0.2', 'release hook after rebase');
+  const candidate = repo.git('rev-parse', 'HEAD').trim();
+  const carried = readIntegrationGateRun(root);
+  assert.equal(carried?.current, false, 'substantive rebased inputs use recorded lineage, not direct equivalence');
+  assert.equal(carried?.carried?.length, 1, 'the hook after the completed rebase keeps the lineage connected');
+  assert.equal(carried?.gateRunId, original.gateRunId, 'the original run identity survives the rebase and version hook');
+  assert.equal(passingIntegrationReceiptApplies(carried, candidate, gates, 'equivalent'), true);
+  t.diagnostic(`tested=${original.revision} candidate=${candidate} run=${original.gateRunId} unit: true (exit 0)`);
+
+  versionHook('1.0.3', 'substantive manifest edit', true);
+  const substantive = readIntegrationGateRun(root);
+  assert.equal(substantive?.current, false);
+  assert.equal(substantive?.carried, null, 'dependency movement after the carried candidate requires fresh gates');
+});
 
 // Real Git and phase execution boundary: existing integration-ci owner, ADR 0057.
 for (const scenario of ['green', 'partial', 'failed', 'uncovered']) {
