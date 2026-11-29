@@ -2,7 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 import type { WebBoardSnapshot } from '../../src/interfaces/web/transport.js';
 import type { MissionEditSnapshot } from '../../src/application/mission-edit-service.js';
 import { sendEditMission } from './board-data.js';
-import { CreateMissionDialog } from './create-mission-dialog.js';
+import { CreateMissionDialog, type DependencyOption } from './create-mission-dialog.js';
+
+function editDependencyOptions(snapshot: WebBoardSnapshot, initial: MissionEditSnapshot): DependencyOption[] {
+  const cards = snapshot.stages.flatMap(stage => stage.cards);
+  const options = cards
+    .filter(card => card.id !== initial.missionId && card.actions.some(action => action.kind === 'mission:edit' && action.state === 'enabled'))
+    .map(card => ({ id: card.id, title: card.title }));
+  const offered = new Set(options.map(option => option.id));
+  for (const id of initial.dependencies) {
+    if (offered.has(id)) { continue; }
+    options.push({ id, title: cards.find(card => card.id === id)?.title ?? 'Recorded dependency' });
+  }
+  return options;
+}
 
 /** Authoritative read happens on opening, never from the truncated board card. */
 export function MissionEditor({ snapshot, onRefresh, request, onClose }: { snapshot: WebBoardSnapshot; onRefresh: () => Promise<void>; request: { id: string; control: HTMLButtonElement } | null; onClose: () => void }) {
@@ -11,7 +24,6 @@ export function MissionEditor({ snapshot, onRefresh, request, onClose }: { snaps
   const [, setLoading] = useState(false);
   const reading = useRef(false);
   const opener = useRef<HTMLButtonElement | null>(null);
-  const cards = snapshot.stages.flatMap(stage => stage.cards);
   const close = () => { setInitial(null); onClose(); queueMicrotask(() => opener.current?.isConnected && opener.current.focus()); };
   const open = async (id: string, control: HTMLButtonElement) => {
     if (reading.current) { return; }
@@ -33,7 +45,7 @@ export function MissionEditor({ snapshot, onRefresh, request, onClose }: { snaps
   return <section aria-label="Mission editor">
     {error && <p role="alert">{error}</p>}
     {initial && <CreateMissionDialog initial={initial}
-      options={cards.filter(card => card.actions.some(action => action.kind === 'mission:edit' && action.state === 'enabled') && card.id !== initial.missionId).map(card => ({ id: card.id, title: card.title }))}
+      options={editDependencyOptions(snapshot, initial)}
       onClose={close} onCreated={() => { close(); void onRefresh().catch(() => setError('Saved. Board refresh failed; reload to see the changes.')); }} />}
   </section>;
 }

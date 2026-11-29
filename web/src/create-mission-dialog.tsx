@@ -29,8 +29,8 @@ function newRequestKey(): string {
   return globalThis.crypto?.randomUUID?.() ?? `form-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function DependencyPicker({ options, selected, disabled, onChange }: {
-  options: readonly DependencyOption[]; selected: readonly string[]; disabled: boolean; onChange: (next: string[]) => void;
+function DependencyPicker({ options, selected, editing, disabled, onChange }: {
+  options: readonly DependencyOption[]; selected: readonly string[]; editing: boolean; disabled: boolean; onChange: (next: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
   const panel = useId();
@@ -52,7 +52,7 @@ function DependencyPicker({ options, selected, disabled, onChange }: {
       {open && (
         <fieldset
           id={panel}
-          aria-label="Unfinished missions"
+          aria-label={editing ? 'Mission dependencies' : 'Unfinished missions'}
           onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); } }}
           style={{ ...FIELD, margin: `${SPACE.sm}px 0 0`, maxHeight: 150, overflowY: 'auto' }}
         >
@@ -239,7 +239,7 @@ export function CreateMissionDialog({ options, onClose, onCreated, initial }: {
         <form onSubmit={(event) => { void submit(event); }} noValidate aria-describedby={error === null ? undefined : errorId}>
           <Fields initial={initial} id={heading} pending={pending} invalidTitle={invalidTitle} titleField={titleField} />
           <span style={LABEL}>Dependencies</span>
-          <DependencyPicker options={options} selected={dependencies} disabled={pending} onChange={setDependencies} />
+          <DependencyPicker options={options} selected={dependencies} editing={initial !== undefined} disabled={pending} onChange={setDependencies} />
           {error !== null && <p id={errorId} role="alert" style={{ margin: `${SPACE.lg}px 0 0`, color: C.red, fontSize: TYPE.meta }}>{error}</p>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: SPACE.md, marginTop: SPACE.xxl }}>
             <button type="button" onClick={onClose} disabled={pending} style={{ ...BUTTON, background: 'none', border: `1px solid ${C.cardEdge}`, color: C.muted }}>Cancel</button>

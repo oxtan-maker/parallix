@@ -426,6 +426,12 @@ execution/review evidence. Saved titles remain visible after refresh and reload;
 editing an old Backlog input does not rename an already-recorded mission.
 Finished missions cannot be edited.
 
+In **Edit**, a recorded dependency stays selected after it finishes, even if
+its card is absent from the board. Keep it selected to retain it, or uncheck it
+and save to remove it. The picker offers only unfinished missions from the same
+repository as new dependencies. When you reopen **Edit** after saving a removal,
+the finished mission is no longer offered.
+
 **Cancel** or `Escape` discards the form. A failed save keeps your entries and
 shows the reason. If another writer changed the mission, cancel and reopen
 **Edit** to load the latest values before reapplying your changes; a stale form

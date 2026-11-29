@@ -628,6 +628,35 @@ test('Edit saves removals with the read version and refreshes the board (TASK-27
   } finally { await page.close(); }
 });
 
+test('Edit removes recorded finished dependencies with or without a board card (PX-0084)', async () => {
+  const dependencies = ['task-shipped', 'task-absent'];
+  const responses = [editResult({ ...editFields, dependencies }), createdResult('task-open-one'),
+    editResult({ ...editFields, version: 8, dependencies: [] })];
+  const page = await renderBoard({ board: createBoard(), respond: async () => new Response(JSON.stringify(responses.shift())) });
+  const openPicker = async () => {
+    await act(async () => { editOpener(page).click(); });
+    await act(async () => { page.mount.querySelector<DomButton>('button[aria-haspopup="true"]')!.click(); });
+    return [...page.mount.querySelectorAll('fieldset[aria-label="Mission dependencies"] label')];
+  };
+  try {
+    assert.equal(page.mount.querySelector('[data-board-card="task-absent"]'), null);
+    const options = await openPicker();
+    assert.deepEqual(options.map(label => label.textContent), ['task-open-twoSecond open mission', 'task-shippedShipped mission', 'task-absentRecorded dependency']);
+    for (const label of options.slice(1)) {
+      const checkbox = label.querySelector<DomHtmlElement & { checked: boolean }>('input[type="checkbox"]')!;
+      assert.equal(checkbox.checked, true);
+      await act(async () => { checkbox.click(); });
+      assert.equal(checkbox.checked, false);
+    }
+    await act(async () => { submitButton(page).click(); });
+    const saved = JSON.parse(String(page.calls[1].body));
+    assert.deepEqual({ kind: saved.kind, version: saved.expectedVersion, dependencies: saved.dependencies },
+      { kind: 'mission:edit', version: 7, dependencies: [] });
+    assert.equal(dialogOf(page), null);
+    assert.deepEqual((await openPicker()).map(label => label.textContent), ['task-open-twoSecond open mission']);
+  } finally { await page.close(); }
+});
+
 test('Edit retains entries on validation, conflict and transport failures and blocks pending duplicates (TASK-2702)', async () => {
   for (const kind of ['validation', 'conflict', 'transport']) {
     let calls = 0; let release: (() => void) | undefined;

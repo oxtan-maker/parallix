@@ -1,7 +1,7 @@
 import { completed, failure, type ApplicationOutcome } from './contracts.js';
 import type { MissionStore, MissionVersion } from './domain-ports.js';
 import { isLoaded, loadForCommand, missingCapability, writeFailure, type MissionCommandRequest } from './mission-command-support.js';
-import { missionLabels, type Mission } from '../domain/mission.js';
+import { missionLabels, type Mission, type MissionId } from '../domain/mission.js';
 import { missionBrief } from '../domain/mission-brief.js';
 import { missionDependencies } from '../domain/mission-dependencies.js';
 import { successCriteria, replaceSuccessCriteria } from '../domain/mission-success-criteria.js';
@@ -43,7 +43,7 @@ export class MissionEditService {
     if (m.status === 'done' || m.closedAt !== null) { return failure('validation', 'Finished missions cannot be edited.'); }
     try {
       const next = replacePlanning(request, m);
-      const refused = await this.validateDependencies(next);
+      const refused = await this.validateDependencies(m, next.dependencies ?? []);
       if (refused) { return refused; }
       try {
         const version = await this._store.save(next, loaded.version);
@@ -53,12 +53,16 @@ export class MissionEditService {
       return failure('validation', error instanceof Error ? error.message : 'Invalid planning fields.');
     }
   }
-  private async validateDependencies(m: Mission): Promise<ApplicationOutcome<{ missionId: string; version: MissionVersion }> | null> {
+  private async validateDependencies(m: Mission, dependencies: readonly MissionId[]): Promise<ApplicationOutcome<{ missionId: string; version: MissionVersion }> | null> {
+    const recorded = new Set(m.dependencies);
     try {
-      for (const id of m.dependencies ?? []) {
+      for (const id of dependencies) {
         const dependency = await this._store.load(id);
         if (dependency.kind === 'unavailable') { return failure('unavailable', dependency.reason); }
-        if (dependency.kind !== 'found' || dependency.mission.repositoryId !== m.repositoryId || dependency.mission.status === 'done' || dependency.mission.closedAt !== null) {
+        if (dependency.kind !== 'found' || dependency.mission.repositoryId !== m.repositoryId) {
+          return failure('validation', `Dependency ${id} must be a mission in this repository.`);
+        }
+        if (!recorded.has(id) && (dependency.mission.status === 'done' || dependency.mission.closedAt !== null)) {
           return failure('validation', `Dependency ${id} must be an unfinished mission in this repository.`);
         }
       }
