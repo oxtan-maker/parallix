@@ -12,7 +12,7 @@ import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
 import { currentReviewRound, decidedRevisionOf, type PullRequestReference } from '../../domain/review.js';
-import { transitionReviewRepair } from '../review-repair-lifecycle.js';
+import { pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
 import type { ReviewPreparationFacts, HumanReviewFeedback, ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../ports/review-round.js';
@@ -467,9 +467,10 @@ async function prepareProviderStart(start: Start, ports: ReviewLoopPorts, out: O
 async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue'>, ports: ReviewLoopPorts): Promise<boolean> {
   const { slug, dryRun, isContinue } = start;
   const store = ports.missionStore;
-  if (!store || !isContinue || dryRun) { return false; }
+  if (!store || dryRun) { return false; }
   const loaded = await store.load(missionId(slug));
-  return loaded.kind === 'found' && reviewPreparationNeeded(loaded.mission);
+  return loaded.kind === 'found' && (isContinue || pendingTestsRepairHandoff(loaded.mission, ports.worktree, ports.preReview.sameReviewedChange) !== null)
+    && reviewPreparationNeeded(loaded.mission);
 }
 
 function reviewStart(request: ReviewLoopRequest): Start {

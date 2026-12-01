@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createMissionAuthority } from '../../src/composition/mission-authority.js';
 import { checkpointEvidenceReferences } from '../../src/composition/mission-services.js';
 import { MissionAuthoringService } from '../../src/application/mission-authoring-service.js';
@@ -10,6 +11,25 @@ import { missionId } from '../../src/domain/mission.js';
 import { currentReviewRound } from '../../src/domain/review.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
+import type { RepositoryId } from '../../src/domain/repository.js';
+
+/** Rebase observations from an in-process fixture worker must join to its retained operation. */
+export function retainLifecycleFixtureOperation(repositoryId: RepositoryId, stateHome: string | undefined, slug: string | null, operationId: string) {
+  if (slug === null || !stateHome) { return; }
+  const databasePath = path.join(stateHome, 'parallix.db');
+  if (!fs.existsSync(databasePath)) { return; }
+  const at = new Date().toISOString();
+  const database = new DatabaseSync(databasePath);
+  try {
+    database.prepare('INSERT OR IGNORE INTO workflow_operations (id, repository_id, mission_id, request_key, generation, phase, record_json) VALUES (?, ?, ?, ?, 1, ?, ?)')
+      .run(operationId, repositoryId, slug, operationId, 'completed', JSON.stringify({
+        id: operationId, repositoryId, missionId: slug, requestKey: operationId,
+        command: 'review:submit', phase: 'completed', generation: 1, providerStarted: false,
+        agent: null, reviewer: null, owner: null, originalStatus: 'review', previousAssignee: null,
+        createdAt: at, updatedAt: at, reason: null,
+      }));
+  } finally { database.close(); }
+}
 
 function value(prompt: string, expression: RegExp): string | null {
   return prompt.match(expression)?.[1]?.trim() ?? null;

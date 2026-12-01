@@ -19,7 +19,7 @@ import { runParallelReviewerBatch } from './parallel-reviewers.js';
 import { applyReviewerArtifacts, incompleteReviewerDiagnostic, missingReviewerArtifacts, reviewerArtifactDiagnostic } from './reviewer-artifacts.js';
 import { applyReviewerOutcome, persistedReviewerOutcome } from './reviewer-outcome.js';
 import { observeAgentReviewStart } from './review-start-observation.js';
-import { admitReviewerLaunch, completedReviewerOutput, stopForVerdictBlock } from './reviewer-admission.js';
+import { admitReviewerLaunch, completedReviewerOutput, recordedVerdict, stopForVerdictBlock } from './reviewer-admission.js';
 
 type ReviewOutcome = { outcome: 'stop' | 'replan' | 'approved' } | { reviewState: unknown };
 /** Re-evaluate separation only at a judgment boundary, using the actual roles. */
@@ -170,7 +170,7 @@ async function consumeReviewerOutput(context: LoopContext, round: ReviewRound): 
       },
       implementer: identities.reviewer, step: 'review', role: 'reviewer', exclude: [identities.implementer], maxAttempts,
       verify: async () => {
-        const retry = await reviewerRecoveryOutput(context, round.reviewerLaunch);
+        const retry = await reviewerRecoveryOutput(context, round);
         if (retry.workflowBlock) { return { ok: false, workflowBlock: retry.workflowBlock }; }
         artifacts = retry.artifacts;
         if (!artifacts.consumed) { return { ok: false, diagnostic: missingReviewerArtifacts(context, round) }; }
@@ -179,7 +179,7 @@ async function consumeReviewerOutput(context: LoopContext, round: ReviewRound): 
     });
     round.used += recovery.attempts;
     identities.reviewer = recovery.implementer || identities.reviewer;
-    const accepted = persistedReviewerOutcome(state, await ports.state.read());
+    const accepted = await recordedVerdict(context, round);
     if (accepted) { return { step: null, reviewState: accepted }; }
     if (await stopForVerdictBlock(context)) { return { step: 'stop' }; }
     const recoveryStop = await stopForArtifactRecovery(context, round, recovery, maxAttempts);
@@ -212,14 +212,14 @@ async function stopForArtifactRecovery(context: LoopContext, round: ReviewRound,
 }
 
 /** A retried child can close readiness by submitting its accepted verdict. */
-async function reviewerRecoveryOutput(context: LoopContext, launch?: import('../ports/agent-launch-result.js').AgentLaunchResult | null) {
-  const accepted = persistedReviewerOutcome(context.state, await context.ports.state.read());
+async function reviewerRecoveryOutput(context: LoopContext, round: ReviewRound) {
+  const accepted = await recordedVerdict(context, round);
   if (accepted) {
     return { artifacts: { consumed: true, ok: true, reviewState: accepted } satisfies ReviewerArtifactFacts };
   }
   const workflowBlock = await context.ports.state.verdictBlock?.();
   if (workflowBlock) { return { workflowBlock }; }
-  return { artifacts: await context.ports.artifacts.consumeReviewer(context.identities.reviewer, undefined, launch) };
+  return { artifacts: await context.ports.artifacts.consumeReviewer(context.identities.reviewer, undefined, round.reviewerLaunch) };
 }
 
 async function stopForUnresolvedVerdictBlock(context: LoopContext): Promise<boolean> {
@@ -236,7 +236,7 @@ async function recoverReviewerTimeout(context: LoopContext, round: ReviewRound, 
   // An accepted child verdict closes verdict readiness as part of its normal
   // transition. Reconcile that outcome before deciding whether output recovery
   // is blocked; request-changes must proceed to the implementer.
-  const accepted = persistedReviewerOutcome(state, await ports.state.read());
+  const accepted = await recordedVerdict(context, round);
   if (accepted) { return { step: null, reviewState: accepted }; }
   if (await stopForVerdictBlock(context)) { return { step: 'stop' }; }
   if (!isPollTimeout(reviewState) && reviewState) { return { step: null, reviewState }; }
@@ -258,7 +258,7 @@ async function recoverReviewerTimeout(context: LoopContext, round: ReviewRound, 
     implementer: identities.reviewer, step: 'review', role: 'reviewer', exclude: [identities.implementer],
     maxAttempts: round.occurrenceBudget(DEFAULT_REBOUND_ATTEMPTS),
     verify: async () => {
-      const output = await reviewerRecoveryOutput(context, round.reviewerLaunch);
+      const output = await reviewerRecoveryOutput(context, round);
       if (output.workflowBlock) { return { ok: false, workflowBlock: output.workflowBlock }; }
       const retry = output.artifacts;
       const diagnostic = retry.diagnostic || `Reviewer output still missing for ${ports.branch}`;
@@ -273,7 +273,7 @@ async function recoverReviewerTimeout(context: LoopContext, round: ReviewRound, 
   });
   round.used += recovery.attempts;
   identities.reviewer = recovery.implementer || identities.reviewer;
-  const acceptedAfterRetry = persistedReviewerOutcome(state, await ports.state.read());
+  const acceptedAfterRetry = await recordedVerdict(context, round);
   if (acceptedAfterRetry) { return { step: null, reviewState: acceptedAfterRetry }; }
   if (await stopForVerdictBlock(context)) { return { step: 'stop' }; }
   if (recovery.outcome === 'fixed') { return { step: null, reviewState: recovered }; }
@@ -287,10 +287,11 @@ async function recoverReviewerTimeout(context: LoopContext, round: ReviewRound, 
 /** A round resumed in fixing reads the recorded outcome (provider or local). */
 async function resumeFixingPhaseReview(context: LoopContext, round: ReviewRound): Promise<unknown> {
   const { ports, state, identities } = context;
-  if (!context.dryRun && ports.missionStore) { await settleRecordedChanges(context, round); }
-  let reviewState: unknown = ports.provider
-    ? await observeProviderReview(context, round, await ports.provider.latestReview(identities.reviewer, state.startedAt))
-    : state.disposition || null;
+  const settled = !context.dryRun && ports.missionStore && await settleRecordedChanges(context, round);
+  let reviewState: unknown = settled ? state.disposition || 'REQUEST_CHANGES' : state.disposition || null;
+  if (!settled && ports.provider) {
+    reviewState = await observeProviderReview(context, round, await ports.provider.latestReview(identities.reviewer, state.startedAt));
+  }
   if (isPollTimeout(reviewState)) { reviewState = null; }
   if (!reviewState) {
     context.emit({ kind: 'missing-resumed-review', providerEnabled: Boolean(ports.provider), reviewer: identities.reviewer, startedAt: state.startedAt });
@@ -447,6 +448,8 @@ async function runConcurrentReviewers(
       if (reviewed) { await recordObservedApproval(isolated, isolatedRound, reviewed); }
     },
     persistedOutcome: async () => persistedReviewerOutcome(context.state, await context.ports.state.read()),
+    settleRejected: async () => round.verifiedRevision
+      ? await context.ports.state.settleReviewerRejection?.(context.state, round.verifiedRevision) ?? null : null,
   });
   return batch.stopped
     ? { action: 'return', value: { outcome: 'stop' } }

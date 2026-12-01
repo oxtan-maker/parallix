@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { retainedRepairCase } from './review-repair-recovery.js';
-import { openRepairFixture, fixturePolicyBinding, integrationGateCommand } from '../lib/integration-repair-fixture.js';
+import { openRepairFixture, fixturePolicyBinding, integrationGateCommand, type RepairFixture } from '../lib/integration-repair-fixture.js';
 import { run as runCli } from '../../src/composition/create-cli.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
@@ -16,14 +16,18 @@ import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } fr
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
-import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
-import { REVIEW_START_OUTCOME_EVENT } from '../../src/application/verification-policy/review-start-outcome.js';
-import type { ReviewStartDecision } from '../../src/application/ports/verification-policy.js';
+import { REVIEW_START_DECISION_EVENT, reviewStartDecision } from '../../src/application/verification-policy/review-start-decision.js';
+import { REVIEW_START_OUTCOME_EVENT, reviewStartOutcome } from '../../src/application/verification-policy/review-start-outcome.js';
+import type { ReviewStartDecision, ReviewStartOutcome } from '../../src/application/ports/verification-policy.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
+import { OperationalHistoryService } from '../../src/application/services/operational-history-service.js';
 import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
 import { INTEGRATION_VALIDATION_EVENT_TYPE } from '../../src/application/integrate/validation-marker.js';
 import { REBOUND_REPAIR_EVENT } from '../../src/application/rebound-telemetry.js';
 import { currentReviewRound, revokeApprovedDecision } from '../../src/domain/review.js';
+import { createPolicyArtifactLoader } from '../../src/adapters/config/verification-policy.js';
+import { createGitChangeIdentity } from '../../src/adapters/git/change-identity.js';
+import { syntheticPolicyArtifactV2 } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 
 for (const scenario of [
   { label: 'inferred first entry refuses missing diagnostics and evidence', phase: 'acknowledgment', inferred: true, first: true },
@@ -141,13 +145,77 @@ for (const scenario of ['tests-only', 'blocking-stale'] as const) {
   });
 }
 
-test('manual px review: proof recorded before repair completion (TASK-2874)', { timeout: 60_000 }, async t => {
-  const fixture = await openRepairFixture({ slug: 'px-9826', verificationPolicy: fixturePolicyBinding('agent-repair') });
+const reviewGateCommand = 'mkdir -p .workflow && git rev-parse HEAD >> .workflow/task-2874-gate-runs';
+const verificationPolicy = { artifact: 'config/time-policy.json', content: JSON.stringify(syntheticPolicyArtifactV2()) };
+
+function publicPxEnvironment(fixture: RepairFixture) {
+  return { HOME: fixture.root, PATH: '/usr/bin:/bin', PRIMARY_WORKTREE: fixture.repo,
+    PARALLIX_HOME: fixture.stateHome, PARALLIX_CUSTOM_ADMISSION_HOME: fixture.stateHome,
+    PARALLIX_NO_BUBBLEWRAP: '1', PARALLIX_NO_TUI: '1', PARALLIX_TEST_NO_FORGEJO: '1', NO_COLOR: '1' };
+}
+
+function publicPx(fixture: RepairFixture, ...args: string[]) {
+  const entry = fileURLToPath(new URL('../../src/entry/px.ts', import.meta.url));
+  const stub = new URL('./e2e-lifecycle-fake-agent-preload.ts', import.meta.url).href;
+  return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', stub, entry, ...args], {
+    cwd: fixture.worktree, encoding: 'utf8', timeout: 25_000, env: publicPxEnvironment(fixture),
+  });
+}
+
+async function pinTestPolicy(fixture: RepairFixture, revision: string) {
+  const loaded = createPolicyArtifactLoader(fixture.worktree, verificationPolicy)();
+  assert.equal(loaded.kind, 'artifact');
+  const mission = await fixture.load();
+  const changeIdentity = createGitChangeIdentity(fixture.worktree).changeIdentity(revision, 'main');
+  assert.ok(changeIdentity);
+  const repo = new SqliteOperationalHistoryRepository(fixture.database);
+  const scope = { missionId: mission.id, repositoryId: mission.repositoryId, changeIdentity };
+  const pin = await new OperationalHistoryService(repo).resolveReviewEntryPin({ ...scope, artifactSha256: loaded.hash, failureReason: null });
+  assert.equal(pin?.artifactSha256, loaded.hash);
+  return { repo, scope, hash: loaded.hash };
+}
+
+function readReviewRun(fixture: RepairFixture) {
+  return readIntegrationGateRun(fixture.worktree, resolveConfiguration(publicPxEnvironment(fixture)));
+}
+
+async function readReviewEvidence<T>(fixture: RepairFixture, type: string): Promise<T[]> {
+  const rows = await fixture.database.query<{ event_data: string }>(
+    'SELECT event_data FROM operational_history WHERE event_type = ? ORDER BY id', [type]);
+  return rows.map(row => JSON.parse(row.event_data) as T);
+}
+
+async function assertOneReviewRun(fixture: RepairFixture, revision: string, hash: string, changeIdentity: string,
+  archivedRunId?: string) {
+  const run = readReviewRun(fixture);
+  assert.equal(run?.status, 'passed');
+  assert.ok(run.gateRunId);
+  assert.equal(run.revision, revision);
+  assert.equal(run.current, true);
+  assert.equal(fs.readFileSync(path.join(fixture.worktree, '.workflow/task-2874-gate-runs'), 'utf8').trim(), revision);
+  const starts = await readReviewEvidence<ReviewStartDecision>(fixture, REVIEW_START_DECISION_EVENT);
+  const tests = starts.filter(start => start.actualAction === 'tests' && start.gateRunId !== archivedRunId);
+  assert.equal(tests.length, 1);
+  const [start] = tests;
+  assert.equal(start.gateRunId, run.gateRunId);
+  assert.equal(start.changeIdentity, changeIdentity);
+  assert.equal(start.artifactSha256, hash);
+  const outcomes = await readReviewEvidence<ReviewStartOutcome>(fixture, REVIEW_START_OUTCOME_EVENT);
+  const recorded = outcomes.filter(outcome => outcome.startKey === start.idempotencyKey);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].passed, true);
+  assert.equal(recorded[0].gateFinishedAt, run.finishedAt);
+  return { start, starts, run };
+}
+
+test('manual px review: reopened pin records tests after integration repair (TASK-2874)', { timeout: 60_000 }, async t => {
+  const fixture = await openRepairFixture({ slug: 'px-9826', verificationPolicy,
+    gateCommand: `${reviewGateCommand} && ${integrationGateCommand()}` });
   t.after(() => fixture.close());
   const { worktree, slug, approvedRevision, database } = fixture;
   const gateKey = 'unit';
-  const command = integrationGateCommand();
-  const check = () => spawnSync('bash', ['-c', command], { cwd: worktree, encoding: 'utf8', timeout: 2_000 });
+  const command = `${reviewGateCommand} && ${integrationGateCommand()}`;
+  const check = () => spawnSync('bash', ['-c', integrationGateCommand()], { cwd: worktree, encoding: 'utf8', timeout: 2_000 });
   assert.equal(check().status, 1, 'the original checkout fails the configured gate');
   fs.writeFileSync(path.join(worktree, 'repaired.txt'), 'repaired\n');
   fixture.git(worktree, ['add', 'repaired.txt']);
@@ -174,7 +242,18 @@ test('manual px review: proof recorded before repair completion (TASK-2874)', { 
       repair: { incidentId: occurrenceId, gateKey, command, attempt: 1,
       authorizedGates: mission.declaredGates, authorizedCriteria: mission.successCriteria, evidenceRecorded: true, verified: true } }],
   }, missionVersion(version));
-  const history = new SqliteOperationalHistoryRepository(database);
+  const { repo: history, scope, hash } = await pinTestPolicy(fixture, proofRevision);
+  const archivedRunId = 'manual-settled-green';
+  const startedAt = '2026-11-25T10:17:00.000Z';
+  const priorStart = reviewStartDecision({ ...scope, artifactSha256: hash, actualAction: 'tests', recommendedAction: 'tests',
+    predictedPassProbability: { agent: null, human: null, tests: null }, operatorOverride: false,
+    verdictCorrelation: archivedRunId, agentRunId: null, gateRunId: archivedRunId, operationId: null, failureReason: null }, 1, false);
+  const priorOutcome = reviewStartOutcome({ ...scope, startKey: priorStart.idempotencyKey, actualAction: 'tests', passed: true,
+    gateFinishedAt: proofAt, runDurationMs: null, reviewMs: null, humanWaitMs: null, findingCount: null, verdictSource: null, rebuttal: null });
+  await history.append({ eventType: REVIEW_START_DECISION_EVENT, createdAt: startedAt,
+    eventData: JSON.stringify({ ...priorStart, recordedAt: startedAt }) });
+  await history.append({ eventType: REVIEW_START_OUTCOME_EVENT, createdAt: proofAt,
+    eventData: JSON.stringify({ ...priorOutcome, recordedAt: proofAt }) });
   await history.append({ eventType: INTEGRATION_VALIDATION_EVENT_TYPE, createdAt: proofAt,
     eventData: JSON.stringify({ missionId: slug, sha: proofRevision, hooks: [gateKey] }) });
   await history.append({ eventType: REBOUND_REPAIR_EVENT, createdAt: repairedAt, eventData: JSON.stringify({
@@ -182,37 +261,59 @@ test('manual px review: proof recorded before repair completion (TASK-2874)', { 
     area: 'integration gates', outcome: 'pass',
   }) });
 
-  const entry = fileURLToPath(new URL('../../src/entry/px.ts', import.meta.url));
-  const stub = new URL('./e2e-lifecycle-fake-agent-preload.ts', import.meta.url).href;
-  const px = (...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', stub, entry, ...args], {
-    cwd: worktree, encoding: 'utf8', timeout: 25_000,
-    env: { HOME: fixture.root, PATH: '/usr/bin:/bin', PRIMARY_WORKTREE: fixture.repo,
-      PARALLIX_HOME: process.env.PARALLIX_HOME, PARALLIX_CUSTOM_ADMISSION_HOME: process.env.PARALLIX_HOME,
-      PARALLIX_NO_BUBBLEWRAP: '1', PARALLIX_NO_TUI: '1', PARALLIX_TEST_NO_FORGEJO: '1', NO_COLOR: '1' },
-  });
-  const before = px('status', slug);
-  assert.equal(before.status, 0, before.stderr);
-  const reviewLine = (output: string) => output.match(/^Review:.*$/m)?.[0];
-  const reviewBefore = reviewLine(before.stdout);
-  assert.equal(reviewBefore, 'Review: round 2, phase reviewing, disposition none');
-  const verificationHistory = before.stdout.match(/^Verification policy history:.*(?:\n  \d+\..*)*/m)?.[0];
+  assert.equal(readReviewRun(fixture), null, 'historical validation supplies no executor receipt');
+  const statusLines: string[] = [];
+  const statusLog = t.mock.method(console, 'log', (line: string) => { statusLines.push(line); });
+  try { assert.equal(await runCli(['status', slug], { baseCwd: worktree }), 0); }
+  finally { statusLog.mock.restore(); }
+  const status = statusLines.join('\n');
+  assert.match(status, /^Review: round 2, phase reviewing, disposition none$/m);
+  const verificationHistory = status.match(/^Verification policy history:.*(?:\n  \d+\..*)*/m)?.[0];
   assert.equal(verificationHistory, [
-    'Verification policy history: 4 entries; integration tests passed',
+    'Verification policy history: 4 entries; integration tests not current (evidence does not cover the current verification inputs)',
     '  1. agent verdict passed', '  2. tests verdict failed', '  3. tests repair', '  4. tests verdict passed',
   ].join('\n'));
-  const result = px('review', slug, '--reviewer', 'codex');
+  const result = publicPx(fixture, 'review', slug, '--reviewer', 'codex');
   const reviewOutput = `${result.stdout}\n${result.stderr}`;
   assert.equal(result.status, 0, reviewOutput);
   assert.match(reviewOutput, /Launching: in-process-fake-agent/);
-  const after = px('status', slug);
-  assert.equal(after.status, 0, after.stderr);
-  const reviewAfter = reviewLine(after.stdout);
-  assert.equal(reviewAfter, 'Review: round 2, phase approved, disposition APPROVED');
-  const reviewedRevision = currentReviewRound((await fixture.load()).review!).decision?.revision;
-  assert.equal(reviewedRevision, proofRevision, 'the stub review covers the tested revision');
+  const { start, starts, run } = await assertOneReviewRun(fixture, proofRevision, hash, scope.changeIdentity, archivedRunId);
+  assert.equal(start.recommendedAction, 'tests');
+  assert.equal(start.failureReason, null);
+  const current = currentReviewRound((await fixture.load()).review!);
+  assert.equal(current.number, 2);
+  assert.equal(current.phase, 'approved');
+  assert.equal(current.decision?.revision, proofRevision, 'the stub review covers the tested revision');
   assert.equal(fixture.git(worktree, ['rev-parse', 'HEAD']), proofRevision, 'review leaves the tested revision in place');
-  t.diagnostic(JSON.stringify({ worktree, database: path.join(process.env.PARALLIX_HOME!, 'parallix.db'),
-    checkoutRevision: proofRevision, failedRevision: approvedRevision, failedAt, occurrenceId,
-    proofRevision, proofAt, repairedAt, gateKey, verificationHistory, reviewBefore, reviewAfter,
-    reviewedRevision, reviewExit: result.status }));
+  const human = starts.find(action => action.actualAction === 'human' && action.verdictCorrelation === 'review:2:human-verdict');
+  assert.ok(human, reviewOutput);
+  t.diagnostic(JSON.stringify({ invocation: `px review ${slug} --reviewer codex`, failedRevision: approvedRevision,
+    revision: proofRevision, testsActions: 1, recommendation: start.recommendedAction, pin: hash,
+    receipt: run.gateRunId, handoff: human.verdictCorrelation, reviewExit: result.status }));
+});
+
+test('manual px review: approved fallback records tests before landing handoff (TASK-2874)', { timeout: 60_000 }, async t => {
+  const fixture = await openRepairFixture({ slug: 'px-9827', state: 'approved-review', verificationPolicy, gateCommand: reviewGateCommand });
+  t.after(() => fixture.close());
+  const { slug, approvedRevision } = fixture;
+  const { repo, scope, hash } = await pinTestPolicy(fixture, approvedRevision);
+  await repo.append({ eventType: REBOUND_REPAIR_EVENT, createdAt: new Date().toISOString(),
+    eventData: JSON.stringify({ ...scope, reasonKind: 'gate-failure', outcome: 'pass' }) });
+  assert.equal(readReviewRun(fixture), null);
+
+  const result = publicPx(fixture, 'review', slug, '--reviewer', 'codex');
+  const reviewOutput = `${result.stdout}\n${result.stderr}`;
+  assert.equal(result.status, 0, reviewOutput);
+  assert.match(reviewOutput, /history-invalid/);
+  const { start, starts, run } = await assertOneReviewRun(fixture, approvedRevision, hash, scope.changeIdentity);
+  assert.equal(start.recommendedAction, null);
+  assert.equal(start.failureReason?.kind, 'history-invalid');
+  assert.deepEqual(starts.map(action => action.actualAction), ['tests', 'human']);
+  const handoff = starts[1];
+  assert.equal(handoff.verdictCorrelation, 'review:1:human-verdict');
+  assert.equal(handoff.failureReason?.kind, 'history-invalid');
+  assert.ok(Date.parse(handoff.recordedAt) >= Date.parse(run.finishedAt!));
+  assert.equal(currentReviewRound((await fixture.load()).review!).decision?.revision, approvedRevision);
+  t.diagnostic(JSON.stringify({ invocation: `px review ${slug} --reviewer codex`, revision: approvedRevision,
+    testsActions: 1, reason: start.failureReason, receipt: run.gateRunId, handoff: handoff.verdictCorrelation, reviewExit: result.status }));
 });

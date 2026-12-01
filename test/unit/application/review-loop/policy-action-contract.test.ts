@@ -1,6 +1,7 @@
 // Policy-selected integration tests inside the existing review loop (TASK-2859.19).
 import test from 'node:test';
 import './policy-action-retained-repair.cases.js';
+import './policy-action-evaluation.cases.js';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { runPolicyTestsAction } from '../../../../src/application/review-loop/policy-action.js';
@@ -13,10 +14,6 @@ import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../.
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
-import { observePolicyReviewStart, reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
-import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
-import type { ReviewStartDecisionInput, ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
-import { repositoryId } from '../../../../src/domain/repository.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
 import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 import { readRetainedTestsFailure } from '../../../../src/application/integrate/tests-action.js';
@@ -599,8 +596,9 @@ test('resumed approved repair uses the retained failed case before any gate run 
   const actions: PolicyActionPort = { ...base.actions,
     retainedTestsFailure: revision => {
       readRevisions.push(revision);
-      return { kind: 'ready', brief: `Integration run gate-42 failed on ${revision}: ${caseOutput}`,
-        failedGate: { key: 'unit', command: 'npm test', exitCode: 1, diagnostics: caseOutput } };
+      const gate = { key: 'unit', command: 'npm test', exitCode: 1, diagnostics: caseOutput };
+      return { kind: 'ready', runId: 'gate-42', brief: `Integration run gate-42 failed on ${revision}: ${caseOutput}`,
+        failedGate: gate, failedGates: [gate] };
     },
     completeApprovedTestsRepair: async () => {},
   };
@@ -812,76 +810,6 @@ test('a failed tests result returns to policy before repair is requested (PX-007
   assert.equal(policy.calls.tests, 1);
   assert.equal(fake.launches.length, 0);
 });
-
-const parsedPolicy = parsePolicyArtifact(syntheticPolicyArtifactV2());
-if (!parsedPolicy.ok) { throw new Error(parsedPolicy.rejection.message); }
-// Narrowed here, at module scope: a hoisted function body never inherits the
-// guard's narrowing, so the factory below reads this already-parsed artifact.
-const parsedPolicyArtifact = parsedPolicy.artifact;
-
-function realPolicyPorts(overrides: Partial<ReviewStartPolicyPorts> = {}) {
-  const records: ReviewStartDecisionInput[] = [];
-  const ports: ReviewStartPolicyPorts = {
-    configuration: { artifact: 'policy.json' }, repositoryId: repositoryId('repository-1'), targetBranch: 'main',
-    operationId: 'operation-1', loadPolicy: () => ({ kind: 'artifact', hash: 'pinned-hash', artifact: parsedPolicyArtifact }),
-    readHistory: async () => ({ ok: true, entries: [], record: { passed: [], failed: [] }, tests: 'unobserved' }),
-    identity: { branchHead: () => 'head-1', changeIdentity: () => 'patch-1', onlyBookkeepingSince: () => false },
-    writer: { recordReviewStartDecision: async input => { records.push(input); return true; },
-      resolveReviewEntryPin: async input => reviewEntryPin(input),
-      settleReviewStartOutcomes: async () => 0 },
-    readOutcomeFacts: async () => ({ review: null, runs: [] }),
-    diagnostic: () => {}, ...overrides,
-  };
-  return { ports, records };
-}
-
-/** The real selector and start recorder drive the real loop; only the mechanisms are fakes. */
-async function runWithRealPolicy(policy: ReturnType<typeof realPolicyPorts>, operatorInvocation: boolean) {
-  const actions: PolicyActionPort = { select: facts => selectPolicyAction(facts, policy.ports),
-    runTests: async () => ({ kind: 'not-selected' }), rebaseInProgress: () => false };
-  const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(reviewing()), policyActions: actions,
-    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-    reviewStarts: { observe: async facts => { await observePolicyReviewStart(facts, policy.ports); } },
-    agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
-    artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
-  await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 3, skipReviewPreparation: true, operatorInvocation }, fake.ports);
-  return fake;
-}
-
-test('an unusable artifact or history starts no work instead of a fixed fallback (PX-0077)', async () => {
-  const cases: Array<[string, Partial<ReviewStartPolicyPorts>]> = [
-    ['writer-failure', { writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async () => { throw new Error('pin unavailable'); }, settleReviewStartOutcomes: async () => 0 } }],
-    ['artifact-missing', { loadPolicy: () => ({ kind: 'fixed', reason: 'missing' }) }],
-    ['history-unavailable', { readHistory: async () => ({ ok: false, failure: { kind: 'unavailable', message: 'gone' } }) }],
-  ];
-  for (const [kind, overrides] of cases) {
-    const policy = realPolicyPorts(overrides);
-    const records = policy.records;
-    const fake = await runWithRealPolicy({ ...policy, ports: { ...policy.ports, writer: { ...policy.ports.writer,
-      recordReviewStartDecision: async input => { records.push(input); return true; } } } }, false);
-    assert.deepEqual(fake.launches, [], `${kind}: no reviewer fallback`);
-    assert.deepEqual(records, [], `${kind}: no action start is fabricated`);
-  }
-});
-
-test('an explicit operator override of the recommendation is recorded and the requested action runs (PX-0074.03)', async () => {
-  const active = realPolicyPorts({ configuration: { artifact: 'policy.json' } });
-  const overridden = await (async () => {
-    const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: storeFor(reviewing()),
-      state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
-      reviewStarts: { observe: async facts => { await observePolicyReviewStart(facts, active.ports); } },
-      agents: { launch: async launch => { await launch.onStarted?.({ agent: launch.agent, runId: 'run-1' }); return { agent: launch.agent, result: { status: 0 } }; } },
-      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) } });
-    await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 3, skipReviewPreparation: true, operatorInvocation: true }, fake.ports);
-    return fake;
-  })();
-  const agentRow = active.records.find(record => record.actualAction === 'agent');
-  assert.equal(agentRow?.recommendedAction, 'tests', 'the policy recommended another check');
-  assert.equal(agentRow?.operatorOverride, true, 'the operator asked for the agent review instead');
-  assert.deepEqual(overridden.launches.map(launch => launch.role), ['reviewer'], 'the requested action ran');
-  assert.equal(overridden.current()?.phase, 'approved');
-});
-
 
 /** A persisted repair history: a retained gate repair row, optionally answered by a human-only blocker. */
 function repairHistory(blocker: string | null): Mission {

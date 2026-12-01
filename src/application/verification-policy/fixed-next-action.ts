@@ -1,6 +1,6 @@
 import type { Mission, MissionStatus } from '../../domain/mission.js';
 import { effectiveRepairObligations, isRetainedGateRepair, retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
-import { currentReviewRound, reviewStatus } from '../../domain/review.js';
+import { currentReviewIntervention, currentReviewRound } from '../../domain/review.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 
 /** Facts every production entry presents to the fixed-sequence owner. */
@@ -60,7 +60,7 @@ function humanOnlyRepairReason(mission: Mission): string | null {
 function checkpointRepairPending(mission: Mission): boolean {
   if (!retainedGateRepairIsActionable(mission)) { return false; }
   return effectiveRepairObligations(mission.checkpoints ?? [], mission.declaredGates, mission.successCriteria)
-    .some(checkpoint => isRetainedGateRepair(checkpoint.repair!.command));
+    .some(checkpoint => !checkpoint.repair!.testsAction && isRetainedGateRepair(checkpoint.repair!.command));
 }
 
 /**
@@ -80,7 +80,7 @@ export function fixedVerificationFacts(input: FixedVerificationNextActionInput):
     status: input.mission.status,
     reviewPhase: review ? currentReviewRound(review).phase : null,
     checkpointRepairPending: checkpointRepairPending(input.mission),
-    humanIntervention: review ? reviewStatus(review) === 'human-intervention' : false,
+    humanIntervention: Boolean(currentReviewIntervention(review)),
     ownedAction: input.ownedAction ?? false,
     humanOnlyReason: input.humanOnlyReason ?? humanOnlyRepairReason(input.mission),
     agentReviewCurrent: input.agentReviewCurrent ?? null,

@@ -15,7 +15,8 @@ import type { ReviewLoopEvent } from './review-loop-output.js';
 import type { ReviewerAvailabilityProbe, ReviewerPolicy } from '../../domain/reviewer-policy.js';
 import type { PullRequestReference, Review } from '../../domain/review.js';
 import type { ApprovalCoverage } from '../../domain/approval-coverage.js';
-import type { StaleApprovalTarget } from '../approval-coverage.js';
+import type { ChangeIdentityPort } from '../approval-coverage.js';
+import type { ApprovalRevocationPort } from './approval-revocation.js';
 import type { GateFailureReason, HookFailureReason, ReboundReason } from '../rebound-kernel.js';
 import type { MissionStore } from '../domain-ports.js';
 import type { MissionLifecycleService } from '../mission-lifecycle-service.js';
@@ -61,7 +62,7 @@ export interface ReviewRoundEntryPort {
   readonly operatorResume?: ReviewOperatorResumePort;
   loadRound(_slug: string): Promise<PersistedReviewRound | null>;
   loadMission(_slug: string): Promise<{ readonly kind: 'found' | 'missing' } | { readonly kind: 'unavailable'; readonly reason: string }>;
-  clearHumanIntervention(_slug: string): Promise<void>;
+  clearHumanIntervention(_slug: string, _recoveryConfirmed: boolean): Promise<void>;
   invalidateResolvedBlocker(_slug: string): Promise<void>;
   missingReviewAggregate(_slug: string): void;
   missionUnavailable(_slug: string, _reason: string): void;
@@ -95,9 +96,11 @@ export interface ReviewStatePort {
   verdictBlock?(): Promise<import('../review-verdict-readiness.js').VerdictBlock | null>;
   /** Persist an already-decided state; throws when the write does not commit. */
   persist(_state: ReviewLoopState): Promise<void>;
-  /** Record an observed reviewer approval through the authoritative decision/lifecycle owner. */
-  recordApproval(_state: ReviewLoopState, _observation?: ProviderApproval): Promise<ReviewObservationRecordResult>;
+  /** Record or replay approval evidence. Replan when the recovered evidence still owes a reviewer. */
+  recordApproval(_state: ReviewLoopState, _observation?: ProviderApproval): Promise<ReviewObservationRecordResult | 'replan'>;
   recordRequestedChanges(_state: ReviewLoopState, _observation: ProviderReviewChanges): Promise<ReviewObservationRecordResult>;
+  /** Settle a recorded exact-revision rejection after the other reviewer exhausted artifact recovery. */
+  settleReviewerRejection?(_state: ReviewLoopState, _revision: string): Promise<readonly ReviewFinding[] | null>;
   recordResolution(_state: ReviewLoopState, _observation: ProviderResolution): Promise<void>;
   /** Discard the persisted state; true when a reset was committed. */
   reset(): Promise<boolean>;
@@ -272,11 +275,6 @@ export interface HumanFeedbackPort {
   acknowledge(_state: ReviewLoopState, _feedback: HumanReviewFeedback): Promise<void>;
 }
 
-/** Stand down the effective approval of the given round through the review decision authority. */
-export interface ApprovalRevocationPort {
-  revoke(_request: { readonly round: number; readonly operator: string; readonly reason: string; readonly staleApproval?: StaleApprovalTarget }): Promise<{ readonly ok: true } | { readonly ok: false; readonly diagnostic: string }>;
-}
-
 /* ------------------------------------------------------------------ *
  * Reviewer routing and agent launches
  * ------------------------------------------------------------------ */
@@ -398,6 +396,7 @@ export interface PreReviewPort {
   reviewBaseline(): string | undefined;
   head(): string | null;
   approvalCoverage?(_review: Review): ApprovalCoverage | null;
+  readonly sameReviewedChange?: ChangeIdentityPort['sameReviewedChange'];
 }
 
 export interface ReviewStartObservationPort {
@@ -447,7 +446,7 @@ export interface ReviewLoopPorts {
   readonly preReview: PreReviewPort;
   /** Absent only when policy services cannot be composed. */
   readonly reviewStarts?: ReviewStartObservationPort;
-  /** Active policy choices; unusable evaluation starts no automatic work. */
+  /** Policy choices and independent tests evidence for the review loop's fixed-sequence fallback. */
   readonly policyActions?: PolicyActionPort;
   /** Durable lifetime counter, independent of verification-policy evaluation. */
   readonly actionHistory: ReviewActionHistoryPort;
@@ -486,7 +485,7 @@ export interface ReviewLoopRequest {
 
 /** Retained diagnostics and exact execution for an unfinished gate repair. */
 export interface RetainedRepairPort {
-  read(_command: string): Promise<{ evidence: import('../recovery-evidence-types.js').RecoveryEvidenceRef; stdout: string; stderr: string }>;
+  read(_command: string, _failureEvidenceId?: string): Promise<{ evidence: import('../recovery-evidence-types.js').RecoveryEvidenceRef; stdout: string; stderr: string }>;
   verify(_command: string, _cwd: string): Promise<import('../rebound-kernel.js').VerifyResult>;
   readonly checkpoints: import('./repair-checkpoint.js').RepairCheckpointPort;
 }

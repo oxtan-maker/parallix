@@ -5,6 +5,7 @@ import { fixtureCohortMetadata } from '../../fixtures/review-statistics.js';
 // Historical regression provenance: TASK-2357, task-201, task-202, task-203, task-204.
 import { reviewStatistics } from '../../../src/application/services/review-statistics.js';
 import { createStatsMissionFlowReader } from '../../../src/composition/stats.js';
+import { verificationStatisticsReader } from '../../../src/composition/verification-statistics.js';
 import { missionCohortMetadata } from '../../../src/application/projections/metrics-read-adapter.js';
 import { reviewFindingId } from '../../../src/domain/review.js';
 import { before, describe, it } from 'node:test';
@@ -51,16 +52,17 @@ const DONE = '2026-06-02T09:00:00.000Z';
 const NOW = '2026-06-03T09:00:00.000Z';
 
 it('normal stats and board reads reconcile Review history before backfill without writing measurements (TASK-2818)', async () => {
-  await withStatisticsDatabase(async ({ db, databasePath, laneEventRepo, usageRepo }) => {
+  await withStatisticsDatabase(async ({ dir, db, databasePath, laneEventRepo, usageRepo, historyRepo }) => {
     const id = missionId('task-live-review-statistics');
+    const initialReview = repeatReview();
+    const base = initialReview.rounds[0];
     const rounds = [1, 2, 3].map(number => {
-      const base = repeatReview().rounds[0];
       const revision = changeRevision(String(number).padStart(40, '0'));
       return { ...base, number, implementer: agentFamily(number === 1 ? 'custom' : 'codex'),
         subject: { ...base.subject, revision }, decision: { ...base.decision!, revision } };
     });
     const mission = fixtureMission(id, { repositoryId: REPO, status: 'done', closedAt: DONE,
-      review: { ...repeatReview(), rounds: [rounds[0], ...rounds.slice(1)] } });
+      review: { ...initialReview, rounds: [rounds[0], ...rounds.slice(1)] } });
     const missionStore = new SqliteMissionStore(db);
     await missionStore.save(mission, null);
     await laneEventRepo.append(laneEvent({ repositoryId: REPO, missionId: id, from: null, to: 'backlog', at: INTAKE }));
@@ -75,8 +77,15 @@ it('normal stats and board reads reconcile Review history before backfill withou
       upsertMeasurementRow({ repo: REPO, mission: id, date: '2026-06-01', stage: 'active', model: 'qwen3.8-flash-next-iq3_s',
         classification: 'ai_sdlc', implementer: 'custom' }, { store: measurements });
       const before = measurements.listMeasurements();
+      // No verification runs belong to this fixture. Keep the Review and lane
+      // reads on its actual SQLite store and scope the auxiliary read here too.
+      const verificationStatistics = verificationStatisticsReader(async () => ({
+        repositoryId: REPO, history: [], operations: [], lifecycle: [],
+      }));
       const result = await new StatsCommandUseCase(createStatsWorkflowAdapter({ store: measurements,
-        readMissionFlow: createStatsMissionFlowReader({ missionStore, laneEventRepo, usageRepo, repositoryId: REPO }) })).execute(
+        readMissionFlow: createStatsMissionFlowReader({
+          rootDir: dir, missionStore, laneEventRepo, usageRepo, historyRepo, repositoryId: REPO, verificationStatistics,
+        }) })).execute(
         { mode: 'range', from: '2026-06-01', to: '2026-06-03' });
       const report = renderRangeStatsReport(result.rows, { selection: result.selection });
       assert.match(report, /gpt-6\.1-sol\s+1\s+2\.0\b/);
@@ -256,6 +265,62 @@ it('local review authority supplies decided totals independently of cross-week s
     assert.equal(reviewRounds(historical, window).jevDecisions, 2);
     assert.deepEqual((await db.query<{ payload: string }>('SELECT payload FROM review_classifier_observations')).map(row => row.payload),
       ['historical-unread-payload'], 'historical observations remain stored and unread');
+  });
+});
+
+it('joint Jev evidence survives SQLite reload without duplicating its decided round (PX-0078.01)', async () => {
+  await withStatisticsDatabase(async ({ db }) => {
+    const store = new SqliteMissionStore(db), telemetry = new SqliteReviewClassificationStore(db);
+    const initial = repeatReview(), current = currentReviewRound(initial);
+    const source = { kind: 'classifier' as const, identity: 'jev' as const, decisionId: 'joint-jev', provider: 'typesafe', model: 'jev',
+      packetHash: 'd'.repeat(64), priorRevision: 'a'.repeat(40), candidateRevision: 'b'.repeat(40), responseRevision: 'b'.repeat(40),
+      findingIds: ['F1'], policyVersion: classifierPolicyForReview(initial), label: 'addresses', score: 0.52 };
+    const governed = { ...initial, rounds: [initial.rounds[0], { ...current, reviewerPolicy: {
+      revision: changeRevision('b'.repeat(40)), mode: 'two-independent' as const, requiredApprovals: 2 as const,
+      selected: [current.reviewer, agentFamily('vibe')], independentAvailable: 2, unavailable: [], fallbackReason: null,
+    } }] } satisfies import('../../../src/domain/review.js').Review;
+    const classified = applyClassifierReview(governed, source, 'clear', '2026-10-06T00:00:00Z');
+    assert.equal(currentReviewRound(classified).decision ?? null, null, 'the two-reviewer policy keeps the round pending on the contribution');
+    const joint = applyReviewerCommand(classified, { type: 'approve', revision: changeRevision('b'.repeat(40)),
+      decidedAt: '2026-10-06T00:01:00Z', comment: 'remaining reviewer approved', source: { kind: 'local' } });
+    await store.save(fixtureMission('joint-jev', { repositoryId: REPO, status: 'integration', review: joint }), null);
+
+    const read = await new SqliteClassifierStatisticsReader(db, telemetry, REPO).read();
+    const counts = reviewRounds(read, weeklyDecisionWindows('2026-10-06', 'UTC').current, 're-review');
+    assert.deepEqual([counts.rounds, counts.jevDecisions, counts.reviewer], [1, 1, 1]);
+    assert.equal(read.decisions.find(decision => decision.mission === 'joint-jev' && decision.round === 2)?.jevOutcome, 'clear');
+  });
+});
+
+it('a joint contribution is credited only for the revision its round actually decided (PX-0078.01)', async () => {
+  await withStatisticsDatabase(async ({ db }) => {
+    const store = new SqliteMissionStore(db), telemetry = new SqliteReviewClassificationStore(db);
+    const initial = repeatReview(), current = currentReviewRound(initial);
+    const source = { kind: 'classifier' as const, identity: 'jev' as const, decisionId: 'drifted-jev', provider: 'typesafe', model: 'jev',
+      packetHash: 'd'.repeat(64), priorRevision: 'a'.repeat(40), candidateRevision: 'b'.repeat(40), responseRevision: 'b'.repeat(40),
+      findingIds: ['F1'], policyVersion: classifierPolicyForReview(initial), label: 'addresses', score: 0.52 };
+    const governed = { ...initial, rounds: [initial.rounds[0], { ...current, reviewerPolicy: {
+      revision: changeRevision('b'.repeat(40)), mode: 'two-independent' as const, requiredApprovals: 2 as const,
+      selected: [current.reviewer, agentFamily('vibe')], independentAvailable: 2, unavailable: [], fallbackReason: null,
+    } }] } satisfies import('../../../src/domain/review.js').Review;
+    const contributed = applyClassifierReview(governed, source, 'clear', '2026-10-06T00:00:00Z');
+    const joint = applyReviewerCommand(contributed, { type: 'approve', revision: changeRevision('b'.repeat(40)),
+      decidedAt: '2026-10-06T00:01:00Z', comment: 'remaining reviewer approved', source: { kind: 'local' } });
+    // Stored rounds can disagree: the contribution names bbbb while the round decided cccc, and a
+    // second mission keeps the contribution with no decided revision at all.
+    type StoredRound = import('../../../src/domain/review.js').ReviewRound;
+    const drifted = (rounds: readonly StoredRound[], revision: import('../../../src/domain/review.js').ChangeRevision | null) =>
+      ({ ...joint, rounds: [rounds[0], { ...rounds[1], decision: { ...rounds[1].decision!, revision } }] as [StoredRound, ...StoredRound[]] });
+    await store.save(fixtureMission('drifted-jev', { repositoryId: REPO, status: 'integration',
+      review: drifted(joint.rounds, changeRevision('c'.repeat(40))) }), null);
+    await store.save(fixtureMission('unattributed-jev', { repositoryId: REPO, status: 'integration',
+      review: drifted(joint.rounds, null) }), null);
+
+    const read = await new SqliteClassifierStatisticsReader(db, telemetry, REPO).read();
+    const window = weeklyDecisionWindows('2026-10-06', 'UTC').current;
+    const counts = reviewRounds(read, window, 're-review');
+    assert.deepEqual([counts.rounds, counts.jevDecisions, counts.reviewer], [2, 0, 2],
+      'a contribution that did not decide its own revision never counts as a Jev decision');
   });
 });
 

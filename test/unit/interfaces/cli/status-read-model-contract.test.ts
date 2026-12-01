@@ -69,6 +69,8 @@ test('status and JSON expose the shared reviewer progress without a waiting-for-
   const reviewProgress = {
     round: 2, revision: 'review-head-2', mode: 'same-agent', selected: ['codex'], independentAvailable: 0, requiredApprovals: 1,
     unavailable: [{ family: 'claude', reason: 'quota blocked' }], degradedReason: 'no independent reviewer is available; the same agent reviews in a fresh context',
+    classifierContribution: { decidedAt: '2026-11-24T10:00:00.000Z', replacedReviewer: 'codex',
+      source: { decisionId: 'jev-joint-2', candidateRevision: 'review-head-2' } },
     reviewers: [{ reviewer: 'codex', reviewerLabel: '1/1 codex', runId: 'review-codex-a1-run', runLabel: 'review-codex-a1-run', state: 'waiting', outcome: null, status: 0, blocker: null }],
     blockers: [], nextAction: 'Run px review task-progress to resume 1 outstanding reviewer.',
   };
@@ -79,6 +81,7 @@ test('status and JSON expose the shared reviewer progress without a waiting-for-
   const rendered = lines.join('\n');
   assert.match(rendered, /Review progress: round 2, revision review-head-2/);
   assert.match(rendered, /Selected reviewers: codex; independent available: 0; required agent approvals: 1/);
+  assert.match(rendered, /Jev contribution: jev-joint-2; replaces codex; exact revision review-head-2/);
   assert.match(rendered, /1\/1 codex.*review-codex-a1-run.*waiting/);
   assert.match(rendered, /same agent reviews in a fresh context/);
   assert.match(rendered, /Next action: px review task-progress/);

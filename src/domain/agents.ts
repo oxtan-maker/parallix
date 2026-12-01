@@ -10,7 +10,7 @@ export class AgentPoolExhaustedError extends Error {
   readonly kind = 'agent-pool-exhausted';
   readonly step: string;
 
-  constructor(step: string, message: string) {
+  constructor(step: string, message: string, readonly terminationSignal?: string | null) {
     super(message);
     this.step = step;
     this.name = 'AgentPoolExhaustedError';

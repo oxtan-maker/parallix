@@ -71,7 +71,8 @@ export type ReviewLoopEvent =
   | { readonly kind: 'reviewer-dry-run-prompt'; readonly prompt: string }
   | { readonly kind: 'autonomous-reviewer'; readonly attempt: number }
   | { readonly kind: 'reviewer-launching'; readonly attempt: number; readonly reviewer: string }
-  | { readonly kind: 'reviewer-classification'; readonly reason: string }
+  | { readonly kind: 'reviewer-classification'; readonly reason: string;
+      readonly failedMembers?: readonly { readonly question: string; readonly failure: string }[] }
   | { readonly kind: 'decision-key-missing' }
   | { readonly kind: 'reviewer-launch-failed'; readonly reviewer: string; readonly message: string }
   | { readonly kind: 'reviewer-artifact-incomplete'; readonly diagnostic: string }

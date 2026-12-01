@@ -28,13 +28,22 @@ export async function admitReviewerLaunch(
     round.verifiedRevision ?? ports.preReview.head() ?? 'unknown') ? 'launch' : 'stop';
 }
 
+/**
+ * The running reviewer's durable verdict for this round and exact revision:
+ * the round's decision, or its approval while another selected family still owes one.
+ */
+export async function recordedVerdict(context: LoopContext, round: ReviewRound): Promise<string | null> {
+  const decided = persistedReviewerOutcome(context.state, await context.ports.state.read());
+  if (decided) { return decided; }
+  return await recordedPendingApproval(context, round) ? 'APPROVED' : null;
+}
+
 /** Reuse durable output recorded while the reviewer launch was in flight. */
 export async function completedReviewerOutput(context: LoopContext, round: ReviewRound): Promise<{
   step: RoundStep; reviewState?: unknown;
 } | null> {
-  const persistedOutcome = persistedReviewerOutcome(context.state, await context.ports.state.read());
-  if (persistedOutcome) { return { step: null, reviewState: persistedOutcome }; }
-  if (await recordedPendingApproval(context, round)) { return { step: null, reviewState: 'APPROVED' }; }
+  const recorded = await recordedVerdict(context, round);
+  if (recorded) { return { step: null, reviewState: recorded }; }
   if (await stopForVerdictBlock(context)) { return { step: 'stop' }; }
   if (await stopForQuotaLaunchResult(context, round)) { return { step: 'stop' }; }
   return null;

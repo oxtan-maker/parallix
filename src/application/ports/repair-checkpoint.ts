@@ -1,5 +1,20 @@
 import type { InvalidContractBlocker } from '../../domain/rebound-policy.js';
-import type { CoveredRepairOccurrence, ExactSuccessCoverage } from '../../domain/repair-coverage.js';
+import type { CoveredRepairOccurrence, ExactSuccessCoverage, PolicyTestsSuccessReceipt, RepairOccurrence } from '../../domain/repair-coverage.js';
+
+/** The outstanding checkpoint selected when review resumes. */
+export interface RetainedRepairCheckpoint {
+  readonly name: string;
+  readonly incidentId: string;
+  readonly gateKey?: string;
+  readonly command: string;
+  readonly occurrence?: RepairOccurrence;
+}
+
+export interface RepairVerificationScope {
+  readonly worktree: string;
+  readonly executionRevision: string | null;
+  readonly retained?: RetainedRepairCheckpoint;
+}
 
 export interface RepairVerificationSnapshot {
   readonly missionId: string;
@@ -19,7 +34,10 @@ export interface RepairVerificationProof {
   readonly command: string;
   readonly revisionAfter: string | null;
   readonly execution: ExactSuccessCoverage['execution'];
+  readonly retained?: RetainedRepairCheckpoint;
 }
+
+export type PolicyTestsRepairProof = Omit<RepairVerificationProof, 'execution' | 'retained'> & Pick<PolicyTestsSuccessReceipt, 'execution'>;
 
 export interface OpenRepairCheckpoint {
   readonly slug: string;
@@ -32,6 +50,7 @@ export interface OpenRepairCheckpoint {
   readonly worktree?: string;
   readonly failureRevision?: string | null;
   readonly failureEvidenceId?: string;
+  readonly retained?: RetainedRepairCheckpoint;
 }
 
 /**
@@ -59,10 +78,10 @@ export interface RepairCheckpointPort {
    */
   recordedEvidence?(_request: OpenRepairCheckpoint): Promise<{ name: string; version: number } | null>;
   /** Withdraw recorded evidence that an exact check just failed to certify; it is owed again. */
-  discardEvidence?(_slug: string, _name: string): Promise<void>;
+  discardEvidence?(_slug: string, _name: string, _retained?: RetainedRepairCheckpoint): Promise<void>;
   readBlocker(_slug: string, _name: string): Promise<InvalidContractBlocker | undefined>;
   /** Snapshot accepted evidence and occurrences before execution. Legacy adapters produce no coverage. */
-  prepareVerification?(_slug: string, _name: string, _scope: { worktree: string; executionRevision: string | null }): Promise<RepairVerificationSnapshot | undefined>;
+  prepareVerification?(_slug: string, _name: string, _scope: RepairVerificationScope): Promise<RepairVerificationSnapshot | undefined>;
   verify(_slug: string, _name: string, _proof?: RepairVerificationProof): Promise<void>;
   /** Atomically certify an authorized rerun after every checkpoint in its collection supplied valid evidence. */
   verifyAll?(_slug: string, _checks: readonly { readonly name: string; readonly proof: RepairVerificationProof }[]): Promise<void>;

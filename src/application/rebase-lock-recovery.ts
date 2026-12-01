@@ -1,7 +1,7 @@
 import * as fmt from './presentation/cli-format.js';
 import { failureReason } from '../domain/failure-reason.js';
 import type { GitCommandResult } from './ports/rebase-workflow.js';
-import type { RebaseContext } from './rebase-context.js';
+import { isCancellation, markRebaseInterrupted, runRebaseGit, type RebaseContext } from './rebase-context.js';
 
 /** Lock waiting is admission, never a resolver attempt. Git state owns the next
  * command; only a confirmed paused rebase may continue. No generic replay. */
@@ -19,10 +19,12 @@ export async function recoverRebaseLock(ctx: RebaseContext, first: GitCommandRes
         onWaiting: state => fmt.log.info(`Waiting for Git ${state.scope} resource ${state.lockPath}; owner ${state.owner}; ${state.waitedMs}ms.`),
       });
       if (!waited.released) {
+        if (waited.stopReason === 'cancelled') { markRebaseInterrupted(ctx); }
         fmt.log.fail(`Git wait stopped (${waited.stopReason}): ${evidence.diagnostics}; owner ${evidence.owner}. Lock and sequencer preserved. Inspect git status before continuing.`);
         ctx.port.exit(1); return null;
       }
     } catch (error) {
+      if (isCancellation(error)) { markRebaseInterrupted(ctx); }
       fmt.log.fail(`Git wait cancelled or failed: ${String(error)}; ${evidence.diagnostics}. Lock and sequencer preserved.`);
       ctx.port.exit(1); return null;
     }
@@ -42,6 +44,6 @@ export async function recoverRebaseLock(ctx: RebaseContext, first: GitCommandRes
       ctx.port.exit(1); return null;
     }
     invocation = { cwd: ctx.executionRoot, args: ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', '--continue'] };
-    result = ctx.gitFn(invocation.args);
+    result = runRebaseGit(ctx, invocation.args);
   }
 }

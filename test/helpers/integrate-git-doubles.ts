@@ -1,5 +1,10 @@
 type GitResult = { signal: null; status: number; stdout: string; stderr: string };
 
+/** Output of the combined Git read for the finalized candidate's commit and tree. */
+export function finalRevisionGitResult(commit: string): GitResult {
+  return { signal: null, status: 0, stdout: `${commit}\ntree-final\n`, stderr: '' };
+}
+
 /** Complete persisted gate receipt used by integration consumers in unit fixtures. */
 export function recordedGateRun(gates: readonly { key: string; command: string }[], options: {
   id?: string; revision?: string; status?: 'passed' | 'failed';
@@ -32,6 +37,9 @@ export function behindPrimaryGitDouble(slug: string, rebased: { value: boolean }
     }
     if (joined.includes('merge-base') || args.includes('rev-parse')) {
       return { signal: null, status: 0, stdout: 'landed-sha', stderr: '' };
+    }
+    if (args.includes('--format=%H%n%T')) {
+      return finalRevisionGitResult('landed-sha');
     }
     if (args.includes('show')) {
       return { signal: null, status: 0, stdout: '2026-05-15T12:00:00+00:00', stderr: '' };

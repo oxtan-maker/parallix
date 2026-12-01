@@ -1,5 +1,5 @@
 import { missionId, type Mission, type MissionId } from '../domain/mission.js';
-import { currentReviewRound, reviewStatus } from '../domain/review.js';
+import { currentReviewIntervention, currentReviewRound } from '../domain/review.js';
 import type { MissionLoadResult } from './domain-ports.js';
 import type { MissionVersion } from './domain-ports.js';
 import type { ReviewLivenessFacts, ReviewWorkflowFact } from './projections/review-liveness.js';
@@ -54,14 +54,12 @@ const PROBES = ['workflow', 'coordinator', 'execution', 'reviewer'] as const;
 export function durableHumanHandoff(mission: Mission): string | null {
   const blocker = mission.checkpoints?.find(checkpoint => checkpoint.repair?.blocker)?.repair?.blocker;
   if (blocker) { return blocker.authorityReason ?? 'a recorded repair blocker'; }
-  return mission.review && reviewStatus(mission.review) === 'human-intervention'
-    ? 'human intervention was requested on the current round' : null;
+  return currentReviewIntervention(mission.review)?.reason ?? null;
 }
 
 /** Recovery concerns a human-stopped Review or an unsettled reviewing/fixing round. */
 export function reviewRecoveryApplies(phase: string | null | undefined, humanStop: string | null | undefined): boolean {
-  if (!phase || phase === 'approved') { return false; }
-  return Boolean(humanStop?.trim()) || phase === 'reviewing' || phase === 'fixing';
+  return Boolean(phase && (humanStop?.trim() || phase === 'reviewing' || phase === 'fixing'));
 }
 
 function pendingStopRecovery(
@@ -134,7 +132,7 @@ export async function assessReviewOperatorResume(
   if ('outcome' in authority) { return authority; }
   const loaded = authority;
   const phase = loaded.mission.review ? currentReviewRound(loaded.mission.review).phase : null;
-  const humanStop = loaded.mission.review?.intervention?.reason ?? null;
+  const humanStop = currentReviewIntervention(loaded.mission.review)?.reason ?? null;
   if (!reviewRecoveryApplies(phase, humanStop)) { return { outcome: 'not-required' }; }
   const admitted = assessRecoveryPermit(slug, loaded, permit);
   if (admitted) { return admitted; }

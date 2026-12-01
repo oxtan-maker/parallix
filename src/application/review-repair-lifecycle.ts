@@ -1,15 +1,47 @@
 import type { MissionStore } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
-import { reviewRepairTransitionDecision, type ReboundCause } from '../domain/mission-workflow.js';
+import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause } from '../domain/mission-workflow.js';
 import { agentFamily } from '../domain/agents.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
-import { missionId } from '../domain/mission.js';
-import { ConfiguredReviewerEligibility } from '../domain/review.js';
+import { missionId, type Mission } from '../domain/mission.js';
+import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, type ReviewRound, type ConfiguredReviewerEligibility } from '../domain/review.js';
+
+import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
+import { completedTestsRepair } from './integrate/test-repair-checkpoints.js';
+
+export function testsRepairSuccessor(mission: Mission | null): ReviewRound | null {
+  const successor = pendingApprovalSuccessor(mission?.review);
+  return successor?.revocation.cause?.kind === 'completed-tests-repair' ? successor.round : null;
+}
+
+export function pendingTestsRepairHandoff(mission: Mission, worktree: string,
+  sameReviewedChange: ChangeIdentityPort['sameReviewedChange']): ReviewRound | null {
+  if (!mission.reviewPreparationPending) { return null; }
+  const round = testsRepairSuccessor(mission);
+  if (!round) { return null; }
+  // Preparation for a later repair belongs to that repair, after the initial handoff has submitted.
+  const laterRepair = completedTestsRepair(mission, round, worktree, revision =>
+    reviewedChangeCovers(sameReviewedChange, round.subject, revision));
+  return laterRepair ? null : round;
+}
+
+export function repairHandoffCandidateError(slug: string, round: ReviewRound, candidate: string | null,
+  sameReviewedChange: ChangeIdentityPort['sameReviewedChange']): string | null {
+  if (candidate && reviewedChangeCovers(sameReviewedChange, round.subject, candidate)) { return null; }
+  return `Review entry for ${slug} handed off the repaired candidate ${round.subject.revision}, but the checkout is now ${candidate ?? 'unreadable'}. Run px review ${slug} to review the current candidate.`;
+}
+
+interface VerifiedRepairCandidate {
+  readonly round: number;
+  readonly subjectRevision: string;
+  readonly revision: string;
+}
 
 export type ReviewRepairTransition =
   | { readonly destination: 'active'; readonly sourceStage: WorkflowReturnStage;
       readonly cause?: Exclude<ReboundCause, { kind: 'integration-gate-failure' }> }
-  | { readonly destination: 'review'; readonly reviewerEligibility?: ConfiguredReviewerEligibility };
+  | { readonly destination: 'review'; readonly reviewerEligibility?: ConfiguredReviewerEligibility;
+      readonly verifiedCandidate?: VerifiedRepairCandidate };
 
 /** Persist review repair boundaries before any repair or resumed review work. */
 export async function transitionReviewRepair(
@@ -26,20 +58,35 @@ export async function transitionReviewRepair(
   const decision = reviewRepairTransitionDecision(mission, transition.destination, agentFamily(implementer), occurredAt,
     transition.destination === 'review' ? transition.reviewerEligibility : undefined,
     transition.destination === 'active' ? transition.cause : undefined);
-  if (decision.kind === 'rejected' && decision.reason === 'effective-approval') { throw new Error(decision.message); }
-  if (decision.kind === 'unchanged') { return; }
-  if (!lifecycle) { throw new Error(`Mission ${slug} has no lifecycle service for review repair`); }
+  const verified = transition.destination === 'review' ? transition.verifiedCandidate : undefined;
   if (decision.kind === 'rejected') { throw new Error(decision.message); }
+  if (decision.kind === 'unchanged') {
+    if (verified) { throw new Error('The Mission already left the active repair lane before the verified candidate could be submitted'); }
+    return;
+  }
+  if (!lifecycle) { throw new Error(`Mission ${slug} has no lifecycle service for review repair`); }
   const result = await lifecycle.transition({
     operationId: `review-repair:${slug}:${transition.destination}`,
     missionId: mission.id,
     expectedVersion: loaded.version,
     capabilities: new Set(['mission:transition']),
-    command: decision.command,
+    command: verified ? bindVerifiedCandidate(decision.command, verified) : decision.command,
     actor: decision.actor,
     occurredAt,
     idempotencyKey: `review-repair:${slug}:${transition.destination}:${loaded.version}`,
     ...(transition.destination === 'active' ? { workflowReturn: transition.sourceStage } : {}),
   });
   if (result.status !== 'completed') { throw new Error(result.error?.message ?? `Mission ${slug} review repair transition failed`); }
+}
+
+/** Rebind only the undecided subject the pre-review repair started from. */
+function bindVerifiedCandidate(command: MissionCommand, verified: VerifiedRepairCandidate): MissionCommand {
+  if (command.type !== 'submit-for-review') { throw new Error('The review repair no longer has a round to submit'); }
+  const { review } = command;
+  const round = currentReviewRound(review);
+  if (round.decision || round.number !== verified.round || round.subject.revision !== verified.subjectRevision) {
+    throw new Error('The submitted review subject changed during pre-review repair');
+  }
+  const revision = changeRevision(verified.revision);
+  return { ...command, preparedRevision: revision, review: bindPreparedReviewRevision(review, revision) };
 }

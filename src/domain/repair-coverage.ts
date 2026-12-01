@@ -33,8 +33,7 @@ export interface CoveredRepairOccurrence extends RepairOccurrence {
   readonly attempt: number;
 }
 
-/** Receipt produced by the harness around its exact verifier, not agent evidence. */
-export interface ExactSuccessCoverage {
+interface RepairReceiptBinding {
   readonly producer: 'harness-exact-check';
   readonly missionId: string;
   readonly worktree: string;
@@ -45,15 +44,29 @@ export interface ExactSuccessCoverage {
   readonly executionMissionRevision: number;
   readonly checkpointEvidenceRevision: number;
   readonly verifiedMissionRevision: number;
-  readonly execution: {
-    readonly id: string;
-    readonly producer: 'rebound-exact-verifier';
-    readonly startedAt: string;
-    readonly completedAt: string;
-    readonly exitCode: 0;
-  };
   readonly verifiedOccurrence: CoveredRepairOccurrence;
   readonly coveredOccurrences: readonly CoveredRepairOccurrence[];
+}
+
+interface PassingExecution {
+  readonly id: string;
+  readonly startedAt: string;
+  readonly completedAt: string;
+  readonly exitCode: 0;
+}
+
+/** Receipt produced by the harness around its exact verifier. */
+export interface ExactSuccessCoverage extends RepairReceiptBinding {
+  readonly execution: PassingExecution & { readonly producer: 'rebound-exact-verifier' };
+}
+
+/** A policy-selected gate run verifies only the checkpoint for its own gate. */
+export interface PolicyTestsSuccessReceipt extends RepairReceiptBinding {
+  readonly execution: PassingExecution & { readonly producer: 'policy-tests-gate-run'; readonly gateKey: string };
+}
+
+export interface RepairSuccessReceipt extends RepairReceiptBinding {
+  readonly execution: ExactSuccessCoverage['execution'] | PolicyTestsSuccessReceipt['execution'];
 }
 
 export const sameRepairAuthority = (left: readonly string[], right: readonly string[]) =>
@@ -73,32 +86,61 @@ export function sameRepairOccurrence(left: CoveredRepairOccurrence, right: Cover
     && left.failureRevision === right.failureRevision && left.failureEvidenceId === right.failureEvidenceId;
 }
 
-export function validExactExecution(execution: ExactSuccessCoverage['execution']): boolean {
-  return execution?.producer === 'rebound-exact-verifier' && Boolean(execution.id) && execution.exitCode === 0
+export function policyTestsEvidencePredatesExecution(checkpoint: CheckpointData, startedAt: string): boolean {
+  const recordedAt = Date.parse(checkpoint.recording?.recordedAt ?? '');
+  const handedOffAt = checkpoint.repair?.testsAction?.completedAt;
+  return Date.parse(startedAt) >= Math.max(recordedAt, handedOffAt === undefined ? recordedAt : Date.parse(handedOffAt));
+}
+
+export function validCheckpointExecution(execution: RepairSuccessReceipt['execution'], checkpoint: CheckpointData): boolean {
+  const repair = checkpoint.repair!;
+  const matchesAuthority = repair.testsAction
+    ? execution?.producer === 'policy-tests-gate-run' && Boolean(repair.gateKey) && execution.gateKey === repair.gateKey
+      && execution.id !== repair.incidentId && policyTestsEvidencePredatesExecution(checkpoint, execution.startedAt)
+    : execution?.producer === 'rebound-exact-verifier';
+  return matchesAuthority && Boolean(execution.id) && execution.exitCode === 0
     && Number.isFinite(Date.parse(execution.startedAt)) && Number.isFinite(Date.parse(execution.completedAt))
     && Date.parse(execution.completedAt) >= Date.parse(execution.startedAt);
 }
 
-/** Evidence and occurrence links must still describe the certified source. */
 export function verifiedRepairReceipt(source: CheckpointData): ExactSuccessCoverage | undefined {
-  const repair = source.repair;
-  const proof = repair?.exactSuccessCoverage;
-  const own = repairOccurrence(source);
-  if (!repair?.verified || repair.blocker || !repair.evidenceRecorded || !freshGoalCheckRows(source.goalCheck).length || !proof || !own) { return undefined; }
-  return validCoverageLinks(source, proof, own)
-    && sameRepairAuthority(proof.authorizedGates, repair.authorizedGates)
-    && sameRepairAuthority(proof.authorizedCriteria, repair.authorizedCriteria) ? proof : undefined;
+  const proof = source.repair?.exactSuccessCoverage;
+  return proof && isExactSuccessCoverage(proof) && validReceipt(source, proof) ? proof : undefined;
 }
 
-function validCoverageLinks(source: CheckpointData, proof: ExactSuccessCoverage, own: CoveredRepairOccurrence): boolean {
+export function verifiedPolicyTestsReceipt(source: CheckpointData): PolicyTestsSuccessReceipt | undefined {
+  const proof = source.repair?.exactSuccessCoverage;
+  return proof && isPolicyTestsSuccessReceipt(proof) && validReceipt(source, proof) ? proof : undefined;
+}
+
+function isExactSuccessCoverage(proof: RepairSuccessReceipt): proof is ExactSuccessCoverage {
+  return proof.execution?.producer === 'rebound-exact-verifier';
+}
+
+function isPolicyTestsSuccessReceipt(proof: RepairSuccessReceipt): proof is PolicyTestsSuccessReceipt {
+  return proof.execution?.producer === 'policy-tests-gate-run';
+}
+
+/** Evidence and occurrence links must still describe the certified source. */
+function validReceipt(source: CheckpointData, proof: RepairSuccessReceipt): boolean {
+  const repair = source.repair;
+  const own = repairOccurrence(source);
+  if (!repair?.verified || repair.blocker || !repair.evidenceRecorded || !freshGoalCheckRows(source.goalCheck).length || !own) { return false; }
+  return validCoverageLinks(source, proof, own)
+    && sameRepairAuthority(proof.authorizedGates, repair.authorizedGates)
+    && sameRepairAuthority(proof.authorizedCriteria, repair.authorizedCriteria);
+}
+
+function validCoverageLinks(source: CheckpointData, proof: RepairSuccessReceipt, own: CoveredRepairOccurrence): boolean {
   return proof.producer === 'harness-exact-check' && proof.missionId === source.missionId
     && proof.worktree === own.worktree && proof.command === source.repair!.command && Boolean(proof.executionRevision)
     && Boolean(proof.verifiedOccurrence) && sameRepairOccurrence(proof.verifiedOccurrence, own)
     && source.recording?.missionRevision === proof.checkpointEvidenceRevision
-    && validCoverageRevisions(proof, own) && validExactExecution(proof.execution);
+    && validCoverageRevisions(proof, own) && validCheckpointExecution(proof.execution, source)
+    && (proof.execution.producer === 'rebound-exact-verifier' || proof.coveredOccurrences?.length === 0);
 }
 
-function validCoverageRevisions(proof: ExactSuccessCoverage, own: CoveredRepairOccurrence): boolean {
+function validCoverageRevisions(proof: RepairSuccessReceipt, own: CoveredRepairOccurrence): boolean {
   return proof.checkpointEvidenceRevision >= own.openedMissionRevision
     && proof.executionMissionRevision >= proof.checkpointEvidenceRevision
     && proof.verifiedMissionRevision > proof.executionMissionRevision;
@@ -119,7 +161,7 @@ export function isExplicitlyCovered(checkpoint: CheckpointData, checkpoints: rea
   if (!target || checkpoint.repair?.blocker || (worktree && target.worktree !== worktree)) { return false; }
   return checkpoints.some(source => {
     const proof = verifiedRepairReceipt(source);
-    if (!proof || source.missionId !== checkpoint.missionId || proof.worktree !== target.worktree
+    if (!proof || checkpoint.repair?.testsAction || source.missionId !== checkpoint.missionId || proof.worktree !== target.worktree
       || proof.command !== checkpoint.repair?.command || !compatibleCoverageAuthority(proof, checkpoint, gates, criteria)) { return false; }
     return proof.coveredOccurrences?.some(item => sameRepairOccurrence(item, target)
       && item.openedMissionRevision <= proof.executionMissionRevision) ?? false;

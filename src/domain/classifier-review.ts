@@ -1,6 +1,7 @@
 import { reviewObligations } from './review-obligations.js';
 import type { Review, ReviewRound, ReviewFinding, ReviewRevocationCause } from './review.js';
 import { changeRevision, currentReviewRound, replaceCurrentRound, reviewFindingId } from './review.js';
+import { classifierReplacementReviewer } from './reviewer-policy.js';
 
 export const OBLIGATION_POLICY_VERSION = 'general-obligations-97-97-v1';
 export const OBLIGATION_THRESHOLD = 0.97;
@@ -178,6 +179,23 @@ export function successCriteriaFindings(criteria: readonly string[]): readonly R
 }
 
 /** Complete prior findings, the exact withdrawn gate, or the mission success criteria. Broader obligations require general review. */
+function classifierApprovalFor(review: Review, source: ClassifierReviewSource, route: 'clear' | 'implementer', at: string) {
+  const current = currentReviewRound(review);
+  if (route !== 'clear' || !current.reviewerPolicy) { return undefined; }
+  const replacedReviewer = classifierReplacementReviewer(review, changeRevision(source.candidateRevision));
+  if (!replacedReviewer) { throw new Error('Classifier approval cannot replace a settled or same-agent reviewer'); }
+  return { source, decidedAt: at, replacedReviewer };
+}
+
+/** The published summary for one classifier judgment; a pending contribution has no verdict of its own. */
+export function classifierDecisionComment(source: ClassifierReviewSource, route: 'clear' | 'implementer'): string {
+  const w = source.weakening;
+  return w ? `Repair of approved revision ${w.approvedRevision} reviewed: gate ${w.gate} ${w.factAdmitted === false ? 'has no admitted re-run fact; mandatory integration gates still apply' : `re-ran green at ${w.validationSha} (${w.relation})`} and the repair preserves the checked obligation (${source.score})${w.question ? `; cleared by ${w.question.clearedBy}, preserves ${w.question.preserves}, questions ${w.question.versions.join(', ')}` : ''}.`
+    : route === 'clear' ? 'Classifier cleared the complete prior finding set.'
+      : source.obligations ? `Unresolved prior obligations: ${source.obligations.failingIds.join(', ')}. Make changes or request general review.`
+      : 'Classifier reports likely unresolved prior findings. Make changes or request general review; no repair instructions supplied.';
+}
+
 export function applyClassifierReview(review: Review, source: ClassifierReviewSource, route: 'clear' | 'implementer', at: string,
   criteria: readonly ReviewFinding[] = [], verifiedRevision: string = currentReviewRound(review).subject.revision): Review {
   assertClassifierReviewSource(source);
@@ -189,17 +207,22 @@ export function applyClassifierReview(review: Review, source: ClassifierReviewSo
   const ids = findings.map(f => f.id).sort((left, right) => left.localeCompare(right));
   assertClassifierCoverage(ids, prior, source);
   assertClassifierDecision(current, ids, source, route, at, thresholds);
-  const w = source.weakening;
-  const comment = w ? `Repair of approved revision ${w.approvedRevision} reviewed: gate ${w.gate} ${w.factAdmitted === false ? 'has no admitted re-run fact; mandatory integration gates still apply' : `re-ran green at ${w.validationSha} (${w.relation})`} and the repair preserves the checked obligation (${source.score})${w.question ? `; cleared by ${w.question.clearedBy}, preserves ${w.question.preserves}, questions ${w.question.versions.join(', ')}` : ''}.`
-    : route === 'clear' ? 'Classifier cleared the complete prior finding set.'
-      : source.obligations ? `Unresolved prior obligations: ${source.obligations.failingIds.join(', ')}. Make changes or request general review.`
-      : 'Classifier reports likely unresolved prior findings. Make changes or request general review; no repair instructions supplied.';
+  const classifierApproval = classifierApprovalFor(review, source, route, at);
+  const comment = classifierDecisionComment(source, route);
+  // A policy that still owes a general approval after the contribution stays pending: the aggregate
+  // never carries an approved round that has not examined its remaining selected reviewer (PX-0078.01).
+  if (classifierApproval && current.reviewerPolicy!.requiredApprovals > 1) {
+    return { ...review, rounds: replaceCurrentRound(review, {
+      ...current, reviewerPolicy: { ...current.reviewerPolicy!, classifierApproval },
+    }) };
+  }
   const decision = route === 'clear'
     ? { kind: 'approved' as const, decidedAt: at, revision: changeRevision(source.candidateRevision), comment, source: { kind: 'provider' as const, provider: 'forgejo' }, classifier: source }
     : { kind: 'changes-requested' as const, decidedAt: at, revision: changeRevision(source.candidateRevision), comment, findings, classifier: source };
   return {
     ...review, rounds: replaceCurrentRound(review, {
-      ...current, decision, phase: route === 'clear' ? 'approved' : 'fixing', disposition: route === 'clear' ? 'APPROVED' : 'REQUEST_CHANGES',
+      ...current, ...(classifierApproval ? { reviewerPolicy: { ...current.reviewerPolicy!, classifierApproval } } : {}),
+      decision, phase: route === 'clear' ? 'approved' : 'fixing', disposition: route === 'clear' ? 'APPROVED' : 'REQUEST_CHANGES',
     })
   };
 }

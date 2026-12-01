@@ -5,9 +5,53 @@ import assert from 'node:assert/strict';
 import { act } from 'react';
 import { HTMLButtonElement as DomButton } from 'happy-dom';
 import { webProjection } from '../../../fixtures/web-projection.js';
-import { makeProjection } from '../../../fixtures/board-projection.js';
-import type { WebBoardAnalytics } from '../../../../src/interfaces/web/transport.js';
+import { emptyMetrics, makeProjection } from '../../../fixtures/board-projection.js';
+import { validateWebBoardAnalytics, type WebBoardAnalytics } from '../../../../src/interfaces/web/transport.js';
 import { renderBoard as renderBoardFixture } from './web-board-harness.fixture.js';
+
+import { verificationStatistics } from '../../../../src/application/projections/verification-statistics.js';
+import { flowStatistics } from '../../../../src/application/projections/flow-statistics.js';
+import { weeklyDecisionWindows } from '../../../../src/domain/decision-window.js';
+
+test('web FLOW transport carries shared verification wording without recalculation (px-0025)', () => {
+  const verification = verificationStatistics({ repositoryId: 'repo', history: [], operations: [], lifecycle: [] });
+  const flow = flowStatistics([], weeklyDecisionWindows('2026-11-03', 'UTC'));
+  const projection = { ...makeProjection({}), metrics: { ...emptyMetrics, verification, flow } };
+  // Historical metrics ride the analytics envelope, not the workflow snapshot (TASK-2854.04).
+  const output = webProjection.analytics(projection);
+  assert.ok(!('metrics' in webProjection.snapshot(projection)), 'the workflow snapshot never carries the historical family');
+  assert.ok(output.metrics.verification);
+  assert.match(output.metrics.verification!.join('\n'), /historical work is unavailable, not zero/);
+  assert.deepEqual(output.metrics.flow, flow);
+  const parsed = validateWebBoardAnalytics(JSON.parse(JSON.stringify(output)));
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value, output);
+  const stage = { repositoryId: 'repo', missionId: 'px-1', stage: 'direct-rebase', state: 'measured',
+    operationId: 'operation', sourceId: 'source', reason: 'retained terminal rebase outcome', outcomes: ['conflict', 'resolved'] };
+  const withStage = { ...output, metrics: { ...output.metrics, flow: { ...flow,
+    current: { ...flow.current, rebaseStages: { visible: [stage], omitted: 0 } } } } };
+  assert.equal(validateWebBoardAnalytics(withStage).ok, true, 'typed stage outcomes survive web transport');
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: { ...flow,
+    current: { ...flow.current, defects: [{ kind: 'coverage' }] },
+  } } } as unknown).ok, false, 'internal diagnostic records are rejected at the web boundary');
+  assert.equal(validateWebBoardAnalytics({ ...withStage, metrics: { ...withStage.metrics, flow: { ...withStage.metrics.flow!,
+    current: { ...withStage.metrics.flow!.current,
+      rebaseStages: { visible: [{ ...stage, outcomes: ['invented'] }], omitted: 0 } } } } }).ok, false);
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, verification: [4] } }).ok, false);
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: [] } }).ok, false);
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
+    ...flow, current: { ...flow.current, graph: { ...flow.current.graph,
+      verification: { ...flow.current.graph.verification, concurrentRounds: 'two' } } },
+  } } } as unknown).ok, false, 'malformed shared verification facts are rejected at the web boundary');
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
+    ...flow, current: { ...flow.current, firstPassYield: { ...flow.current.firstPassYield, value: '100%' } },
+  } } } as unknown).ok, false);
+  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
+    ...flow, current: { ...flow.current, time: { ...flow.current.time, unobservedMs: 'unknown' } },
+  } } } as unknown).ok, false);
+  assert.equal(validateWebBoardAnalytics({ ...output, freshness: { ...output.freshness, state: 'expired' } } as unknown).ok, false,
+    'the analytics family states only the freshness it observed');
+});
 
 const snapshot = () => webProjection.snapshot(makeProjection());
 

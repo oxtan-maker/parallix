@@ -18,10 +18,10 @@ export function reviewEventRenderer<K extends ReviewLoopEvent['kind']>(kind: K, 
 const CLASSIFIER_FAILURES = new Set(['classifier-failure', 'classifier-exception', 'classifier-publication-failed', 'evidence-over-budget', 'evidence-read-failed']);
 
 /** Says plainly whether the classifier ran, so a fallback is never mistaken for a classifier that never started. */
-export function classifierFallbackMessage(reason: string): string {
+export function classifierFallbackMessage(reason: string, failedMembers = ''): string {
   if (reason === 'abstention') { return 'Reviewer classifier abstained, continuing with general reviewer.'; }
   const outcome = CLASSIFIER_FAILURES.has(reason) ? 'failed' : 'not used';
-  return `Reviewer classifier ${outcome} (${reason}), continuing with general reviewer.`;
+  return `Reviewer classifier ${outcome} (${[reason, failedMembers].filter(Boolean).join(', ')}), continuing with general reviewer.`;
 }
 
 /** Render only a persisted, authoritative review state as the operator verdict. */

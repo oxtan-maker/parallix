@@ -1,8 +1,8 @@
 ---
 id: TASK-2878
 title: Resume review through the existing lifecycle after repair completion
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-11-28 08:43'
 updated_date: '2026-11-28 08:46'
 labels:

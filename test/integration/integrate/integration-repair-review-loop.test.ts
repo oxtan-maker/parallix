@@ -35,6 +35,7 @@ import { fixturePolicyBinding, integrationRepairCheckpoint, openRepairFixture, s
 import { recordApproval, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { missionId } from '../../../src/domain/mission.js';
+import { verifiedPolicyTestsReceipt } from '../../../src/domain/repair-coverage.js';
 import { currentReviewRound, reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { createMissionAuthority } from '../../../src/composition/mission-authority.js';
@@ -58,6 +59,7 @@ import { recordHumanReviewPass } from '../../../src/application/verification-pol
 import { recordApprovalSuperseded } from '../../../src/domain/approval-coverage.js';
 import { missionApprovalCoverage, recordBranchMove } from '../../../src/application/approval-coverage.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
+import { recordTestsRepair } from '../../helpers/completed-repair-review.js';
 
 async function integrate(slug: string, worktree: string, args: string[] = []): Promise<number> {
   return await run(['integrate', slug, ...args], {
@@ -195,6 +197,75 @@ test('a stale approval and red gate lead to one repair and re-review before huma
   assert.ok(review.includes(`git diff ${repairedBaseline}..HEAD`), 'the re-review prompt names the repaired diff baseline');
 });
 
+test('public review resumes a completed tests repair with the provider disabled (TASK-2878)', async t => {
+  const gateCommand = "mkdir -p .workflow && printf 'run\\n' >> .workflow/repair-gate-runs";
+  const fixture = await openRepairFixture({ slug: 'px-2878', gateCommand, recordBaseline: true,
+    verificationPolicy: fixturePolicyBinding() });
+  t.after(() => fixture.close());
+  const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
+  const base = fixture.git(fixture.repo, ['rev-parse', 'main']);
+  const initial = await fixture.load();
+  await store.save({ ...initial, status: 'active', rawStatus: 'active', closedAt: null }, missionVersion(await fixture.version()));
+  fs.writeFileSync(path.join(fixture.worktree, 'feature.txt'), 'repaired after tests failed\n');
+  const candidate = seedGit(fixture.worktree, [['commit', '-qam', 'repair failed tests'], ['rev-parse', 'HEAD']]);
+  await recordTestsRepair(store, fixture.slug, fixture.worktree, fixture.approvedRevision, candidate, { command: gateCommand, gateKey: 'unit' });
+
+  const launches: Array<{ round: number; revision: string }> = [];
+  setCommandPathProbe(() => '/fixture-agent');
+  setLauncherHealthProbe(() => ({ ok: true as const }));
+  setWorkflowLaunchPort(({ worktree, prompt }) => ({
+    invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
+    resultPromise: (async () => {
+      assert.match(prompt, /^Mode: review\./m);
+      const mission = await fixture.load();
+      assert.equal(mission.status, 'review');
+      assert.equal(mission.reviewPreparationPending, undefined);
+      const round = currentReviewRound(mission.review!);
+      assert.equal(round.decision, null);
+      const revision = round.reviewerPolicy?.revision ?? round.subject.revision;
+      launches.push({ round: round.number, revision });
+      const result = await recordApproval(fixture.slug, { promotion: 'verdict', revision,
+        decidedAt: new Date().toISOString(), comment: 'Repaired patch approved',
+        result: reviewerResultAttribution(round.reviewer, { status: 0 }) }, { missionStore: store, lifecycleService: lifecycle });
+      assert.deepEqual(result, { outcome: 'recorded' });
+      return { status: 0, stdout: '', stderr: '' };
+    })(),
+  }));
+  t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
+
+  const output: string[] = [];
+  const capture = (...args: unknown[]) => { output.push(format(...args)); return ''; };
+  const logger = setLogger({ log: capture, error: capture });
+  t.after(() => setLogger(logger));
+  const review = () => run(['review', fixture.slug], { baseCwd: fixture.worktree, operatorInvocation: false, log: capture, error: capture });
+  const first = await review();
+  assert.equal(first, 0, output.join('\n'));
+  const gate = readIntegrationGateResult(fixture.worktree);
+  const second = await review();
+  assert.equal(second, 0, output.join('\n'));
+  assert.deepEqual(readIntegrationGateResult(fixture.worktree), gate);
+  assert.match(output.join('\n'), /Started agent review, integration tests, and the human review request together/);
+
+  const mission = await fixture.load();
+  const rounds = mission.review!.rounds;
+  assert.equal(rounds.length, 2);
+  assert.deepEqual(launches, [{ round: 2, revision: candidate }]);
+  assert.equal(rounds[0].decision?.kind, 'approved');
+  assert.equal(rounds[0].decision.revocation?.cause?.kind, 'completed-tests-repair');
+  assert.equal(rounds[1].subject.revision, candidate);
+  assert.equal(rounds[1].decision?.kind, 'approved');
+  assert.equal(rounds[1].decision.revision, candidate);
+  assert.ok(gate?.status === 'passed');
+  assert.equal(gate.revision, candidate);
+  assert.equal(fs.readFileSync(path.join(fixture.worktree, '.workflow/repair-gate-runs'), 'utf8'), 'run\n');
+  const lanes = (await fixture.laneEvents()).map(row => ({ ...row }));
+  assert.deepEqual(lanes.filter(event => event.from_status === 'active' && event.to_status === 'review'),
+    [{ from_status: 'active', to_status: 'review', trigger: 'revoke-approval' }]);
+  assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), base);
+  t.diagnostic(JSON.stringify({ exits: [first, second], lanes, launches, candidate, verdict: rounds[1].decision.kind,
+    gate: { id: gate.gateRunId, verdict: gate.status }, baseUnchanged: base }));
+});
+
 test('review-owned gate repair withdraws the prior approval and continues on the repaired round (PX-0082.04)', async t => {
   const fixture = await openRepairFixture({ slug: 'px-97781', state: 'approved-review', recordBaseline: true,
     configuredVerification: false, verificationPolicy: fixturePolicyBinding(),
@@ -237,8 +308,14 @@ test('review-owned gate repair withdraws the prior approval and continues on the
         assert.equal(round.decision?.kind, 'approved');
         assert.match(prompt, /AssertionError: missing repair/);
         assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'run\n');
+        const checkpoints = current.checkpoints.filter(checkpoint => checkpoint.repair?.testsAction);
+        assert.deepEqual(checkpoints.map(checkpoint => checkpoint.repair?.gateKey), ['unit']);
+        const [repair] = checkpoints;
+        assert.ok(prompt.includes(`${repair.name} — unit`));
         fs.writeFileSync(path.join(fixture.worktree, 'repaired.txt'), 'ok\n');
         repairedRevision = seedGit(fixture.worktree, [['add', 'repaired.txt'], ['commit', '-qm', 'repair'], ['rev-parse', 'HEAD']]);
+        assert.equal(await run(['checkpoint', 'record', '--slug', fixture.slug, '--name', repair.name,
+          '--criterion', 'feature ships', '--evidence', 'repaired.txt', '--next', 'Return to verification'], { baseCwd: fixture.worktree }), 0);
         assert.equal(await run(['resolve', '--slug', fixture.slug, '--actor', round.implementer,
           '--finding', 'TESTS', '--fixed', 'Committed repaired.txt'], { baseCwd: fixture.worktree }), 0);
       }
@@ -260,8 +337,16 @@ test('review-owned gate repair withdraws the prior approval and continues on the
   assert.equal(superseded.decision?.revocation?.cause?.kind, 'stale-approval');
   assert.equal(fresh.decision?.kind, 'approved');
   assert.equal(fresh.decision?.revision, repairedRevision);
-  assert.equal(readIntegrationGateResult(fixture.worktree)?.revision, repairedRevision);
-  assert.equal(settled.checkpoints.some(checkpoint => checkpoint.repair), false);
+  const tested = readIntegrationGateResult(fixture.worktree);
+  assert.equal(tested?.revision, repairedRevision);
+  const checkpoints = settled.checkpoints.filter(checkpoint => checkpoint.repair);
+  assert.deepEqual(checkpoints.map(checkpoint => checkpoint.repair?.gateKey), ['unit']);
+  const [repair] = checkpoints;
+  const proof = verifiedPolicyTestsReceipt(repair);
+  assert.ok(proof?.execution.producer === 'policy-tests-gate-run');
+  assert.equal(proof.execution.gateKey, 'unit');
+  assert.equal(proof.execution.id, tested?.gateRunId);
+  assert.equal(proof.verifiedOccurrence.checkpoint, repair.name);
   assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'run\nrun\n');
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseHead);
   t.diagnostic(`review exit=${code}; one implementer after the red run; round 2 approved after a fresh tests selection`);

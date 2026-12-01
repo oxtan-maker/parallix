@@ -24,6 +24,7 @@ import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite
 import { OperationalHistoryService } from '../../../src/application/services/operational-history-service.js';
 import { recordHumanReviewPass } from '../../../src/application/verification-policy/human-review-pass.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { VerificationReadSnapshot } from '../../../src/adapters/verification/verification-read-snapshot.js';
 import { missionApprovalCoverage } from '../../../src/application/approval-coverage.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
@@ -132,8 +133,10 @@ test('a completed conflict rebase carries the judged approval when upstream abso
     git(root, 'checkout', '-q', 'main');
     fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v2\n');
     fs.writeFileSync(path.join(root, 'contract.txt'), 'upstream contract\n');
-    git(root, 'commit', '-qam', 'upstream absorbs importer change and edits contract');
-    git(root, 'checkout', '-q', branch);
+    seedGit(root, [
+      ['commit', '-qam', 'upstream absorbs importer change and edits contract'],
+      ['checkout', '-q', branch],
+    ]);
     const paused = spawnSync('git', ['-C', root, 'rebase', 'main'], { encoding: 'utf8' });
     assert.equal(paused.status, 1, paused.stderr);
     assert.equal(git(root, 'diff', '--name-only', '--diff-filter=U'), 'contract.txt');
@@ -141,12 +144,15 @@ test('a completed conflict rebase carries the judged approval when upstream abso
     git(root, 'add', 'contract.txt');
     assert.equal(await rebase(root, store), 0);
     const candidate = git(root, 'rev-parse', 'HEAD');
-    const identity = createGitChangeIdentity(root);
+    const snapshot = new VerificationReadSnapshot();
+    const identity = createGitChangeIdentity(root, snapshot.git);
     const approvedPatch = identity.changeIdentity(approved, 'main');
     const candidatePatch = identity.changeIdentity(candidate, 'main');
     assert.ok(approvedPatch && candidatePatch);
     assert.notEqual(approvedPatch, candidatePatch);
-    assert.deepEqual(readIntegrationGateRun(root), { ...receipt, current: false, carried: [{ from: transition, to: candidate }] });
+    assert.deepEqual(readIntegrationGateRun(root, undefined, snapshot), {
+      ...receipt, current: false, carried: [{ from: transition, to: candidate }],
+    });
     const after = await store.load(missionId(slug));
     assert.equal(after.kind, 'found');
     assert.deepEqual(missionApprovalCoverage(after.mission.review, identity), { kind: 'covers', round: 1, approvedRevision: approved });
@@ -163,31 +169,28 @@ test('completed rebase lineage rejects substantive gaps, a different checkout an
     fs.rmSync(root, { recursive: true, force: true });
   });
   const identity = createGitChangeIdentity(root);
-  const head = () => git(root, 'rev-parse', 'HEAD');
   const covers = (from: string, to: string) => identity.completedRebaseCovers?.(from, to, branch);
-  const advanceBase = (name: string) => {
+  const rebaseOntoNewUpstream = (name: string) => {
     git(root, 'checkout', '-q', 'main');
     fs.writeFileSync(path.join(root, name), `${name}\n`);
-    git(root, 'add', name);
-    git(root, 'commit', '-qm', name);
-    git(root, 'checkout', '-q', branch);
+    return seedGit(root, [
+      ['add', name], ['commit', '-qm', name], ['checkout', '-q', branch],
+      ['rebase', '-q', 'main'], ['rev-parse', 'HEAD'],
+    ]);
   };
   ensureRebaseCompletionRecorder(root, { writeJson });
-  advanceBase('first-upstream');
-  git(root, 'rebase', 'main');
-  const first = head();
+  const first = rebaseOntoNewUpstream('first-upstream');
   assert.equal(covers(approved, first), true);
   fs.writeFileSync(path.join(root, 'importer.txt'), 'substantive edit outside rebase\n');
-  git(root, 'commit', '-qam', 'substantive gap');
-  const edited = head();
+  const edited = seedGit(root, [['commit', '-qam', 'substantive gap'], ['rev-parse', 'HEAD']]);
   assert.equal(covers(approved, edited), false, 'edit after the first rebase');
-  advanceBase('second-upstream');
-  git(root, 'rebase', 'main');
-  const second = head();
-  assert.equal(covers(approved, second), false, 'substantive gap between otherwise completed rebases');
-  assert.equal(covers(first, second), false, 'substantive gap before the second rebase');
-  assert.equal(covers(edited, second), true);
-  assert.equal(identity.completedRebaseCovers?.(edited, second, branch, first), false, 'gap at superseding revision');
+  const second = rebaseOntoNewUpstream('second-upstream');
+  // These probes share one read of the settled checkout. Later mutations use live reads.
+  const settled = createGitChangeIdentity(root, new VerificationReadSnapshot().git);
+  assert.equal(settled.completedRebaseCovers?.(approved, second, branch), false, 'substantive gap between otherwise completed rebases');
+  assert.equal(settled.completedRebaseCovers?.(first, second, branch), false, 'substantive gap before the second rebase');
+  assert.equal(settled.completedRebaseCovers?.(edited, second, branch), true);
+  assert.equal(settled.completedRebaseCovers?.(edited, second, branch, first), false, 'gap at superseding revision');
 
   const rebaseDirectory = path.join(root, '.git', 'rebase-merge');
   fs.mkdirSync(rebaseDirectory);
@@ -197,8 +200,7 @@ test('completed rebase lineage rejects substantive gaps, a different checkout an
   assert.equal(covers(edited, second), false, 'wrong attached branch');
   git(root, 'worktree', 'add', '-q', other, branch);
   assert.equal(createGitChangeIdentity(other).completedRebaseCovers?.(edited, second, branch), false, 'same branch in another worktree');
-  git(root, 'worktree', 'remove', other);
-  git(root, 'checkout', '-q', branch);
+  seedGit(root, [['worktree', 'remove', other], ['checkout', '-q', branch]]);
   const records = path.join(root, '.git', 'parallix', 'rebase-completions.jsonl');
   fs.writeFileSync(records, 'unreadable\n');
   assert.equal(covers(edited, second), false);

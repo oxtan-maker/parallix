@@ -934,7 +934,9 @@ test('only an exact receipt on the repaired revision carries evidence into the s
   assert.deepEqual(staleRepairCriteria([checkpoint], repair), []);
   const exact = checkpoint.repair!.exactSuccessCoverage!;
   for (const receipt of [undefined, { ...exact, executionRevision: 'unrelated-head' },
+    { ...exact, checkpointEvidenceRevision: 3 },
     { ...exact, verifiedOccurrence: { ...exact.verifiedOccurrence, failureEvidenceId: 'another:1' } },
+    { ...exact, execution: { ...exact.execution, startedAt: '2026-11-28T09:59:00Z' } },
     { ...exact, execution: { ...exact.execution, completedAt: '2026-11-28T10:04:00Z' } }]) {
     assert.deepEqual(staleRepairCriteria([{ ...checkpoint, repair: { ...checkpoint.repair!, exactSuccessCoverage: receipt } }], repair), ['first']);
   }

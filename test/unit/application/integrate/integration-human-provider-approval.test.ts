@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { getLatestReviewDecision } from '../../../../src/adapters/forgejo/forgejo.js';
 import { admitIntegrationApproval, approveEligibleIntegrationShortcut, evaluateTaskStatusForIntegration, previewIntegrationShortcut, recoveryEstablishesApproval, requireCurrentAgentReviewForHumanApproval } from '../../../../src/application/integrate/approval.js';
 import { recoverMissionForIntegration } from '../../../../src/adapters/cli/commands/integrate.js';
-import { applyReviewerCommand, changeRevision, currentReviewRound, reviewApprovalOwed, revokeApprovedDecision } from '../../../../src/domain/review.js';
+import { applyReviewerCommand, changeRevision, currentReviewRound, reviewApprovalOwed, resumeReview, revokeApprovedDecision } from '../../../../src/domain/review.js';
 import { stubIntegrateWorkflowPorts, type IntegrateWorkflowPortOverrides } from '../../../helpers/stub-integrate-workflow-ports.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { recordApproval } from '../../../../src/adapters/review/review-round.js';
@@ -232,14 +232,22 @@ test('the integrate shortcut records action 40, persists attention, and does not
   const attention: string[] = [];
   let submissions = 0;
   const ports = shortcutPorts({ review: {
-    requestHumanIntervention: async (_slug, reason) => { attention.push(reason); return { ok: true }; },
+    requestHumanIntervention: async (slug, reason, options) => {
+      attention.push(reason);
+      return createIntegrationHumanIntervention()(slug, reason, options);
+    },
     submitApproval: async () => { submissions++; return { ok: true }; },
-  } });
+  }, landing: { createAbort: reason => new Error(reason) } });
 
-  await assert.rejects(approveEligibleIntegrationShortcut(
-    integrationContext({ slug: String(initial.id), missionStatus: 'review', missionReview: initial.review }),
-    await store.load(initial.id), services, ports,
-  ), /integration aborted/);
+  const run = async () => {
+    const loaded = await store.load(initial.id);
+    const context = integrationContext({ slug: String(initial.id), missionStatus: 'review', missionReview: loaded.mission.review });
+    return approveEligibleIntegrationShortcut(context, loaded, services, ports);
+  };
+  const instruction = /action limit 40 reached.*Run px review task-2859-shortcut-limit to resume verification.*px review task-2859-shortcut-limit --submit-review approve/;
+  await assert.rejects(run(), instruction);
+  assert.equal((await store.load(initial.id)).mission.review?.intervention?.reason, 'action limit 40 reached');
+  await assert.rejects(run(), instruction);
 
   assert.deepEqual(ledger.records.map(record => [record.actionSequence, record.action,
     record.failureReason?.code]), [[40, 'human', 'review-action-limit']]);
@@ -268,6 +276,53 @@ test('integration action-limit handoff persists the existing review attention st
   assert.equal(persisted?.intervention?.reason, 'action limit 40 reached');
   assert.equal(persisted?.intervention?.requestedBy, 'workflow');
   assert.ok(persisted?.intervention?.requestedAt);
+});
+
+test('an approved integration shortcut reports the recorded history failure until operator recovery (PX-0082.09)', async () => {
+  const initial = shortcutMission('task-approved-history-stop');
+  const store = inMemoryTransitionStore(initial);
+  const ledger = reviewActionLedger();
+  let historyAvailable = false;
+  const services = integrationServices({ store, lifecycle: new MissionLifecycleService(store), reviewActions: {
+    ...ledger.reviewActions,
+    countReviewActions: async () => {
+      if (!historyAvailable) { throw new Error('action ledger unavailable'); }
+      return ledger.reviewActions.countReviewActions();
+    },
+  } });
+  let submissions = 0;
+  const ports = shortcutPorts({
+    landing: { createAbort: reason => new Error(reason) },
+    review: {
+      requestHumanIntervention: createIntegrationHumanIntervention(),
+      submitApproval: async () => {
+        submissions++;
+        const loaded = await store.load(initial.id);
+        await store.save({ ...loaded.mission, status: 'integration', closedAt: null }, loaded.version);
+        return { ok: true };
+      },
+    },
+  });
+  const run = async () => {
+    const loaded = await store.load(initial.id);
+    const context = integrationContext({ slug: String(initial.id), missionStatus: 'review', missionReview: loaded.mission.review });
+    return approveEligibleIntegrationShortcut(context, loaded, services, ports);
+  };
+  await assert.rejects(run(), /ACTION_HISTORY_UNAVAILABLE/);
+  const stopped = await store.load(initial.id);
+  assert.match(stopped.mission.review?.intervention?.reason ?? '', /ACTION_HISTORY_UNAVAILABLE.*action ledger unavailable/);
+  assert.deepEqual(stopped.mission.review?.rounds, initial.review?.rounds);
+
+  historyAvailable = true;
+  await assert.rejects(run(), /ACTION_HISTORY_UNAVAILABLE.*action ledger unavailable.*px review task-approved-history-stop/);
+  assert.equal(submissions, 0);
+  assert.equal(ledger.records.length, 0);
+
+  await store.save({ ...stopped.mission, review: resumeReview(stopped.mission.review!) }, stopped.version);
+  await run();
+  assert.equal(submissions, 1);
+  assert.equal(ledger.records.length, 1);
+  assert.equal((await store.load(initial.id)).mission.status, 'integration');
 });
 
 test('shortcut submits the exact tested revision and provider refusal leaves no local approval (TASK-2859.16)', async () => {

@@ -116,12 +116,7 @@ function git(cwd: string, args: string[]): string {
 
 export { seedGit } from '../fixtures/git-repository.js';
 
-/**
- * An approved mission in the integration lane, the state a human leaves it in
- * before running `px integrate`. `status` lets a caller start from the
- * post-bounce active state task-2555/2606 were stranded in.
- */
-export async function openRepairFixture(options: {
+type RepairFixtureOptions = {
   slug: string;
   gateCommand?: string;
   /** Opt out of the configured placeholder when the contract exercises the real integration plan. */
@@ -135,10 +130,11 @@ export async function openRepairFixture(options: {
   extraGates?: Array<{ key: string; command: string; order: number; retries?: number }>;
   state?: 'approved-integration' | 'approved-review' | 'undecided-review';
   verificationPolicy?: { artifact: string; content: string };
-}): Promise<RepairFixture> {
+};
+
+function seedRepairCheckout(tempRoot: string, options: RepairFixtureOptions) {
   const { slug } = options;
-  const inReview = options.state === 'approved-review' || options.state === 'undecided-review';
-  const root = fs.realpathSync(mkdtemp('parallix-task-2620-'));
+  const root = fs.realpathSync(tempRoot);
   const repo = path.join(root, 'repo');
   const worktree = path.join(root, `repo-${slug}`);
   fs.mkdirSync(path.join(repo, 'backlog', 'tasks'), { recursive: true });
@@ -206,6 +202,26 @@ export async function openRepairFixture(options: {
   const approvedRevision = seedGit(worktree, [
     ['add', ...Object.keys(featureFiles)], ['commit', '-qm', `${slug}: approved feature`], ['rev-parse', 'HEAD'],
   ]);
+  return { root, repo, worktree, approvedRevision };
+}
+
+/**
+ * An approved mission in the integration lane, the state a human leaves it in
+ * before running `px integrate`. `status` lets a caller start from the
+ * post-bounce active state task-2555/2606 were stranded in.
+ */
+export async function openRepairFixture(options: RepairFixtureOptions): Promise<RepairFixture> {
+  const { slug } = options;
+  const inReview = options.state === 'approved-review' || options.state === 'undecided-review';
+  const tempRoot = mkdtemp('parallix-task-2620-');
+  let checkout: ReturnType<typeof seedRepairCheckout>;
+  try {
+    checkout = seedRepairCheckout(tempRoot, options);
+  } catch (error) {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    throw error;
+  }
+  const { root, repo, worktree, approvedRevision } = checkout;
 
   // The fixture owns its operator state. Inheriting the worker's
   // PARALLIX_HOME made a direct `npx tsx --test` run write to (and collide

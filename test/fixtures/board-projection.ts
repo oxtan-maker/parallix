@@ -1,6 +1,10 @@
 import { repositoryId as fixtureRepositoryId } from '../../src/domain/repository.js';
 import { missionId as fixtureMissionId } from '../../src/domain/mission.js';
 import { agentFamily as fixtureAgentFamily } from '../../src/domain/agents.js';
+import { changeRevision, currentReviewRound } from '../../src/domain/review.js';
+import { PANEL_POLICY_VERSION } from '../../src/domain/classifier-review.js';
+import { fixtureMission, pendingReview } from './mission-builders.js';
+import { projectMissionCard } from '../../src/application/projections/mission-board.js';
 /**
  * Mocked BoardProjection data for the Ink TUI component tests.
  *
@@ -88,6 +92,34 @@ export function makeCard(overrides: Partial<MissionCard> = {}): MissionCard {
   return { ...card, verificationFacts: verificationFacts ?? { status: card.status,
     reviewPhase: card.reviewPhase, checkpointRepairPending: false, humanIntervention: false,
     ownedAction: false, humanOnlyReason: null } };
+}
+
+/** Pending joint review with Jev replacing a selected reviewer on the current revision. */
+export function makeJevReviewCard(): MissionCard {
+  const slug = 'task-joint-review';
+  const review = pendingReview(slug);
+  const round = currentReviewRound(review);
+  const revision = changeRevision('a'.repeat(40));
+  const replacedReviewer = fixtureAgentFamily('vibe');
+  const mission = fixtureMission(slug, { status: 'review', review: { ...review, rounds: [{
+    ...round,
+    subject: { ...round.subject, revision },
+    reviewerPolicy: {
+      revision, mode: 'two-independent', selected: [round.reviewer, replacedReviewer], independentAvailable: 2,
+      requiredApprovals: 2, unavailable: [], fallbackReason: null,
+      classifierApproval: {
+        replacedReviewer, decidedAt: '2026-11-24T10:00:00.000Z',
+        source: {
+          kind: 'classifier', identity: 'jev', decisionId: 'joint-clear', provider: 'local', model: 'jev',
+          packetHash: 'b'.repeat(64), priorRevision: 'c'.repeat(40), candidateRevision: revision, findingIds: ['F1'],
+          policyVersion: PANEL_POLICY_VERSION, label: 'addresses', score: 0.9,
+        },
+      },
+    },
+  }] } });
+  return projectMissionCard(mission, {
+    latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+  });
 }
 
 /** A card with every projection fact present. */

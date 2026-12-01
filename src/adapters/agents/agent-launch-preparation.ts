@@ -71,11 +71,11 @@ export async function selectAndGateAgent(state: StartAgentLoopState, deps: Start
       // failed yet (SC 3); otherwise keep the generic exhaustion diagnostic,
       // which carries the launched/agentErrors context (SC 3).
       if (blockedPool.allEligibleBlocked && state.launched.size === 0 && state.agentErrors.size === 0) {
-        throw new Error(
+        throw Object.assign(new Error(
           `All eligible agents for step "${deps.step}" are blocked by the runtime blocklist: ${blockedPool.blockedEligible.join(', ')}. No agent started.`
-        );
+        ), { terminationSignal: state.lastLaunchSignal });
       }
-      throw agentPoolExhaustedError(deps.step, state.launched, state.agentErrors);
+      throw agentPoolExhaustedError(deps.step, state);
     }
   } else if (await deps.isAgentBlockedFn(state.chosen)) {
     deps.refuseFallbackWhenPinned('currently blocked by the block authority');

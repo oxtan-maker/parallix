@@ -1,6 +1,6 @@
 import type { InvalidContractBlocker } from './rebound-policy.js';
 import type { SuccessCriterion } from './mission-success-criteria.js';
-import { isExplicitlyCovered, verifiedRepairReceipt, type RepairOccurrence, type ExactSuccessCoverage } from './repair-coverage.js';
+import { isExplicitlyCovered, verifiedRepairReceipt, type RepairOccurrence, type RepairSuccessReceipt } from './repair-coverage.js';
 import type { MissionId } from './mission.js';
 
 /** One Goal Check evidence row. ReviewPreparation requires each row to cite a verifiable
@@ -60,8 +60,11 @@ export interface CheckpointData {
     readonly maxAttempts?: number;
     readonly evidenceRecorded: boolean;
     readonly verified: boolean;
+    /** Completion records the integration repair handoff before test verification. */
+    readonly testsAction?: { readonly completedAt?: string; readonly repairedRevision?: string;
+      readonly implementer?: import('./agents.js').AgentFamily };
     readonly occurrence?: RepairOccurrence;
-    readonly exactSuccessCoverage?: ExactSuccessCoverage;
+    readonly exactSuccessCoverage?: RepairSuccessReceipt;
     readonly blocker?: InvalidContractBlocker;
     /**
      * A human-only contract stop an operator acknowledged and cleared by an
@@ -288,19 +291,32 @@ export function staleRepairCriteria(checkpoints: readonly CheckpointData[], repa
   return repair.affected.filter((criterion) => !fresh.has(criterion));
 }
 
-/** A verified repair can precede the withdrawal that opens its review round. */
+/** Repair evidence can precede the withdrawal that opens its review round. */
 function incidentEvidenceIsFresh(checkpoint: CheckpointData, row: GoalCheckRow, repair: RepairEvidenceObligation): boolean {
   const incident = repair.integrationIncident;
   const record = checkpoint.recording;
   const proofState = checkpoint.repair;
-  if (!incident || !record || !proofState?.evidenceRecorded || !proofState.verified || proofState.blocker
+  if (!incident || !record || !proofState?.evidenceRecorded || proofState.blocker
     || row.recordedRound !== incident.round || row.carriedFrom !== undefined
-    || !repair.gate || (proofState.command !== repair.gate && !proofState.authorizedGates.includes(repair.gate))) { return false; }
+    || !repair.gate || !repairGateMatches(proofState, repair.gate)) { return false; }
   const recordedAt = Date.parse(record.recordedAt);
   const withdrawnAt = Date.parse(incident.withdrawnAt);
+  if (policyRepairEvidenceMatches(proofState.testsAction, incident, recordedAt, withdrawnAt)) { return true; }
+  if (!proofState.verified) { return false; }
   if (recordedAt >= withdrawnAt) { return true; }
   return incident.changedRepair !== undefined && record.recordedRound === incident.round
     && matchesRepairReceipt(checkpoint, incident.changedRepair, repair.gate, recordedAt, withdrawnAt);
+}
+
+function policyRepairEvidenceMatches(testsAction: NonNullable<CheckpointData['repair']>['testsAction'],
+  incident: NonNullable<RepairEvidenceObligation['integrationIncident']>, recordedAt: number, withdrawnAt: number): boolean {
+  const changed = incident.changedRepair;
+  return Boolean(testsAction?.completedAt && (recordedAt >= withdrawnAt
+    || (changed && changed.revision === testsAction.repairedRevision && recordedAt >= Date.parse(changed.approvedAt))));
+}
+
+function repairGateMatches(repair: NonNullable<CheckpointData['repair']>, gate: string): boolean {
+  return repair.command === gate || (repair.testsAction ? repair.gateKey === gate : repair.authorizedGates.includes(gate));
 }
 
 function matchesRepairReceipt(checkpoint: CheckpointData, changed: ChangedIntegrationRepair, gate: string,
@@ -351,5 +367,6 @@ export function captureReviewCheckpointState(
 
 /** Planned or incident evidence still owed; shared by review preparation and readiness. */
 export function missingCheckpointEvidence(checkpoints: readonly CheckpointData[], gates?: readonly string[], criteria?: readonly string[]): readonly CheckpointData[] {
-  return checkpoints.filter(cp => !cp.goalCheck.length || (cp.repair && !cp.repair.evidenceRecorded && !isExplicitlyCovered(cp, checkpoints, gates, criteria)));
+  return checkpoints.filter(cp => !cp.goalCheck.length
+    || (cp.repair && !cp.repair.evidenceRecorded && !isExplicitlyCovered(cp, checkpoints, gates, criteria)));
 }

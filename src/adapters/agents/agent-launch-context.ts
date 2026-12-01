@@ -119,7 +119,8 @@ export type StartAgentLoopDeps = {
   stdinPolicy: 'inherit' | 'ignore';
   unrefChild: boolean;
   allowUnsandboxedMutation: boolean;
-  refuseFallbackWhenPinned: (_detail: string, _reason?: import('../../domain/failure-reason.js').FailureReason) => void;
+  refuseFallbackWhenPinned: (_detail: string, _reason?: import('../../domain/failure-reason.js').FailureReason,
+    _terminationSignal?: string | null) => void;
   runtimeBlockContext: (_step: string, _tried: ReadonlySet<string>) => Promise<BlockContext>;
 };
 
@@ -130,6 +131,7 @@ export type StartAgentLoopState = {
   tried: Set<string>;
   launched: Set<string>;
   agentErrors: Map<string, AgentFailureDetails>;
+  lastLaunchSignal?: string | null;
   iteration: number;
 };
 
@@ -158,7 +160,8 @@ export class PinnedAgentUnavailableError extends Error {
   code = 'PINNED_AGENT_UNAVAILABLE';
   agent: string;
   detail: string;
-  constructor(agent: string, detail: string, readonly failureReason?: import('../../domain/failure-reason.js').FailureReason) {
+  constructor(agent: string, detail: string, readonly failureReason?: import('../../domain/failure-reason.js').FailureReason,
+    readonly terminationSignal?: string | null) {
     super(`Pinned agent "${agent}" cannot run this step: ${detail}`);
     this.name = 'PinnedAgentUnavailableError';
     this.agent = agent;

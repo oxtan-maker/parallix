@@ -24,9 +24,9 @@ import { ReviewPreparationContractVerifier, loadRecordedContract } from "./revie
 import { GatekeeperRemediation, gatekeeperOutcome } from "./review-preparation-gatekeeper-remediation.js";
 import { type ReviewPreparationFallbackWriter, ReviewPreparationForgejoPublisher } from "./review-preparation-forgejo-publication.js";
 import { ReviewPreparationGateRecovery, reviewPreparationRebaseFailure } from "./review-preparation-gate-recovery.js";
-import { ReviewSubmissionService, beginReviewPreparation, recordReviewPreparationFailure } from "./review-submission-service.js";
+import { ReviewSubmissionService, recordReviewPreparationFailure } from "./review-submission-service.js";
 import { ReviewPreparationNelCapture } from "./review-preparation-nel-capture.js";
-import type { CaptureNelOptions, ReviewPreparationResult, ReviewPreparationWorkflowPorts, PerformReviewPreparationOptions } from "./ports/review-preparation-workflow.js";
+import type { CaptureNelOptions, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts, PerformReviewPreparationOptions } from "./ports/review-preparation-workflow.js";
 import type { LiveMissionExecutionContext } from './ports/mission-execution-context.js';
 import { DECLARED_GATES_RETURN_STAGE, type WorkflowReturnStage } from '../domain/board-event.js';
 
@@ -69,24 +69,25 @@ export class ReviewPreparationExecutor {
     const root = options.executionContext.missionWorktree;
     if (!bindings.missionServicesFn) { return preparationFailure('mission services are not configured. Review preparation fails closed.', 'state-machine', 'lifecycle'); }
     let services: Awaited<ReturnType<NonNullable<ReviewPreparationBindings['missionServicesFn']>>>;
+    let checkHandoffCandidate: ReviewPreparationPublicationCheck | undefined;
     try {
       services = await bindings.missionServicesFn(root, { missionDir: root });
-      await beginReviewPreparation(slug, services);
+      checkHandoffCandidate = await this.submission.beginPreparation(slug, services, root, options.operatorInvocation);
     } catch (cause) {
       const error = `Mission state transition failed: ${cause instanceof Error ? cause.message : String(cause)}. Review preparation fails closed.`;
       const reason = failureReasonFromCause(cause, 'lifecycle');
       return { ok: false, error, failureReason: reason, recoveryFailure: { kind: 'review-preparation-verification', error, failureReason: reason } };
     }
-    const result = await this.prepareReviewSafely(slug, options);
+    const result = await this.prepareReviewSafely(slug, options, checkHandoffCandidate);
     if (!result.ok && result.error) { await recordReviewPreparationFailure(slug, result.error, services, preparationRecoveryReason(result), DECLARED_GATES_RETURN_STAGE); }
     return bindings.recoverGateFailure ? this.gateRecovery.repairPreparationFailure(slug, result, { root, services, startAgent: bindings.startAgentFn,
       verify: () => this.performReviewPreparation(slug, { ...options, recoverGateFailure: false }), log: bindings.log, error: bindings.error,
       attempts: reviewPreparationRetryBudget(bindings).retriesLeft }) : result;
   }
 
-  private async prepareReviewSafely(slug: string, options: PerformReviewPreparationOptions): Promise<ReviewPreparationResult> {
+  private async prepareReviewSafely(slug: string, options: PerformReviewPreparationOptions, checkHandoffCandidate?: ReviewPreparationPublicationCheck): Promise<ReviewPreparationResult> {
     let prepared: ReviewPreparationResult;
-    try { prepared = await this.prepareReview(slug, options); }
+    try { prepared = await this.prepareReview(slug, options, checkHandoffCandidate); }
     catch (cause) {
       const reason = failureReasonFromCause(cause, 'review-preparation');
       const error = cause instanceof Error ? cause.message : String(cause);
@@ -96,28 +97,25 @@ export class ReviewPreparationExecutor {
       ? { ...preparationFailure(prepared.error ?? 'Review preparation failed', recognizedFailureReason(prepared.failureReason)?.code ?? 'unexpected'), ...prepared } : prepared;
   }
 
-  private async prepareReview(slug: string, options: PerformReviewPreparationOptions): Promise<ReviewPreparationResult> {
+  private async prepareReview(slug: string, options: PerformReviewPreparationOptions, checkHandoffCandidate?: ReviewPreparationPublicationCheck): Promise<ReviewPreparationResult> {
     const ports = this.ports;
-    const opts = options;
-    const bindings = reviewPreparationBindings(ports, opts, this.nel);
+    const bindings = reviewPreparationBindings(ports, options, this.nel);
     const { skipGate, forceWithLease, log, error, rebaseFn, runVerificationGateFn, startAgentFn, runGatekeeperFn, occurredAt, recoverGateFailure, captureNel, executionContext } = bindings;
     const internalLog = log;
 
     // Recursion guard: prevent infinite retry loops when gatekeeper pushback
     // persists across relaunch attempts. Hard limit of 3 total review preparation invocations.
     const { currentAttempt, retriesLeft } = reviewPreparationRetryBudget(bindings);
-    const requestFailure = validateReviewPreparationRequest(opts, bindings);
-    if (requestFailure) { error(requestFailure.error); return requestFailure; }
 
     // A recorded contract does not need a directory of legacy Markdown inputs.
     // Load it before location verification, and fail closed on missing DB state.
-    const prepared = await this.prepareCommittedStart(slug, bindings, opts);
+    const prepared = await this.prepareCommittedStart(slug, bindings, options);
     if (!('contract' in prepared)) { return prepared; }
     const { contract, verification, forgejoEnabled, isForgejoReviewEnabledFn, missionServicesFn } = prepared;
     const { area, branch, rootDir, missionDir: missionDirPath } = verification;
 
     const gateStage = {
-      rootDir, forgejoUser: prepared.forgejoUser, log, error, startAgentFn, recoverGateFailure, options: opts,
+      rootDir, forgejoUser: prepared.forgejoUser, log, error, startAgentFn, recoverGateFailure, options,
       transitionToImplementer: async (_missionSlug: string, returnStage: WorkflowReturnStage) => {
         const services = await missionServicesFn(rootDir, { missionDir: missionDirPath });
         const loaded = await services.store.load(missionId(slug));
@@ -129,7 +127,7 @@ export class ReviewPreparationExecutor {
     const verificationOutcome = await this.gateRecovery.verifyRepository(slug, { ...gateStage, skipGate, area, runVerificationGateFn });
     if (verificationOutcome) { return verificationOutcome; }
 
-    const rebased = await this.rebaseForReviewPreparation(slug, bindings, prepared, internalLog);
+    const rebased = await this.rebaseForReviewPreparation(slug, bindings, prepared, internalLog, checkHandoffCandidate);
     if ('ok' in rebased) { return rebased; }
     const { forgejoUser } = rebased;
     prepared.forgejoUser = forgejoUser;
@@ -147,7 +145,7 @@ export class ReviewPreparationExecutor {
     }
 
     // Step 2: Forgejo PR Update/Create (optional mirror when Forgejo is enabled)
-    const published = await this.forgejo.publishReviewPreparationPr(slug, { forgejoEnabled, rootDir, forgejoUser, branch, forceWithLease, area, log, error, internalLog, executionContext: bindings.executionContext });
+    const published = await this.forgejo.publishReviewPreparationPr(slug, { forgejoEnabled, rootDir, forgejoUser, branch, forceWithLease, area, log, error, internalLog, executionContext, checkHandoffCandidate });
     if (!('token' in published)) { return published; }
 
     // Step 2.5: Gatekeeper pre-review validation
@@ -182,7 +180,7 @@ export class ReviewPreparationExecutor {
         missionServicesFn,
         occurredAt,
         reviewer: options.reviewer,
-        retryReviewPreparation: (retrySlug, retryOptions) => this.performReviewPreparation(retrySlug, retryOptions),
+        retryReviewPreparation: (retrySlug, retryOptions) => this.performReviewPreparation(retrySlug, { ...retryOptions, operatorInvocation: options.operatorInvocation }),
       });
     }
 
@@ -194,15 +192,18 @@ export class ReviewPreparationExecutor {
     // architecture invariant: Transition Mission state through SqliteMissionStore FIRST.
     // The durable Mission state must commit before any external Backlog effect.
     // Database unavailability fails the operation (architecture invariant: fail-closed).
-    return this.completeReview(slug, prepared, published, bindings, internalLog, gatekeeperPushedBack, options.reviewer);
+    return this.completeReview(slug, prepared, published, bindings, internalLog, gatekeeperPushedBack, options);
   }
 
   /** Rebase onto the base branch, then re-read the implementer a repair may have replaced. */
-  private async rebaseForReviewPreparation(slug: string, bindings: ReviewPreparationBindings, prepared: ReviewPreparationStart, internalLog: ReviewPreparationBindings['log']): Promise<ReviewPreparationResult | { forgejoUser: string }> {
+  private async rebaseForReviewPreparation(slug: string, bindings: ReviewPreparationBindings, prepared: ReviewPreparationStart, internalLog: ReviewPreparationBindings['log'], checkHandoffCandidate?: ReviewPreparationPublicationCheck): Promise<ReviewPreparationResult | { forgejoUser: string }> {
     const { rebaseFn, executionContext, error } = bindings;
     const { verification, isForgejoReviewEnabledFn, missionServicesFn } = prepared;
     const { rootDir, missionDir: missionDirPath } = verification;
+    const driftBeforeRebase = checkHandoffCandidate?.();
+    if (driftBeforeRebase) { return preparationFailure(driftBeforeRebase, 'state-machine', 'lifecycle'); }
     const rebaseResult = await rebaseFn(slug, {
+      checkHandoffCandidate,
       missionIdentityServices: async root => {
         const services = await missionServicesFn(root, { missionDir: missionDirPath });
         return { store: services.store, lifecycle: services.lifecycle };
@@ -214,6 +215,8 @@ export class ReviewPreparationExecutor {
     });
     const rebaseFailure = reviewPreparationRebaseFailure(rebaseResult, rootDir, this.ports, error);
     if (rebaseFailure) { return rebaseFailure; }
+    const driftAfterRebase = checkHandoffCandidate?.();
+    if (driftAfterRebase) { return preparationFailure(driftAfterRebase, 'state-machine', 'lifecycle'); }
     // A repair can launch a replacement implementer. Publication must use the
     // identity committed by that launch, not the pre-repair credential choice.
     const current = await loadRecordedContract(missionServicesFn, rootDir, missionDirPath, slug);
@@ -223,7 +226,7 @@ export class ReviewPreparationExecutor {
     return { forgejoUser: current.implementer! };
   }
 
-  private async completeReview(slug: string, prepared: ReviewPreparationStart, published: import("./review-preparation-forgejo-publication.js").ReviewPreparationPublication, bindings: ReviewPreparationBindings, internalLog: ReviewPreparationBindings['log'], gatekeeperPushedBack: boolean, reviewer?: import('../domain/agents.js').AgentFamily): Promise<ReviewPreparationResult> {
+  private async completeReview(slug: string, prepared: ReviewPreparationStart, published: import("./review-preparation-forgejo-publication.js").ReviewPreparationPublication, bindings: ReviewPreparationBindings, internalLog: ReviewPreparationBindings['log'], gatekeeperPushedBack: boolean, options: PerformReviewPreparationOptions): Promise<ReviewPreparationResult> {
     const ports = this.ports;
     const { forgejoUser, forgejoEnabled, missionServicesFn, verification, evidence } = prepared;
     const { rootDir, branch, missionDir: missionDirPath } = verification;
@@ -233,7 +236,7 @@ export class ReviewPreparationExecutor {
     const reviewOutcome = await this.submission.submit(slug, {
       rootDir, branch, missionDirPath, forgejoUser, submittedPr, occurredAt, missionServicesFn,
       eligibleAgentsForStepFn, selectAgentFn, log, error,
-      reviewer,
+      reviewer: options.reviewer, operatorInvocation: options.operatorInvocation,
       checkpoint: finalCheckpoint ? { finalCheckpoint, checkpointContent, evidenceRows } : null,
     });
     if (reviewOutcome) { return reviewOutcome; }

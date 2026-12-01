@@ -2,18 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { settleConcurrentPolicyRound, startConcurrentPolicyRound } from '../../../../src/application/review-loop/concurrent-policy-round.js';
+import { runParallelReviewerBatch } from '../../../../src/application/review-loop/parallel-reviewers.js';
 import { ReviewRound } from '../../../../src/application/review-loop/round.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
 import type { PolicyActionPort, PolicyTestsOutcome } from '../../../../src/application/ports/verification-policy.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { Mission } from '../../../../src/domain/mission.js';
 import { decideMission } from '../../../../src/domain/mission-workflow.js';
-import { changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, type Review } from '../../../../src/domain/review.js';
-import { ReviewState } from '../../../../src/adapters/review/review-state.js';
+import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, recordReviewerResult, reviewFindingId, revokeApprovedDecision, type Review } from '../../../../src/domain/review.js';
+import { createReviewerPolicyStatePort, ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
-import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
+import { agentRepairPolicyArtifact, syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
+import { adaptVerificationHistory } from '../../../../src/application/verification-policy/history-adapter.js';
+import { deriveBelief } from '../../../../src/application/verification-policy/belief.js';
+import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
+import { recommend } from '../../../../src/application/verification-policy/recommend.js';
+import type { IntegrationGateEvidence } from '../../../../src/application/ports/gate-evidence.js';
 import { reviewActionStarted } from '../../../../src/application/review-action-history.js';
 import type { ReviewActionStarted } from '../../../../src/application/ports/review-action-history.js';
 import { missionId } from '../../../../src/domain/mission.js';
@@ -96,6 +102,86 @@ test('rule (a) exposes human, tests and agent starts before either automated ver
     'the concurrent join records evidence; only a later POMDP action may request a lifecycle transition');
   assert.deepEqual(actionHistory.records.map(record => [record.actionSequence, record.action]),
     [[1, 'human'], [2, 'tests'], [3, 'agent']]);
+});
+
+test('a rejection of the pinned rebased candidate dispatches repair after green concurrent tests (PX-0078.01)', async () => {
+  const review = pendingReview(SLUG);
+  const round = { ...currentReviewRound(review), number: 6, reviewer: agentFamily('claude'), implementer: agentFamily('codex') };
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'review', assignee: round.implementer,
+    review: { ...review, rounds: [round] } }));
+  const pinned = changeRevision('rebased-candidate');
+  let head = round.subject.revision;
+  let gates: IntegrationGateEvidence | null = null;
+  const actionHistory = recordedActions(SLUG, 32);
+  const parsed = parsePolicyArtifact(agentRepairPolicyArtifact());
+  assert.ok(parsed.ok);
+  const { artifact } = parsed;
+  const selections: Array<{ revision: string; action: string | null }> = [];
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, missionStore: store,
+    state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', round: 6, startedAt: round.startedAt }),
+    stateport: createReviewerPolicyStatePort(SLUG, store),
+    routing: { eligibleFamilies: () => ['claude', 'custom', 'codex'] },
+    preReview: { head: () => head, rebase: async () => { head = pinned; return { ok: true }; } },
+    actionHistory: actionHistory.history,
+    policyActions: concurrentActions({
+      select: async ({ revision }) => {
+        const history = adaptVerificationHistory(store.mission().review, gates);
+        assert.ok(history.ok);
+        const belief = deriveBelief(artifact, history.entries);
+        assert.ok(belief.ok);
+        const selected = recommend(artifact, belief.belief, history.record);
+        const action = selected.kind === 'recommendation' ? selected.action : null;
+        selections.push({ revision, action });
+        return { action, failure: null };
+      },
+      runConcurrentTests: async revision => {
+        assert.equal(revision, pinned);
+        assert.equal(head, pinned);
+        gates = { checkout: { kind: 'present', revision: pinned, clean: true }, configured: ['unit'], running: null,
+          receipt: { id: 'round-6-tests', revision: pinned, observedAt: '2026-08-04T11:00:00Z', passed: true },
+          gates: [{ key: 'unit', proof: { state: 'current', revision: pinned, observedAt: '2026-08-04T11:00:00Z' }, failure: null }] };
+        return passed;
+      },
+      withdrawHuman: async () => true,
+    }),
+    agents: { launch: async launch => {
+      const runId = `run-${launch.agent}`;
+      await launch.onStarted?.({ agent: launch.agent, runId });
+      return { agent: launch.agent, result: { status: 0, runId } };
+    } },
+    artifacts: {
+      consumeReviewer: async reviewer => {
+        const { mission, version } = await store.load();
+        assert.ok(mission.review);
+        assert.equal(currentReviewRound(mission.review).reviewerPolicy?.revision, pinned);
+        const findings = [{ id: reviewFindingId(`finding-${reviewer}`), summary: 'Needs repair', location: null }];
+        const publishedAt = '2026-08-04T12:00:00Z';
+        const recorded = recordReviewerResult(mission.review, { publicationId: reviewer, reviewerId: reviewer,
+          agentFamily: agentFamily(reviewer), revision: pinned, decision: 'changes-requested', findings,
+          outcome: 'completed', status: 0, publishedAt });
+        const decision = currentReviewRound(recorded).reviewerResults!.length === 2
+          ? applyReviewerCommand(recorded, { type: 'request-changes', revision: pinned, decidedAt: publishedAt, comment: null, findings })
+          : recorded;
+        await store.save({ ...mission, review: decision }, version);
+        return { consumed: true, ok: true, reviewState: 'REQUEST_CHANGES', reviewFindings: findings };
+      },
+      consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'BLOCKED' }),
+    },
+  });
+
+  await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true, actionLimit: 40 }, fake.ports);
+
+  assert.deepEqual(fake.launches.map(launch => [launch.role, launch.agent]),
+    [['reviewer', 'claude'], ['reviewer', 'custom'], ['implementer', 'codex']]);
+  assert.deepEqual(selections.at(-1), { revision: pinned, action: 'repair-agent' });
+  assert.deepEqual(actionHistory.records.map(record => [record.actionSequence, record.action]),
+    [[33, 'human'], [34, 'tests'], [35, 'agent'], [36, 'agent'], [37, 'repair']]);
+  const settled = currentReviewRound(store.mission().review!);
+  assert.equal(settled.subject.revision, round.subject.revision);
+  assert.equal(settled.decision?.revision, pinned);
+  assert.deepEqual(settled.reviewerResults?.map(result => result.revision), [pinned, pinned]);
+  assert.deepEqual(fake.errors, []);
 });
 
 test('a direct review after fixes keeps its agent request inside the concurrent policy round (PX-0077)', async () => {
@@ -447,8 +533,10 @@ test('changed-patch selected repair prepares the successor and asks POMDP in the
         assert.equal(revision, initialHead);
         return { kind: 'completed', verdict: 'failed', repairBrief: 'unit case failed' };
       },
-      retainedTestsFailure: () => ({ kind: 'ready', brief: 'unit case failed',
-        failedGate: { key: 'unit', command: 'test', exitCode: 1, diagnostics: 'unit case failed' } }),
+      retainedTestsFailure: () => {
+        const gate = { key: 'unit', command: 'test', exitCode: 1, diagnostics: 'unit case failed' };
+        return { kind: 'ready', runId: 'failed-unit', brief: 'unit case failed', failedGate: gate, failedGates: [gate] };
+      },
       completeApprovedTestsRepair: async (_repair, revision) => {
         assert.equal(revision, 'repair-head');
         const approval = recordApprovalSuperseded(approvedReview(SLUG), {
@@ -593,4 +681,24 @@ test('a concurrent candidate that drifts after tests started is refused (PX-0077
   assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
   assert.equal(await settleConcurrentPolicyRound(context, round, 'failed'), 'stop');
   assert.deepEqual(fake.stops, ['CONCURRENT_REVIEW_REVISION_DRIFT']);
+});
+
+test('a failed parallel settlement cannot mask a same-revision authoritative negative decision (PX-0046.05)', async () => {
+  const context = fakeLoopContext(fakeReviewLoopPorts());
+  const round = new ReviewRound(1, context);
+  const settlements: string[] = [];
+  const batch = await runParallelReviewerBatch(context, round, ['claude', 'vibe'], {
+    launch: async () => null,
+    consume: async isolated => {
+      if (isolated.identities.reviewer === 'vibe') { throw new Error('terminal detached after peer verdict'); }
+      return { step: null, reviewState: 'REQUEST_CHANGES' };
+    },
+    recover: async (_isolated, _localRound, reviewState) => ({ step: null, reviewState }),
+    settled: async (isolated, _localRound, state) => { settlements.push(`${isolated.identities.reviewer}:${state}`); },
+    recordApproval: async () => {},
+    persistedOutcome: async () => 'REQUEST_CHANGES',
+  });
+  assert.deepEqual(batch, { stopped: false, reviewState: 'REQUEST_CHANGES' });
+  assert.ok(settlements.includes('claude:completed'));
+  assert.ok(settlements.includes('vibe:failed'));
 });

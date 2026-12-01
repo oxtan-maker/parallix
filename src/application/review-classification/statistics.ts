@@ -10,6 +10,8 @@ export interface PrDecisionFact {
   readonly decidedAt: string;
   readonly source: 'classifier' | 'reviewer';
   readonly outcome: 'clear' | 'implementer';
+  /** Present when Jev contributed to a jointly decided reviewer round. */
+  readonly jevOutcome?: 'clear' | 'implementer';
 }
 export interface ClassifierStatisticsInput {
   readonly decisions: readonly PrDecisionFact[];
@@ -42,8 +44,9 @@ export function reviewRounds(input: ClassifierStatisticsInput, window: Reporting
   const reviewerRounds = rounds.filter(round => round.latest.route === 'reviewer' || round.latest.shadow);
   const decisions = [...new Map(input.decisions.map(d => [d.id, d])).values()]
     .filter(d => inside(d.decidedAt) && ofKind(d.round));
-  const cleared = decisions.filter(d => d.source === 'classifier' && d.outcome === 'clear').length;
-  const returned = decisions.filter(d => d.source === 'classifier' && d.outcome === 'implementer').length;
+  const jevOutcome = (decision: PrDecisionFact) => decision.jevOutcome ?? (decision.source === 'classifier' ? decision.outcome : null);
+  const cleared = decisions.filter(d => jevOutcome(d) === 'clear').length;
+  const returned = decisions.filter(d => jevOutcome(d) === 'implementer').length;
   const firstSampleAt = input.attempts.map(a => a.observedAt).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   const missingSamples = decisions.some(d => !input.attempts.some(a => a.decisionId === d.id
     || (d.repository === a.repository && d.mission === a.mission && d.round === a.round)));

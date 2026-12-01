@@ -15,6 +15,7 @@ interface CapacityReservation {
 export interface Kub2SmokeRoute {
   readonly provider: string;
   readonly model: string;
+  readonly contextWindow?: number;
 }
 
 interface SmokeSelectionOptions {
@@ -37,6 +38,7 @@ export interface RealAgentSmokeSelection {
   readonly reasoningEffort: 'low' | null;
   /** Pi provider the disposable settings must pin; set only on the kub2 route. */
   readonly piProvider?: string;
+  readonly piContextWindow?: number;
   readonly reason: 'explicit-override' | 'kub2-pi' | 'custom-admitted' | 'custom-saturated-codex' | 'custom-saturated-codex-unavailable';
 }
 
@@ -60,7 +62,7 @@ export function configureRealAgentSmokeAdmissionHome(
   return admissionHome;
 }
 
-const KUB2_PROVIDER = 'gemma-kub2';
+const KUB2_HOSTNAME = 'kub2';
 const KUB2_CAPACITY = 2;
 const KUB2_REACHABILITY_TIMEOUT_MS = 3000;
 
@@ -70,9 +72,8 @@ export function parsePiJson(raw: string): any {
 }
 
 /**
- * The kub2 route exists only when the operator's pi models.json declares the
- * gemma-kub2 provider and its endpoint answers GET /models. The check never
- * runs inference, and any miss returns null so selection falls through.
+ * Use Pi's configured kub2 connection and discover the served model with
+ * GET /models.
  */
 export async function resolveKub2SmokeRoute(
   piAgentHome: string,
@@ -82,13 +83,24 @@ export async function resolveKub2SmokeRoute(
   try {
     const modelsPath = path.join(piAgentHome, 'models.json');
     if (!fs.existsSync(modelsPath)) return null;
-    const provider = parsePiJson(fs.readFileSync(modelsPath, 'utf8')).providers?.[KUB2_PROVIDER];
-    const model = provider?.models?.[0]?.id;
-    if (typeof provider?.baseUrl !== 'string' || typeof model !== 'string' || !model) return null;
-    const response = await fetchEndpoint(`${provider.baseUrl.replace(/\/+$/, '')}/models`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    return response.ok ? { provider: KUB2_PROVIDER, model } : null;
+    const providers = parsePiJson(fs.readFileSync(modelsPath, 'utf8')).providers;
+    for (const [provider, config] of Object.entries<{ baseUrl?: unknown } | null>(providers ?? {})) {
+      const baseUrl = config?.baseUrl;
+      if (typeof baseUrl !== 'string' || URL.parse(baseUrl)?.hostname !== KUB2_HOSTNAME) continue;
+      const response = await fetchEndpoint(`${baseUrl.replace(/\/+$/, '')}/models`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) return null;
+      const { data } = await response.json();
+      if (!Array.isArray(data)) return null;
+      const advertised = data.find(entry => typeof entry?.id === 'string' && entry.id.trim());
+      if (!advertised) return null;
+      const contextWindow = advertised.meta?.n_ctx;
+      return Number.isSafeInteger(contextWindow) && contextWindow > 0
+        ? { provider, model: advertised.id, contextWindow }
+        : { provider, model: advertised.id };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -176,7 +188,9 @@ export async function selectRealAgentSmoke(options: SmokeSelectionOptions): Prom
   if (kub2) {
     return {
       agent: 'custom', runner: 'pi', model: kub2.model, reasoningEffort: null,
-      piProvider: kub2.provider, reason: 'kub2-pi',
+      piProvider: kub2.provider,
+      ...(kub2.contextWindow ? { piContextWindow: kub2.contextWindow } : {}),
+      reason: 'kub2-pi',
     };
   }
 
@@ -198,4 +212,4 @@ export async function selectRealAgentSmoke(options: SmokeSelectionOptions): Prom
   return customSelection(options, 'custom-saturated-codex-unavailable');
 }
 
-export { KUB2_CAPACITY, KUB2_PROVIDER, CODEX_SMOKE_MODEL, CODEX_SMOKE_REASONING_EFFORT };
+export { KUB2_CAPACITY, CODEX_SMOKE_MODEL, CODEX_SMOKE_REASONING_EFFORT };

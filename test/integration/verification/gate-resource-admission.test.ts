@@ -318,14 +318,36 @@ test("declared review preparation gates and configured verification wait on the 
     await new Promise<void>(resolve => { release = resolve; run.signal.addEventListener('abort', () => resolve(), { once: true }); });
   }, controller.signal));
   await held;
-  const declared = createReviewPreparationPorts(configuration).declaredGateExecution!.run(['touch declared'], root, () => {})!;
+  // PX-0078.01: a queued serial gate reports its wait, never a start or a child, until admission.
+  const rows: VerificationMeasurement[] = [];
+  configureVerificationObservation(createVerificationObservation({ async append(entry: { eventData: string }) { rows.push(JSON.parse(entry.eventData)); } } as never,
+    () => ({ repositoryId: 'repository', missionId: 'fixture', revision: 'revision' })));
+  t.after(() => configureVerificationObservation(null));
+  const logs: string[] = [];
+  const stop = new AbortController();
+  const abandoned = runPhaseGates('handoff', { slug: 'fixture', checkoutPath: root, admission, maxParallel: 1,
+    signal: AbortSignal.any([stop.signal, controller.signal]), log: line => logs.push(line), error: () => {},
+    gates: [{ key: 'abandoned', command: 'touch abandoned', order: 0, resource: 'test' }] });
+  runs.push(abandoned);
+  while (!rows.length) { await delay(5); }
+  stop.abort();
+  assert.equal((await abandoned).ok, false);
+  assert.deepEqual(rows.map(row => [row.result, row.startedAt]), [['running', null], ['interrupted', null]]);
+  assert.deepEqual(logs.filter(line => /abandoned (started|waiting)/.test(line)), ['Repository gate (handoff): abandoned waiting for resource "test".']);
+  rows.length = logs.length = 0;
+  const declared = createReviewPreparationPorts(configuration).declaredGateExecution!.run(['touch declared', 'test -e declared'], root, line => logs.push(line))!;
   runs.push(declared);
   const verification = runConfiguredVerification(undefined, root, configuration);
   runs.push(verification);
   await delay(40);
   assert.equal(fs.existsSync(path.join(root, 'declared')), false, 'declared gates wait for the test slot');
+  assert.deepEqual(rows.filter(row => row.gate === 'declared-0').map(row => [row.result, row.startedAt]), [['running', null]]);
+  assert.deepEqual(logs.filter(line => /declared-\d (started|waiting)/.test(line)), ['Repository gate (handoff): declared-0 waiting for resource "test".']);
   release();
-  assert.equal((await declared).ok, true);
+  assert.equal((await declared).ok, true, 'the cancelled waiter strands no slot and declared order holds');
+  const first = rows.filter(row => row.gate === 'declared-0');
+  assert.deepEqual(first.map(row => [row.result, row.startedAt !== null]), [['running', false], ['running', true], ['passed', true]]);
+  assert.ok(logs.findIndex(line => /declared-0 started/.test(line)) < logs.findIndex(line => /declared-1 waiting/.test(line)));
   assert.equal(fs.existsSync(path.join(root, 'declared')), true);
   await verification;
 });

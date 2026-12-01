@@ -11,6 +11,7 @@ import { DEFAULT_REBOUND_ATTEMPTS, rebound, reboundDiagnostic, type GateFailureR
 import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { configuredReviewerEligibility, reboundCollaborators, type LoopContext, type ReviewRound, type RoundStep } from './round.js';
+import { preReviewRepairHandoff } from './completed-repair-handoff.js';
 
 export interface PreReviewRepair {
   /** True when the kernel verified the fix: the failing check re-ran and passed. */
@@ -26,16 +27,18 @@ export interface PreReviewRepair {
  * Re-run the failing pre-review check: the rebase followed by the gate. A gate
  * or hook repair is reported fixed only when this passes.
  */
-export async function verifyPreReviewSetup(context: LoopContext): Promise<VerifyResult> {
+export async function verifyPreReviewSetup(context: LoopContext): Promise<VerifyResult & { revision?: string }> {
   const rebase = await context.ports.preReview.rebase();
   // Narrow on a literal comparison so the ok:false members resolve even when
   // this file is type-checked without strict mode (the test typecheck).
   if (rebase.ok === false) {
     return { ok: false, diagnostic: rebase.diagnostic || 'pre-review rebase still fails after the repair attempt', reason: rebase.verifyReason };
   }
+  const checkedRevision = context.ports.preReview.head();
   const gate = await context.ports.preReview.runGate();
-  if (gate.ok !== false) { return { ok: true, command: gate.command, diagnostic: '' }; }
-  return { ok: false, diagnostic: gate.diagnostic, reason: gate.reason };
+  if (gate.ok === false) { return { ok: false, diagnostic: gate.diagnostic, reason: gate.reason }; }
+  const revision = checkedRevision && context.ports.preReview.head() === checkedRevision ? checkedRevision : undefined;
+  return { ok: true, command: gate.command, diagnostic: '', revision };
 }
 
 /**
@@ -50,7 +53,9 @@ export async function repairPreReviewFailure(
 ): Promise<PreReviewRepair> {
   const { slug, ports } = context;
   const before = ports.preReview.head();
+  const handoff = await preReviewRepairHandoff(context, before);
   let successfulCheck: string | undefined;
+  let verifiedRevision: string | undefined;
   const outcome = await rebound(reason, {
     ...reboundCollaborators(context, 'implementer'),
     implementer: context.identities.implementer,
@@ -58,7 +63,15 @@ export async function repairPreReviewFailure(
     maxAttempts,
     verify: async () => {
       const verified = await verifyPreReviewSetup(context);
-      if (verified.ok) { successfulCheck = verified.command; }
+      if (verified.ok) {
+        if (handoff && !verified.revision) {
+          const nextAction = `Run px review ${slug} to review the current candidate.`;
+          const diagnostic = `The checkout revision could not be pinned during pre-review repair verification. ${nextAction}`;
+          return { ok: false, diagnostic, workflowBlock: { cause: 'candidate-drift', diagnostic, nextAction } };
+        }
+        successfulCheck = verified.command;
+        verifiedRevision = verified.revision;
+      }
       return verified;
     },
     transitionToImplementer: async (_missionSlug, returnStage) => {
@@ -68,8 +81,10 @@ export async function repairPreReviewFailure(
     },
   });
   if (outcome.outcome === 'fixed') {
+    const verifiedCandidate = handoff && verifiedRevision && verifiedRevision !== before && outcome.attempts > 0
+      ? { ...handoff, revision: verifiedRevision } : undefined;
     if (ports.missionStore) { await transitionReviewRepair(slug,
-      { destination: 'review', reviewerEligibility: configuredReviewerEligibility(context) }, outcome.implementer, ports.missionStore, ports.lifecycle); }
+      { destination: 'review', reviewerEligibility: configuredReviewerEligibility(context), verifiedCandidate }, outcome.implementer, ports.missionStore, ports.lifecycle); }
     await ports.task.mirror('review');
   }
   context.identities.implementer = outcome.implementer || context.identities.implementer;

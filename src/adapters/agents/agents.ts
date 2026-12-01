@@ -78,9 +78,9 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
   // Single explicit-fail branch for pinned work (TASK-2294.01). Every reroute
   // point below calls it before clearing `chosen`, so a pinned agent never
   // reaches `selectAgent` and the caller sees why the owner could not run.
-  const refuseFallbackWhenPinned = (detail: string, reason?: import('../../domain/failure-reason.js').FailureReason) => {
+  const refuseFallbackWhenPinned: StartAgentLoopDeps['refuseFallbackWhenPinned'] = (detail, reason, terminationSignal) => {
     if (pinnedAgent && agentOverride) {
-      throw new PinnedAgentUnavailableError(agentOverride, detail, reason);
+      throw new PinnedAgentUnavailableError(agentOverride, detail, reason, terminationSignal);
     }
   };
 
@@ -115,6 +115,7 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     if (!prepared) { continue; }
     const chosen = state.chosen || '';
     const { invocation, result } = await launchPrepared(prepared, deps, chosen, state.iteration);
+    state.lastLaunchSignal = result.signal;
     const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result);
     if (verdict.kind === 'continue') { continue; }
     await recordSessionMarker(deps, prepared, chosen, verdict.result);

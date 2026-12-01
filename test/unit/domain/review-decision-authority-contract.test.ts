@@ -758,6 +758,22 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     // An attributed reviewer verdict: the policy scheduler owns the lane move (PX-0077 round 9).
     promotion: 'verdict' as const,
     result: { publicationId: `${name}-run`, reviewerId: name, outcome: 'completed' as const, status: 0 } });
+  const classifierApproval = (replacedReviewer: ReturnType<typeof agentFamily>) => ({
+    source: { kind: 'classifier' as const, identity: 'jev' as const, decisionId: 'joint-decision', provider: 'typesafe', model: 'jev',
+      packetHash: 'c'.repeat(64), priorRevision: 'prior-revision', candidateRevision: REV, findingIds: ['F1'],
+      policyVersion: 'jev-three-question-51-80-89-omissions-v2' as const, label: 'addresses' as const, score: 0.52 },
+    decidedAt: when(0), replacedReviewer,
+  });
+  async function withClassifierContribution(store: Awaited<ReturnType<typeof awaitingReview>>['store'], replacedReviewer: ReturnType<typeof agentFamily>) {
+    const loaded = await store.load();
+    assert.equal(loaded.kind, 'found');
+    if (loaded.kind !== 'found') { return; }
+    const round = currentReviewRound(loaded.mission.review!);
+    assert.ok(round.reviewerPolicy);
+    await store.save({ ...loaded.mission, review: { ...loaded.mission.review!, rounds: [{ ...round,
+      reviewerPolicy: { ...round.reviewerPolicy, classifierApproval: classifierApproval(replacedReviewer) },
+    }] } }, loaded.version);
+  }
 
   it('two available independent reviewers need two distinct approvals; one approval holds the round', async () => {
     const { store, ports } = await governed('two-independent');
@@ -863,6 +879,30 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     assert.equal(approvalRequirementMet(store.mission().review!, changeRevision(REV)), false);
   });
 
+  it('a replaced reviewer keeps its publication identity without satisfying the remaining slot (PX-0078.01)', async () => {
+    const approval = await governed('two-independent');
+    await withClassifierContribution(approval.store, claude);
+    const lateApproval = approve('claude', 1);
+    assert.deepEqual(await recordApproval('task-2398', { ...lateApproval,
+      result: { ...lateApproval.result, agentFamily: claude } }, approval.ports), { outcome: 'held', awaitingApprovals: 1 });
+    let round = currentReviewRound(approval.store.mission().review!);
+    assert.deepEqual(round.reviewerResults?.map(entry => entry.agentFamily), [claude]);
+    assert.equal(reviewStatus(approval.store.mission().review!), 'awaiting-review', 'the replaced family cannot fill the remaining reviewer slot');
+    await recordApproval('task-2398', approve('codex', 2), approval.ports);
+    assert.equal(reviewStatus(approval.store.mission().review!), 'approved');
+
+    const rejection = await governed('two-independent');
+    await withClassifierContribution(rejection.store, claude);
+    assert.deepEqual(await recordRequestedChanges('task-2398', {
+      findings: [{ id: 'F-late' as never, summary: 'late reviewer found a defect', location: null }],
+      comment: 'defect', decidedAt: when(1), revision: REV,
+      result: { publicationId: 'claude-negative', reviewerId: 'claude', agentFamily: claude, outcome: 'completed', status: 0 },
+    }, rejection.ports), { outcome: 'recorded' });
+    round = currentReviewRound(rejection.store.mission().review!);
+    assert.deepEqual(round.reviewerResults?.map(entry => entry.agentFamily), [claude]);
+    assert.equal(round.decision?.kind, 'changes-requested', 'a replaced family remains authorized and its negative stays decisive');
+  });
+
   const result = (family: ReturnType<typeof agentFamily>, decision: 'approved' | 'changes-requested') => ({
     publicationId: `${family}-${decision}`, reviewerId: family, agentFamily: family, revision: changeRevision(REV), decision,
     findings: decision === 'approved' ? [] : [{ id: 'F1' as never, summary: 'broken', location: null }],
@@ -886,6 +926,24 @@ describe('availability-aware required approvals (PX-0046.03)', () => {
     const review = { ...base, rounds: [{ ...currentReviewRound(base), reviewerPolicy: policy('same-agent') }] as const };
     const next = replaceUnavailableReviewer(review, changeRevision(REV), implementer, 'rerouted', { eligible: () => [], nominate: () => null, runnable: () => ({ supported: true, detail: '' }) }, claude);
     assert.deepEqual([next?.mode, next?.requiredApprovals, next?.selected], ['one-independent', 1, [claude]]);
+  });
+
+  it('same-agent degradation and upgrade discard an inapplicable Jev contribution (PX-0078.01)', async () => {
+    const { replaceUnavailableReviewer, reconcileReviewerPublications } = await import('../../../src/domain/reviewer-policy.js');
+    const probe = { eligible: () => [], nominate: () => null, runnable: () => ({ supported: false, detail: 'missing' }) };
+    const one = await governed('one-independent');
+    await withClassifierContribution(one.store, reviewer);
+    const review = one.store.mission().review!;
+    const degraded = replaceUnavailableReviewer(review, changeRevision(REV), reviewer, 'reviewer unavailable', probe);
+    assert.deepEqual([degraded?.mode, degraded?.selected, degraded?.classifierApproval], ['same-agent', [implementer], undefined]);
+    const degradedReview = { ...review, rounds: [{ ...currentReviewRound(review), reviewerPolicy: degraded! }] as const };
+    assert.deepEqual(reconcileReviewerPublications(degradedReview, changeRevision(REV)), { kind: 'pending', awaiting: 1 });
+
+    const base = startReview({ change, revision: changeRevision(REV) }, implementer, implementer, when(0), ConfiguredReviewerEligibility.fromReviewStep({ eligible: [implementer], strategy: 'random' }));
+    const invalidPrior = { ...policy('same-agent'), classifierApproval: classifierApproval(implementer) };
+    const invalidReview = { ...base, rounds: [{ ...currentReviewRound(base), reviewerPolicy: invalidPrior }] as const };
+    const upgraded = replaceUnavailableReviewer(invalidReview, changeRevision(REV), implementer, 'rerouted', probe, claude);
+    assert.deepEqual([upgraded?.mode, upgraded?.selected, upgraded?.classifierApproval], ['one-independent', [claude], undefined]);
   });
 
   it('a capacity reroute preserves two approvals until a later launch failure establishes unavailability (PX-0046.03 H65)', async () => {

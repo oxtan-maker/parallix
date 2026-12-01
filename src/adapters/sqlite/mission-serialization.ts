@@ -256,7 +256,7 @@ function revocationCause(row: MissionReviewRoundRecord): ReviewRevocationCause |
     case null: return null;
     case 'integration-gate-failure':
       return { kind, gate: row.revoked_gate ?? null, command: row.revoked_gate_command ?? null, log: row.revoked_gate_log ?? null };
-    case 'operator': case 'stale-approval': case 'review-repair': case 'rebase-repair': return { kind };
+    case 'operator': case 'stale-approval': case 'completed-tests-repair': case 'review-repair': case 'rebase-repair': return { kind };
     default: throw new Error(`Persisted revocation cause is invalid: ${kind}`);
   }
 }

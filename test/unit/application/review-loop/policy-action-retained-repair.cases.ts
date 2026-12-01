@@ -1,87 +1,463 @@
+import { repairedCandidateFixture } from '../../../helpers/completed-repair-review.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
+import { createIntegrationGateStep } from '../../../../src/application/integrate/gates.js';
+import { reconcileTestRepairCheckpoints, resumeTestsRepairHandoffs } from '../../../../src/application/integrate/test-repair-checkpoints.js';
+import { createTestsActionExecutor, readRetainedTestsFailure } from '../../../../src/application/integrate/tests-action.js';
+import { MissionCheckpointService } from '../../../../src/application/mission-checkpoint-service.js';
+import { evaluateMissionEvidence } from '../../../../src/application/mission-evidence-readiness.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import type { IntegrationGateRunRecord } from '../../../../src/application/ports/integrate-workflow.js';
+import { RepairCheckpointService } from '../../../../src/application/repair-checkpoint-service.js';
+import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
+import { beginReviewPreparation } from '../../../../src/application/review-submission-service.js';
+import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { applyReviewStateToReview, reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
-import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
-import { beginReviewPreparation } from '../../../../src/application/review-submission-service.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
-import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, replaceCurrentRound } from '../../../../src/domain/review.js';
+import { repairOccurrence, verifiedPolicyTestsReceipt, verifiedRepairReceipt } from '../../../../src/domain/repair-coverage.js';
+import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, replaceCurrentRound, resumeReview } from '../../../../src/domain/review.js';
+import { integrationContext } from '../../../fixtures/integration-context.js';
 import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
+import { integrationServices } from '../../../helpers/stub-integration-services.js';
+import { stubIntegrateWorkflowPorts } from '../../../helpers/stub-integrate-workflow-ports.js';
 
-test('repair-tests before any verdict prepares the changed candidate before the next reviewer (TASK-2877.01 F1)', async () => {
-  const slug = 'task-policy-undecided';
-  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'), review: pendingReview(slug) }));
+const slug = 'task-policy-undecided';
+const worktree = '/fixture/mission';
+const failedHead = 'a'.repeat(40);
+const repairedHead = 'b'.repeat(40);
+const rebasedHead = 'd'.repeat(40);
+const rebasedFailure = 'e'.repeat(40);
+const evidencePath = 'test/unit/application/review-loop/policy-action-retained-repair.cases.ts';
+const gates = [
+  { key: 'unit', command: 'npm test', order: 0 },
+  { key: 'workflow', command: 'npm run test:lifecycle', order: 1 },
+];
+const gateCommands = gates.map(gate => gate.command);
+
+function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchanged = false }:
+  { incomplete?: boolean; omittedGate?: string; leaveHeadUnchanged?: boolean } = {}) {
+  const initial = fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'),
+    review: pendingReview(slug), brief: { goal: 'Goal', why: 'Why', scope: 'Scope', outOfScope: [] },
+    successCriteria: ['criterion'], completedSuccessCriteria: [0] });
+  const implementation = { ...initial.checkpoints[0], goalCheck: [{ criterion: 'criterion', evidence: evidencePath }] };
+  const checkpoints = incomplete ? [implementation, { ...implementation, name: 'CP-2', goalCheck: [] }] : [implementation];
+  const store = inMemoryTransitionStore({ ...initial, checkpoints });
   const lifecycle = new MissionLifecycleService(store);
-  const selected: Array<PolicyActionName | null> = ['tests', 'repair-tests', 'agent', 'agent', 'human'];
-  const gate = { key: 'unit', command: 'npm test', exitCode: 1, diagnostics: 'retained failed case' };
+  const repairs = new RepairCheckpointService(store);
+  let time = Date.now();
+  const timestamp = () => new Date(time = Math.max(time + 1, Date.now() + 1)).toISOString();
+  const checkpointService = new MissionCheckpointService(store, undefined, timestamp);
+  const testRepairs = () => store.mission().checkpoints.filter(cp => cp.repair?.testsAction);
+  const commandTrace: string[] = [];
   const order: string[] = [];
-  let head = 'fixture-revision';
-  const fake = fakeReviewLoopPorts({
-    slug, missionStore: store as never, lifecycle,
-    stateport: {
-      read: async () => ReviewState.from(slug, reviewStateDataFrom(store.mission().review!)),
-      persist: async state => {
-        const mission = store.mission();
-        await store.save({ ...mission, review: applyReviewStateToReview(mission.review!, (state as ReviewState).toJSON()) });
-      },
-      recordApproval: async (_, facts) => {
-        const mission = store.mission();
-        await store.save({ ...mission, review: applyReviewerCommand(mission.review!, {
-          type: 'approve', decidedAt: facts?.decidedAt ?? new Date().toISOString(), comment: null, source: { kind: 'local' },
-        }) });
-        return 'recorded';
+  const blocked: string[] = [];
+  let head = failedHead;
+  let failedKeys = gates.map(gate => gate.key);
+  let savedRun: IntegrationGateRunRecord | null = null;
+  let runNumber = 0;
+  const rewrites = new Map<string, string>();
+  const context = integrationContext({ slug, missionWorktree: worktree });
+  const services = integrationServices({ store, lifecycle });
+  const integration = stubIntegrateWorkflowPorts({
+    process: { cwd: () => worktree, claimIntegration: async () => async () => {} },
+    git: {
+      git: args => ({ status: args.at(-2) === failedHead && args.at(-1) === repairedHead ? 0 : 1, stdout: '', stderr: '' }),
+      rebasedCommitInCandidate: (checkout, from, to) => checkout === worktree ? rewrites.get(`${from}:${to}`) ?? null : null,
+    },
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, rootDir: worktree, commit: head, tree: 'c'.repeat(40) }),
+      resolveIntegrationVerificationWorktree: () => worktree,
+      loadPhaseGates: () => gates,
+      loadRequirePreIntegration: () => true,
+      readGateResult: () => savedRun,
+      readGateRun: () => savedRun,
+      runPhaseGates: async (_phase, { gates: commands, checkoutPath }) => {
+        assert.equal(checkoutPath, worktree);
+        assert.deepEqual(commands, gates);
+        const outcomes = gates.map(gate => {
+          commandTrace.push(gate.command);
+          const failed = failedKeys.includes(gate.key);
+          return { ...gate, exitCode: failed ? 1 : 0, stdout: '', stderr: failed ? `retained failed case: ${gate.key}` : '' };
+        });
+        const failures = outcomes.filter(outcome => outcome.exitCode !== 0);
+        const ok = failures.length === 0;
+        const startedAt = timestamp();
+        savedRun = { gateRunId: `run-${++runNumber}`, revision: head, status: ok ? 'passed' : 'failed',
+          current: true, carried: null, gates, startedAt, finishedAt: startedAt,
+          outcomes: outcomes.map(({ key, command, exitCode, stderr }) => ({ key, command, exitCode, diagnostics: stderr })) };
+        order.push(`settled:${savedRun.gateRunId}`);
+        return { ok, phase: 'integration', gates, executed: gates.length, proofReusable: true,
+          outcomes, failures, failedGate: failures[0] ?? null };
       },
     },
-    reviewPreparation: { reviewPreparation: async () => {
-      await beginReviewPreparation(slug, { store: store as never, lifecycle });
-      const mission = store.mission(), review = mission.review!, round = currentReviewRound(review);
-      assert.equal(mission.reviewPreparationPending, true);
-      assert.equal(round.decision, null);
-      const submitted = await lifecycle.transition({ operationId: 'prepare-repaired-candidate', missionId: mission.id,
-        capabilities: new Set(['mission:transition']), actor: 'claude', occurredAt: round.startedAt,
-        command: { type: 'submit-for-review', gatesPassed: true, preparedRevision: changeRevision(head),
-          reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: [round.reviewer], strategy: 'random' }),
-          review: { ...review, rounds: replaceCurrentRound(review, { ...round, disposition: null,
-            subject: { ...round.subject, revision: changeRevision(head) } }) } } });
-      assert.equal(submitted.status, 'completed', submitted.error?.message ?? 'submit the prepared candidate');
-      order.push(`prepared:${head}`);
-      return { ok: true };
-    } },
-    policyActions: {
-      select: async ({ revision }) => {
-        const action = selected.shift() ?? null;
-        order.push(`select:${action}:${revision}`);
-        return { action, failure: null };
-      },
-      runTests: async () => { order.push('settled:red'); return { kind: 'completed', verdict: 'failed' }; },
-      retainedTestsFailure: () => ({ kind: 'ready', failedGate: gate, brief: gate.diagnostics }),
-      rebaseInProgress: () => false,
-    },
-    agents: { launch: async launch => {
-      if (launch.role === 'implementer') {
-        assert.match(launch.prompt?.jointRepair ?? '', /retained failed case/);
-        order.push('implementer');
-        head = 'repaired-revision';
-      } else {
-        const round = currentReviewRound(store.mission().review!);
-        order.push(`reviewer:${round.subject.revision}`);
-      }
-      return { agent: launch.agent, result: { status: 0 } };
-    } },
-    artifacts: {
-      consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE' }),
-      consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }),
-    },
-    preReview: { head: () => head },
   });
-  await runReviewLoop({ slug, isContinue: true, actionLimit: 20 }, fake.ports);
-  assert.deepEqual(fake.exits, [], [...order, ...fake.errors, ...fake.logs].join('\n'));
-  assert.deepEqual(order.slice(0, 8), [
-    'select:tests:fixture-revision', 'settled:red', 'select:repair-tests:fixture-revision', 'implementer',
-    'prepared:repaired-revision', 'select:agent:repaired-revision', 'select:agent:repaired-revision',
-    'reviewer:repaired-revision',
+  const gateStep = createIntegrationGateStep(integration);
+  const executor = createTestsActionExecutor(integration, {
+    buildIntegrationContext: async () => context,
+    runIntegrationRebase: async () => {},
+    runRequiredLocalGates: request => gateStep.runRequiredLocalGates(request),
+  });
+  const gateWriter = () => gateStep.runRequiredLocalGates({
+    slug, context, missionServices: services, realAgent: null, realAgentModel: null,
+  });
+  const evidenceFileSystem = { existsSync: (file: string) => file === `${worktree}/${evidencePath}`,
+    readText: () => '', listEntries: () => [], listNames: () => [] };
+
+  async function prepareReview() {
+    await beginReviewPreparation(slug, { store, lifecycle });
+    const mission = store.mission();
+    const readiness = evaluateMissionEvidence({ draftedInDb: true, checkpoints: mission.checkpoints,
+      gates: mission.declaredGates!, successCriteria: mission.successCriteria!, completedSuccessCriteria: mission.completedSuccessCriteria!,
+      review: mission.review }, evidenceFileSystem, worktree);
+    if (!readiness.ready) {
+      blocked.push(...readiness.findings.map(finding => finding.message));
+      return { gatekeeperPushedBack: true };
+    }
+    const review = mission.review!, round = currentReviewRound(review);
+    assert.equal(mission.reviewPreparationPending, true);
+    assert.equal(round.decision, null);
+    const submitted = await lifecycle.transition({ operationId: 'prepare-repaired-candidate', missionId: mission.id,
+      capabilities: new Set(['mission:transition']), actor: 'claude', occurredAt: round.startedAt,
+      command: { type: 'submit-for-review', gatesPassed: true, preparedRevision: changeRevision(head),
+        reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: [round.reviewer], strategy: 'random' }),
+        review: { ...review, rounds: replaceCurrentRound(review, { ...round, disposition: null,
+          subject: { ...round.subject, revision: changeRevision(head) } }) } } });
+    assert.equal(submitted.status, 'completed', submitted.error?.message ?? 'submit the prepared candidate');
+    order.push(`prepared:${head}`);
+    return { ok: true };
+  }
+
+  async function run(...choices: Array<PolicyActionName | null>) {
+    const fake = fakeReviewLoopPorts({
+      slug, worktree, missionStore: store, lifecycle,
+      stateport: {
+        read: async () => ReviewState.from(slug, reviewStateDataFrom(store.mission().review!)),
+        persist: async state => {
+          const mission = store.mission();
+          await store.save({ ...mission, review: applyReviewStateToReview(mission.review!, (state as ReviewState).toJSON()) });
+        },
+        recordApproval: async (_, facts) => {
+          const mission = store.mission();
+          await store.save({ ...mission, review: applyReviewerCommand(mission.review!, {
+            type: 'approve', decidedAt: facts?.decidedAt ?? new Date().toISOString(), comment: null, source: { kind: 'local' },
+          }) });
+          return 'recorded';
+        },
+      },
+      reviewPreparation: { reviewPreparation: prepareReview },
+      policyActions: {
+        select: async ({ revision }) => {
+          const action = choices.shift();
+          assert.notEqual(action, undefined, 'the scripted policy received an unexpected selection');
+          order.push(`select:${action}:${revision}`);
+          return { action: action!, failure: null };
+        },
+        runTests: stillSelected => executor.runTestsAction({
+          slug, executionContext: context.executionContext, missionServicesFn: async () => services, stillSelected,
+        }),
+        retainedTestsFailure: revision => readRetainedTestsFailure(integration.gates, worktree, revision),
+        openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, worktree, revision, failure),
+        completeTestsRepair: (runId, revision) => repairs.completeTestsRepair(slug, runId, revision),
+        reconcileTestsCheckpoints: async () => {
+          const candidate = { checkout: worktree, revision: head, target: 'main' };
+          await resumeTestsRepairHandoffs(store, slug, integration.git, candidate);
+          await reconcileTestRepairCheckpoints(store, slug, integration, candidate, savedRun);
+        },
+        rebaseInProgress: () => false,
+      },
+      agents: { launch: async launch => {
+        if (launch.role === 'implementer') {
+          assert.equal(head, failedHead);
+          assert.deepEqual(commandTrace, gateCommands);
+          const prompt = launch.prompt?.jointRepair ?? '';
+          const repairsToRecord = testRepairs();
+          assert.deepEqual(repairsToRecord.map(cp => cp.repair?.gateKey), gates.map(gate => gate.key));
+          for (const { name, repair } of repairsToRecord) {
+            assert.ok(prompt.includes(`${name} — ${repair!.gateKey}`));
+            assert.ok(prompt.includes(`retained failed case: ${repair!.gateKey}`));
+            if (repair!.gateKey !== omittedGate) { await record(name); }
+          }
+          order.push('implementer');
+          // The Git boundary sees a new committed revision after the stubbed implementer returns.
+          if (!leaveHeadUnchanged) { head = repairedHead; }
+        } else {
+          order.push(`reviewer:${currentReviewRound(store.mission().review!).subject.revision}`);
+        }
+        return { agent: launch.agent, result: { status: 0 } };
+      } },
+      artifacts: {
+        consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'CHANGES_MADE' }),
+        consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }),
+      },
+      preReview: { head: () => head },
+    });
+    await runReviewLoop({ slug, isContinue: true, actionLimit: 20 }, fake.ports);
+    return fake;
+  }
+
+  async function record(name: string) {
+    const recorded = await checkpointService.record({ missionId: initial.id, operationId: `record-${name}`,
+      capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: initial.id, name,
+        goalCheck: [{ criterion: 'criterion', evidence: evidencePath }], nextActionText: 'submit for verification',
+      } });
+    assert.equal(recorded.status, 'completed', recorded.error?.message ?? 'record fix evidence');
+  }
+
+  return { store, run, testRepairs, commandTrace, order, blocked, gateWriter, record,
+    moveHead: (revision: string) => { head = revision; },
+    rewrite: (original: string, mapped: string, revision = mapped) => { head = revision; rewrites.set(`${original}:${revision}`, mapped); },
+    failGates: (...keys: string[]) => { failedKeys = keys; } };
+}
+
+async function interruptedRepair(incomplete = false) {
+  const fixture = policyRepairFixture({ incomplete });
+  const first = await fixture.run('tests', 'tests', 'repair-tests', null);
+  assert.deepEqual(first.exits, [1], [...fixture.order, ...first.errors, ...first.logs].join('\n'));
+  assert.deepEqual(first.launches.map(launch => launch.role), ['implementer']);
+  assert.deepEqual(fixture.commandTrace, gateCommands);
+  assert.deepEqual(fixture.order.slice(0, 5), [
+    `select:tests:${failedHead}`, `select:tests:${failedHead}`, 'settled:run-1',
+    `select:repair-tests:${failedHead}`, 'implementer',
+  ]);
+  assert.deepEqual(fixture.testRepairs().map(cp => [cp.repair?.incidentId, cp.repair?.testsAction?.repairedRevision,
+    cp.repair?.evidenceRecorded, cp.repair?.verified]), [['run-1', repairedHead, true, false], ['run-1', repairedHead, true, false]]);
+  if (!incomplete) {
+    assert.equal(fixture.store.mission().status, 'review');
+    assert.deepEqual(fixture.order.slice(5), [`prepared:${repairedHead}`, `select:null:${repairedHead}`]);
+    assert.match(first.errors.join('\n'), /POMDP could not select verification/);
+  }
+  return fixture;
+}
+
+test('policy-selected review restarts with both repaired test checkpoints open and runs no integration commands (TASK-2880)', async () => {
+  const fixture = await interruptedRepair();
+  const before = structuredClone(fixture.testRepairs());
+  const restart = await fixture.run('agent', 'agent', 'human');
+  assert.deepEqual(restart.exits, [], restart.errors.join('\n'));
+  assert.deepEqual(restart.launches.map(launch => launch.role), ['reviewer']);
+  assert.ok(fixture.order.includes(`reviewer:${repairedHead}`));
+  assert.deepEqual(fixture.commandTrace, gateCommands);
+  assert.deepEqual(fixture.testRepairs(), before);
+});
+
+test('policy-selected tests after restart certify each passing gate independently (TASK-2880)', async () => {
+  const fixture = await interruptedRepair();
+  const before = structuredClone(fixture.testRepairs());
+  fixture.failGates('workflow');
+  const unitRun = await fixture.run('tests', 'tests', null);
+  assert.deepEqual(unitRun.exits, [1]);
+  assert.deepEqual(unitRun.launches, []);
+  assert.deepEqual(fixture.commandTrace, [...gateCommands, ...gateCommands]);
+  const [unit, workflow] = structuredClone(fixture.testRepairs());
+  const unitProof = verifiedPolicyTestsReceipt(unit);
+  assert.equal(verifiedRepairReceipt(unit), undefined, 'a policy gate receipt cannot supply rebound coverage');
+  assert.equal(unitProof?.execution.id, 'run-2');
+  assert.equal(unitProof?.execution.producer === 'policy-tests-gate-run' && unitProof.execution.gateKey, 'unit');
+  assert.equal(unitProof?.command, gates[0].command);
+  assert.equal(unitProof?.executionRevision, repairedHead);
+  assert.deepEqual(unitProof?.verifiedOccurrence, repairOccurrence(before[0]));
+  assert.deepEqual(unitProof?.coveredOccurrences, []);
+  assert.deepEqual(workflow, before[1], 'a failed sibling remains open for its own pass');
+
+  fixture.failGates('unit');
+  const workflowRun = await fixture.run('tests', 'tests', null);
+  assert.deepEqual(workflowRun.exits, [1]);
+  assert.deepEqual(workflowRun.launches, []);
+  assert.deepEqual(fixture.commandTrace, [...gateCommands, ...gateCommands, ...gateCommands]);
+  assert.deepEqual(fixture.testRepairs()[0], unit, 'a sibling rerun preserves the original receipt');
+  const workflowProof = verifiedPolicyTestsReceipt(fixture.testRepairs()[1]);
+  assert.equal(workflowProof?.execution.id, 'run-3');
+  assert.equal(workflowProof?.execution.producer === 'policy-tests-gate-run' && workflowProof.execution.gateKey, 'workflow');
+  assert.equal(workflowProof?.command, gates[1].command);
+  assert.equal(workflowProof?.executionRevision, repairedHead);
+  assert.deepEqual(workflowProof?.verifiedOccurrence, repairOccurrence(before[1]));
+  assert.deepEqual(workflowProof?.coveredOccurrences, []);
+});
+
+test('a pending implementation checkpoint still blocks review after test repair restart (TASK-2880)', async () => {
+  const fixture = await interruptedRepair(true);
+  assert.equal(fixture.store.mission().reviewPreparationPending, true);
+  const beforeRestart = [...fixture.order];
+  fixture.blocked.length = 0;
+  const restart = await fixture.run('agent');
+  assert.deepEqual(restart.exits, [1]);
+  assert.deepEqual(restart.launches, []);
+  assert.deepEqual(fixture.commandTrace, gateCommands);
+  assert.deepEqual(fixture.order, beforeRestart);
+  assert.deepEqual(fixture.blocked, [
+    'Planned checkpoint evidence is missing before review preparation: CP-2. Record fresh evidence with px checkpoint record before review preparation.',
   ]);
 });
+
+test('a review restart certifies an already recorded pass without rerunning its gates (TASK-2880)', async () => {
+  const fixture = await interruptedRepair();
+  fixture.failGates('workflow');
+  const partial = await fixture.run('tests', 'tests', null);
+  assert.deepEqual(partial.exits, [1]);
+  const [unit, workflow] = structuredClone(fixture.testRepairs());
+  assert.equal(unit.repair?.verified, true);
+  assert.equal(workflow.repair?.verified, false);
+  fixture.failGates();
+  // Simulate interruption after the gate-run writer commits, before the executor can reconcile it.
+  assert.equal(await fixture.gateWriter(), 'passed');
+  assert.deepEqual(fixture.testRepairs(), [unit, workflow]);
+  const beforeRestart = [...fixture.commandTrace];
+
+  const restart = await fixture.run('agent', 'agent', 'human');
+  assert.deepEqual(restart.exits, [], restart.errors.join('\n'));
+  assert.deepEqual(restart.launches.map(launch => launch.role), ['reviewer']);
+  assert.deepEqual(fixture.commandTrace, beforeRestart);
+  assert.deepEqual(fixture.testRepairs()[0], unit);
+  const proof = verifiedPolicyTestsReceipt(fixture.testRepairs()[1]);
+  assert.equal(proof?.execution.id, 'run-3');
+  assert.equal(proof?.execution.producer === 'policy-tests-gate-run' && proof.execution.gateKey, 'workflow');
+  assert.deepEqual(proof?.verifiedOccurrence, repairOccurrence(workflow));
+});
+
+test('an interrupted test handoff resumes after the missing gate evidence is recorded (TASK-2880)', async () => {
+  const fixture = policyRepairFixture({ omittedGate: 'workflow' });
+  const first = await fixture.run('tests', 'tests', 'repair-tests');
+  assert.deepEqual(first.launches.map(launch => launch.role), ['implementer']);
+  const before = structuredClone(fixture.testRepairs());
+  assert.deepEqual(before.map(cp => [cp.repair?.evidenceRecorded, cp.repair?.testsAction?.completedAt]), [[true, undefined], [false, undefined]]);
+  assert.match(first.errors.join('\n'), new RegExp(`Record fix evidence for ${before[1].name}`));
+  const stopped = fixture.store.mission();
+  await fixture.store.save({ ...stopped, review: resumeReview(stopped.review!) });
+
+  const refused = await fixture.run(null);
+  assert.deepEqual(refused.exits, [1]);
+  assert.deepEqual(refused.launches, []);
+  assert.match(refused.errors.join('\n'), new RegExp(`Record fix evidence for ${before[1].name}`));
+  assert.deepEqual(fixture.testRepairs(), before);
+
+  await fixture.record(before[1].name);
+  const resumed = await fixture.run('agent', 'agent', 'human');
+  assert.deepEqual(resumed.exits, [], resumed.errors.join('\n'));
+  assert.deepEqual(resumed.launches.map(launch => launch.role), ['reviewer']);
+  assert.deepEqual(fixture.commandTrace, gateCommands);
+  assert.deepEqual(fixture.testRepairs().map(cp => [cp.repair?.testsAction?.repairedRevision, cp.repair?.verified]),
+    [[repairedHead, false], [repairedHead, false]]);
+
+  fixture.failGates();
+  await fixture.run('tests', 'tests', null);
+  assert.deepEqual(fixture.testRepairs().map(cp => verifiedPolicyTestsReceipt(cp)?.verifiedOccurrence),
+    before.map(repairOccurrence));
+});
+
+test('an exact tests pass settles repairs only when the rebased candidate includes the repair (TASK-2880)', async () => {
+  const fixture = await interruptedRepair();
+  const before = structuredClone(fixture.testRepairs());
+  fixture.moveHead(rebasedHead);
+  fixture.failGates('workflow');
+  await fixture.run('tests', 'tests', null);
+  assert.deepEqual(fixture.testRepairs(), before);
+
+  fixture.rewrite(repairedHead, rebasedHead);
+  const beforeReplay = [...fixture.commandTrace];
+  await fixture.run('tests', 'tests', null);
+  const [unit, sibling] = fixture.testRepairs();
+  const proof = verifiedPolicyTestsReceipt(unit);
+  assert.equal(proof?.executionRevision, rebasedHead);
+  assert.equal(proof?.execution.id, 'run-2');
+  assert.deepEqual(fixture.commandTrace, [...beforeReplay, ...gateCommands]);
+  assert.deepEqual(proof?.verifiedOccurrence, repairOccurrence(before[0]));
+  assert.deepEqual(sibling, before[1]);
+});
+
+test('a committed repair interrupted before handoff resumes after its failure revision is rebased (TASK-2880)', async () => {
+  const fixture = policyRepairFixture({ omittedGate: 'workflow' });
+  const initial = await fixture.run('tests', 'tests', 'repair-tests');
+  const opened = structuredClone(fixture.testRepairs());
+  assert.deepEqual(initial.launches.map(launch => launch.role), ['implementer']);
+  const stopped = fixture.store.mission();
+  await fixture.store.save({ ...stopped, review: resumeReview(stopped.review!) });
+  await fixture.record(opened[1].name);
+  fixture.moveHead(rebasedHead);
+  const unproven = await fixture.run(null);
+  assert.match(unproven.errors.join('\n'), /POMDP could not select verification/);
+  assert.deepEqual(fixture.testRepairs().map(cp => cp.repair?.testsAction), [{}, {}]);
+  fixture.rewrite(failedHead, rebasedFailure, rebasedHead);
+  fixture.failGates();
+
+  const resumed = await fixture.run('tests', 'tests', null);
+  assert.deepEqual(resumed.launches, []);
+  assert.deepEqual(fixture.commandTrace, [...gateCommands, ...gateCommands], resumed.errors.join('\n'));
+  for (const [index, cp] of fixture.testRepairs().entries()) {
+    assert.equal(cp.repair?.testsAction?.repairedRevision, rebasedHead);
+    assert.equal(verifiedPolicyTestsReceipt(cp)?.executionRevision, rebasedHead);
+    assert.deepEqual(verifiedPolicyTestsReceipt(cp)?.verifiedOccurrence, repairOccurrence(opened[index]));
+  }
+});
+
+for (const rewritten of [false, true]) {
+  test(`an exact green rerun settles an interrupted test repair without a commit (rewritten=${rewritten}, TASK-2880)`, async () => {
+    const fixture = policyRepairFixture({ leaveHeadUnchanged: true, omittedGate: 'workflow' });
+    const initial = await fixture.run('tests', 'tests', 'repair-tests');
+    assert.deepEqual(initial.launches.map(launch => launch.role), ['implementer']);
+    const original = structuredClone(fixture.testRepairs());
+    const stopped = fixture.store.mission();
+    await fixture.store.save({ ...stopped, review: resumeReview(stopped.review!) });
+    if (rewritten) { fixture.rewrite(failedHead, rebasedFailure); }
+    fixture.failGates();
+
+    const first = await fixture.run('tests', 'tests', null);
+    assert.deepEqual(first.launches, []);
+    assert.deepEqual(fixture.commandTrace, [...gateCommands, ...gateCommands], first.errors.join('\n'));
+    const [settled, pending] = structuredClone(fixture.testRepairs());
+    assert.equal(verifiedPolicyTestsReceipt(settled)?.execution.id, 'run-2');
+    assert.deepEqual(settled.repair?.testsAction, {});
+    assert.deepEqual(pending, original[1], 'the green run cannot substitute for missing checkpoint evidence');
+
+    await fixture.record(pending.name);
+    const second = await fixture.run('tests', 'tests', null);
+    assert.deepEqual(second.launches, []);
+    assert.deepEqual(fixture.commandTrace, [...gateCommands, ...gateCommands, ...gateCommands], second.errors.join('\n'));
+    assert.deepEqual(fixture.testRepairs()[0], settled);
+    const proof = verifiedPolicyTestsReceipt(fixture.testRepairs()[1]);
+    assert.equal(proof?.execution.id, 'run-3');
+    assert.equal(proof?.executionRevision, rewritten ? rebasedFailure : failedHead);
+    assert.deepEqual(proof?.verifiedOccurrence, repairOccurrence(original[1]));
+  });
+}
+
+test('a later committed fix preserves the sibling receipt from an exact no-commit rerun (TASK-2880)', async () => {
+  const fixture = policyRepairFixture({ leaveHeadUnchanged: true, omittedGate: 'workflow' });
+  await fixture.run('tests', 'tests', 'repair-tests');
+  const stopped = fixture.store.mission();
+  await fixture.store.save({ ...stopped, review: resumeReview(stopped.review!) });
+  fixture.failGates('workflow');
+  await fixture.run('tests', 'tests', null);
+  const [settled, pending] = structuredClone(fixture.testRepairs());
+  const receipt = verifiedPolicyTestsReceipt(settled);
+  assert.equal(receipt?.execution.id, 'run-2');
+
+  await fixture.record(pending.name);
+  fixture.moveHead(repairedHead);
+  fixture.failGates();
+  const resumed = await fixture.run('tests', 'tests', null);
+  assert.deepEqual(resumed.launches, []);
+  assert.deepEqual(fixture.testRepairs()[0], settled);
+  assert.deepEqual(verifiedPolicyTestsReceipt(fixture.testRepairs()[0]), receipt);
+  assert.equal(verifiedPolicyTestsReceipt(fixture.testRepairs()[1])?.executionRevision, repairedHead);
+});
+
+for (const completion of ['reported', 'undecided-round resume'] as const) {
+  test(`paused approval handoff guard leaves the existing completion owner in scope (${completion}, TASK-2878)`, async () => {
+    const slug = 'policy-unrelated-paused-tests';
+    const { store, fake, repaired } = await repairedCandidateFixture(slug, 'PARKED');
+    if (completion === 'reported') {
+      await new RepairCheckpointService(store).completeTestsRepair(slug, 'failed-tests', repaired);
+    } else {
+      const { mission, version } = await store.load();
+      const review = mission.review!;
+      const round = review.rounds[0];
+      await store.save({ ...mission, review: { ...review, rounds: [{ ...round, decision: null, phase: 'reviewing' }] } }, version);
+      await fake.ports.policyActions!.reconcileTestsCheckpoints!();
+    }
+    const action = store.mission().checkpoints.at(-1)?.repair?.testsAction;
+    assert.equal(action?.repairedRevision, repaired);
+    assert.ok(action.completedAt);
+  });
+}

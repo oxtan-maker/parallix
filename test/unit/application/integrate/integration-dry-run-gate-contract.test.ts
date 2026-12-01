@@ -13,6 +13,9 @@ import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../
 import { missionVersion } from '../../../../src/application/domain-ports.js';
 import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { MissionCheckpointService } from '../../../../src/application/mission-checkpoint-service.js';
+import { RepairCheckpointService } from '../../../../src/application/repair-checkpoint-service.js';
+import { verifiedPolicyTestsReceipt } from '../../../../src/domain/repair-coverage.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
@@ -279,7 +282,7 @@ const passedRun = (gateRunId: string | null, revision = HEAD, ran = plan): GateR
 async function testsAction(options: { status?: Mission['status']; review?: Mission['review']; result?: IntegrationGateRunResult;
   previous?: GateRunRecord | null; claim?: boolean; holder?: string; stillSelected?: (_revision: string) => Promise<boolean>; rebase?: () => void;
   redUnreadable?: boolean; results?: IntegrationGateRunResult[]; validationWriteFails?: boolean; configured?: typeof gates;
-  preparedRevision?: string; approvedHead?: string; rebasedHead?: string } = {}) {
+  preparedRevision?: string; approvedHead?: string; rebasedHead?: string; store?: ReturnType<typeof inMemoryTransitionStore> } = {}) {
   const slug = 'px-tests-action';
   const calls: string[] = [];
   const mission = fixtureMission(slug, { repositoryId: repositoryId('test-repo'), status: options.status ?? 'review',
@@ -289,7 +292,7 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
   const received: { runner?: Parameters<IntegrateWorkflowPorts['gates']['runPhaseGates']>[1]; rebase?: unknown } = {};
   const unsuccessful: unknown[] = [];
   const services = integrationServices({
-    store: { load: async id => ({ kind: 'found', mission: { ...mission, id }, version: missionVersion(1) }) },
+    store: options.store ?? { load: async id => ({ kind: 'found', mission: { ...mission, id }, version: missionVersion(1) }) },
     operationalHistory: { recordIntegrationValidation: async input => {
         if (options.validationWriteFails) { throw new Error('operator database unavailable'); }
         unsuccessful.push(input);
@@ -319,6 +322,7 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
         // The single writer persists the outcomes the runner settled, with the run's input-identity currency.
         record = options.redUnreadable && status === 'failed' ? null : { gateRunId: `run-${++runs}`, revision: head, status,
           current: true, carried: null, gates: plan,
+          ...(options.store ? { startedAt: new Date(Date.now() + 1000).toISOString(), finishedAt: new Date(Date.now() + 1000).toISOString() } : {}),
           outcomes: (result.outcomes ?? []).map(outcome => ({ key: outcome.key, command: outcome.command, exitCode: outcome.exitCode ?? null,
             ...(outcome.stderr ? { diagnostics: outcome.stderr } : {}) })) };
         return result;
@@ -341,6 +345,45 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
     preparedRevision: options.preparedRevision }));
   return { run, calls, received, unsuccessful, executionContext, mission: () => mission, ports };
 }
+
+test('tests certify matching checkpoints independently and recover a recorded pass without another run (TASK-2880)', async () => {
+  const slug = 'px-tests-action';
+  const mission = fixtureMission(slug, { status: 'review', review: pendingReview(slug), reviewPreparationPending: true,
+    brief: { goal: 'Goal', why: 'Why', scope: 'Scope', outOfScope: [] }, successCriteria: ['criterion'] });
+  const store = inMemoryTransitionStore(mission);
+  const repairs = new RepairCheckpointService(store);
+  const failing = plan.map(gate => ({ ...gate, exitCode: 1 }));
+  const refs = await repairs.openTestsRepair(slug, '/fixture/mission', 'a'.repeat(40), {
+    kind: 'ready', runId: 'original-red', brief: 'two failures', failedGate: failing[0], failedGates: failing,
+  });
+  await assert.rejects(repairs.completeTestsRepair(slug, 'original-red', HEAD), /Record fix evidence/);
+  for (const { name } of refs) {
+    const result = await new MissionCheckpointService(store).record({ missionId: mission.id, operationId: `record-${name}`,
+      capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: mission.id, name,
+        goalCheck: [{ criterion: 'criterion', evidence: 'repaired assertion' }], nextActionText: 'return to verification' } });
+    assert.equal(result.status, 'completed', result.error?.message ?? 'record fix evidence');
+  }
+  await repairs.completeTestsRepair(slug, 'original-red', HEAD);
+  const bad = { ...passedGateOutcomes[1], exitCode: 7, stderr: 'still failing' };
+  const first = await testsAction({ store, result: receipt({ ok: false, error: 'still failing', failedGate: bad,
+    outcomes: [passedGateOutcomes[0], bad] }) });
+  const partial = await first.run();
+  assert.ok(partial.kind === 'completed' && partial.verdict === 'failed');
+  assert.equal(partial.evidence.gateRunId, 'run-2');
+  const firstProof = verifiedPolicyTestsReceipt(store.mission().checkpoints[1]);
+  assert.equal(firstProof?.execution.id, 'run-2');
+  assert.equal(store.mission().checkpoints[2].repair?.verified, false);
+
+  const startedAt = new Date(Date.now() + 2000).toISOString();
+  const restarted = await testsAction({ store, previous: { ...passedRun('recorded-green'), startedAt, finishedAt: startedAt } });
+  const green = await restarted.run();
+  assert.ok(green.kind === 'completed' && green.verdict === 'passed' && green.recorded);
+  assert.deepEqual(restarted.calls, ['rebase', 'release']);
+  assert.deepEqual(verifiedPolicyTestsReceipt(store.mission().checkpoints[1]), firstProof);
+  const secondProof = verifiedPolicyTestsReceipt(store.mission().checkpoints[2]);
+  assert.equal(secondProof?.execution.id, 'recorded-green');
+  assert.equal(secondProof?.verifiedOccurrence.checkpoint, refs[1].name);
+});
 
 test('review and integration name the stale approval before missing gate evidence (PX-0077)', async () => {
   const review = approvedReview('px-tests-action');

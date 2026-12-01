@@ -129,7 +129,10 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
           return { kind: 'unavailable' as const, reason: error instanceof Error ? error.message : 'Operator database is unavailable' };
         }
       },
-      clearHumanIntervention: async slug => { await (o.continueReviewClearsInterventionFn ?? continueReviewClearsIntervention)(slug, context.args, helperOptions); },
+      clearHumanIntervention: async (slug, recoveryConfirmed) => {
+        await (o.continueReviewClearsInterventionFn ?? continueReviewClearsIntervention)(slug, context.args,
+          { ...helperOptions, recoverAfterApproval: recoveryConfirmed });
+      },
       invalidateResolvedBlocker: async slug => { if (o.missionStore) { await continueReviewInvalidatesBlocker(slug, context.args, helperOptions); } },
       mechanisms: request => {
         if (!o.reviewLoopMechanisms) { throw new Error('review loop mechanisms are not bound by the composition root'); }

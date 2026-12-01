@@ -22,6 +22,8 @@ import { abortWith } from './support.js';
 import type { IntegrateOptions } from '../integrate-workflow.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
 import { staleApprovalRecovery } from '../approval-coverage.js';
+import type { ReviewStartFailure } from '../ports/verification-policy.js';
+import { reconcileTestRepairCheckpoints } from './test-repair-checkpoints.js';
 
 export interface TestsActionRequest {
   readonly slug: string;
@@ -38,7 +40,7 @@ export interface TestsActionRequest {
 
 /** The gate-run writer's identity for the verdict: which run, on which revision, with which per-hook results. */
 export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'>;
-type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, 'status'>;
+type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, 'status' | 'startedAt' | 'finishedAt'>;
 
 export type TestsActionHandoffReason =
   | 'concurrent-entry' | 'mission-unavailable' | 'mission-checkout-unavailable' | 'rebase-dead-end'
@@ -135,7 +137,7 @@ export function retainedFailureBrief(run: TestsActionEvidence, requireDiagnostic
     || (outcome.result === undefined && outcome.exitCode !== null && outcome.exitCode !== 0));
   const failedGate = failures[0];
   if (!run.gateRunId || !failedGate || requireDiagnostics && failures.some(gate => !gate.diagnostics?.trim())) { return null; }
-  return { kind: 'ready', failedGate, brief: [
+  return { kind: 'ready', runId: run.gateRunId, failedGate, failedGates: failures, brief: [
     `Integration tests run ${run.gateRunId} failed on ${run.revision}.`,
     ...failures.map(gate => [`${gate.key}: ${gate.command} (${gate.signal ?? `exit ${gate.exitCode}`})`, gate.diagnostics].filter(Boolean).join('\n')),
   ].join('\n\n') };
@@ -278,10 +280,9 @@ async function rebaseAndRecheckTestsAction(ports: IntegrateWorkflowPorts, depend
 
 export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies) {
   async function execute(request: TestsActionRequest): Promise<TestsActionOutcome> {
-    const { slug } = request;
     const prepared = await prepareTestsAction(ports, dependencies, request);
     if ('outcome' in prepared) { return prepared.outcome; }
-    const { services, resolved, checkout } = prepared;
+    const { resolved, checkout } = prepared;
     if (!request.preparedRevision) {
       const blocked = await rebaseAndRecheckTestsAction(ports, dependencies, request, prepared);
       if (blocked) { return blocked; }
@@ -294,15 +295,29 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
       return handoff('interrupted', `Prepared concurrent revision ${request.preparedRevision} changed to ${tested ?? 'unreadable'} before its gates started.`);
     }
     if (await choiceChanged(request, tested)) { return { kind: 'not-selected' }; }
+    return await runSelectedPlan(request, prepared, tested);
+  }
+
+  async function runSelectedPlan(request: TestsActionRequest, prepared: PreparedTestsAction, tested: string | null): Promise<TestsActionOutcome> {
+    const { slug } = request;
+    const { services, resolved: { context }, checkout } = prepared;
+    const candidate = { checkout, revision: tested, target: context.baseBranch };
     const previous = readGateRun(ports, checkout);
     if (completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'))) {
-      return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true };
+      const needsFreshRun = await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, previous);
+      if (!needsFreshRun) { return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true }; }
     }
     try {
       const verdict = await dependencies.runRequiredLocalGates({ slug, context, missionServices: services,
         realAgent: request.realAgent ?? null, realAgentModel: request.realAgentModel ?? null,
         configuration: request.configuration });
-      return settle(slug, verdict, readGateResult(ports, checkout), tested, previous);
+      const record = readGateResult(ports, checkout);
+      const outcome = settle(slug, verdict, record, tested, previous);
+      if (outcome.kind === 'completed' && record?.startedAt) {
+        const current = ports.gates.captureFinalIntegrationTree(checkout);
+        if (current.ok && current.commit === tested) { await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, record); }
+      }
+      return outcome;
     } catch (error) {
       if (!stoppedByGateStep(ports, error)) { throw error; }
       return handoff('gate-evidence-refused', messageOf(error));
@@ -322,6 +337,7 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
 }
 
 export type PolicyTestsActionOptions = Pick<IntegrateOptions, 'configuration' | 'verificationActionPolicy' | 'operatorInvocation'> & {
+  readonly selectionFailure?: ReviewStartFailure;
   readonly stillSelected?: TestsActionRequest['stillSelected'];
   readonly preparedRevision?: TestsActionRequest['preparedRevision'];
   /** An enclosing `px integrate` already holds the mission's integration claim for this nested review. */

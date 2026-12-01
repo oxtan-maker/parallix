@@ -4,7 +4,7 @@ import { rebaseHookRecoveryEligible, replacementImplementer, preContinueAction, 
 import * as fmt from './presentation/cli-format.js';
 import { classifyHookFailure } from './hook-failure-workflow.js';
 import { rebound } from './rebound-kernel.js';
-import { combineOutput, continueSucceeded, hasConflictMarkers, type RebaseContext } from './rebase-context.js';
+import { combineOutput, continueSucceeded, hasConflictMarkers, recordRebaseLaunch, runRebaseGit, type RebaseContext } from './rebase-context.js';
 import type { GitCommandResult, MissionConflictClassification } from './ports/rebase-workflow.js';
 import type { RebaseWorkflowPort } from './ports/rebase-workflow.js';
 import { failureReason } from '../domain/failure-reason.js';
@@ -111,10 +111,10 @@ export function startRebaseRound(ctx: RebaseContext, resumeInPlace: boolean,
   const target = ctx.rebaseTargetRevision;
   const boundary = target ? exactTreeReplayBoundary(ctx, target) : null;
   if (boundary && target) {
-    return ctx.gitFn(['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no',
+    return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no',
       'rebase', '--onto', target, boundary]);
   }
-  return ctx.gitFn(['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', ctx.baseBranch]);
+  return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', ctx.baseBranch]);
 }
 
 export function rebaseBaseFreshness(ctx: RebaseContext):
@@ -181,6 +181,7 @@ async function reboundHookFailure(
       worktree: executionRoot,
       implementer,
       startAgent: port.startAgent,
+      onLaunchSettled: settlement => recordRebaseLaunch(ctx, settlement),
       readHead: () => {
         const result = gitFn(['-C', executionRoot, 'rev-parse', 'HEAD']);
         return result.status === 0 ? result.stdout.trim() : null;
@@ -253,7 +254,7 @@ export async function handleNonConflictRebaseFailure(ctx: RebaseContext, rebaseR
 }
 
 function continueRebaseCommand(ctx: RebaseContext, opts: { stdio?: string } = {}): GitCommandResult {
-  return ctx.gitFn(['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', '--continue'], opts);
+  return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', '--continue'], opts);
 }
 
 /** Bookkeeping for the bounded `rebase --continue` budget. */

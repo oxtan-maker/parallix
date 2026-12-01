@@ -17,15 +17,18 @@ import { configureMissionWriteAuthorization } from '../../src/application/ports/
 import type { ReviewStartDecision } from '../../src/application/ports/verification-policy.js';
 import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
 import { run } from '../../src/composition/create-cli.js';
+import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
-import { ALL_ACTIONS, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { verifiedPolicyTestsReceipt } from '../../src/domain/repair-coverage.js';
+import { agentRepairPolicyArtifact, ALL_ACTIONS, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 
-const equivalent = process.argv.includes('--equivalent');
+const keyedResume = process.argv.includes('--keyed-retained');
+const equivalent = keyedResume || process.argv.includes('--equivalent');
 const failingCheck = process.argv.includes('--failing-check');
 // The retained review resume scenario runs in its own disposable home before the approved-continuation scenario.
-const resumeScenario = equivalent && process.argv.includes('--resume-scenario');
+const resumeScenario = keyedResume || equivalent && process.argv.includes('--resume-scenario');
 const retainedPolicyRepair = process.argv.includes('--retained-policy-tests-repair');
 const undecidedTestsRepair = process.argv.includes('--undecided-policy-tests-repair');
 const undecidedReview = undecidedTestsRepair || resumeScenario;
@@ -37,11 +40,16 @@ const policyTestsRepair = retainedPolicyRepair || undecidedTestsRepair;
 const reviewFamilies = parallelReviewers ? ['custom', 'claude'] : ['custom'];
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-changed-repair-manual-'));
 const exactCommand = `test -f ${temporary}/allow-check`;
+const retainedGateTrace = path.join(temporary, 'retained-gate-trace');
+const retainedGates = ['check-one', 'check-two', 'check-three'].map((key, index) => ({ key, order: index + 1,
+  command: `bash ./retained-gate.sh ${key} "$BASHOPTS"` }));
 // The policy rehearsal's integration gate stays red until the launched repair actor writes this marker.
 const caseOutput = 'FAIL invoice preview totals: expected 12, received 10';
 const gateCountPath = path.join(temporary, 'gate-runs');
 const gateCommand = `echo gate >> '${gateCountPath}'; test -f '${temporary}/gate-green' || { echo '${caseOutput}' >&2; exit 7; }`;
 const gateKey = 'integration-ci';
+const testRepairGates = [{ key: gateKey, command: gateCommand, order: 1 },
+  { key: 'workflow', command: `${gateCommand}; : workflow`, order: 2 }];
 /** A SYNTHETIC beta_1 > 0 artifact whose value vectors make `tests` the best permitted action on the prior state. */
 const testsFirstArtifact = () => {
   const artifact = syntheticPolicyArtifactV2(Array.from({ length: 8 }, (_unused, mask) => v2State(mask)), [...ALL_ACTIONS], 0.25);
@@ -75,7 +83,7 @@ try {
   fs.mkdirSync(path.join(repo, 'backlog', 'tasks'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'workflow.config.json'), JSON.stringify({ product: { name: 'manual-repair', targetUser: 'probe' },
     ...(policyTestsRepair ? { reviewActionLimit: 7 } : {}),
-    ...(policyTestsRepair ? { verificationPolicy: { artifact: 'policy.json' } }
+    ...(policyTestsRepair || keyedResume ? { verificationPolicy: { artifact: 'policy.json' } }
       : reviewStartPolicy ? { verificationPolicy: { artifact: 'missing-policy.json' } } : {}), adapters: {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
     agents: { models: { custom: 'stub/custom', claude: 'stub/claude' } },
@@ -83,7 +91,7 @@ try {
     verification: { command: ':', defaultArea: 'all' },
     gates: { preIntegration: aggregateMode
       ? aggregateCommands.map((command, index) => ({ key: index ? 'integration-ci' : 'static-analysis', command, order: index + 1 }))
-      : policyTestsRepair ? [{ key: gateKey, command: gateCommand, order: 1 }]
+      : keyedResume ? retainedGates : policyTestsRepair ? testRepairGates
         : [{ key: 'unit', command: equivalent ? exactCommand : ':', order: 1 }] }, review: { provider: 'none', tmpDir: path.join(temporary, 'review') },
   } }));
   fs.writeFileSync(path.join(repo, 'config', 'agents.json'), JSON.stringify({ steps: {
@@ -94,6 +102,14 @@ try {
   fs.writeFileSync(path.join(repo, 'README.md'), '# Disposable repair exercise\n');
   if (policyTestsRepair) { fs.writeFileSync(path.join(repo, '.gitignore'), '.workflow/\n'); }
   if (policyTestsRepair) { fs.writeFileSync(path.join(repo, 'policy.json'), `${JSON.stringify(testsFirstArtifact(), null, 2)}\n`); }
+  if (keyedResume) {
+    fs.writeFileSync(path.join(repo, 'policy.json'), JSON.stringify(agentRepairPolicyArtifact()));
+    fs.writeFileSync(path.join(repo, 'retained-gate.sh'), `phase=declared
+case ":$2:" in *:login_shell:*) phase=retained ;; esac
+printf '%s %s\n' "$phase" "$1" >> '${retainedGateTrace}'
+${exactCommand}
+`);
+  }
   fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Manual repair.md`), `---\nid: ${slug}\ntitle: Manual repair\nstatus: review\nassignee: [codex]\nlabels: [ai_sdlc]\n---\n\nRead the recorded Mission.\n`);
   git(repo, 'init', '-b', 'main');
   git(repo, 'config', 'user.email', 'probe@example.invalid');
@@ -133,7 +149,7 @@ try {
     predictedNelBucket: 'Small',
     brief: { goal: 'Review repaired behavior', why: 'Avoid historical approval replay', scope: 'deliverable.txt', outOfScope: ['Landing'] },
     successCriteria: ['The deliverable is repaired'], completedSuccessCriteria: [0], declaredGates: aggregateMode ? aggregateCommands
-      : resumeScenario ? [exactCommand] : [':'],
+      : keyedResume ? [retainedGates[0].command] : resumeScenario ? [exactCommand] : [':'],
     checkpoints: [{ missionId: missionId(slug), name: 'CP-1', goalCheck: [{ criterion: 'The deliverable is repaired', evidence: 'deliverable.txt:1', recordedRound: 1 }], nextActionText: 'Independent review',
       recording: { recordedAt: '2026-10-02T09:00:00Z', recordedRound: 1, missionRevision: 2 },
       ...(undecidedReview || retainedPolicyRepair ? {} : {
@@ -221,6 +237,109 @@ try {
       seededInterruption: true, fallbackImplementer: result.mission.assignee, configuredCommands: aggregateCommands,
       verifiedMissionRevision: repairs[0].exactSuccessCoverage?.verifiedMissionRevision, reviewerLaunches,
       finalLane: result.mission.status, landed: false, boundaries: 'disposable Git/SQLite/operator home; stubbed reviewer/provider' }));
+  } else if (keyedResume) {
+    const { captureRecoveryEvidence, captureRecoveryEvidenceRetry } = await import('../../src/application/recovery-evidence.js');
+    const { RepairCheckpointService } = await import('../../src/application/repair-checkpoint-service.js');
+    const { MissionCheckpointService } = await import('../../src/application/mission-checkpoint-service.js');
+    const { runCheckpointVerification } = await import('../../src/application/rebound-checkpoints.js');
+    const { retainedRepairPort } = await import('../../src/adapters/review/retained-repair.js');
+    const { effectiveRepairObligations, repairOccurrence, verifiedRepairReceipt } = await import('../../src/domain/repair-coverage.js');
+    const repair = new RepairCheckpointService(services.store);
+    const evidence = new MissionCheckpointService(services.store);
+    const incidentId = 'manual-keyed-incident';
+    const load = async () => {
+      const loaded = await services.store.load(missionId(slug));
+      assert.equal(loaded.kind, 'found');
+      return loaded.mission;
+    };
+    const open = async (gate: (typeof retainedGates)[number], keyless = false) => {
+      const failure = spawnSync('bash', ['-lc', gate.command], { cwd: worktree, encoding: 'utf8', timeout: 2000 });
+      assert.equal(failure.status, 1);
+      const input = { missionId: slug, command: gate.command, cwd: worktree, capturedRevision: repairedRevision,
+        exitCode: failure.status, signal: failure.signal, stdout: failure.stdout, stderr: failure.stderr, diagnostic: `${gate.key} failed` };
+      let capture = captureRecoveryEvidence(input);
+      assert.ok(capture.ok && capture.ref);
+      if (gate.key === 'check-two') { capture = captureRecoveryEvidenceRetry({ ...input, incidentId: capture.ref.incidentId }); }
+      assert.ok(capture.ok && capture.ref);
+      const opened = await repair.open({ slug, incidentId, gateKey: keyless ? undefined : gate.key, command: gate.command,
+        attempt: 1, worktree, failureRevision: capture.ref.capturedRevision, failureEvidenceId: `${capture.ref.incidentId}:${capture.ref.attempt}` });
+      assert.ok(opened);
+      const recorded = await evidence.record({ missionId: missionId(slug), operationId: 'manual-keyed-record',
+        capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: missionId(slug), name: opened.name,
+          goalCheck: [{ criterion: 'The deliverable is repaired', evidence: 'deliverable.txt:1' }], nextActionText: 'Certify repair' } });
+      assert.equal(recorded.status, 'completed', JSON.stringify(recorded));
+      return opened;
+    };
+    for (const gate of retainedGates) { await open(gate); }
+    const legacy = await open(retainedGates[0], true);
+    fs.writeFileSync(path.join(temporary, 'allow-check'), 'authorized verifiers can pass');
+    const retained = retainedRepairPort(slug, worktree, services.store);
+    const seed = await runCheckpointVerification({ slug, worktree, implementer: 'codex', readHead: () => repairedRevision,
+      startAgent: async () => assert.fail('seed proof only'), verify: () => retained.verify(retainedGates[0].command, worktree) },
+    { fixPrompt: '', repairPort: repair, repairCheckpoint: legacy }, 1);
+    assert.equal(seed.verified.ok, true);
+    await seed.certify();
+    const before = await load();
+    const originalReceipt = before.checkpoints.find(cp => cp.name === legacy.name)!;
+    assert.deepEqual(verifiedRepairReceipt(originalReceipt)?.coveredOccurrences.map(item => item.checkpoint), ['CP-2']);
+    const lockedConfiguration = fs.readFileSync(path.join(worktree, 'workflow.config.json'), 'utf8');
+    fs.writeFileSync(retainedGateTrace, '');
+
+    const launches: string[] = [];
+    setCommandPathProbe(() => '/disposable-review-actor');
+    setLauncherHealthProbe(() => ({ ok: true }));
+    setWorkflowLaunchPort(input => ({
+      invocation: { command: 'disposable-review-actor', args: [], options: { cwd: input.worktree } },
+      resultPromise: (async () => {
+        const reviewer = /Mode: review\./.test(input.prompt);
+        launches.push(reviewer ? 'reviewer' : 'implementer');
+        assert.ok(reviewer, 'valid retained evidence goes straight to the exact verifier');
+        assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
+        return { status: 0, stdout: '', stderr: '' };
+      })(),
+    }));
+    const cliMessages: string[] = [];
+    const logger = setLogger({
+      log(message) { cliMessages.push(String(message)); console.log(message); },
+      error(message) { cliMessages.push(String(message)); console.error(message); },
+    });
+    let code: number;
+    try {
+      console.log(`COMMAND: px review ${slug} --reviewer custom`);
+      code = await run(['review', slug, '--reviewer', 'custom'], { baseCwd: worktree });
+    } finally { setLogger(logger); }
+    const after = await load();
+    assert.ok(cliMessages.some(message => message.includes('Implementation is ready for independent review.')));
+    assert.equal(after.reviewPreparationPending, undefined);
+    const policyStop = cliMessages.find(message => message.includes('POMDP could not select verification'));
+    if (code === 0) {
+      assert.deepEqual(launches, ['reviewer']);
+      assert.equal(currentReviewRound(after.review!).decision?.kind, 'approved');
+    } else {
+      assert.equal(code, 1);
+      assert.ok(policyStop, 'the only expected nonzero exit is the downstream verification-policy decision');
+      assert.deepEqual(launches, []);
+    }
+    const trace = fs.readFileSync(retainedGateTrace, 'utf8').trim().split('\n');
+    assert.deepEqual(trace, ['retained check-three', 'retained check-two', 'declared check-one']);
+    assert.equal(fs.readFileSync(path.join(worktree, 'workflow.config.json'), 'utf8'), lockedConfiguration);
+    assert.deepEqual(after.declaredGates, before.declaredGates);
+    assert.deepEqual(after.checkpoints.find(cp => cp.name === legacy.name), originalReceipt);
+    assert.deepEqual(after.checkpoints.find(cp => cp.name === 'CP-2'), before.checkpoints.find(cp => cp.name === 'CP-2'));
+    assert.deepEqual(effectiveRepairObligations(after.checkpoints, after.declaredGates, after.successCriteria, worktree), []);
+    const receipts = ['CP-4', 'CP-3', legacy.name].map(name => {
+      const checkpoint = after.checkpoints.find(cp => cp.name === name)!;
+      const receipt = verifiedRepairReceipt(checkpoint);
+      assert.ok(receipt);
+      assert.deepEqual(receipt.verifiedOccurrence, repairOccurrence(before.checkpoints.find(cp => cp.name === name)!));
+      assert.equal(checkpoint.repair?.attemptsUsed, 0);
+      return { checkpoint: name, gateKey: checkpoint.repair?.gateKey ?? null, occurrence: receipt.verifiedOccurrence,
+        covered: receipt.coveredOccurrences.map(item => item.checkpoint), executionRevision: receipt.executionRevision,
+        verifiedMissionRevision: receipt.verifiedMissionRevision, attemptsUsed: checkpoint.repair?.attemptsUsed };
+    });
+    console.log(JSON.stringify({ observation: 'keyed retained review resume', code, trace, receipts, reviewPrepared: true,
+      declaredGates: after.declaredGates, configuredGates: retainedGates, launches, implementerLaunches: 0,
+      nextReviewAction: currentReviewRound(after.review!).decision?.kind ?? policyStop }));
   } else if (resumeScenario) {
     // Retained review resume: the identical failure occurrence already carries recorded evidence, so the exact
     // check runs before any implementer launch and only its pass certifies the existing checkpoint.
@@ -341,7 +460,7 @@ try {
         } else {
           implementers += 1;
           gatesAtRepair = countGates();
-          assert.equal(gatesAtRepair, 1, 'repair launch reuses the previous gate run');
+          assert.equal(gatesAtRepair, 2, 'repair launch reuses the previous gate run');
           assert.equal(git(worktree, 'rev-parse', 'HEAD'), approvedRevision);
           assert.ok(input.prompt.includes(caseOutput), 'the existing act-on-review prompt includes failed case output');
           const retained = readIntegrationGateRun(worktree);
@@ -352,6 +471,16 @@ try {
           fs.writeFileSync(path.join(worktree, 'deliverable.txt'), 'repaired behavior\n');
           git(worktree, 'add', 'deliverable.txt');
           git(worktree, 'commit', '-qm', 'repair invoice preview totals');
+          const loaded = await services.store.load(missionId(slug));
+          assert.equal(loaded.kind, 'found');
+          const checkpoints = loaded.mission.checkpoints.filter(cp => cp.repair?.testsAction);
+          assert.deepEqual(checkpoints.map(cp => cp.repair?.gateKey), testRepairGates.map(gate => gate.key));
+          for (const { name } of checkpoints) {
+            assert.ok(input.prompt.includes(name));
+            assert.equal(await run(['checkpoint', 'record', '--slug', slug, '--name', name,
+              '--criterion', 'The deliverable is repaired', '--evidence', 'deliverable.txt:1', '--next', 'Return to verification'],
+            { baseCwd: input.worktree }), 0);
+          }
           assert.equal(await run(['resolve', '--slug', slug, '--actor', 'codex', '--finding', 'TESTS',
             '--fixed', 'Corrected invoice preview totals.'], { baseCwd: input.worktree }), 0);
         }
@@ -369,7 +498,7 @@ try {
         missionServicesFn: async () => services,
       });
       assert.ok(previous.kind === 'completed' && previous.verdict === 'failed', JSON.stringify(previous));
-      assert.deepEqual([countGates(), implementers, reviewers], [1, 0, 0]);
+      assert.deepEqual([countGates(), implementers, reviewers], [2, 0, 0]);
     }
     console.log(`COMMAND: px ${command.join(' ')}`);
     assert.equal(await run(command, { baseCwd: worktree, operatorInvocation: retainedPolicyRepair }), 0);
@@ -381,10 +510,15 @@ try {
     const rerun = readIntegrationGateRun(worktree);
     assert.ok(rerun?.status === 'passed' && rerun.gateRunId === next.gateRunId);
     assert.equal(git(worktree, 'show', `${rerun.revision}:deliverable.txt`), 'repaired behavior');
-    assert.equal(countGates(), 2);
+    assert.equal(countGates(), 4);
+    const settled = await services.store.load(missionId(slug));
+    assert.equal(settled.kind, 'found');
+    const certificates = settled.mission.checkpoints.filter(cp => cp.repair?.testsAction).map(cp => verifiedPolicyTestsReceipt(cp)?.execution);
+    assert.deepEqual(certificates.map(proof => proof?.id), [rerun.gateRunId, rerun.gateRunId]);
+    assert.deepEqual(certificates.map(proof => proof?.producer === 'policy-tests-gate-run' && proof.gateKey), testRepairGates.map(gate => gate.key));
     assert.equal(git(repo, 'rev-parse', 'HEAD'), baseline);
-    console.log(JSON.stringify({ observation: retainedPolicyRepair ? 'resumed policy tests repair' : 'undecided policy tests repair', priorGates: 1, gatesAtRepair, totalGates: countGates(),
-      implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction }));
+    console.log(JSON.stringify({ observation: retainedPolicyRepair ? 'resumed policy tests repair' : 'undecided policy tests repair', priorGates: 2, gatesAtRepair, totalGates: countGates(),
+      implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction, certificates }));
 
   } else {
   console.log(JSON.stringify({ observation: 'seeded repaired Mission', lane, approvedRevision, repairedRevision }));

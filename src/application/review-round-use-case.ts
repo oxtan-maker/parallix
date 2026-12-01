@@ -53,11 +53,12 @@ export class ReviewRoundUseCase {
       return 'stopped';
     }
     await resume.acknowledge(request.slug);
+    const recoveryConfirmed = assessment.outcome === 'permitted';
     if (persisted) {
-      await this._entry.clearHumanIntervention(request.slug);
+      await this._entry.clearHumanIntervention(request.slug, recoveryConfirmed);
       await this._entry.invalidateResolvedBlocker(request.slug);
     }
-    return assessment.outcome === 'permitted' ? 'recovery' : 'ready';
+    return recoveryConfirmed ? 'recovery' : 'ready';
   }
 }
 

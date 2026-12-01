@@ -6,6 +6,7 @@ audit:
     # TASK-2863 owns removal/review; pnpm does not automatically expire ignores.
     - GHSA-fc5q-39xc-vjpf
 overrides:
+  cross-spawn@>=7.0.0 <7.1.0: ^7.1.0
   fast-uri@>=3.0.0 <3.1.9: ^3.1.9
   fast-uri@>=4.0.0 <4.2.3: ^4.2.3
   fastify@>=5.12.2 <5.12.6: ^5.12.6

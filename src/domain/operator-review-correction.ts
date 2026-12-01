@@ -15,7 +15,7 @@ export function applyOperatorCorrection(review: Review, input: {
   if (status === 'awaiting-review') {
     return applyReviewerCommand(review, { type: 'request-changes', ...input, revision: current.subject.revision });
   }
-  if (status !== 'awaiting-implementation' || review.intervention || current.decision?.kind !== 'changes-requested') {
+  if (status !== 'awaiting-implementation' || current.decision?.kind !== 'changes-requested') {
     throw new Error(`Operator correction cannot be recorded while review is ${status}; open the next review round first`);
   }
   const decision = current.decision;

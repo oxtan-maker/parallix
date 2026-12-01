@@ -171,6 +171,34 @@ test('mission card counts approvals against the post-rebase governed revision (P
   });
 });
 
+test('mission card exposes Jev contribution and only the remaining general reviewer (PX-0078.01)', () => {
+  const revision = changeRevision('joint-review-head');
+  const review = reviewConversation();
+  const round = currentReviewRound(review);
+  const joint: Review = { ...review, rounds: [{ ...round, reviewerPolicy: {
+    revision, mode: 'two-independent', requiredApprovals: 2,
+    selected: [reviewer, agentFamily('vibe')], independentAvailable: 2, unavailable: [], fallbackReason: null,
+    classifierApproval: { decidedAt: '2026-11-24T10:00:00.000Z', replacedReviewer: agentFamily('vibe'), source: {
+      kind: 'classifier', identity: 'jev', decisionId: 'joint-clear', provider: 'local', model: 'jev', packetHash: 'a'.repeat(64),
+      priorRevision: 'b'.repeat(40), candidateRevision: revision, findingIds: ['finding-1'],
+      policyVersion: 'jev-three-question-51-80-89-omissions-v2', label: 'addresses', score: 0.9,
+    } },
+  } }] };
+  const card = projectMissionCard(fixtureMission('task-joint-review-progress', { status: 'review', review: joint }), {
+    latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+  });
+
+  assert.equal(card.awaitingApprovals, 1);
+  assert.equal(card.reviewProgress?.classifierContribution?.source.decisionId, 'joint-clear');
+  assert.deepEqual(card.reviewProgress?.reviewers.map(entry => entry.reviewer), ['configured-reviewer']);
+  assert.equal(card.reviewProgress?.nextAction, 'Run px review task-joint-review-progress to resume 1 outstanding reviewer.');
+  const stale: Review = { ...joint, rounds: [{ ...currentReviewRound(joint), reviewerPolicy: { ...currentReviewRound(joint).reviewerPolicy!, revision: changeRevision('new-head') } }] };
+  const staleCard = projectMissionCard(fixtureMission('task-stale-jev-progress', { status: 'review', review: stale }), {
+    latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
+  assert.equal(staleCard.reviewProgress?.classifierContribution, undefined);
+  assert.deepEqual(staleCard.reviewProgress?.reviewers.map(entry => entry.reviewer), ['configured-reviewer', 'vibe']);
+});
+
 test('mission card projects degraded reviewer availability, failed runs, blockers and the operator action (PX-0046.06)', () => {
   const revision = changeRevision('repair-head');
   const review = reviewConversation();

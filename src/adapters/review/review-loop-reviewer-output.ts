@@ -70,7 +70,8 @@ export const reviewerOutputRenderers = {
     return;
   }),
   'reviewer-classification': reviewEventRenderer('reviewer-classification', (event, output) => {
-    output.log(fmt.status('INFO', classifierFallbackMessage(event.reason)));
+    const failures = event.failedMembers?.map(({ question, failure }) => `${question}: ${failure}`).join(', ');
+    output.log(fmt.status('INFO', classifierFallbackMessage(event.reason, failures)));
     return;
   }),
   'decision-key-missing': reviewEventRenderer('decision-key-missing', (_event, output) => {

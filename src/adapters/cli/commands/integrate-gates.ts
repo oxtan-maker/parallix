@@ -175,12 +175,12 @@ export function captureFinalIntegrationTree(rootDir: string, opts: {gitRunner?: 
 }
 
 function readFinalRevision(resolvedRoot: string, runner: IntegrationGitRunner): FinalIntegrationTree {
-  const commit = runner(['-C', resolvedRoot, 'rev-parse', 'HEAD']);
-  const tree = runner(['-C', resolvedRoot, 'rev-parse', 'HEAD^{tree}']);
-  if (commit.status !== 0 || tree.status !== 0) {
+  const result = runner(['-C', resolvedRoot, 'show', '-s', '--no-show-signature', '--no-notes', '--format=%H%n%T', 'HEAD']);
+  const [commit, tree, unexpected] = String(result.stdout || '').trim().split(/\r?\n/);
+  if (result.status !== 0 || !commit || !tree || unexpected !== undefined) {
     return { ok: false, error: `could not resolve final commit/tree for selected execution root: ${resolvedRoot}` };
   }
-  return { ok: true, rootDir: resolvedRoot, commit: String(commit.stdout || '').trim(), tree: String(tree.stdout || '').trim() };
+  return { ok: true, rootDir: resolvedRoot, commit, tree };
 }
 
 /**

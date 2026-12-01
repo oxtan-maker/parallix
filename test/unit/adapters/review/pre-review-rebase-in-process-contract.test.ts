@@ -137,6 +137,21 @@ describe("02 pre-review rebase in-process", () => {
     };
   }
 
+  test('pre-review rebase refuses to push a drifted repair candidate (TASK-2878)', async () => {
+    let candidate = 'repaired';
+    let pushes = 0;
+    const port = stubPort({
+      readToken: () => { candidate = 'unrelated'; return 'token'; },
+      createPr: () => { pushes += 1; return { ok: true }; },
+    });
+    const result = await rebaseBeforeReviewRound(SLUG, preReviewOptions(port, {
+      checkHandoffCandidate: () => candidate === 'repaired' ? null : 'checkout moved during rebase',
+    }));
+    assert.equal(result.ok, false);
+    assert.equal(pushes, 0);
+    assert.match(result.failure?.kind === 'other' ? result.failure.output : '', /checkout moved during rebase/);
+  });
+
   test('pre-review rebase module spawns no CLI subprocess', () => {
     const source = fs.readFileSync(REBASE_MODULE, 'utf8');
     assert.equal(/spawnSync/.test(source), false, 'rebase.ts must not use spawnSync');

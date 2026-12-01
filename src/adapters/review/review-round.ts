@@ -33,6 +33,7 @@ import {
   applyImplementerCommand,
   applyReviewerCommand,
   changeRevision,
+  currentReviewIntervention,
   currentReviewRound,
   reviewStatus,
   type FindingResolution,
@@ -98,7 +99,7 @@ export async function recordRequestedChanges(
     }
     const late = await recordLateRequestedChanges(slug, input, mission, loaded.version, store, ports);
     if (late) { return late; }
-    if (!mission.review.intervention && currentReviewRound(mission.review).decision?.kind === 'changes-requested') {
+    if (!currentReviewIntervention(mission.review) && currentReviewRound(mission.review).decision?.kind === 'changes-requested') {
       const review = appendReviewPublicationEvents(mission.review, input.publicationEvents);
       const version = review === mission.review ? loaded.version : await store.save({ ...mission, review }, loaded.version);
       return await settleRequestedChanges(slug, { ...mission, review }, version, ports);
@@ -148,7 +149,7 @@ async function publishRequestedChanges(slug: string, input: RequestedChangesInpu
   return await settleRequestedChanges(slug, { ...mission, review }, savedVersion, ports);
 }
 function requestedChangesRejection(slug: string, review: Review, findings: readonly ReviewFinding[]): ReviewRoundResult | null {
-  if (review.intervention && reviewStatus(review) !== 'approved') {
+  if (currentReviewIntervention(review)) {
     const workflowBlock = verdictBlockForReview(slug, review)!;
     return { outcome: 'failed', diagnostic: workflowBlock.diagnostic, workflowBlock };
   }

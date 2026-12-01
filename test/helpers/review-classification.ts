@@ -41,6 +41,7 @@ export function scenario(mode: ReviewClassificationPorts['mode'] = 'enabled') {
   context.state.round = 2;
   const ports = { ...context.ports, classification: classifier };
   const classified = { ...context, ports };
-  return { context: classified, classifier, store, attempts, published, summaries, logs: fake.logs, round: new ReviewRound(2, classified) };
+  return { context: classified, classifier, store, attempts, published, summaries, logs: fake.logs,
+    launches: fake.launches, round: new ReviewRound(2, classified) };
 }
 

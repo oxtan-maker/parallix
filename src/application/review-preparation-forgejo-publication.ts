@@ -5,7 +5,7 @@ import { preparationFailure, preparationGateFailure } from './review-preparation
  */
 
 import * as fmt from './presentation/cli-format.js';
-import type { CommandResult, ReviewPreparationLog, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
+import type { CommandResult, ReviewPreparationLog, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
 import type { LiveMissionExecutionContext } from './ports/mission-execution-context.js';
 
 export type ReviewPreparationFallbackWriter = (_slug: string, _summary: string, _options: { executionContext: LiveMissionExecutionContext; log: ReviewPreparationLog }) => boolean;
@@ -35,35 +35,27 @@ interface BacklogPushContext {
 export class ReviewPreparationForgejoPublisher {
   async publishReviewPreparationPr(slug: string, context: ReviewPreparationPublicationContext): Promise<ReviewPreparationPublication | ReviewPreparationResult> {
     const ports = this.ports;
-    const { forgejoEnabled, rootDir, forgejoUser, branch, forceWithLease, area, log, error, internalLog, executionContext } = context;
-    let token: string | null = null;
-    let fallbackUser: string | null = null;
-    /** The pull request this review preparation hands to the reviewer, when there is one. */
-    let submittedPr: { id: string; url: string | null } | null = null;
-    if (forgejoEnabled) {
-      internalLog(`Updating/Creating Forgejo PR as user ${fmt.agent(forgejoUser)}...`);
-      const credentials = await this.resolveReviewPreparationForgejoToken(slug, forgejoUser, { rootDir, log, error, internalLog, executionContext });
-      if (!('token' in credentials)) { return credentials; }
-      token = credentials.token;
-      fallbackUser = credentials.fallbackUser;
+    const { forgejoEnabled, rootDir, forgejoUser, branch, forceWithLease, area, log, error, internalLog, executionContext, checkHandoffCandidate } = context;
+    if (!forgejoEnabled) { return { token: null, fallbackUser: null, submittedPr: null }; }
+    const drift = checkHandoffCandidate?.();
+    if (drift) { return preparationFailure(drift, 'state-machine', 'lifecycle'); }
+    internalLog(`Updating/Creating Forgejo PR as user ${fmt.agent(forgejoUser)}...`);
+    const credentials = await this.resolveReviewPreparationForgejoToken(slug, forgejoUser, { rootDir, log, error, internalLog, executionContext });
+    if (!('token' in credentials)) { return credentials; }
+    const { token, fallbackUser } = credentials;
 
-      const prResult = ports.forgejo.createPr(branch || '', String(fallbackUser || forgejoUser || 'default'), String(token || ''), {
-        rootDir,
-        log: internalLog,
-        forceWithLease,
-        verificationArea: area,
-      });
-      if (!prResult.ok) {
-        const msg = `Forgejo PR creation/update failed: ${prResult.error}`;
-        error(msg);
-        return prResult.gateFailure ? preparationGateFailure(msg, prResult.gateFailure)
-          : { ...preparationFailure(msg, 'infrastructure', 'forgejo'), ...(prResult.failureReason ? { failureReason: prResult.failureReason, recoveryFailure: { kind: 'review-preparation-verification' as const, error: msg, failureReason: prResult.failureReason } } : {}) };
-      }
-      if (prResult.prNumber) {
-        submittedPr = { id: String(prResult.prNumber), url: prResult.url ?? null };
-      }
+    const driftBeforePush = checkHandoffCandidate?.();
+    if (driftBeforePush) { return preparationFailure(driftBeforePush, 'state-machine', 'lifecycle'); }
+    const prResult = ports.forgejo.createPr(branch, fallbackUser || forgejoUser || 'default', token, {
+      rootDir, log: internalLog, forceWithLease, verificationArea: area,
+    });
+    if (!prResult.ok) {
+      const msg = `Forgejo PR creation/update failed: ${prResult.error}`;
+      error(msg);
+      return prResult.gateFailure ? preparationGateFailure(msg, prResult.gateFailure)
+        : { ...preparationFailure(msg, 'infrastructure', 'forgejo'), ...(prResult.failureReason ? { failureReason: prResult.failureReason, recoveryFailure: { kind: 'review-preparation-verification' as const, error: msg, failureReason: prResult.failureReason } } : {}) };
     }
-
+    const submittedPr = prResult.prNumber ? { id: String(prResult.prNumber), url: prResult.url ?? null } : null;
     return { token, fallbackUser, submittedPr };
   }
 
@@ -188,4 +180,4 @@ Bootstrap failure reason: ${bootstrapFailureReason || 'token unavailable'}`, { e
 }
 
 export interface ReviewPreparationPublication { token: string | null; fallbackUser: string | null; submittedPr: { id: string; url: string | null } | null }
-interface ReviewPreparationPublicationContext { forgejoEnabled: boolean; rootDir: string; forgejoUser: string; branch: string; forceWithLease: boolean; area: string; log: ReviewPreparationLog; error: ReviewPreparationLog; internalLog: ReviewPreparationLog; executionContext: LiveMissionExecutionContext }
+interface ReviewPreparationPublicationContext { forgejoEnabled: boolean; rootDir: string; forgejoUser: string; branch: string; forceWithLease: boolean; area: string; log: ReviewPreparationLog; error: ReviewPreparationLog; internalLog: ReviewPreparationLog; executionContext: LiveMissionExecutionContext; checkHandoffCandidate?: ReviewPreparationPublicationCheck }

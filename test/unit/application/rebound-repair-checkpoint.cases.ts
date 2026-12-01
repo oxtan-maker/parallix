@@ -14,6 +14,7 @@ import { buildTypedMissionRecoveryAdvice } from '../../../src/application/typed-
 import { rebound, type ReboundContext, type ReboundReason } from '../../../src/application/rebound-kernel.js';
 import type { RepairCheckpointPort } from '../../../src/application/ports/repair-checkpoint.js';
 import { projectRepairBudget } from '../../../src/application/projections/repair-budget.js';
+import { effectiveRepairObligations } from '../../../src/domain/repair-coverage.js';
 
 /** Cases owned and executed by rebound-kernel-contract.test.ts. In-process ports only. */
 export function repairCheckpointCases(): void {
@@ -354,6 +355,44 @@ export function repairCheckpointCases(): void {
     assert.equal(f.checkpoint().repair!.verified, false);
     assert.equal(f.checkpoint().repair!.occurrence!.failureEvidenceId, 'retained-failure:2');
     assert.equal(f.checkpoint().recording, undefined);
+  });
+
+  test('a gate that passes after exhaustion certifies a receipt the next round keeps (PX-0078.01)', async t => {
+    const f = realRepair(t);
+    const records = new MissionCheckpointService(f.store);
+    const record = async (name: string, operationId: string) => assert.equal((await records.record({ operationId,
+      missionId: f.store.mission().id, expectedVersion: (await f.store.load()).version, capabilities: new Set(['checkpoint:record']),
+      checkpoint: { missionId: f.store.mission().id, name, goalCheck: [{ criterion: 'criterion', evidence: 'npm test' }], nextActionText: 'handoff' } })).status, 'completed');
+    const repairs = () => f.store.mission().checkpoints.filter(cp => cp.repair);
+    let head = 'revision-1';
+    let green = false;
+    const run = (incidentId: string, failure: typeof f.options.retainedFailure) => {
+      let launches = 0;
+      return rebound(reason, { ...f.options, repairIncidentId: incidentId, retainedFailure: failure, readHead: () => head,
+        startAgent: async () => { launches++; await record(repairs().at(-1)!.name, `${incidentId}-${launches}`); return { result: { status: 0 } }; },
+        verify: () => ({ ok: green, command: reason.command, diagnostic: 'still failing',
+          exactExecution: green ? { command: reason.command, worktree: f.options.worktree, exitCode: 0 as const } : undefined }),
+      }).then(outcome => ({ outcome, launches }));
+    };
+
+    const exhausted = await run('round-1', f.options.retainedFailure);
+    assert.deepEqual([exhausted.outcome.outcome, exhausted.launches, repairs()[0].repair!.verified], ['exhausted', 2, false]);
+    green = true;
+    const replayed = await run('round-1', f.options.retainedFailure);
+    assert.deepEqual([replayed.outcome.outcome, replayed.launches], ['fixed', 0], 'the exact check alone settles the recorded evidence');
+    const first = structuredClone(repairs()[0]);
+    const receipt = first.repair!.exactSuccessCoverage!;
+    assert.deepEqual([first.repair!.verified, receipt.command, receipt.executionRevision, receipt.verifiedOccurrence!.incidentId],
+      [true, reason.command, 'revision-1', 'round-1']);
+    assert.equal(effectiveRepairObligations(f.store.mission().checkpoints, [reason.command], ['criterion']).length, 0, 'review may proceed');
+
+    head = 'revision-2';
+    const next = await run('round-2', { ...f.options.retainedFailure!, incidentId: 'round-2-failure', capturedRevision: 'failed-revision-2' });
+    assert.deepEqual([next.outcome.outcome, next.launches], ['fixed', 1], 'the earlier evidence cannot satisfy the new occurrence');
+    const second = repairs()[1].repair!.exactSuccessCoverage!;
+    assert.deepEqual([second.executionRevision, second.verifiedOccurrence!.incidentId], ['revision-2', 'round-2']);
+    assert.notEqual(second.verifiedOccurrence!.failureEvidenceId, receipt.verifiedOccurrence!.failureEvidenceId);
+    assert.deepEqual(repairs()[0], first, 'the earlier receipt keeps its command, revision and occurrence');
   });
 
   test('changed authority refuses recorded evidence before launch or check (px-0070)', async t => {

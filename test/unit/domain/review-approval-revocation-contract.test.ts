@@ -248,7 +248,7 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(memory.saves, 1);
   });
 
-  test('no agent-facing prompt or review-loop module can reach the stand-down', () => {
+  test('only the approval revocation binding in the review loop reaches the stand-down', () => {
     const root = path.resolve(import.meta.dirname, '..', '..', '..');
     const prompts = fs.readdirSync(path.join(root, 'prompts')).map((file) => path.join('prompts', file));
     const loopModules = fs.readdirSync(path.join(root, 'src/adapters/review')).map((file) => path.join('src/adapters/review', file));
@@ -262,10 +262,10 @@ describe("stand down", { concurrency: false }, () => {
     ];
     for (const file of automated) {
       const text = fs.readFileSync(path.join(root, file), 'utf8');
-      // The review-loop binding alone may reach the use case, and only to apply
-      // a current human REQUEST_CHANGES (the human's own authority, TASK-2679).
-      const humanCorrectionBinding = file === 'src/adapters/review/review-loop.ts';
-      const forbidden = humanCorrectionBinding ? /revokeApprovedDecision|type: 'revoke-approval'/ : /RevokeReviewDecisionUseCase|revokeApprovedDecision|type: 'revoke-approval'/;
+      // The binding alone may call the decision use case. It applies current human
+      // corrections and operator stand-downs, and validates automatic repair evidence.
+      const revocationBinding = file === 'src/adapters/review/review-approval-revocation.ts';
+      const forbidden = revocationBinding ? /revokeApprovedDecision|type: 'revoke-approval'/ : /RevokeReviewDecisionUseCase|revokeApprovedDecision|type: 'revoke-approval'/;
       assert.ok(!forbidden.test(text), `${file} must not stand an approval down`);
       if (file.startsWith('prompts')) { assert.ok(!/revoke-review/.test(text), `${file} must not offer the stand-down to an agent`); }
     }

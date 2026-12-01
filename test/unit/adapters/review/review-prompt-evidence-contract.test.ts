@@ -383,7 +383,7 @@ describe('human review reconciliation', { concurrency: false }, () => {
 
     test('reports a diagnostic when no review is recorded or the revocation is refused', async () => {
       const missing = bind({ async load() { return { kind: 'missing' as const }; } }, {});
-      assert.deepEqual(await missing.revoke({ round: 1, operator: 'operator', reason: 'r' }), { ok: false, diagnostic: 'mission task-2679 has no recorded review' });
+      assert.deepEqual(await missing.revoke({ round: 1, operator: 'operator', reason: 'r' }), { ok: false, diagnostic: 'Mission task-2679 has no recorded review decision' });
       const refused = bind(
         { async load() { return { kind: 'found' as const, mission, version: missionVersion(3) }; } },
         { async transition() { return { durableEvidence: [],  status: 'failed' as const, error: { kind: 'conflict', message: 'stale version' } }; } },

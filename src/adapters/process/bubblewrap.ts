@@ -381,8 +381,12 @@ export function withSandboxProfile<T>(profile: SandboxProfile | null, fn: () => 
 }
 
 /** Wrap a command without shell interpolation, preserving its original argv. */
-export function wrapWithBubblewrap(command: string, args: string[], cwd: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION): { command: string; args: string[] } {
+export function wrapWithBubblewrap(command: string, args: string[], cwd: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION,
+  wrapCommand?: (_launch: { command: string; args: string[] }) => { command: string; args: string[] },
+): { command: string; args: string[] } {
   const profile = profileStorage.getStore();
   if (!profile || isBubblewrapDisabled(configuration) || !isBubblewrapAvailable()) { return { command, args }; }
-  return { command: BUBBLEWRAP_COMMAND, args: [...buildBubblewrapArgs(profile, cwd), command, ...args] };
+  const sandbox = buildBubblewrapArgs(profile, cwd);
+  const launch = wrapCommand ? wrapCommand({ command, args }) : { command, args };
+  return { command: BUBBLEWRAP_COMMAND, args: [...sandbox, launch.command, ...launch.args] };
 }

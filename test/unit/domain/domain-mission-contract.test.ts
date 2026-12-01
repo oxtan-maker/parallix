@@ -441,7 +441,7 @@ describe("Mission lifecycle and review invariants , ,", () => {
     });
   }
 
-  test('a review-step tests failure preserves both undecided and approved rounds (TASK-2859.14)', () => {
+  test('a review-step tests failure preserves both undecided and approved rounds (TASK-2859.14, PX-0078.01)', () => {
     const cause = { kind: 'integration-gate-failure' as const, gate: 'unit' };
     const undecided = initialReview();
     const fromUndecided = decideMission({ ...mission('review'), review: undecided }, {

@@ -1,8 +1,8 @@
 ---
 id: TASK-2874
 title: Fix POMDP history ordering after integration repair
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-11-25 15:02'
 labels:
   - bug

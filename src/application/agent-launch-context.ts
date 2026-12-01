@@ -1,5 +1,6 @@
 import type { MissionStore } from './domain-ports.js';
 import { missionId, type Mission } from '../domain/mission.js';
+import { currentReviewIntervention } from '../domain/review.js';
 import { reviewObligations } from '../domain/review-obligations.js';
 import type { PromptArtifactPort } from './ports/prompt-artifacts.js';
 
@@ -39,7 +40,7 @@ export async function readAgentLaunchContext(store: Pick<MissionStore, 'load'>, 
     const inherited = reviewObligations(mission.review);
     review = {
       currentRound: current,
-      intervention: mission.review.intervention,
+      intervention: currentReviewIntervention(mission.review),
       inheritedObligations: inherited ? { sourceRound: inherited.general.number,
         sourceRevision: inherited.general.subject, findings: inherited.findings } : null,
       currentEvents: mission.review.reviewEvents.filter(event => event.roundNumber === current.number),

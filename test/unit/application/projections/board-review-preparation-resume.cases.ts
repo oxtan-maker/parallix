@@ -46,6 +46,7 @@ import {
 } from '../../../../src/domain/review.js';
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import { approvedReview } from '../../../fixtures/mission-builders.js';
 
 const SLUG = 'task-2436-resume';
 const MISSION = missionId(SLUG);
@@ -239,6 +240,20 @@ test('board review preparation clears a human-intervention stop before entering 
   assert.equal(clears, 1, 'the browser entry uses the shared intervention clearer once');
   assert.notEqual(reviewStatus(store.mission!.review!), 'human-intervention');
   assert.equal(launches.length, 1, 'the loop starts only after intervention clearance');
+});
+
+test('board dispatch without a recovery permit reports the approved-round stop and review command (PX-0082.09)', async () => {
+  const review = requestReviewIntervention(approvedReview(SLUG), {
+    requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'action limit 40 reached',
+  });
+  const store = new FakeMissionStore({ ...activeMissionUnderReview(), status: 'review', closedAt: null, review }, 3);
+  const { capabilities, launches } = composeWithRecordedLoop(store, async () => assert.fail('a bare dispatch cannot clear an approved stop'));
+
+  const result = await resumeVia(capabilities, 'review');
+
+  assert.match(result.error?.message ?? '', new RegExp(`action limit 40 reached.*px review ${SLUG}`));
+  assert.equal(launches.length, 0);
+  assert.deepEqual(store.mission?.review, review);
 });
 
 test("board review preparation resume hands an active mission with a round awaiting review to the review loop (TASK-2817)", async () => {

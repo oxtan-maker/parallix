@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reviewRounds } from '../../../../src/application/review-classification/statistics.js';
+import { reviewRounds, type PrDecisionFact } from '../../../../src/application/review-classification/statistics.js';
 import { renderClassifierStatistics } from '../../../../src/application/presentation/classifier-statistics.js';
 import { weeklyDecisionWindows } from '../../../../src/application/services/decision-window.js';
 import { classificationAttempt } from '../../../fixtures/repeat-review.js';
@@ -96,16 +96,17 @@ test('decided rounds ignore missing and undecided samples and use decision weeks
   }
 });
 
-test('deciders are exclusive and partial telemetry leaves decided share available (TASK-2758)', () => {
+test('decided rounds stay unique while joint Jev and reviewer contributions are both visible (PX-0078.01)', () => {
   const windows = weeklyDecisionWindows('2026-10-09', 'UTC');
   const at = '2026-10-08T12:00:00Z';
-  const decisions = (['classifier', 'reviewer'] as const).map(source => ({
+  const decisions: PrDecisionFact[] = (['classifier', 'reviewer'] as const).map(source => ({
     id: source,
     round: 2,
     source,
     decidedAt: at,
     outcome: 'clear' as const,
   }));
+  decisions.push({ id: 'joint', round: 3, source: 'reviewer', decidedAt: at, outcome: 'clear', jevOutcome: 'clear' });
   const sample = classificationAttempt({ observedAt: at, route: 'clear', decisionId: 'classifier' });
   const input = {
     decisions: [...decisions, decisions[0]],
@@ -115,12 +116,13 @@ test('deciders are exclusive and partial telemetry leaves decided share availabl
   const result = reviewRounds(input, windows.current, 're-review');
   assert.deepEqual(
     [result.rounds, result.jevDecisions, result.reviewer, result.called],
-    [2, 1, 1, 1],
+    [3, 2, 2, 1],
   );
   assert.equal(result.coverage, 'partial');
   const report = renderClassifierStatistics(input, [windows.current, windows.previous]);
+  assert.match(report, /Jev contribution\s+\|.*General reviewer decision\s+\|.*Jev contribution share/);
   const current = report.split('\n').find(line => line.startsWith('| This week'))!;
-  assert.match(current, /\|\s+2 \|\s+1 \|\s+1 \|\s+50% \|/);
+  assert.match(current, /\|\s+3 \|\s+2 \|\s+2 \|\s+67% \|/);
   assert.match(current, /1 \(partial\)/);
   assert.match(report, /Sample coverage starts: 2026-10-08T12:00:00Z/);
   assert.match(

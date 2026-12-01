@@ -139,7 +139,7 @@ test('the tests action records the gate run and integrate refuses it without sta
         'the pre-commit hook must not run after the recorded gate failure');
       assert.equal(runGit(repoRoot, ['rev-parse', 'main']), mainHeadBefore, 'a refused integration must not advance main');
 
-      const testsRun = await cli(['review', slug], { cwd: worktree, allowFailure: true });
+      const testsRun = await cli(['review', slug], { cwd: worktree, allowFailure: true, invokeFromTarget: true });
       const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
       assert.doesNotMatch(testsOutput, /Repository gate \(integration\): .* started/);
       assert.deepEqual(readIntegrationGateResult(worktree), recorded, 'retained repair does not replace the recorded tests verdict');

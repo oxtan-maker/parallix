@@ -18,6 +18,19 @@ import { fakeLoopContext, fakeReviewLoopPorts } from '../../helpers/review-loop-
 import { ReviewState } from '../../../src/adapters/review/review-state.js';
 import { classifyHookFailure as classifyHookFailureShared } from '../../../src/application/hook-failure-workflow.js';
 import { rebound, DEFAULT_REBOUND_ATTEMPTS } from '../../../src/application/rebound-kernel.js';
+import { listRecoveryEvidence } from '../../../src/application/recovery-evidence.js';
+import { currentReviewRound } from '../../../src/domain/review.js';
+import { repairedCandidateFixture } from '../../helpers/completed-repair-review.js';
+
+test('review repair fixtures isolate retained evidence across occurrences (TASK-2770)', async () => {
+  const first = fakeReviewLoopPorts({ slug: 'task-1385' });
+  await repairPreReviewFailure(fakeLoopContext(first, { slug: 'task-1385' }),
+    gateFailureReason({ ok: false, area: 'docs', command: 'exit 1', exitCode: 1, stdout: 'first fixture', stderr: '' }), 2);
+  assert.ok(listRecoveryEvidence({ cwd: first.ports.worktree, missionId: 'task-1385' }).length > 0);
+  const second = fakeReviewLoopPorts({ slug: 'task-1385' });
+  assert.notEqual(second.ports.worktree, first.ports.worktree);
+  assert.deepEqual(listRecoveryEvidence({ cwd: second.ports.worktree, missionId: 'task-1385' }), []);
+});
 
 // ── Hook failure rebounce — TASK-2340 (was task-2340-hook-rebounce.test.ts) ──
 
@@ -388,6 +401,72 @@ describe("Declared gate rebounce and review-loop resume —", () => {
       "a successful repair must not stop autonomous review for human review preparation");
   });
 });
+
+for (const scenario of ['same entry', 'restart', 'gate moves checkout'] as const) {
+  test(`pre-review repair respects the submitted handoff round (${scenario}, TASK-2878 F15)`, async () => {
+    const slug = 'review-start-pre-review-repair';
+    const { store, fake, branch, repaired, order } = await repairedCandidateFixture(slug);
+    const gateRepairRevision = 'verified-gate-repair';
+    const command = 'npm test';
+    const reason = gateFailureReason({ ok: false, area: 'all', command, exitCode: 1, stdout: 'regression', stderr: '' });
+    const selected: string[] = [];
+    let gateRuns = 0;
+    let interruptSelection = scenario === 'restart';
+    Object.assign(fake.ports.preReview, { runGate: async () => {
+      gateRuns++;
+      if (branch.head === repaired) { return { ok: false, reason, area: 'all', exitCode: 1, diagnostic: 'regression' }; }
+      if (scenario === 'gate moves checkout') { branch.head = 'unexplained-head'; }
+      return { ok: true, command };
+    } });
+    Object.assign(fake.ports.policyActions!, { select: async ({ revision }: { revision: string }) => {
+      selected.push(revision);
+      if (interruptSelection && revision === gateRepairRevision) {
+        interruptSelection = false;
+        throw new Error('interrupted after repair submission');
+      }
+      return { action: fake.current()?.phase === 'approved' ? 'human' : 'agent', failure: null };
+    } });
+    const launch = fake.ports.agents.launch;
+    fake.ports.agents.launch = async input => {
+      if (input.role === 'implementer') {
+        assert.equal(store.mission().status, 'active');
+        branch.head = gateRepairRevision;
+      } else {
+        assert.equal(store.mission().status, 'review');
+        assert.equal(currentReviewRound(store.mission().review!).subject.revision, gateRepairRevision);
+      }
+      return launch(input);
+    };
+    Object.assign(fake.ports.artifacts, { consumeReviewer: async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' }) });
+    const request = { slug, isContinue: true, actionLimit: 40 };
+    if (scenario === 'restart') {
+      await assert.rejects(runReviewLoop(request, fake.ports), /interrupted after repair submission/, fake.errors.join('\n'));
+      assert.equal(currentReviewRound(store.mission().review!).subject.revision, gateRepairRevision);
+      assert.deepEqual(fake.launches.map(input => input.role), ['implementer']);
+    }
+
+    await runReviewLoop(request, fake.ports);
+
+    if (scenario === 'gate moves checkout') {
+      assert.match(fake.errors.join('\n'), /checkout revision could not be pinned/);
+      assert.deepEqual(fake.launches.map(input => input.role), ['implementer']);
+      assert.equal(currentReviewRound(store.mission().review!).subject.revision, repaired);
+      assert.deepEqual(selected, [repaired]);
+      return;
+    }
+    assert.deepEqual(fake.errors, []);
+    assert.deepEqual(fake.launches.map(input => input.role), ['implementer', 'reviewer']);
+    assert.deepEqual(order, ['stand-down', 'prepare']);
+    assert.equal(gateRuns, scenario === 'restart' ? 3 : 2);
+    assert.equal(selected[0], repaired);
+    assert.ok(selected.slice(1).every(revision => revision === gateRepairRevision));
+    const review = store.mission().review!;
+    assert.equal(review.rounds.length, 2);
+    assert.equal(currentReviewRound(review).subject.revision, gateRepairRevision);
+    const previous = review.rounds[0].decision;
+    assert.equal(previous?.kind === 'approved' && previous.revocation?.cause?.kind, 'completed-tests-repair');
+  });
+}
 
 for (const kind of ['gate', 'hook'] as const) {
   test(`verified ${kind} repair returns factual brief to independent reviewer (px-0017)`, async () => {

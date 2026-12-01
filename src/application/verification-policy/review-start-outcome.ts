@@ -1,4 +1,4 @@
-import type { ReviewDecisionRevocation } from '../../domain/review-decision-source.js';
+import { isStaleApprovalCause, type ReviewDecisionRevocation } from '../../domain/review-decision-source.js';
 import type { Review, ReviewRound, ReviewerDecision } from '../../domain/review.js';
 import { isEffectiveReviewerResult } from '../../domain/reviewer-result.js';
 import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
@@ -81,7 +81,7 @@ export function testsRunsForChanges(runs: readonly SettledTestsRun[], checkout: 
     if (run.id === receiptId || run.changeIdentity === current) { return true; }
     const round = rounds.findLast(item => Date.parse(item.startedAt) <= run.startedAt);
     if (!round || (round === latest && !(round.decision?.kind === 'approved' && round.decision.revocation))) { return false; }
-    return run.changeIdentity === identity.changeIdentity(round.subject.revision, round.subject.change.targetBranch);
+    return run.changeIdentity === identity.changeIdentity(reviewerRequirementRevision(round), round.subject.change.targetBranch);
   });
 }
 
@@ -192,7 +192,7 @@ function agentVerdict(start: ReviewStartDecision, round: ReviewRound | null,
     // A stale-coverage withdrawal ends current authority but still leaves the original action's verdict.
     const revocation = round.decision?.kind === 'approved' ? round.decision.revocation : null;
     const judged = round.reviewerResults.filter(result => result.revision === governed && isEffectiveReviewerResult(
-      revocation?.cause?.kind === 'stale-approval' && result.revokedAt === revocation.revokedAt
+      revocation && isStaleApprovalCause(revocation.cause) && result.revokedAt === revocation.revokedAt
         ? { ...result, revokedAt: null } : result));
     const own = judged.find(result => start.agentRunId !== null && result.runId === start.agentRunId)
       ?? judged.find(result => result.reviewerId === reviewer && onlyStartOfReviewer

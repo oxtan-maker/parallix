@@ -2,7 +2,7 @@ import type { LoopContext, ReviewRound, RoundStep } from './round.js';
 import { observeHumanReviewStart } from './review-start-observation.js';
 
 /** `approved` means the approval is durable and the next-action decision owner decides what follows it. */
-export type ReviewerOutcomeStep = RoundStep | 'ignored' | 'approved';
+export type ReviewerOutcomeStep = RoundStep | 'ignored' | 'approved' | 'replan';
 
 /** Read only a decision for the exact loop round represented by `state`. */
 export function persistedReviewerOutcome(
@@ -40,11 +40,11 @@ export async function applyReviewerOutcome(context: LoopContext, round: ReviewRo
   state.disposition = reviewState;
   try {
     const recorded = await ports.state.recordApproval(state, round.providerApproval);
-    if (recorded === 'ignored') {
+    if (recorded !== 'recorded') {
       state.phase = previousPhase;
       state.disposition = previousDisposition;
       round.providerApproval = undefined;
-      return 'ignored';
+      return recorded;
     }
   } catch (err) {
     context.emit({ kind: 'approval-transition-failed', slug, diagnostic: err instanceof Error ? err.message : String(err) });

@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import childProcess from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { reviewJoinPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 import { seedGit } from './git-repository.js';
@@ -14,7 +13,7 @@ import { mkdtemp } from '../helpers/temp-dir.js';
 const { lifecycleCli } = await bundleWorkflowChild();
 const {
   run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId,
-  readIntegrationGateResult, clearOperatorStateCache,
+  readIntegrationGateResult, clearOperatorStateCache, retainLifecycleFixtureOperation,
 }: typeof import('./e2e-lifecycle-fake-agent-preload.js') = await import(pathToFileURL(lifecycleCli).href);
 
 export { readIntegrationGateResult };
@@ -144,9 +143,7 @@ function setupRepository(tmpRoot: string, repoRoot: string, { slug, title, reusa
   };
 
   // POMDP owns verification scheduling and an unusable artifact starts no work, so the repository pins a usable one.
-  const policy = reviewJoinPolicyArtifact();
-  policy.vectors.push({ action: 'merge', values: policy.states.map(() => 9) });
-  fs.writeFileSync(path.join(repoRoot, 'config', 'time-policy.json'), JSON.stringify(policy));
+  fs.writeFileSync(path.join(repoRoot, 'config', 'time-policy.json'), JSON.stringify(reviewJoinPolicyArtifact({ allowMerge: true })));
   fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({
     product: {
       name: 'e2e-probe',
@@ -209,23 +206,6 @@ function workflowEnv(tmpRoot: string, repoRoot: string, stateHome: string): Node
   return env;
 }
 
-/**
- * The fixture worker stands in for a workflow-owned operation. Measurements recorded under it must join to a
- * retained operation row, as they do in production, or the policy cannot model the Mission's history.
- */
-function retainFixtureOperation(repositoryId: ReturnType<typeof resolveCanonicalRepositoryId>, env: NodeJS.ProcessEnv, slug: string | null) {
-  const databasePath = path.join(env.PARALLIX_HOME ?? '', 'parallix.db');
-  if (slug === null || !env.PARALLIX_HOME || !fs.existsSync(databasePath)) { return; }
-  const id = `lifecycle-fixture:${slug}`, at = new Date().toISOString();
-  const database = new DatabaseSync(databasePath);
-  try {
-    database.prepare('INSERT OR IGNORE INTO workflow_operations (id, repository_id, mission_id, request_key, generation, phase, record_json) VALUES (?, ?, ?, ?, 1, ?, ?)')
-      .run(id, repositoryId, slug, id, 'completed', JSON.stringify({ id, repositoryId, missionId: slug, requestKey: id,
-        command: 'review:submit', phase: 'completed', generation: 1, providerStarted: false, agent: null, reviewer: null, owner: null,
-        originalStatus: 'review', previousAssignee: null, createdAt: at, updatedAt: at, reason: null }));
-  } finally { database.close(); }
-}
-
 interface CliOptions {
   cwd?: string;
   allowFailure?: boolean;
@@ -233,7 +213,7 @@ interface CliOptions {
 }
 
 async function runWorkflow(target: string, env: NodeJS.ProcessEnv, args: string[], { allowFailure = false, invokeFromTarget = false }: CliOptions,
-  retainOperation: (_slug: string | null) => void) {
+  retainOperation: (slug: string | null, operationId: string) => void) {
   const previousCwd = process.cwd();
   const previous = new Map(Object.entries(process.env));
   const previousStdoutWrite = process.stdout.write;
@@ -248,7 +228,8 @@ async function runWorkflow(target: string, env: NodeJS.ProcessEnv, args: string[
   let authorizedSlug = args[0] === 'draft' && !/^(?:task-[a-z0-9-]+|px-\d+)$/.test(args[1]) ? null : args[1];
   // The retained fixture operation carries generation 1, so the fence must name it:
   // POMDP reads the rebase join through that identity and starts no work without it.
-  configureMissionWriteAuthorization({ operationId: `lifecycle-fixture:${args[1]}`, generation: 1, async assert(id) {
+  const operationId = `lifecycle-fixture:${args[1]}`;
+  configureMissionWriteAuthorization({ operationId, generation: 1, async assert(id) {
     if (authorizedSlug === null) {
       assert.match(id, /^px-\d+$/, 'free-text intake must allocate a DB-owned mission identity');
       authorizedSlug = id;
@@ -261,7 +242,7 @@ async function runWorkflow(target: string, env: NodeJS.ProcessEnv, args: string[
       if (!(key in env)) { delete process.env[key]; }
     }
     Object.assign(process.env, env);
-    retainOperation(authorizedSlug);
+    retainOperation(authorizedSlug, operationId);
     process.stdout.write = ((chunk, ...args) => {
       // node --test serializes its worker events as binary writes. Preserve
       // those events while capturing the CLI's text output.
@@ -392,7 +373,7 @@ export async function withLifecycleFixture<T>(
     return await exercise({
       tmpRoot, repoRoot, stateHome,
       cli: (args, options = {}) => runWorkflow(options.cwd ?? repoRoot, env, args, options,
-        slug => retainFixtureOperation(repositoryId, env, slug)),
+        (slug, operationId) => retainLifecycleFixtureOperation(repositoryId, stateHome, slug, operationId)),
       worktreePath: slug => worktreePathFor(repoRoot, slug),
       discoverAdhocSlug: () => discoverAdhocSlug(repoRoot),
       pauseAfterWorktree: worktree => pauseAfterWorktreeFixture(tmpRoot, repoRoot, worktree),

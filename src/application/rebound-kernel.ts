@@ -296,7 +296,8 @@ async function runRepairAttempts(state: ReboundState, options: RepairOptions): P
     const startedAt = Date.now();
     const headBefore = await currentHead(context);
     const fingerprintBefore = failureFingerprint(state.reason);
-    const launch = await launchFixAttempt({ startAgent, applyAgentFallback, implementer: state.implementer, fixPrompt, slug, worktree, step: context.step, role: context.role, exclude: context.exclude, sessionPolicy: 'fresh-ephemeral' });
+    const launch = await launchFixAttempt({ startAgent, applyAgentFallback, onLaunchSettled: context.onLaunchSettled,
+      implementer: state.implementer, fixPrompt, slug, worktree, step: context.step, role: context.role, exclude: context.exclude, sessionPolicy: 'fresh-ephemeral' });
     state.implementer = launch.implementer;
     const checkpointOutcome = await repairCheckpointOutcome(state, context, prepared, launch, attempt);
     if (checkpointOutcome) { return checkpointOutcome; }
@@ -354,7 +355,7 @@ async function verifyRecordedRepair(state: ReboundState, context: ReboundContext
     }
     refreshReboundState(state, verified, log);
     if (repairVerificationRequiresHuman(verified.reason)) { return humanOnlyOutcome(state, context, error); }
-    await discardRecordedEvidence(context.slug, prepared);
+    await discardRecordedEvidence(context, prepared);
     return null;
   } catch (cause) { return stopRepair(state, context, causeText(cause)); }
 }
@@ -461,6 +462,7 @@ async function finishVerifiedRepair(state: ReboundState, options: RepairOptions,
 async function launchFixAttempt(options: {
   startAgent: ReboundStartAgent;
   applyAgentFallback?: ReboundContext['applyAgentFallback'];
+  onLaunchSettled?: ReboundContext['onLaunchSettled'];
   implementer: string;
   fixPrompt: string;
   slug: string;
@@ -485,10 +487,12 @@ async function launchFixAttempt(options: {
       sessionPolicy,
     });
   } catch (err: unknown) {
+    options.onLaunchSettled?.({ kind: 'threw', error: err });
     if ((err as { reviewActionLimitReached?: unknown } | null)?.reviewActionLimitReached === true) { throw err; }
     return { ok: false, implementer, diagnostic: `Could not launch ${role} (${implementer}): ${(err as Error).message}`, repairAttempted: false, ...none };
   }
 
+  options.onLaunchSettled?.({ kind: 'returned', result: launchResult });
   if (applyAgentFallback) { implementer = await applyAgentFallback({ launchResult, original: implementer }) || implementer; }
   return launchStatus(launchResult, implementer);
 }

@@ -15,6 +15,7 @@ import {
   makeCard,
   makeCards,
   makeFullCard,
+  makeJevReviewCard,
   makeStage,
 } from '../../../fixtures/board-projection.js';
 import React from 'react';
@@ -128,6 +129,13 @@ describe('MissionCard renders projection facts', () => {
     assert.match(output, /px review task-1234/);
     assert.doesNotMatch(output, /--continue/);
     assert.ok(output.split('\n').every(line => line.length <= 80), output);
+  });
+
+  it('shows Jev and the reviewer it replaces on a narrow review card (PX-0078.01 F20)', async () => {
+    const output = await renderMissionCard({ card: makeJevReviewCard(), width: 32 });
+    assert.match(output, /Jev · replaces vibe/);
+    assert.match(output, /claude/);
+    assert.doesNotMatch(output, /2\/2 vibe/);
   });
 
   it('renders every fact of a fully populated card', async () => {

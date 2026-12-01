@@ -641,6 +641,16 @@ test('a timed-out evaluation still lands a typed observation-timeout row with un
   assert.deepEqual(slow.records[0]?.predictedPassProbability, { agent: null, human: null, tests: null });
 });
 
+test('a tests start retains the scheduling fallback when its observation cannot evaluate (TASK-2874)', async () => {
+  const fixture = policyPorts({ identity: { branchHead: () => null, changeIdentity: () => { throw new Error('unreadable'); } } });
+  const selectionFailure = { kind: 'history-invalid' as const, message: 'a repair record is incomplete' };
+  assert.equal(await observePolicyTestsStart({ ...startFacts(), actualAction: 'tests', agentRunId: null,
+    gateRunId: 'fallback-run', selectionFailure }, fixture.ports), 'recorded');
+  assert.deepEqual(fixture.records[0]?.failureReason, selectionFailure);
+  assert.equal(fixture.records[0]?.recommendedAction, null);
+  assert.equal(fixture.records[0]?.gateRunId, 'fallback-run');
+});
+
 test('artifact action presence permits a failed test re-run independently of the flake parameter (TASK-2867.05)', async () => {
   const flakyLoader = createPolicyArtifactLoader('/repo', { artifact: 'policy.json' },
     () => JSON.stringify(syntheticPolicyArtifactV2(undefined, undefined, 0.25)));

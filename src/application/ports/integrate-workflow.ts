@@ -71,6 +71,7 @@ export interface IntegrateFileSystemPort {
 export interface IntegrateGitPort {
   git: IntegrateGitRunner;
   sameReviewedChange?(_checkout: string, _from: string, _to: string, _targetBranch: string, _sourceBranch?: string): boolean;
+  rebasedCommitInCandidate?(_checkout: string, _original: string, _candidate: string): string | null;
   getCurrentBranch(_rootDir?: string): string;
   /** `inProgress` also covers unmerged index entries; only a non-null `rebaseDir` is rebase metadata. */
   detectRebaseState(_rootDir: string): { inProgress: boolean; rebaseHead?: string | null; unmergedFiles: string[]; rebaseDir?: string | null };
@@ -217,6 +218,8 @@ export interface IntegrationGateRunRecord {
   readonly gateRunId: string | null;
   readonly revision: string;
   readonly status: 'running' | 'passed' | 'failed' | 'cancelled';
+  readonly startedAt?: string;
+  readonly finishedAt?: string | null;
   /** The run covers the checkout now by exact input identity or adapter-proven revision equivalence. */
   readonly current: boolean;
   /** Completed rebases that carried the run to the checked-out HEAD; null when none. */
@@ -230,7 +233,7 @@ export interface IntegrateGatesPort {
   /** Read the latest recorded gate run of a checkout; an observation, never landing authority. */
   readGateRun?(_checkout: string): IntegrationGateRunRecord | null;
   /** Read the executor's settled result without judging coverage of the current checkout. */
-  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes'> | null;
+  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt'> | null;
   /** Existing approval-coverage authority for the checkout's current landed change. */
   approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null, _revision?: string): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
   invalidateApproval?: (_options: { slug: string; branch: string; approval: IntegrationApproval; summary: string; approvedRevision?: string; executionContext?: LiveMissionExecutionContext; missionStore?: MissionStore }) => Promise<{ ok: boolean; dismissed: string[]; errors: string[] }>;

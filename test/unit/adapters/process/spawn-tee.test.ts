@@ -513,6 +513,46 @@ test('spawnAndTee spawns the terminal host command and cleans it up once (TASK-2
   assert.equal(cleanups, 1);
 });
 
+test('wrapped agent exits require explicit child signal evidence (px-0068.03 F8)', async () => {
+  for (const [status, signal] of [[130, 'SIGINT'], [143, 'SIGTERM']] as const) {
+    for (const observedSignal of [null, signal]) {
+      await withMockSpawn({ status }, async observed => {
+        const terminalHost = {
+          host: (launch: { command: string; args: string[] }) => ({ ...launch, cleanup() {} }),
+        };
+        for (const boundary of [
+          { resourceBoundary: { boundary: 'mission', parent: null } },
+          { terminalHost, hostPresentation: 'claude-stream' as const },
+        ]) {
+          const pending = spawnAndTee('agent-cli', ['--flag'], {
+            stdoutSink: noopSink(), stderrSink: noopSink(), ...boundary,
+          });
+          const args = observed.at(-1)?.args ?? [];
+          const reportIndex = args.indexOf('--') + 1;
+          assert.ok(reportIndex > 0, 'the wrapped command runs under the exit observer');
+          const report = args[reportIndex];
+          if (observedSignal) { fs.writeFileSync(report, observedSignal); }
+          const result = await pending;
+          assert.equal(result.status, status);
+          assert.equal(result.signal, observedSignal);
+          assert.equal(fs.existsSync(path.dirname(report)), false);
+        }
+      });
+    }
+    await withMockSpawn({ status }, async () => {
+      const terminalHost = { host: () => ({ command: 'sh', args: ['/state/host.sh'], cleanup() {} }) };
+      const result = await spawnAndTee('agent-cli', [], { stdoutSink: noopSink(), stderrSink: noopSink(), terminalHost });
+      assert.equal(result.status, status);
+      assert.equal(result.signal, null);
+    });
+    await withMockSpawn({ status: null, signal }, async () => {
+      const terminalHost = { host: () => ({ command: 'sh', args: ['/state/host.sh'], cleanup() {} }) };
+      const result = await spawnAndTee('agent-cli', [], { stdoutSink: noopSink(), stderrSink: noopSink(), terminalHost });
+      assert.equal(result.signal, signal, 'an unpresented host can report the signal directly');
+    });
+  }
+});
+
 test('file stdin reaches terminal hosting as literal arguments without changing exit handling (TASK-2750)', async () => {
   const stdinPath = '/state/prompt $(literal).txt';
   let hosted: { command: string; args: string[] } | undefined;

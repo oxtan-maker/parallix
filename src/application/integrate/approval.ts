@@ -1,4 +1,4 @@
-import { currentReviewRound, type Review } from '../../domain/review.js';
+import { currentReviewIntervention, currentReviewRound, reviewStatus, type Review } from '../../domain/review.js';
 import type { MissionLoadResult } from '../domain-ports.js';
 import type { IntegrationApproval } from '../ports/integration-records.js';
 import type { IntegrationMissionServices } from '../ports/integration-records.js';
@@ -8,13 +8,12 @@ import type { IntegrationContext } from './context.js';
  * what recovery would establish for a run that has not recovered yet. Pure
  * apart from the injected lifecycle state-name mapping.
  */
-import { reviewStatus } from '../../domain/review.js';
 import type { IntegrateStateMapPort, IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
 import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 import { completeCurrentTestsPass } from './tests-action.js';
 import { abortWith } from './support.js';
 import { missionId } from '../../domain/mission.js';
-import { actionLimitDetail } from '../review-loop/action-limit.js';
+import { actionLimitDetail, isActionLimitDetail } from '../review-loop/action-limit.js';
 import { agentReviewCoversRevision } from '../approval-coverage.js';
 
 export interface RecoveryDecision {
@@ -263,6 +262,13 @@ function eligibleIntegrationShortcut(evidence: CapturedIntegrationShortcutEviden
     && evidence.head !== null && evidence.reviewedRevision !== null && evidence.approvalRound !== null;
 }
 
+function integrationShortcutRecovery(slug: string, reason: string): string {
+  const resume = `Run px review ${slug} to resume verification`;
+  return isActionLimitDetail(reason)
+    ? `${resume}. Once the current revision has passing tests, run px review ${slug} --submit-review approve before retrying integration.`
+    : `${resume}, then retry integration.`;
+}
+
 async function handOffIntegrationShortcut(context: IntegrationContext, missionServices: IntegrationMissionServices,
   ports: IntegrateWorkflowPorts, reason: string, revision: string, reviewedRevision: string): Promise<never> {
   let handoff: Awaited<ReturnType<IntegrateWorkflowPorts['review']['requestHumanIntervention']>>;
@@ -283,8 +289,9 @@ async function handOffIntegrationShortcut(context: IntegrationContext, missionSe
       `Human approval was not submitted for ${context.slug}: ${reason}.`,
       `Human attention could not be persisted: ${handoff.diagnostic ?? 'review-state writer refused the handoff'}.`);
   }
+  const recovery = integrationShortcutRecovery(context.slug, reason);
   throw abortWith(ports.landing,
-    `Human approval was not submitted for ${context.slug}: ${reason}. Human attention was recorded.`);
+    `Human approval was not submitted for ${context.slug}: ${reason}. Human attention was recorded. ${recovery}`);
 }
 
 async function startIntegrationShortcutHumanAction(context: IntegrationContext,
@@ -365,6 +372,12 @@ function shortcutRefusal(slug: string, head: string | null, agentReviewCurrent: 
 function requireEligibleShortcutEvidence(context: IntegrationContext,
   mission: Extract<MissionLoadResult, { kind: 'found' }>['mission'], ports: IntegrateWorkflowPorts) {
   if (mission.status !== 'review' || recordedHumanProviderApproval(context.approval)) { return null; }
+  const intervention = currentReviewIntervention(mission.review);
+  if (intervention) {
+    const recovery = integrationShortcutRecovery(context.slug, intervention.reason);
+    throw abortWith(ports.landing,
+      `px integrate cannot count as the human approval for ${context.slug}: ${intervention.reason}. ${recovery}`);
+  }
   const evidence = integrationShortcutEvidence(context, mission, ports);
   if (!evidence.ok) { throw abortWith(ports.landing, evidence.error); }
   if (!eligibleIntegrationShortcut(evidence)) {

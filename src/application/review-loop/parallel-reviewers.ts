@@ -1,3 +1,4 @@
+import type { ReviewFinding } from '../../domain/review.js';
 import type { ReviewLoopState } from '../ports/review-round.js';
 import { ReviewRound, type LoopContext } from './round.js';
 
@@ -13,6 +14,7 @@ export interface ParallelReviewerCollaborators {
   recordApproval(_context: LoopContext, _round: ReviewRound): Promise<void>;
   settled(_context: LoopContext, _round: ReviewRound, _state: 'completed' | 'failed', _outcome: 'approved' | 'changes-requested' | 'unknown'): Promise<void>;
   persistedOutcome(): Promise<string | null>;
+  settleRejected?(): Promise<readonly ReviewFinding[] | null>;
 }
 
 export interface ParallelReviewerResult extends ReviewerRunResult {
@@ -144,6 +146,19 @@ export async function runParallelReviewerBatch(
   if (authoritative) { return { stopped: false, reviewState: authoritative }; }
   const failed = results.find(result => result.stopped);
   if (failed) {
+    const artifactExhausted = results.filter(result => result.stopped)
+      .every(result => result.escalationReasons[0] === 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED');
+    let findings: readonly ReviewFinding[] | null | undefined;
+    if (artifactExhausted) {
+      try { findings = await collaborators.settleRejected?.(); }
+      catch (error) {
+        context.ports.output.error(`Could not settle the recorded rejection for ${context.slug}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (findings?.length) {
+      round.blockingFindings = [...findings];
+      return { stopped: false, reviewState: 'REQUEST_CHANGES' };
+    }
     await context.escalateToHumanReview(failed.escalationReasons[0] ?? 'REVIEWER_NON_APPROVAL');
     return { stopped: true };
   }

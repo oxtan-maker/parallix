@@ -95,8 +95,7 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       agents: { launch: async request => {
         if (request.role === 'implementer') {
           implementerLaunches++;
-          if (!unrecorded) { await record('CP-2'); }
-          else if (implementerLaunches === 2) { commitRepair(); }
+          if (unrecorded && implementerLaunches === 2) { commitRepair(); }
         }
         return { agent: request.agent, result: { status: 0 } };
       } },
@@ -135,9 +134,17 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       assert.equal(reviewPreparations, 1);
       assert.equal(diagnosticReads, covered ? 0 : 1);
       assert.equal(exactChecks, covered ? 0 : 1);
-      assert.deepEqual(fake.launches.map(item => item.role), covered ? ['reviewer'] : ['implementer', 'reviewer']);
+      assert.deepEqual(fake.launches.map(item => item.role), ['reviewer']);
       assert.equal(fake.current()?.phase, 'approved');
-      if (covered) { assert.deepEqual((await read()).mission.checkpoints[1], historical); }
+      const checkpoint = (await read()).mission.checkpoints.find(item => item.name === 'CP-2')!;
+      if (covered) { assert.deepEqual(checkpoint, historical); }
+      else {
+        assert.equal(checkpoint.repair?.verified, true);
+        const receipt = checkpoint.repair?.exactSuccessCoverage;
+        assert.equal(receipt?.command, command);
+        assert.equal(receipt?.executionRevision, git('rev-parse', 'HEAD'));
+        assert.equal(receipt?.verifiedOccurrence.incidentId, 'older-manual');
+      }
     }
     console.log(JSON.stringify({ command: `px review ${slug}`, scenario, diagnosticReads, exactChecks,
       reviewPreparations, launches: fake.launches.map(item => item.role), review: fake.current()?.phase,

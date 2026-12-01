@@ -4,9 +4,9 @@ import { deriveBelief } from '../../../../src/application/verification-policy/be
 import { recommend } from '../../../../src/application/verification-policy/recommend.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { syntheticPolicyArtifactV2 } from './policy-artifact.fixture.js';
-import { adaptVerificationHistory, readVerificationHistory,
-  type VerificationHistoryFacts } from '../../../../src/application/verification-policy/history-adapter.js';
-import { applyImplementerCommand, applyReviewerCommand, changeRevision, recordReviewerResult,
+import type { PolicyHistory, VerificationHistoryFacts } from '../../../../src/application/verification-policy/history-adapter.js';
+import { readVerificationHistory } from '../../../../src/application/verification-policy/history-reader.js';
+import { applyImplementerCommand, recordReviewerResult,
   reviewFindingId, invalidateBlocker, revokeApprovedDecision, type Review,
   type ReviewRound } from '../../../../src/domain/review.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
@@ -14,9 +14,8 @@ import { applyOperatorCorrection } from '../../../../src/domain/operator-review-
 import { missionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
-import { fixtureMission, pendingReview } from '../../../fixtures/mission-builders.js';
+import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import type { IntegrationGateEvidence } from '../../../../src/application/ports/gate-evidence.js';
-import type { CheckpointData } from '../../../../src/domain/checkpoint.js';
 import { HUMAN_REVIEW_PASS_EVENT } from '../../../../src/application/ports/verification-policy.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
 import { createPolicyArtifactLoader } from '../../../../src/adapters/config/verification-policy.js';
@@ -25,65 +24,20 @@ import { REVIEW_START_OUTCOME_EVENT } from '../../../../src/application/verifica
 import { OperationalHistoryService } from '../../../../src/application/services/operational-history-service.js';
 import { inMemoryOperationalHistory } from '../../../fixtures/operational-history.js';
 import { passingIntegrationReceiptApplies } from '../../../../src/domain/integration-validation-policy.js';
+import { at, cp, decide, entries, failedReview, gate, mapped, rev, row, start, testVerdict } from './history-adapter.fixture.js';
+import './history-adapter-repair-replay.cases.js';
 
-const at = (hour: number) => `2026-08-04T${String(hour).padStart(2, '0')}:00:00Z`;
-const rev = (value: string) => changeRevision(value.padEnd(40, '0'));
-const entries = (value: ReturnType<typeof adaptVerificationHistory>) => {
-  assert.equal(value.ok, true, JSON.stringify(value));
-  return value.ok ? value.entries : [];
-};
-const failure = (value: ReturnType<typeof adaptVerificationHistory>) => {
+const failure = (value: PolicyHistory) => {
   assert.equal(value.ok, false, JSON.stringify(value));
   return value.ok ? null : value.failure.kind;
 };
 
-function start(): Review {
-  const review = pendingReview('task-x', at(9));
-  return { ...review, rounds: [{ ...review.rounds[0], subject: {
-    ...review.rounds[0].subject, revision: rev('a'), baseline: rev('0'),
-  } }] } as Review;
-}
-
-function decide(review: Review, kind: 'approve' | 'request-changes',
-  source?: { kind: 'operator'; author: string }, revision = rev('a')): Review {
-  return applyReviewerCommand(review, kind === 'approve'
-    ? { type: kind, decidedAt: at(10), revision, comment: null, source: { kind: 'local' } }
-    : { type: kind, decidedAt: at(10), revision, comment: null,
-      findings: [{ id: reviewFindingId('f'), summary: 'fix', location: null }], ...source && { source } });
-}
-
-function repair(review: Review): Review {
-  return applyImplementerCommand(review, { type: 'submit-resolution', respondedAt: at(11), resultingRevision: rev('b'),
+function repair(review: Review, resultingRevision = rev('b')): Review {
+  return applyImplementerCommand(review, { type: 'submit-resolution', respondedAt: at(11), resultingRevision,
     resolutions: [{ findingId: reviewFindingId('f'), kind: 'fixed', evidence: 'done' }] });
 }
 
-const row = (id: string, outcome: string, hour = 12) => ({ eventType: 'rebound.repair', createdAt: at(hour),
-  eventData: JSON.stringify({ occurrenceId: id, reasonKind: 'gate-failure', area: 'integration gates', outcome }) });
-const cp = (id: string, gateKey: string): CheckpointData => ({ missionId: missionId('task-x'), name: 'CP-9', goalCheck: [],
-  nextActionText: 'repair', repair: { incidentId: id, gateKey, command: 'npm test', authorizedGates: [],
-    authorizedCriteria: [], attempt: 1, evidenceRecorded: true, verified: true } });
-
-function failedReview(): Review {
-  const cause = { kind: 'integration-gate-failure' as const, gate: 'e2e' };
-  return revokeApprovedDecision(decide(start(), 'approve'), 1,
-    { revokedAt: at(11), revokedBy: 'workflow', reason: 'gate', cause });
-}
-
-function gate(state: 'pass' | 'fail' | 'stale' | 'absent', revision = 'r', checkoutRevision = 'r',
-  observedAt = at(13), id = `snapshot-${observedAt}`): IntegrationGateEvidence {
-  const passed = state === 'pass';
-  const receipt = passed || state === 'fail' ? { id, revision, observedAt, passed } : null;
-  return { checkout: { kind: 'present', revision: checkoutRevision, clean: true }, configured: ['e2e'], running: null, receipt,
-    gates: [{ key: 'e2e', proof: passed || state === 'stale' ? { state: passed ? 'current' : 'stale', revision, observedAt } : { state: 'absent' },
-      failure: state === 'fail' ? { state: 'current', revision, observedAt, exitCode: 1 } : null }] };
-}
-
-const mapped = (review: Review | null, gates: IntegrationGateEvidence | null = null,
-  rows = [] as ReturnType<typeof row>[], checkpoints = [] as CheckpointData[], facts: VerificationHistoryFacts = {}) =>
-  adaptVerificationHistory(review, gates, rows, checkpoints, facts);
-
 const runScope = { repositoryId: repositoryId('repo'), missionId: missionId('task-x') };
-const testVerdict = (passed: boolean) => ({ kind: 'verdict', check: 'tests', passed } as const);
 
 function retryHistory(policy?: string) {
   const { repo, appended } = inMemoryOperationalHistory();
@@ -237,6 +191,66 @@ test('a recorded tests failure shares the revocation evidence and keeps repair b
   ]);
 });
 
+function startWithReviewerPin(revision: ReturnType<typeof rev>): Review {
+  const base = start();
+  return { ...base, rounds: [{ ...base.rounds[0],
+    reviewerPolicy: { revision, mode: 'two-independent', selected: [agentFamily('claude'), agentFamily('custom')],
+      requiredApprovals: 2, independentAvailable: 2, unavailable: [], fallbackReason: null } }] };
+}
+
+test('a pinned review uses its settled gate failure to replay the repair after an equivalent checkout move', () => {
+  const reviewed = rev('b'), checkout = rev('c');
+  const revoked = revokeApprovedDecision(decide(startWithReviewerPin(reviewed), 'approve', undefined, reviewed), 1, {
+    revokedAt: at(15), revokedBy: 'workflow', reason: 'gate', cause: { kind: 'integration-gate-failure', gate: 'e2e' },
+  });
+  const result = mapped(revoked, gate('pass', checkout, checkout, at(13)), [row('repair', 'pass', 14)], [cp('repair', 'e2e')], {
+    identity: { branchHead: () => checkout, changeIdentity: head => head,
+      sameReviewedChange: (from, to, target) => from === reviewed && to === checkout && target === 'main' },
+    testsRuns: [{ id: 'red', changeIdentity: reviewed, startedAt: Date.parse(at(10)), settledAt: Date.parse(at(11)), passed: false }],
+  });
+  assert.deepEqual(entries(result), [
+    { kind: 'verdict', check: 'agent', passed: true }, testVerdict(false), { kind: 'repair', check: 'tests' }, testVerdict(true),
+  ]);
+});
+
+test('a pinned rejection and its response replay before the successor round opens (PX-0082.09)', () => {
+  const reviewed = rev('b'), checkout = rev('c');
+  const rejected = decide(startWithReviewerPin(reviewed), 'request-changes', undefined, reviewed);
+  const responded = repair(rejected, checkout);
+  const evidence = { ...gate('pass', checkout, checkout), configured: [], gates: [] };
+  const facts = { identity: { branchHead: () => checkout, changeIdentity: (head: string) => head, sameReviewedChange: () => false } };
+  const expected = [{ kind: 'verdict', check: 'agent', passed: false }, { kind: 'repair', check: 'agent' }];
+  const beforeSuccessor = mapped(responded, evidence, [], [], facts);
+  assert.deepEqual(entries(beforeSuccessor), expected);
+  assert.deepEqual(beforeSuccessor.ok && beforeSuccessor.record, { passed: [], failed: [] });
+  assert.deepEqual(entries(mapped(renewed(responded, null, checkout), evidence, [], [], facts)), expected);
+  const staleResponse = repair(decide(startWithReviewerPin(reviewed), 'request-changes'), checkout);
+  assert.deepEqual(entries(mapped(staleResponse, evidence, [], [], facts)), [{ kind: 'unmodelled-change' }]);
+});
+
+test('a pinned approval and its completed gate repair replay on the changed checkout (PX-0082.09)', () => {
+  const reviewed = rev('b'), checkout = rev('c');
+  const withSuccessor = revokeApprovedDecision(decide(startWithReviewerPin(reviewed), 'approve', undefined, reviewed), 1, {
+    revokedAt: at(15), revokedBy: 'workflow', reason: 'gate', cause: { kind: 'integration-gate-failure', gate: 'e2e' },
+  });
+  const revoked: Review = { ...withSuccessor, rounds: [withSuccessor.rounds[0]] };
+  const evidence = gate('pass', checkout, checkout, at(13));
+  const facts: VerificationHistoryFacts = {
+    identity: { branchHead: () => checkout, changeIdentity: head => head, sameReviewedChange: () => false },
+    testsRuns: [{ id: 'red', changeIdentity: reviewed, startedAt: Date.parse(at(10)), settledAt: Date.parse(at(11)), passed: false }],
+  };
+  const repairs = [row('repair', 'pass', 14)], checkpoints = [cp('repair', 'e2e')];
+  const beforeSuccessor = mapped(revoked, evidence, repairs, checkpoints, facts);
+  const expected = [
+    { kind: 'verdict', check: 'agent', passed: true }, testVerdict(false), { kind: 'repair', check: 'tests' }, testVerdict(true),
+  ];
+  assert.deepEqual(entries(beforeSuccessor), expected);
+  assert.deepEqual(beforeSuccessor.ok && beforeSuccessor.record, { passed: ['tests'], failed: [] });
+  assert.deepEqual(entries(mapped(withSuccessor, evidence, repairs, checkpoints, facts)), expected);
+  const unrelated = mapped(revoked, evidence, repairs, [cp('repair', 'other-gate')], facts);
+  assert.equal(entries(unrelated).some(entry => entry.kind === 'repair' || entry.kind === 'verdict' && entry.check === 'agent'), false);
+});
+
 test('a settled green run during a rejected review leaves the repair and later round visible (TASK-2877.02 F1)', () => {
   const time = (hour: number) => Date.parse(at(hour));
   const reviewed = rev('a'), repaired = rev('b');
@@ -286,24 +300,6 @@ test('concurrent agent and human approvals reappear when a green rerun clears th
   assert.equal(recommendation.action, 'merge');
 });
 
-test('a settled failure anchors a repair completed before approval revocation (PX-0082.04)', () => {
-  const time = (hour: number) => Date.parse(at(hour));
-  const reviewed = rev('a'), repaired = rev('b');
-  const revoked = revokeApprovedDecision(decide(start(), 'approve'), 1, {
-    revokedAt: at(15), revokedBy: 'workflow', reason: 'gate', cause: { kind: 'integration-gate-failure', gate: 'e2e' },
-  });
-  const history = mapped(revoked, gate('pass', repaired, repaired, at(13)), [row('repair', 'pass', 14)], [cp('repair', 'e2e')], {
-    identity: { branchHead: () => null, changeIdentity: head => head },
-    testsRuns: [{ id: 'red', changeIdentity: reviewed, startedAt: time(10), settledAt: time(11), passed: false }],
-  });
-  assert.deepEqual(entries(history), [
-    { kind: 'verdict', check: 'agent', passed: true }, testVerdict(false), { kind: 'repair', check: 'tests' }, testVerdict(true),
-  ]);
-  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
-  assert.ok(parsed.ok);
-  assert.equal(deriveBelief(parsed.artifact, entries(history)).ok, true);
-});
-
 test('only a human pass covering the current review round and revision can complete the POMDP record (PX-0079)', () => {
   const review = decide(start(), 'approve');
   const evidence = gate('pass', rev('a'), rev('a'));
@@ -319,6 +315,36 @@ test('only a human pass covering the current review round and revision can compl
   const red = mapped(review, gate('fail', rev('a'), rev('a')), [], [], { humanPasses: [pass] });
   assert.ok(red.ok);
   assert.deepEqual(red.record.failed, ['tests']);
+});
+
+test('history keeps the pinned post-rebase rejection and drops a rejection of the opening revision (PX-0078.01)', () => {
+  const pinned = rev('b');
+  const review = startWithReviewerPin(pinned);
+  const evidence = gate('pass', pinned, pinned);
+  const current = mapped(decide(review, 'request-changes', undefined, pinned), evidence);
+  assert.ok(current.ok);
+  assert.equal(current.tests, 'passed');
+  assert.deepEqual(current.record.failed, ['agent']);
+
+  const stale = mapped(decide(review, 'request-changes'), evidence);
+  assert.ok(stale.ok);
+  assert.deepEqual(stale.record.failed, []);
+  assert.deepEqual(stale.record.passed, ['tests']);
+
+  const later = rev('c');
+  const verdict = decide(review, 'request-changes', undefined, pinned);
+  const laterTests = gate('pass', later, later);
+  const identity = { branchHead: () => later, changeIdentity: (revision: string) => revision,
+    sameVerificationInputs: () => true, sameReviewedChange: () => false };
+  const changed = mapped(verdict, laterTests, [], [], { identity });
+  assert.ok(changed.ok);
+  assert.deepEqual(changed.record, { passed: ['tests'], failed: [] });
+
+  const equivalent = mapped(verdict, laterTests, [], [], { identity: {
+    ...identity, sameReviewedChange: (before, after, target) => before === pinned && after === later && target === 'main',
+  } });
+  assert.ok(equivalent.ok);
+  assert.deepEqual(equivalent.record.failed, ['agent']);
 });
 
 test('maps authoritative verdicts and exact repairs while wrong-revision checks reset history (TASK-2859.07, TASK-2859.08)', () => {

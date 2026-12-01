@@ -1,4 +1,6 @@
 import type { RebaseContext } from './rebase-context.js';
+import { rebaseWasInterrupted } from './rebase-context.js';
+import * as fmt from './presentation/cli-format.js';
 import { isTerminalRebaseOutcome, type RebaseObservationFields, type RebaseObservationInput,
   type RebaseObservationStage } from './ports/rebase-workflow.js';
 
@@ -39,6 +41,21 @@ export function formatInapplicableRebaseWarning(stage: 'pre-review' | 'integrati
   cause: unknown): string {
   const continuation = stage === 'pre-review' ? 'review submission' : 'integration';
   return `Could not retain ${stage} rebase inapplicability for ${missionId}: ${cause instanceof Error ? cause.message : String(cause)}. Continuing ${continuation}.`;
+}
+
+/**
+ * Give a started attempt that is ending without a terminal its failed one. The
+ * attempt a cancellation ended keeps its cancellation evidence instead.
+ * A storage failure is reported but must not replace the command's own exit status.
+ */
+export async function settleUnfinishedRebase(ctx: RebaseContext): Promise<void> {
+  if (ctx.rebaseTerminalObserved || rebaseWasInterrupted(ctx)) { return; }
+  let revisionAfter: string | null = null;
+  try { revisionAfter = currentRevision(ctx); } catch { /* The terminal does not depend on this lookup. */ }
+  try { await observeRebase(ctx, 'failed', revisionAfter); }
+  catch (cause) {
+    fmt.log.warn(`Could not retain the failed rebase observation for ${ctx.slug}: ${cause instanceof Error ? cause.message : String(cause)}`);
+  }
 }
 
 export function currentRevision(ctx: RebaseContext): string | null {

@@ -49,7 +49,9 @@ export async function isolatedForgejo(root: string) {
       const token = await api('POST', `/users/${user}/tokens`, { name: 'isolated-lifecycle', scopes: ['all'] }, user);
       fs.writeFileSync(path.join(tokens, user), token.sha1, { mode: 0o600 });
     }
-    await api('POST', '/user/repos', { name: 'probe', private: false, default_branch: 'main' });
+    // Initialize main during creation so review never races the first-push
+    // update of Forgejo's empty-repository flag, which disables the PR API.
+    await api('POST', '/user/repos', { name: 'probe', private: false, default_branch: 'main', auto_init: true });
     for (const user of ['custom', 'jev', 'parallix']) {
       await api('PUT', `/repos/human/probe/collaborators/${user}`, { permission: 'write' });
     }

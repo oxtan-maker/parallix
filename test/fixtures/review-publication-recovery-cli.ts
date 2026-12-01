@@ -9,6 +9,8 @@ import { spawn } from 'node:child_process';
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { clearOperatorStateCache } from '../../src/adapters/sqlite/adapter-factory.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
+import { MissionLifecycleService } from '../../src/application/mission-lifecycle-service.js';
+import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-identity.js';
 import { agentFamily } from '../../src/domain/agents.js';
 import { missionId, missionLabels } from '../../src/domain/mission.js';
@@ -20,8 +22,9 @@ import {
   startReview,
 } from '../../src/domain/review.js';
 import { parseReviewPublication } from '../../src/adapters/review/review-publication.js';
-import { createReviewVerbCommands } from '../../src/composition/cli-review-verbs.js';
+import { reviewVerbPorts } from '../../src/composition/cli-review-verbs.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
+import { createResolveCommand, createVerdictCommand } from '../../src/interfaces/cli/review-verbs.js';
 import { fixtureMission } from './mission-builders.js';
 import { seedGit } from './git-repository.js';
 import { copyMigratedSchema, prepareMigratedSchema } from './migrated-database.js';
@@ -72,6 +75,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       'assignee: [codex]', 'labels: [ai_sdlc]', 'dependencies: []', '---', '',
       'Disposable public CLI publication recovery exercise.', '',
     ].join('\n'));
+    const base = path.join(root, 'base');
     const initialRevision = seedGit(worktree, [
       ['init', '-qb', `mission/${slug}`],
       ['config', 'user.name', 'Disposable publication exercise'],
@@ -132,6 +136,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     copyMigratedSchema(databasePath);
     await database.open({ path: databasePath });
     const store = new SqliteMissionStore(database);
+    const lifecycle = new MissionLifecycleService(store);
     const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [agentFamily('claude')], strategy: 'random' });
     const review = startReview({ change: { kind: 'pull-request', provider: 'forgejo', id: '739', url: pull.html_url,
       sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision(revision) },
@@ -204,7 +209,9 @@ printf '%s\\n200' "$data"
     for (const key of ['PARALLIX_MISSION_SOCKET', 'PARALLIX_MISSION_TERMINAL', 'PARALLIX_OPERATION_CAPTURE',
       'PARALLIX_RESOURCE_BOUNDARY', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_WORKFLOW_OPERATION']) { delete env[key]; }
     const run = (args: string[], childEnv = env) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, pxNodeArgs(cli, args, { stopPrebuiltCoverage: false }), { cwd: worktree, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, pxNodeArgs(cli, args, { stopPrebuiltCoverage: false }), {
+        cwd: worktree, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'],
+      });
       let output = '';
       child.stdout.on('data', chunk => { output += chunk; });
       child.stderr.on('data', chunk => { output += chunk; });
@@ -213,20 +220,28 @@ printf '%s\\n200' "$data"
       child.once('exit', code => { clearTimeout(timer); resolve({ code, output }); });
     });
     // Only recovery needs a new process. Arrange both rounds through the
-    // production verb handlers without rebuilding the outer CLI on each write.
+    // production verb handlers with the already-open Mission authority.
     const runInProcess = async (command: 'verdict' | 'resolve', args: string[], commandPath: string) => {
+      const output: string[] = [];
       const previousPath = process.env.PATH;
       const previousCwd = process.cwd();
+      const collect = (line: unknown) => { output.push(String(line)); };
+      const previousLogger = setLogger({ log: collect, error: collect });
       process.env.PATH = commandPath;
       try {
         process.chdir(worktree);
-        const configuration = resolveConfiguration({ ...env, PATH: commandPath });
-        await createReviewVerbCommands(worktree, configuration)[command](args);
-        return { code: 0, output: '' };
+        const ports = reviewVerbPorts({
+          rootDir: worktree, configuration: resolveConfiguration({ ...env, PATH: commandPath }),
+          mission: { store, lifecycle },
+        });
+        const createCommand = command === 'resolve' ? createResolveCommand : createVerdictCommand;
+        await createCommand(ports)(args);
+        return { code: 0, output: output.join('\n') };
       } catch (error) {
-        return { code: 1, output: String(error) };
+        return { code: 1, output: [...output, String(error)].join('\n') };
       } finally {
         process.chdir(previousCwd);
+        setLogger(previousLogger);
         if (previousPath === undefined) { delete process.env.PATH; } else { process.env.PATH = previousPath; }
       }
     };
@@ -295,10 +310,10 @@ printf '%s\\n200' "$data"
     if (loaded.kind !== 'found') { throw new Error('fixture mission disappeared'); }
     const next = beginNextReviewRound(loaded.mission.review!, agentFamily('claude'), agentFamily('codex'), new Date().toISOString(), eligibility);
     await store.save({ ...loaded.mission, status: 'review', rawStatus: 'review', closedAt: null, review: next }, loaded.version);
-    // PR discovery can use the fixture's fallback tokens. The dry-run caller
-    // itself has no token, so it does not wait for a new reviewer verdict.
+    // Retained publication recovery has the queued reviewer's token. The dry
+    // run uses a tokenless observer to avoid the subsequent idle verdict poll.
     const resumed = options.deferHistoricalReview
-      ? await run(['review', slug, '--dry-run'], { ...env, FORGEJO_USER: 'fixture-dry-run' }) : null;
+      ? await run(['review', slug, '--dry-run'], { ...env, FORGEJO_USER: 'fixture-observer', FORGEJO_TOKEN: '' }) : null;
     if (resumed) {
       assert.equal(resumed.code, 0, resumed.output);
       assert.match(resumed.output, /Ignoring superseded review publication for round 1; current round is 2/);

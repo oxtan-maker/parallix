@@ -18,8 +18,8 @@ export function renderClassifierStatistics(input: ClassifierStatisticsInput | nu
   const firstSample = cells[0]?.firstSampleAt ?? 'none recorded';
   return [
     'PR Classification analysis',
-    ...table(['Period', 'Round kind', 'Decided rounds', 'Classifier', 'General reviewer',
-      'Classifier share of decisions', 'Classifier not attempted', 'Attempted, fell back', 'Classifier called', 'Classifier cleared', 'Classifier returned'], rows,
+    ...table(['Period', 'Round kind', 'Decided rounds', 'Jev contribution', 'General reviewer decision',
+      'Jev contribution share', 'Jev not attempted', 'Attempted, fell back', 'Jev called', 'Jev cleared', 'Jev returned'], rows,
     new Set([2, 3, 4, 5, 6, 7, 8, 9, 10])),
     `Sample coverage starts: ${firstSample}. Partial applies to sample measurements only; samples use sample time.`,
     '',
@@ -28,7 +28,7 @@ export function renderClassifierStatistics(input: ClassifierStatisticsInput | nu
       ['Without omissions', ...cells.map(s => count(s, s?.clearsWithoutOmissions ?? 0))],
       ['Historical unknown', ...cells.map(s => count(s, s?.clearsOmissionsUnknown ?? 0))],
     ], new Set([1, 2])),
-    '', 'Fallback reasons (sampled review rounds routed to the general reviewer)',
+    '', 'Fallback reasons (sampled review rounds where Jev did not contribute)',
     ...table(['Reason', 'This week', 'Last week'], reasonRows, new Set([1, 2])),
   ].join('\n');
 }

@@ -1,5 +1,6 @@
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { integrationBounceSeams } from '../../helpers/integration-bounce-seams.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
@@ -601,6 +602,7 @@ const executionContext = mockModule<typeof import('../../../src/adapters/git/mis
     fs.mkdirSync(path.join(FAKE_ROOT, 'notes'), { recursive: true });
     fs.writeFileSync(path.join(FAKE_ROOT, UNRELATED_DIRTY_FILE), 'leave me out');
     mock.method(gitModule, 'git', (args: Parameters<(typeof gitModule)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('branch') || args.includes('status') || args.includes('merge')) return { signal: null,  status: 0, stdout: '', stderr: '' };
       if (args.includes('diff') && args.includes('--cached') && args.includes('--name-only')) {
@@ -646,6 +648,7 @@ const executionContext = mockModule<typeof import('../../../src/adapters/git/mis
     console.log = message => logs.push(String(message));
     console.error = message => errors.push(String(message));
     mock.method(gitModule, 'git', (args: Parameters<(typeof gitModule)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('carrying-commit'); }
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('branch') || args.includes('status') || args.includes('merge')) return { signal: null,  status: 0, stdout: '', stderr: '' };
       if (args.includes('diff') && args.includes('--cached')) return { signal: null,  status: 0, stdout: `${MISSION_PAYLOAD}\0`, stderr: '' };

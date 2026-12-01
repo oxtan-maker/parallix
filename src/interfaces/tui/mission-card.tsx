@@ -106,8 +106,10 @@ function ReviewProgressLines({ card, width }: { card: MissionCardFacts; width: n
   const progress = card.reviewProgress;
   if (!progress) { return null; }
   const approvals = `${progress.requiredApprovals}/${progress.requiredApprovals} approval${progress.requiredApprovals === 1 ? '' : 's'}`;
+  const contribution = progress.classifierContribution;
   return <>
     <Text wrap="truncate-end" color="cyan">{truncate(`R${progress.round} · ${approvals} · independent ${progress.independentAvailable}`, width)}</Text>
+    {contribution && <Text wrap="truncate-end" color="gray">{truncate(`Jev · replaces ${contribution.replacedReviewer}`, width)}</Text>}
     {progress.reviewers.map(reviewer => <Text key={`${reviewer.runLabel}:${reviewer.state}`} wrap="truncate-end" color={reviewer.state === 'failed' ? 'red' : 'gray'}>
       {truncate(`${reviewer.reviewerLabel} · ${reviewer.state} · ${reviewer.runLabel}${reviewer.outcome ? ` · ${reviewer.outcome}` : ''}`, width)}
     </Text>)}

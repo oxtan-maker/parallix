@@ -92,9 +92,9 @@ function coordinateMutation(direct: AdmissionPlan, invocation: { cwd: string; ar
   const marker = path.join(temporary, 'started');
   return {
     refusal: null, scopeRoot: dirs.worktreeGitDir, command: 'flock',
-    // The fixed shell marks actual execution, distinguishing a hook's exit 75
-    // from flock's contention code. All Git arguments remain positional data.
-    args: ['-n', '-E', '75', slot, 'sh', '-c', 'printf started > "$1"; shift; exec "$@"', 'px-git', marker, 'git', ...args],
+    // Keep the lock descriptor across exec and let the runner observe Git
+    // directly. The marker distinguishes Git's exit 75 from lock contention.
+    args: ['-F', '-n', '-E', '75', slot, 'sh', '-c', 'printf started > "$1"; shift; exec "$@"', 'px-git', marker, 'git', ...args],
     options: { ...options, env: { ...env, PARALLIX_GIT_ADMISSION: JSON.stringify({ ...active, [slot]: marker }) } },
     policy, probe, progress, diagnostic: () => held?.diagnostics ?? slot,
     busy(status: number | null) {

@@ -405,6 +405,15 @@ describe("recorded implementer dispatch", () => {
       assert.deepEqual(h.exitCodes, [0]);
     });
   }
+  test('a fallback implementer resolves a conflict while the Mission stays in integration (wr-rebase-fallback-record-in-integration)', async () => {
+    const store = inMemoryTransitionStore(fixtureMission('task-2503', { status: 'integration', assignee: agentFamily('codex'), review: null }));
+    const h = sharedConflictHarness({ missionServices: async () => ({ store, lifecycle: new MissionLifecycleService(store) }),
+      startAgent: async () => ({ agent: 'custom', result: { status: 0 } }) });
+    await run(h);
+    assert.deepEqual(h.exitCodes, [0], h.lines.join('\n'));
+    assert.deepEqual([store.mission().status, store.mission().assignee], ['integration', 'codex']);
+    assert.deepEqual(store.events, [], 'the substitute launch writes no lane event');
+  });
   test('missing database identity cannot use stale files (TASK-2778)', async () => {
     const store = inMemoryTransitionStore(fixtureMission('task-2503'));
     const h = sharedConflictHarness({ missionServices: async () => ({ store }),
@@ -967,5 +976,3 @@ describe('rebase Git lock contention recovery', () => {
     assert.match(output, /Rebase failed with a non-conflict error\./);
   });
 });
-
-// Recovery admission checks use the same incident harness and retain its contract assertions.

@@ -273,8 +273,8 @@ test('final integration gate identity rejects a dirty or wrong selected root bef
   const final = captureFinalIntegrationTree(root, {
     gitRunner(args) {
       if (args.includes('status')) return { status: 0, stdout: '', stderr: '' };
-      if (args.includes('HEAD^{tree}')) return { status: 0, stdout: 'tree-final\n', stderr: '' };
-      return { status: 0, stdout: 'commit-final\n', stderr: '' };
+      assert.deepEqual(args.slice(2), ['show', '-s', '--no-show-signature', '--no-notes', '--format=%H%n%T', 'HEAD']);
+      return { status: 0, stdout: 'commit-final\ntree-final\n', stderr: '' };
     }
   });
   assert.deepEqual(final, { ok: true, rootDir: path.resolve(root), commit: 'commit-final', tree: 'tree-final' });

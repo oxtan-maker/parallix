@@ -186,6 +186,7 @@ function logReviewProgress(missionData: StatusMissionData, log: (_msg: string) =
   if (!progress) { return; }
   log(`Review progress: round ${progress.round}, revision ${progress.revision}`);
   log(`  Selected reviewers: ${progress.selected.join(', ')}; independent available: ${progress.independentAvailable}; required agent approvals: ${progress.requiredApprovals}`);
+  if (progress.classifierContribution) { log(`  Jev contribution: ${progress.classifierContribution.source.decisionId}; replaces ${progress.classifierContribution.replacedReviewer}; exact revision ${progress.classifierContribution.source.candidateRevision}`); }
   for (const reviewer of progress.reviewers) {
     const outcome = reviewer.outcome ? `; outcome ${reviewer.outcome}` : '';
     const status = reviewer.status === null ? '' : `; exit ${reviewer.status}`;
@@ -195,7 +196,6 @@ function logReviewProgress(missionData: StatusMissionData, log: (_msg: string) =
   for (const blocker of progress.blockers) { log(`  Blocker: ${blocker}`); }
   log(`  Next action: ${progress.nextAction.replace(/^Run /, '')}`);
 }
-
 function logReviewPublicationGaps(missionData: StatusMissionData, log: (_msg: string) => void): void {
   for (const gap of missionData.reviewPublicationGaps ?? []) {
     const error = gap.error ? ` (${gap.error})` : '';

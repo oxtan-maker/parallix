@@ -99,7 +99,8 @@ export async function seedRetainedRepair(phase: RetainedRepairPhase, t: TestCont
   command = phase === 'failed-check' ? 'false' : ':', slug = 'task-repair-recovery') {
   // POMDP owns verification scheduling, so this fixture pins a usable policy; the repair's proof is a
   // committed change the policy-selected integration gate checks.
-  const fixture = await openRepairFixture({ slug, verificationPolicy: fixturePolicyBinding() });
+  const fixture = await openRepairFixture({ slug,
+    configuredVerification: phase !== 'recovery', verificationPolicy: fixturePolicyBinding() });
   const priorConfinement = process.env.PARALLIX_NO_BUBBLEWRAP;
   process.env.PARALLIX_NO_BUBBLEWRAP = '1';
   t.after(async () => {

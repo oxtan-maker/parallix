@@ -2,6 +2,7 @@ import { StructuredFailure, failureReasonFromCause } from '../../../domain/failu
 import { resolveVerificationResource, usesAdmittedVerification } from '../../config/product-config.js';
 import { assertIndependentGateInvocation } from '../../../application/ports/gate-admission.js';
 import { runConfiguredVerification } from '../../verification/configured-verification.js';
+import { createGitChangeIdentity } from '../../git/change-identity.js';
 import { commitDirtyFiles } from '../../git/commit-dirty-files.js';
 import { verificationEnvironment } from '../../config/verification-environment.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
@@ -132,6 +133,7 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
       get run() { return git.run; },
       getCurrentBranch: (rootDir) => git.getCurrentBranch(rootDir),
       getWorktreeStatus: (rootDir) => git.getWorktreeStatus(rootDir),
+      changeIdentity: createGitChangeIdentity,
     },
     missionUtils: {
       inferSlug: (explicitSlug) => missionUtils.inferSlug(explicitSlug),
@@ -232,7 +234,8 @@ export type ReviewPreparationAdapterOptions = PerformReviewPreparationOptions & 
   reviewIdentity?: string | null;
 };
 function performReviewPreparation(slug: string, options: ReviewPreparationAdapterOptions) {
-  return new ReviewPreparationCommandUseCase(createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext)).performReviewPreparation(slug, options);
+  const ports = createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext);
+  return new ReviewPreparationCommandUseCase(ports).performReviewPreparation(slug, options);
 }
 
 /** @see ReviewPreparationCommandUseCase.resolveReviewPreparationReviewAssignment */

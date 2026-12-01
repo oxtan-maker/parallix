@@ -1,4 +1,4 @@
-import { fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
 // TASK-2368: a mission whose review is being run by a live agent session must
 // not be queued as human attention ("Awaiting review decision").
 import test from 'node:test';
@@ -60,7 +60,8 @@ test('review recovery maps settlement, intervention and liveness facts to exactl
   assert.equal(pending?.action, 'refuse-unconfirmed');
   assert.ok(pending?.evidence.some(line => line.includes('termination is unconfirmed')), 'the retained stop evidence travels with the refusal');
   assert.equal(decideReviewRecovery('task-2830', { phase: 'reviewing', humanStop: null, workflow: { id: 'op-1', phase: 'executing', reason: null }, liveness: { ...absent, workflow: true } }), null, 'a live round needs no recovery');
-  assert.equal(decideReviewRecovery('task-2830', { phase: 'approved', humanStop: 'MAX_ATTEMPTS', workflow: null, liveness: absent }), null);
+  assert.equal(decideReviewRecovery('task-2830', { phase: 'approved', humanStop: null, workflow: null, liveness: absent }), null);
+  assert.equal(decideReviewRecovery('task-2830', { phase: 'approved', humanStop: 'action limit 40 reached', workflow: null, liveness: absent })?.action, 'acknowledge-and-resume');
   assert.equal(decideReviewRecovery('task-2830', { phase: 'awaiting-review', humanStop: null, workflow: null, liveness: absent }), null);
 });
 
@@ -146,14 +147,14 @@ function pendingReview(): Review {
   };
 }
 
-function makeBuilder(runningSessions: readonly RunningAgentSession[] | null): BoardProjectionBuilder {
+function makeBuilder(runningSessions: readonly RunningAgentSession[] | null, review = pendingReview()): BoardProjectionBuilder {
   const missions: MissionReadAdapter = {
-    async loadAllMissions() { return [reviewLaneMission()]; },
-    async loadMission(id) { return id === reviewed ? reviewLaneMission() : null; },
+    async loadAllMissions() { return [{ ...reviewLaneMission(), review }]; },
+    async loadMission(id) { return id === reviewed ? { ...reviewLaneMission(), review } : null; },
     getSourceFacts() { return [{ source: 'task-markdown', status: 'fresh' as const, value: 'loaded' }]; },
   };
   const reviews: ReviewReadAdapter = {
-    async loadReviews(ids) { return new Map(ids.map((id) => [id, { review: pendingReview(), approval: null }])); },
+    async loadReviews(ids) { return new Map(ids.map((id) => [id, { review, approval: null }])); },
   };
   const gates: GateReadAdapter = { async observeGate() { return 'passed'; } };
   const agents: AgentReadAdapter = {
@@ -170,6 +171,33 @@ function makeBuilder(runningSessions: readonly RunningAgentSession[] | null): Bo
   const operationLog: OperationLogReadAdapter = { async loadOperationLog() { return []; } };
   return new BoardProjectionBuilder(missions, reviews, gates, agents, git, operationLog);
 }
+
+test('the board offers recovery for an approved round with a current verification stop (PX-0082.09)', async () => {
+  const approved = approvedReview(String(reviewed), {
+    startedAt: '2026-08-12T09:00:00.000Z', decidedAt: '2026-08-12T10:00:00.000Z',
+  });
+  const reason = 'ACTION_HISTORY_UNAVAILABLE: action ledger unavailable';
+  for (const [requestedAt, decidedAt, current] of [
+    ['2026-08-12T09:59:00.000Z', '2026-08-12T10:00:00.000Z', false],
+    ['2026-08-12T10:01:00.000Z', '2026-08-12T10:00:00.000Z', true],
+    ['malformed stop time', '2026-08-12T10:00:00.000Z', true],
+    ['2026-08-12T09:59:00.000Z', 'malformed approval time', true],
+  ] as const) {
+    const [round] = approved.rounds;
+    assert.equal(round.decision?.kind, 'approved');
+    const review: Review = { ...approved, rounds: [{ ...round, decision: { ...round.decision, decidedAt } }],
+      intervention: { requestedAt, requestedBy: 'workflow', reason } };
+    const board = await makeBuilder([], review).build();
+    const card = board.stages.flatMap(stage => stage.cards).find(item => item.id === reviewed);
+    assert.ok(card);
+    assert.equal(card.reviewPhase, 'approved');
+    assert.equal(card.reviewHumanStop, current ? reason : null);
+    const recovered = await projectReviewRecoveryCard(card, async () => ({ workflow: null,
+      liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }));
+    assert.equal(recovered.reviewRecovery?.action, current ? 'acknowledge-and-resume' : undefined);
+    if (current) { assert.match(recovered.reviewRecovery!.guidance, /ACTION_HISTORY_UNAVAILABLE.*px review task-2274/); }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Board classification

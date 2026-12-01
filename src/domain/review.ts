@@ -1,4 +1,4 @@
-import { operatorDecisionSource, revocationSuccessorRevision, type ApprovalRevocationCandidate, type OperatorReviewSource, type ReviewApprovalSource, type ReviewDecisionRevocation, type ReviewDecisionSupersession } from './review-decision-source.js';
+import { isStaleApprovalCause, operatorDecisionSource, revocationSuccessorRevision, type ApprovalRevocationCandidate, type OperatorReviewSource, type ReviewApprovalSource, type ReviewDecisionRevocation, type ReviewDecisionSupersession } from './review-decision-source.js';
 export { operatorDecisionSource } from './review-decision-source.js';
 export type { OperatorReviewSource, ReviewApprovalSource, ReviewDecisionRevocation, ReviewDecisionSupersession, ReviewRevocationCause } from './review-decision-source.js';
 import { assertReviewPhaseTransition, type ReviewPhase } from './review-phase-policy.js';
@@ -510,6 +510,33 @@ export function currentReviewRound(review: Review): ReviewRound {
   return review.rounds[review.rounds.length - 1];
 }
 
+export function isPausedImplementerDisposition(disposition: unknown): boolean {
+  return disposition === 'BLOCKED' || disposition === 'PARKED';
+}
+
+/** The latest reply for this implementer turn takes precedence over the round projection. */
+export function currentImplementerPaused(review: Review, implementer: AgentFamily): boolean {
+  const round = currentReviewRound(review);
+  const startedAt = Date.parse(round.decision?.decidedAt ?? round.startedAt);
+  const reply = review.reviewEvents.findLast(event => event.eventType === 'implementer_disposition'
+    && event.roundNumber === round.number && event.actor === implementer && Date.parse(event.createdAt) >= startedAt);
+  return isPausedImplementerDisposition(reply?.disposition ?? round.disposition);
+}
+
+/** The approval withdrawn to open the current round, including after it receives a verdict. */
+export function previousApprovalWithdrawal(review: Review | null | undefined) {
+  const prior = review?.rounds.at(-2);
+  if (prior?.decision?.kind !== 'approved' || !prior.decision.revocation) { return null; }
+  return { round: prior.number, decision: prior.decision, revocation: prior.decision.revocation };
+}
+
+/** Find the undecided successor of a withdrawn approval. */
+export function pendingApprovalSuccessor(review: Review | null | undefined) {
+  const withdrawal = previousApprovalWithdrawal(review);
+  const round = review?.rounds.at(-1);
+  return withdrawal && round?.decision === null ? { round, revocation: withdrawal.revocation } : null;
+}
+
 /** The review lane a returned round actually left. */
 export function reviewReturnStage(round: ReviewRound): 'agent-review' | 'human-review' {
   return round.decision?.kind === 'changes-requested' && round.decision.source?.kind === 'operator'
@@ -587,7 +614,7 @@ export function openRepairFromReview(
   const previous = review.rounds[review.rounds.length - 2];
   if (round.decision === null && previous?.decision?.kind === 'approved'
     && previous.decision.revocation && previous.decision.revocation.cause?.kind !== 'operator'
-    && previous.decision.revocation.cause?.kind !== 'stale-approval') {
+    && !isStaleApprovalCause(previous.decision.revocation.cause)) {
     return withdrawnRepairObligation(round, previous, previous.decision.revocation, successCriteria, recordedRows);
   }
   return null;
@@ -622,19 +649,36 @@ export function replaceCurrentRound(review: Review, round: ReviewRound): Review[
   return [first, ...rest.slice(0, -1), round];
 }
 
+/** Bind a prepared candidate to its undecided round while keeping its recorded history. */
+export function bindPreparedReviewRevision(review: Review, revision: ChangeRevision,
+  assignment?: Pick<ReviewRound, 'reviewer' | 'implementer' | 'startedAt'>): Review {
+  const round = currentReviewRound(review);
+  if (round.decision) { throw new Error('Review preparation requires an undecided round'); }
+  return { ...review, rounds: replaceCurrentRound(review, {
+    ...round, ...assignment, phase: 'reviewing', subject: { ...round.subject, revision },
+  }) };
+}
+
 export function reviewStatus(review: Review): ReviewStatus {
   const round = currentReviewRound(review);
-  // An approved current round is terminal: the domain forbids requesting a
-  // human intervention on an already-approved review, so any intervention still
-  // present is a stale one from a superseded round. Reporting it here would let
-  // that stale flag block a legitimately approved review (approve transitions,
-  // integration). Approved wins over a stale intervention; a genuinely pending
-  // intervention only matters while the current round is still open.
+  // A verification stop can pause the workflow while its round's decision stays
+  // approved. Use currentReviewIntervention for workflow admission and recovery.
   if (round.decision?.kind === 'approved' && !round.decision.revocation) { return 'approved'; }
-  if (review.intervention) { return 'human-intervention'; }
+  if (currentReviewIntervention(review)) { return 'human-intervention'; }
   if (round.response) { return 'ready-for-next-round'; }
   if (round.decision?.kind === 'changes-requested') { return 'awaiting-implementation'; }
   return 'awaiting-review';
+}
+
+/** An effective approval supersedes an earlier stop. Unknown times cannot supersede it. */
+export function currentReviewIntervention(review: Review | null | undefined): Review['intervention'] {
+  const intervention = review?.intervention;
+  if (!review || !intervention) { return null; }
+  const decision = currentReviewRound(review).decision;
+  if (decision?.kind !== 'approved' || decision.revocation) { return intervention; }
+  const requestedAt = Date.parse(intervention.requestedAt);
+  const decidedAt = Date.parse(decision.decidedAt);
+  return requestedAt < decidedAt ? null : intervention;
 }
 
 /**
@@ -966,8 +1010,8 @@ export function requestReviewIntervention(
   review: Review,
   intervention: ReviewIntervention,
 ): Review {
-  if (reviewStatus(review) === 'approved') {
-    throw new Error('Approved review cannot request human intervention');
+  if (reviewStatus(review) === 'approved' && intervention.requestedBy !== 'workflow') {
+    throw new Error('Only the workflow can request intervention after an approval');
   }
   if (!intervention.reason.trim() || !intervention.requestedAt.trim()) {
     throw new Error('Human intervention requires a reason and time');
@@ -996,7 +1040,7 @@ export function resumeReview(review: Review): Review {
  */
 export function invalidateBlocker(review: Review, startedAt: string): Review {
   const round = currentReviewRound(review);
-  if (round.disposition !== 'BLOCKED' && round.disposition !== 'PARKED') {
+  if (!isPausedImplementerDisposition(round.disposition)) {
     throw new Error('Review is not blocked; nothing to invalidate');
   }
   if (!startedAt.trim()) { throw new Error('Continuing a blocked review requires a start time'); }

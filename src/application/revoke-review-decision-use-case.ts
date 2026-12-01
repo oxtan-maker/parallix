@@ -6,22 +6,19 @@ import { changeRevision, revokeApprovedDecision, reviewStatus, type Review, type
 import { applyOperatorCorrection } from '../domain/operator-review-correction.js';
 import { assessApprovalCoverage, recordApprovalSuperseded, type ApprovalCoverage } from '../domain/approval-coverage.js';
 import type { ApprovalRevocationCandidate } from '../domain/review-decision-source.js';
-import { observeLandedChange, type ChangeIdentityPort, type StaleApprovalTarget } from './approval-coverage.js';
+import { observeLandedChange, type ChangeIdentityPort } from './approval-coverage.js';
+import type { ApprovalRevocationRequest, StaleApprovalTarget } from './ports/approval-revocation.js';
 import { durableHumanHandoff } from './review-recovery.js';
+import { completedApprovalRepair } from './integrate/test-repair-checkpoints.js';
 
-export interface RevokeReviewDecisionRequest {
+export interface RevokeReviewDecisionRequest extends ApprovalRevocationRequest {
   readonly slug: string;
-  readonly round: number;
-  readonly reason: string;
-  readonly operator: string;
   readonly occurredAt: string;
   readonly expectedVersion?: number;
   /** Operation that observed an unrecorded branch move. */
   readonly recordedBy?: string;
   /** The operator's own correction, recorded atomically with its approval stand-down. */
   readonly correction?: { readonly findings: readonly ReviewFinding[]; readonly comment: string | null };
-  /** Automatic review entry may stand down only the approval and candidate it observed. */
-  readonly staleApproval?: StaleApprovalTarget;
 }
 
 export interface ReviewProviderRevocationPort {
@@ -106,15 +103,20 @@ export class RevokeReviewDecisionUseCase {
     }
     const blocked = durableHumanHandoff(mission);
     if (blocked) { throw new Error(blocked); }
-    this.requireStaleApproval(request.round, request.staleApproval, coverage, observation?.landedRevision);
+    this.requireStaleApproval(mission, request, request.staleApproval, coverage, observation?.landedRevision, identity);
     const candidate = { kind: 'stale' as const, revision: changeRevision(request.staleApproval.candidateRevision) };
     return { review: revokeWithOperatorCorrection(observed, request, candidate), candidate };
   }
 
-  private requireStaleApproval(round: number, target: StaleApprovalTarget, coverage: ApprovalCoverage | null, head?: string | null): void {
-    if (coverage?.kind !== 'stale' || coverage.round !== round || coverage.approvedRevision !== target.approvedRevision
+  private requireStaleApproval(mission: Mission, request: RevokeReviewDecisionRequest, target: StaleApprovalTarget,
+    coverage: ApprovalCoverage | null, head: string | null | undefined, identity: ChangeIdentityPort | null): void {
+    if (coverage?.kind !== 'stale' || coverage.round !== request.round || coverage.approvedRevision !== target.approvedRevision
       || head !== target.candidateRevision) {
       throw new Error('Approval coverage or the candidate changed during review entry');
+    }
+    const repair = request.repairCompletion;
+    if (repair && completedApprovalRepair(mission, repair.worktree, head, identity?.sameReviewedChange)?.incidentId !== repair.incidentId) {
+      throw new Error('The Mission no longer records the completed tests repair for this candidate');
     }
   }
 
@@ -136,7 +138,7 @@ function revokeWithOperatorCorrection(review: Review, request: RevokeReviewDecis
     revokedAt: request.occurredAt,
     revokedBy: request.operator,
     reason: request.reason,
-    cause: { kind: candidate?.kind === 'stale' ? 'stale-approval' : 'operator' },
+    cause: { kind: request.repairCompletion ? 'completed-tests-repair' : candidate?.kind === 'stale' ? 'stale-approval' : 'operator' },
   }, candidate);
   return request.correction ? applyOperatorCorrection(revoked, {
     ...request.correction,
@@ -149,5 +151,6 @@ function invalidRevocationRequest(request: RevokeReviewDecisionRequest): Applica
   if (!request.reason.trim()) { return failure('validation', 'Revocation requires --reason <text> from the operator'); }
   if (!request.operator.trim()) { return failure('validation', 'Revocation requires --operator <name>; it is an operator-only command'); }
   if (!Number.isSafeInteger(request.round) || request.round < 1) { return failure('validation', 'Revocation requires --decision <round-number>'); }
+  if (request.repairCompletion && (!request.staleApproval || request.correction)) { return failure('validation', 'Completed tests repair requires an exact stale approval target'); }
   return null;
 }

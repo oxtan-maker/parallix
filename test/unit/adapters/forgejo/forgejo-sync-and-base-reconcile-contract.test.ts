@@ -125,6 +125,10 @@ describe("syncMerged retry on stale info", () => {
         fetchCalls.push(b);
         return { stdout: '', stderr: '', signal: null,  status: 0 };
       },
+      gitDelete: ref => {
+        assert.equal(ref, branch);
+        return { stdout: '', stderr: '', signal: null, status: 0 };
+      },
       apiCall: forgejoApiFixture((method, path) => {
         if (path.includes('/merge')) return { ok: true as const };
         return { ok: true as const, data: {} };
@@ -136,7 +140,7 @@ describe("syncMerged retry on stale info", () => {
     if (!result.ok) {
       console.error('syncMerged failed:', result);
     }
-    assert.strictEqual(result.ok, true, 'syncMerged should succeed after retry');
+    assert.deepEqual(result, { ok: true, prNumber: 1065, branchDeleted: true });
 
     // Verify sequence
     // 1. Push to master (primary)
@@ -193,12 +197,16 @@ describe("syncMerged retry on stale info", () => {
         return { stdout: '', stderr: '', signal: null,  status: 0 };
       },
       gitFetch: () => ({ stdout: '', stderr: '', signal: null,  status: 0 }),
+      gitDelete: ref => {
+        assert.equal(ref, branch);
+        return { stdout: '', stderr: '', signal: null, status: 0 };
+      },
       apiCall: forgejoApiFixture((method, path) => ({ ok: true as const }))
     } satisfies NonNullable<Parameters<typeof syncMerged>[2]>;
 
     const result = await syncMerged(branch, mergedCommit, options);
 
-    assert.strictEqual(result.ok, true);
+    assert.deepEqual(result, { ok: true, prNumber: 1065, branchDeleted: true });
 
     // Sequence:
     // 1. push master

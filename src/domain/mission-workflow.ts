@@ -27,7 +27,7 @@ import {
 } from './review.js';
 
 /** Why a mission returns to implementation; recorded on a withdrawn approval. */
-export type ReboundCause = Exclude<ReviewRevocationCause, { readonly kind: 'operator' | 'stale-approval' }>;
+export type ReboundCause = Exclude<ReviewRevocationCause, { readonly kind: 'operator' | 'stale-approval' | 'completed-tests-repair' }>;
 
 const REBOUND_REASONS: Record<ReboundCause['kind'], string> = {
   'integration-gate-failure': 'Integration gates failed; the mission returned to implementation for repair.',

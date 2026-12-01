@@ -1,18 +1,13 @@
 import type { Review, ReviewRound } from '../../domain/review.js'; import type { CheckpointData } from '../../domain/checkpoint.js';
 import { isEffectiveReviewerResult } from '../../domain/reviewer-result.js';
-import type { MissionStore } from '../domain-ports.js';
-import type { GateEvidenceReader, GateEvidenceScope, IntegrationGateEvidence } from '../ports/gate-evidence.js';
+import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
+import type { GateEvidenceScope, IntegrationGateEvidence } from '../ports/gate-evidence.js';
 import type { LifecycleHistoryEntry, OperationalHistoryEntry } from '../ports/operation-history.js';
-import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import { DECLARED_GATES_RETURN_STAGE, parseWorkflowReturnIdentity } from '../../domain/board-event.js';
-import type { OperationalHistoryService } from '../services/operational-history-service.js';
 import { missionApprovalCoverage, type ChangeIdentityPort } from '../approval-coverage.js';
-import { observedRebases } from '../projections/verification-observation-reader.js';
 import { verificationHistoryRecord, type BeliefRecord, type VerificationHistoryEntry } from './belief.js';
-import { HUMAN_REVIEW_PASS_EVENT } from '../ports/verification-policy.js';
 import { currentHumanReviewPass } from './human-review-pass.js';
-import { REVIEW_START_DECISION_EVENT } from './review-start-decision.js';
-import { REVIEW_START_OUTCOME_EVENT, settledTestsRuns, testsRunsForChanges, type SettledTestsRun } from './review-start-outcome.js';
+import { testsRunsForChanges, type SettledTestsRun } from './review-start-outcome.js';
 /**
  * The executor receipt supplies the current pass or failure. Gate rows without
  * a receipt indicate evidence that cannot certify the current checkout and plan.
@@ -69,12 +64,16 @@ function repairsFrom(rows: readonly OperationalHistoryEntry[], checkpoints: read
   }
   return [...repairs.values()];
 }
+function isOperatorCorrection(round: ReviewRound): boolean {
+  return round.decision?.kind === 'changes-requested' && round.decision.source?.kind === 'operator';
+}
 function changeSlots(round: ReviewRound, decided: number, label: string): Slot[] {
-  const check = round.decision?.kind === 'changes-requested' && round.decision.source?.kind === 'operator' ? 'human' : 'agent';
+  const check = isOperatorCorrection(round) ? 'human' : 'agent';
   const effective = new Map<string, NonNullable<ReviewRound['reviewerResults']>[number]>();
   if (check === 'human') {
+    const governed = reviewerRequirementRevision(round);
     for (const result of round.reviewerResults ?? []) {
-      if (result.revision === round.subject.revision && isEffectiveReviewerResult(result)
+      if (result.revision === governed && isEffectiveReviewerResult(result)
         && !effective.has(result.agentFamily)) { effective.set(result.agentFamily, result); }
     }
   }
@@ -100,17 +99,31 @@ function incidentRepair(gate: string, failed: number, next: ReviewRound | undefi
   return repairs.find(item => item.complete && item.gates.has(gate)
     && item.at >= failed && item.at <= nextDecision);
 }
+
+function incidentFailureRun(runs: readonly Slot[], approved: number, revoked: number,
+  repairFor: (_failedAt: number) => Repair | undefined): Slot | undefined {
+  const window = runs.filter(slot => slot.at >= approved && slot.at <= revoked);
+  const latest = window.at(-1);
+  if (latest?.entry.kind !== 'verdict') { return undefined; }
+  if (!latest.entry.passed) { return latest; }
+  // If the same change ran green during repair, its earlier failure still anchors closeout.
+  const red = window.findLast(slot => slot.entry.kind === 'verdict' && !slot.entry.passed);
+  const repair = red && repairFor(red.at);
+  return repair && latest.at <= repair.at ? red : undefined;
+}
+
 function integrationIncidentSlots(round: ReviewRound, next: ReviewRound | undefined,
   repairs: readonly Repair[], decision: ApprovedDecision, label: string, runSlots: readonly Slot[]): Slot[] {
   const revocation = decision.revocation;
   if (revocation?.cause?.kind !== 'integration-gate-failure' || !revocation.cause.gate) { return []; }
+  const { gate } = revocation.cause;
   const failed = instant(revocation.revokedAt, `${label} gate failure`);
   const approved = instant(decision.decidedAt, `${label} decision`);
-  const latestRun = runSlots.findLast(slot => slot.at >= approved && slot.at <= failed);
-  const existing = latestRun?.entry.kind === 'verdict' && !latestRun.entry.passed ? latestRun : undefined;
+  const repairFor = (failedAt: number) => incidentRepair(gate, failedAt, next, repairs);
+  const existing = incidentFailureRun(runSlots, approved, failed, repairFor);
   const failure: Slot = existing ?? { at: failed, order: round.number * 10 + 2, entry: { kind: 'verdict', check: 'tests', passed: false } };
   // Closeout can revoke the old approval after the repair and its green rerun have already completed.
-  const repairedAt = incidentRepair(revocation.cause.gate, failure.at, next, repairs)?.at;
+  const repairedAt = repairFor(failure.at)?.at;
   const slots = existing ? [] : [failure];
   if (repairedAt !== undefined) {
     slots.push({ at: repairedAt, order: Math.max(round.number * 10 + 3, failure.order + 1),
@@ -140,7 +153,7 @@ function sameChange(left: ReviewRound['subject']['change'], right: ReviewRound['
  */
 function expectedNextRevision(prior: ReviewRound): string | null {
   if (prior.response) { return prior.response.resultingRevision; }
-  return prior.subject.revision;
+  return reviewerRequirementRevision(prior);
 }
 function hasSameRevisionIdentity(left: string | null, right: string | null, targetBranch: string,
   identity: ChangeIdentityPort | undefined, sourceBranch?: string): boolean {
@@ -159,44 +172,78 @@ function hasSameRevisionIdentity(left: string | null, right: string | null, targ
  * decision revision. Their round subject still identifies the rejection.
  */
 function decisionRevision(round: ReviewRound) {
-  const decision = round.decision;
-  return decision?.revision
-    ?? (decision?.kind === 'changes-requested' && decision.source?.kind === 'operator' ? round.subject.revision : null);
+  return round.decision?.revision ?? (isOperatorCorrection(round) ? reviewerRequirementRevision(round) : null);
 }
+
+function reviewedChangeMatchesCheckout(governed: string, checkout: string, target: string,
+  identity: ChangeIdentityPort | undefined, sourceBranch: string): boolean {
+  return governed === checkout
+    || (identity?.sameReviewedChange?.(governed, checkout, target, sourceBranch)
+      ?? hasSameRevisionIdentity(governed, checkout, target, identity, sourceBranch));
+}
+
+function roundDecisionMatches(round: ReviewRound, revision: string, governed: string,
+  identity: ChangeIdentityPort | undefined): boolean {
+  const { targetBranch, sourceBranch } = round.subject.change;
+  // The reviewer requirement can be pinned after the round opens. Agent
+  // verdicts follow that pin, while legacy rounds and operator corrections use change identity.
+  return round.reviewerPolicy && !isOperatorCorrection(round)
+    ? governed === revision
+    : hasSameRevisionIdentity(governed, revision, targetBranch, identity, sourceBranch);
+}
+
 function validateRoundIdentity(round: ReviewRound, prior: ReviewRound | undefined,
   identity: ChangeIdentityPort | undefined): { slots: Slot[]; decisionMatches: boolean } {
   if (prior && round.number <= prior.number) { reject('invalid', 'review rounds are not strictly ordered'); }
   const slots: Slot[] = [];
   const { targetBranch, sourceBranch } = round.subject.change;
+  const governed = reviewerRequirementRevision(round);
   if (prior && (round.decision || round.response) && (!sameChange(prior.subject.change, round.subject.change)
-    || !hasSameRevisionIdentity(expectedNextRevision(prior), round.subject.revision, targetBranch, identity, sourceBranch))) {
+    || !hasSameRevisionIdentity(expectedNextRevision(prior), governed, targetBranch, identity, sourceBranch))) {
     slots.push({ at: instant(round.startedAt, `round ${round.number} start`), order: round.number * 10 - 1,
       entry: { kind: 'unmodelled-change' } });
   }
   const revision = decisionRevision(round);
   if (round.decision && !revision) { reject('unmodelled-history', `round ${round.number} decision has no revision`); }
-  const decisionMatches = !revision
-    || hasSameRevisionIdentity(round.subject.revision, revision, targetBranch, identity, sourceBranch);
+  const decisionMatches = !revision || roundDecisionMatches(round, revision, governed, identity);
   if (revision && !decisionMatches) {
     slots.push({ at: instant(round.decision!.decidedAt, `round ${round.number} decision`), order: round.number * 10,
       entry: { kind: 'unmodelled-change' } });
   }
   return { slots, decisionMatches };
 }
+type SettledRunSlot = { readonly change: string; readonly slot: Slot };
+
+function roundDecisionSlots(round: ReviewRound, next: ReviewRound | undefined, repairs: readonly Repair[],
+  identity: ChangeIdentityPort | undefined, runs: readonly SettledRunSlot[], decided: number, label: string): Slot[] {
+  const decision = round.decision!;
+  if (decision.kind === 'changes-requested') { return changeSlots(round, decided, label); }
+  const change = runs.length && decision.revocation?.cause?.kind === 'integration-gate-failure'
+    ? identity?.changeIdentity(reviewerRequirementRevision(round), round.subject.change.targetBranch) : null;
+  return approvalSlots(round, next, repairs, decided, label, runs.filter(run => run.change === change).map(run => run.slot));
+}
+
+function decisionAppliesAtCheckout(round: ReviewRound, slots: readonly Slot[], checkout: string | undefined,
+  identity: ChangeIdentityPort | undefined): boolean {
+  if (!checkout || !round.reviewerPolicy || isOperatorCorrection(round)) { return true; }
+  const { targetBranch, sourceBranch } = round.subject.change;
+  // A recorded repair clears the historical verdict. Only an open verdict needs to cover the live change.
+  return slots.some(slot => slot.entry.kind === 'repair')
+    || reviewedChangeMatchesCheckout(reviewerRequirementRevision(round), checkout, targetBranch, identity, sourceBranch);
+}
+
 function roundSlots(rounds: readonly ReviewRound[], repairs: readonly Repair[],
-  identity: ChangeIdentityPort | undefined, runs: readonly { change: string; slot: Slot }[]): Slot[] {
+  identity: ChangeIdentityPort | undefined, runs: readonly SettledRunSlot[], checkoutRevision?: string): Slot[] {
   return rounds.flatMap((round, index) => {
     const prior = rounds[index - 1], next = rounds.slice(index + 1).find(item => item.decision), label = `round ${round.number}`;
     const validation = validateRoundIdentity(round, prior, identity);
-    const decision = round.decision;
-    if (!decision) { return validation.slots; }
-    const decided = instant(decision.decidedAt, `${label} decision`);
-    if (!validation.decisionMatches) { return validation.slots; }
-    if (decision.kind === 'changes-requested') { return [...validation.slots, ...changeSlots(round, decided, label)]; }
-    const change = runs.length && decision.revocation?.cause?.kind === 'integration-gate-failure'
-      ? identity?.changeIdentity(round.subject.revision, round.subject.change.targetBranch) : null;
-    const approvals = approvalSlots(round, next, repairs, decided, label, runs.filter(run => run.change === change).map(run => run.slot));
-    return [...validation.slots, ...approvals];
+    if (!round.decision || !validation.decisionMatches) { return validation.slots; }
+    const decided = instant(round.decision.decidedAt, `${label} decision`);
+    const slots = roundDecisionSlots(round, next, repairs, identity, runs, decided, label);
+    if (index === rounds.length - 1 && !decisionAppliesAtCheckout(round, slots, checkoutRevision, identity)) {
+      return [...validation.slots, { at: decided, order: round.number * 10, entry: { kind: 'unmodelled-change' } }];
+    }
+    return [...validation.slots, ...slots];
   });
 }
 function gateSlot(gates: IntegrationGateEvidence | null, testsAlreadyFailed: boolean): {
@@ -285,14 +332,40 @@ function mappedHistorySlots(review: Review | null, gates: IntegrationGateEvidenc
   const repairs = repairsFrom(repairRows, repairCheckpoints);
   const rounds = review?.rounds ?? [];
   const identity = facts.identity;
-  const runs = testsRunsForChanges(facts.testsRuns ?? [], gates?.checkout, rounds, identity, facts.targetBranch, gates?.receipt?.id).map((run, index) => {
+  const checkout = gates?.checkout;
+  const runs = testsRunsForChanges(facts.testsRuns ?? [], checkout, rounds, identity, facts.targetBranch, gates?.receipt?.id).map((run, index) => {
     const slot: Slot = { at: run.settledAt, order: 2e6 + index, gateRunId: run.id,
       entry: { kind: 'verdict', check: 'tests', passed: run.passed } };
     return { change: run.changeIdentity, slot };
   });
-  const slots = [...roundSlots(rounds, repairs, identity, runs), ...runs.map(run => run.slot), ...lifecycleSlots(facts.lifecycle ?? [])];
+  const checkoutRevision = checkout?.kind === 'present' ? checkout.revision : undefined;
+  const slots = [...roundSlots(rounds, repairs, identity, runs, checkoutRevision),
+    ...runs.map(run => run.slot), ...lifecycleSlots(facts.lifecycle ?? [])];
   slots.sort(compareSlots);
-  return slots;
+  return orderSettledPassesAfterRepair(slots);
+}
+
+function replayAfter(slot: Slot, ...anchors: readonly (Slot | undefined)[]): Slot {
+  const at = Math.max(slot.at, ...anchors.map(anchor => anchor?.at ?? slot.at));
+  const order = Math.max(slot.order, ...anchors.map(anchor => anchor ? anchor.order + 1 : slot.order));
+  return { ...slot, at, order };
+}
+
+function orderSettledPassesAfterRepair(slots: Slot[]): Slot[] {
+  let repair: Slot | undefined;
+  // Closeout can be written after the validation. Keep verdicts inside the
+  // recorded incident behind its repair, without moving them across a reset.
+  for (let index = slots.length - 1; index >= 0; index -= 1) {
+    const slot = slots[index];
+    const { entry } = slot;
+    if (entry.kind === 'unmodelled-change') { repair = undefined; }
+    if (entry.kind === 'repair' && entry.check === 'tests') { repair = slot; }
+    if (slot.gateRunId && entry.kind === 'verdict' && entry.passed
+      && repair?.repairOf && compareSlots(repair.repairOf, slot) < 0) {
+      slots[index] = replayAfter(slot, repair);
+    }
+  }
+  return slots.sort(compareSlots);
 }
 
 function testsRepairCompletedAfter(mapped: readonly Slot[], observedAt: number): Slot | undefined {
@@ -315,8 +388,7 @@ function replayGateSlot(history: readonly Slot[], slot: Slot): Slot | undefined 
   if (slot.entry.kind !== 'verdict' || !slot.entry.passed) { return repair === undefined ? slot : undefined; }
   // Current proof covers the checkout even when a fresh review reset the earlier judgement.
   const reset = history.findLast(({ entry }) => entry.kind === 'unmodelled-change');
-  return { ...slot, at: Math.max(slot.at, repair?.at ?? slot.at, reset?.at ?? slot.at),
-    order: Math.max(slot.order, (repair?.order ?? slot.order - 1) + 1, (reset?.order ?? slot.order - 1) + 1) };
+  return replayAfter(slot, repair, reset);
 }
 
 function acceptsSnapshotVerdict(history: readonly Slot[], distinctRun: boolean): boolean {
@@ -390,44 +462,4 @@ export function adaptVerificationHistory(review: Review | null, gates: Integrati
       : { kind: 'invalid' as const, message: 'recorded facts could not be read' };
     return { ok: false, failure };
   }
-}
-export interface PolicyHistoryPorts {
-  readonly store: Pick<MissionStore, 'load'>;
-  readonly gates: Pick<GateEvidenceReader, 'readIntegrationGates'>;
-  readonly history: Pick<OperationalHistoryService, 'loadAllByTypeForMission'>;
-  readonly lifecycle: { findByMissionId(_missionId: string): Promise<readonly LifecycleHistoryEntry[]> };
-  readonly operations: { all(): Promise<readonly WorkflowOperation[]> };
-  readonly identity: ChangeIdentityPort & { beginRead?(): void };
-  readonly targetBranch?: () => string;
-}
-/** Read through the existing typed owners only. */
-export async function readVerificationHistory(ports: PolicyHistoryPorts, scope: GateEvidenceScope): Promise<PolicyHistory> {
-  try {
-    const loaded = await ports.store.load(scope.missionId);
-    if (loaded.kind !== 'found' || loaded.mission.repositoryId !== scope.repositoryId || loaded.mission.id !== scope.missionId) {
-      return { ok: false, failure: { kind: 'unavailable', message: 'the Mission record could not be read' } };
-    }
-    ports.identity.beginRead?.();
-    const [gates, repairs, rebaseRows, lifecycle, operations, humanPasses, testStarts, testOutcomes] = await Promise.all([
-      ports.gates.readIntegrationGates(scope, null), ports.history.loadAllByTypeForMission('rebound.repair', scope.missionId),
-      ports.history.loadAllByTypeForMission('flow.rebase', scope.missionId), ports.lifecycle.findByMissionId(scope.missionId), ports.operations.all(),
-      ports.history.loadAllByTypeForMission(HUMAN_REVIEW_PASS_EVENT, scope.missionId),
-      ports.history.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, scope.missionId),
-      ports.history.loadAllByTypeForMission(REVIEW_START_OUTCOME_EVENT, scope.missionId),
-    ]);
-    if (lifecycle.some(event => event.repositoryId !== scope.repositoryId || event.missionId !== scope.missionId)) {
-      return { ok: false, failure: { kind: 'unmodelled-history', message: 'lifecycle history identity does not match the Mission' } };
-    }
-    const unknowns = new Set<string>(), diagnostics: import('../projections/verification-diagnostic.js').ObservationDiagnostic[] = [];
-    observedRebases({ repositoryId: scope.repositoryId, history: rebaseRows, operations }, unknowns, diagnostics);
-    if (unknowns.size || diagnostics.length) {
-      return { ok: false, failure: { kind: 'unmodelled-history', message: [...unknowns, ...diagnostics.map(item => item.message)].join('; ') } };
-    }
-    const review = loaded.mission.review ?? null;
-    const testsRuns = settledTestsRuns(scope, testStarts, testOutcomes);
-    return adaptVerificationHistory(review, gates, repairs, loaded.mission.checkpoints,
-      { scope, lifecycle, identity: ports.identity, testsRuns, humanPasses,
-        targetBranch: testsRuns.length && !review?.rounds.length ? ports.targetBranch?.() : undefined,
-      });
-  } catch { return { ok: false, failure: { kind: 'unavailable', message: 'verification history could not be read' } }; }
 }

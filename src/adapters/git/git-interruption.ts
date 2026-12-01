@@ -5,6 +5,14 @@ import { spawn } from 'node:child_process';
 import { waitForAdmissionSync } from '../process/admission-wait.js';
 import { gitLockPolicyFor } from './git-lock-resources.js';
 
+/** A signal recorded by the observer is a named cancellation the application classifies as an interruption. */
+export function recordedCancellationCheck(cancelled: string): () => void {
+  return () => {
+    if (!fs.existsSync(cancelled)) { return; }
+    throw Object.assign(new Error(`Git admission interrupted by ${fs.readFileSync(cancelled, 'utf8')}; lock and operation state preserved`), { name: 'AbortError' });
+  };
+}
+
 /** A continuously listening child closes the gap between synchronous probes.
  * The main event loop cannot dispatch its CLI signal listeners while blocked.
  * Pipe EOF also ends the observer if its parent dies; no orphan lease survives.
@@ -37,9 +45,7 @@ rm -rf -- "$owned"
     if (!admitted.acquired) { throw new Error('Cannot establish Git cancellation observer; operation state preserved'); }
   } catch (error) { close(); throw error; }
   return {
-    check() {
-      if (fs.existsSync(cancelled)) { throw new Error(`Git admission interrupted by ${fs.readFileSync(cancelled, 'utf8')}; lock and operation state preserved`); }
-    }, close,
+    check: recordedCancellationCheck(cancelled), close,
   };
 }
 

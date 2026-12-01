@@ -18,6 +18,8 @@ import { pendingRetainedRepair, resumeRetainedRepair } from './retained-repair.j
 import type { LoopContext } from './round.js';
 import type { ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../ports/review-round.js';
 import { revokeForHumanCorrection } from './human-correction.js';
+import { causeText } from '../rebound-kernel.js';
+import { completedApprovalRepair } from '../integrate/test-repair-checkpoints.js';
 
 export type Start = Required<Pick<ReviewLoopRequest, 'dryRun' | 'isContinue' | 'verbose'>> & { slug: string };
 export type ReviewEntryRoute = 'continue' | 'recovered' | 'stop';
@@ -25,7 +27,7 @@ export type ReviewEntryRoute = 'continue' | 'recovered' | 'stop';
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 
 export function entryHasHumanEscalation(persisted: ReviewLoopState | null): persisted is ReviewLoopState {
-  return Boolean(persisted?.phase !== 'approved' && persisted?.metadata.humanEscalationReason);
+  return Boolean(persisted?.metadata.humanEscalationReason);
 }
 
 function isOperatorRevocationRecovery(request: ReviewLoopRequest,
@@ -36,19 +38,33 @@ function isOperatorRevocationRecovery(request: ReviewLoopRequest,
 export async function routeVerificationAction(request: ReviewLoopRequest, start: Start, persisted: ReviewLoopState | null,
   implementer: string, ports: ReviewLoopPorts, out: Output): Promise<ReviewEntryRoute> {
   const loaded = await ports.missionStore?.load(missionId(start.slug));
-  const mission = loaded?.kind === 'found' ? loaded.mission : null;
+  let mission = loaded?.kind === 'found' ? loaded.mission : null;
   const blocked = mission && durableHumanHandoff(mission);
   if (blocked) { return stopEntry(start.slug, `requires human intervention: ${blocked}. Inspect px status ${start.slug} for the recorded blocker`, ports, out); }
+  try {
+    mission = await reconcileTestCheckpoints(start, mission, ports);
+  } catch (error) {
+    return stopEntry(start.slug, `could not reconcile test checkpoint evidence: ${causeText(error)}`, ports, out);
+  }
   let approval: ReviewEntryRoute = 'continue';
   if (mission) {
     approval = await reconcileApprovedEntry(request, start, mission, persisted, ports, out);
     if (approval === 'stop') { return 'stop'; }
   }
   if (mission && retainedGateRepairIsActionable(mission)) {
-    const recovered = await resumePendingRepair(request, start, persisted, implementer, ports);
+    const recovered = await resumePendingRepair(request, start, persisted, implementer, ports, out);
     if (recovered !== 'continue') { return recovered; }
   }
   return approval === 'recovered' || isOperatorRevocationRecovery(request, mission?.review) ? 'recovered' : 'continue';
+}
+
+async function reconcileTestCheckpoints(start: Start, mission: Mission | null, ports: ReviewLoopPorts): Promise<Mission | null> {
+  const reconcile = ports.policyActions?.reconcileTestsCheckpoints;
+  if (!reconcile || start.dryRun || !mission?.checkpoints.some(cp => cp.repair?.testsAction && !cp.repair.verified)) { return mission; }
+  await reconcile();
+  const current = await ports.missionStore?.load(missionId(start.slug));
+  if (current?.kind !== 'found') { throw new Error('Mission disappeared during reconciliation'); }
+  return current.mission;
 }
 
 /** Resolve approval blockers before handing an ordinary approved entry to policy. */
@@ -61,11 +77,8 @@ async function reconcileApprovedEntry(request: ReviewLoopRequest, start: Start, 
   const round = currentReviewRound(mission.review);
   const retainedRepair = retainedGateRepairIsActionable(mission) && Boolean(pendingRetainedRepair(mission, ports.worktree));
   const coverage = ports.preReview.approvalCoverage?.(mission.review) ?? recordedApprovalCoverage(mission.review);
-  if (!request.operatorInvocation) {
-    return backgroundApprovalEntry(start.slug, round.number, coverage, retainedRepair, ports, out);
-  }
   try {
-    const recovery = await recoverApprovedEntry(request, round, persisted, coverage, retainedRepair, ports, out);
+    const recovery = await recoverApprovedEntry(request, mission, round, persisted, coverage, retainedRepair, ports, out);
     if (recovery === 'recovered') { await synchronizeRevokedRound(round.number, ports); }
     return recovery;
   } catch (error) {
@@ -94,9 +107,14 @@ function stopUnknownCoverage(slug: string, coverage: Extract<ApprovalCoverage, {
 }
 
 async function recoverApprovedEntry(request: ReviewLoopRequest,
-  round: ReturnType<typeof currentReviewRound>, persisted: ReviewLoopState | null,
+  mission: Mission, round: ReturnType<typeof currentReviewRound>, persisted: ReviewLoopState | null,
   coverage: ApprovalCoverage | null, retainedRepair: boolean, ports: ReviewLoopPorts, out: Output): Promise<ReviewEntryRoute> {
   const { slug } = request;
+  const completion = request.operatorInvocation || retainedRepair || coverage?.kind !== 'stale' ? null
+    : completedApprovalRepair(mission, ports.worktree, ports.preReview.head(), ports.preReview.sameReviewedChange);
+  if (!request.operatorInvocation && !completion) {
+    return backgroundApprovalEntry(slug, round.number, coverage, retainedRepair, ports, out);
+  }
   const feedback = await readApprovedRoundCorrection(round, persisted, ports.humanFeedback);
   if (feedback) {
     const revoked = await revokeForHumanCorrection(ports, round.number, feedback);
@@ -105,23 +123,28 @@ async function recoverApprovedEntry(request: ReviewLoopRequest,
     return 'recovered';
   }
   if (coverage?.kind === 'unverifiable') { return stopUnknownCoverage(slug, coverage, ports, out); }
-  const staleApproval = coverage?.kind === 'stale' ? staleApprovalTarget(coverage, ports) : undefined;
-  if (!staleApproval && !retainedRepair) { return 'continue'; }
-  const operator = request.operatorActor?.trim() || 'operator';
-  const revoked = await ports.approvalRevocation?.revoke({
-    round: round.number, operator,
-    reason: staleApproval ? 'The approved change no longer covers the review candidate.' : 'Retained verification requires the review round to reopen.',
-    staleApproval,
-  });
+  const revocation = approvalRecoveryRequest(request, round.number, coverage, retainedRepair, ports, completion);
+  if (!revocation) { return 'continue'; }
+  const revoked = await ports.approvalRevocation?.revoke(revocation);
   assertRevoked(revoked);
-  out.emit({ kind: 'approved-round-revoked', slug, round: round.number, operator });
+  out.emit({ kind: 'approved-round-revoked', slug, round: round.number, operator: revocation.operator });
   return 'recovered';
 }
 
-function staleApprovalTarget(coverage: Extract<ApprovalCoverage, { kind: 'stale' }>, ports: ReviewLoopPorts) {
-  const candidateRevision = ports.preReview.head();
+function approvalRecoveryRequest(request: ReviewLoopRequest, round: number, coverage: ApprovalCoverage | null,
+  retainedRepair: boolean, ports: ReviewLoopPorts, completion: ReturnType<typeof completedApprovalRepair>) {
+  const operator = completion ? 'workflow' : request.operatorActor?.trim() || 'operator';
+  if (coverage?.kind !== 'stale') {
+    return retainedRepair ? { round, operator, reason: 'Retained verification requires the review round to reopen.' } : null;
+  }
+  // An automatic entry can only stand down on its recorded completion. The decision owner
+  // re-reads that evidence under its write guard.
+  const reason = 'The approved change no longer covers the review candidate.';
+  const candidateRevision = completion ? completion.revision : ports.preReview.head();
   if (!candidateRevision) { throw new Error('the candidate revision is unavailable'); }
-  return { approvedRevision: coverage.approvedRevision, candidateRevision };
+  const staleApproval = { approvedRevision: coverage.approvedRevision, candidateRevision };
+  return { round, operator, reason, staleApproval,
+    ...(completion ? { repairCompletion: { incidentId: completion.incidentId, worktree: ports.worktree } } : {}) };
 }
 
 /** The tests executor can discover staleness after rebasing under its own claim. */
@@ -165,11 +188,22 @@ async function readApprovedRoundCorrection(round: ReturnType<typeof currentRevie
 }
 
 async function resumePendingRepair(request: ReviewLoopRequest, start: Start, persisted: ReviewLoopState | null,
-  implementer: string, ports: ReviewLoopPorts): Promise<ReviewEntryRoute> {
-  if (!ports.missionStore) { return 'continue'; }
-  const loaded = await ports.missionStore.load(missionId(start.slug));
-  if (loaded.kind !== 'found' || !retainedGateRepairIsActionable(loaded.mission)
-    || !pendingRetainedRepair(loaded.mission, ports.worktree)) { return 'continue'; }
-  // Successful exact-check recovery rejoins the historical start/review preparation path.
-  return await resumeRetainedRepair(request, loaded.mission, implementer, ports, persisted?.reviewer) ? 'recovered' : 'stop';
+  implementer: string, ports: ReviewLoopPorts, out: Output): Promise<ReviewEntryRoute> {
+  const store = ports.missionStore;
+  if (!store) { return 'continue'; }
+  const resumed = new Set<string>();
+  for (;;) {
+    const loaded = await store.load(missionId(start.slug));
+    if (loaded.kind !== 'found') {
+      return stopEntry(start.slug, 'cannot reload the Mission to verify retained repair settlement', ports, out);
+    }
+    const checkpoint = retainedGateRepairIsActionable(loaded.mission)
+      ? pendingRetainedRepair(loaded.mission, ports.worktree) : undefined;
+    if (!checkpoint) { return resumed.size ? 'recovered' : 'continue'; }
+    if (resumed.has(checkpoint.name)) {
+      return stopEntry(start.slug, `could not settle retained repair ${checkpoint.name}; inspect its exact check evidence`, ports, out);
+    }
+    if (!await resumeRetainedRepair(request, loaded.mission, implementer, ports, persisted?.reviewer)) { return 'stop'; }
+    resumed.add(checkpoint.name);
+  }
 }

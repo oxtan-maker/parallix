@@ -55,12 +55,14 @@ test('review-start change identity uses the execution context base branch (TASK-
   assert.equal(ports?.targetBranch, 'release/next');
 });
 
-test('active policy actions bind to the loop and rebase state (TASK-2859.19, TASK-2859.20)', async () => {
+test('active policy actions bind checkout evidence and rebase state to the review loop (TASK-2859.19, TASK-2859.20, TASK-2874)', async () => {
   const worktree = mkdtemp('policy-actions-');
+  const gateEvidence = { checkout: { kind: 'absent' as const }, configured: [], gates: [], running: null, receipt: null };
   const policy = () => ({
     configuration: { artifact: 'policy.json' }, repositoryId: 'repository-1' as never, targetBranch: 'main', operationId: null,
     loadPolicy: () => ({ kind: 'fixed' as const, reason: 'missing' as const }),
     readHistory: async () => ({ ok: true as const, entries: [], record: { passed: [], failed: [] }, tests: 'unobserved' as const }),
+    readIntegrationGates: async () => gateEvidence,
     identity: { branchHead: () => null, changeIdentity: () => 'patch-1', onlyBookkeepingSince: () => false },
     writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async () => null, settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
@@ -70,8 +72,9 @@ test('active policy actions bind to the loop and rebase state (TASK-2859.19, TAS
   const port = createPolicyActionPort(input());
   assert.ok(port);
   assert.equal(port.rebaseInProgress(), false);
+  assert.equal(await port.readIntegrationGates?.(), gateEvidence);
   assert.equal((await port.select({ missionId: missionId('task-2859.19'), revision: 'abc' })).action, null,
-    'an unusable policy starts no automatic verification work');
+    'an unusable artifact supplies no policy action');
 });
 
 test('outcome facts read the stored review and fail loudly when either source is unreadable (TASK-2867.06)', async () => {
@@ -108,5 +111,5 @@ test('cli review resume and mission-execute resume bind the one policy schedulin
     assert.match(fs.readFileSync(path.join(root, entry), 'utf8'), /createPersistentReviewLoopPorts/,
       `${entry} enters review through the shared ports owner`);
   }
-  assert.deepEqual(sourcesComposing(root, 'fixedTestsAction'), [], 'no production path keeps a fixed fallback scheduler');
+  assert.deepEqual(sourcesComposing(root, 'fixedTestsAction'), [], 'the review loop owns fallback scheduling');
 });

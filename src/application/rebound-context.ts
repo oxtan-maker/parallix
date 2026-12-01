@@ -1,6 +1,6 @@
-import type { AgentLaunchResult } from './ports/agent-launch-result.js';
+import type { AgentLaunchResult, AgentLaunchSettlement } from './ports/agent-launch-result.js';
 import type { ReboundStartAgent } from './ports/repair-agent-launch.js';
-import type { RepairCheckpointPort } from './ports/repair-checkpoint.js';
+import type { RepairCheckpointPort, RetainedRepairCheckpoint } from './ports/repair-checkpoint.js';
 import type { RecoveryEvidenceRef } from './recovery-evidence.js';
 import type { GateFailureReason, ReboundReason } from '../domain/rebound-policy.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
@@ -37,6 +37,7 @@ interface ReboundContextBase {
   /** Resume the harness-created incident with its original retained evidence. */
   retainedFailure?: RecoveryEvidenceRef;
   repairIncidentId?: string;
+  retainedCheckpoint?: RetainedRepairCheckpoint;
   /** Actual failed gates from one aggregate execution; each owns a checkpoint before launch. */
   repairObligations?: readonly { readonly gateKey: string; readonly reason: GateFailureReason }[];
   slug: string;
@@ -46,6 +47,8 @@ interface ReboundContextBase {
   verify: (_attempt: number) => Promise<VerifyResult> | VerifyResult;
   /** Launch port (the agents adapter's `startAgent`, injected). */
   startAgent: ReboundStartAgent;
+  /** Observe the launch result or rejection before recovery classifies it. */
+  onLaunchSettled?: (_settlement: AgentLaunchSettlement) => void;
   /** Per-occurrence attempt budget; defaults to `DEFAULT_REBOUND_ATTEMPTS`. */
   maxAttempts?: number;
   /** Bounded no-agent retries for a declared environmental verifier outcome. */

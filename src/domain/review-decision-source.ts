@@ -12,6 +12,7 @@ export type ReviewApprovalSource =
 export type ReviewRevocationCause =
   | { readonly kind: 'operator' }
   | { readonly kind: 'stale-approval' }
+  | { readonly kind: 'completed-tests-repair' }
   | {
     readonly kind: 'integration-gate-failure';
     readonly gate: string | null;
@@ -50,11 +51,16 @@ export type ApprovalRevocationCandidate = {
   readonly revision: ChangeRevision;
 };
 
+/** Both withdrawals keep the verdict on the old patch as historical evidence. */
+export function isStaleApprovalCause(cause: ReviewRevocationCause | undefined): boolean {
+  return cause?.kind === 'stale-approval' || cause?.kind === 'completed-tests-repair';
+}
+
 /** The withdrawal use case attests a carried candidate using completed worktree lineage. */
 export function revocationSuccessorRevision(original: ChangeRevision, supersession: ReviewDecisionSupersession | undefined,
   cause: ReviewRevocationCause | undefined, candidate?: ApprovalRevocationCandidate): ChangeRevision | null {
   if (!candidate) { return supersession?.supersedingRevision ?? original; }
-  if (candidate.kind === 'stale' && supersession && cause?.kind === 'stale-approval') { return candidate.revision; }
+  if (candidate.kind === 'stale' && supersession && isStaleApprovalCause(cause)) { return candidate.revision; }
   if (candidate.kind === 'carried' && cause?.kind === 'operator' && (!supersession || supersession.recordedBy === 'px rebase')) {
     return candidate.revision;
   }

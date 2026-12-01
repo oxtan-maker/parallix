@@ -1,3 +1,6 @@
+import { repairedCandidateFixture } from '../../helpers/completed-repair-review.js';
+import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { runReviewLoop } from '../../../src/application/review-loop/review-loop.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import type { MissionLoadResult } from '../../../src/application/domain-ports.js';
@@ -16,7 +19,7 @@ import { MissionCheckpointService } from '../../../src/application/mission-check
 import { missionVersion, type MissionStore } from '../../../src/application/domain-ports.js';
 import { missionId, type Mission } from '../../../src/domain/mission.js';
 import { classifyError } from '../../../src/application/failure-classification.js';
-import { reviewFindingId, applyImplementerCommand, applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, revokeApprovedDecision, startReview, type Review } from '../../../src/domain/review.js';
+import { reviewFindingId, applyImplementerCommand, applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, startReview, type Review } from '../../../src/domain/review.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 
 function contractServices(load: () => Promise<MissionLoadResult>) {
@@ -264,6 +267,28 @@ test("review preparation accepts a repair that re-evidences the criterion a find
 import { evaluateMissionEvidence, type EvidenceContract } from '../../../src/application/mission-evidence-readiness.js';
 import { ReviewPreparationContractVerifier } from '../../../src/application/review-preparation-contract.js';
 
+test('review preparation still requires fix evidence for a policy test repair (TASK-2880)', async () => {
+  const { inMemoryTransitionStore } = await import('../../fixtures/mission-builders.js');
+  const { RepairCheckpointService } = await import('../../../src/application/repair-checkpoint-service.js');
+  const id = missionId(SLUG);
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { brief: DRAFTED_BRIEF, successCriteria: ['first'],
+    completedSuccessCriteria: [0], checkpoints: [{ missionId: id, name: 'CP-1', nextActionText: 'review',
+      goalCheck: [{ criterion: 'first', evidence: REPAIR_REF }] }] }));
+  const failedGate = { key: 'integration', command: 'npm run integration', exitCode: 1 };
+  await new RepairCheckpointService(store).openTestsRepair(SLUG, ROOT, 'failed-revision', {
+    kind: 'ready', runId: 'failed-run', failedGate, failedGates: [failedGate], brief: 'integration failed',
+  });
+  const recorder = makeRecorder(), ports = makePorts(recorder);
+  const contract = { draftedInDb: true, gates: [], review: null, successCriteria: ['first'], completedSuccessCriteria: [0],
+    checkpoints: store.mission().checkpoints };
+  assert.equal(contract.checkpoints[1].repair?.evidenceRecorded, false);
+  assert.equal(evaluateMissionEvidence(contract, ports.fileSystem, ROOT).primaryStopReason, 'missing-checkpoint');
+  const preparation = new ReviewPreparationContractVerifier(ports).verifyCheckpointEvidence(SLUG, {
+    ...contract, ok: true, mirrorOwnership: { kind: 'required', authority: 'backlog' },
+  }, { rootDir: ROOT, missionDirPath: ROOT, log: () => {}, error: () => {} });
+  assert.match('error' in preparation ? preparation.error ?? '' : '', /Planned checkpoint evidence is missing.*CP-2/);
+});
+
 test('readiness reports CP-5 and CP-6 together with coverage and every bad reference (TASK-2713)', () => {
   const recorder = makeRecorder();
   const ports = makePorts(recorder);
@@ -478,3 +503,60 @@ test("legacy corrected criteria require explicit reconciliation, current proof a
   assert.deepEqual(recorder.transitions, ['review']);
   assert.equal(store.mission().checkpoints[1].repair!.verified, false, "review preparation is not fabricated repair certification");
 });
+
+for (const timing of ['before preparation', 'during rebase', 'during credential bootstrap', 'operator retry'] as const) {
+  test(`completed-repair preparation checks candidate drift (${timing}, TASK-2878)`, async () => {
+    const slug = 'review-start-preparation';
+    const { branch, fake, gate, lifecycle, repaired, store } = await repairedCandidateFixture(slug);
+    gate.preparationInterrupted = true;
+    await runReviewLoop({ slug, isContinue: true, actionLimit: 40 }, fake.ports);
+    const original = currentReviewRound(store.mission().review!);
+    assert.equal(store.mission().reviewPreparationPending, true);
+
+    const effects: string[] = [];
+    const moved = 'unrelated-candidate';
+    if (timing === 'before preparation' || timing === 'operator retry') { branch.head = moved; }
+    const { mission, version } = await store.load();
+    await store.save({ ...mission, checkpoints: mission.checkpoints.map(checkpoint => ({
+      ...checkpoint, goalCheck: checkpoint.goalCheck.map(row => ({ ...row, evidence: REPAIR_REF })),
+    })) }, version);
+    const recorder = makeRecorder();
+    const ports = makePorts(recorder, {
+      missionServices: async () => ({ ...await makePorts(recorder).missionServices!(ROOT, { missionDir: ROOT }), store, lifecycle }),
+      git: { git: () => ({ status: 0, signal: null, stdout: branch.head, stderr: '' }) },
+      productConfig: { isForgejoReviewEnabled: () => true },
+      verification: { runVerificationGate: () => {
+        effects.push('verify');
+        return { status: 0, stdout: '', stderr: '' };
+      } },
+      rebase: { rebaseBeforeReviewRound: async () => {
+        effects.push('rebase');
+        if (timing === 'during rebase') { branch.head = moved; }
+        return { ok: true, sharedFileConflicts: false, hookFailure: false };
+      } },
+      forgejo: {
+        readToken: () => timing === 'during credential bootstrap' && branch.head !== moved ? null : 'token',
+        createPr: () => { effects.push('publish'); return { ok: true }; },
+      },
+      setupReview: { bootstrapReviewSurface: async () => { branch.head = moved; return { ok: true }; } },
+    });
+    const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(slug, runOptions(recorder, {
+      reviewer: original.reviewer, operatorInvocation: timing === 'operator retry',
+      executionContext: missionExecutionContext({ missionId: slug, missionWorktree: fake.ports.worktree }),
+    }));
+    const current = currentReviewRound(store.mission().review!);
+    assert.equal(current.number, original.number);
+    if (timing === 'operator retry') {
+      assert.equal(result.ok, true, result.error ?? recorder.errors.join('\n'));
+      assert.equal(current.subject.revision, moved);
+      assert.equal(store.mission().reviewPreparationPending, undefined);
+      assert.deepEqual(effects, ['verify', 'rebase', 'publish']);
+    } else {
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? '', /checkout is now unrelated-candidate/);
+      assert.deepEqual(effects, timing === 'before preparation' ? [] : ['verify', 'rebase']);
+      assert.equal(current.subject.revision, repaired);
+      assert.equal(store.mission().reviewPreparationPending, true);
+    }
+  });
+}

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
 import type { OperationalHistoryService } from '../application/services/operational-history-service.js';
-import { readVerificationHistory, type PolicyHistoryPorts } from '../application/verification-policy/history-adapter.js';
+import { readVerificationHistory, type PolicyHistoryPorts } from '../application/verification-policy/history-reader.js';
 import { missionId } from '../domain/mission.js';
 import type { RepositoryId } from '../domain/repository.js';
 import { loadEffectiveConfig } from '../adapters/config/product-config.js';
@@ -18,6 +18,7 @@ import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operat
 import { VerificationGateEvidenceReader } from '../adapters/verification/gate-evidence-reader.js';
 import { readCheckoutCurrency } from '../adapters/verification/verification-proof-inputs.js';
 import { VerificationReadSnapshot } from '../adapters/verification/verification-read-snapshot.js';
+import type { IntegrationGateEvidence } from '../application/ports/gate-evidence.js';
 
 /** Existing authorities required by every verification-policy observation reader. */
 export interface VerificationPolicyReaderServices {
@@ -36,11 +37,12 @@ export function createVerificationPolicyReaders(
   missionCheckout?: { readonly slug: string; readonly branch: string; readonly targetBranch: string },
 ): Pick<ReviewStartPolicyPorts, 'configuration' | 'loadPolicy' | 'identity'> & {
   readonly readHistoryFor: (_slug: string, _signal?: AbortSignal) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
+  readonly readIntegrationGatesFor: (_slug: string) => Promise<IntegrationGateEvidence>;
 } {
   const policy = loadEffectiveConfig(rootDir).verificationPolicy;
   const identity = createGitChangeIdentity(rootDir, undefined, { snapshotBranchHeads: true });
   const operations = new SqliteWorkflowOperationStore(services.db, services.repositoryId);
-  const readHistoryFor = async (slug: string, _signal?: AbortSignal) => {
+  const gateReadFor = (slug: string) => {
     const snapshot = new VerificationReadSnapshot();
     const validations = new SqliteIntegrationValidationReader(services.db);
     const id = missionId(slug);
@@ -52,15 +54,23 @@ export function createVerificationPolicyReaders(
     const gates = new VerificationGateEvidenceReader({ configuration, resolveWorktree: () => worktree,
       integrationValidation: id => validations.read(id), isProcessAlive: processLivenessProbe });
     gates.beginRead(snapshot);
+    return { gates, historyIdentity, snapshot, scope: { repositoryId: services.repositoryId, missionId: id } };
+  };
+  const readHistoryFor = async (slug: string, _signal?: AbortSignal) => {
+    const { gates, historyIdentity, snapshot, scope } = gateReadFor(slug);
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
       lifecycle: services.lifecycle, operations, identity: historyIdentity,
       targetBranch: () => missionCheckout?.targetBranch ?? resolveMissionBaseBranch(slug, rootDir, { gitFn: snapshot.git }) },
-    { repositoryId: services.repositoryId, missionId: id });
+    scope);
   };
   return {
     configuration: policy,
     loadPolicy: createPolicyArtifactLoader(rootDir, policy),
     identity,
     readHistoryFor,
+    readIntegrationGatesFor: slug => {
+      const { gates, scope } = gateReadFor(slug);
+      return gates.readIntegrationGates(scope, null);
+    },
   };
 }

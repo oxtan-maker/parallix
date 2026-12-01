@@ -6,6 +6,7 @@ export interface AgentLaunchResult {
   readonly agent?: string | null;
   readonly result?: {
     status?: number | null;
+    signal?: string | null;
     invalidContract?: InvalidContractBlocker;
     telemetry?: { provider?: string | null; cost_usd?: number } | null;
     stopReason?: string;
@@ -14,3 +15,7 @@ export interface AgentLaunchResult {
     [key: string]: unknown;
   } | null;
 }
+
+export type AgentLaunchSettlement =
+  | { kind: 'returned'; result: AgentLaunchResult | null | undefined }
+  | { kind: 'threw'; error: unknown };

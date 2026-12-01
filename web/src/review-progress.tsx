@@ -10,6 +10,7 @@ export function ReviewProgress({ card }: { card: WebMissionCard }) {
     <section data-review-progress aria-label={`Review round ${progress.round} progress`}
       style={{ margin: `${SPACE.md}px 0 0`, fontSize: TYPE.micro, lineHeight: 1.45, letterSpacing: TRACK.tight }}>
       <div style={{ color: C.cyan }}>{`Review round ${progress.round} · revision ${progress.revision} · ${approval} · independent ${progress.independentAvailable}`}</div>
+      {progress.classifierContribution && <div style={{ color: C.faint }}>{`Jev · ${progress.classifierContribution.source.decisionId} · replaces ${progress.classifierContribution.replacedReviewer}`}</div>}
       {progress.reviewers.map(reviewer => (
         <div key={`${reviewer.runLabel}:${reviewer.state}`} data-reviewer-state={reviewer.state}
           style={{ color: reviewer.state === 'failed' ? C.red : C.faint }}>

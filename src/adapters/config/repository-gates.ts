@@ -234,23 +234,30 @@ class PhaseGateExecution {
         && (gate.after || []).every(dependency => this.state.completed.has(dependency)));
       if (index < 0) { break; }
       const gate = this.state.pending.splice(index, 1)[0];
-      this.state.dashboard?.startGate(gate.key);
-      this.logProgress(gate, this.resources.launch(gate) ? undefined : `waiting for resource "${gate.resource}"`);
+      this.resources.launch(gate);
+      // A resource gate has no child until admission; it reports its start there.
+      if (gate.resource) { this.logProgress(gate, `waiting for resource "${gate.resource}"`); }
+      else { this.reportStart(gate); }
       const verification = gate.reuse === 'clean-tree'
         ? await import('../verification/' + 'verification.js') as ReusableVerificationProofPort : null;
       this.state.running.add(this.launchGate(gate, verification));
     }
   }
 
-  private logProgress(gate: RepositoryGate, status = `started (${this.resources.active}/${this.state.maxParallel} active)`): void {
+  private reportStart(gate: RepositoryGate): void {
+    this.state.dashboard?.startGate(gate.key);
+    this.logProgress(gate, `started (${this.resources.active}/${this.state.maxParallel} active)`);
+  }
+
+  private logProgress(gate: RepositoryGate, status: string): void {
     if (!this.state.dashboard) { this.state.log(`Repository gate (${this.state.phase}): ${gate.key} ${status}.`); }
   }
 
   /** A tagged gate command holds its own resource slot until its process tree settles. */
   private runAdmitted(gate: RepositoryGate) {
     const { opts, controller } = this.state;
-    const invoke = async (slot?: GateAdmissionRun, queued = false) => {
-      if (queued) { this.logProgress(gate); }
+    const invoke = async (slot?: GateAdmissionRun) => {
+      if (slot) { this.reportStart(gate); }
       await this.observations.get(gate.key)?.started().catch(() => undefined);
       return this.state.runner(gate.command, [], {
       cwd: path.resolve(this.state.checkoutPath), stdio: 'pipe', forwardOutput: this.state.liveSerial,

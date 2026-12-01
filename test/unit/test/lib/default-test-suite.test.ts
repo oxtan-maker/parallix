@@ -9,7 +9,7 @@ import test from 'node:test';
 import { UNIT_TEST_BUDGET_MS } from '../../../lib/unit-test-budget-reporter.mjs';
 import { UNIT_TEST_HEADROOM_MS } from '../../../lib/unit-test-budget-reporter.mjs';
 import { withCoverageReporters } from '../../../lib/test-run-plan.js';
-import { discoverSuites, selectTierFiles, type LaneRegistry } from '../../../lib/test-tier-selection.js';
+import { discoverSuites, EARLY_CI_CPU_CUTOFF_MS, selectTierFiles, type LaneRegistry } from '../../../lib/test-tier-selection.js';
 import { unitProcessPartition } from '../../../lib/unit-process-partition.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
 
@@ -444,7 +444,7 @@ test('CPU cutoff shifts expensive suites without requiring expensive repository 
   try {
     const expensive = SYNTHETIC_REGISTRY.ci[0];
     fs.writeFileSync(path.join(checkout.root, 'test/lib/test-cpu-budgets.json'), JSON.stringify({
-      integrationCases: { defaultMs: 1000, plain: { [expensive]: 3501 }, covered: {} },
+      integrationCases: { defaultMs: 1000, plain: { [expensive]: EARLY_CI_CPU_CUTOFF_MS + 1 }, covered: {} },
     }));
     const tiers = selectTierFiles(checkout.root, SYNTHETIC_REGISTRY);
     const rel = relativeTo(checkout.root);
@@ -534,21 +534,25 @@ test('an e2e workflow keeps its integration-ci assignment and real-agent suites 
   } finally { checkout.dispose(); }
 });
 
-test('coverage preserves the parallel integration-ci-all default, population and budgets (TASK-2807)', () => {
+test('full CI preserves population and budgets across covered worker profiles (TASK-2807, PX-0086.01)', () => {
   const previous = process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
   const tierFiles = selectTierFiles(REPO_ROOT);
+  const matched = { ...tierFiles, integrationCiEarly: tierFiles.integrationCi };
+  const shifted = { ...tierFiles, integrationCiEarly: tierFiles.integrationCi.slice(1) };
+  const plan = (coverage: boolean, tiers = matched, availableParallelism = 16, hosted = false) =>
+    withGitHubActions(hosted, () => buildTestRunPlan({
+      executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci-all'], coverage, tierFiles: tiers,
+      availableParallelism, probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+    }));
   try {
-    for (const [override, expected] of [[undefined, 4], ['1', 1], ['2', 2], ['8', 8], ['0', 4], ['9', 4], ['1.5', 4], ['invalid', 4]] as const) {
+    for (const [override, validWorkers] of [[undefined, undefined], ['1', 1], ['2', 2], ['8', 8],
+      ['0', undefined], ['9', undefined], ['1.5', undefined], ['invalid', undefined]] as const) {
       if (override === undefined) delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
       else process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = override;
-      const plan = (coverage: boolean) => buildTestRunPlan({
-        executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci-all'], coverage, tierFiles,
-        probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
-      });
       const ordinary = plan(false);
       const covered = plan(true);
-      assert.ok(covered.nodeArgs.includes(`--test-concurrency=${expected}`));
-      assert.ok(ordinary.nodeArgs.includes(`--test-concurrency=${expected}`));
+      assert.ok(covered.nodeArgs.includes(`--test-concurrency=${validWorkers ?? 5}`));
+      assert.ok(ordinary.nodeArgs.includes(`--test-concurrency=${validWorkers ?? 4}`));
       assert.deepEqual(covered.testFiles, tierFiles.integrationCi);
       assert.equal(new Set(covered.testFiles).size, covered.testFiles.length, 'each registered full-lane suite runs exactly once');
       assert.deepEqual(covered.testFiles, ordinary.testFiles);
@@ -556,6 +560,12 @@ test('coverage preserves the parallel integration-ci-all default, population and
       assert.deepEqual(covered.nodeArgs.filter(arg => arg.endsWith('/integration-cpu-hook.mjs')),
         ordinary.nodeArgs.filter(arg => arg.endsWith('/integration-cpu-hook.mjs')));
     }
+    delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+    const shiftedCovered = plan(true, shifted);
+    assert.ok(shiftedCovered.nodeArgs.includes('--test-concurrency=4'));
+    assert.deepEqual(shiftedCovered.testFiles, tierFiles.integrationCi);
+    assert.ok(plan(true, matched, 15).nodeArgs.includes('--test-concurrency=4'));
+    assert.ok(plan(true, matched, 16, true).nodeArgs.includes('--test-concurrency=4'));
   } finally {
     if (previous === undefined) delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
     else process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = previous;
@@ -578,23 +588,62 @@ test('ordinary and covered plans select the same population (TASK-2638)', () => 
   }
 });
 
-test('the local covered early lane serializes workers and honors an explicit override (PX-0081)', () => {
+test('the covered early lane selects workers by local capacity and honors an explicit override (PX-0081, PX-0086.01)', () => {
   const previous = process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
   const tierFiles = selectTierFiles(REPO_ROOT);
   try {
     delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
-    const plan = (coverage: boolean, hosted = false) => withGitHubActions(hosted, () => buildTestRunPlan({
+    const plan = (coverage: boolean, availableParallelism: number, hosted = false) => withGitHubActions(hosted, () => buildTestRunPlan({
       executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage, tierFiles,
+      availableParallelism,
       probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
     }));
-    const ordinary = plan(false);
-    const covered = plan(true);
+    const ordinary = plan(false, 16);
+    const covered = plan(true, 16);
     assert.ok(ordinary.nodeArgs.includes('--test-concurrency=4'));
-    assert.ok(covered.nodeArgs.includes('--test-concurrency=1'));
-    assert.ok(plan(true, true).nodeArgs.includes('--test-concurrency=4'));
+    assert.ok(plan(true, 15).nodeArgs.includes('--test-concurrency=1'));
+    assert.ok(covered.nodeArgs.includes('--test-concurrency=5'));
+    assert.ok(plan(true, 32).nodeArgs.includes('--test-concurrency=5'));
+    assert.ok(plan(true, 2, true).nodeArgs.includes('--test-concurrency=4'));
     assert.deepEqual(covered.testFiles, ordinary.testFiles);
+    process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = '9';
+    assert.ok(plan(true, 16).nodeArgs.includes('--test-concurrency=5'));
     process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = '2';
-    assert.ok(plan(true).nodeArgs.includes('--test-concurrency=2'));
+    assert.ok(plan(true, 1).nodeArgs.includes('--test-concurrency=2'));
+  } finally {
+    if (previous === undefined) delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+    else process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = previous;
+  }
+});
+
+test('local integration commands cap default workers at available CPU parallelism (PX-0086.01)', () => {
+  const previous = process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+  const tierFiles = selectTierFiles(REPO_ROOT);
+  try {
+    delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
+    withGitHubActions(false, () => {
+      for (const [flag, coverage, wideWorkers] of [
+        ['--integration', false, 4],
+        ['--integration-ci', false, 4],
+        ['--integration-ci-all', false, 4],
+        ['--integration-local', false, 7],
+        ['--integration-local', true, 4],
+      ] as const) {
+        const plan = (availableParallelism: number) => buildTestRunPlan({
+          executionRoot: REPO_ROOT, requestedArgs: [flag], tierFiles, availableParallelism,
+          coverage,
+          probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+        });
+        const narrow = plan(2);
+        const belowMeasuredCapacity = plan(15);
+        const wide = plan(16);
+        const wideWorkerArg = `--test-concurrency=${wideWorkers}`;
+        assert.ok(narrow.nodeArgs.includes('--test-concurrency=2'), flag);
+        assert.ok(belowMeasuredCapacity.nodeArgs.includes('--test-concurrency=4'), flag);
+        assert.ok(wide.nodeArgs.includes(wideWorkerArg), flag);
+        assert.deepEqual(narrow.nodeArgs, wide.nodeArgs.map(arg => arg === wideWorkerArg ? '--test-concurrency=2' : arg));
+      }
+    });
   } finally {
     if (previous === undefined) delete process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY;
     else process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY = previous;

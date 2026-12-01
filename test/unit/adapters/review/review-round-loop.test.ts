@@ -1,3 +1,6 @@
+import { tryClassifyReview } from '../../../../src/application/review-classification/classify-review.js';
+import { replaceUnavailableReviewer } from '../../../../src/domain/reviewer-policy.js';
+import { scenario as reviewClassificationScenario } from '../../../helpers/review-classification.js';
 import { pollForReview } from '../../../../src/adapters/review/review-polling.js';
 import { providerReviewObservation } from '../../../../src/adapters/review/review-provider-observations.js';
 import { ReviewSubmissionService } from '../../../../src/application/review-submission-service.js';
@@ -5,7 +8,8 @@ import { makePorts, makeRecorder, submitFixtureReview } from '../../../helpers/r
 import { assessApprovalCoverage } from '../../../../src/domain/approval-coverage.js';
 import { MissionStaleVersion } from '../../../../src/application/domain-ports.js';
 import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
-import { ReviewState, readReviewState, writeReviewState, assertReviewStatePersisted } from '../../../../src/adapters/review/review-state.js';
+import { ReviewState, readReviewState, writeReviewState, assertReviewStatePersisted, createReviewerPolicyStatePort } from '../../../../src/adapters/review/review-state.js';
+import { replaceSuccessCriteria } from '../../../../src/domain/mission-success-criteria.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { persistReviewingRound } from '../../../../src/adapters/review/review-round-open.js';
@@ -43,6 +47,7 @@ import {
   changeRevision,
   ConfiguredReviewerEligibility,
   currentReviewRound,
+  replaceCurrentRound,
   reviewStatus,
   startReview,
   type Review,
@@ -830,4 +835,111 @@ for (const lane of ['active', 'review'] as const) {
       assert.equal(store.mission().review!.rounds.length, 2);
     });
   }
+}
+
+const jevRevision = changeRevision('b'.repeat(40));
+
+async function jevRecoveryScenario(scope: 'findings' | 'success criteria') {
+  const s = reviewClassificationScenario();
+  let mission = s.store.mission();
+  let review = mission.review!;
+  if (scope === 'success criteria') {
+    const [prior, ...rounds] = review.rounds;
+    const approved = { ...prior, decision: { kind: 'approved' as const, revision: changeRevision('a'.repeat(40)),
+      decidedAt: '2026-10-01T00:01:00Z', comment: null, source: { kind: 'local' as const } } };
+    mission = replaceSuccessCriteria(mission, ['Output is preserved in x.java']);
+    review = { ...review, rounds: [approved, ...rounds] };
+  }
+  const round = currentReviewRound(review);
+  await s.store.save({ ...mission, review: { ...review, rounds: replaceCurrentRound(review, { ...round,
+    reviewerPolicy: { revision: jevRevision, mode: 'two-independent', requiredApprovals: 2,
+      selected: [agentFamily('claude'), agentFamily('vibe')], independentAvailable: 2, unavailable: [], fallbackReason: null },
+  }) } });
+  const ports = { missionStore: s.store, lifecycleService: new MissionLifecycleService(s.store) };
+  const recorder = createReviewObservationRecorder(s.context.slug, () => jevRevision, true, ports);
+  const state = new ReviewState(s.context.slug, { round: 2, startedAt: round.startedAt, reviewer: 'claude', implementer: 'codex', phase: 'reviewing' });
+  return { ...s, ports, recorder, state };
+}
+
+async function degradeJevPolicy(s: Awaited<ReturnType<typeof jevRecoveryScenario>>) {
+  const review = s.store.mission().review!;
+  const round = currentReviewRound(review);
+  const degraded = replaceUnavailableReviewer(review, jevRevision, agentFamily('claude'), 'launcher missing',
+    { eligible: () => [], nominate: () => null, runnable: () => ({ supported: false, detail: 'missing' }) });
+  assert.equal(degraded?.mode, 'one-independent');
+  await s.store.save({ ...s.store.mission(), review: { ...review, rounds: replaceCurrentRound(review, { ...round, reviewerPolicy: degraded! }) } });
+}
+
+for (const scope of ['findings', 'success criteria'] as const) {
+  it(`a resumed round settles from the retained Jev contribution for ${scope} (PX-0078.01 F16)`, async () => {
+    const s = await jevRecoveryScenario(scope);
+    assert.equal(await tryClassifyReview(s.context, s.round), null, 'the contribution is recorded while a general approval is still owed');
+
+    // The remaining general launcher fails before it reviews, so the policy lowers its requirement
+    // and the loop resumes with Jev's retained evidence as the only verdict on the revision.
+    const review = s.store.mission().review!;
+    const contribution = currentReviewRound(review).reviewerPolicy?.classifierApproval;
+    assert.ok(contribution);
+    assert.equal(Boolean(contribution.source.successCriteria), scope === 'success criteria');
+    await degradeJevPolicy(s);
+    assert.equal(await s.recorder.recordApproval(s.state, undefined), 'recorded');
+    const settled = currentReviewRound(s.store.mission().review!);
+    assert.equal(settled.decision?.kind, 'approved', 'the resumed round settles instead of demanding an observed general verdict');
+    assert.equal(settled.decision?.classifier?.identity, 'jev', 'the retained Jev evidence decides the round');
+    assert.deepEqual(settled.reviewerResults ?? [], [], 'no general reviewer verdict is invented');
+  });
+}
+
+it('replays a held general approval to decide a resumed joint Jev round (PX-0078.01 F17)', async () => {
+  const s = await jevRecoveryScenario('findings');
+  const decidedAt = '2026-10-05T00:00:00Z';
+  const held = await recordApproval(s.context.slug, { revision: jevRevision, decidedAt, comment: null,
+    source: { kind: 'provider', provider: 'forgejo' }, promotion: 'verdict',
+    result: { ...reviewerResultAttribution('claude', null), publicationId: 'held-claude', runId: 'claude-original' },
+  }, s.ports);
+  assert.equal(held.outcome, 'held');
+  assert.equal(await tryClassifyReview(s.context, s.round), null);
+  const pending = currentReviewRound(s.store.mission().review!);
+  assert.equal(pending.reviewerPolicy?.classifierApproval?.replacedReviewer, 'vibe');
+  assert.equal(pending.decision, null);
+
+  assert.equal(await s.recorder.recordApproval(s.state, undefined), 'recorded');
+  const settled = currentReviewRound(s.store.mission().review!);
+  assert.equal(settled.phase, 'approved');
+  assert.equal(settled.decision?.kind, 'approved');
+  assert.equal(settled.decision?.revision, jevRevision);
+  assert.equal(settled.decision?.decidedAt, decidedAt);
+  assert.deepEqual(settled.reviewerResults, pending.reviewerResults);
+  assert.deepEqual(settled.reviewerPolicy, pending.reviewerPolicy);
+});
+
+for (const edit of ['text', 'addition'] as const) {
+  it(`resumes general review after a success-criterion ${edit} invalidates Jev evidence (PX-0078.01 F18)`, async () => {
+    const s = await jevRecoveryScenario('success criteria');
+    assert.equal(await tryClassifyReview(s.context, s.round), null);
+    await degradeJevPolicy(s);
+    const original = s.store.mission();
+    const criteria = edit === 'text' ? ['Output is preserved in y.java'] : [...original.successCriteria!, 'Errors reach stderr'];
+    const edited = replaceSuccessCriteria(original, criteria, edit === 'text' ? original.successCriterionIds : undefined);
+    await s.store.save(edited);
+    assert.equal(edited.successCriterionIds?.[0], original.successCriterionIds?.[0]);
+
+    const policyState = createReviewerPolicyStatePort(s.context.slug, s.store);
+    const progress = await policyState.reviewerProgress(s.state, jevRevision);
+    assert.equal(progress?.met, false);
+    assert.deepEqual(progress?.outstanding, ['vibe']);
+    assert.equal(progress?.policy.classifierApproval?.invalidated, 'success-criteria-changed');
+    assert.equal(await s.recorder.recordApproval(s.state, undefined), 'replan', 'a previously observed ready state is stale');
+    assert.equal(currentReviewRound(s.store.mission().review!).decision, null);
+    assert.equal(await tryClassifyReview(s.context, s.round), null);
+    assert.deepEqual(s.published, ['clear'], 'resume does not republish the stale classifier evidence');
+    s.state.reviewer = 'vibe';
+    assert.equal(await s.recorder.recordApproval(s.state, {
+      disposition: 'APPROVED', revision: jevRevision, decidedAt: '2026-10-07T00:00:00Z', comment: null,
+    }), 'recorded');
+    const settled = currentReviewRound(s.store.mission().review!);
+    assert.equal(settled.decision?.kind, 'approved');
+    assert.equal(settled.decision?.classifier, undefined);
+    assert.deepEqual(settled.reviewerResults?.map(result => result.agentFamily), ['vibe']);
+  });
 }

@@ -21,6 +21,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 
 // Declaration order is load-bearing: installModuleMocks relinks modules in this order, so a
 // module must be declared after the modules it depends on (merged from every section below).
@@ -120,6 +121,7 @@ describe("Variant B landing", () => {
     mock.method(missionUtils, 'updateGraphifyKnowledgeGraph', () => false);
     mock.method(git, 'getCurrentBranch', () => 'mission/' + TEST_SLUG);
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -280,6 +282,7 @@ describe("Variant B landing", () => {
       return true;
     });
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -362,6 +365,7 @@ describe("Variant B landing", () => {
       });
     });
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -398,6 +402,7 @@ describe("Variant B landing", () => {
     mock.method(missionUtils, 'softResetTrailingBacklogNoise', () => true);
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
       gitCalls.push(args.join(' '));
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -637,6 +642,7 @@ describe("Variant B landing", () => {
       return true;
     });
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -671,6 +677,7 @@ describe("Variant B landing", () => {
   test('integrate Variant B resumed partial state prints sync diagnostics on sync failure', async () => {
     setupMocks();
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -855,6 +862,7 @@ describe("integration completion order", () => {
     mock.method(missionUtils, 'updateGraphifyKnowledgeGraph', () => false);
     mock.method(git, 'getCurrentBranch', () => `mission/${SLUG}`);
     mock.method(git, 'git', (args: string[]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('landed-sha'); }
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('diff') && args.includes('--cached')) return { signal: null,  status: 0, stdout: 'fixture.ts\n', stderr: '' };
       if (args.includes('commit')) calls.push('landed');

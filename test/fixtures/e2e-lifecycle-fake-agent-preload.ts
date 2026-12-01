@@ -9,6 +9,7 @@ setWorkflowLaunchPort(fakeLifecycleAgent);
 
 // Keep the CLI and its fixture ports in the same bundled module graph.
 export { run } from '../../src/composition/create-cli.js';
+export { retainLifecycleFixtureOperation } from './e2e-lifecycle-fake-agent.js';
 export { configureMissionWriteAuthorization } from '../../src/application/ports/mission-write-authorization.js';
 export { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-identity.js';
 export { readIntegrationGateResult } from '../../src/adapters/verification/integration-verification-proof.js';

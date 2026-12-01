@@ -115,16 +115,16 @@ function evaluation(context: EvaluationContext, artifactSha256: string | null, r
 /** Attach the started action's own facts; an operator-invoked action that differs from the recommendation is an override. */
 function decisionInput(input: VerificationActionStartFacts, ports: ReviewStartPolicyPorts,
   concluded: PolicyEvaluation): ReviewStartDecisionInput {
+  const recommendedAction = input.selectionFailure ? null : concluded.recommendedAction;
   return {
     missionId: input.missionId, repositoryId: ports.repositoryId, changeIdentity: concluded.changeIdentity,
     artifactSha256: concluded.artifactSha256,
-    recommendedAction: concluded.recommendedAction, predictedPassProbability: concluded.probabilities,
+    recommendedAction, predictedPassProbability: input.selectionFailure ? unknownProbabilities() : concluded.probabilities,
     actualAction: input.actualAction,
-    operatorOverride: input.operatorInvocation && concluded.recommendedAction !== null
-      && concluded.recommendedAction !== input.actualAction,
+    operatorOverride: input.operatorInvocation && recommendedAction !== null && recommendedAction !== input.actualAction,
     verdictCorrelation: input.verdictCorrelation, agentRunId: input.agentRunId,
     gateRunId: input.actualAction === 'tests' ? input.gateRunId : null,
-    operationId: ports.operationId, failureReason: concluded.failureReason,
+    operationId: ports.operationId, failureReason: input.selectionFailure ?? concluded.failureReason,
   };
 }
 
@@ -229,12 +229,13 @@ function unknownEvaluation(failure: ReviewStartFailure): PolicyEvaluation {
 
 async function buildDecision(input: VerificationActionStartFacts, ports: ReviewStartPolicyPorts,
   signal: AbortSignal): Promise<ReviewStartDecisionInput | null> {
-  const concluded = await evaluatePolicy(input, ports, signal);
-  if (!concluded) { return null; }
-  const decision = decisionInput(input, ports, concluded);
-  // A selection that already fell back keeps its own reason; the pin and change identity stay as resolved.
-  return input.selectionFailure ? { ...decision, recommendedAction: null,
-    predictedPassProbability: unknownProbabilities(), failureReason: input.selectionFailure } : decision;
+  try {
+    const concluded = await evaluatePolicy(input, ports, signal);
+    return concluded && decisionInput(input, ports, concluded);
+  } catch (error) {
+    if (!input.selectionFailure) { throw error; }
+    return decisionInput(input, ports, unknownEvaluation(input.selectionFailure));
+  }
 }
 
 function unusable(ports: ReviewStartPolicyPorts, failure: ReviewStartFailure): PolicySelection {

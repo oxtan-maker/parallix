@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 
 const git = mockModule<typeof import('../../../src/adapters/git/git.js')>('../../../src/adapters/git/git.js', import.meta.url);
 const missionUtils = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
@@ -97,6 +98,7 @@ async function runTestsAction(recorded: 'matching' | 'absent' | 'stale') {
   mock.method(missionUtils, 'resolveWorktree', () => root);
   mock.method(git, 'getCurrentBranch', () => `mission/${SLUG}`);
   mock.method(git, 'git', (args: string[]) => {
+    if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(LANDED_SHA); }
     const joined = args.join(' ');
     if (args.includes('--format=%cI')) { return ok('2026-09-26T10:00:00Z\n'); }
     if (joined.includes('branch --show-current')) { return ok('main\n'); }

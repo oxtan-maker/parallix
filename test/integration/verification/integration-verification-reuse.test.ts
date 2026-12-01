@@ -34,8 +34,8 @@ async function openReceiptFixture(t: TestContext) {
     verificationEvidence: createIntegrationVerificationEvidencePort(),
     commandRunner: () => ({ status: 0, stdout: '', stderr: '' }), log: () => {}, error: () => {} })).ok, true);
   const original = readIntegrationGateRun(root);
-  assert.equal(original?.current, true);
   assert.ok(original?.gateRunId);
+  assert.equal(original.current, true);
   const versionHook = (version: string, message: string, dependency = false) => {
     for (const [file, text] of Object.entries(manifests(version, dependency))) { fs.writeFileSync(path.join(root, file), text); }
     repo.git('commit', '-qam', bookkeepingCommitMessage(message, 'pre-commit-hook'));
@@ -55,7 +55,7 @@ test('real gate receipt currency preserves direct equivalence through a version 
   const equivalent = readIntegrationGateRun(root);
   assert.equal(equivalent?.current, true, 'the genuine tagged version hook is directly equivalent');
   assert.equal(equivalent?.carried?.length ?? 0, 0);
-  assert.equal(equivalent?.gateRunId, original.gateRunId);
+  assert.equal(equivalent?.gateRunId, original.gateRunId, 'the original run identity survives every equivalent move');
   assert.equal(passingIntegrationReceiptApplies(equivalent, candidate, gates, 'equivalent'), true);
   t.diagnostic(`tested=${original.revision} candidate=${candidate} run=${original.gateRunId} unit: true (exit 0)`);
 });

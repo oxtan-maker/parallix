@@ -21,18 +21,15 @@ export class PhaseGateResources {
     return this.waitsOutsidePhase(gate) || this.executing.size < this.capacity;
   }
 
-  launch(gate: RepositoryGate): boolean {
-    if (this.waitsOutsidePhase(gate)) { return false; }
-    this.executing.add(gate.key);
-    return true;
+  launch(gate: RepositoryGate): void {
+    if (!this.waitsOutsidePhase(gate)) { this.executing.add(gate.key); }
   }
 
-  async run<T>(gate: RepositoryGate, invoke: (_slot?: GateAdmissionRun, _queued?: boolean) => Promise<T>): Promise<T> {
+  async run<T>(gate: RepositoryGate, invoke: (_slot?: GateAdmissionRun) => Promise<T>): Promise<T> {
     if (!gate.resource) { return invoke(); }
     return this.admission().runOnResource(this.root, { name: gate.resource, capacity: this.limits[gate.resource] }, async slot => {
-      const queued = !this.executing.has(gate.key);
-      if (queued) { await this.claim(gate.key, slot.signal); }
-      return invoke(slot, queued);
+      if (!this.executing.has(gate.key)) { await this.claim(gate.key, slot.signal); }
+      return invoke(slot);
     }, this.signal);
   }
 

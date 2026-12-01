@@ -9,6 +9,7 @@ import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 import type { ForgejoApiResult } from '../../../src/adapters/forgejo/forgejo-types.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
+import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { startReview, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, reviewStatus } from '../../../src/domain/review.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
@@ -21,12 +22,15 @@ const providerAuth = mockModule<typeof import('../../../src/adapters/forgejo/for
 await installModuleMocks();
 const { openRepairFixture, seedGit, fixturePolicyBinding } = await import('../../lib/integration-repair-fixture.js');
 const { run: runCli } = await import('../../../src/composition/create-cli.js');
+const { reviewVerbPorts } = await import('../../../src/composition/cli-review-verbs.js');
+const { resolveConfiguration } = await import('../../../src/composition/config.js');
+const { createVerdictCommand } = await import('../../../src/interfaces/cli/review-verbs.js');
 
 test('continued review reroutes a colliding persisted reviewer after Claude reassignment (TASK-2784, px-0054.01)', async t => {
   // POMDP owns verification scheduling, so the fixture pins a usable policy and a passing required check;
   // the case stays about reviewer reassignment after implementer reassignment.
   const fixture = await openRepairFixture({ slug: 'task-reassignment', state: 'undecided-review',
-    verificationPolicy: fixturePolicyBinding(), gateCommand: 'true' });
+    configuredVerification: false, verificationPolicy: fixturePolicyBinding(), gateCommand: 'true' });
   t.after(() => fixture.close());
   const { root, repo, worktree, slug, git } = fixture;
   const branch = `mission/${slug}`;
@@ -73,23 +77,30 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
   } }));
   const taskPath = path.join(worktree, 'backlog/tasks', `${slug} - Fixture.md`);
   fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('ready-for-integration', 'review').replace('[custom]', '[codex]'));
-  seedGit(worktree, [['add', '.'], ['commit', '-m', 'seed Codex publication'], ['push', '-q', 'review', branch]]);
-  const oldHead = git(worktree, ['rev-parse', 'HEAD']);
+  const oldHead = seedGit(worktree, [['add', '.'], ['commit', '-qm', 'seed Codex publication'],
+    ['push', '-q', 'review', branch], ['rev-parse', 'HEAD']]);
   // Advance main to force an observable rebase on continuation.
   fs.writeFileSync(path.join(repo, 'base-advance.txt'), 'new base\n');
-  seedGit(repo, [['add', '.'], ['commit', '-m', 'advance primary']]);
-  const baseHead = git(repo, ['rev-parse', 'HEAD']);
-  seedGit(repo, ['codex', 'claude', 'custom', 'fixture'].map(user =>
-    ['config', '--add', `url.${bare}.insteadOf`, origin.replace('http://', `http://${user}:${user}-token@`) + '/fixture/repo.git']));
+  const baseHead = seedGit(repo, [['add', '.'], ['commit', '-qm', 'advance primary'],
+    ...['codex', 'claude', 'custom', 'fixture'].map(user =>
+      ['config', '--add', `url.${bare}.insteadOf`, origin.replace('http://', `http://${user}:${user}-token@`) + '/fixture/repo.git']),
+    ['rev-parse', 'HEAD']]);
   const mission = await fixture.load();
   const review = startReview({ change: { kind: 'pull-request', provider: 'forgejo', id: '739', url,
     sourceBranch: branch, targetBranch: 'main' }, revision: changeRevision(oldHead) }, agentFamily('claude'), agentFamily('codex'),
     '2026-10-19T10:00:00Z', ConfiguredReviewerEligibility.fromReviewStep({ eligible: [agentFamily('claude'), agentFamily('custom')], strategy: 'random' }));
-  await new SqliteMissionStore(fixture.database).save({ ...mission, assignee: agentFamily('codex'), review }, missionVersion(await fixture.version()));
+  const store = new SqliteMissionStore(fixture.database);
+  await store.save({ ...mission, assignee: agentFamily('codex'), review }, missionVersion(await fixture.version()));
   const messages: string[] = [];
   const logger = setLogger({ log: message => { messages.push(String(message)); }, error: message => { messages.push(String(message)); } });
   t.after(() => { setLogger(logger); setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
   const invoke = (args: string[]) => runCli(args, { baseCwd: worktree, log: m => { messages.push(m); return m; }, error: m => { messages.push(m); return m; } });
+  // The outer review enters through the public registry. Reuse the fixture's
+  // open Mission authority for the agent's verdict parser and publication.
+  const verdict = createVerdictCommand(reviewVerbPorts({
+    rootDir: worktree, configuration: resolveConfiguration(process.env),
+    mission: { store, lifecycle: new MissionLifecycleService(store) },
+  }));
   const reviewers: string[] = [];
   let reviewedHead = '';
   setCommandPathProbe(() => '/fixture-agent');
@@ -104,7 +115,7 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
       reviewedHead = git(worktree, ['rev-parse', 'HEAD']);
       assert.equal(round.implementer, 'claude');
       assert.equal(round.reviewer, 'custom');
-      assert.equal(await invoke(['verdict', 'approve', '--slug', slug, '--actor', 'custom', '--comment', 'Independent revision reviewed']), 0, messages.join('\n'));
+      await verdict(['approve', '--slug', slug, '--actor', 'custom', '--comment', 'Independent revision reviewed']);
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));

@@ -3,7 +3,7 @@ import type { MissionVersion } from './domain-ports.js';
 import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { classifyReboundReason, type ReboundReason } from '../domain/rebound-policy.js';
 import { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
-import { transitionReviewRepair } from './review-repair-lifecycle.js';
+import { pendingTestsRepairHandoff, repairHandoffCandidateError, transitionReviewRepair } from './review-repair-lifecycle.js';
 import type { ReviewPreparationMissionServices } from "./ports/review-preparation-workflow.js";
 /**
  * Review submission for review preparation: choose the reviewer, record legacy checkpoint
@@ -13,10 +13,10 @@ import type { ReviewPreparationMissionServices } from "./ports/review-preparatio
 
 import * as path from 'node:path';
 import * as fmt from './presentation/cli-format.js';
-import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, replaceCurrentRound, openRepairFromReview } from '../domain/review.js';
+import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview } from '../domain/review.js';
 import { agentFamily } from '../domain/agents.js';
 import { missionId } from '../domain/mission.js';
-import type { ReviewPreparationLog, ReviewPreparationMissionServicesPort, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
+import type { ReviewPreparationLog, ReviewPreparationMissionServicesPort, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
 import type { VerifiedCheckpointDocument } from "./review-preparation-contract.js";
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 
@@ -96,6 +96,17 @@ export class ReviewSubmissionService {
     }
   }
 
+  /** Check the loaded handoff before entering preparation or performing any effects. */
+  async beginPreparation(slug: string, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>,
+    worktree: string, operatorInvocation?: boolean): Promise<ReviewPreparationPublicationCheck | undefined> {
+    const loaded = await services.store.load(missionId(slug));
+    const check = operatorInvocation ? undefined : handoffCheck(this.ports, slug, loaded, worktree);
+    const drift = check?.();
+    if (drift) { throw new StructuredFailure(drift, failureReason('state-machine', 'lifecycle')); }
+    await beginLoadedPreparation(slug, services.lifecycle, loaded);
+    return check;
+  }
+
   /** Record evidence and move the Mission to review; null means the transition committed. */
   async submit(slug: string, context: SubmissionContext): Promise<ReviewPreparationResult | null> {
     const ports = this.ports;
@@ -123,13 +134,7 @@ export class ReviewSubmissionService {
     // AC11: capture the commit hash the branch is headed to. A review subject
     // is a git commit hash, never a placeholder, so an approval of A covers A
     // (plus whitelisted bookkeeping) and a moved branch is provably stale.
-    const reviewHeadSha = (() => {
-      try {
-        const head = ports.git.git(['-C', rootDir, 'rev-parse', 'HEAD']);
-        if (head.status === 0 && head.stdout?.trim()) { return head.stdout.trim(); }
-      } catch { /* Report a failed revision capture below. */ }
-      return null;
-    })();
+    const reviewHeadSha = readPreparationHead(ports, rootDir);
     if (!reviewHeadSha) {
       const msg = `Cannot capture the HEAD commit for ${slug}; repair the Git checkout and retry review preparation before starting review.`;
       error(msg);
@@ -142,6 +147,11 @@ export class ReviewSubmissionService {
     // branch"); the change identity (pull request or branch) is preserved by
     // advancing the existing aggregate instead.
     const existing = await missionServices.store.load(missionId(slug));
+    const drift = context.operatorInvocation ? null : handoffCheck(ports, slug, existing, rootDir)?.(reviewHeadSha);
+    if (drift) {
+      error(drift);
+      return { ok: false, error: drift, failureReason: failureReason('state-machine', 'lifecycle') };
+    }
     const priorReview = priorReviewPreparationReview(existing);
     // AC11: the review subject records the git commit hash the branch is headed
     // to, never a placeholder. Capture it once here so a fresh review round and
@@ -187,10 +197,14 @@ export class ReviewSubmissionService {
 
 /** Stage entry records intent, without inventing a Review subject or verification. */
 export async function beginReviewPreparation(slug: string, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>): Promise<MissionVersion> {
-  const loaded = await services.store.load(missionId(slug));
+  return beginLoadedPreparation(slug, services.lifecycle, await services.store.load(missionId(slug)));
+}
+
+async function beginLoadedPreparation(slug: string, lifecycle: ReviewPreparationMissionServices['lifecycle'],
+  loaded: Awaited<ReturnType<MissionServices['store']['load']>>): Promise<MissionVersion> {
   if (loaded.kind !== 'found') { throw new Error(`The operator database holds no Mission ${slug}; review preparation cannot read its recorded contract.`); }
   if (loaded.mission.status === 'review') { return loaded.version; }
-  const result = await services.lifecycle.transition({
+  const result = await lifecycle.transition({
     operationId: `review-preparation:${slug}`, missionId: loaded.mission.id, expectedVersion: loaded.version,
     capabilities: new Set(['mission:transition']), command: { type: 'begin-review-preparation' },
     actor: loaded.mission.assignee ?? 'review', occurredAt: new Date().toISOString(),
@@ -214,7 +228,8 @@ export async function recordReviewPreparationFailure(slug: string, diagnostic: s
   const current = await services.store.load(missionId(slug));
   if (current.kind !== 'found' || !services.checkpoints.plan) { return; }
   // A pending plan already tells the implementer what remains. Replays add no work.
-  if (current.mission.checkpoints.some(cp => cp.goalCheck.length === 0 || cp.repair && !cp.repair.verified)) { return; }
+  if (current.mission.checkpoints.some(cp => !cp.repair?.testsAction?.completedAt
+    && (cp.goalCheck.length === 0 || cp.repair && !cp.repair.verified))) { return; }
   if (openRepairFromReview(current.mission.review, current.mission.successCriteria ?? [], current.mission.checkpoints.flatMap(cp => cp.goalCheck))) { return; }
   const number = Math.max(0, ...current.mission.checkpoints.map(cp => Number(cp.name.slice(3)))) + 1;
   const result = await services.checkpoints.plan({
@@ -226,6 +241,7 @@ export async function recordReviewPreparationFailure(slug: string, diagnostic: s
 }
 
 type SubmissionContext = {
+  operatorInvocation?: boolean;
   reviewer?: import('../domain/agents.js').AgentFamily;
   rootDir: string;
   branch: string;
@@ -241,6 +257,22 @@ type SubmissionContext = {
   error: ReviewPreparationLog;
 };
 type MissionServices = Awaited<ReturnType<ReviewPreparationMissionServicesPort>>;
+
+function readPreparationHead(ports: ReviewPreparationWorkflowPorts, worktree: string): string | null {
+  try {
+    const head = ports.git.git(['-C', worktree, 'rev-parse', 'HEAD']);
+    return head.status === 0 ? head.stdout?.trim() || null : null;
+  } catch { return null; }
+}
+
+function handoffCheck(ports: ReviewPreparationWorkflowPorts, slug: string,
+  loaded: Awaited<ReturnType<MissionServices['store']['load']>>, worktree: string) {
+  if (loaded.kind !== 'found' || !loaded.mission.reviewPreparationPending) { return undefined; }
+  const compare = ports.git.changeIdentity?.(worktree).sameReviewedChange;
+  const pending = pendingTestsRepairHandoff(loaded.mission, worktree, compare);
+  return pending ? (revision = readPreparationHead(ports, worktree)) =>
+    repairHandoffCandidateError(slug, pending, revision, compare) : undefined;
+}
 
 async function recordLegacyReviewPreparationCheckpoint(slug: string, checkpoint: VerifiedCheckpointDocument | null, missionServices: MissionServices, error: ReviewPreparationLog): Promise<ReviewPreparationResult | null> {
   const { finalCheckpoint, checkpointContent, evidenceRows } = checkpoint ?? { finalCheckpoint: null, checkpointContent: '', evidenceRows: [] };
@@ -325,19 +357,9 @@ function reviewSubmissionRound(reviewForReviewPreparation: import('../domain/rev
 function bindCommittedReviewPreparationRepair(review: import('../domain/review.js').Review, priorReview: import('../domain/review.js').Review | null, existing: Awaited<ReturnType<MissionServices['store']['load']>>, context: SubmissionContext, assignment: ReturnType<ReviewSubmissionService["resolveReviewPreparationReviewAssignment"]>, reviewHeadSha: string): import('../domain/review.js').Review {
   const { reviewer, implementer } = assignment;
   const startedAt = context.occurredAt;
-  const current = currentReviewRound(review);
   if (priorReview && existing.kind === 'found' && reviewStatus(review) === 'awaiting-review'
     && reviewPreparationNeeded(existing.mission)) {
-    review = {
-      ...review, rounds: replaceCurrentRound(review, {
-        ...current, subject: { ...current.subject, revision: changeRevision(reviewHeadSha) },
-        // An undecided legacy projection may still say fixing. Successful
-        // preparation returns this verified revision to its owed reviewer;
-        // retain publications and the implementer's response as evidence.
-        phase: 'reviewing',
-        reviewer, implementer, startedAt,
-      })
-    };
+    return bindPreparedReviewRevision(review, changeRevision(reviewHeadSha), { reviewer, implementer, startedAt });
   }
   return review;
 }

@@ -1,9 +1,10 @@
 import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult } from '../../verification/integration-verification-proof.js';
 import { processIdentityForObservation } from '../../process/process-liveness.js';
 import { createGitChangeIdentity } from '../../git/change-identity.js';
+import { rebasedCommitInCandidate } from '../../git/rebase-completion-recorder.js';
 import { missionApprovalCoverage } from '../../../application/approval-coverage.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
-import type { VerificationActionPolicyFactory } from '../../../application/ports/verification-policy.js';
+import type { ReviewStartFailure, VerificationActionPolicyFactory } from '../../../application/ports/verification-policy.js';
 import { testsActionObservationBinding } from '../../review/review-start-observation.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 import { DEFAULT_CONFIGURATION } from '../../../application/ports/configuration.js';
@@ -47,14 +48,14 @@ import type { IntegrateWorkflowPorts } from '../../../application/ports/integrat
 
 function createIntegrationGateRunner(configuration: ParallixConfiguration | undefined,
   policyFactory: VerificationActionPolicyFactory | undefined,
-  operatorInvocation: boolean): typeof repositoryGates.runPhaseGates {
+  operatorInvocation: boolean, selectionFailure?: ReviewStartFailure): typeof repositoryGates.runPhaseGates {
   return (phase, options) => {
     const policy = phase === 'integration' && options.targetBranch
       ? policyFactory?.({ rootDir: options.checkoutPath, targetBranch: options.targetBranch, slug: options.slug }) : undefined;
     return repositoryGates.runPhaseGates(phase, {
       ...options, configuration, operatorInvocation,
       verificationEvidence: createIntegrationVerificationEvidencePort(configuration,
-        processIdentityForObservation(process.pid), testsActionObservationBinding(policy, fmt.log.plain),
+        processIdentityForObservation(process.pid), testsActionObservationBinding(policy, fmt.log.plain, selectionFailure),
         reviewAdapter.createGateRunReportPublisher(configuration)),
     });
   };
@@ -97,14 +98,15 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
  * workflow — the `createReviewPreparationPorts` pattern.
  */
 export function createIntegratePorts(configuration?: ParallixConfiguration,
-  policyFactory?: VerificationActionPolicyFactory, operatorInvocation = false): IntegrateWorkflowPorts {
-  const runIntegrationGates = createIntegrationGateRunner(configuration, policyFactory, operatorInvocation);
+  policyFactory?: VerificationActionPolicyFactory, operatorInvocation = false, selectionFailure?: ReviewStartFailure): IntegrateWorkflowPorts {
+  const runIntegrationGates = createIntegrationGateRunner(configuration, policyFactory, operatorInvocation, selectionFailure);
   return {
     process: composeIntegrationProcess(configuration),
     fileSystem: composeIntegrationFileSystem(),
     git: {
       git: (args, options) => git.git(args, options),
       sameReviewedChange: (checkout, from, to, target, source) => createGitChangeIdentity(checkout).sameReviewedChange(from, to, target, source),
+      rebasedCommitInCandidate,
       getCurrentBranch: root => git.getCurrentBranch(root),
       detectRebaseState: rootDir => git.detectRebaseState(rootDir),
     },
@@ -279,7 +281,7 @@ async function integrate(args: string[], options: import('../../../application/i
 
 /** The review loop's policy-selected integration tests, bound with the same ports and claim as px integrate. */
 async function runPolicyTestsAction(slug: string, options: Parameters<typeof workflow.runPolicyTestsAction>[1]) {
-  const ports = createIntegratePorts(options.configuration, options.verificationActionPolicy, options.operatorInvocation === true);
+  const ports = createIntegratePorts(options.configuration, options.verificationActionPolicy, options.operatorInvocation === true, options.selectionFailure);
   // The enclosing integrate run owns the claim; its nested review runs the tests action under it.
   const claimed = options.integrationClaimHeld ? { ...ports.process, claimIntegration: async () => async () => {} } : ports.process;
   return await createIntegrateWorkflow({ ...ports, process: claimed }).runPolicyTestsAction(slug, options);

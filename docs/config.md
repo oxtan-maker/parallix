@@ -51,18 +51,19 @@ Landing still requires current agent, test and human passes plus an explicit
 landing command.
 
 Operator commands override only the action or stopped round they authorize.
-Recovery and repair do not schedule verification; after they finish, control
-returns to the policy. A missing or invalid artifact, unusable history, policy
-error or impossible plan starts no automatic work. `px status <mission>` shows
-the reason. Every policy action also spends the Mission's review action limit.
+After recovery or repair, review asks the pinned policy for the next action.
+If the policy cannot select an action, an eligible approved review can use the
+fixed sequence after confirming the current approval and configured tests
+evidence. `px status <mission>` shows the policy failure reason. Verification
+actions spend the Mission's review action limit. See the [operator guide](operator-setup.md)
+for post-repair review and fallback.
 
 History is revision-scoped. Current matching gate evidence is `passed` or
 `failed`; absent evidence is `unobserved`; stale or mismatched evidence is
 `not current`. A revision mismatch, approval revocation or ambiguous repair
 adds `unmodelled-change` and clears earlier belief. A repair response recorded
 after that reset still closes its original review, but is not replayed into the
-new policy history. A test rerun happens only when the pinned policy selects
-one; there is no flake threshold or fallback scheduler.
+new policy history.
 
 ## Decision provider setup
 
@@ -687,7 +688,9 @@ integration, workflow and browser test gates instead of serializing whole runs;
 quality-gate, agent-smoke, implementation work and agent capacity remain independent.
 
 A waiting run (or a gate waiting for a resource) starts when the previous holder
-and its gate descendants have settled.
+and its gate descendants have settled. A queued gate
+reports that it is waiting for the resource and reports its start only when it is
+admitted.
 Cancellation while waiting launches no gate children; cancellation while running
 terminates the gate process groups before releasing ownership. Interrupted owners
 are recovered using process identity and liveness, including surviving descendants.
@@ -838,6 +841,17 @@ without approval return them to the implementer. Conflicts, no votes, incomplete
 or invalid results, provider failures and stale revision/version results retain
 the general reviewer. No partial panel can approve.
 
+A supported clear is an exact-revision Jev contribution to the recorded reviewer
+policy. With two independent general reviewers available, it replaces one
+selected reviewer and the other must still settle the round; that reviewer's
+request for changes remains decisive. With only one independent reviewer
+available, the Jev contribution satisfies the requirement without launching
+that reviewer. The contribution survives restart and is visible in `px status`.
+If you edit success criteria while a review of those criteria is pending, the
+round returns to general review and stops counting its recorded Jev approval.
+A supported return still sends the complete original obligations directly back
+to implementation. Jev remains a classifier, not a coding-agent family.
+
 A pending integration repair whose patch assessment finds a changed mission patch
 requires the normal repository reviewer. This also applies when `px review` resumes
 the assessment after an interruption. Other integration repair rounds use the
@@ -947,16 +961,17 @@ Undecided rounds are excluded; decisions without classifier samples still count.
 First-review totals use the same rule, although the displayed comparison is for
 re-reviews.
 
-Each decided round has one decider: classifier or general reviewer. Classifier
-share divides classifier-decided rounds by all decided rounds; an empty period
-shows n/a.
+Each decided round counts once in the total. The Jev contribution column counts
+direct Jev decisions and joint Jev clears. A joint round also counts in the
+general reviewer decision column. Jev contribution share divides rounds with a
+Jev contribution by all decided rounds. An empty period shows n/a.
 
 Attempted, fell-back, called, omission-evidence and fallback-reason measurements
 come from samples, grouped by round and attributed by the latest sample time.
 Retries count once per sampled round; any timed invocation counts as called.
 These measurements are marked partial when the period predates sample coverage
 or decided rounds lack samples. The first recorded sample time is shown.
-Decided counts and classifier share remain available independently, including
+Decided counts and Jev contribution share remain available independently, including
 periods before telemetry began. Statistics read local operational state without
 querying Forgejo. Historical observation records remain stored but are no longer
 read or written by classification or reported as correctness measurements.

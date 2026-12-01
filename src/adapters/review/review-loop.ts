@@ -54,10 +54,9 @@ import { recordStageStatsSafe, stageLaunchSinceMs } from './review-agent-fallbac
 import type { ReboundReason } from '../../application/rebound-kernel.js';
 import { persistReviewingRound } from './review-round-open.js';
 import { createEvent } from './review-events.js';
-import { RevokeReviewDecisionUseCase } from '../../application/revoke-review-decision-use-case.js';
+import { approvalRevocationPort } from './review-approval-revocation.js';
 import { createGitChangeIdentity } from '../git/change-identity.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
-import { dismissProviderApproval } from './review-adapter.js';
 import { missionApprovalCoverage } from '../../application/approval-coverage.js';
 import { persistedReviewerOutcome } from '../../application/review-loop/reviewer-outcome.js';
 import { recoverReviewPublications } from './review-workflow-posting.js';
@@ -100,7 +99,7 @@ export interface ReviewLoopBindings extends ReviewStartObservationBindings {
 }
 
 /** The per-request knobs the mechanisms read. */
-export type ReviewLoopTarget = Pick<StartReviewRound, 'executionContext'> & Partial<Pick<StartReviewRound, 'focus' | 'verbose' | 'pollTimeoutSeconds' | 'missionPath'>>;
+export type ReviewLoopTarget = Pick<StartReviewRound, 'executionContext'> & Partial<Pick<StartReviewRound, 'focus' | 'verbose' | 'pollTimeoutSeconds' | 'missionPath' | 'operatorInvocation'>>;
 
 /** The explicit --mission override wins over the slug-derived mission location. */
 function resolveEffectiveMissionPath(missionPath: string | undefined, missionDir: string | null, log: (_msg: string) => void): string | null {
@@ -337,38 +336,6 @@ function gateFacts(result: Awaited<ReturnType<typeof runPreReviewGate>>): PreRev
     : { ok: false, area: result.area, exitCode: result.exitCode, diagnostic: [result.stdout, result.stderr, result.error].filter(Boolean).join('\n'), reason: gateFailureReason(result) };
 }
 
-function approvalRevocationPort(
-  slug: string,
-  branch: string,
-  worktree: string,
-  missionStore: MissionStore | null,
-  lifecycleService: MissionLifecycleService | null,
-  configuration: ParallixConfiguration,
-  providerEnabled: boolean,
-): ReviewLoopPorts['approvalRevocation'] {
-  if (!missionStore || !lifecycleService) { return null; }
-  return {
-    async revoke({ round, operator, reason, staleApproval }) {
-      const loaded = await missionStore.load(missionId(slug));
-      if (loaded.kind !== 'found') { return { ok: false, diagnostic: `mission ${slug} has no recorded review` }; }
-      // Automatic stale-approval withdrawal is recovered from the committed decision by state.read.
-      const useCase = new RevokeReviewDecisionUseCase(missionStore, lifecycleService, providerEnabled && !staleApproval ? {
-        async dismissApproval(mission, approvedRound, why) {
-          const decision = mission.review?.rounds.find(entry => entry.number === approvedRound)?.decision;
-          if (decision?.kind !== 'approved') { throw new Error('matching approval is not recorded'); }
-          await dismissProviderApproval(branch, decision.decidedAt, why,
-            { rootDir: worktree, configuration, expectedRevision: decision.revision ?? undefined });
-        },
-      } : null, createGitChangeIdentity(worktree));
-      const outcome = await useCase.execute({
-        slug, round, reason, operator, staleApproval, occurredAt: new Date().toISOString(),
-        expectedVersion: loaded.version, recordedBy: 'px review',
-      });
-      return outcome.status === 'completed' ? { ok: true } : { ok: false, diagnostic: outcome.error?.message ?? 'revocation was not recorded' };
-    },
-  };
-}
-
 /**
  * Bind every review-loop mechanism for one Mission. The composition root
  * supplies the review authority; the request supplies the worktree, prompt
@@ -428,11 +395,12 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       assign: implementer => Boolean(task.ok && enforceTaskAssignee(task.taskFile!, implementer)),
     },
     reviewPreparation: bindings.performReviewPreparationFn
-      ? { reviewPreparation: async implementer => await bindings.performReviewPreparationFn!(slug, { forgejoUser: implementer, executionContext: target.executionContext, recoverGateFailure: true }) }
+      ? { reviewPreparation: async implementer => await bindings.performReviewPreparationFn!(slug, { forgejoUser: implementer, executionContext: target.executionContext, recoverGateFailure: true, operatorInvocation: target.operatorInvocation }) }
       : null,
     provider: providerEnabled ? providerPort(slug, branch, worktree, target, log, error,
       bindings.configuration ?? DEFAULT_CONFIGURATION, missionStore, bindings) : null,
-    approvalRevocation: approvalRevocationPort(slug, branch, worktree, missionStore, lifecycleService, bindings.configuration ?? DEFAULT_CONFIGURATION, providerEnabled),
+    approvalRevocation: approvalRevocationPort({ slug, branch, worktree, missionStore, lifecycleService,
+      configuration: bindings.configuration ?? DEFAULT_CONFIGURATION, providerEnabled, changeIdentity }),
     humanFeedback: composeHumanFeedback({ slug, branch, worktree, executionContext: target.executionContext, providerEnabled, missionStore, configuration: bindings.configuration, log, error, fetchComments, tokenFor, recordHumanNote, ...(withdrawalFence ? { isHumanReviewWithdrawn: (round, revision) => withdrawalFence(slug, round, revision) } : {}) }),
     routing: reviewerRoutingPort(worktree, bindings.configuration),
     agents: agentPort(slug, branch, worktree, missionPath, target, bindings, writeState, log, error),
@@ -445,6 +413,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
     },
     preReview: {
       approvalCoverage: review => missionApprovalCoverage(review, changeIdentity),
+      sameReviewedChange: changeIdentity.sameReviewedChange,
       rebase: async () => preReviewRebaseFacts(await rebaseBeforeReviewRound(slug, {
         executionContext: target.executionContext,
         log, error, verbose, taskFile: task.taskFile, gitFn: git, isReviewProviderEnabledFn: isProviderEnabled,

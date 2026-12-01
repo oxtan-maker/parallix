@@ -25,7 +25,7 @@ import { IntegrateCommandUseCase } from '../application/integrate-command-use-ca
 import { ReviewCommandUseCase } from '../application/review-command-use-case.js';
 
 import { createDraftCommand } from '../interfaces/cli/draft.js';
-import type { ReviewPreparationMissionServicesPort, PerformReviewPreparationOptions } from "../application/ports/review-preparation-workflow.js";
+import type { PerformReviewPreparationOptions, ReviewPreparationMissionServicesPort } from "../application/ports/review-preparation-workflow.js";
 import { createIntegrateCommand } from '../interfaces/cli/integrate.js';
 
 import { createCancelCommand } from '../interfaces/cli/cancel.js';

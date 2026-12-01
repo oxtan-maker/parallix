@@ -2,9 +2,9 @@
 
 `test/e2e/agents/real-agent-smoke.test.ts` is a **blocking** integration gate
 that runs a real agent through the full production lifecycle. It normally uses
-the `gemma-kub2` provider from the operator's pi model configuration when that
-provider is configured and reachable. Otherwise it uses the repository's
-configured custom runner and model behavior or, when production custom
+a provider that points to `kub2` in the operator's Pi model configuration when
+its endpoint is reachable. Otherwise it uses the repository's configured
+custom runner and model behavior or, when production custom
 admission is saturated, Codex with `gpt-6-luna` and low reasoning effort. It
 exists to fail closed when Parallix breaks its own launcher or lifecycle path
 while developing itself.
@@ -24,11 +24,10 @@ configured local agent, integration must stop rather than merge silently.
 ## Prerequisites
 
 - For the preferred self-development route, `pi` must be present on `PATH`, the
-  operator's pi `models.json` must declare the `gemma-kub2` provider and model,
-  and that provider's `/models` endpoint must be reachable. The smoke only uses
-  this cheap endpoint check for selection; the lifecycle itself proves model
-  capability. Its disposable pi settings pin the selected provider and model
-  without changing the operator's defaults, credentials, or sessions.
+  operator's Pi `models.json` must declare a provider with a `baseUrl` hostname
+  of `kub2`. Its `/models` endpoint must list a served model. The disposable
+  Pi settings pin the selected provider and served model without
+  changing the operator's defaults, credentials, or sessions.
 - `opencode` installed and present on `PATH`, with a working default local
   model configured in opencode's own state, is required when the kub2 route is
   unavailable and the configured runner is `opencode` (no repo config needed
@@ -68,15 +67,16 @@ progress feed. The disposable repository starts with a committed root
 
 ## Smoke selection, admission, and concurrent replay
 
-An explicit real-agent override remains first. Without one, the smoke reads the
-`gemma-kub2` provider and model from the operator's pi model configuration and
-selects it when a no-inference `GET /models` check succeeds. That route uses pi
-with a disposable settings directory that isolates credentials and sessions. If the
-provider is missing or unreachable, the existing order is unchanged: an
-admitted production custom probe keeps the configured custom runner; saturated
-custom admission selects Codex with `gpt-6-luna` and low effort when agent
-policy, block authority, and launcher availability allow it; otherwise custom
-remains selected and follows its existing admission wait/failure behavior.
+An explicit real-agent override remains first. Without one, the smoke takes the
+first Pi provider whose endpoint hostname is `kub2` and uses the first served
+model returned by `GET /models`. It caps the disposable Pi configuration's
+context window at the server's advertised limit when available. That route
+uses Pi with a disposable settings directory that isolates credentials and
+sessions. If model discovery fails, an admitted
+production custom probe keeps the configured custom runner. Saturated custom
+admission selects Codex with `gpt-6-luna` and low effort when agent policy,
+block authority, and launcher availability allow it. Otherwise the configured
+custom runner follows its normal admission wait or failure behavior.
 
 This decision is made once. A kub2 or other custom launcher or lifecycle
 failure never retries on another family, and a capacity change after custom was

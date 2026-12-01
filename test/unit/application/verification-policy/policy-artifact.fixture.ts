@@ -49,11 +49,12 @@ export function agentRepairPolicyArtifact(): Json {
   return artifact;
 }
 
-/** A v2 artifact that reviews, runs the required check for the revision, repairs a failed check or verdict, then hands off. */
-export function reviewJoinPolicyArtifact(): Json {
+/** A v2 artifact that joins review and tests, repairs failures, and hands off for human approval. */
+export function reviewJoinPolicyArtifact({ allowMerge = false } = {}): Json {
   const artifact = syntheticPolicyArtifactV2();
   const flat = (value: number) => Array.from({ length: artifact.states.length }, () => value);
   artifact.vectors = [{ action: 'agent', values: flat(12) }, { action: 'tests', values: flat(11) },
     { action: 'human', values: flat(10) }, { action: 'repair-agent', values: flat(13) }, { action: 'repair-tests', values: flat(13) }];
+  if (allowMerge) { artifact.vectors.push({ action: 'merge', values: flat(9) }); }
   return artifact;
 }

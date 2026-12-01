@@ -1,6 +1,6 @@
 import { fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
 import { missionId } from '../../../../src/domain/mission.js';
-import { changeRevision, reviewFindingId, type ReviewRound as DomainReviewRound, type ReviewFinding } from '../../../../src/domain/review.js';
+import { changeRevision, currentReviewRound, reviewFindingId, type ReviewRound as DomainReviewRound, type ReviewFinding } from '../../../../src/domain/review.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -12,11 +12,10 @@ import { EvidenceReadError } from '../../../../src/application/ports/review-evid
 import { WEAKENING_POLICY_VERSION } from '../../../../src/application/review-classification/weakening-policy.js';
 import { PANEL_QUESTIONS } from '../../../../src/application/review-classification/panel-questions.js';
 import type { ReviewClassificationPorts } from '../../../../src/application/ports/review-classification.js';
-import type { DecisionData, DecisionResult } from '../../../../src/application/ports/decision.js';
+import { DecisionError, type DecisionData, type DecisionResult } from '../../../../src/application/ports/decision.js';
 
 import { scenario, distribution } from '../../../helpers/review-classification.js';
-
-test('available default records a real classifier clear and moves through existing approval authority', async () => {
+test('available default records a real classifier clear and leaves the lane move to the policy scheduler (PX-0078.01)', async () => {
   const s = scenario();
   s.context.state.metadata.humanFeedbackSources = [];
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
@@ -24,11 +23,10 @@ test('available default records a real classifier clear and moves through existi
   const loaded = await s.store.load(missionId(s.context.slug));
   assert.equal(loaded.kind, 'found');
   if (loaded.kind !== 'found') { return; }
-  assert.equal(loaded.mission.status, 'integration');
+  assert.equal(loaded.mission.status, 'review', 'the verdict is durable in review; the scheduler promotes once the gate joins');
   assert.equal(loaded.mission.review!.rounds.at(-1)!.decision!.classifier!.identity, 'jev');
   assert.equal(s.attempts.length, 1);
 });
-
 test('pins an eligible repeat review to the final revision verified after round opening (TASK-2671)', async () => {
   const s = scenario();
   const finalVerifiedRevision = 'c'.repeat(40);
@@ -47,7 +45,6 @@ test('pins an eligible repeat review to the final revision verified after round 
     assert.equal(loaded.mission.review!.rounds.at(-1)!.decision!.revision, finalVerifiedRevision);
   }
 });
-
 test('a verified repair with a recorded green gate and a non-weakening answer restores the prior approval (TASK-2736)', async () => {
   const s = gateRepairScenario();
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
@@ -58,7 +55,18 @@ test('a verified repair with a recorded green gate and a non-weakening answer re
   assert.equal(s.attempts[0].admissibleFact, true);
   assert.equal(s.attempts[0].score, 0.6);
 });
-
+test('a verified integration repair contributes under the two-reviewer policy (PX-0078.01)', async () => {
+  const s = gateRepairScenario();
+  const round = currentReviewRound(s.store.mission().review!);
+  (round as { reviewerPolicy?: unknown }).reviewerPolicy = { revision: changeRevision('b'.repeat(40)), mode: 'two-independent', requiredApprovals: 2,
+    selected: ['claude', 'vibe'], independentAvailable: 2, unavailable: [], fallbackReason: null };
+  assert.equal(await tryClassifyReview(s.context, s.round), null);
+  const current = currentReviewRound(s.store.mission().review!);
+  assert.equal(current.decision, null);
+  assert.equal(current.reviewerPolicy?.classifierApproval?.source.integrationRepair?.gate, 'unit');
+  assert.equal(current.reviewerPolicy?.classifierApproval?.replacedReviewer, 'vibe');
+  assert.deepEqual(s.published, ['clear']);
+});
 test('the repair approval cites its decision source, gate, validation and probability (TASK-2736)', async () => {
   const s = gateRepairScenario();
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
@@ -72,7 +80,6 @@ test('the repair approval cites its decision source, gate, validation and probab
   assert.equal(decision.classifier!.score, 0.6);
   assert.match(decision.comment ?? '', /reviewed.*unit.*preserves/);
 });
-
 test('verified integration repair supplies the failure lines of its absolute stack path (TASK-2667 regression)', async () => {
   const s = gateRepairScenario();
   const prior = s.store.mission().review!.rounds[0]!;
@@ -89,7 +96,6 @@ test('verified integration repair supplies the failure lines of its absolute sta
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
   assert.equal(called, true);
 });
-
 test('opt-out, unavailable provider, API failure and shadow retain the reviewer', async () => {
   for (const mode of ['disabled', 'shadow'] as const) {
     const s = scenario(mode);
@@ -105,7 +111,6 @@ test('opt-out, unavailable provider, API failure and shadow retain the reviewer'
   assert.equal(await tryClassifyReview(failed.context, failed.round), null);
   assert.equal(failed.attempts[0].reason, 'classifier-failure');
 });
-
 test('a rebased branch whose prior revision is not an ancestor still reaches Jev (TASK-2675)', async () => {
   const s = scenario();
   // Prior..candidate on a rebased branch lists files the implementer never touched.
@@ -115,7 +120,6 @@ test('a rebased branch whose prior revision is not an ancestor still reaches Jev
   assert.equal(s.attempts.length, 1);
   assert.equal(s.attempts[0].reason, 'resolved-threshold');
 });
-
 test('human feedback is evidence for Jev rather than a reason to skip it (TASK-2675, TASK-2805)', async () => {
   const s = scenario();
   s.round.humanFeedback = 'New obligation: also keep logging.';
@@ -127,14 +131,12 @@ test('human feedback is evidence for Jev rather than a reason to skip it (TASK-2
   assert.match(state, /New obligation: also keep logging\./);
   assert.match(state, /comment-7/);
 });
-
 test('failed publication cannot clear', async () => {
   const post = scenario();
   post.classifier.publish = async () => false;
   assert.equal(await tryClassifyReview(post.context, post.round), null);
   assert.equal((await post.store.load(missionId(post.context.slug))).kind, 'found');
 });
-
 test('unresolved classifier returns preserve original findings without invented repairs (TASK-2658)', async () => {
   const s = scenario();
   s.classifier.decision.decide = async () => ({ provider: 'typesafe', model: 'jev', answers: { resolution: {
@@ -150,7 +152,6 @@ test('unresolved classifier returns preserve original findings without invented 
   assert.equal(decision.kind, 'changes-requested');
   assert.match(decision.comment!, /Make changes or request general review/);
 });
-
 test('one classifier return permits another return using retained findings and comment (TASK-2741)', async () => {
   const s = scenario();
   const prior = s.store.mission().review!.rounds[0]!;
@@ -170,7 +171,6 @@ test('one classifier return permits another return using retained findings and c
   assert.deepEqual(s.published, ['implementer']);
   assert.deepEqual(s.round.blockingFindings, [{ id: 'F1', summary: 'x.java:1 drops output' }]);
 });
-
 test('frozen V3 includes 51% approval boundary (TASK-2716)', async () => {
   const s = scenario();
   s.classifier.decision.decide = async () => ({ provider: 'typesafe', model: 'jev', answers: {
@@ -182,7 +182,6 @@ test('frozen V3 includes 51% approval boundary (TASK-2716)', async () => {
   const loaded = await s.store.load(missionId(s.context.slug));
   assert.equal(loaded.kind === 'found' ? loaded.mission.review?.rounds.at(-1)?.decision?.kind : undefined, 'approved');
 });
-
 test('mandatory evidence failures defer while human context remains eligible (TASK-2716)', async () => {
   const exits: Record<string, (s: ReturnType<typeof scenario>) => void> = {
     'uncited path': s => { s.classifier.evidence.tree = async () => ['other/y.java']; },
@@ -204,7 +203,6 @@ test('mandatory evidence failures defer while human context remains eligible (TA
     assert.equal(s.attempts.length, 1, name);
   }
 });
-
 test('every re-review round records exactly one row with a reason, including early exits (TASK-2675)', async () => {
   const reasonOf = async (arrange: (s: ReturnType<typeof scenario>) => void, expected: string, mode?: ReviewClassificationPorts['mode']) => {
     const s = scenario(mode);
@@ -222,7 +220,6 @@ test('every re-review round records exactly one row with a reason, including ear
   await reasonOf(s => { s.classifier.decision.decide = async () => { throw new Error('x'); }; }, 'classifier-failure');
   await reasonOf(s => { s.classifier.publish = async () => false; }, 'classifier-publication-failed');
 });
-
 test('a mission version that moves while the panel runs refuses stale publication (TASK-2716)', async () => {
   const s = scenario();
   const decide = s.classifier.decision.decide;
@@ -230,14 +227,12 @@ test('a mission version that moves while the panel runs refuses stale publicatio
   assert.equal(await tryClassifyReview(s.context, s.round), null);
   assert.deepEqual(s.published, []);
 });
-
 test('a pending human intervention does not stop the classifier from being called (TASK-2675)', async () => {
   const s = scenario();
   (s.store.mission().review as { intervention: unknown }).intervention = { requestedAt: '2026-10-01T00:04:00Z', requestedBy: 'implementer', reason: 'needs a human' };
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
   assert.deepEqual(s.published, ['clear']);
 });
-
 test('a retried round keeps one decision identity so statistics count it once (TASK-2675)', async () => {
   const s = scenario();
   s.classifier.publish = async () => false;
@@ -257,7 +252,6 @@ function reshape(s: ReturnType<typeof scenario>) {
   const rounds = mission.review.rounds as [MutableRound, ...MutableRound[]];
   return { mission, rounds: rounds as [MutableRound, MutableRound, ...MutableRound[]] };
 }
-
 test('a re-review whose candidate differs from the recorded response revision reaches the classifier (TASK-2680)', async () => {
   const s = scenario();
   const response = s.store.mission().review!.rounds[0].response;
@@ -269,14 +263,12 @@ test('a re-review whose candidate differs from the recorded response revision re
   assert.deepEqual(s.attempts.map(a => a.reason), ['resolved-threshold']);
   assert.equal(s.attempts[0].candidateRevision, 'c'.repeat(40));
 });
-
 test('a re-review whose prior findings were never answered falls back with a specific reason (TASK-2680)', async () => {
   const s = scenario();
   reshape(s).rounds[0].response = null;
   assert.equal(await tryClassifyReview(s.context, s.round), null);
   assert.deepEqual(s.attempts.map(a => a.reason), ['implementer-response-missing']);
 });
-
 test('first reviews stay with the general reviewer without collecting evidence or calling Jev (TASK-2703)', async () => {
   for (const [number, mode] of [[1, 'enabled'], [1, 'shadow'], [2, 'enabled']] as const) {
     const s = scenario(mode);
@@ -294,7 +286,6 @@ test('first reviews stay with the general reviewer without collecting evidence o
     assert.equal(s.store.mission().review!.rounds.at(-1)!.decision, null);
   }
 });
-
 test('an unverified integration repair keeps its specific reason (TASK-2680)', async () => {
   const s = scenario();
   const prior = reshape(s).rounds[0];
@@ -302,6 +293,16 @@ test('an unverified integration repair keeps its specific reason (TASK-2680)', a
     revocation: { revokedAt: '2026-10-01T00:02:00Z', revokedBy: 'operator', reason: 'x', cause: { kind: 'integration-gate-failure', gate: 'unit', command: 'npm test', log: null } } };
   assert.equal(await tryClassifyReview(s.context, s.round), null);
   assert.deepEqual(s.attempts.map(a => a.reason), ['integration-repair-unverified']);
+});
+test('same-agent policy keeps a supported Jev clear on the general-review path (PX-0078.01)', async () => {
+  const s = scenario();
+  const round = currentReviewRound(s.store.mission().review!);
+  (round as { reviewerPolicy?: unknown }).reviewerPolicy = { revision: changeRevision('b'.repeat(40)), mode: 'same-agent', requiredApprovals: 1,
+    selected: ['codex'], independentAvailable: 0, unavailable: [], fallbackReason: 'no independent reviewer' };
+  assert.equal(await tryClassifyReview(s.context, s.round), null);
+  assert.deepEqual(s.published, []);
+  assert.equal(s.attempts[0].reason, 'reviewer-requirement-unmet');
+  assert.equal(currentReviewRound(s.store.mission().review!).decision, null);
 });
 
 /** Gate repair rounds retain the original obligation even after Jev requested changes. */
@@ -341,7 +342,6 @@ function gateRepairScenario(consecutive = false) {
 const weakeningAnswer = (selected: string, preserves: number) => async () => ({ provider: 'typesafe', model: 'jev', answers: { resolution: {
   type: 'choice' as const, selected, confidence: 0.1,
   probabilities: { preserves, weakens: selected === 'weakens' ? 1 - preserves : 0, insufficient_evidence: selected === 'insufficient_evidence' ? 1 - preserves : 0, ...(selected === 'preserves' ? { weakens: 1 - preserves } : {}) } } } });
-
 test('every weakening outcome other than preserves at the threshold goes to normal review and never returns the mission (TASK-2736)', async () => {
   for (const [selected, preserves, reason] of [
     ['preserves', 0.6, 'weakening-preserves'], ['preserves', 0.599, 'weakening-below-threshold'], ['weakens', 0.4, 'weakening-weakens'],
@@ -359,7 +359,6 @@ test('every weakening outcome other than preserves at the threshold goes to norm
     assert.equal(s.store.mission().review!.rounds.at(-1)!.decision?.kind, expected ? 'approved' : undefined);
   }
 });
-
 test('a failed or malformed weakening call goes to normal review (TASK-2736)', async () => {
   const failing = gateRepairScenario();
   failing.classifier.decision.decide = async () => { throw new Error('provider down'); };
@@ -373,7 +372,6 @@ test('a failed or malformed weakening call goes to normal review (TASK-2736)', a
     assert.deepEqual(run.published, []);
   }
 });
-
 test('every rejected gate fact still reaches weakening without claiming validation (TASK-2754)', async () => {
   const cases: [string, (_s: ReturnType<typeof gateRepairScenario>) => void, string][] = [
     ['no validation', s => { s.classifier.validations = async () => []; }, 'weakening-no-fact'],
@@ -399,7 +397,6 @@ test('every rejected gate fact still reaches weakening without claiming validati
     assert.doesNotMatch(s.store.mission().review!.rounds.at(-1)!.decision!.comment!, /re-ran green/);
   }
 });
-
 test('a validation at a backlog-only or rebased-only predecessor of the candidate is admissible (TASK-2736)', async () => {
   const backlog = gateRepairScenario();
   backlog.classifier.validations = async () => [{ sha: 'f'.repeat(40), baseline: 'e'.repeat(40), hooks: ['unit'], recordedAt: '2026-10-01T00:02:30Z' }];
@@ -415,13 +412,11 @@ test('a validation at a backlog-only or rebased-only predecessor of the candidat
   assert.equal(await tryClassifyReview(rebased.context, rebased.round), 'APPROVED');
   assert.equal(rebased.store.mission().review!.rounds.at(-1)!.decision!.classifier!.weakening!.relation, 'rebase-only');
 });
-
 test('a classifier return about a gate repair can reach the normal findings panel (TASK-2741)', async () => {
   const s = gateRepairScenario(true);
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
   assert.equal(s.attempts[0].reason, 'resolved-threshold');
 });
-
 
 test('ordinary finding re-reviews retain the 89% return threshold (TASK-2692)', async () => {
   const s = scenario();
@@ -431,7 +426,6 @@ test('ordinary finding re-reviews retain the 89% return threshold (TASK-2692)', 
   assert.equal(s.attempts[0].policyVersion, 'jev-three-question-51-80-89-omissions-v2');
   assert.deepEqual(s.published, []);
 });
-
 test('a withdrawn classifier clear still reaches repair weakening review (TASK-2741)', async () => {
   const s = gateRepairScenario();
   const prior = s.store.mission().review!.rounds[0]!;
@@ -440,7 +434,6 @@ test('a withdrawn classifier clear still reaches repair weakening review (TASK-2
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
   assert.equal(s.attempts[0].reason, 'weakening-preserves');
 });
-
 test('two mission-local classifier returns hand off and recorded reviewer or clear decisions reset the sequence (TASK-2741)', async () => {
   for (const reset of [null, 'reviewer', 'clear'] as const) {
     const s = gateRepairScenario(true);
@@ -467,7 +460,6 @@ test('two mission-local classifier returns hand off and recorded reviewer or cle
     assert.deepEqual(s.published, reset ? ['clear'] : []);
   }
 });
-
 test('another mission classifier-return history cannot affect this mission (TASK-2741)', async () => {
   const returned = gateRepairScenario(true).store.mission().review!.rounds[0];
   const other = inMemoryTransitionStore(fixtureMission('task-other', { status: 'review',
@@ -479,7 +471,6 @@ test('another mission classifier-return history cannot affect this mission (TASK
   assert.equal(await tryClassifyReview(own.context, own.round), 'APPROVED');
   assert.equal(own.attempts[0].reason, 'resolved-threshold');
 });
-
 test('a prior classifier clear reaches the success-criteria findings panel (TASK-2741)', async () => {
   const s = scenario();
   const { mission, rounds } = reshape(s);
@@ -491,7 +482,6 @@ test('a prior classifier clear reaches the success-criteria findings panel (TASK
   assert.equal(s.attempts[0].reason, 'resolved-threshold');
 });
 
-
 test('an added finding still requires a complete recorded response after a classifier return (TASK-2741)', async () => {
   const s = gateRepairScenario(true);
   const prior = s.store.mission().review!.rounds[0]!;
@@ -502,7 +492,6 @@ test('an added finding still requires a complete recorded response after a class
   assert.equal(s.attempts[0].reason, 'classifier-exception');
   assert.deepEqual(s.published, []);
 });
-
 test('oversized mandatory repair evidence retains general review without calling Jev (TASK-2692)', async () => {
   const s = gateRepairScenario();
   const budget = s.classifier.decision.requestBudget;
@@ -515,7 +504,6 @@ test('oversized mandatory repair evidence retains general review without calling
   assert.equal(s.store.mission().review!.rounds.at(-1)!.decision, null);
   assert.equal(s.attempts[0].reason, 'weakening-over-budget');
 });
-
 test('first review retains its immutable baseline without classifying while main advances (TASK-2704)', async () => {
   const s = scenario();
   const { mission, rounds } = reshape(s);
@@ -535,7 +523,6 @@ test('first review retains its immutable baseline without classifying while main
   assert.deepEqual(ranges, []);
   assert.equal(s.attempts[0].reason, 'first-review');
 });
-
 test('a rebased gate repair sends the restricted diff of the mission interdiff files (TASK-2716, TASK-2732, TASK-2736)', async () => {
   const s = gateRepairScenario();
   for (const round of s.store.mission().review!.rounds) {
@@ -551,7 +538,6 @@ test('a rebased gate repair sends the restricted diff of the mission interdiff f
   assert.equal(calls, 1);
   assert.deepEqual(seen, [['x.java']]);
 });
-
 test('classifier failures persist a distinguishable cause (TASK-2704)', async () => {
   const over = gateRepairScenario();
   const budget = over.classifier.decision.requestBudget;
@@ -564,7 +550,6 @@ test('classifier failures persist a distinguishable cause (TASK-2704)', async ()
   assert.deepEqual([over, read, other].map(run => run.attempts[0].reason), ['weakening-over-budget', 'weakening-failure', 'weakening-failure']);
   assert.match(over.logs.join('\n'), /Reviewer classifier not used \(weakening-over-budget\)/);
 });
-
 test('a missing provider key is its own cause and is announced to the operator once without credentials (TASK-2704)', async () => {
   const s = scenario();
   s.classifier.decision.available = () => ({ status: 'setup-required', reason: 'Export TYPESAFE_API_KEY to enable decisions.' as const, cause: 'credentials-missing' });
@@ -581,7 +566,6 @@ test('a missing provider key is its own cause and is announced to the operator o
   assert.equal(misconfigured.attempts[0].reason, 'provider-unavailable');
   assert.equal(misconfigured.logs.filter(line => /no decision provider key/.test(line)).length, 0);
 });
-
 test('a round keeps its review baseline with its reviewed subject across reload (TASK-2704)', async () => {
   const s = scenario();
   s.round.reviewBaseline = 'e'.repeat(40);
@@ -642,7 +626,6 @@ for (const [id, index, label, threshold, route] of [
     }
   });
 }
-
 test('disabled channels, no votes and conflicting directions retain general review (TASK-2716)', async () => {
   for (const answers of [
     [result('does_not_address', 1), abstain(), abstain()],
@@ -656,11 +639,10 @@ test('disabled channels, no votes and conflicting directions retain general revi
     assert.equal(s.published.length, 0);
   }
 });
-
 test('every failed or invalid panel member vetoes partial approval (TASK-2716)', async () => {
   const malformed = { ...result('addresses', 1), answers: {} };
   for (const index of [0, 1, 2]) {
-    for (const failure of [new Error('timeout'), malformed]) {
+    for (const failure of [new DecisionError('unavailable', 'private provider text'), new Error('private provider text'), malformed]) {
       const answers: (DecisionResult | Error)[] = [result('addresses', 1), result('addresses', 1), abstain()];
       answers[index] = failure;
       const s = panelScenario(answers);
@@ -668,10 +650,15 @@ test('every failed or invalid panel member vetoes partial approval (TASK-2716)',
       assert.equal(s.calls(), 3);
       assert.deepEqual(s.published, []);
       assert.equal(s.attempts[0].reason, 'classifier-failure');
+      const category = failure instanceof DecisionError ? failure.kind : failure instanceof Error ? 'provider-failure' : 'invalid-answer';
+      const member = s.attempts[0].panel!.members[index];
+      assert.deepEqual(s.attempts[0].panel!.members.flatMap((member, at) => member.failure ? [[at, Boolean(member.question), member.failure]] : []),
+        [[index, true, category]]);
+      assert.ok(s.logs.some(line => line.includes('classifier-failure') && line.includes(`${member.question}: ${category}`)));
+      assert.doesNotMatch(JSON.stringify([s.attempts, s.logs]), /private provider text/);
     }
   }
 });
-
 test('later panel member budgets are checked before any provider call (TASK-2716)', async () => {
   for (const question of Object.values(PANEL_QUESTIONS)) {
     for (const patch of [{ inputTokens: 32001 }, { contextTokens: 30001 }, { requestBytes: 1000001 }, { inputTokens: NaN }]) {
@@ -686,7 +673,6 @@ test('later panel member budgets are checked before any provider call (TASK-2716
     }
   }
 });
-
 test('HEAD drift and duplicate panel execution cannot publish a stale or second decision (TASK-2716)', async () => {
   const drift = scenario();
   const decide = drift.classifier.decision.decide;
@@ -699,7 +685,6 @@ test('HEAD drift and duplicate panel execution cannot publish a stale or second 
   assert.equal(await tryClassifyReview(duplicate.context, duplicate.round), null);
   assert.deepEqual(duplicate.published, ['clear']);
 });
-
 test('preparation failures retain a zero-call whole-panel fallback record (TASK-2716)', async () => {
   const s = scenario();
   s.classifier.evidence.source = async () => { throw new EvidenceReadError('missing pinned source'); };
@@ -709,7 +694,6 @@ test('preparation failures retain a zero-call whole-panel fallback record (TASK-
   assert.equal(s.attempts[0].panel!.reason, s.attempts[0].reason);
   assert.deepEqual(s.attempts[0].panel!.members, []);
 });
-
 test('saved scoped safety and complementary outcomes replay without policy or context tuning (TASK-2716)', async () => {
   const { default: retained } = await import('../../../fixtures/review-classification/frozen-panel-regressions.json', { with: { type: 'json' } });
   const { panelVote, aggregatePanel } = await import('../../../../src/application/review-classification/panel.js');
@@ -736,7 +720,6 @@ test('saved scoped safety and complementary outcomes replay without policy or co
     }
   }
 });
-
 test('invalid oversized returned model retains bounded whole-panel fallback telemetry (TASK-2716)', async () => {
   const s = panelScenario([result('addresses', 1), { ...result('addresses', 1), model: 'x'.repeat(17000) }, abstain()]);
   assert.equal(await tryClassifyReview(s.context, s.round), null);
@@ -745,7 +728,6 @@ test('invalid oversized returned model retains bounded whole-panel fallback tele
   assert.ok(Buffer.byteLength(JSON.stringify(s.attempts[0])) < 16384);
   assert.deepEqual(s.published, []);
 });
-
 test('no selectable excerpt has distinct zero-call preparation fallback (TASK-2732)', async () => {
   const s = scenario();
   s.classifier.evidence.tree = async () => [];
@@ -754,7 +736,6 @@ test('no selectable excerpt has distinct zero-call preparation fallback (TASK-27
   assert.equal(s.attempts[0].reason, 'evidence-preparation-fallback');
   assert.equal(s.attempts[0].panel!.calls, 0);
 });
-
 test('panel question token pressure omits whole context before refusing re-review (TASK-2732)', async () => {
   const s = scenario();
   const measure = s.classifier.decision.requestBudget;
@@ -772,7 +753,6 @@ test('panel question token pressure omits whole context before refusing re-revie
   assert.equal(await tryClassifyReview(s.context, s.round), 'APPROVED');
   assert.equal(s.attempts[0].panel!.calls, 3);
 });
-
 
 test('V4 clear uses one call; V5 fallback reuses subject-only state and never returns a mission (TASK-2743)', async () => {
   const { WEAKENING_QUESTION, WEAKENING_V5, weakeningQuestion } = await import('../../../../src/application/review-classification/weakening-policy.js');
@@ -823,7 +803,6 @@ test('V4 clear uses one call; V5 fallback reuses subject-only state and never re
   }
 });
 
-
 test('V5 budget refusal keeps the same evidence and does not count an unmade call (TASK-2743)', async () => {
   const s = gateRepairScenario();
   const { WEAKENING_V5 } = await import('../../../../src/application/review-classification/weakening-policy.js');
@@ -837,7 +816,6 @@ test('V5 budget refusal keeps the same evidence and does not count an unmade cal
   assert.equal(s.attempts[0].weakening!.v5, undefined);
   assert.deepEqual(s.published, []);
 });
-
 test('classifier verdicts bind the verified head and prior decided code, with legacy null fallback (TASK-2752)', async () => {
   for (const unresolved of [false, true]) {
     const s = scenario();
@@ -858,7 +836,6 @@ test('classifier verdicts bind the verified head and prior decided code, with le
   assert.equal(legacy.attempts[0].reason, 'review-evidence-unavailable');
   assert.deepEqual(legacy.published, []);
 });
-
 test('fitted weakening decisions record omission measurements (TASK-2751)', async () => {
   const s = gateRepairScenario();
   s.classifier.evidence.diff = async () => 'diff --git a/x.java b/x.java\n--- a/x.java\n+++ b/x.java\n@@ -1 +1 @@\n-old\n+' + 'generated '.repeat(2000) + '\n';
@@ -871,7 +848,6 @@ test('fitted weakening decisions record omission measurements (TASK-2751)', asyn
   assert.equal(s.attempts[0].omittedDiffCount, 1);
   assert.ok(s.attempts[0].omittedTokens! > 10000);
 });
-
 
 test('general obligation ancestry retains findings, human corrections and decided revision (TASK-2753)', async () => {
   const { reviewObligations } = await import('../../../../src/domain/review-obligations.js');
@@ -895,7 +871,6 @@ test('general obligation ancestry retains findings, human corrections and decide
   assert.deepEqual(reviewObligations({ ...review, rounds: [approved, current] })!.findings.map(f => f.summary), ['Keep errors visible']);
   assert.equal(reviewObligations({ ...review, rounds: [{ ...approved, decision: { ...approved.decision, revocation: undefined } }, current] }), null);
 });
-
 test('no-fact repairs retain evidence, provider and empty repair fallback (TASK-2754)', async () => {
   for (const cause of ['baseline', 'read', 'empty', 'bookkeeping', 'budget', 'provider'] as const) {
     const s = gateRepairScenario();
@@ -917,7 +892,6 @@ test('no-fact repairs retain evidence, provider and empty repair fallback (TASK-
     assert.equal(s.attempts[0].admissibleFact, false);
   }
 });
-
 
 test('frozen V3 0.53 publishes and persists approval for qualifying prior findings (TASK-2805)', async () => {
   const { default: frozen } = await import('../../../fixtures/review-classification/frozen-panel-regressions.json', { with: { type: 'json' } });
@@ -942,7 +916,7 @@ test('frozen V3 0.53 publishes and persists approval for qualifying prior findin
     const stored = await s.store.load(missionId(s.context.slug));
     assert.equal(stored.kind, 'found');
     if (stored.kind !== 'found') { throw new Error('mission missing'); }
-    assert.equal(stored.mission.status, 'integration');
+    assert.equal(stored.mission.status, 'review', 'the classifier verdict never promotes the lane ahead of the policy scheduler (PX-0078.01)');
     const decision = stored.mission.review!.rounds.at(-1)!.decision!;
     assert.equal(decision.kind, 'approved');
     assert.equal(decision.revision, sample.pinned.after);
@@ -950,7 +924,6 @@ test('frozen V3 0.53 publishes and persists approval for qualifying prior findin
     assert.equal(decision.classifier!.candidateRevision, sample.pinned.after);
   }
 });
-
 
 test('frozen production controls reproduce all four recorded packet hashes (TASK-2805)', async () => {
   const { default: frozen } = await import('../../../fixtures/review-classification/frozen-panel-regressions.json', { with: { type: 'json' } });
@@ -973,7 +946,6 @@ test('frozen production controls reproduce all four recorded packet hashes (TASK
     assert.equal(s.classifier.hash(JSON.stringify(control.state)), control.originalPacketHash, control.id);
   }
 });
-
 test('required omission metadata overflow falls back before any panel call (px-0022)', async () => {
   const s = scenario();
   const measure = s.classifier.decision.requestBudget;

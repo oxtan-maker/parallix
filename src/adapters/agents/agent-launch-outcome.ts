@@ -8,7 +8,7 @@ import { isSpuriousOpencodeExit } from "./opencode.js";
 import { isSpuriousQwenExit } from "./qwen.js";
 import { detectLimitHit, formatBlockUntil, DEFAULT_FALLBACK_HOURS, PROVIDER_UNAVAILABLE_BLOCK_MINUTES, type DetectedLimitHit } from "../../application/services/agent-limit.js";
 import { AgentPoolExhaustedError } from "../../domain/agents.js";
-import type { LaunchResultLike, AgentFailureDetails, AgentBlockWriter, AgentLog, StartAgentLoopState, StartAgentLoopDeps, LaunchVerdict } from './agent-launch-context.js';
+import type { LaunchResultLike, AgentBlockWriter, AgentLog, StartAgentLoopState, StartAgentLoopDeps, LaunchVerdict } from './agent-launch-context.js';
 
 
 /** The detected persistent block for a failed launch, or null when it is not positively classified. */
@@ -40,7 +40,7 @@ export function needsCredentialRefresh(result: LaunchResultLike): boolean {
 
 
 /** One line per family that actually launched, naming how it ended. */
-export function agentPoolExhaustedError(step: string, launched: Set<string>, agentErrors: Map<string, AgentFailureDetails>): AgentPoolExhaustedError {
+export function agentPoolExhaustedError(step: string, { launched, agentErrors, lastLaunchSignal }: StartAgentLoopState): AgentPoolExhaustedError {
   const errorDetails = [...agentErrors.entries()].map(([agent, details]) => {
     const status = details.exitInfo === 'stalled'
       ? 'stalled (no output)'
@@ -52,7 +52,7 @@ export function agentPoolExhaustedError(step: string, launched: Set<string>, age
   }).join('; ');
   return new AgentPoolExhaustedError(step,
     `All eligible agents exhausted for step "${step}". ` +
-    `Tried: ${[...launched].join(', ')}. Errors: ${errorDetails}.`
+    `Tried: ${[...launched].join(', ')}. Errors: ${errorDetails}.`, lastLaunchSignal
   );
 }
 
@@ -208,9 +208,11 @@ async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDe
       deps.onLimitHit({ agent: chosen, until: limitHit.until, source: limitHit.source });
     }
     if (limitHit.reason === 'typed: provider-unavailable') {
-      deps.refuseFallbackWhenPinned(`provider unavailable; blocked until ${limitHit.until}`, { version: 1, code: 'provider-unavailable', source: 'provider' });
+      deps.refuseFallbackWhenPinned(`provider unavailable; blocked until ${limitHit.until}`,
+        { version: 1, code: 'provider-unavailable', source: 'provider' }, state.lastLaunchSignal);
     } else {
-      deps.refuseFallbackWhenPinned(`usage limit hit; blocked until ${limitHit.until}`, { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: limitHit.until } });
+      deps.refuseFallbackWhenPinned(`usage limit hit; blocked until ${limitHit.until}`,
+        { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: limitHit.until } }, state.lastLaunchSignal);
     }
     // A pinned agent fails loudly above; everything else reselects next round.
     state.chosen = undefined;

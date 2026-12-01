@@ -158,7 +158,8 @@ async function openRepairCheckpointSet(state: RepairPromptState, context: Reboun
     return { repairCheckpoint: refs[0] ?? null, repairCheckpointRefs: refs };
   }
   const repairCheckpoint = await repairPort?.open({ slug: context.slug, incidentId: state.occurrenceId,
-    command, attempt, maxAttempts, ...failureOccurrence(command, context.worktree, state.capturedEvidence) }) ?? null;
+    command, attempt, maxAttempts, gateKey: context.retainedCheckpoint?.gateKey, retained: context.retainedCheckpoint,
+    ...failureOccurrence(command, context.worktree, state.capturedEvidence) }) ?? null;
   return { repairCheckpoint, repairCheckpointRefs: refs };
 }
 
@@ -177,25 +178,30 @@ export async function recordedRepairCheckpoint(state: RepairPromptState, context
     || !repairPort?.recordedEvidence) { return null; }
   const command = repairCommand(state.reason);
   const repairCheckpoint = await repairPort.recordedEvidence({ slug: context.slug, incidentId: state.occurrenceId,
-    command, attempt: 1, ...failureOccurrence(command, context.worktree, state.capturedEvidence) });
+    command, attempt: 1, gateKey: context.retainedCheckpoint?.gateKey, retained: context.retainedCheckpoint,
+    ...failureOccurrence(command, context.worktree, state.capturedEvidence) });
   return repairCheckpoint ? { fixPrompt: '', repairPort, repairCheckpoint } : null;
 }
 
 /** A failed exact check leaves the recorded evidence uncertified, so the repair owes it again. */
-export async function discardRecordedEvidence(slug: string, prepared: PreparedRepairPrompt): Promise<void> {
-  await prepared.repairPort?.discardEvidence?.(slug, prepared.repairCheckpoint!.name);
+export async function discardRecordedEvidence(context: ReboundContext, prepared: PreparedRepairPrompt): Promise<void> {
+  await prepared.repairPort?.discardEvidence?.(context.slug, prepared.repairCheckpoint!.name, context.retainedCheckpoint);
 }
 
 /** The harness snapshots authority before the exact verifier and certifies only its success. */
 export async function runCheckpointVerification(context: ReboundContext, prepared: Awaited<ReturnType<typeof prepareRepairPrompt>>, attempt: number) {
   const { repairPort, repairCheckpoint, repairCheckpointRefs } = prepared;
+  const retained = context.retainedCheckpoint;
   const collectionBased = repairCheckpointRefs !== undefined;
   const readHead = async () => await context.readHead?.() ?? context.head ?? null;
   const executionRevision = await readHead();
   const refs = repairCheckpointRefs ?? (repairCheckpoint ? [{ gateKey: '', command: '', ...repairCheckpoint }] : []);
+  if (retained && repairCheckpoint?.name !== retained.name) {
+    throw new Error(`Retained verification requires the selected checkpoint ${retained.name}`);
+  }
   const snapshots = await Promise.all(refs.map(async ref => ({ ref,
     snapshot: await repairPort?.prepareVerification?.(context.slug, ref.name,
-      { worktree: context.worktree, executionRevision }) })));
+      { worktree: context.worktree, executionRevision, retained }) })));
   if (collectionBased && snapshots.some(item => !item.snapshot)) {
     throw new Error('Every gate repair checkpoint needs fresh authorized evidence before the integration gates rerun');
   }
@@ -209,7 +215,7 @@ export async function runCheckpointVerification(context: ReboundContext, prepare
         const exact = snapshot && exactExecutions.find(receipt => receipt.command === snapshot.command
           && receipt.worktree === snapshot.worktree && receipt.exitCode === 0);
         return exact ? [{ name: ref.name, proof: { snapshot,
-          command: exact.command, revisionAfter,
+          command: exact.command, revisionAfter, retained,
           execution: { id: randomUUID(), producer: 'rebound-exact-verifier' as const, startedAt,
             completedAt: new Date().toISOString(), exitCode: 0 as const },
         } }] : [];
@@ -219,6 +225,9 @@ export async function runCheckpointVerification(context: ReboundContext, prepare
         if (!repairPort?.verifyAll) { throw new Error('Gate repair checkpoint collection authority is unavailable'); }
         await repairPort.verifyAll(context.slug, checks);
       } else if (refs[0]) {
+        if (retained && (retained.gateKey !== undefined || retained.occurrence || snapshots[0].snapshot) && !checks[0]) {
+          throw new Error(`Retained repair ${retained.name} requires fresh authorized evidence and a matching exact check receipt`);
+        }
         await repairPort!.verify(context.slug, refs[0].name, ...(checks[0] ? [checks[0].proof] : []));
       }
     }
@@ -229,7 +238,7 @@ function preparedCheckpointSet(prepared: PreparedRepairPrompt): readonly { reado
   return prepared.repairCheckpointRefs ?? (prepared.repairCheckpoint ? [prepared.repairCheckpoint] : []);
 }
 
-function failureOccurrence(command: string, worktree: string, failure?: RecoveryEvidenceRef | null): Pick<OpenRepairCheckpoint, 'worktree' | 'failureRevision' | 'failureEvidenceId'> {
+export function failureOccurrence(command: string, worktree: string, failure?: RecoveryEvidenceRef | null): Pick<OpenRepairCheckpoint, 'worktree' | 'failureRevision' | 'failureEvidenceId'> {
   if (!failure || failure.command !== command || failure.cwd !== worktree || failure.exitCode === 0 || !failure.captureComplete) { return {}; }
   return { worktree, failureRevision: failure.capturedRevision,
     failureEvidenceId: `${failure.incidentId}:${failure.attempt}` };

@@ -20,6 +20,7 @@ import type {
   PreReviewRebaseResult,
   RebaseWorkflowPort,
 } from '../../application/ports/rebase-workflow.js';
+import type { ReviewPreparationPublicationCheck } from '../../application/ports/review-preparation-workflow.js';
 import { rebaseObservation } from '../../application/ports/rebase-workflow.js';
 import type { RebaseCommandOptions } from '../rebase/rebase-workflow-adapter.js';
 import { formatInapplicableRebaseWarning, observeInapplicableRebaseBestEffort } from '../../application/rebase-observation.js';
@@ -103,6 +104,7 @@ function cleanupOutcome(result: ReturnType<typeof commitDirtyFiles>, error: (_ms
  * @returns {Promise<PreReviewRebaseResult>}
  */
 type PreReviewRebaseOptions = {
+  checkHandoffCandidate?: ReviewPreparationPublicationCheck;
   /** @deprecated Accepted and ignored: the pre-review rebase no longer spawns a CLI. */
   runFn?: unknown;
   gitFn?: typeof git;
@@ -168,7 +170,7 @@ export async function rebaseBeforeReviewRound(slug: string, options: PreReviewRe
     publicationAttempted: false, pushGate: null, credentialFailure: null, conflictClassification: null,
   };
 
-  observePreReviewRebase(port, observed, worktree, forgejoEnabledFn);
+  observePreReviewRebase(port, observed, worktree, forgejoEnabledFn, options.checkHandoffCandidate);
 
   log(`Rebasing ${fmt.branch(`mission/${slug}`)} onto the latest primary branch before reviewer launch...`);
 
@@ -246,7 +248,7 @@ interface PreReviewRebaseObservations {
   pushFailureOutput: string | null; publicationAttempted: boolean; pushGate: PreReviewRebaseGateEvidence | null;
   credentialFailure: string | null; conflictClassification: MissionConflictClassification | null;
 }
-function observePreReviewRebase(port: RebaseWorkflowPort, observed: PreReviewRebaseObservations, worktree: string, forgejoEnabledFn: (_wt: string) => boolean): void {
+function observePreReviewRebase(port: RebaseWorkflowPort, observed: PreReviewRebaseObservations, worktree: string, forgejoEnabledFn: (_wt: string) => boolean, checkHandoffCandidate?: ReviewPreparationPublicationCheck): void {
   // The seams below are installed on the port itself rather than passed to the
   // factory, so they hold for any port implementation the caller supplies.
   const innerOnFailure = port.onFailure;
@@ -289,7 +291,8 @@ function observePreReviewRebase(port: RebaseWorkflowPort, observed: PreReviewReb
   const innerCreatePr = port.createPr;
   port.createPr = (branch, user, token, options) => {
     observed.publicationAttempted = true;
-    const pushResult = innerCreatePr(branch, user, token, options);
+    const drift = checkHandoffCandidate?.();
+    const pushResult = drift ? { ok: false, error: drift } : innerCreatePr(branch, user, token, options);
     if (!pushResult.ok) {
       observed.pushFailureOutput = pushResult.error || 'push rejected';
       const gate = pushResult.gateFailure;

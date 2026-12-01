@@ -33,6 +33,7 @@ import { MissionCreationService } from '../application/mission-creation-service.
 import { allocateAdhocIdentity } from '../adapters/sqlite/adhoc-counter.js';
 import { createRepositoryMissionCatalog } from './board-projection.js';
 import { missionId } from '../domain/mission.js';
+import { currentReviewIntervention, reviewStatus } from '../domain/review.js';
 import { MissionLifecycleService } from '../application/mission-lifecycle-service.js';
 import { DraftCommandUseCase } from '../application/draft-command-use-case.js';
 import { MissionCancelService } from '../application/mission-cancel-service.js';
@@ -214,9 +215,14 @@ function createBoardReviewPreparationWorkflow(
       const exit = (code: number): never => { throw new Error(`review workflow stopped (exit ${code})`); };
       const clearHumanIntervention = async () => {
         const loaded = await store.load(missionId(slug));
-        if (loaded.kind === 'found' && loaded.mission.review?.intervention) {
-          await clearIntervention(slug, [], { executionContext: live.context, missionStore: store, exit });
+        const review = loaded.kind === 'found' ? loaded.mission.review : null;
+        const intervention = currentReviewIntervention(review);
+        if (!review || !intervention) { return; }
+        // Browser operations admitted with a recovery permit enter through the CLI.
+        if (reviewStatus(review) === 'approved') {
+          throw new Error(`Review stopped for human review (${intervention.reason}). Run px review ${slug} to acknowledge the stop and resume verification.`);
         }
+        await clearIntervention(slug, [], { executionContext: live.context, missionStore: store, exit });
       };
       await clearHumanIntervention();
       await new ReviewRoundUseCase({

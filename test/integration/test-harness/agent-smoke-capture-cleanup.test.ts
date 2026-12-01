@@ -134,14 +134,20 @@ test('real-agent smoke selection is final before launch and a custom failure nev
   assert.equal(launches.includes('codex'), false);
 });
 
-const KUB2_MODEL = '/models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf';
+const KUB2_PROVIDER_ALIAS = 'local-inference';
+const KUB2_MODEL = 'publisher/test-model:quantized';
+const KUB2_CONTEXT_WINDOW = 12000;
 
 function writeKub2PiHome(root: string) {
   const agentHome = path.join(root, '.pi', 'agent');
   fs.mkdirSync(agentHome, { recursive: true });
   // Pi writes trailing commas; the route must tolerate them.
   fs.writeFileSync(path.join(agentHome, 'models.json'),
-    `{"providers": {"gemma-kub2": {"baseUrl": "http://kub2:8080/v1/", "apiKey": "dummy-key", "models": [{"id": ${JSON.stringify(KUB2_MODEL)},},],},},}`);
+    `{"providers": {"${KUB2_PROVIDER_ALIAS}": {
+      "baseUrl": "http://kub2:8080/v1/",
+      "apiKey": "dummy-key",
+      "models": [{"id": "previous-model", "contextWindow": 48000, "maxTokens": 16000, "reasoning": true,},],
+    },},}`);
   return agentHome;
 }
 
@@ -149,26 +155,28 @@ test('real-agent smoke prefers a reachable kub2 pi route before admission and Co
   let admissionProbes = 0;
   let codexChecks = 0;
   const selection = await smokeHelpers.selectRealAgentSmoke(selectionOptions({
-    resolveKub2Route: async () => ({ provider: 'gemma-kub2', model: KUB2_MODEL }),
+    resolveKub2Route: async () => ({
+      provider: KUB2_PROVIDER_ALIAS, model: KUB2_MODEL, contextWindow: KUB2_CONTEXT_WINDOW,
+    }),
     acquireCustomCapacity: async () => { admissionProbes += 1; return null; },
     codexEligible: () => { codexChecks += 1; return true; },
   }));
   assert.deepEqual(selection, {
     agent: 'custom', runner: 'pi', model: KUB2_MODEL, reasoningEffort: null,
-    piProvider: 'gemma-kub2', reason: 'kub2-pi',
+    piProvider: KUB2_PROVIDER_ALIAS, piContextWindow: KUB2_CONTEXT_WINDOW, reason: 'kub2-pi',
   });
   assert.equal(admissionProbes, 0, 'kub2 route must not call production custom admission');
   assert.equal(codexChecks, 0, 'kub2 route must not inspect Codex');
 
   const explicit = await smokeHelpers.selectRealAgentSmoke(selectionOptions({
     explicitAgent: 'codex', explicitModel: 'gpt-6-luna',
-    resolveKub2Route: async () => ({ provider: 'gemma-kub2', model: KUB2_MODEL }),
+    resolveKub2Route: async () => ({ provider: KUB2_PROVIDER_ALIAS, model: KUB2_MODEL }),
   }));
   assert.equal(explicit.reason, 'explicit-override');
 
   const explicitCustom = await smokeHelpers.selectRealAgentSmoke(selectionOptions({
     explicitAgent: 'custom', configuredCustomRunner: 'opencode',
-    resolveKub2Route: async () => ({ provider: 'gemma-kub2', model: KUB2_MODEL }),
+    resolveKub2Route: async () => ({ provider: KUB2_PROVIDER_ALIAS, model: KUB2_MODEL }),
   }));
   assert.deepEqual(explicitCustom, {
     agent: 'custom', runner: 'opencode', model: 'local/custom-model', reasoningEffort: null,
@@ -176,23 +184,25 @@ test('real-agent smoke prefers a reachable kub2 pi route before admission and Co
   });
 });
 
-test('real-agent smoke kub2 route resolves from pi models with a no-inference GET check (PX-0076)', async () => {
+test('real-agent smoke discovers the served kub2 model through the Pi endpoint hostname (PX-0076)', async () => {
   const home = fs.mkdtempSync(path.join(originalTmpdir(), 'px-0076-pi-'));
   try {
     const agentHome = writeKub2PiHome(home);
     const requests: { url: string; method: string }[] = [];
     const reachable = (async (url: string, init?: RequestInit) => {
       requests.push({ url: String(url), method: init?.method ?? 'GET' });
-      return new Response('{}', { status: 200 });
+      return Response.json({ data: [{ id: KUB2_MODEL, meta: { n_ctx: KUB2_CONTEXT_WINDOW } }] });
     }) as typeof fetch;
     assert.deepEqual(await smokeHelpers.resolveKub2SmokeRoute(agentHome, reachable),
-      { provider: 'gemma-kub2', model: KUB2_MODEL });
+      { provider: KUB2_PROVIDER_ALIAS, model: KUB2_MODEL, contextWindow: KUB2_CONTEXT_WINDOW });
     assert.deepEqual(requests, [{ url: 'http://kub2:8080/v1/models', method: 'GET' }]);
 
     const refused = (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch;
     assert.equal(await smokeHelpers.resolveKub2SmokeRoute(agentHome, refused), null);
     const unhealthy = (async () => new Response('', { status: 503 })) as typeof fetch;
     assert.equal(await smokeHelpers.resolveKub2SmokeRoute(agentHome, unhealthy), null);
+    const empty = (async () => Response.json({ data: [] })) as typeof fetch;
+    assert.equal(await smokeHelpers.resolveKub2SmokeRoute(agentHome, empty), null);
     assert.equal(await smokeHelpers.resolveKub2SmokeRoute(path.join(home, 'absent'), reachable), null);
 
     fs.writeFileSync(path.join(agentHome, 'models.json'), '{"providers": {"vllm": {"baseUrl": "http://kub:8080/v1", "models": [{"id": "x"}]}}}');
@@ -271,12 +281,22 @@ test('kub2 smoke fixture pins pi provider and model with isolated credentials an
     fs.writeFileSync(path.join(agentHome, 'auth.json'), 'operator-credential');
     os.homedir = () => home;
     fixture = smokeHelpers.setupRepository({
-      slug: 'task-9002', title: 'Pinned', runner: 'pi', model: KUB2_MODEL, piProvider: 'gemma-kub2',
-      runnerCommandPath: process.execPath,
+      slug: 'task-9002', title: 'Pinned', runner: 'pi', model: KUB2_MODEL, piProvider: KUB2_PROVIDER_ALIAS,
+      piContextWindow: KUB2_CONTEXT_WINDOW, runnerCommandPath: process.execPath,
     });
     const settings = JSON.parse(fs.readFileSync(path.join(fixture.piAgentHome, 'settings.json'), 'utf8'));
-    assert.equal(settings.defaultProvider, 'gemma-kub2');
+    assert.equal(settings.defaultProvider, KUB2_PROVIDER_ALIAS);
     assert.equal(settings.defaultModel, KUB2_MODEL);
+    const models = JSON.parse(fs.readFileSync(path.join(fixture.piAgentHome, 'models.json'), 'utf8'));
+    assert.deepEqual(models.providers[KUB2_PROVIDER_ALIAS].models, [{
+      id: KUB2_MODEL, baseUrl: 'http://kub2:8080/v1/',
+      contextWindow: KUB2_CONTEXT_WINDOW, maxTokens: KUB2_CONTEXT_WINDOW,
+    }]);
+    const operatorModels = fs.readFileSync(path.join(agentHome, 'models.json'), 'utf8');
+    assert.match(operatorModels, /previous-model/);
+    assert.ok(!operatorModels.includes(KUB2_MODEL));
+    const workflow = JSON.parse(fs.readFileSync(path.join(fixture.repoRoot, 'workflow.config.json'), 'utf8'));
+    assert.equal(workflow.adapters.agents.models.custom, `${KUB2_PROVIDER_ALIAS}/${KUB2_MODEL}`);
     assert.deepEqual([settings.packages, settings.skills], [[], []]);
     assert.notEqual(fixture.piAgentHome, agentHome);
     fs.writeFileSync(path.join(fixture.piAgentHome, 'auth.json'), 'fixture-credential');
@@ -286,7 +306,7 @@ test('kub2 smoke fixture pins pi provider and model with isolated credentials an
     const launches: string[] = [];
     await assert.rejects(smokeHelpers.executeRealAgentSmoke(
       async () => smokeHelpers.selectRealAgentSmoke(selectionOptions({
-        resolveKub2Route: async () => ({ provider: 'gemma-kub2', model: KUB2_MODEL }),
+        resolveKub2Route: async () => ({ provider: KUB2_PROVIDER_ALIAS, model: KUB2_MODEL }),
       })),
       async selection => { launches.push(selection.reason); throw new Error('kub2 lifecycle failed'); },
     ), /kub2 lifecycle failed/);

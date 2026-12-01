@@ -1,3 +1,5 @@
+import { isStaleApprovalCause } from '../../domain/review-decision-source.js';
+import { previousApprovalWithdrawal } from '../../domain/review.js';
 import type { IntegrationApproval } from '../../application/ports/integration-records.js';
 import { randomUUID } from 'node:crypto';
 import { dismissStandingApprovals, readToken } from '../forgejo/forgejo.js';
@@ -206,10 +208,9 @@ export async function recoverApprovalWithdrawal(opts: {
 }
 
 function pendingApprovalWithdrawal(mission: import('../../domain/mission.js').Mission) {
-  const prior = mission.review?.rounds.at(-2);
-  const decision = prior?.decision;
-  if (prior && decision?.kind === 'approved' && decision.revision && decision.revocation?.cause?.kind === 'stale-approval') {
-    return { round: prior.number, approvedRevision: decision.revision, summary: decision.revocation.reason };
+  const prior = previousApprovalWithdrawal(mission.review);
+  if (prior?.decision.revision && isStaleApprovalCause(prior.revocation.cause)) {
+    return { round: prior.round, approvedRevision: prior.decision.revision, summary: prior.revocation.reason };
   }
   if (!integrationRepairNeedsReview(mission)) { return null; }
   const withdrawn = integrationGateWithdrawals(mission).at(-1);
@@ -217,4 +218,3 @@ function pendingApprovalWithdrawal(mission: import('../../domain/mission.js').Mi
   return { round: withdrawn.number, approvedRevision: withdrawn.decision.revision,
     summary: 'Integration repair changed the approved mission patch; fresh review is required.' };
 }
-

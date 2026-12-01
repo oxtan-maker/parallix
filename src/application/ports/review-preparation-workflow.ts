@@ -1,3 +1,4 @@
+import type { ChangeIdentityPort } from '../approval-coverage.js';
 /**
  * Application-owned ports for the review preparation workflow (TASK-2332.09).
  *
@@ -78,6 +79,7 @@ export interface ReviewPreparationGitPort {
   readonly run: ReviewPreparationCommandRunner;
   getCurrentBranch(_rootDir: string): string;
   getWorktreeStatus(_rootDir: string): string[];
+  changeIdentity?(_rootDir: string): ChangeIdentityPort;
 }
 
 export interface ReviewPreparationMissionUtilsPort {
@@ -154,7 +156,11 @@ export interface ReviewPreparationSetupReviewPort {
   readonly apiRequest: ReviewPreparationApiRequest;
 }
 
+/** An automatic repair handoff can refuse publication of a moved checkout. */
+export type ReviewPreparationPublicationCheck = () => string | null;
+
 export interface ReviewPreparationRebaseOptions {
+  readonly checkHandoffCandidate?: ReviewPreparationPublicationCheck;
   readonly missionIdentityServices?: NonNullable<import('./rebase-workflow.js').RebaseWorkflowPort['missionServices']>;
   /** Required resolved checkout identity; the rebase must not re-derive it (ADR 0051). */
   readonly executionContext: import('./mission-execution-context.js').LiveMissionExecutionContext;
@@ -344,6 +350,8 @@ export type CaptureNelResult =
  * guess it from the ambient working directory (ADR 0051).
  */
 export interface PerformReviewPreparationOptions {
+  /** Direct operator review may deliberately submit a different candidate. */
+  readonly operatorInvocation?: boolean;
   readonly reviewer?: import('../../domain/agents.js').AgentFamily;
   readonly skipGate?: boolean;
   readonly executionContext: import('./mission-execution-context.js').LiveMissionExecutionContext;

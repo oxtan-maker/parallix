@@ -6,6 +6,7 @@ import { resolveProcessConfiguration } from './config.js';
 import { createMissionApplicationServices } from './mission-services.js';
 import { bindRecoveryPorts, unavailableMissionTransitionStore } from './recovery-ports.js';
 import { correlateMissionCapture } from './mission-terminal.js';
+import type { PerformReviewPreparationOptions } from '../application/ports/review-preparation-workflow.js';
 import type { SqliteMigrationRunner } from '../adapters/sqlite/migration-runner.js';
 import { createReviewClassification } from './review-classification.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
@@ -32,6 +33,7 @@ import { SqliteSessionMarkerRepository } from '../adapters/sqlite/session-marker
 import type { SessionMarkerRepository } from '../application/ports/mission-store.js';
 import { type RepositoryId } from '../domain/repository.js';
 import { missionId } from '../domain/mission.js';
+import { missingCheckpointEvidence } from '../domain/checkpoint.js';
 import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identity.js';
 import { git } from '../adapters/git/git.js';
 import { createDefaultExecuteMissionRuntime, createExecuteMissionPorts } from '../adapters/mission/execute-mission-adapters.js';
@@ -213,7 +215,7 @@ export interface ProductionApplicationServiceOptions {
 }
 
 function performReviewPreparationWithMissionServices(mission: MissionApplicationServices, configuration: ParallixConfiguration) {
-  return (slug: string, options: Parameters<typeof performReviewPreparation>[1]) => performReviewPreparation(slug, {
+  return (slug: string, options: PerformReviewPreparationOptions) => performReviewPreparation(slug, {
     ...options, configuration,
     missionServicesFn: async () => mission,
   });
@@ -302,7 +304,7 @@ export async function createProductionApplicationServices(
   const reviewPreparationWithMissionServices = mission && performReviewPreparationWithMissionServices(mission, options.configuration);
   const executeRuntime = mission ? {
     ...defaultExecuteRuntime,
-    performReviewPreparation: (slug: string, reviewPreparationOptions: Parameters<typeof performReviewPreparation>[1]) =>
+    performReviewPreparation: (slug: string, reviewPreparationOptions: PerformReviewPreparationOptions) =>
       reviewPreparationWithMissionServices!(slug, reviewPreparationOptions),
     validateCheckpointsBeforeReviewPreparation: (slug: string, worktree: string, runtimeOptions: Record<string, unknown> = {}) =>
       defaultExecuteRuntime.validateCheckpointsBeforeReviewPreparation!(slug, worktree, {
@@ -310,10 +312,13 @@ export async function createProductionApplicationServices(
         loadRecordedCheckpointsFn: async (checkpointSlug: string) => {
           const loaded = await mission.store.load(missionId(checkpointSlug));
           if (loaded.kind !== 'found' || !loaded.mission.brief) { return null; }
+          const { checkpoints, declaredGates, successCriteria } = loaded.mission;
+          const planned = checkpoints.filter(cp => !cp.repair?.testsAction);
+          const missing = new Set(missingCheckpointEvidence(checkpoints, declaredGates, successCriteria));
           return {
-            humanOnlyContractBlocker: loaded.mission.checkpoints.find(cp => cp.repair?.blocker)?.repair?.blocker,
-            planned: loaded.mission.checkpoints.map(({ name }) => name),
-            recorded: loaded.mission.checkpoints.filter(({ goalCheck, repair }) => goalCheck.length > 0 && (!repair || repair.evidenceRecorded)).map(({ name }) => name),
+            humanOnlyContractBlocker: checkpoints.find(cp => cp.repair?.blocker)?.repair?.blocker,
+            planned: planned.map(({ name }) => name),
+            recorded: planned.filter(cp => !missing.has(cp)).map(({ name }) => name),
           };
         },
       }),
@@ -333,7 +338,7 @@ export async function createProductionApplicationServices(
   const executePorts: ExecuteMissionPorts = mechanisms;
   // One publisher per process. The recorder appends to the same operational
   // history the board reads, so there is no second execution activity projection.
-  const currentWork = bindCurrentWork(operatorState, rootDir, options.configuration);
+  const currentWork = bindCurrentWork(operatorState, rootDir, options.configuration, mission?.repositoryId);
   // Bind the one production filesystem for the recovery store. The application
   // layer cannot import `node:fs`, so composition binds the `filesystem`
   // adapter here for every process (TASK-2642 boundary decision).
@@ -453,9 +458,10 @@ function bindSessionMarkers(operatorState: OperatorStateServices, rootDir: strin
   return { sessionMarkerPort, sessionMarkers };
 }
 
-function bindCurrentWork(operatorState: OperatorStateServices, rootDir: string, configuration: ParallixConfiguration): ExecutionActivityPort {
+function bindCurrentWork(operatorState: OperatorStateServices, rootDir: string, configuration: ParallixConfiguration,
+  repository?: RepositoryId): ExecutionActivityPort {
   const currentWork: ExecutionActivityPort = operatorState.repositories
-    ? new ExecutionActivityRecorder(new SqliteExecutionActivityStore(operatorState.db, resolveCanonicalRepositoryId(rootDir)), {
+    ? new ExecutionActivityRecorder(new SqliteExecutionActivityStore(operatorState.db, repository ?? resolveCanonicalRepositoryId(rootDir)), {
       processId: process.pid,
       revision: git(['-C', rootDir, 'rev-parse', 'HEAD']).stdout.trim() || null,
       onPublication: work => correlateMissionCapture(rootDir, configuration, work),

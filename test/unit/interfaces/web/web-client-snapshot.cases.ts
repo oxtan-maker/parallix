@@ -2,8 +2,8 @@ import { webProjection } from '../../../fixtures/web-projection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { COMMANDS_PATH, loadMissionDetail, loadSnapshot, sendCommand, SNAPSHOT_PATH } from '../../../../web/src/board-data.js';
-import { toWebBoardSnapshot, toWebMissionDetail, WEB_TRANSPORT_VERSION } from '../../../../src/interfaces/web/transport.js';
-import { makeCard, makeProjection } from '../../../fixtures/board-projection.js';
+import { toWebBoardSnapshot, toWebMissionDetail, validateWebBoardSnapshot, WEB_TRANSPORT_VERSION } from '../../../../src/interfaces/web/transport.js';
+import { makeCard, makeJevReviewCard, makeProjection } from '../../../fixtures/board-projection.js';
 
 const validSnapshot = (): unknown => JSON.parse(JSON.stringify(webProjection.snapshot(makeProjection())));
 
@@ -33,6 +33,48 @@ const jsonResponse = (payload: unknown, status = 200): Response =>
 test('a validated snapshot response becomes the ready state', async () => {
   const state = await withFetch(() => jsonResponse(validSnapshot()), async () => loadSnapshot());
   assert.equal(state.kind, 'ready');
+});
+
+test('web transport carries shared review progress without deriving UI policy (PX-0046.06)', () => {
+  const reviewProgress = {
+    round: 2, revision: 'head-2', mode: 'two-independent', selected: ['claude', 'custom'], independentAvailable: 2, requiredApprovals: 2,
+    unavailable: [], degradedReason: null,
+    reviewers: [
+      { reviewer: 'claude', reviewerLabel: '1/2 claude', runId: 'review-claude-a1-run', runLabel: 'review-claude-a1-run', state: 'running', outcome: null, status: null, blocker: null },
+      { reviewer: 'custom', reviewerLabel: '2/2 custom', runId: null, runLabel: 'review-r2-2-custom', state: 'queued', outcome: null, status: null, blocker: null },
+    ], blockers: [], nextAction: 'Wait for 2 reviewer outcomes.',
+  };
+  const card = makeCard({ lane: 'review', status: 'review', reviewRound: 2, reviewPhase: 'reviewing', reviewProgress } as never);
+  const payload = webProjection.snapshot(makeProjection({ review: [card] }));
+  const wire = payload.stages.find(stage => stage.lane === 'review')!.cards[0];
+  assert.deepEqual((wire as unknown as { reviewProgress: unknown }).reviewProgress, reviewProgress);
+  assert.equal(validateWebBoardSnapshot(JSON.parse(JSON.stringify(payload))).ok, true);
+});
+
+test('a joint Jev review survives the web snapshot and preserves the other cards (PX-0078.01 F19)', async () => {
+  const card = makeJevReviewCard();
+  const other = makeCard();
+  const snapshot = webProjection.snapshot(makeProjection({ review: [card], active: [other] }));
+  const fromServer = async (payload: unknown) => withFetch(() => jsonResponse(payload), loadSnapshot);
+  const state = await fromServer(snapshot);
+  assert.equal(state.kind, 'ready', JSON.stringify(state));
+  if (state.kind !== 'ready') { return; }
+  const cards = state.snapshot.stages.flatMap(stage => stage.cards);
+  assert.ok(cards.some(entry => entry.id === other.id));
+  const progress = cards.find(entry => entry.id === card.id)?.reviewProgress;
+  assert.deepEqual(progress?.classifierContribution, card.reviewProgress?.classifierContribution);
+  assert.equal(progress?.classifierContribution?.replacedReviewer, 'vibe');
+  assert.deepEqual(progress?.reviewers.map(entry => entry.reviewer), ['claude']);
+
+  const malformed = JSON.parse(JSON.stringify(snapshot));
+  const invalid = malformed.stages.find((stage: { lane: string }) => stage.lane === 'review').cards[0].reviewProgress.classifierContribution;
+  invalid.replacedReviewer = 123;
+  invalid.source.decisionId = null;
+  const rejected = await fromServer(malformed);
+  assert.equal(rejected.kind, 'malformed');
+  if (rejected.kind !== 'malformed') { return; }
+  assert.match(rejected.problems.join('\n'), /classifierContribution\.replacedReviewer/);
+  assert.match(rejected.problems.join('\n'), /classifierContribution\.source/);
 });
 
 test('the client reads the snapshot path exactly once with no mutating method', async () => {

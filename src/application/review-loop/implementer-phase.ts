@@ -4,15 +4,13 @@ import { recordProviderResolution } from './provider-observations.js';
  * its disposition, and decide the next step — another review round, a stop for
  * a blocked/parked implementer, or human escalation when no new revision exists.
  */
-import { currentReviewRound, reviewStatus } from '../../domain/review.js';
+import { currentReviewRound, isPausedImplementerDisposition, reviewStatus } from '../../domain/review.js';
 import { startReviewAction } from './action-limit.js';
 import { missionId } from '../../domain/mission.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isArtifactInfraFailure, isPollTimeout, type ImplementerArtifactFacts } from '../ports/review-round.js';
 import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
-
-const CONTINUE_DISPOSITIONS = new Set(['BLOCKED', 'PARKED']);
 
 /** Implementer-phase scratch for one round. */
 interface Disposition {
@@ -51,7 +49,7 @@ async function existingDispositionOnContinue(context: LoopContext, round: Review
   context.emit({ kind: 'disposition-probe', attempt: round.attempt, implementer: identities.implementer, startedAt: state.startedAt });
   const existing = await ports.provider.pollDisposition(identities.implementer, state.startedAt, { label: `round ${round.attempt} skip-check`, quick: true });
   if (isPollTimeout(existing)) { return; }
-  if (CONTINUE_DISPOSITIONS.has(existing as string)) {
+  if (isPausedImplementerDisposition(existing)) {
     context.emit({ kind: 'stale-disposition', attempt: round.attempt, existing: existing as string });
     disposition.reLaunch = true;
     disposition.sinceIso = strictlyLaterIso(state.startedAt);
@@ -300,7 +298,7 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     context.emit({ kind: 'pushback-next-round', attempt: round.attempt });
     return 'next-round';
   }
-  if (CONTINUE_DISPOSITIONS.has(value)) {
+  if (isPausedImplementerDisposition(value)) {
     await ports.state.persist(state);
     await ports.output.onAutonomousStop?.(`implementer reported ${value}`);
     context.emit({ kind: 'implementer-stopped', value: value });
@@ -317,6 +315,10 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     return 'stop';
   }
   await recordObservedResolution(context, disposition, value);
+  if (round.testsRepairRunId && postFixHead) {
+    try { await ports.policyActions!.completeTestsRepair!(round.testsRepairRunId, postFixHead); }
+    catch (error) { return await stopTestsRepair(context, 'REFUSED', String(error)); }
+  }
   if (round.approvedTestsRepair) { return await finishApprovedTestsRepair(context, round, preFixHead, postFixHead); }
   return await publishImplementerRevision(context, round, preFixHead);
 }

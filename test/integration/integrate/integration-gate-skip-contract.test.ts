@@ -16,7 +16,6 @@ import { mkdtemp } from '../../helpers/temp-dir.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { seedGit } from '../../fixtures/git-repository.js';
 import fs from 'node:fs';
 import { devNull } from 'node:os';
 import path from 'node:path';
@@ -42,6 +41,8 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { changeRevision, type Review } from '../../../src/domain/review.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { missionId } from '../../../src/domain/mission.js';
+import { seedGit } from '../../fixtures/git-repository.js';
+import { VerificationReadSnapshot } from '../../../src/adapters/verification/verification-read-snapshot.js';
 
 const EVENT = INTEGRATION_VALIDATION_EVENT_TYPE;
 const SLUG = 'task-2625';
@@ -161,15 +162,19 @@ function gitFixture(root: string) {
   const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
   }).trim();
-  const head = () => git('rev-parse', 'HEAD');
-  const commit = (files: Record<string, string>, message: string) => {
+  const batch = (commands: readonly (readonly string[])[]) => seedGit(root, commands, env);
+  const write = (files: Record<string, string>) => {
     for (const [file, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), content);
     }
-    return seedGit(root, [['add', '-A'], ['commit', '-q', '--no-verify', '-m', message], ['rev-parse', 'HEAD']], env);
   };
-  return { root, git, head, commit, close: () => fs.rmSync(root, { recursive: true, force: true }) };
+  const commit = (files: Record<string, string>, message: string) => {
+    write(files);
+    return batch([['add', '-A'], ['commit', '-q', '--no-verify', '-m', message], ['rev-parse', 'HEAD']]);
+  };
+  const close = () => fs.rmSync(root, { recursive: true, force: true });
+  return { root, git, commit, write, batch, close };
 }
 
 let baseRepo: ReturnType<typeof gitFixture>;
@@ -340,7 +345,7 @@ function landingPorts(repo: ReturnType<typeof openGitRepo>) {
       resolveIntegrationVerificationWorktree: () => repo.root,
       captureFinalIntegrationTree: root => captureFinalIntegrationTree(root),
       loadPhaseGates: () => REBOUND_GATES, loadRequirePreIntegration: () => true,
-      readGateRun: checkout => readIntegrationGateRun(checkout),
+      readGateRun: checkout => readIntegrationGateRun(checkout, undefined, new VerificationReadSnapshot()),
     },
     landing: { createAbort: message => Object.assign(new Error(message), { name: 'IntegrationAbort' }) },
   });
@@ -357,14 +362,15 @@ test('a completed rebase recorded by the gate-run writer carries the recorded te
   const previous = setLogger({ log: () => {}, error: () => {} });
   const repo = openGitRepo();
   try {
-    repo.commit({ 'src/a.ts': 'export const a = 2;\n' }, 'fix');
+    repo.write({ 'src/a.ts': 'export const a = 2;\n' });
+    const tested = repo.batch([['add', 'src/a.ts'],
+      ['commit', '-q', '--no-verify', '-m', 'fix'], ['rev-parse', 'HEAD']]);
     // The gate-run writer installs the completed-rebase recorder before the green receipt exists.
     await recordGreenTests(repo);
-    const tested = repo.head();
-    repo.git('checkout', '-q', 'main');
-    repo.commit({ 'src/c.ts': 'export const c = 1;\n' }, 'upstream before landing');
-    repo.git('rebase', '-q', 'main', 'mission');
-    assert.notEqual(repo.head(), tested, 'the rebase moved the candidate');
+    repo.write({ 'src/c.ts': 'export const c = 1;\n' });
+    const rebased = repo.batch([['checkout', '-q', 'main'], ['add', 'src/c.ts'],
+      ['commit', '-q', '--no-verify', '-m', 'upstream before landing'], ['rebase', '-q', 'main', 'mission'], ['rev-parse', 'HEAD']]);
+    assert.notEqual(rebased, tested, 'the rebase moved the candidate');
     assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
   } finally { setLogger(previous); repo.close(); }
 });

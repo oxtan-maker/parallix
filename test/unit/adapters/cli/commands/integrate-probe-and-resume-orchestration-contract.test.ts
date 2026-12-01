@@ -152,6 +152,13 @@ describe("integrate orchestration and gates", () => {
     }), 'utf8');
   }
 
+  function cleanCandidateGit(args: string[]) {
+    if (args.includes('--format=%H%n%T')) return { signal: null, status: 0, stdout: 'abc123\ntree-final', stderr: '' };
+    if (args.includes('rev-parse')) return { signal: null, status: 0, stdout: 'abc123', stderr: '' };
+    if (args.includes('status') || args.includes('rebase')) return { signal: null, status: 0, stdout: '', stderr: '' };
+    return { signal: null, status: 0, stdout: 'main', stderr: '' };
+  }
+
   function cleanup() {
     mock.reset();
     if (fs.existsSync(FAKE_ROOT)) fs.rmSync(FAKE_ROOT, { recursive: true, force: true });
@@ -304,15 +311,7 @@ describe("integrate orchestration and gates", () => {
         JSON.stringify({ adapters: { gates: { requirePreIntegration: true } } }),
       );
       mock.method(missionUtils, 'resolveWorktree', () => checkout);
-      mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-        const cmd = Array.isArray(args) ? args.join(' ') : String(args);
-        if (cmd.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        if (cmd.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123', stderr: '' };
-        // F1 confirms the rebase completed by reading `rebase --show-current` (empty
-        // when no rebase is in progress) then rev-parse + `--is-ancestor`.
-        if (cmd.includes('rebase')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        return { signal: null,  status: 0, stdout: 'main', stderr: '' };
-      });
+      mock.method(git, 'git', cleanCandidateGit);
       mock.method(repositoryGatesModule, 'runPhaseGates', async (phase: Parameters<(typeof repositoryGatesModule)["runPhaseGates"]>[0], opts: Parameters<(typeof repositoryGatesModule)["runPhaseGates"]>[1]) => {
         assert.equal(phase, 'integration');
         assert.equal(opts.checkoutPath, checkout);
@@ -355,13 +354,7 @@ describe("integrate orchestration and gates", () => {
       );
       mock.method(integrateGatesModule, 'resolveIntegrationVerificationWorktree', () => checkout);
       mock.method(missionUtils, 'resolveWorktree', () => checkout);
-      mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-        const cmd = Array.isArray(args) ? args.join(' ') : String(args);
-        if (cmd.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        if (cmd.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123', stderr: '' };
-        if (cmd.includes('rebase')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        return { signal: null,  status: 0, stdout: 'main', stderr: '' };
-      });
+      mock.method(git, 'git', cleanCandidateGit);
       mock.method(repositoryGatesModule, 'runPhaseGates', async (phase: Parameters<(typeof repositoryGatesModule)["runPhaseGates"]>[0], opts: Parameters<(typeof repositoryGatesModule)["runPhaseGates"]>[1]) => {
         return { ok: true as const, phase, executed: 0, skipped: true, failedGate: null, error: null };
       });
@@ -405,13 +398,7 @@ describe("integrate orchestration and gates", () => {
       mock.method(integrateGatesModule, 'resolveIntegrationVerificationWorktree', () => checkout);
       mock.method(missionUtils, 'resolveWorktree', () => checkout);
       // captureFinalIntegrationTree needs a clean, finalized tree to proceed.
-      mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-        const cmd = Array.isArray(args) ? args.join(' ') : String(args);
-        if (cmd.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        if (cmd.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123', stderr: '' };
-        if (cmd.includes('rebase')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-        return { signal: null,  status: 0, stdout: 'main', stderr: '' };
-      });
+      mock.method(git, 'git', cleanCandidateGit);
       let gateStarts = 0;
       mock.method(repositoryGatesModule, 'runPhaseGates', async () => { gateStarts++; return assert.fail('integrate must not start gates'); });
       mock.method(integrationProofModule, 'readIntegrationGateRun', () => recordedGateRun(
@@ -454,13 +441,7 @@ describe("integrate orchestration and gates", () => {
       );
       mock.method(integrateGatesModule, 'resolveIntegrationVerificationWorktree', () => checkout);
       mock.method(missionUtils, 'resolveWorktree', () => checkout);
-      mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-        const cmd = Array.isArray(args) ? args.join(' ') : String(args);
-        if (cmd.includes('status')) return { signal: null, status: 0, stdout: '', stderr: '' };
-        if (cmd.includes('rev-parse')) return { signal: null, status: 0, stdout: 'abc123', stderr: '' };
-        if (cmd.includes('rebase')) return { signal: null, status: 0, stdout: '', stderr: '' };
-        return { signal: null, status: 0, stdout: 'main', stderr: '' };
-      });
+      mock.method(git, 'git', cleanCandidateGit);
       const gateStarts: string[] = [];
       mock.method(repositoryGatesModule, 'runPhaseGates', async (phase: Parameters<(typeof repositoryGatesModule)["runPhaseGates"]>[0]) => {
         gateStarts.push(phase);
@@ -566,6 +547,7 @@ describe("probe abort without promotion", () => {
         if (args.includes('branch') && args.includes('--list')) return { signal: null, status: 0, stdout: 'main\n', stderr: '' };
         if (args.includes('branch') && args.includes('--show-current')) return { signal: null, status: 0, stdout: 'main', stderr: '' };
         if (args.includes('status')) return { signal: null, status: 0, stdout: '', stderr: '' };
+        if (args.includes('--format=%H%n%T')) return { signal: null, status: 0, stdout: 'deadbeef\ntree-final', stderr: '' };
         if (args.includes('merge') && args.includes('--no-commit')) return { signal: null, status: 0, stdout: '', stderr: '' };
         if (args.includes('merge') && args.includes('--abort')) return { signal: null, status: 1, stdout: '', stderr: 'fatal: abort failed' };
         if (args.includes('merge-base')) return { signal: null, status: 0, stdout: 'deadbeef', stderr: '' };
@@ -677,6 +659,7 @@ describe("resume landing closeout", () => {
       // Squashing leaves main outside the mission branch's ancestry even
       // though its payload has already landed. The guard must permit closeout.
       if (joined.includes('merge-base')) { return { signal: null, status: 0, stdout: 'pre-squash-base', stderr: '' }; }
+      if (args.includes('--format=%H%n%T')) return { signal: null, status: 0, stdout: `${BRANCH}\ntree-final`, stderr: '' };
       // The resume closeout resolves the landed squash commit timestamp via `show`.
       if (joined.includes('show') && joined.includes('--format')) { return { signal: null,  status: 0, stdout: '2026-09-15T12:00:00+00:00', stderr: '' }; }
       if (joined.includes('branch')) { return { signal: null,  status: 0, stdout: 'main\n', stderr: '' }; }
@@ -891,6 +874,7 @@ describe("behind-primary integrate", () => {
         return { signal: null, status: 0, stdout: state.baseAdvanced ? (state.rebaseRuns >= 2 ? 'base-after-gates' : 'base-before-gates') : 'base-current', stderr: '' }; }
       if (args.includes('rev-parse') && args.includes(BRANCH)) { return { signal: null, status: 0, stdout: state.baseAdvanced ? 'mission-before-rerebase' : 'mission-current', stderr: '' }; }
       if (args.includes('rev-parse')) { return { signal: null, status: 0, stdout: state.baseAdvanced ? 'base-after-gates' : 'base-current', stderr: '' }; }
+      if (args.includes('--format=%H%n%T')) { return { signal: null, status: 0, stdout: `${state.baseAdvanced ? 'base-after-gates' : 'base-current'}\ntree-final`, stderr: '' }; }
       if (joined.includes('merge') || joined.includes('commit') || joined.includes('diff') || joined.includes('ls-files') || joined.includes('status')) { return { signal: null, status: 0, stdout: '', stderr: '' }; }
       return { signal: null, status: 0, stdout: 'main\n', stderr: '' };
     });

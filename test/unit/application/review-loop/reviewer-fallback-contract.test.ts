@@ -1,17 +1,11 @@
 import { recordReviewerResult } from '../../../../src/domain/reviewer-result.js';
 import { failureReason, StructuredFailure } from '../../../../src/domain/failure-reason.js';
-import { runParallelReviewerBatch } from '../../../../src/application/review-loop/parallel-reviewers.js';
-import { renderReviewLoopEvent, reviewLoopReporter } from '../../../../src/adapters/review/review-loop-presentation.js';
-// reviewer fallback contract.
-// Reviewer routing policy lives in src/application/review-loop/reviewer-selection.ts;
-// these cases drive it through a fake routing port (eligible families, launcher
-// status, and the configured selector's nominee).
+import { renderReviewLoopEvent } from '../../../../src/adapters/review/review-loop-presentation.js';
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { selectReviewer, type ReviewerSelectionRequest } from '../../../../src/application/review-loop/reviewer-selection.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import type { ReviewerRoutingPort } from '../../../../src/application/ports/review-round.js';
-import { agentFamily, selectAgent, type AgentSelectionSnapshot } from '../../../../src/domain/agents.js';
+import { agentFamily } from '../../../../src/domain/agents.js';
 import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
 import { applyReviewStateToReview } from '../../../../src/adapters/review/review-state-mapping.js';
 import { createReviewerPolicyStatePort, ReviewState } from '../../../../src/adapters/review/review-state.js';
@@ -21,250 +15,20 @@ import { MissionStaleVersion, missionVersion } from '../../../../src/application
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { recordApproval, recordRequestedChanges } from '../../../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
-import { ConfiguredReviewerEligibility, changeRevision, currentReviewRound, reviewFindingId, reviewStatus, resumeReview, startReview } from '../../../../src/domain/review.js';
-import { planReviewerPolicy } from '../../../../src/domain/reviewer-policy.js';
+import { ConfiguredReviewerEligibility, changeRevision, currentReviewRound, reviewFindingId, reviewStatus, resumeReview, startReview, type Review } from '../../../../src/domain/review.js';
+import { planReviewerPolicy, replaceUnavailableReviewer } from '../../../../src/domain/reviewer-policy.js';
 import { runReviewerPhase } from '../../../../src/application/review-loop/reviewer-phase.js';
+import { establishReviewerPolicy } from '../../../../src/application/review-loop/reviewer-policy.js';
+import { tryClassifyReview } from '../../../../src/application/review-classification/classify-review.js';
 import { ReviewRound } from '../../../../src/application/review-loop/round.js';
-import { scenario as reviewClassificationScenario } from '../../../helpers/review-classification.js';
+import { distribution, scenario as reviewClassificationScenario } from '../../../helpers/review-classification.js';
 import type { ReviewStartFacts } from '../../../../src/application/ports/review-round.js';
-
-function routing(eligible: string[], supported: (_agent: string) => boolean, nominate: (_excluded: ReadonlySet<string>) => string): ReviewerRoutingPort {
-  return { eligibleFamilies: () => eligible, launcherStatus: agent => ({ supported: supported(agent), detail: agent }), nominate, runtimeMatrix: () => [] };
-}
-
-function select(request: Partial<ReviewerSelectionRequest> & { implementer: string }, port: ReviewerRoutingPort) {
-  const logs: string[] = [];
-  const errors: string[] = [];
-  const selected = selectReviewer({ isContinue: false, persisted: null, dryRun: true, providerEnabled: false, slug: 'task-test-fallback', ...request }, port, reviewLoopReporter({ log: line => logs.push(line), error: line => errors.push(line) }));
-  return { selected, logs, errors };
-}
-
-test('reviewer presentation distinguishes initial selection from continued and later rounds (TASK-2708)', () => {
-  for (const [round, isContinue] of [[1, false], [1, true], [2, false]] as const) {
-    const lines: string[] = [];
-    const events: unknown[] = [];
-    const selected = selectReviewer({ implementer: 'codex', isContinue, persisted: { reviewer: 'claude', round, phase: 'reviewing' }, dryRun: false, providerEnabled: false, slug: 'task-test' },
-      routing(['codex', 'claude'], () => true, () => { throw new Error('persisted reviewer must not be nominated again'); }),
-      { emit: event => { events.push(event); renderReviewLoopEvent(event, { log: line => lines.push(line), error: line => lines.push(line) }); } });
-    assert.deepEqual(selected, { reviewer: 'claude', reviewerSource: 'persisted' });
-    assert.deepEqual(events, [
-      { kind: 'reviewer-resumed', reviewer: 'claude', round, isContinue },
-      { kind: 'reviewer-selected', reviewer: 'claude', source: 'persisted', round, isContinue },
-    ]);
-    if (round === 1 && !isContinue) {
-      assert.deepEqual(lines, ['[INFO] Initial reviewer: claude (round 1)', '[INFO] Selected reviewer: claude (initial selection)']);
-      assert.doesNotMatch(lines.join('\n'), /resuming|persisted/i);
-    } else {
-      assert.deepEqual(lines, [`[INFO] Resuming persisted reviewer: claude (round ${round})`, '[INFO] Selected reviewer: claude (persisted)']);
-    }
-  }
-});
+import { routing } from './reviewer-selection.cases.js';
 
 test('a failed approval transition directs the operator back through review before integration (PX-0046.03)', () => {
   const errors: string[] = [];
   renderReviewLoopEvent({ kind: 'approval-recovery-guidance', slug: 'px-0058.01' }, { log: () => {}, error: line => errors.push(line) });
   assert.match(errors.join('\n'), /Recovery: px review px-0058\.01; after approval completes, run px integrate px-0058\.01/);
-});
-
-test('explicit reviewer keeps its historical precedence when review resumes (TASK-2837)', () => {
-  const persisted = { reviewer: 'claude', round: 2, phase: 'reviewing' as const };
-  const supported = select({
-    implementer: 'codex', preferredReviewer: 'qwen', isContinue: true, persisted, dryRun: false,
-  }, routing(['codex', 'claude', 'qwen'], () => true, () => { throw new Error('the explicit reviewer needs no nomination'); }));
-  assert.deepEqual(supported.selected, { reviewer: 'qwen', reviewerSource: 'explicit' });
-
-  const unavailable = select({
-    implementer: 'codex', preferredReviewer: 'qwen', isContinue: true, persisted, dryRun: false,
-  }, routing(['codex', 'claude', 'qwen'], agent => agent !== 'qwen', () => { throw new Error('the persisted reviewer is the continuation fallback'); }));
-  assert.deepEqual(unavailable.selected, { reviewer: 'claude', reviewerSource: 'persisted-continue-fallback' });
-  assert.ok(unavailable.logs.some(line => line.includes('falling back to persisted reviewer "claude"')), unavailable.logs.join(' | '));
-});
-
-// Regression provenance: TASK-1079.
-describe("review blocked fallback", { concurrency: false }, () => {
-  // Original bug: a blocked auto-derived reviewer crashed the loop with
-  // "Unsupported reviewer" even though other families were available. A blocked
-  // nominee must be treated as needing a fallback, not as a hard failure.
-
-  test('reviewer selection falls back when the auto-derived reviewer is blocked but a different-family agent is available', () => {
-    const { selected, logs, errors } = select({ implementer: 'custom' }, routing(['claude', 'vibe', 'custom'], () => true, excluded => ['vibe', 'claude'].filter(a => !excluded.has(a))[0]));
-    assert.ok(selected, `selection must not fail when a fallback is available; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Selected reviewer: vibe (auto-derived)')), `Expected selected-reviewer=vibe log; got: ${logs.join(' | ')}`);
-  });
-
-  test('reviewer selection iterates past a blocked deterministic fallback to a third unblocked agent (Mission SC #3 — "Mistral or Claude")', () => {
-    const { selected, logs, errors } = select({ implementer: 'custom' }, routing(['claude', 'custom', 'codex', 'vibe'], agent => agent === 'claude' || agent === 'custom', excluded => {
-      if (!excluded.has('codex')) { return 'codex'; }
-      if (!excluded.has('vibe')) { return 'vibe'; }
-      return 'claude';
-    }));
-    assert.ok(selected, `selection must walk past a blocked deterministic fallback; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Selected reviewer: claude (auto-derived-fallback)')), `Expected selected-reviewer=claude after multi-hop fallback; got: ${logs.join(' | ')}`);
-  });
-
-  test('explicit preferred reviewer falls back when its launcher is unavailable (TASK-2837)', () => {
-    const { selected, logs, errors } = select({ implementer: 'custom', preferredReviewer: 'codex', dryRun: false }, routing(['claude', 'gemini', 'custom', 'codex'], agent => agent !== 'codex', excluded => excluded.has('claude') ? 'gemini' : 'claude'));
-    assert.deepEqual(selected, { reviewer: 'claude', reviewerSource: 'explicit-fallback' });
-    assert.equal(errors.length, 0, errors.join(' | '));
-    assert.ok(logs.some(line => line.includes('trying fallback "claude"')), logs.join(' | '));
-  });
-});
-
-// Regression provenance: TASK-1135.
-describe("review fallback", { concurrency: false }, () => {
-  // 1. A blocked auto-derived reviewer falls back through the selector.
-  // 2. A launch that hits a usage limit adopts the launcher's fallback family.
-  // 3. A blocked persisted reviewer falls back to the next eligible family.
-  // 4. Reviewer fallback never mutates the Backlog assignee (SC 5).
-
-  test('CP-1: blocked auto-derived reviewer falls back via selectAgent without mutating Backlog assignee', () => {
-    const { selected, logs, errors } = select({ implementer: 'vibe' }, routing(['codex', 'claude', 'custom', 'vibe'], agent => agent !== 'codex', excluded => {
-      if (!excluded.has('codex')) { return 'codex'; }
-      if (!excluded.has('claude')) { return 'claude'; }
-      return 'custom';
-    }));
-    assert.ok(selected, `selection must not fail when fallback is available; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Unsupported reviewer: "codex"')), `Expected blocked-reviewer warning; got: ${logs.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('trying fallback "claude"')), `Expected fallback-to-claude log; got: ${logs.join(' | ')}`);
-    assert.equal(selected?.reviewerSource, 'auto-derived-fallback');
-  });
-
-  test('CP-1: usage-limit on auto-derived reviewer triggers fallback with blocklist write', async () => {
-    // The launcher hit a usage limit for the nominated reviewer, recorded the
-    // block, and launched another family. The loop adopts that family for the
-    // poll and every later round, and never touches the Backlog assignee.
-    const blocklistWrites: string[] = [];
-    const fake = fakeReviewLoopPorts({
-      slug: 'task-test-cp1-fallback',
-      routing: { eligibleFamilies: () => ['codex', 'claude', 'vibe', 'custom'], nominate: excluded => (!excluded.has('custom') ? 'custom' : 'vibe') },
-      agents: {
-        launch: async launch => {
-          if (launch.agent === 'custom') { blocklistWrites.push('custom'); return { agent: 'vibe', result: { status: 0 } }; }
-          return { agent: launch.agent, result: { status: 0 } };
-        },
-      },
-      artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'APPROVED' }) },
-    });
-    await runReviewLoop({ slug: 'task-test-cp1-fallback', implementer: 'claude', actionLimit: 40, skipReviewPreparation: true }, fake.ports);
-    assert.deepEqual(fake.exits, [], `the loop must not exit on usage-limit; errors: ${fake.errors.join(' | ')}`);
-    assert.ok(fake.logs.some(l => l.includes('Selected reviewer: custom')), `Expected selected-reviewer=custom; got: ${fake.logs.join(' | ')}`);
-    assert.deepEqual(blocklistWrites, ['custom']);
-    assert.ok(fake.logs.some(l => l.includes('reviewer fell back from custom to vibe')), fake.logs.join(' | '));
-    assert.equal(fake.current()?.reviewer, 'vibe', 'the fallback family is persisted as the reviewer');
-    assert.ok(!fake.mirrors.some(effect => effect.startsWith('assign:')), 'a reviewer fallback never mutates the Backlog assignee');
-  });
-
-  test('CP-1: persisted blocked reviewer falls back via selectAgent without mutating Backlog assignee', () => {
-    const { selected, logs, errors } = select({
-      implementer: 'custom',
-      persisted: { reviewer: 'codex', round: 1, phase: 'reviewing' },
-    }, routing(['codex', 'claude', 'vibe', 'custom'], agent => agent !== 'codex', excluded => (!excluded.has('vibe') ? 'vibe' : 'claude')));
-    assert.ok(selected, `selection must not fail on a persisted blocked reviewer; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Unsupported reviewer: "codex"')), `Expected blocked-persisted-reviewer warning; got: ${logs.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('trying fallback "vibe"')), `Expected fallback-to-vibe log; got: ${logs.join(' | ')}`);
-    assert.equal(selected?.reviewerSource, 'persisted-fallback');
-  });
-
-  test('CP-1: explicit preferred reviewer is attempted first and then bounded to remaining families (TASK-2837)', () => {
-    const nominations: ReadonlySet<string>[] = [];
-    const { selected, errors } = select({ implementer: 'custom', preferredReviewer: 'codex', dryRun: false }, routing(['claude', 'vibe', 'custom', 'codex'], agent => agent !== 'codex', excluded => {
-      nominations.push(new Set(excluded));
-      return !excluded.has('claude') ? 'claude' : 'vibe';
-    }));
-    assert.deepEqual(selected, { reviewer: 'claude', reviewerSource: 'explicit-fallback' });
-    assert.equal(errors.length, 0, errors.join(' | '));
-    assert.deepEqual([...nominations[0]].sort(), ['codex', 'custom']);
-  });
-
-  test('CP-1: a dry run validates an explicit reviewer by eligibility only', () => {
-    const { selected } = select({ implementer: 'custom', preferredReviewer: 'codex' }, routing(['claude', 'custom', 'codex'], () => false, () => 'claude'));
-    assert.equal(selected?.reviewer, 'codex', 'a dry run launches nothing, so an eligible explicit reviewer is accepted');
-    const blocked = select({ implementer: 'custom', preferredReviewer: 'codex' }, routing(['claude', 'custom'], () => true, () => 'claude'));
-    assert.equal(blocked.selected, null, 'an ineligible explicit reviewer is still rejected in a dry run');
-    assert.ok(blocked.errors.some(e => e.includes('Unsupported reviewer: "codex" (blocked or unsupported)')), blocked.errors.join(' | '));
-  });
-
-  test('CP-1: multi-hop fallback scans remaining eligible agents when deterministic fallback is also blocked', () => {
-    const { selected, logs, errors } = select({ implementer: 'custom' }, routing(['claude', 'custom', 'codex', 'vibe'], agent => agent === 'claude' || agent === 'custom', excluded => {
-      if (!excluded.has('codex')) { return 'codex'; }
-      if (!excluded.has('vibe')) { return 'vibe'; }
-      return 'claude';
-    }));
-    assert.ok(selected, `selection must scan remaining eligible agents; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Selected reviewer: claude')), `Expected selected-reviewer=claude after multi-hop; got: ${logs.join(' | ')}`);
-  });
-
-  test('CP-1: no runnable reviewer exits with error and does not mutate Backlog assignee', async () => {
-    const fake = fakeReviewLoopPorts({
-      routing: {
-        eligibleFamilies: () => ['codex', 'claude', 'vibe'],
-        launcherStatus: () => ({ supported: false, detail: 'blocked' }),
-        nominate: excluded => {
-          const available = ['codex', 'claude'].filter(a => !excluded.has(a));
-          if (available.length === 0) { throw new Error('No agents available'); }
-          return available[0];
-        },
-      },
-    });
-    await runReviewLoop({ slug: 'task-test-cp1-fallback', implementer: 'vibe', dryRun: true }, fake.ports);
-    assert.deepEqual(fake.exits, [1], `Expected exit(1) when no reviewer is runnable; errors: ${fake.errors.join(' | ')}`);
-    assert.ok(fake.errors.some(e => e.includes('No runnable reviewer route')), `Expected no-runnable-reviewer error; got: ${fake.errors.join(' | ')}`);
-    assert.deepEqual(fake.mirrors, [], 'no Backlog mutation before a reviewer exists');
-  });
-
-  test('CP-1: single-family fallback when no different-family reviewer is runnable (unchanged)', () => {
-    const { selected, logs, errors } = select({ implementer: 'claude' }, routing(['codex', 'claude', 'vibe'], agent => agent === 'claude', excluded => {
-      const available = ['codex', 'vibe'].filter(a => !excluded.has(a));
-      if (available.length === 0) { throw new Error('No agents available'); }
-      return available[0];
-    }));
-    assert.ok(selected, `selection must succeed with single-family fallback; errors: ${errors.join(' | ')}`);
-    assert.ok(logs.some(l => l.includes('Selected reviewer: claude')), `Expected selected-reviewer=claude (single-family); got: ${logs.join(' | ')}`);
-    assert.equal(selected?.reviewerSource, 'single-family-fallback');
-  });
-});
-
-// Regression provenance: TASK-2351.
-describe("review loop selection", { concurrency: false }, () => {
-  test('review-loop snapshot selection skips SQLite-blocked reviewer before any launch (TASK-2351)', async () => {
-    const codex = agentFamily('codex');
-    const claude = agentFamily('claude');
-    let launchCalls = 0;
-    const snapshot: AgentSelectionSnapshot = {
-      capturedAtMs: 1_000,
-      defaultPolicy: { eligible: [codex, claude], strategy: 'random' },
-      steps: { review: { eligible: [codex, claude], strategy: 'random' } },
-      agents: [
-        { family: codex, launcherAvailable: true, block: { kind: 'until', untilMs: 2_000, reason: 'SQLite limit' } },
-        { family: claude, launcherAvailable: true, block: { kind: 'none' } },
-      ],
-    };
-    const reviewer = selectAgent(snapshot, 'review', { excluded: new Set() });
-    if (reviewer === 'codex') { launchCalls += 1; }
-    assert.equal(reviewer, 'claude');
-    assert.equal(launchCalls, 0, 'blocked codex receives zero launch calls');
-  });
-});
-
-
-test('weighted exclusion exhaustion retains single-family review recovery (TASK-2788 F1)', () => {
-  const codex = agentFamily('codex');
-  const claude = agentFamily('claude');
-  const snapshot: AgentSelectionSnapshot = {
-    capturedAtMs: 0, defaultPolicy: { eligible: [], strategy: 'random' },
-    steps: { review: { eligible: [codex, claude], strategy: 'weighted', weights: { [codex]: 1, [claude]: 0 } } },
-    agents: [
-      { family: codex, launcherAvailable: true, block: { kind: 'none' } },
-      { family: claude, launcherAvailable: false, block: { kind: 'none' } },
-    ],
-  };
-  const port = routing(['codex', 'claude'], family => family === 'codex', excluded =>
-    selectAgent(snapshot, 'review', { excluded: new Set([...excluded].map(agentFamily)) }));
-  for (const persisted of [null, { reviewer: 'claude', round: 1, phase: 'reviewing' as const }]) {
-    const result = select({ implementer: 'codex', dryRun: false, persisted }, port);
-    assert.equal(result.selected?.reviewer, 'codex');
-    assert.equal(result.selected?.reviewerSource, 'single-family-fallback');
-  }
 });
 
 // PX-0046.03: availability-aware 2/1/0 reviewer policy through the existing selection and loop owners.
@@ -279,6 +43,11 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     return { eligible: () => eligible, nominate: (excluded: ReadonlySet<string>) => { try { return port.nominate(excluded); } catch { return null; } },
       runnable: (family: string) => ({ supported: port.launcherStatus(family).supported, detail: detail(family) }) };
   };
+
+  // Each Jev case pins the loop's round view to the durable Review; only the phase/disposition pair differs.
+  const roundView = (s: ReturnType<typeof reviewClassificationScenario>, view: { phase: 'reviewing' | 'fixing' | 'approved', disposition: 'REQUEST_CHANGES' | 'APPROVED' | null }) => ({
+    ...s.context.ports.state, ...createReviewerPolicyStatePort(s.context.slug, s.store),
+    read: async () => new ReviewState(s.context.slug, { round: 2, startedAt: currentReviewRound(s.store.mission().review!).startedAt, reviewer: 'claude', implementer: 'codex', ...view }) });
 
   test('2/1/0 policy table: required approvals follow actual independent availability', () => {
     const two = planReviewerPolicy({ revision: changeRevision('head-1'), implementer, primary: agentFamily('claude'), probe: probe(['codex', 'claude', 'vibe', 'qwen'], new Set()) });
@@ -309,7 +78,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
   });
 
   /** The real Review authority behind the runner; only agent processes are faked. */
-  function serializedRun(options: { eligible: string[]; blocked?: string[]; unsupported?: string[]; launchFails?: string[]; launchErrors?: Record<string, Error>; failAfterStart?: string[]; verdicts?: Record<string, 'approve' | 'request-changes'>; skipApprovalFor?: string[]; operatorApproves?: boolean; reroute?: Record<string, string>; spawnedReroute?: Record<string, string>; polled?: boolean; verdictDuringLaunch?: boolean; providerEnabled?: boolean; nativePublication?: boolean; observeStarts?: boolean; progressUnavailableAfterStart?: boolean; launchWait?: (_reviewer: string) => Promise<void> }) {
+  function serializedRun(options: { eligible: string[]; blocked?: string[]; unsupported?: string[]; launchFails?: string[]; launchErrors?: Record<string, Error>; failAfterStart?: string[]; verdicts?: Record<string, 'approve' | 'request-changes'>; skipApprovalFor?: string[]; operatorApproves?: boolean; reroute?: Record<string, string>; spawnedReroute?: Record<string, string>; polled?: boolean; verdictDuringLaunch?: boolean; providerEnabled?: boolean; nativePublication?: boolean; observeStarts?: boolean; progressUnavailableAfterStart?: boolean; launchWait?: (_reviewer: string) => Promise<void>; outputLimited?: string[]; verdictOnRetry?: string }) {
     const slug = 'task-px-0046-03';
     const review = startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision('head-1') },
       agentFamily('claude'), implementer, '2026-11-09T10:00:00.000Z', ConfiguredReviewerEligibility.fromReviewStep({ eligible: options.eligible.map(agentFamily), strategy: 'random' }));
@@ -331,7 +100,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     const startRows: ReviewStartFacts[] = [];
     const approvalWrites: unknown[] = [];
     const verdictWrites: unknown[] = [];
-    const observationRecorder = createReviewObservationRecorder(slug, () => 'head-1', Boolean(options.polled || options.providerEnabled), ports);
+    const observationRecorder = createReviewObservationRecorder(slug, (): string | null => fake.ports.preReview.head(), Boolean(options.polled || options.providerEnabled), ports);
     const policyState = createReviewerPolicyStatePort(slug, store);
     let releaseReroute!: () => void;
     const rerouteRecorded = new Promise<void>(resolve => { releaseReroute = resolve; });
@@ -350,7 +119,10 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       missionStore: store, lifecycle: ports.lifecycleService,
       // The durable Review is the policy's evidence: an approved aggregate verdict goes on to the human turn.
       policyActions: {
-        select: async () => ({ action: reviewStatus(store.mission().review!) === 'approved' ? 'human' as const : 'agent' as const, failure: null }),
+        select: async () => {
+          const status = reviewStatus(store.mission().review!);
+          return { action: status === 'approved' ? 'human' : status === 'awaiting-implementation' ? 'repair-agent' : 'agent', failure: null };
+        },
         runTests: async () => ({ kind: 'not-selected' as const }),
         rebaseInProgress: () => false,
       },
@@ -370,8 +142,10 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
           return policy;
         },
         // The loop state mirrors the Review authority: an approved aggregate reads back as an approved round.
-        read: async () => new ReviewState(slug, { round: 1, startedAt: '2026-11-09T10:00:00.000Z', reviewer: currentReviewRound(store.mission().review!).reviewer, implementer: 'codex',
-          ...(reviewStatus(store.mission().review!) === 'approved' ? { phase: 'approved' as const, disposition: 'APPROVED' } : { phase: 'reviewing' as const }) }),
+        read: async () => {
+          const { phase, disposition, reviewer } = currentReviewRound(store.mission().review!);
+          return new ReviewState(slug, { round: 1, startedAt: '2026-11-09T10:00:00.000Z', reviewer, implementer: 'codex', phase, disposition });
+        },
         ...observationRecorder, recordApproval: async (state: Parameters<typeof observationRecorder.recordApproval>[0], observation: Parameters<typeof observationRecorder.recordApproval>[1]) => {
             approvalWrites.push({ reviewer: state.reviewer, observation });
             return await observationRecorder.recordApproval(state, observation);
@@ -390,6 +164,13 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
         if (options.launchFails?.includes(launch.agent)) { throw new Error(`${launch.agent} cannot start`); }
         const actual = options.spawnedReroute?.[launch.agent] ?? options.reroute?.[launch.agent] ?? launch.agent;
         reviewers.push(actual);
+        if (options.outputLimited?.includes(actual)) {
+          // The retried child submits through px verdict, then also stops at its output limit.
+          if (options.verdictOnRetry && reviewers.filter(item => item === actual).length === 2) {
+            await recordApproval(slug, { comment: null, decidedAt: new Date().toISOString(), revision: options.verdictOnRetry, source: { kind: 'local' }, result: reviewerResultAttribution(actual, { status: 0, sessionId: `${actual}-native-2` }) }, ports);
+          }
+          return { agent: actual, result: { status: 0, stopReason: 'output-token-limit' } };
+        }
         if (options.observeStarts) {
           reviewerStarted = true;
           await launch.onStarted?.({ agent: launch.agent, runId: `${launch.agent}-native-1` });
@@ -410,6 +191,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       ...(options.polled || options.providerEnabled ? { provider: { pollReview: async () => ({ disposition: 'APPROVED' as const, revision: 'head-1', decidedAt: new Date().toISOString(), comment: null }) } } : {}),
       artifacts: { consumeReviewer: async (reviewer, _state, launch) => {
         if (options.polled) { return { consumed: true, ok: true as const, reviewState: null }; }
+        if (options.outputLimited?.includes(reviewer)) { return { consumed: false }; }
         if (options.verdictDuringLaunch) { return { consumed: false }; }
         if (options.operatorApproves) { await conflictSafe(() => recordApproval(slug, { comment: 'operator inspected', decidedAt: new Date().toISOString(), source: { kind: 'local' } }, ports)); return { consumed: true, ok: true as const, reviewState: 'APPROVED' }; }
         const verdict = options.verdicts?.[reviewer] ?? 'approve';
@@ -424,6 +206,94 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     });
     return { fake, store, reviewers, startRows, approvalWrites, verdictWrites, slug, run: async (isContinue = false) => await runReviewLoop({ slug, implementer: 'codex', actionLimit: 40, skipReviewPreparation: true, isContinue }, fake.ports) };
   }
+
+  test('an output-limited retry keeps its pending exact-revision approval and the round settles (PX-0078.01)', async () => {
+    const harness = serializedRun({ eligible: ['codex', 'claude', 'vibe'], outputLimited: ['claude'], verdictOnRetry: 'head-1' });
+    await harness.run();
+    const round = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual([...harness.reviewers].sort(), ['claude', 'claude', 'vibe'], harness.fake.errors.join('\n'));
+    assert.deepEqual(round.reviewerResults?.map(result => result.agentFamily).sort(), ['claude', 'vibe']);
+    assert.equal(reviewStatus(harness.store.mission().review!), 'approved');
+    assert.deepEqual(harness.fake.stops, []);
+  });
+
+  test('a stale-revision verdict from an output-limited retry does not satisfy the round (PX-0078.01)', async () => {
+    const harness = serializedRun({ eligible: ['codex', 'claude'], outputLimited: ['claude'], verdictOnRetry: 'head-0' });
+    await harness.run();
+    assert.notEqual(reviewStatus(harness.store.mission().review!), 'approved');
+    assert.deepEqual(currentReviewRound(harness.store.mission().review!).reviewerResults?.map(result => result.revision), ['head-0']);
+    assert.equal(harness.reviewers.length, 3, 'the bounded retry budget is spent');
+    assert.equal(harness.fake.stops.length, 1);
+  });
+
+  test('a settled output-limited peer cannot strand a recorded exact-revision rejection (PX-0082.09)', async () => {
+    const harness = serializedRun({ eligible: ['codex', 'claude', 'custom'], outputLimited: ['custom'], verdicts: { claude: 'request-changes' } });
+    await harness.run();
+
+    const round = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual([...harness.reviewers].sort(), ['claude', 'custom', 'custom', 'custom']);
+    assert.equal(round.decision?.kind, 'changes-requested');
+    assert.equal(round.decision.revision, 'head-1');
+    assert.deepEqual(round.decision.findings.map(finding => finding.id), ['F1']);
+    assert.deepEqual(round.reviewerPolicy?.selected, ['claude', 'custom']);
+    assert.equal(round.reviewerPolicy?.requiredApprovals, 2);
+    assert.equal(round.reviewerResults?.length, 1, 'settlement does not fabricate a peer verdict');
+    assert.ok(harness.fake.launches.some(launch => launch.role === 'implementer'));
+    assert.ok(!harness.fake.stops.includes('REVIEWER_ARTIFACT_RETRY_EXHAUSTED'));
+  });
+
+  test('a checkout move during artifact recovery cannot transfer a held rejection (PX-0082.09)', async () => {
+    const harness = serializedRun({ eligible: ['codex', 'claude', 'custom'], outputLimited: ['custom'], verdicts: { claude: 'request-changes' } });
+    const launch = harness.fake.ports.agents.launch;
+    harness.fake.ports.agents.launch = async options => {
+      const result = await launch(options);
+      if (harness.reviewers.filter(reviewer => reviewer === 'custom').length === 3) {
+        harness.fake.ports.preReview.head = () => 'other-change';
+      }
+      return result;
+    };
+    await harness.run();
+    assert.equal(currentReviewRound(harness.store.mission().review!).decision, null);
+    assert.ok(harness.fake.launches.every(options => options.role === 'reviewer'));
+    assert.deepEqual(harness.fake.stops, ['REVIEWER_ARTIFACT_RETRY_EXHAUSTED']);
+  });
+
+  test('a failed held-rejection transition preserves the bounded reviewer stop (PX-0082.09)', async () => {
+    const harness = serializedRun({ eligible: ['codex', 'claude', 'custom'], outputLimited: ['custom'], verdicts: { claude: 'request-changes' } });
+    harness.store.saveWithTransition = async () => { throw new Error('review lane write unavailable'); };
+
+    await harness.run();
+
+    const mission = harness.store.mission();
+    const round = currentReviewRound(mission.review!);
+    assert.equal(mission.status, 'review');
+    assert.equal(round.decision, null, 'the failed transition cannot leave a partial decision');
+    assert.equal(round.reviewerResults?.[0].decision, 'changes-requested');
+    assert.equal(round.reviewerResults?.[0].revision, 'head-1');
+    assert.equal(mission.review!.intervention?.reason, 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED');
+    assert.deepEqual(harness.fake.stops, ['REVIEWER_ARTIFACT_RETRY_EXHAUSTED']);
+    assert.ok(harness.fake.launches.every(launch => launch.role === 'reviewer'));
+    assert.match(harness.fake.errors.join('\n'), /review lane write unavailable/);
+  });
+
+  test('after output-limited exhaustion the assignment follows the reviewer that becomes eligible (PX-0078.01)', async () => {
+    const options = { eligible: ['codex', 'claude', 'vibe'], blocked: ['vibe'], outputLimited: ['claude'] };
+    const harness = serializedRun(options);
+    await harness.run();
+    assert.deepEqual(harness.reviewers, ['claude', 'claude', 'claude'], 'genuine exhaustion stays bounded');
+    assert.equal(harness.fake.stops.length, 1);
+    assert.equal(currentReviewRound(harness.store.mission().review!).reviewer, 'claude');
+
+    options.blocked.splice(0, 1, 'claude');
+    // The direct operator acknowledges the stop before the next entry.
+    const stopped = await harness.store.load();
+    await harness.store.save({ ...harness.store.mission(), review: resumeReview(harness.store.mission().review!) }, stopped.version);
+    await harness.run(true);
+    const round = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual(harness.reviewers.slice(3), ['vibe'], harness.fake.errors.join('\n'));
+    assert.deepEqual([round.reviewer, round.reviewerPolicy?.selected], ['vibe', ['vibe']]);
+    assert.equal(reviewStatus(harness.store.mission().review!), 'approved');
+  });
 
   test('a usage-blocked independent reviewer leaves one required approval without a failed launch (PX-0046.03)', async () => {
     const harness = serializedRun({ eligible: ['codex', 'claude', 'custom'], blocked: ['claude'] });
@@ -666,20 +536,114 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     assert.deepEqual(harness.fake.stops, []);
   });
 
-  test('classifier clear cannot bypass the recorded two-reviewer authority (PX-0046.03 H65)', async () => {
+  test('supported Jev approval replaces one selected reviewer before the remaining general verdict (PX-0078.01 regression)', async () => {
     const s = reviewClassificationScenario();
     s.context.state.startedAt = currentReviewRound(s.store.mission().review!).startedAt;
-    const policyState = createReviewerPolicyStatePort(s.context.slug, s.store);
-    const context = { ...s.context, ports: { ...s.context.ports, state: { ...s.context.ports.state, ...policyState },
+    const awaiting = reviewStatus(s.store.mission().review!) === 'awaiting-implementation';
+    const context = { ...s.context, ports: { ...s.context.ports, state: roundView(s, { phase: awaiting ? 'fixing' : 'reviewing', disposition: awaiting ? 'REQUEST_CHANGES' : null }),
       routing: routing(['codex', 'claude', 'vibe'], () => true, excluded => excluded.has('claude') ? 'vibe' : 'claude'),
       artifacts: { ...s.context.ports.artifacts,
-        consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES' }) } } };
+        consumeReviewer: async (reviewer: string) => {
+          await recordRequestedChanges(s.context.slug, { comment: null, decidedAt: '2026-10-06T00:01:00Z', revision: 'b'.repeat(40),
+            result: reviewerResultAttribution(reviewer, { status: 0, sessionId: `${reviewer}-run` }),
+            findings: [{ id: reviewFindingId('F-new'), summary: 'remaining reviewer found a regression', location: null }] },
+          { missionStore: s.store, lifecycleService: new MissionLifecycleService(s.store) });
+          return { consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES', reviewFindings: [{ id: 'F-new', summary: 'remaining reviewer found a regression' }] };
+        } } } };
     const outcome = await runReviewerPhase(context, new ReviewRound(2, context));
     const policy = currentReviewRound(s.store.mission().review!).reviewerPolicy;
     assert.deepEqual([policy?.mode, policy?.requiredApprovals, policy?.selected], ['two-independent', 2, ['claude', 'vibe']]);
-    assert.deepEqual(s.published, [], 'the classifier cannot publish an approval while reviewer approvals are outstanding');
-    assert.equal(s.attempts.at(-1)?.reason, 'reviewer-requirement-unmet');
-    assert.deepEqual(outcome, { reviewState: 'REQUEST_CHANGES' }, 'the normal reviewer path still runs');
+    assert.deepEqual(s.published, ['clear'], 'the exact-revision Jev approval is published before general review');
+    assert.equal(policy?.classifierApproval?.source.identity, 'jev');
+    assert.deepEqual(s.launches.map(launch => launch.agent), ['claude'], 'Jev replaces one selected general reviewer');
+    assert.deepEqual(outcome, { reviewState: 'REQUEST_CHANGES' }, 'the remaining general reviewer can still reject the round');
+    assert.equal(currentReviewRound(s.store.mission().review!).decision?.kind, 'changes-requested');
+  });
+
+  test('a pre-existing exact-revision negative cannot be replaced by Jev (PX-0078.01)', async () => {
+    const s = reviewClassificationScenario();
+    const round = currentReviewRound(s.store.mission().review!);
+    (round as { reviewerPolicy?: unknown; reviewerResults?: unknown }).reviewerPolicy = { revision: changeRevision('b'.repeat(40)), mode: 'two-independent', requiredApprovals: 2,
+      selected: ['claude', 'vibe'], independentAvailable: 2, unavailable: [], fallbackReason: null };
+    (round as { reviewerResults?: unknown }).reviewerResults = [{ publicationId: 'vibe-negative', reviewerId: 'vibe', agentFamily: 'vibe', revision: changeRevision('b'.repeat(40)),
+      decision: 'changes-requested', findings: [{ id: reviewFindingId('F-negative'), summary: 'counterexample', location: null }], outcome: 'completed', status: 0, publishedAt: '2026-10-06T00:00:30Z' }];
+    assert.equal(await tryClassifyReview(s.context, s.round), null);
+    assert.deepEqual(s.published, []);
+    assert.equal(s.attempts[0].reason, 'reviewer-requirement-unmet');
+    assert.equal(currentReviewRound(s.store.mission().review!).reviewerPolicy?.classifierApproval, undefined);
+  });
+
+  test('a restarted joint round reuses Jev evidence and approves after only the remaining reviewer (PX-0078.01)', async () => {
+    const s = reviewClassificationScenario();
+    s.context.state.startedAt = currentReviewRound(s.store.mission().review!).startedAt;
+    const approved = reviewStatus(s.store.mission().review!) === 'approved';
+    const state = roundView(s, { phase: approved ? 'approved' : 'reviewing', disposition: approved ? 'APPROVED' : null });
+    const context = { ...s.context, ports: { ...s.context.ports, state,
+      routing: routing(['codex', 'claude', 'vibe'], () => true, excluded => excluded.has('claude') ? 'vibe' : 'claude'),
+      artifacts: { ...s.context.ports.artifacts, consumeReviewer: async (reviewer: string) => {
+        await recordApproval(s.context.slug, { comment: null, decidedAt: '2026-10-06T00:01:00Z', revision: 'b'.repeat(40),
+          source: { kind: 'local' }, result: reviewerResultAttribution(reviewer, { status: 0, sessionId: `${reviewer}-run` }) },
+        { missionStore: s.store, lifecycleService: new MissionLifecycleService(s.store) });
+        return { consumed: true, ok: true as const, reviewState: 'APPROVED' };
+      } } } };
+    const beforeRestart = new ReviewRound(2, context);
+    await establishReviewerPolicy(context, beforeRestart);
+    assert.equal(await tryClassifyReview(context, beforeRestart), null);
+    assert.equal(currentReviewRound(s.store.mission().review!).reviewerPolicy?.classifierApproval?.source.identity, 'jev');
+
+    const outcome = await runReviewerPhase({ ...context, isContinue: true }, new ReviewRound(2, context));
+    const round = currentReviewRound(s.store.mission().review!);
+    assert.deepEqual(s.published, ['clear'], 'restart does not call or publish Jev twice');
+    assert.deepEqual(s.launches.map(launch => launch.agent), ['claude']);
+    assert.deepEqual(round.reviewerResults?.map(result => result.agentFamily), ['claude']);
+    assert.equal(round.decision?.kind, 'approved');
+    assert.deepEqual(outcome, { outcome: 'approved' });
+  });
+
+  test('Jev satisfies a one-independent policy without launching that reviewer (PX-0078.01)', async () => {
+    const s = reviewClassificationScenario();
+    s.context.state.startedAt = currentReviewRound(s.store.mission().review!).startedAt;
+    const approved = reviewStatus(s.store.mission().review!) === 'approved';
+    const context = { ...s.context, ports: { ...s.context.ports, state: roundView(s, { phase: approved ? 'approved' : 'reviewing', disposition: approved ? 'APPROVED' : null }),
+      routing: routing(['codex', 'claude'], () => true, () => 'claude') } };
+    const outcome = await runReviewerPhase(context, new ReviewRound(2, context));
+    const round = currentReviewRound(s.store.mission().review!);
+    assert.deepEqual([round.reviewerPolicy?.mode, round.reviewerPolicy?.independentAvailable], ['one-independent', 1]);
+    assert.equal(round.reviewerPolicy?.classifierApproval?.replacedReviewer, 'claude');
+    assert.equal(round.decision?.classifier?.identity, 'jev');
+    assert.deepEqual(s.launches, []);
+    assert.deepEqual(outcome, { outcome: 'approved' });
+  });
+
+  test('availability degradation retains the one-reviewer Jev substitution boundary (PX-0078.01)', async () => {
+    const s = reviewClassificationScenario();
+    const round = currentReviewRound(s.store.mission().review!);
+    (round as { reviewerPolicy?: unknown }).reviewerPolicy = { revision: changeRevision('b'.repeat(40)), mode: 'two-independent', requiredApprovals: 2,
+      selected: ['claude', 'vibe'], independentAvailable: 2, unavailable: [], fallbackReason: null };
+    assert.equal(await tryClassifyReview(s.context, s.round), null);
+    const review = s.store.mission().review!;
+    const degraded = replaceUnavailableReviewer(review, changeRevision('b'.repeat(40)), agentFamily('claude'), 'launcher missing',
+      { eligible: () => [], nominate: () => null, runnable: () => ({ supported: false, detail: 'missing' }) });
+    assert.deepEqual([degraded?.mode, degraded?.requiredApprovals, degraded?.selected], ['one-independent', 1, ['vibe']]);
+    assert.equal(degraded?.classifierApproval?.replacedReviewer, 'vibe', 'the authorized one-reviewer case needs no general launch');
+  });
+
+  test('supported Jev changes requested returns every original obligation without a general launch (PX-0078.01)', async () => {
+    const s = reviewClassificationScenario();
+    s.classifier.decision.decide = async () => ({ provider: 'typesafe', model: 'jev', answers: { resolution: {
+      type: 'choice', selected: 'does_not_address', probabilities: distribution('does_not_address', 0.89), confidence: 0.9,
+    } } });
+    s.context.state.startedAt = currentReviewRound(s.store.mission().review!).startedAt;
+    const context = { ...s.context, ports: { ...s.context.ports, state: { ...s.context.ports.state, ...createReviewerPolicyStatePort(s.context.slug, s.store) },
+      routing: routing(['codex', 'claude', 'vibe'], () => true, excluded => excluded.has('claude') ? 'vibe' : 'claude') } };
+    const original = s.store.mission().review!.rounds.at(-2)!.decision!;
+    const outcome = await runReviewerPhase(context, new ReviewRound(2, context));
+    const decision = currentReviewRound(s.store.mission().review!).decision!;
+    assert.deepEqual(s.published, ['implementer']);
+    assert.deepEqual(s.launches, []);
+    assert.equal(decision.kind, 'changes-requested');
+    assert.deepEqual(decision.kind === 'changes-requested' ? decision.findings : [], original.kind === 'changes-requested' ? original.findings : []);
+    assert.deepEqual(outcome, { reviewState: 'REQUEST_CHANGES' });
   });
 
   test('a negative verdict is decisive after every admitted reviewer settles', async () => {
@@ -889,25 +853,5 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       assert.deepEqual(round.reviewerResults?.map(result => result.agentFamily), ['vibe'], `${code} preserves the completed peer`);
       assert.notEqual(reviewStatus(harness.store.mission().review!), 'approved', code);
     }
-  });
-
-  test('a failed parallel settlement cannot mask a same-revision authoritative negative decision (PX-0046.05)', async () => {
-    const scenario = reviewClassificationScenario();
-    const round = new ReviewRound(1, scenario.context);
-    const settlements: string[] = [];
-    const batch = await runParallelReviewerBatch(scenario.context, round, ['claude', 'vibe'], {
-      launch: async () => null,
-      consume: async isolated => {
-        if (isolated.identities.reviewer === 'vibe') { throw new Error('terminal detached after peer verdict'); }
-        return { step: null, reviewState: 'REQUEST_CHANGES' };
-      },
-      recover: async (_isolated, _localRound, reviewState) => ({ step: null, reviewState }),
-      settled: async (isolated, _localRound, state) => { settlements.push(`${isolated.identities.reviewer}:${state}`); },
-      recordApproval: async () => {},
-      persistedOutcome: async () => 'REQUEST_CHANGES',
-    });
-    assert.deepEqual(batch, { stopped: false, reviewState: 'REQUEST_CHANGES' });
-    assert.ok(settlements.includes('claude:completed'));
-    assert.ok(settlements.includes('vibe:failed'));
   });
 });

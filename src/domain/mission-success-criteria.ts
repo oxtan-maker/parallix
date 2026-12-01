@@ -8,6 +8,7 @@
  */
 
 import { distinctEntries } from './mission-gates.js';
+import { currentReviewRound, replaceCurrentRound, type Review } from './review.js';
 
 export class MissionSuccessCriteriaViolation extends Error {
   constructor(message: string) {
@@ -58,8 +59,20 @@ export function replaceSuccessCriteria(
   });
   if (new Set(assigned).size !== assigned.length) { throw new MissionSuccessCriteriaViolation('Criterion IDs must be distinct'); }
   const completed = new Set((mission.completedSuccessCriteria ?? []).map(index => previousIds[index]));
+  const changed = before.length !== texts.length || before.some((text, index) => text !== texts[index]);
   return { ...mission, successCriteria: texts, successCriterionIds: assigned, nextSuccessCriterionId: next,
+    ...(changed && mission.review ? { review: invalidatePendingCriteriaApproval(mission.review) } : {}),
     completedSuccessCriteria: assigned.flatMap((id, index) => completed.has(id) ? [index] : []) };
+}
+
+/** Retain what Jev judged while reopening the general slot against the edited criteria. */
+function invalidatePendingCriteriaApproval(review: Review): Review {
+  const round = currentReviewRound(review);
+  const policy = round.reviewerPolicy;
+  const contribution = policy?.classifierApproval;
+  if (round.decision || !policy || !contribution?.source.successCriteria || contribution.invalidated) { return review; }
+  const reviewerPolicy = { ...policy, classifierApproval: { ...contribution, invalidated: 'success-criteria-changed' as const } };
+  return { ...review, rounds: replaceCurrentRound(review, { ...round, reviewerPolicy }) };
 }
 
 export function criterionContract(mission: Pick<import('./mission.js').Mission, 'successCriteria' | 'successCriterionIds'>): readonly SuccessCriterion[] {

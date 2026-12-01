@@ -1,6 +1,6 @@
 import type { AgentFamily } from '../../domain/agents.js';
 import { agentFamily } from '../../domain/agents.js';
-import { reviewApprovalOwed, type PullRequestReference, type Review, type ReviewRound } from '../../domain/review.js';
+import { currentReviewIntervention, reviewApprovalOwed, type PullRequestReference, type Review, type ReviewRound } from '../../domain/review.js';
 import { assertReviewedChange, parseReviewDisposition } from '../../domain/review.js';
 import { assertReviewPhaseTransition, requireReviewPhase, ReviewPhaseViolation } from '../../domain/review-phase-policy.js';
 import type { ReviewStateData } from './review-state.js';
@@ -23,9 +23,10 @@ function metadataFromReview(review: Review): Record<string, unknown> {
       review.stageLaunches.map(window => [window.stageKey, [...window.fingerprints]]),
     );
   }
-  if (review.intervention) {
-    metadata.humanEscalationReason = review.intervention.reason;
-    metadata.humanEscalatedAt = review.intervention.requestedAt;
+  const intervention = currentReviewIntervention(review);
+  if (intervention) {
+    metadata.humanEscalationReason = intervention.reason;
+    metadata.humanEscalatedAt = intervention.requestedAt;
   }
   if (reviewApprovalOwed(review)) {
     metadata.approvalOwed = true;

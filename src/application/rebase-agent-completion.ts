@@ -1,13 +1,14 @@
-import type { RebaseWorkflowPort } from './ports/rebase-workflow.js';
+import { recordRebaseLaunch, type RebaseContext } from './rebase-context.js';
 import { recordImplementerLaunch } from './rebase-identity.js';
 import { rebound } from './rebound-kernel.js';
 import * as fmt from './presentation/cli-format.js';
 
 /** Certify agent output using the existing Git snapshot and branch ports. */
 export async function recoverAgentRebaseCompletion(
-  port: RebaseWorkflowPort, slug: string, worktree: string, expectedBranch: string, implementer: string,
+  ctx: RebaseContext, implementer: string,
   taskPrompt: (_diagnostic: string) => Promise<string>,
 ): Promise<{ implementer: string; repaired: boolean } | null> {
+  const { port, slug, executionRoot: worktree, branch: expectedBranch } = ctx;
   const adopt = async (actual: string) => {
     if (port.missionServices) {
       const services = await port.missionServices(worktree);
@@ -36,6 +37,7 @@ export async function recoverAgentRebaseCompletion(
       repairPrompt: async () => `${await taskPrompt(verify().diagnostic)}\n\ncomplete the rebase, ensuring the checkout ends at ${expectedBranch}`,
       step: 'conflict-resolution',
       startAgent: port.startAgent,
+      onLaunchSettled: settlement => recordRebaseLaunch(ctx, settlement),
       transitionToImplementer: typeof port.missionServices === 'function'
         ? bounceSlug => port.transitionTask(bounceSlug, 'active', { rootDir: worktree, log: fmt.log.plain })
         : undefined,

@@ -152,12 +152,16 @@ export async function parityCase(scenario: ParityScenario, entry: 'cli' | 'board
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));
-  const approvalBefore = (await fixture.load()).review?.rounds[0].decision;
+  const approvalBefore = scenario === 'already-approved' ? (await fixture.load()).review?.rounds[0].decision : undefined;
   const lanesBefore = (await fixture.laneEvents()).length;
   const code = await enterReviewVia(entry, fixture, store, messages, invoke);
-  const outcome = { code, mission: await fixture.load(), launches, laneEvents: (await fixture.laneEvents()).slice(lanesBefore),
-    messages: messages.join('\n'),
-    gateRunStatus: readIntegrationGateResult(fixture.worktree)?.status ?? null };
+  const mission = await fixture.load();
+  const gateRun = readIntegrationGateResult(fixture.worktree);
+  if (findingsResolution && gateRun?.status === 'passed') {
+    assert.equal(gateRun.revision, mission.review?.rounds.at(-1)?.decision?.revision, 'the gate passes for the re-reviewed revision');
+  }
+  const outcome = { code, mission, launches, laneEvents: (await fixture.laneEvents()).slice(lanesBefore),
+    messages: messages.join('\n'), gateRunStatus: gateRun?.status ?? null };
   if (scenario === 'already-approved') {
     assert.deepEqual(outcome.mission.review!.rounds[0].decision, approvalBefore, 'restart preserves the original judgment and its provenance');
   }

@@ -18,6 +18,7 @@ import { fixtureReviewObservations, fixtureCohortMetadata } from '../../fixtures
 // LLM, mission runner, or network is involved.
 // ---------------------------------------------------------------------------
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 import { updateGraphifyKnowledgeGraph } from '../../../src/adapters/filesystem/mission-graphify.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
@@ -109,6 +110,10 @@ interface Scenario {
   commitFails?: boolean;
   /** Take the "squash commit already exists" resume branch instead of landing. */
   resume?: boolean;
+  /** Refuse the completion write after landing, as a lost owner fence would. */
+  fencedCompletion?: boolean;
+  /** Restart over the durable state an earlier run left behind. */
+  store?: FakeStore;
   /** Make `git show` for the landed commit fail (metadata-read failure). */
   gitShowFails?: boolean;
   graphify?: 'success' | 'missing-graph' | 'missing-command' | 'probe-failure' | 'probe-exit' | 'update-error' | 'update-exit';
@@ -145,7 +150,7 @@ async function runIntegrate(scenario: Scenario) {
   }));
   const taskFile = path.join(baseRoot, 'backlog', 'tasks', 'task.md');
   fs.writeFileSync(taskFile, `status: ${scenario.taskStatus}\n`);
-  const store = createFakeStore(scenario.missionStatus);
+  const store = scenario.store ?? createFakeStore(scenario.missionStatus);
   const services = servicesFor(store);
   const order: string[] = [];
   const occurredAt: string[] = [];
@@ -185,6 +190,7 @@ async function runIntegrate(scenario: Scenario) {
   });
   mock.method(git, 'getCurrentBranch', () => `mission/${SLUG}`);
   mock.method(git, 'git', (args: string[]) => {
+    if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(LANDED_SHA); }
     const joined = args.join(' ');
     if (joined.includes('branch --show-current')) { return ok(scenario.graphify ? 'feature/base\n' : 'main\n'); }
     if (joined.includes('log --format=%x00%H%x00%B')) {
@@ -241,6 +247,7 @@ async function runIntegrate(scenario: Scenario) {
   services.integration.decideIntegration = async (request) => {
     order.push('completed');
     occurredAt.push(String(request.occurredAt ?? '<none>'));
+    if (scenario.fencedCompletion) { throw new Error('workflow owner fence refused the completion write'); }
     return decide(request);
   };
 
@@ -346,6 +353,19 @@ test('R4: a resumed integration is stamped with the landed commit time, not the 
   const [event] = doneEvents(result.store);
   assert.equal(event.occurredAt, new Date(LANDED_AT).toISOString());
   assert.notEqual(event.occurredAt, new Date(RETRY_AT).toISOString());
+});
+
+test('a restart completes a landed squash once after the owner fence refused completion (wr-landed-closeout-fenced)', async () => {
+  const fenced = await runIntegrate({ taskStatus: 'approved', missionStatus: 'integration', resume: true, fencedCompletion: true });
+  assert.ok(fenced.error || fenced.exitCode, 'the refused completion stops the run');
+  assert.equal(fenced.mission.status, 'integration');
+  assert.equal(doneEvents(fenced.store).length, 0);
+  assert.ok(!fenced.order.includes('stats'), 'no post-completion effect runs without the completion write');
+
+  const restarted = await runIntegrate({ taskStatus: 'approved', missionStatus: 'integration', resume: true, store: fenced.store });
+  assert.equal(restarted.mission.status, 'done');
+  assert.equal(doneEvents(restarted.store).length, 1);
+  assert.ok(!restarted.order.includes('landed'), 'the restart never commits a second squash');
 });
 
 test('R4: decision-window membership follows the landed timestamp', async () => {

@@ -13,12 +13,14 @@ import { ReviewCommandUseCase } from '../../../../src/application/review-command
 import { createReviewCommand } from '../../../../src/interfaces/cli/review.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { bindReviewPersistence } from '../../../../src/composition/review-persistence.js';
-import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { showReviewStatus } from '../../../../src/adapters/review/review-commands.js';
+import { reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 import { requestReviewIntervention } from '../../../../src/domain/review.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
+import { reviewActionStarted } from '../../../../src/application/review-action-history.js';
 import { missionId } from '../../../../src/domain/mission.js';
 
 test('review status prints orphan recovery and distinguishes uncertain, live and completed rounds (TASK-2826)', async () => {
@@ -40,6 +42,20 @@ test('review status prints orphan recovery and distinguishes uncertain, live and
     readReviewStateFn: async () => ({ round: 3, phase: 'approved' } as ReviewState),
     readReviewLiveness: async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }) });
   assert.doesNotMatch(completed.join('\n'), /orphaned|unconfirmed/);
+});
+
+test('review status reports a stop only when it survives the approval (PX-0082.09)', async () => {
+  const slug = 'task-approved-stop-status';
+  const approved = approvedReview(slug);
+  for (const [requestedAt, current] of [['2026-08-04T10:15:00Z', false], ['2026-08-04T10:45:00Z', true]] as const) {
+    const lines: string[] = [];
+    const review = { ...approved, intervention: { requestedAt, requestedBy: 'workflow' as const, reason: 'action limit 40 reached' } };
+    await showReviewStatus(slug, { log: line => lines.push(line), resolveWorktreeFn: () => '/fixture',
+      readReviewStateFn: async () => new ReviewState(slug, reviewStateDataFrom(review)),
+      readReviewLiveness: async () => ({ workflow: null,
+        liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }) });
+    assert.equal(lines.some(line => /acknowledge-and-resume.*action limit 40 reached/.test(line)), current);
+  }
 });
 
 test('review status does not treat a live REQUEST_CHANGES disposition as a human stop (TASK-2839)', async () => {
@@ -521,6 +537,51 @@ test('composition grants review acknowledgment only to a direct operator invocat
   const live = bindReviewOperatorResume(recoveryStore, true, {}, async () => ({ workflow: null,
     liveness: { workflow: false, coordinator: false, execution: false, reviewer: true } }));
   assert.equal((await live!.assess('task-2759')).outcome, 'refused', 'live owned work cannot authorize recovery');
+});
+
+test('direct review resumes verification after an action limit on an approved round (PX-0082.09)', async () => {
+  const { bindReviewOperatorResume } = await import('../../../../src/composition/review-operator-resume.js');
+  const slug = 'task-approved-verification-stop';
+  const approved = approvedReview(slug);
+  const intervention = { requestedAt: '2026-08-04T11:00:00Z', requestedBy: 'workflow' as const, reason: 'action limit 40 reached' };
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', assignee: approved.rounds[0].implementer,
+    review: { ...approved, intervention } }));
+  const state = () => new ReviewState(slug, reviewStateDataFrom(store.mission().review!));
+  const liveness = { workflow: false, coordinator: false, execution: false, reviewer: false };
+  const resume = bindReviewOperatorResume(store, true, {}, async () => ({ workflow: null, liveness }));
+  const occupied = bindReviewOperatorResume(store, true, {}, async () => ({ workflow: null,
+    liveness: { ...liveness, reviewer: true } }));
+  const fake = fakeReviewLoopPorts({ slug, missionStore: store, stateport: { read: async () => state() }, actionHistory: {
+    count: async () => 40,
+    record: async input => {
+      assert.equal(input.configuredLimit, 46);
+      return reviewActionStarted({ ...input, missionId: missionId(slug), repositoryId: store.mission().repositoryId }, 41);
+    },
+  } });
+  let tests = 0;
+  Object.assign(fake.ports, { policyActions: {
+    select: async () => ({ action: 'tests', failure: null }), rebaseInProgress: () => false,
+    runTests: async () => {
+      tests++;
+      return { kind: 'completed', verdict: 'passed', recorded: false,
+        evidence: { revision: 'head-1', gateRunId: 'resumed-tests', outcomes: [] } };
+    },
+  } });
+  const options = {
+    inferSlugFn: () => slug, readReviewStateFn: async () => state(), missionStore: store,
+    log: () => {}, error: () => {}, exit: () => {}, createEventFn: async () => ({ ok: true, path: null }),
+    reviewLoopMechanisms: () => fake.ports,
+  };
+
+  await review([slug, '--actor=operator'], options);
+  assert.equal(tests, 0);
+  assert.match(fake.errors.join('\n'), /action limit 40 reached/);
+  assert.equal((await occupied!.assess(slug)).outcome, 'refused');
+  await review([slug, '--actor=operator'], { ...options, operatorInvocation: true, operatorResume: resume });
+
+  assert.equal(tests, 1);
+  assert.equal(store.mission().review?.intervention, null);
+  assert.deepEqual(store.mission().review?.rounds, approved.rounds);
 });
 
 for (const providerEnabled of [true, false]) {

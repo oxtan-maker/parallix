@@ -42,6 +42,37 @@ const agentsModule = mockModule<typeof import('../../../../src/adapters/agents/a
 await installModuleMocks();
 const { startAgent } = agentsModule;
 
+test('launch refusal and pool exhaustion carry the signal from the last launched child (px-0068.03 F12)', async t => {
+  const worktree = registeredMkdtemp('px-launch-termination-');
+  t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  const { AgentPoolExhaustedError } = await import('../../../../src/domain/agents.js');
+  const { normalizeProcessFailure } = await import('../../../../src/domain/failure-reason.js');
+  for (const [pinnedAgent, signal] of [[true, 'SIGINT'], [false, 'SIGTERM']] as const) {
+    const facts = { status: null, signal, stdout: '', stderr: '' };
+    const result = { ...facts, failureReason: normalizeProcessFailure(facts) };
+    const blocks: string[] = [];
+    await assert.rejects(startAgent('conflict-resolution', {
+      prompt: 'resolve',
+      worktree,
+      agent: 'codex',
+      pinnedAgent,
+      isAgentBlockedFn: () => false,
+      updateAgentBlockFn: agent => { blocks.push(agent); return { reason: 'recorded' }; },
+      selectAgentFn: () => { throw new AgentPoolExhaustedError('conflict-resolution', 'No eligible family'); },
+      launchAgentFn: () => ({
+        invocation: { command: 'fake', args: [], options: { cwd: worktree, env: {} } },
+        resultPromise: Promise.resolve(result),
+      }),
+      assertAgentSupportedFn: () => {},
+      log: () => {},
+    }), {
+      ...(pinnedAgent ? { code: 'PINNED_AGENT_UNAVAILABLE' } : { kind: 'agent-pool-exhausted' }),
+      terminationSignal: signal,
+    });
+    assert.deepEqual(blocks, pinnedAgent ? ['codex'] : []);
+  }
+});
+
 test('ambiguous preferred reviewer failure falls back in-run without a global block (TASK-2837)', async () => {
   const tmpRoot = registeredMkdtemp('task-2536-ambiguous-');
   try {

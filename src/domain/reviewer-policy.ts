@@ -1,5 +1,5 @@
 import type { AgentFamily } from './agents.js';
-import { reviewFindingId, type ChangeRevision, type Review, type ReviewFinding, type ReviewRound } from './review.js';
+import { currentReviewIntervention, reviewFindingId, type ChangeRevision, type Review, type ReviewFinding, type ReviewRound } from './review.js';
 import { currentRevisionApprovals, currentRevisionReviewerResults } from './reviewer-result.js';
 
 /**
@@ -44,6 +44,13 @@ export interface ReviewerPolicy {
   readonly rerouted?: readonly ReroutedReviewer[];
   /** Why fewer than two independent reviewers are required; null in two-reviewer mode. */
   readonly fallbackReason: string | null;
+  /** Exact-revision Jev approval replacing one selected general reviewer. */
+  readonly classifierApproval?: {
+    readonly source: import('./classifier-review.js').ClassifierReviewSource;
+    readonly decidedAt: string;
+    readonly replacedReviewer: AgentFamily;
+    readonly invalidated?: 'success-criteria-changed';
+  };
 }
 
 /** Exact revision governed by the recorded reviewer requirement, with legacy fallback. */
@@ -63,6 +70,8 @@ export interface ReviewerAvailabilityProbe {
   /** The configured selector's nominee outside `excluded`; null when none. */
   nominate(excluded: ReadonlySet<string>): string | null;
   runnable(family: string): { readonly supported: boolean; readonly detail: string };
+  /** An availability recheck on entry: a family recorded unavailable counts again once it can run. */
+  readonly recheck?: boolean;
 }
 
 const MAX_INDEPENDENT_REVIEWERS = 2;
@@ -139,9 +148,35 @@ export function planReviewerPolicy(
     : independentPolicy(input.revision, selected, unavailable);
 }
 
-/** Valid approvals recorded for the exact revision by the identities the policy selected. */
+/** Exact-revision classifier contribution governed by this policy. */
+export function currentClassifierApproval(policy: ReviewerPolicy): ReviewerPolicy['classifierApproval'] | null {
+  const contribution = policy.classifierApproval;
+  return contribution && !contribution.invalidated && contribution.source.candidateRevision === policy.revision
+    ? contribution : null;
+}
+
+/** General reviewers still counted after an exact-revision classifier contribution. */
+export function generalReviewers(policy: ReviewerPolicy): readonly AgentFamily[] {
+  const replaced = currentClassifierApproval(policy)?.replacedReviewer ?? null;
+  return replaced ? policy.selected.filter(family => family !== replaced) : policy.selected;
+}
+
+/**
+ * Selected reviewer Jev may replace without discarding an exact-revision result.
+ * Any selected negative keeps the round on the general-review path.
+ */
+export function classifierReplacementReviewer(review: Review, revision: ChangeRevision): AgentFamily | null {
+  const policy = currentRound(review).reviewerPolicy;
+  if (!policy || policy.revision !== revision || policy.mode === 'same-agent') { return null; }
+  const results = selectedReviewerResults(review, revision, policy);
+  if (results.some(result => result.decision === 'changes-requested')) { return null; }
+  const settled = new Set(results.map(result => result.agentFamily));
+  return [...policy.selected].reverse().find(family => !settled.has(family)) ?? null;
+}
+
 function approvedFamilies(review: Review, revision: ChangeRevision): ReadonlySet<AgentFamily> {
-  const selected = currentRound(review).reviewerPolicy?.selected;
+  const policy = currentRound(review).reviewerPolicy;
+  const selected = policy ? generalReviewers(policy) : undefined;
   // Only the identities the policy selected can satisfy it; a family it replaced never counts.
   return new Set(currentRevisionApprovals(review, revision).map(result => result.agentFamily)
     .filter(family => !selected || selected.includes(family)));
@@ -153,6 +188,8 @@ function currentRound(review: Review): ReviewRound {
 
 /** Whether an actor is authorized to review this round. */
 export function isRoundReviewer(round: ReviewRound, reviewer: string): boolean {
+  // Replacement changes whose result counts toward approval, not which already
+  // launched selected family may publish its exact-revision verdict.
   const selected = round.reviewerPolicy?.selected;
   return selected
     ? selected.some(candidate => candidate === reviewer)
@@ -161,13 +198,18 @@ export function isRoundReviewer(round: ReviewRound, reviewer: string): boolean {
 
 /** True when a valid, non-revoked negative verdict exists for the exact revision. */
 export function hasNegativeResult(review: Review, revision: ChangeRevision): boolean {
-  return currentRevisionReviewerResults(review, revision).some(result => result.decision === 'changes-requested');
+  const policy = currentRound(review).reviewerPolicy;
+  const selected = policy ? new Set(policy.selected) : null;
+  return currentRevisionReviewerResults(review, revision)
+    .some(result => (!selected || selected.has(result.agentFamily)) && result.decision === 'changes-requested');
 }
 
 export type ReviewerPublicationResolution =
   | { readonly kind: 'pending'; readonly awaiting: number }
   | { readonly kind: 'approved'; readonly decidedAt: string }
   | { readonly kind: 'changes-requested'; readonly decidedAt: string; readonly findings: readonly ReviewFinding[] };
+
+type ReviewerRejection = Extract<ReviewerPublicationResolution, { kind: 'changes-requested' }>;
 
 /** Namespace only colliding local ids, preserving familiar ids when unambiguous. */
 function aggregateFindings(results: readonly import('./reviewer-result.js').ReviewerResult[]): readonly ReviewFinding[] {
@@ -182,6 +224,25 @@ function aggregateFindings(results: readonly import('./reviewer-result.js').Revi
     })));
 }
 
+function selectedReviewerResults(review: Review, revision: ChangeRevision, policy: ReviewerPolicy) {
+  return currentRevisionReviewerResults(review, revision).filter(result => policy.selected.includes(result.agentFamily));
+}
+
+function reviewerRejection(results: ReturnType<typeof selectedReviewerResults>): ReviewerRejection | null {
+  const negative = results.filter(result => result.decision === 'changes-requested');
+  if (!negative.length) { return null; }
+  const decidedAt = negative.map(result => result.publishedAt).sort((left, right) => left.localeCompare(right))[0];
+  return { kind: 'changes-requested', decidedAt, findings: aggregateFindings(negative) };
+}
+
+/** After the batch settles, an exact selected rejection can prevent an otherwise unnecessary stop. */
+export function settledReviewerRejection(review: Review, revision: ChangeRevision): ReviewerRejection | null {
+  const round = currentRound(review);
+  const policy = round.reviewerPolicy;
+  if (round.decision || currentReviewIntervention(review) || policy?.revision !== revision) { return null; }
+  return reviewerRejection(selectedReviewerResults(review, revision, policy));
+}
+
 /**
  * Reconcile separately attributed publications for one policy-bound revision.
  * A selected identity contributes at most its first valid result. The round is
@@ -191,19 +252,21 @@ function aggregateFindings(results: readonly import('./reviewer-result.js').Revi
 export function reconcileReviewerPublications(review: Review, revision: ChangeRevision): ReviewerPublicationResolution | null {
   const policy = currentRound(review).reviewerPolicy;
   if (!policy || policy.revision !== revision) { return null; }
-  const selected = new Set(policy.selected);
-  const results = currentRevisionReviewerResults(review, revision)
-    .filter(result => selected.has(result.agentFamily));
-  if (results.length < policy.requiredApprovals) {
-    return { kind: 'pending', awaiting: policy.requiredApprovals - results.length };
+  const contribution = currentClassifierApproval(policy);
+  const required = policy.requiredApprovals - (contribution ? 1 : 0);
+  const selectedResults = selectedReviewerResults(review, revision, policy);
+  if (selectedResults.length < required) {
+    return { kind: 'pending', awaiting: required - selectedResults.length };
   }
-  const negative = results.filter(result => result.decision === 'changes-requested');
-  if (negative.length > 0) {
-    return { kind: 'changes-requested', decidedAt: negative.map(result => result.publishedAt).sort((left, right) => left.localeCompare(right))[0], findings: aggregateFindings(negative) };
+  const rejection = reviewerRejection(selectedResults);
+  if (rejection) { return rejection; }
+  if (required === 0 && contribution) {
+    return { kind: 'approved', decidedAt: contribution.decidedAt };
   }
-  const approvals = results.filter(result => result.decision === 'approved');
-  if (approvals.length < policy.requiredApprovals) {
-    return { kind: 'pending', awaiting: policy.requiredApprovals - approvals.length };
+  const general = generalReviewers(policy);
+  const approvals = selectedResults.filter(result => result.decision === 'approved' && general.includes(result.agentFamily));
+  if (approvals.length < required) {
+    return { kind: 'pending', awaiting: required - approvals.length };
   }
   return { kind: 'approved', decidedAt: approvals.map(result => result.publishedAt).sort((left, right) => left.localeCompare(right)).at(-1)! };
 }
@@ -215,8 +278,10 @@ export function reconcileReviewerPublications(review: Review, revision: ChangeRe
  */
 export function approvalRequirementMet(review: Review, revision: ChangeRevision): boolean {
   const round = currentRound(review);
-  const required = round.reviewerPolicy?.requiredApprovals ?? 1;
-  return approvedFamilies(review, revision).size >= required && !hasNegativeResult(review, revision);
+  const policy = round.reviewerPolicy;
+  const required = policy?.requiredApprovals ?? 1;
+  const classifier = policy?.revision === revision && currentClassifierApproval(policy) ? 1 : 0;
+  return approvedFamilies(review, revision).size + classifier >= required && !hasNegativeResult(review, revision);
 }
 
 /** Selected reviewers still owing an approval on the exact revision, in launch order. */
@@ -224,8 +289,17 @@ export function outstandingReviewers(review: Review, revision: ChangeRevision): 
   const policy = currentRound(review).reviewerPolicy;
   if (!policy) { return []; }
   const approved = approvedFamilies(review, revision);
-  if (approved.size >= policy.requiredApprovals) { return []; }
-  return policy.selected.filter(family => !approved.has(family)).slice(0, policy.requiredApprovals - approved.size);
+  const classifier = policy.revision === revision && currentClassifierApproval(policy) ? 1 : 0;
+  if (approved.size + classifier >= policy.requiredApprovals) { return []; }
+  return generalReviewers(policy).filter(family => !approved.has(family))
+    .slice(0, policy.requiredApprovals - classifier - approved.size);
+}
+
+function retainClassifierApproval(next: ReviewerPolicy, prior: ReviewerPolicy): ReviewerPolicy {
+  const contribution = prior.classifierApproval;
+  return contribution?.source.candidateRevision === next.revision && prior.mode !== 'same-agent' && next.mode !== 'same-agent'
+    ? { ...next, classifierApproval: contribution }
+    : next;
 }
 
 /**
@@ -236,7 +310,9 @@ export function outstandingReviewers(review: Review, revision: ChangeRevision): 
 function reroutedPolicy(review: Review, policy: ReviewerPolicy, revision: ChangeRevision, failed: AgentFamily, unavailable: readonly UnavailableReviewer[],
   rerouted: readonly ReroutedReviewer[], target?: AgentFamily): ReviewerPolicy | null | undefined {
   const independent = target !== undefined && target !== currentRound(review).implementer;
-  if (policy.mode === 'same-agent') { return independent ? independentPolicy(revision, [target], unavailable, rerouted) : null; }
+  if (policy.mode === 'same-agent') {
+    return independent ? retainClassifierApproval(independentPolicy(revision, [target], unavailable, rerouted), policy) : null;
+  }
   if (independent && !policy.selected.includes(target)) {
     return { ...policy, selected: policy.selected.map(family => family === failed ? target : family), unavailable, rerouted };
   }
@@ -278,21 +354,24 @@ export function replaceUnavailableReviewer(
   const taken = reroutedPolicy(review, policy, revision, failed, unavailable, reroutes, rerouted);
   if (taken !== undefined) { return taken; }
   const kept = policy.selected.filter(family => family !== failed);
-  const tried = new Set<string>([round.implementer, ...policy.selected, ...policy.unavailable.map(entry => entry.family)]);
+  // Within one launch sequence a lost family stays excluded, so replacements cannot cycle.
+  const lost = policy.unavailable.filter(entry => !(probe.recheck && probe.runnable(entry.family).supported));
+  const tried = new Set<string>([round.implementer, ...policy.selected, ...lost.map(entry => entry.family)]);
   const replacement = nextRunnableReviewer(probe, tried, unavailable);
   if (replacement) {
-    return { ...policy, selected: [...kept, replacement], unavailable, rerouted: reroutes, independentAvailable: kept.length + 1 };
+    return { ...policy, selected: [...kept, replacement], unavailable: unavailable.filter(entry => entry.family !== replacement),
+      rerouted: reroutes, independentAvailable: kept.length + 1 };
   }
   if (hasNegativeResult(review, revision)) { return null; }
   // The authorized same-agent review already names the only family that can run.
   if (policy.mode === 'same-agent') { return null; }
   // Every selected independent reviewer is gone on launcher evidence: the authorized zero-independent fallback, not an escalation.
-  if (kept.length === 0) { return sameAgentPolicy(revision, round.implementer, unavailable, reroutes); }
+  if (kept.length === 0) { return retainClassifierApproval(sameAgentPolicy(revision, round.implementer, unavailable, reroutes), policy); }
   if (reroutes.length > prior.length) {
     // Capacity evidence only: the rerouted family keeps its slot and the requirement is unchanged.
     return { ...policy, unavailable, rerouted: reroutes };
   }
   // This call represents current launcher evidence. Capacity-only reroutes are
   // filtered by the serialized runner before they reach this degradation path.
-  return independentPolicy(revision, kept, unavailable, reroutes);
+  return retainClassifierApproval(independentPolicy(revision, kept, unavailable, reroutes), policy);
 }

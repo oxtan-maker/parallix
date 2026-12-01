@@ -25,13 +25,21 @@ function stateDirectory(root: string, gitRunner: RebaseGitReader = git): string 
 }
 
 export function rebaseInProgress(root: string, gitRunner: RebaseGitReader = git): boolean {
-  const gitDirectory = path.dirname(stateDirectory(root, gitRunner));
+  return hasRebaseInProgress(path.dirname(stateDirectory(root, gitRunner)));
+}
+
+function hasRebaseInProgress(gitDirectory: string): boolean {
   return ['rebase-merge', 'rebase-apply'].some(name => fs.existsSync(path.join(gitDirectory, name)));
 }
 
 export function readRebaseCompletions(root: string, gitRunner: RebaseGitReader = git): RebaseCompletion[] {
+  try { return readCompletionLog(stateDirectory(root, gitRunner)); }
+  catch { return []; }
+}
+
+function readCompletionLog(state: string): RebaseCompletion[] {
   try {
-    return fs.readFileSync(path.join(stateDirectory(root, gitRunner), 'rebase-completions.jsonl'), 'utf8')
+    return fs.readFileSync(path.join(state, 'rebase-completions.jsonl'), 'utf8')
       .split('\n').filter(Boolean).map(line => JSON.parse(line) as RebaseCompletion);
   } catch { return []; }
 }
@@ -51,10 +59,15 @@ function recordedStep(branch: string, record: RebaseCompletion): boolean {
  */
 export function completedRebaseLineage(root: string, branch: string, from: string, to: string,
   gitRunner: RebaseGitReader = git, through?: string): CompletedRebaseLineage | null {
+  return readCompletedLineage(root, branch, from, to, readRebaseCompletions(root, gitRunner), gitRunner, through);
+}
+
+function readCompletedLineage(root: string, branch: string, from: string, to: string,
+  completions: readonly RebaseCompletion[], gitRunner: RebaseGitReader, through?: string): CompletedRebaseLineage | null {
   let covered = from;
   let reachedWaypoint = through === undefined;
   const steps: { from: string; to: string }[] = [];
-  for (const record of readRebaseCompletions(root, gitRunner)) {
+  for (const record of completions) {
     if (!recordedStep(branch, record) || !verificationEquivalentRevision(root, covered, record.from, gitRunner)
       || gitRunner(['-C', root, 'rev-list', '--no-walk', `${record.from}^{commit}`, `${record.to}^{commit}`]).status !== 0) { continue; }
     // Git invokes post-rewrite only after completion. It may drop already
@@ -73,12 +86,35 @@ export function completedRebaseLineage(root: string, branch: string, from: strin
 /** Lineage on the checked-out branch, with the optional source branch pinned by the review. */
 export function completedRebaseLineageForCheckout(root: string, from: string, to: string,
   gitRunner: RebaseGitReader = git, options: { sourceBranch?: string; through?: string } = {}): CompletedRebaseLineage | null {
+  if (!revision(from) || !revision(to)) { return null; }
   try {
+    const state = stateDirectory(root, gitRunner);
+    const completions = readCompletionLog(state);
+    // Without a completed rebase there is no lineage to check against HEAD.
+    if (!completions.length) { return null; }
     const branch = gitRunner(['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD']);
     const checkedOut = branch.stdout.trim();
     if (branch.status !== 0 || !checkedOut || (options.sourceBranch !== undefined && checkedOut !== options.sourceBranch)
-      || !revision(from) || !revision(to) || rebaseInProgress(root, gitRunner)) { return null; }
-    return completedRebaseLineage(root, checkedOut, from, to, gitRunner, options.through);
+      || hasRebaseInProgress(path.dirname(state))) { return null; }
+    return readCompletedLineage(root, checkedOut, from, to, completions, gitRunner, options.through);
+  } catch { return null; }
+}
+
+/** Track a particular rewritten commit within a candidate, even if it was below the old tip. */
+export function rebasedCommitInCandidate(root: string, original: string, candidate: string, gitRunner: RebaseGitReader = git): string | null {
+  try {
+    const branch = gitText(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], gitRunner);
+    if (!revision(original) || !revision(candidate) || rebaseInProgress(root, gitRunner)) { return null; }
+    const ancestor = (from: string, to: string) => gitRunner(['-C', root, 'merge-base', '--is-ancestor', from, to]).status === 0;
+    let included = original;
+    for (const record of readRebaseCompletions(root, gitRunner)) {
+      if (!recordedStep(branch, record)) { continue; }
+      const mapped = record.mappings.find(pair => Array.isArray(pair) && pair[0] === included)?.[1];
+      if (!revision(mapped) || !ancestor(included, record.from) || !ancestor(mapped, record.to)) { continue; }
+      included = mapped;
+      if (ancestor(included, candidate)) { return included; }
+    }
+    return null;
   } catch { return null; }
 }
 

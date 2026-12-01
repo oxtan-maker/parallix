@@ -6,6 +6,7 @@ import path from 'node:path';
 import { mockModule, installModuleMocks } from '../../../../lib/module-mock.js';
 import { runPhaseGates } from '../../../../../src/adapters/config/repository-gates.js';
 import { mkdtemp as registeredMkdtemp } from '../../../../helpers/temp-dir.js';
+import { finalRevisionGitResult } from '../../../../helpers/integrate-git-doubles.js';
 import { missionExecutionContext } from '../../../../fixtures/mission-execution-context.js';
 import { pendingReview } from '../../../../fixtures/mission-builders.js';
 import { recordApprovalSuperseded } from '../../../../../src/domain/approval-coverage.js';
@@ -87,6 +88,7 @@ async function exerciseIntegrationAdmission(scenario: 'missing-tests' | 'stale-b
     if (args.includes('symbolic-ref')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
     if (args.includes('branch')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
     if (joined.includes('merge-base') && joined.includes('--is-ancestor')) return { signal: null,  status: 0, stdout: '', stderr: '' };
+    if (args.includes('--format=%H%n%T')) return finalRevisionGitResult('landed-sha');
     if (joined.includes('merge-base') || args.includes('rev-parse') || args.includes('show')) return { signal: null,  status: 0, stdout: 'landed-sha', stderr: '' };
     if (joined.includes('merge') && joined.includes('--no-commit')) return { signal: null,  status: rebased.value ? 0 : 1, stdout: '', stderr: '' };
     if (joined.includes('merge') && (joined.includes('--abort') || joined.includes('--squash'))) return { signal: null,  status: 0, stdout: '', stderr: '' };

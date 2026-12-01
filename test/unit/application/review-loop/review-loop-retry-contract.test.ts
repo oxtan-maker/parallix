@@ -4,9 +4,15 @@ import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { POLL_TIMEOUT, isPollTimeout, type ImplementerArtifactFacts, type ProviderPoll } from '../../../../src/application/ports/review-round.js';
-import { ReviewState } from '../../../../src/adapters/review/review-state.js';
+import { readReviewState, ReviewState, writeReviewState } from '../../../../src/adapters/review/review-state.js';
+import { createReviewWorkflowAdapter } from '../../../../src/adapters/review/review-workflow-adapter.js';
 import type { AgentLaunchResult } from '../../../../src/application/ports/agent-launch-result.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
+import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import { bindReviewOperatorResume } from '../../../../src/composition/review-operator-resume.js';
+import { agentFamily } from '../../../../src/domain/agents.js';
+import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, reviewFindingId, startReview } from '../../../../src/domain/review.js';
 
 // Regression provenance: TASK-1221.
 describe("stale blocked relaunch", { concurrency: false }, () => {
@@ -130,6 +136,30 @@ describe("stale blocked relaunch", { concurrency: false }, () => {
     assert.ok(launch, 'the existing fixing round still launches its implementer');
     assert.equal((launch.prompt as { reviewOutcome?: unknown }).reviewOutcome, 'REQUEST_CHANGES');
     assert.doesNotMatch(JSON.stringify(launch.prompt), /\[object Object\]/);
+  });
+
+  test('fixing resumes the durable rejection when the provider observation is malformed (PX-0078.01)', async () => {
+    const slug = 'px-9878';
+    const startedAt = '2026-11-28T10:00:00.000Z';
+    const revision = changeRevision('head-1');
+    const reviewer = agentFamily('claude');
+    const implementer = agentFamily('codex');
+    const findings = [{ id: reviewFindingId('F1'), summary: 'Durable rejection', location: null }];
+    const opened = startReview({ revision, change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' } },
+      reviewer, implementer, startedAt, ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' }));
+    const review = applyReviewerCommand(opened, { type: 'request-changes', revision, findings, comment: null, decidedAt: startedAt });
+    const fake = fakeReviewLoopPorts({
+      slug, state: new ReviewState(slug, { round: 1, phase: 'fixing', disposition: 'REQUEST_CHANGES', startedAt, reviewer, implementer }),
+      missionStore: inMemoryTransitionStore(fixtureMission(slug, { status: 'active', assignee: implementer, review })),
+      provider: { latestReview: async () => { throw new Error('Provider change request has no finding or explanation'); } },
+      artifacts: { consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'BLOCKED' }) },
+    });
+
+    await runReviewLoop({ slug, isContinue: true, operatorInvocation: true, skipReviewPreparation: true }, fake.ports);
+
+    const launch = fake.launches.find(candidate => candidate.role === 'implementer');
+    assert.ok(launch, fake.errors.join('\n'));
+    assert.ok(fake.logs.some(message => message.includes('Finding F1: Durable rejection')));
   });
 
   test('Skip-check non-BLOCKED/PARKED disposition still skips (existing behaviour preserved)', async () => {
@@ -319,14 +349,62 @@ describe("human correction on an approved round", { concurrency: false }, () => 
     assert.deepEqual(fake.stops, ['APPROVED_ROUND_HUMAN_CORRECTION']);
   });
 
-  test('a second continuation re-observes the retained correction without double consuming it (TASK-2679)', async () => {
-    const fake = approvedRound('task-2679-retry', 'approved', correction);
-    await runReviewLoop({ slug: 'task-2679-retry', isContinue: true, actionLimit: 40 }, fake.ports);
-    await runReviewLoop({ slug: 'task-2679-retry', isContinue: true, actionLimit: 40 }, fake.ports);
+  test('an approved-round correction stays pending until admitted operator recovery (TASK-2679)', async () => {
+    const slug = 'task-2679-retry';
+    const revision = changeRevision('fixture-revision');
+    const approved = applyReviewerCommand(pendingReview(slug), {
+      type: 'approve', revision, decidedAt: '2026-08-04T10:30:00Z', comment: null, source: { kind: 'local' },
+    });
+    const store = inMemoryTransitionStore(fixtureMission(slug, {
+      status: 'review', review: approved, assignee: approved.rounds[0].implementer,
+    }));
+    const observed: string[] = [], acknowledged: string[] = [];
+    const revocations: string[] = [];
+    const fake = fakeReviewLoopPorts({ slug, missionStore: store, preReview: { head: () => revision },
+      humanFeedback: {
+        reconcile: async () => { observed.push(correction.source); return correction; },
+        acknowledge: async (_state, feedback) => { acknowledged.push(feedback.source); },
+      },
+    });
+    const worktree = fake.ports.worktree;
+    fake.ports.state.read = () => readReviewState(slug, worktree, store);
+    fake.ports.state.persist = async state => {
+      assert.equal((await writeReviewState(slug, state, worktree, { missionStore: store })).outcome, 'committed');
+    };
+    const request = { slug, isContinue: true, actionLimit: 40 };
+    await runReviewLoop(request, fake.ports);
+    const stopped = await store.load();
+    assert.equal(stopped.mission.review?.intervention?.reason, 'APPROVED_ROUND_HUMAN_CORRECTION');
+    assert.deepEqual(observed, [correction.source]);
 
-    assert.equal(fake.stops.length, 2, 'each continuation stops on the same retained correction');
+    await runReviewLoop({ ...request, reset: true }, fake.ports);
+    assert.match(fake.errors.join('\n'), /Review entry blocked for task-2679-retry: APPROVED_ROUND_HUMAN_CORRECTION.*px review task-2679-retry/);
+    assert.deepEqual(await store.load(), stopped);
+    assert.deepEqual(observed, [correction.source], 'an automatic continuation does not re-observe the correction');
+
+    const options = {
+      missionStore: store, operatorInvocation: true,
+      operatorResume: bindReviewOperatorResume(store, true, {}, async () => ({
+        workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+      })),
+      log: () => {}, exit: (code: number) => assert.fail(`operator entry exited ${code}`),
+      createEventFn: async () => ({ ok: true, path: null }),
+      reviewLoopMechanisms: () => ({ ...fake.ports, approvalRevocation: {
+        revoke: async ({ round, reason }: { round: number; reason: string }) => {
+          assert.equal(round, 1);
+          assert.equal(store.mission().review?.intervention, null);
+          revocations.push(reason);
+          return { ok: false as const, diagnostic: 'fixture revocation refused' };
+        },
+      } }),
+    };
+    await createReviewWorkflowAdapter(options).enter({ kind: 'mutation', slug, args: [slug, '--actor', 'operator'],
+      options, executionContext: missionExecutionContext({ missionId: slug, missionWorktree: worktree }) });
+    assert.deepEqual(observed, [correction.source, correction.source]);
+    assert.deepEqual(revocations, [`Human change request ${correction.source}: ${correction.reason}`]);
+    assert.deepEqual(acknowledged, []);
+    assert.deepEqual(store.mission().review?.rounds[0].decision, approved.rounds[0].decision);
     assert.equal(implementerLaunches(fake).length, 0);
-    assert.deepEqual(fake.current()?.metadata.humanFeedbackSources ?? [], []);
   });
 
   test('a human correction revokes the approval on their authority and continues into fixing (TASK-2679)', async () => {
@@ -338,7 +416,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
         fake.current()!.phase = 'fixing';
         return { ok: true as const };
       },
-    } satisfies import("../../../../src/application/ports/review-round.js").ApprovalRevocationPort;
+    } satisfies import("../../../../src/application/ports/approval-revocation.js").ApprovalRevocationPort;
     await runReviewLoop({ slug: 'task-2679-revoke', isContinue: true, actionLimit: 40 }, { ...fake.ports, approvalRevocation });
 
     assert.equal(requests.length, 1);
@@ -350,7 +428,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
 
   test('a failed revocation stops with guidance and the diagnostic, keeping the correction (TASK-2679)', async () => {
     const fake = approvedRound('task-2679-revoke-fail', 'approved', correction);
-    const approvalRevocation = { revoke: async () => ({ ok: false as const, diagnostic: 'version conflict' }) } satisfies import("../../../../src/application/ports/review-round.js").ApprovalRevocationPort;
+    const approvalRevocation = { revoke: async () => ({ ok: false as const, diagnostic: 'version conflict' }) } satisfies import("../../../../src/application/ports/approval-revocation.js").ApprovalRevocationPort;
     await runReviewLoop({ slug: 'task-2679-revoke-fail', isContinue: true, actionLimit: 40 }, { ...fake.ports, approvalRevocation });
 
     assert.equal(implementerLaunches(fake).length, 0);
@@ -363,7 +441,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
   test('a revocation that leaves the round approved restarts only once, then escalates (TASK-2679)', async () => {
     const fake = approvedRound('task-2679-revoke-loop', 'approved', correction);
     let calls = 0;
-    const approvalRevocation = { revoke: async () => { calls++; return { ok: true as const }; } } satisfies import("../../../../src/application/ports/review-round.js").ApprovalRevocationPort;
+    const approvalRevocation = { revoke: async () => { calls++; return { ok: true as const }; } } satisfies import("../../../../src/application/ports/approval-revocation.js").ApprovalRevocationPort;
     await runReviewLoop({ slug: 'task-2679-revoke-loop', isContinue: true, actionLimit: 40 }, { ...fake.ports, approvalRevocation });
 
     assert.equal(calls, 2);

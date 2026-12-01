@@ -29,7 +29,7 @@ import { buildCurrentRebasePrompt } from './rebase-prompt.js';
 export { buildRebasePrompt } from './rebase-prompt.js';
 import { parseConflictFilesFromGitStatus } from './rebase-conflict-files.js';
 export { parseConflictFilesFromGitStatus } from './rebase-conflict-files.js';
-import { combineOutput, continueSucceeded, hasConflictMarkers, resolveRebaseLocation, type RebaseContext } from './rebase-context.js';
+import { combineOutput, continueSucceeded, hasConflictMarkers, isCancellationSignal, markRebaseInterrupted, observeResolverLaunch, resolveRebaseLocation, runRebaseGit, type RebaseContext } from './rebase-context.js';
 import { recoverAgentRebaseCompletion } from './rebase-agent-completion.js';
 import { completedRebaseOutcome, currentRevision, observeRebase } from './rebase-observation.js';
 
@@ -264,7 +264,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
     }
   }
   try {
-    return await port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: implementer, pinnedAgent: true });
+    return await observeResolverLaunch(ctx, () => port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: implementer, pinnedAgent: true }));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const capacityFailure = conflictResolverCapacityFailure(err, implementer);
@@ -285,7 +285,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
         port.exit(1);
         return null;
       }
-      try { return await port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: replacement }); }
+      try { return await observeResolverLaunch(ctx, () => port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: replacement })); }
       catch (error) {
         fmt.log.fail(`Implementer ${fmt.agent(replacement)} cannot run conflict resolution: ${String(error)}`);
         port.exit(1);
@@ -302,7 +302,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
 
 /** Hand the shared-file conflicts to the mission implementer. */
 async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: MissionConflictClassification): Promise<void> {
-  const { port, slug, executionRoot, recordedImplementer } = ctx;
+  const { port, slug, recordedImplementer } = ctx;
   fmt.log.info(`${conflictResult.sharedFiles.length} shared file(s) require agent-assisted resolution:`);
   conflictResult.sharedFiles.forEach((f: string) => fmt.log.info(`  - ${fmt.path(f)}`));
 
@@ -333,10 +333,10 @@ async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: Missio
   const launch = await launchConflictResolver(ctx, recordedImplementer, prompt);
   if (!launch) { return; }
   const { agent, result: agentResult } = launch;
-
-  const completion = await recoverAgentRebaseCompletion(port, slug, executionRoot, ctx.branch, agent, prompt);
+  const completion = await recoverAgentRebaseCompletion(ctx, agent, prompt);
   if (!completion) { return; }
   if (agentResult.status !== 0) {
+    if (isCancellationSignal(agentResult.signal)) { markRebaseInterrupted(ctx); }
     fmt.log.fail(`Agent (${fmt.agent(agent)}) exited with status ${agentResult.status}.`);
     fmt.log.info(`You may need to abort the rebase: ${fmt.command('git rebase --abort')}`);
     port.exit(agentResult.status || 1);
@@ -370,18 +370,26 @@ function validateRebaseEntry(port: RebaseWorkflowPort, existingRebase: ReturnTyp
 }
 
 function initialRebaseResult(ctx: RebaseContext, existingRebase: ReturnType<RebaseWorkflowPort['detectRebaseState']>, resumeRecorded: boolean, opts?: { resumeInPlace?: boolean }): GitCommandResult {
-  const { gitFn, executionRoot, branch } = ctx;
+  const { executionRoot, branch } = ctx;
   if (resumeRecorded) {
     fmt.log.info(`Continuing recorded rebase for ${fmt.branch(branch)} from authoritative Git metadata...`);
-    return gitFn(['-C', executionRoot, '-c', 'core.editor=true', 'rebase', '--continue']);
+    return runRebaseGit(ctx, ['-C', executionRoot, '-c', 'core.editor=true', 'rebase', '--continue']);
   }
   return startRebaseRound(ctx, Boolean(opts?.resumeInPlace), existingRebase);
+}
+
+type RebaseRunOptions = { resumeInPlace?: boolean; context?: RebaseContext; onStart?: (_ctx: RebaseContext) => void };
+
+/** Retain the start of a new attempt, then hand its context to the entry that settles it. */
+async function recordRebaseStart(ctx: RebaseContext, opts?: RebaseRunOptions): Promise<void> {
+  await observeRebase(ctx, 'running', ctx.movedFrom);
+  opts?.onStart?.(ctx);
 }
 
 export async function runRebaseWorkflow(
   args: string[],
   port: RebaseWorkflowPort,
-  opts?: { resumeInPlace?: boolean; context?: RebaseContext },
+  opts?: RebaseRunOptions,
 ): Promise<void> {
   const gitFn: GitRunner = port.git;
   const flags = args.filter(a => a.startsWith('--'));
@@ -409,7 +417,7 @@ export async function runRebaseWorkflow(
   if (resumeRecorded === null) { return; }
 
   const ctx = opts?.context ?? await prepareRebaseContext(args, port, slug, branch, executionRoot, baseBranch, missionDir, flags, gitFn);
-  if (!opts?.context) { await observeRebase(ctx, 'running', ctx.movedFrom); }
+  if (!opts?.context) { await recordRebaseStart(ctx, opts); }
 
   let rebaseResult = initialRebaseResult(ctx, existingRebase, resumeRecorded, opts);
 

@@ -10,6 +10,7 @@ import type { ProcessTreeCpuObservation } from '../../application/run-history-ty
 import { createOutputWatchdog, type NoOutputWatchdog } from './output-watchdog.js';
 import { wrapWithBubblewrap } from './bubblewrap.js';
 import { settleOnExit } from '../config/child-exit.js';
+import { isSea } from 'node:sea';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
 
 export const DEFAULT_MAX_TAIL_BYTES = 64 * 1024;
@@ -107,6 +108,67 @@ export function processTreeMeasurement(launch: { command: string; args: string[]
     },
   };
 }
+
+/** Carry a child's actual cancellation signal across wrappers with numeric-only exit status. */
+function observeWrappedTermination(launch: { command: string; args: string[] }, temporaryRoot = os.tmpdir()) {
+  let directory: string;
+  try { directory = fs.mkdtempSync(path.join(temporaryRoot, 'px-process-exit-')); }
+  catch { return null; }
+  const report = path.join(directory, 'signal');
+  const workerArgs = isSea() ? ['--process-exit-observer'] : ['--input-type=module', '-e', OBSERVER_PROGRAM, '--'];
+  return {
+    launch: { command: process.execPath, args: [...workerArgs, report, launch.command, ...launch.args] },
+    finish(status: number | null = null): NodeJS.Signals | null {
+      try {
+        const signal = fs.readFileSync(report, 'utf8');
+        return (signal === 'SIGINT' || signal === 'SIGTERM') && status === 128 + os.constants.signals[signal] ? signal : null;
+      } catch { return null; }
+      finally { try { fs.rmSync(directory, { recursive: true, force: true }); } catch {} }
+    },
+  };
+}
+
+/** Observe the child directly while leaving its streams and wrapper exit status intact. */
+export function runProcessExitObserver(report: string, command: string, args: string[]): Promise<number> {
+  return waitForObservedExit(report, command, args, childProcess.spawn, fs, os.constants.signals);
+}
+
+// Keep this function self-contained. The normal Node launcher runs it directly
+// without loading the CLI or inheriting a source loader from the parent.
+function waitForObservedExit(report: string, command: string, args: string[], spawnChild: typeof childProcess.spawn,
+  files: Pick<typeof fs, 'writeFileSync' | 'renameSync'>, signals: typeof os.constants.signals): Promise<number> {
+  return new Promise(resolve => {
+    const child = spawnChild(command, args, { stdio: 'inherit' });
+    const handlers = {
+      SIGINT() { child.kill('SIGINT'); },
+      SIGTERM() { child.kill('SIGTERM'); },
+    };
+    process.on('SIGINT', handlers.SIGINT);
+    process.on('SIGTERM', handlers.SIGTERM);
+    child.once('close', (status, signal) => {
+      process.off('SIGINT', handlers.SIGINT);
+      process.off('SIGTERM', handlers.SIGTERM);
+      try {
+        const pending = `${report}.tmp`;
+        files.writeFileSync(pending, signal ?? '', { flag: 'wx' });
+        files.renameSync(pending, report);
+      } catch { /* The wrapper may have already stopped. */ }
+      resolve(status ?? (signal ? 128 + signals[signal] : 1));
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      console.error(error.message);
+      resolve(error.code === 'ENOENT' ? 127 : 126);
+    });
+  });
+}
+
+const OBSERVER_PROGRAM = `
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { constants } from 'node:os';
+const [, report, command, ...args] = process.argv;
+process.exitCode = await (${waitForObservedExit.toString()})(report, command, args, spawn, fs, constants.signals);
+`;
 
 /** Readable presentation a host should give the launch's stdout inside its visible terminal. */
 export type HostPresentation = 'claude-stream';
@@ -277,13 +339,21 @@ function childEnvironment(spawnOptions: SpawnOptions, resolvedCwd: string,
 
 function measuredLaunch(command: string, args: string[], resolvedCwd: string,
   configuration: ParallixConfiguration, stdinPath: string | undefined,
-  resourceBoundary: SpawnTeeOptions['resourceBoundary']) {
-  const confined = wrapWithBubblewrap(command, args, resolvedCwd, configuration);
-  const withInput = routeStdin(confined, stdinPath);
+  resourceBoundary: SpawnTeeOptions['resourceBoundary'], terminalHost: TerminalHost | undefined, presentation: HostPresentation | undefined) {
+  const evidence: { termination?: ReturnType<typeof observeWrappedTermination> } = {};
+  const confined = wrapWithBubblewrap(command, args, resolvedCwd, configuration, launch => {
+    // The sandbox's wait also flattens signals. Observe its child from inside
+    // the configured confinement, using the existing writable /tmp bind.
+    evidence.termination = observeWrappedTermination(launch, '/tmp');
+    return evidence.termination?.launch ?? launch;
+  });
+  const wrapped = resourceBoundary || (terminalHost && presentation);
+  const outer = wrapped && !evidence.termination ? observeWrappedTermination(confined) : null;
+  const observed = routeStdin(outer?.launch ?? confined, stdinPath);
   let cpu: ReturnType<typeof processTreeMeasurement> = null;
-  try { cpu = processTreeMeasurement(withInput, resourceBoundary); }
+  try { cpu = processTreeMeasurement(observed, resourceBoundary); }
   catch { cpu = null; }
-  return { cpu, launch: cpu?.launch ?? withInput };
+  return { cpu, termination: evidence.termination ?? outer, launch: cpu?.launch ?? observed };
 }
 
 function hostedLaunch(terminalHost: TerminalHost | undefined, launch: { command: string; args: string[] },
@@ -322,7 +392,8 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
     const env = childEnvironment(spawnOptions as SpawnOptions, resolvedCwd, resourceBoundary);
     // Guard construction errors deliberately reject this launch. An available
     // but broken Bubblewrap guard must never retry the child unsandboxed.
-    const measured = measuredLaunch(command, args, resolvedCwd, configuration, stdinPath, resourceBoundary);
+    const measured = measuredLaunch(command, args, resolvedCwd, configuration, stdinPath, resourceBoundary,
+      terminalHost, hostPresentation);
     const cpu = measured.cpu;
     const inputBytes = input === undefined ? null : Buffer.from(input);
     let hosted: ReturnType<TerminalHost['host']> | null = null;
@@ -330,6 +401,7 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
       hosted = hostedLaunch(terminalHost, measured.launch, inputBytes, resolvedCwd, env, hostPresentation);
     } catch (err) {
       cpu?.finish();
+      measured.termination?.finish();
       const now = new Date().toISOString();
       resolve({ status: null, signal: null, stdout: '', stderr: '', error: err, startedAt: now, endedAt: now });
       return;
@@ -343,6 +415,7 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
       child = spawnCapturedChild(launch, spawnOptions as SpawnOptions, env, detached, onSpawn, unrefChild, hosted ? null : inputBytes, stdinPolicy);
     } catch (err) {
       cpu?.finish();
+      measured.termination?.finish();
       hosted?.cleanup();
       resolve({
         status: null, signal: null, stdout: '', stderr: '', error: err,
@@ -363,7 +436,11 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
       const processTreeCpu = cpu?.finish() ?? null;
       if (processTreeCpu) { try { onProcessTreeCpu?.(processTreeCpu); } catch {} }
       const completed = { ...payload, ...(resourceBoundary ? { processTreeCpu } : {}) };
-      resolve({ ...completed, failureReason: normalizeProviderFailure(completed as SpawnTeeResult) } as SpawnTeeResult);
+      const observedSignal = measured.termination?.finish(payload.error ? null : payload.status);
+      // Keep wrapper-specific launch classification and expose observed child
+      // cancellation separately. The watchdog still owns a liveness timeout.
+      const restored = !payload.signal && !payload.error ? observedSignal : null;
+      resolve({ ...completed, ...(restored ? { signal: restored } : {}), failureReason: normalizeProviderFailure(completed as SpawnTeeResult) } as SpawnTeeResult);
     };
 
     child.stdout?.on('data', (chunk: Buffer) => forwardOutput(chunk, 'stdout', stdoutTail, stdoutSink, supervisor, capture));

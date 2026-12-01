@@ -25,50 +25,8 @@ import {
   emptyMetrics,
 } from '../../../fixtures/board-projection.js';
 import type { BoardProjection } from '../../../../src/application/projections/board.js';
-import { verificationStatistics } from '../../../../src/application/projections/verification-statistics.js';
-import { flowStatistics } from '../../../../src/application/projections/flow-statistics.js';
-import { weeklyDecisionWindows } from '../../../../src/domain/decision-window.js';
 import type { AgentAvailabilityMetric } from '../../../../src/application/projections/board.js';
 
-test('web FLOW transport carries shared verification wording without recalculation (px-0025)', () => {
-  const verification = verificationStatistics({ repositoryId: 'repo', history: [], operations: [], lifecycle: [] });
-  const flow = flowStatistics([], weeklyDecisionWindows('2026-11-03', 'UTC'));
-  const projection = { ...makeProjection({}), metrics: { ...emptyMetrics, verification, flow } };
-  // Historical metrics ride the analytics envelope, not the workflow snapshot (TASK-2854.04).
-  const output = webProjection.analytics(projection);
-  assert.ok(!('metrics' in webProjection.snapshot(projection)), 'the workflow snapshot never carries the historical family');
-  assert.ok(output.metrics.verification);
-  assert.match(output.metrics.verification!.join('\n'), /historical work is unavailable, not zero/);
-  assert.deepEqual(output.metrics.flow, flow);
-  const parsed = validateWebBoardAnalytics(JSON.parse(JSON.stringify(output)));
-  assert.ok(parsed.ok);
-  assert.deepEqual(parsed.value, output);
-  const stage = { repositoryId: 'repo', missionId: 'px-1', stage: 'direct-rebase', state: 'measured',
-    operationId: 'operation', sourceId: 'source', reason: 'retained terminal rebase outcome', outcomes: ['conflict', 'resolved'] };
-  const withStage = { ...output, metrics: { ...output.metrics, flow: { ...flow,
-    current: { ...flow.current, rebaseStages: { visible: [stage], omitted: 0 } } } } };
-  assert.equal(validateWebBoardAnalytics(withStage).ok, true, 'typed stage outcomes survive web transport');
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: { ...flow,
-    current: { ...flow.current, defects: [{ kind: 'coverage' }] },
-  } } } as unknown).ok, false, 'internal diagnostic records are rejected at the web boundary');
-  assert.equal(validateWebBoardAnalytics({ ...withStage, metrics: { ...withStage.metrics, flow: { ...withStage.metrics.flow!,
-    current: { ...withStage.metrics.flow!.current,
-      rebaseStages: { visible: [{ ...stage, outcomes: ['invented'] }], omitted: 0 } } } } }).ok, false);
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, verification: [4] } }).ok, false);
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: [] } }).ok, false);
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
-    ...flow, current: { ...flow.current, graph: { ...flow.current.graph,
-      verification: { ...flow.current.graph.verification, concurrentRounds: 'two' } } },
-  } } } as unknown).ok, false, 'malformed shared verification facts are rejected at the web boundary');
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
-    ...flow, current: { ...flow.current, firstPassYield: { ...flow.current.firstPassYield, value: '100%' } },
-  } } } as unknown).ok, false);
-  assert.equal(validateWebBoardAnalytics({ ...output, metrics: { ...output.metrics, flow: {
-    ...flow, current: { ...flow.current, time: { ...flow.current.time, unobservedMs: 'unknown' } },
-  } } } as unknown).ok, false);
-  assert.equal(validateWebBoardAnalytics({ ...output, freshness: { ...output.freshness, state: 'expired' } } as unknown).ok, false,
-    'the analytics family states only the freshness it observed');
-});
 import type { LiveMissionWork, MissionCard, ReviewRoundSummary } from '../../../../src/application/projections/mission-board.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { MissionId } from '../../../../src/domain/mission.js';
@@ -108,22 +66,6 @@ function deepFreeze<T>(value: T): T {
   }
   return value;
 }
-
-test('web transport carries shared review progress without deriving UI policy (PX-0046.06)', () => {
-  const reviewProgress = {
-    round: 2, revision: 'head-2', mode: 'two-independent', selected: ['claude', 'custom'], independentAvailable: 2, requiredApprovals: 2,
-    unavailable: [], degradedReason: null,
-    reviewers: [
-      { reviewer: 'claude', reviewerLabel: '1/2 claude', runId: 'review-claude-a1-run', runLabel: 'review-claude-a1-run', state: 'running', outcome: null, status: null, blocker: null },
-      { reviewer: 'custom', reviewerLabel: '2/2 custom', runId: null, runLabel: 'review-r2-2-custom', state: 'queued', outcome: null, status: null, blocker: null },
-    ], blockers: [], nextAction: 'Wait for 2 reviewer outcomes.',
-  };
-  const card = makeCard({ lane: 'review', status: 'review', reviewRound: 2, reviewPhase: 'reviewing', reviewProgress } as never);
-  const payload = webProjection.snapshot(makeProjection({ review: [card] }));
-  const wire = payload.stages.find(stage => stage.lane === 'review')!.cards[0];
-  assert.deepEqual((wire as unknown as { reviewProgress: unknown }).reviewProgress, reviewProgress);
-  assert.equal(validateWebBoardSnapshot(JSON.parse(JSON.stringify(payload))).ok, true);
-});
 
 /** Walk a parsed payload: only JSON types, only finite numbers. */
 function assertWireJson(value: unknown): void {

@@ -153,7 +153,7 @@ export async function refreshReviewerAvailability(state: Pick<ReviewStatePort, '
   for (const family of progress.outstanding) {
     const availability = probe.runnable(family);
     if (availability.supported) { continue; }
-    const policy = await state.replaceReviewer(observed, revision, family, availability.detail, probe);
+    const policy = await state.replaceReviewer(observed, revision, family, availability.detail, { ...probe, recheck: true });
     if (policy) { changed?.(policy); }
   }
   progress = await state.reviewerProgress(observed, revision);

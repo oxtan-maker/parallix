@@ -351,7 +351,37 @@ function copyRunnerConfiguration(source: string, target: string, ancestors = new
   }
 }
 
-function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', model = null, piProvider = null, runnerCommandPath = '' }: { slug: string; title: string; agent?: string; runner?: string; model?: string | null; piProvider?: string | null; runnerCommandPath?: string }) {
+interface SmokePiModel {
+  id: string;
+  api?: string;
+  baseUrl?: string;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+interface SmokePiProvider {
+  baseUrl: string;
+  api?: string;
+  models?: SmokePiModel[];
+}
+
+function pinSmokePiModel(provider: SmokePiProvider, model: string, contextWindow?: number): void {
+  const models = provider.models ?? [];
+  const matching = models.find(entry => entry.id === model);
+  const limits = matching ?? models[0];
+  const pinned: SmokePiModel = { ...matching, id: model, baseUrl: provider.baseUrl };
+  const configuredContext = limits?.contextWindow ?? contextWindow;
+  if (configuredContext) {
+    pinned.contextWindow = Math.min(configuredContext, contextWindow ?? configuredContext);
+    pinned.maxTokens = Math.min(limits?.maxTokens ?? 16384, pinned.contextWindow);
+  } else if (limits?.maxTokens) {
+    pinned.maxTokens = limits.maxTokens;
+  }
+  provider.api ??= limits?.api ?? 'openai-completions';
+  provider.models = [pinned];
+}
+
+function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', model = null, piProvider = null, piContextWindow, runnerCommandPath = '' }: { slug: string; title: string; agent?: string; runner?: string; model?: string | null; piProvider?: string | null; piContextWindow?: number; runnerCommandPath?: string }) {
   const toolWaitSeconds = Number(process.env.PARALLIX_REAL_AGENT_TOOL_WAIT_SECONDS || 0);
   assert.ok(Number.isInteger(toolWaitSeconds) && toolWaitSeconds >= 0 && toolWaitSeconds <= 60,
     'Manual smoke tool wait must be an integer from 0 to 60 seconds');
@@ -377,6 +407,9 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     const piModelsPath = path.join(piAgentHome, 'models.json');
     if (fs.existsSync(piModelsPath)) {
       const piModels = parsePiJson(fs.readFileSync(piModelsPath, 'utf8'));
+      if (piProvider && model) {
+        pinSmokePiModel(piModels.providers[piProvider], model, piContextWindow);
+      }
       for (const provider of Object.values(piModels.providers || {})) {
         if (provider && typeof provider === 'object' && 'apiKey' in provider && typeof provider.apiKey === 'string' && /^(?:dummy|placeholder)/i.test(provider.apiKey)) {
           provider.apiKey = LOCAL_PI_E2E_API_KEY;
@@ -507,12 +540,14 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
   // branch's commands, so the gate would test the wrong code.
   fs.symlinkSync(CLI_ENTRY, path.join(binDir, 'px'));
 
+  // Pi treats the first slash in an explicit model as a provider separator.
+  const launchModel = piProvider && model ? `${piProvider}/${model}` : model;
   fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({
     product: { name: 'real-agent-smoke', targetUser: 'tests' },
     verificationPolicy: { artifact: 'config/verification-policy/time-policy.json' },
     adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-      agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom, models: model ? { [agent]: model } : {}, runners: agent === 'custom' ? { custom: runner } : {} },
+      agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom, models: launchModel ? { [agent]: launchModel } : {}, runners: agent === 'custom' ? { custom: runner } : {} },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       verification: { command: './scripts/verify-local.sh {{area}}', defaultArea: 'all' },
       gates: { preIntegration: [{ key: 'smoke-verification', command: SMOKE_GATE_COMMAND, order: 1 }] },
@@ -778,7 +813,7 @@ function snapshotDefaultParallixState(homes: readonly string[] = DEFAULT_PARALLI
 }
 
 async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
-  const { agent, runner, model, piProvider } = selection;
+  const { agent, runner, model, piProvider, piContextWindow } = selection;
   const preflightError = preflightCheck(agent, runner);
   if (preflightError) {
     return assert.fail(
@@ -794,7 +829,7 @@ async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
     `[${tempPreflight.bucket}] ${tempPreflight.detail}`
   );
   const defaultStateSnapshots = snapshotDefaultParallixState();
-  const repo = setupRepository({ slug, title: 'Real Agent Launcher Smoke', agent, runner, model, piProvider: piProvider ?? null });
+  const repo = setupRepository({ slug, title: 'Real Agent Launcher Smoke', agent, runner, model, piProvider, piContextWindow });
   const worktree = path.resolve(repo.repoRoot, '..', `${path.basename(repo.repoRoot)}-${slug}`);
   // Parallix-owned state isolation goes through configuration, not a hard
   // filesystem sandbox: PARALLIX_HOME is the highest-precedence resolver input

@@ -1,4 +1,5 @@
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 import { fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
@@ -478,6 +479,7 @@ describe("integrate mode dispatch", () => {
       const joined = args.join(' ');
       if (joined.includes('branch --show-current')) { return ok('main\n'); }
       if (joined.includes('log --format=%x00%H%x00%B')) { return ok('\0other0\0unrelated subject\n'); }
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(LANDED_SHA); }
       if (args.includes('show')) { return ok(`${LANDED_SHA}\n`); }
       if (joined.includes('merge') && joined.includes('--no-commit')) { return ok(''); }
       if (joined.includes('merge') && joined.includes('--abort')) { return ok(''); }

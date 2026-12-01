@@ -2,6 +2,7 @@ import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { integrationServices } from '../../helpers/stub-integration-services.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { integrationBounceSeams } from '../../helpers/integration-bounce-seams.js';
+import { finalRevisionGitResult } from '../../helpers/integrate-git-doubles.js';
 import { stubIntegrateWorkflowPorts } from '../../helpers/stub-integrate-workflow-ports.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { missionVersion as fixtureVersion } from '../../../src/application/domain-ports.js';
@@ -337,6 +338,7 @@ const executionContext = mockModule<typeof import('../../../src/adapters/git/mis
     mock.method(git, 'getCurrentBranch', () => `mission/${SLUG}`);
     let commitAttempt = 0;
     mock.method(git, 'git', (args: string[]) => {
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(LANDED_SHA); }
       const joined = args.join(' ');
       if (joined.includes('branch --show-current')) { return ok('main\n'); }
       if (joined.includes('log --format=%x00%H%x00%B')) { return ok('\0other0\0unrelated subject\n'); }

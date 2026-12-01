@@ -25,19 +25,9 @@ import { ReviewPreparationCommandUseCase } from '../../../src/application/review
 import { ReviewState } from '../../../src/adapters/review/review-state.js';
 import { rebound } from '../../../src/application/rebound-kernel.js';
 import { submitForReview } from '../../../src/adapters/review/review-commands.js';
-import { listRecoveryEvidence } from '../../../src/application/recovery-evidence.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import vm from 'node:vm';
-
-test('review repair fixtures isolate retained evidence across occurrences (TASK-2770)', async () => {
-  const first = fakeReviewLoopPorts({ slug: 'task-1385' });
-  await repairPreReviewFailure(fakeLoopContext(first, { slug: 'task-1385' }),
-    gateFailureReason({ ok: false, area: 'docs', command: 'exit 1', exitCode: 1, stdout: 'first fixture', stderr: '' }), 2);
-  assert.ok(listRecoveryEvidence({ cwd: first.ports.worktree, missionId: 'task-1385' }).length > 0);
-  const second = fakeReviewLoopPorts({ slug: 'task-1385' });
-  assert.notEqual(second.ports.worktree, first.ports.worktree);
-  assert.deepEqual(listRecoveryEvidence({ cwd: second.ports.worktree, missionId: 'task-1385' }), []);
-});
+import './review-gate-retained-repair.cases.js';
 
 // Regression provenance: TASK-1268.
 describe("pre review gate per round", { concurrency: false }, () => {
@@ -700,7 +690,11 @@ describe('retained verification repair continuation', { concurrency: false }, ()
         stdout: 'original stdout', stderr: 'original stderr' }),
       verify: async (actual, cwd) => { checks.push([actual, cwd]); return { ok: passing, command: actual, diagnostic: 'original check still fails' }; },
       checkpoints: { open: async request => { opens.push(request); return { name: 'CP-2', version: 8 }; },
-        readBlocker: async () => undefined, verify: async (...args) => { verified.push(args); } },
+        readBlocker: async () => undefined, verify: async (...args) => {
+          verified.push(args);
+          // Review entry reloads the Mission to confirm the checkpoint write.
+          repair.verified = true;
+        } },
     };
     const ports = { ...fake.ports, retainedRepair };
     const run = (options: Partial<ReviewLoopRequest> = {}) => runReviewLoop({ slug: 'task-2757', isContinue: true, implementer: 'codex', ...options }, ports);
@@ -717,10 +711,6 @@ describe('retained verification repair continuation', { concurrency: false }, ()
       await f.fake.ports.state.persist(new ReviewState('task-2757', { implementer: 'codex', reviewer: 'claude', round: 2 }));
       return { ok: true };
     } };
-    f.fake.ports.retainedRepair.checkpoints.verify = async (...args) => {
-      f.verified.push(args);
-      f.repair.verified = true;
-    };
     f.fake.ports.artifacts.consumeReviewer = async () => ({ consumed: true, ok: true, reviewState: 'APPROVED' });
     await f.run();
     assert.deepEqual(f.checks, [[f.command, f.fake.ports.worktree]]);
@@ -919,6 +909,19 @@ describe('retained verification repair continuation', { concurrency: false }, ()
     assert.deepEqual(f.verified, []);
     assert.equal(f.fake.launches[0].role, 'implementer');
     assert.deepEqual(f.fake.exits, [1]);
+  });
+
+  test('a green exact check without a persisted repair stops review entry (PX-0082.09)', async () => {
+    const f = fixture({ passing: true, recorded: true });
+    f.fake.ports.retainedRepair.checkpoints.recordedEvidence = async () => ({ name: 'CP-2', version: 8 });
+    f.fake.ports.retainedRepair.checkpoints.verify = async (...args) => { f.verified.push(args); };
+    await f.run();
+    assert.deepEqual(f.checks, [[f.command, f.fake.ports.worktree]]);
+    assert.deepEqual(f.verified, [['task-2757', 'CP-2']]);
+    assert.equal(f.repair.verified, false);
+    assert.deepEqual(f.fake.launches, []);
+    assert.deepEqual(f.fake.exits, [1]);
+    assert.ok(f.fake.errors.some(line => line.includes('could not settle retained repair CP-2')));
   });
 
   test('an unrelated passing check on recorded evidence certifies nothing and launches no implementer (px-0070)', async () => {

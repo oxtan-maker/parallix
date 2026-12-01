@@ -10,7 +10,8 @@
 import type { ReviewLoopEvent } from '../ports/review-loop-output.js';
 import { recordImplementerLaunch } from '../rebase-identity.js';
 import { missionId } from '../../domain/mission.js';
-import { ConfiguredReviewerEligibility, currentReviewRound, type Review } from '../../domain/review.js';
+import { ConfiguredReviewerEligibility, currentReviewIntervention, currentReviewRound, pendingApprovalSuccessor, type Review } from '../../domain/review.js';
+import { isStaleApprovalCause } from '../../domain/review-decision-source.js';
 import { agentFamily } from '../../domain/agents.js';
 import type { AgentLaunchResult } from '../ports/agent-launch-result.js';
 import { DEFAULT_REBOUND_ATTEMPTS, type ReboundContext, type ReboundStartAgent } from '../rebound-kernel.js';
@@ -96,15 +97,15 @@ export function operatorOverridesRound(context: LoopContext, round = context.sta
   return context.operatorOverrideRound === round;
 }
 
-/** An operator revocation opens an undecided round before its verification starts. */
+/** A fresh successor should enter verification through policy, even on operator retry. */
 export function isFreshOperatorRevocationRound(review: Review | null | undefined): boolean {
-  if (!review || review.intervention) { return false; }
-  const current = review.rounds.at(-1), prior = review.rounds.at(-2)?.decision;
-  const revocation = prior?.kind === 'approved' ? prior.revocation : undefined;
-  if (!revocation?.cause) { return false; }
-  if (!['operator', 'stale-approval'].includes(revocation.cause.kind)) { return false; }
-  return current?.phase === 'reviewing' && current.decision === null && !current.reviewerPolicy
-    && !current.reviewerResults?.length && current.startedAt === revocation.revokedAt;
+  if (!review || currentReviewIntervention(review)) { return false; }
+  const successor = pendingApprovalSuccessor(review);
+  if (!successor) { return false; }
+  const { round, revocation } = successor;
+  return (revocation.cause?.kind === 'operator' || isStaleApprovalCause(revocation.cause))
+    && round.phase === 'reviewing' && !round.reviewerPolicy && !round.reviewerResults?.length
+    && round.startedAt === revocation.revokedAt;
 }
 
 /** Round-local scratch; nothing here is persisted. */
@@ -128,6 +129,7 @@ export class ReviewRound {
   jointRepair = '';
   jointAgentFindings = '';
   testsRepairRevision?: string;
+  testsRepairRunId?: string;
   approvedTestsRepair?: ApprovedTestsRepair;
   /** In-flight rule-(a) mechanisms for this round. */
   concurrentVerification?: {
@@ -177,8 +179,8 @@ export class ReviewRound {
 
 /**
  * Adopt the family the launcher actually ran. A capacity fallback replaces the
- * role's identity for the rest of the loop, so it is persisted before any poll
- * keyed on that identity, and an implementer fallback becomes the task assignee.
+ * role's identity for the rest of the loop. Mission lifecycle owns the durable
+ * implementer identity, which can already have a saved response when launch returns.
  */
 export async function adoptLaunchedAgent(context: LoopContext, role: ReviewRole, original: string, launch: AgentLaunchResult | null | undefined): Promise<string> {
   const fallback = launch?.agent;
@@ -194,7 +196,9 @@ export async function adoptLaunchedAgent(context: LoopContext, role: ReviewRole,
     context.state.implementer = fallback;
     context.identities.implementer = fallback;
   }
-  await context.ports.state.persist(context.state);
+  if (role === 'reviewer' || !context.ports.missionStore) {
+    await context.ports.state.persist(context.state);
+  }
   if (role === 'implementer' && context.ports.task.task.ok && !context.ports.task.assign(fallback)) {
     context.emit({ kind: 'assignee-failed', fallback: fallback });
   }

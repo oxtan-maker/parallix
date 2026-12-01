@@ -1,4 +1,4 @@
-import type { DecisionAnswer, DecisionData, DecisionPort, DecisionRequest, DecisionRequestBudget, DecisionResult } from '../ports/decision.js';
+import { DecisionError, type DecisionAnswer, type DecisionData, type DecisionErrorKind, type DecisionPort, type DecisionRequest, type DecisionRequestBudget, type DecisionResult } from '../ports/decision.js';
 import { EvidenceOverBudgetError } from '../ports/review-evidence.js';
 import { PANEL_POLICY_VERSION } from '../../domain/classifier-review.js';
 import { PANEL_QUESTIONS, PANEL_PROMPT_VERSION, type PanelQuestionId } from './panel-questions.js';
@@ -41,7 +41,7 @@ export interface PanelMember {
   readonly selected: string | null;
   readonly probabilities: Readonly<Record<string, number>> | null;
   readonly vote: 'approve' | 'reject' | null;
-  readonly failure: string | null;
+  readonly failure: DecisionErrorKind | 'invalid-answer' | 'invalid-usage' | 'provider-failure' | null;
   readonly usage: DecisionResult['usage'] | null;
 }
 export interface PanelMeasurement {
@@ -116,7 +116,10 @@ export async function runPanel(state: DecisionData, port: DecisionPort, route: {
         || (key !== 'cost' && !Number.isSafeInteger(value)));
       return { ...base, model: validIdentity(result) ? result.model : null, ...panelVote(question, result), usage: invalidUsage ? null : usage,
         ...(invalidUsage ? { failure: 'invalid-usage', vote: null } : {}) };
-    } catch { return { ...base, model: null, selected: null, probabilities: null, vote: null, failure: 'provider-failure', usage: null }; }
+    } catch (error) {
+      const failure = error instanceof DecisionError ? error.kind : 'provider-failure';
+      return { ...base, model: null, selected: null, probabilities: null, vote: null, failure, usage: null };
+    }
   }));
   const selected = aggregatePanel(members);
   const measurement: PanelMeasurement = { policyVersion: PANEL_POLICY_VERSION, promptVersion: PANEL_PROMPT_VERSION,

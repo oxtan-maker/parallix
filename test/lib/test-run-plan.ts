@@ -47,6 +47,8 @@ export interface TestRunPlanOptions {
    * 26.7+ for --test-coverage-include-all, so the plan selects such a Node.
    */
   coverage?: boolean;
+  /** Available logical CPUs as reported by Node, injectable for planner tests. */
+  availableParallelism?: number;
   /** Reuse a single filesystem snapshot when comparing multiple suite plans. */
   tierFiles?: TierFileSelection;
 }
@@ -285,11 +287,24 @@ export function buildTestRunPlan(options: TestRunPlanOptions): TestRunPlan {
   // Integration files spawn real children; task-2318/2327/2212 showed that
   // unrestricted concurrency can starve their startup past internal deadlines.
   const githubTimingSuspended = onGitHubActions();
-  // The covered early lane enforces workstation CPU caps on Git-heavy cases.
-  // Run one file at a time there to limit contention between covered workers.
-  const coveredEarlyCi = options.coverage && explicitCi && !explicitCiAll
-    && requestedPaths.length === 0 && !githubTimingSuspended;
-  const defaultIntegrationConcurrency = coveredEarlyCi ? 1 : 4;
+  const localTierRun = explicitIntegration && !githubTimingSuspended;
+  const wholeTier = requestedPaths.length === 0;
+  const coveredCi = options.coverage && explicitCi && wholeTier;
+  const plainLocalLane = explicitLocal && !runsIntegrationCiSuite && !options.coverage && wholeTier;
+  const availableParallelism = options.availableParallelism ?? os.availableParallelism();
+  let integrationWorkerCap = localTierRun && coveredCi && !explicitCiAll ? 1 : 4;
+  if (localTierRun && availableParallelism >= 16) {
+    // The full lane can use the measured covered cap when the CPU cutoff
+    // excluded no suites. The early list is a subset of the full list.
+    if (coveredCi && (!explicitCiAll || tierFiles.integrationCiEarly.length === tierFiles.integrationCi.length)) {
+      integrationWorkerCap = 5;
+    } else if (plainLocalLane) {
+      integrationWorkerCap = 7;
+    }
+  }
+  const defaultIntegrationConcurrency = localTierRun
+    ? Math.min(integrationWorkerCap, availableParallelism)
+    : integrationWorkerCap;
   // Profiling may opt into a bounded worker-count matrix without changing the
   // repository defaults. Invalid values retain the lane's bounded default.
   const requestedIntegrationConcurrency = Number(process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY);

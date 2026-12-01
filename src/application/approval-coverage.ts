@@ -5,7 +5,7 @@ import {
   staleApprovalSentence,
   type LandedChangeObservation,
 } from '../domain/approval-coverage.js';
-import { changeRevision, currentReviewRound, decidedRevisionOf, type ChangeRevision, type Review, type ReviewDecisionSupersession } from '../domain/review.js';
+import { changeRevision, currentReviewRound, decidedRevisionOf, type ChangeRevision, type ReviewedRevision, type Review, type ReviewDecisionSupersession } from '../domain/review.js';
 import { missionId } from '../domain/mission.js';
 import type { MissionStore } from './domain-ports.js';
 
@@ -33,10 +33,9 @@ export interface ChangeIdentityPort {
   completedRebaseCovers?(_from: string, _to: string, _sourceBranch: string, _through?: string): boolean;
 }
 
-/** The approved revision and live candidate that authorize an automatic stand-down. */
-export interface StaleApprovalTarget {
-  readonly approvedRevision: string;
-  readonly candidateRevision: string;
+export function reviewedChangeCovers(sameReviewedChange: ChangeIdentityPort['sameReviewedChange'], subject: ReviewedRevision, revision: string): boolean {
+  const { targetBranch, sourceBranch } = subject.change;
+  return subject.revision === revision || sameReviewedChange?.(subject.revision, revision, targetBranch, sourceBranch) === true;
 }
 
 /**
@@ -133,9 +132,10 @@ export type BranchMoveRecording =
  * Record, at the moment an operation moved the branch, that the current
  * effective approval no longer covers it.  This writes an audit fact only: the
  * approval stays in history and stays effective, no round is opened, no lane
- * moves and nothing is approved.  A direct operator `px review`, never this
- * observation path, stands the approval down, so an automated pre-review
- * rebase cannot clear its own way to integration.
+ * moves and nothing is approved.  A `px review` entry, never this observation
+ * path, stands the approval down: a direct operator one, or an automatic one on a
+ * reported repair of an `active` Mission, so an automated pre-review rebase
+ * cannot clear its own way to integration.
  */
 export async function recordBranchMove(request: {
   readonly store: MissionStore;

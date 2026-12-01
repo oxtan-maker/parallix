@@ -1,7 +1,7 @@
-import { decidedRevisionOf, reviewReturnStage } from '../../domain/review.js';
+import { changeRevision, currentReviewRound, decidedRevisionOf, reviewReturnStage } from '../../domain/review.js';
 import { omissionMeasurements } from './fit-packet.js';
 import { missionId } from '../../domain/mission.js';
-import { applyClassifierReview, classifierPolicyForReview, integrationRepairFinding, successCriteriaFindings, type ClassifierReviewSource } from '../../domain/classifier-review.js';
+import { applyClassifierReview, classifierDecisionComment, classifierPolicyForReview, integrationRepairFinding, successCriteriaFindings, type ClassifierReviewSource } from '../../domain/classifier-review.js';
 import { resolveReviewBaseline } from '../review-baseline.js';
 import { buildArchivedEvidencePacket, ARCHIVED_PACKING_VERSION } from './archived-packing.js';
 import { panelRequestBudget, runPanel } from './panel.js';
@@ -17,6 +17,7 @@ import { EvidenceOverBudgetError, EvidencePreparationError, EvidenceReadError, t
 import type { Review, ReviewFinding, ReviewRevocationCause, ReviewRound as DomainReviewRound } from '../../domain/review.js';
 import type { Mission } from '../../domain/mission.js';
 import type { MissionStore, MissionVersion } from '../domain-ports.js';
+import { classifierReplacementReviewer } from '../../domain/reviewer-policy.js';
 
 type Outcome = 'APPROVED' | 'REQUEST_CHANGES' | 'stop' | null;
 
@@ -83,6 +84,11 @@ export async function tryClassifyReview(context: LoopContext, round: ReviewRound
     const identity = skippedIdentity(context, round, ports, loaded, eligible.skip.reason);
     await new RoundTelemetry(telemetry, ports, context, identity).finish(eligible.skip.reason);
     emit(eligible.skip.message); return null;
+  }
+  const contribution = eligible.current.reviewerPolicy?.classifierApproval;
+  if (contribution?.source.candidateRevision === eligible.candidateRevision) {
+    if (contribution.invalidated) { emit('success criteria changed; using general reviewer'); }
+    return null;
   }
   const rows = new RoundTelemetry(telemetry, ports, context, scopeIdentity(context, ports, eligible));
   return await decideAndCommit(context, round, eligible, rows, cycleStarted);
@@ -289,7 +295,10 @@ async function decideAndCommit(context: LoopContext, round: ReviewRound, scope: 
     rows.note({ panel: result.measurement, label: selected.label, score: selected.score, provider: result.provider, model: result.model, classificationMs: ports.clock() - classifyStart });
     if (selected.route === 'reviewer' || ports.mode === 'shadow') {
       await rows.finish(selected.reason, { route: selected.route });
-      emit(selected.route === 'reviewer' ? selected.reason : 'shadow fallback'); return null;
+      const failedMembers = result.measurement.members.flatMap(({ question, failure }) => failure ? [{ question, failure }] : []);
+      context.emit({ kind: 'reviewer-classification', reason: selected.route === 'reviewer' ? selected.reason : 'shadow fallback',
+        failedMembers });
+      return null;
     }
     decision = { selected: { ...selected, route: selected.route }, provider: result.provider, model: result.model, packetHash };
   } catch (error) {
@@ -314,16 +323,6 @@ function classifierSource(scope: ReviewScope, decision: Decision, decisionId: st
   };
 }
 
-/**
- * Whether the round's recorded reviewer requirement still owes an approval for
- * the revision the classifier is judging.  A classifier verdict is not an
- * independent reviewer approval, so it can never stand in for one (PX-0046.03).
- */
-async function reviewerRequirementUnmet(context: LoopContext, scope: ReviewScope): Promise<boolean> {
-  const progress = await context.ports.state.reviewerProgress(context.state, scope.candidateRevision);
-  return Boolean(progress && !progress.met);
-}
-
 type FoundMission = Extract<Loaded, { readonly kind: 'found' }>;
 
 async function classifierCommitSnapshot(
@@ -337,10 +336,27 @@ async function classifierCommitSnapshot(
   if (latest.version !== scope.version || context.ports.preReview.head() !== scope.candidateRevision) {
     return { failure: 'classifier-stale-result' };
   }
-  if (selected.route === 'clear' && await reviewerRequirementUnmet(context, scope)) {
+  if (selected.route === 'clear' && currentReviewRound(latest.mission.review).reviewerPolicy
+    && !classifierReplacementReviewer(latest.mission.review, changeRevision(scope.candidateRevision))) {
     return { failure: 'reviewer-requirement-unmet' };
   }
   return { latest, review: latest.mission.review };
+}
+
+async function recoverCommitFailure(
+  context: LoopContext,
+  rows: RoundTelemetry,
+  committed: 'APPROVED' | 'REQUEST_CHANGES' | 'CONTRIBUTED' | null,
+  published: boolean,
+): Promise<Outcome> {
+  if (committed === 'APPROVED' || committed === 'REQUEST_CHANGES') { return committed; }
+  if (committed === 'CONTRIBUTED') { return null; }
+  if (published) {
+    await context.escalateToHumanReview('CLASSIFIER_REVIEW_PERSIST_FAILURE'); return 'stop';
+  }
+  await rows.finish('classifier-exception');
+  context.emit({ kind: 'reviewer-classification', reason: 'classifier-exception' });
+  return null;
 }
 
 /** Publish first, then persist; persistence failure after publication escalates to a human. */
@@ -352,7 +368,7 @@ async function commitDecision(context: LoopContext, round: ReviewRound, scope: R
   const decisionId = rows.current.decisionId;
   const fallback = async (why: string) => { await rows.finish(why); context.emit({ kind: 'reviewer-classification', reason: why }); return null; };
   let published = false;
-  let committed: 'APPROVED' | 'REQUEST_CHANGES' | null = null;
+  let committed: 'APPROVED' | 'REQUEST_CHANGES' | 'CONTRIBUTED' | null = null;
   try {
     const source = classifierSource(scope, decision, decisionId, rows.current.findingIds);
     const at = ports.now();
@@ -360,32 +376,41 @@ async function commitDecision(context: LoopContext, round: ReviewRound, scope: R
     const snapshot = await classifierCommitSnapshot(context, scope, selected, store!);
     if ('failure' in snapshot) { return await fallback(snapshot.failure); }
     const { latest, review } = snapshot;
-    const updated = applyClassifierReview(review, source, selected.route, at, findings, candidateRevision);
-    const summary = `${updated.rounds.at(-1)!.decision!.comment}\n\nScope: ${source.findingIds.join(', ')}; revision: ${source.candidateRevision}; policy: ${source.policyVersion}; selected score: ${source.score}.\n[classifier-decision:${decisionId}]`;
+    const classified = applyClassifierReview(review, source, selected.route, at, findings, candidateRevision);
+    // The domain owner records only a contribution when the policy still owes a general approval.
+    const joint = selected.route === 'clear' && !currentReviewRound(classified).decision;
+    const summary = `${classifierDecisionComment(source, selected.route)}\n\nScope: ${source.findingIds.join(', ')}; revision: ${source.candidateRevision}; policy: ${source.policyVersion}; selected score: ${source.score}.\n[classifier-decision:${decisionId}]`;
     if (!(await ports.publish(source, selected.route, summary))) { return await fallback('classifier-publication-failed'); }
     published = true;
     await rows.finish(selected.reason, { route: selected.route });
+    if (joint) {
+      await store!.save({ ...latest.mission, review: classified }, latest.version);
+      committed = 'CONTRIBUTED';
+      context.ports.output.log(`Classifier: contributed an exact-revision approval (${source.findingIds.join(', ')}).`);
+      return null;
+    }
+    if (selected.route === 'clear') {
+      // Jev's verdict is recorded in review; the policy scheduler asks the lifecycle owner for the
+      // review → integration boundary once this exact revision's gate joins (PX-0077 round 9).
+      await store!.save({ ...latest.mission, review: classified }, latest.version);
+      committed = 'APPROVED';
+      context.ports.output.log(`Classifier: cleared the findings (${source.findingIds.join(', ')}).`);
+      return committed;
+    }
     const transition = await lifecycle!.transition({
       operationId: `classifier:${decisionId}`, missionId: scope.mission.id, expectedVersion: latest.version,
-      capabilities: new Set(['mission:transition']), command: { type: selected.route === 'clear' ? 'approve' : 'request-changes', review: updated },
+      capabilities: new Set(['mission:transition']), command: { type: 'request-changes', review: classified },
       actor: 'jev', occurredAt: at,
-      ...(selected.route === 'implementer' ? { workflowReturn: reviewReturnStage(updated.rounds.at(-1)!) } : {}),
+      workflowReturn: reviewReturnStage(classified.rounds.at(-1)!),
     });
     if (transition.status !== 'completed') {
       await context.escalateToHumanReview('CLASSIFIER_REVIEW_PERSIST_FAILURE'); return 'stop';
     }
-    committed = selected.route === 'clear' ? 'APPROVED' : 'REQUEST_CHANGES';
-    round.blockingFindings = selected.route === 'implementer'
-      ? findings.map(f => ({ id: String(f.id), summary: f.summary })) : [];
-    context.ports.output.log(`Classifier: ${selected.route === 'clear' ? 'cleared the findings' : 'likely unresolved findings'} (${source.findingIds.join(', ')}).`);
+    committed = 'REQUEST_CHANGES';
+    round.blockingFindings = findings.map(f => ({ id: String(f.id), summary: f.summary }));
+    context.ports.output.log(`Classifier: likely unresolved findings (${source.findingIds.join(', ')}).`);
     return committed;
-  } catch {
-    if (committed) { return committed; }
-    if (published) {
-      await context.escalateToHumanReview('CLASSIFIER_REVIEW_PERSIST_FAILURE'); return 'stop';
-    }
-    return await fallback('classifier-exception');
-  }
+  } catch { return await recoverCommitFailure(context, rows, committed, published); }
 }
 
 function unknownPriorRevision(prior: DomainReviewRound | undefined): boolean {

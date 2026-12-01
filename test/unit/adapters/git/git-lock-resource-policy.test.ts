@@ -1,3 +1,5 @@
+import { recordedCancellationCheck } from '../../../../src/adapters/git/git-interruption.js';
+import { pauseSynchronously, waitForAdmissionSync } from '../../../../src/adapters/process/admission-wait.js';
 import { spawnAdmittedGit, runAdmittedGitAsync } from '../../../../src/adapters/git/git-mutation-admission.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -119,5 +121,49 @@ test('push preserves its result contract independently of the invoking checkout 
       fs.rmSync(path.join(root, marker), { recursive: true, force: true });
     }
     assert.equal(executions, 12, 'each sync/async push executes exactly once');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a signalled synchronous admission pause rejects as a cancellation and an ordinary exit does not (px-0068.03)', () => {
+  const killed = (status: number | null, signal: NodeJS.Signals | null) =>
+    () => ({ status, signal, stdout: '', stderr: '', pid: 0, output: [] });
+  assert.throws(() => pauseSynchronously(10, killed(null, 'SIGTERM')), { name: 'AbortError', message: /interrupted by SIGTERM/ });
+  assert.doesNotThrow(() => pauseSynchronously(10, killed(0, null)));
+  assert.throws(() => pauseSynchronously(10, killed(1, null)), /Admission pause failed \(1\)/);
+  assert.throws(() => pauseSynchronously(10, killed(null, 'SIGSEGV')),
+    { name: 'Error', message: /Admission pause failed \(signal SIGSEGV\)/ });
+  // The wait owner stops polling on the cancellation instead of spinning on an unbounded policy.
+  const policy = { resource: 'git-worktree-lock', initialDelayMs: 1, maxDelayMs: 1, maxWaitMs: null, progressEveryMs: null };
+  let probes = 0;
+  assert.throws(() => waitForAdmissionSync(() => { probes++; return null; }, policy,
+    { pause: ms => { pauseSynchronously(ms, killed(null, 'SIGINT')); } }), { name: 'AbortError', message: /interrupted by SIGINT/ });
+  assert.ok(probes >= 1, 'the probe ran before the cancellation ended the wait');
+});
+
+test('a recorded observer signal reads as a named cancellation and no record reads as no cancellation (px-0068.03)', () => {
+  const root = mkdtemp('px-observer-signal-');
+  try {
+    const cancelled = path.join(root, 'cancelled');
+    const check = recordedCancellationCheck(cancelled);
+    check();
+    fs.writeFileSync(cancelled, 'SIGINT');
+    assert.throws(check, { name: 'AbortError', message: /interrupted by SIGINT/ });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('mutation admission execs Git under flock and distinguishes ordinary and signalled exits (px-0068.03 F8)', () => {
+  const root = mkdtemp('px-admission-signal-');
+  const dirs = { worktreeGitDir: root, commonDir: root };
+  try {
+    for (const [status, signal] of [[143, null], [130, null], [null, 'SIGTERM'], [null, 'SIGINT']] as const) {
+      const result = spawnAdmittedGit(['-C', root, 'rebase', 'main'], { encoding: 'utf8' }, (command, args) => {
+        assert.equal(command, 'flock');
+        assert.ok(args.includes('-F'), 'flock must preserve the signal across exec');
+        assert.match(args[args.indexOf('-c') + 1], /exec "\$@"/);
+        return { status, signal, stdout: '', stderr: '', pid: 0, output: [] };
+      }, () => dirs);
+      assert.equal(result.status, status);
+      assert.equal(result.signal, signal);
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

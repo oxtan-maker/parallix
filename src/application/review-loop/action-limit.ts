@@ -22,6 +22,11 @@ export function actionLimitDetail(limit: number): string {
   return `action limit ${limit} reached`;
 }
 
+/** Recognize the persisted intervention reason produced by actionLimitDetail. */
+export function isActionLimitDetail(reason: string): boolean {
+  return /^action limit [1-9]\d* reached$/.test(reason);
+}
+
 /** The configured ceiling, or the larger ceiling fixed for this operator invocation. */
 export function effectiveReviewActionLimit(context: LoopContext): number {
   return context.effectiveActionLimit ?? context.actionLimit;

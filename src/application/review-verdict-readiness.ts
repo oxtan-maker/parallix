@@ -1,6 +1,6 @@
 import type { MissionStore } from './domain-ports.js';
 import { missionId } from '../domain/mission.js';
-import { type Review, reviewStatus } from '../domain/review.js';
+import { currentReviewIntervention, type Review, reviewStatus } from '../domain/review.js';
 
 export interface VerdictBlock {
   readonly cause: string;
@@ -18,9 +18,10 @@ export async function reviewVerdictBlock(slug: string, store?: MissionStore | nu
 
 export function verdictBlockForReview(slug: string, review: Review): VerdictBlock | null {
   const status = reviewStatus(review);
-  if (status === 'approved' || status === 'awaiting-review') { return null; }
-  const cause = review.intervention?.reason ?? status;
-  const nextAction = review.intervention
+  const intervention = currentReviewIntervention(review);
+  if (!intervention && (status === 'approved' || status === 'awaiting-review')) { return null; }
+  const cause = intervention?.reason ?? status;
+  const nextAction = intervention
     ? `Operator recovery: px review ${slug}`
     : `Resolve the outstanding findings, then px review ${slug}`;
   return { cause, diagnostic: `Verdict blocked: review is ${status}; cause=${cause}. ${nextAction}`, nextAction };

@@ -8,7 +8,7 @@ import { missionVersion } from '../../../src/application/domain-ports.js';
 //   Mission dependencies CLI: TASK-2521.04
 //   Mission title: TASK-2441
 
-import test, { describe, after } from 'node:test';
+import test, { describe, after, before } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +33,9 @@ import { MissionEditService } from '../../../src/application/mission-edit-servic
 import { MissionCard } from '../../../src/interfaces/tui/mission-card.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
 import { exerciseReviewPublicationRecoveryCli } from '../../fixtures/review-publication-recovery-cli.js';
+import { prepareMigratedSchema } from '../../fixtures/migrated-database.js';
+
+before(prepareMigratedSchema);
 
 
 // TASK-2521.03 (was test/task-2521-03-context-cli.integration.test.ts)

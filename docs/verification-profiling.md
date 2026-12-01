@@ -43,6 +43,36 @@ sampled run indicates noise or ordering effects, not negative intrinsic profiler
 overhead. Neither wall/CPU ratios nor overlapping executions alone establish
 resource contention or a guaranteed optimization benefit.
 
+For a gate using the shared `test` resource, measure wall time from admission
+through settlement, including coverage collection and shutdown. Sample CPU use
+and active workers during the run to distinguish parallel execution from the
+time spent finishing the last suites and writing the report.
+
+The integration runner dispatches a sorted list of suite files to a bounded
+pool of separate processes. A file can make progress while another waits for
+I/O or a child command. Inside each worker, the CPU guard measures cases and
+their waited children on a process-wide counter. It rejects overlapping
+sibling cases that would share the counter. The worker override controls file
+slots. See [the CPU accounting rationale](adr/0063-self-hosted-verification-performance.md#performance-and-liveness-are-separate-contracts).
+
+Gate overlap is controlled by [repository admission](config.md#lifecycle-gates).
+The covered unit gate runs its shared-process and isolated groups in sequence.
+When comparing an overlap of unit and local integration with covered CI run
+separately, measure when both overlapped commands settle, their combined peak
+memory, and when coverage merge can start. A single lease for the pair would
+release after both settle. Individual leases allow a waiting gate to acquire
+the resource after each command settles.
+
+Local npm integration tier commands bound default worker counts by the available
+logical CPUs reported by Node. With at least 16 available logical CPUs, covered
+early CI defaults to five workers, as does local covered full CI when it runs
+the same suites. Plain local-only integration defaults to seven workers at that
+capacity. Covered early CI defaults to one worker below that capacity, and the
+remaining profiles cap the default at four workers. For a specific worker count,
+set `PARALLIX_INTEGRATION_TEST_CONCURRENCY` to an integer from 1 through 8.
+Invalid values use the automatic default. Set
+`PARALLIX_TEST_PROFILE` to a file path to collect per-suite timings.
+
 To reference a retained experiment in subsequent command measurements, set
 `PARALLIX_VERIFICATION_PROFILE_REPORT` to its existing report path. FLOW and
 `px stats` display this reference. It is contextual evidence: they do not claim

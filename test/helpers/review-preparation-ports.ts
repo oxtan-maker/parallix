@@ -1,3 +1,4 @@
+import type { ChangeIdentityPort } from '../../src/application/approval-coverage.js';
 import { mergeFixturePort } from './merge-fixture-port.js';
 import { fixtureMission } from '../fixtures/mission-builders.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
@@ -17,12 +18,13 @@ import { ReviewSubmissionService } from '../../src/application/review-submission
 
 /** Submit after the fixture has supplied its verified revision and checkpoint evidence. */
 export async function submitFixtureReview(input: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'> & {
-  slug: string; worktree: string; revision: string; reviewer: AgentFamily; implementer: string; occurredAt: string;
+  slug: string; worktree: string; revision: string; reviewer: AgentFamily; implementer: string; occurredAt: string; changeIdentity?: ChangeIdentityPort;
 }): Promise<{ ok: boolean; error?: string }> {
   const { store, lifecycle, slug, worktree, revision, reviewer, implementer, occurredAt } = input;
   const recorder = makeRecorder();
   const service = new ReviewSubmissionService(makePorts(recorder, {
-    git: { git: () => ({ status: 0, signal: null, stdout: revision, stderr: '' }) },
+    git: { git: () => ({ status: 0, signal: null, stdout: revision, stderr: '' }),
+      ...(input.changeIdentity ? { changeIdentity: () => input.changeIdentity! } : {}) },
   }));
   return await service.submit(slug, {
     rootDir: worktree, branch: `mission/${slug}`, missionDirPath: worktree, forgejoUser: implementer,

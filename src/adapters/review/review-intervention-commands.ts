@@ -12,7 +12,7 @@ import { repairReviewedTask } from '../../application/review-task-mirroring.js';
 import type { ReviewTaskMirror } from '../../application/ports/review-task-mirror.js';
 import { missionId } from '../../domain/mission.js';
 import { decideMission } from '../../domain/mission-workflow.js';
-import { currentReviewRound, reviewStatus, resumeReview, type Review, type ReviewStatus } from '../../domain/review.js';
+import { currentReviewIntervention, currentReviewRound, reviewStatus, resumeReview, type Review, type ReviewStatus } from '../../domain/review.js';
 import { createEvent } from './review-events.js';
 import { flagValue } from './review-cli-flags.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
@@ -61,6 +61,7 @@ async function clearHumanInterventionIfPresent(
     exit?: (_code: number) => void;
     executionContext: LiveMissionExecutionContext;
     missionStore?: MissionStore | null;
+    recoverAfterApproval?: boolean;
     createEventFn?: typeof createEvent;
     runFn?: typeof run;
   },
@@ -92,12 +93,9 @@ async function clearHumanInterventionIfPresent(
   }
 
   const review = result.mission.review;
-  // Accept recovery only for human-intervention: reviewStatus reports 'approved'
-  // ahead of a stale intervention, so an approved review is never a candidate
-  // and every other status retains its normal guards. No exit here: a review
-  // that is simply not stopped is a no-op, not an error.
-  if (reviewStatus(review) !== 'human-intervention') {
-    return { cleared: false, operator: '', review, status: reviewStatus(review) };
+  const status = reviewStatus(review);
+  if (!currentReviewIntervention(review) || (status === 'approved' && !options.recoverAfterApproval)) {
+    return { cleared: false, operator: '', review, status };
   }
 
   const explicitActor = (() => {
@@ -154,6 +152,7 @@ export async function continueReviewClearsIntervention(
     exit?: (_code: number) => void;
     executionContext: LiveMissionExecutionContext;
     missionStore?: MissionStore | null;
+    recoverAfterApproval?: boolean;
     createEventFn?: typeof createEvent;
     runFn?: typeof run;
   }

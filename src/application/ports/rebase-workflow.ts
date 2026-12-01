@@ -16,6 +16,8 @@ import type { LiveMissionExecutionContext, MissionExecutionContextResolution } f
 export interface GitCommandResult {
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
   status: number | null;
+  /** Signal that killed the Git child, when the runner observed one. */
+  signal?: string | null;
   stdout: string;
   stderr: string;
 }
@@ -40,7 +42,8 @@ export interface MissionConflictClassification {
 
 export interface AgentLaunchResult {
   agent: string;
-  result: { status?: number | null };
+  /** `signal` carries a launcher-observed termination signal, so a killed resolver child is not read as an ordinary exit (px-0068.03). */
+  result: { status?: number | null; signal?: string | null };
 }
 
 export const REBASE_OBSERVATION_STAGES = ['direct-rebase', 'pre-review-rebase', 'integration-rebase'] as const;

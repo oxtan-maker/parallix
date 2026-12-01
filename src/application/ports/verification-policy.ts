@@ -3,6 +3,7 @@ import type { RepositoryId } from '../../domain/repository.js';
 import type { ChangeIdentityPort } from '../approval-coverage.js';
 import type { BeliefFailureKind } from '../verification-policy/belief.js';
 import type { PolicyHistory } from '../verification-policy/history-adapter.js';
+import type { IntegrationGateEvidence } from './gate-evidence.js';
 import type { PerAction, PolicyAction, PolicyActionName, PolicyArtifact, PolicyRejection } from '../verification-policy/policy-artifact.js';
 
 export interface VerificationPolicyConfiguration {
@@ -234,6 +235,8 @@ export type PolicyTestsOutcome =
 
 export type RetainedTestsFailure =
   | { readonly kind: 'ready'; readonly brief: string;
+      readonly runId: string;
+      readonly failedGates: readonly import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome[];
       readonly failedGate: import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome }
   | { readonly kind: 'missing' | 'stale'; readonly detail: string };
 
@@ -243,7 +246,7 @@ export interface ApprovedTestsRepair {
   readonly failedGate: Extract<RetainedTestsFailure, { kind: 'ready' }>['failedGate'];
 }
 
-/** The policy choice: the sole scheduling decision, or null with the typed reason no work may start. */
+/** The policy choice, or null with a typed failure when evaluation could not select an action. */
 export interface PolicySelection {
   readonly action: PolicyActionName | null;
   readonly failure: ReviewStartFailure | null;
@@ -251,18 +254,23 @@ export interface PolicySelection {
 
 /** Policy choices the loop acts on between rounds. */
 export interface PolicyActionPort {
-  /** The policy's next action for the current change; null starts no work. */
+  /** The policy's next action for the current change. */
   select(_facts: { readonly missionId: MissionId; readonly revision: string;
   }): Promise<PolicySelection>;
+  /** Read checkout and complete receipt currency independently of policy evaluation. */
+  readIntegrationGates?(): Promise<IntegrationGateEvidence>;
   /** Static concurrent delivery tree carried by the pinned artifact; null starts no round. */
   selectRound?(_facts: { readonly missionId: MissionId; readonly revision: string }): Promise<{
     readonly plan: import('../verification-policy/policy-artifact.js').PolicyRoundPlan | null;
     readonly failure: ReviewStartFailure | null;
   }>;
   /** Run the integration tests through the integrate workflow's own claim, rebase and gate owners. */
-  runTests(_stillSelected: (_revision: string) => Promise<boolean>): Promise<PolicyTestsOutcome>;
+  runTests(_stillSelected: (_revision: string) => Promise<boolean>, _selectionFailure?: ReviewStartFailure): Promise<PolicyTestsOutcome>;
   /** Read the failed run for the selected candidate without executing its commands. */
   retainedTestsFailure?(_revision: string): RetainedTestsFailure;
+  openTestsRepair?(_failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, _revision: string): Promise<readonly { name: string; gateKey: string }[]>;
+  completeTestsRepair?(_runId: string, _revision: string): Promise<void>;
+  reconcileTestsCheckpoints?(): Promise<void>;
   /** Use the integration repair authority to withdraw approval after the repair changes HEAD. */
   completeApprovedTestsRepair?(_repair: ApprovedTestsRepair, _revision: string): Promise<void>;
   /** Rule-(a) tests settle on the prepared revision. The loop owns the join and repair selection. */
