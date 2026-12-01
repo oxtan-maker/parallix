@@ -6,8 +6,8 @@ import { flowElapsedOwnership, type FlowElapsedOwnership } from './flow-elapsed-
 import { observedFlowMissions, type ObservedFlowMission } from './flow-mission-facts.js';
 import type { ObservationDiagnostic } from './verification-diagnostic.js';
 import type { ControlledVerificationComparison } from '../ports/verification-profile.js';
-import { agentRunModel, type ProcessTreeCpuObservation, type ProviderResourceObservation,
-  type RunRecord } from '../run-history-types.js';
+import { agentCpuReceipt, agentRunModel, agentRunRunner, waitedTreeCpuCoverage, type ProcessTreeCpuObservation, type ProviderResourceObservation,
+  type RunRecord, type WaitedTreeCpuCoverage } from '../run-history-types.js';
 import { observedAttempts, observedRebaseCutovers, observedRebases,
   type RebaseMeasurement } from './verification-observation-reader.js';
 import { diagnoseAgentRuns } from './verification-agent-diagnostics.js';
@@ -83,7 +83,9 @@ export interface VerificationStatistics {
     readonly cpuUs: number | null;
     readonly cpuObservations: number;
     readonly runs: readonly { readonly runId: string; readonly missionId: string; readonly role: string;
-      readonly family: string | null; readonly model: string | null; readonly cpu: ProcessTreeCpuObservation | null;
+      readonly family: string | null; readonly runner: string | null; readonly cpuCoverage: WaitedTreeCpuCoverage;
+      readonly startedAt: string; readonly state: RunRecord['state']; readonly exitCode: number | null; readonly signal: string | null;
+      readonly model: string | null; readonly cpu: ProcessTreeCpuObservation | null;
       readonly provider: ProviderResourceObservation | null }[];
   };
   /** Per-completion raw FLOW facts; review provenance is joined by the shared cohort projection. */
@@ -202,8 +204,10 @@ function agentResources(input: VerificationStatisticsInput, missions: ReadonlySe
   const runs = retained.map(run => {
     const provider: ProviderResourceObservation | null = run.resources?.provider ?? null;
     return { runId: run.runId, missionId: run.missionId, role: run.role, family: run.family,
+      runner: agentRunRunner(run), cpuCoverage: waitedTreeCpuCoverage(run),
+      startedAt: run.startedAt, state: run.state, exitCode: run.exitCode, signal: run.signal,
       model: agentRunModel(run),
-      cpu: run.resources?.localProcessTreeCpu ?? null, provider };
+      cpu: agentCpuReceipt(run), provider };
   });
   if (input.runs !== undefined) { diagnoseAgentRuns(retained, diagnostics, input.repositoryId); }
   const cpu = observedCpuCost(runs.flatMap(run => run.cpu ? [run.cpu] : []), unknowns);

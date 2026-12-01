@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { resolveConfiguredCredentialRedactor } from '../../application/recovery-evidence.js';
-import { providerResourceObservation, type ProcessTreeCpuObservation, type ProviderResourceObservation, type RunSource } from '../../application/run-history-types.js';
+import { matchingAgentCpuReceipt, providerResourceObservation, type ProcessTreeCpuObservation, type ProviderResourceObservation, type RunRecord, type RunSource } from '../../application/run-history-types.js';
 import { agentRunId, agentRunIdentity } from '../../domain/agent-run.js';
 import type { AgentRunIdentity } from '../../domain/agent-run.js';
 import { loadAdapterConfig } from '../config/product-config.js';
@@ -32,8 +32,11 @@ import { git } from '../git/git.js';
  * durable, attributable record and, when configured, an attachable terminal.
  */
 
-/** Families that launch in-process rather than through a spawned child. */
+/** Families that render through a sink instead of a spawned child's pipes. */
 const IN_PROCESS_FAMILIES = new Set(['pi']);
+
+/** A supervised child can only be wrapped in a waited-tree time report where bash can run. */
+function waitedTreeMeasurable(): boolean { return process.platform !== 'win32'; }
 
 export interface RunSessionInput {
   readonly worktree: string | undefined;
@@ -41,6 +44,8 @@ export interface RunSessionInput {
   /** Session-marker role when known, otherwise the launch step. */
   readonly role: string;
   readonly family: string;
+  /** The selected runner, or null for a launcher replacement with unknown identity. */
+  readonly runner?: string | null;
   readonly attempt: number;
   readonly model?: string | null;
   readonly dependencies?: readonly string[] | null;
@@ -159,16 +164,23 @@ export function openRunSession(input: RunSessionInput, deps: RunSessionDeps = {}
   const capture = captureRunSession(input, worktree, terminal, runId, choice, now, configuration);
   if (inheritedTerminal) { capture?.addTmuxSession(tmuxSessionName(identity)); }
   let localCpu: ProcessTreeCpuObservation | null = null;
+  let spawned = false;
   const teeOptions = runTeeOptions(input, terminal, deps, configuration, choice, capture, observation => {
+    const boundary = teeOptions.resourceBoundary;
+    if (!boundary || !matchingAgentCpuReceipt(observation, boundary.boundary, boundary)) { return; }
     localCpu = localCpu ? { ...localCpu, userUs: localCpu.userUs + observation.userUs,
       systemUs: localCpu.systemUs + observation.systemUs } : observation;
   });
   return {
     runId,
     identity,
-    observeExecution: pid => { try { if (!choice.useTmux || inheritedTerminal) { capture?.observeExecution(pid, processStartIdentity(pid)); } } catch { /* Observation cannot block launch. */ } },
+    observeExecution: pid => {
+      spawned = true;
+      if (choice.useTmux && !inheritedTerminal) { return; }
+      try { capture?.observeExecution(pid, processStartIdentity(pid)); } catch { /* Observation cannot block launch. */ }
+    },
     teeOptions,
-    finish: result => finishRunCapture(input, worktree, runId, configuration, choice, capture, result, localCpu),
+    finish: result => finishRunCapture(input, worktree, runId, configuration, choice, capture, result, localCpu, spawned),
   };
 }
 
@@ -195,7 +207,9 @@ function captureRunSession(input: RunSessionInput, worktree: string, identity: A
   let capture: RunCapture | null = null;
   try {
     capture = openRunCapture({
-      worktree, identity, runId,
+      worktree, identity: { ...identity, runner: selectedRunner(input) },
+      runId,
+      cpuMeasurement: openCpuMeasurement(runId, configuration),
       operationGeneration: authorizedOperationGeneration() ?? configuration.runtime.workflowGeneration ?? null,
       revision: git(['-C', worktree, 'rev-parse', 'HEAD']).stdout.trim() || null,
       configuredModel: input.model ?? null,
@@ -233,13 +247,21 @@ function runTeeOptions(input: RunSessionInput, identity: AgentRunIdentity & { re
   const stdoutSink = sink && IN_PROCESS_FAMILIES.has(input.family)
     ? { isTTY: process.stdout.isTTY, write: (chunk: Buffer | string) => { sink.write('stdout', Buffer.from(chunk)); return process.stdout.write(chunk); } }
     : undefined;
-  const resourceBoundary = capture && !IN_PROCESS_FAMILIES.has(input.family)
+  const resourceBoundary = capture && waitedTreeMeasurable()
     ? { boundary: runIdFor(identity), parent: configuration.runtime.resourceBoundary ?? null } : undefined;
   return { ...(terminalHost ? { terminalHost } : {}), ...(outputCapture ? { capture: outputCapture } : {}),
     ...(stdoutSink ? { stdoutSink } : {}), ...(resourceBoundary ? { resourceBoundary, onProcessTreeCpu } : {}) };
 }
 
 function runIdFor(identity: AgentRunIdentity): string { return agentRunId(identity); }
+
+/** What the record says about CPU coverage before the launch has finished. */
+function openCpuMeasurement(runId: string, configuration: ParallixConfiguration): NonNullable<RunRecord['cpuMeasurement']> {
+  if (!waitedTreeMeasurable()) {
+    return { boundary: null, parent: null, measured: false, reason: `Waited-tree CPU measurement is unavailable on ${process.platform}, so this launch named no measurement boundary.` };
+  }
+  return { boundary: runId, parent: configuration.runtime.resourceBoundary ?? null, measured: false, reason: null };
+}
 
 type RunFinishResult = Parameters<RunSession['finish']>[0];
 function providerResources(result: RunFinishResult): ProviderResourceObservation | null {
@@ -259,7 +281,7 @@ function providerProcessExit(result: RunFinishResult): { exitCode: number | null
   };
 }
 
-function finishRunCapture(input: RunSessionInput, worktree: string, runId: string, configuration: ParallixConfiguration, choice: TerminalChoice, capture: RunCapture | null, result: RunFinishResult, localCpu: ProcessTreeCpuObservation | null): void {
+function finishRunCapture(input: RunSessionInput, worktree: string, runId: string, configuration: ParallixConfiguration, choice: TerminalChoice, capture: RunCapture | null, result: RunFinishResult, localCpu: ProcessTreeCpuObservation | null, spawned: boolean): void {
   const { useTmux, inheritedTerminal } = choice;
 
   if (!capture) { return; }
@@ -269,19 +291,47 @@ function finishRunCapture(input: RunSessionInput, worktree: string, runId: strin
     if (IN_PROCESS_FAMILIES.has(input.family)) {
       provider.sources[0] = { kind: 'terminal-bytes', path: 'stdout', covers: `text the in-process ${input.family} session rendered`, complete: true };
     }
+    const boundary = openCpuMeasurement(runId, configuration);
+    const receipt = matchingAgentCpuReceipt(localCpu ?? result?.processTreeCpu, boundary.boundary, boundary);
+    const cpuMeasurement = finishCpuMeasurement(boundary, result, receipt, spawned);
+    if (cpuMeasurement.boundary !== null && !cpuMeasurement.measured) {
+      provider.omissions.push(`No waited-tree CPU receipt for boundary ${cpuMeasurement.boundary}: ${cpuMeasurement.reason}.`);
+    }
     // An authoritative-completion stop keeps the assignment successful, but the
     // record keeps the exit of the provider process that was actually stopped.
     capture.finish({ ...providerProcessExit(result), providerSessionId: sessionId, ...provider,
-      resources: { localProcessTreeCpu: localCpu ?? result?.processTreeCpu ?? null, provider: providerResources(result) } });
+      cpuMeasurement,
+      resources: { localProcessTreeCpu: receipt, provider: providerResources(result) } });
   } catch (err) {
     input.log(fmt.status('WARN', `Could not finalize run history ${runId}: ${(err as Error).message}`));
   }
 }
 
+/**
+ * Closes the named CPU boundary with what actually happened: a receipt is
+ * measured, and a missing receipt keeps the observed terminal fact that explains
+ * why the waited-tree report never arrived.
+ */
+function finishCpuMeasurement(boundary: NonNullable<RunRecord['cpuMeasurement']>,
+  result: RunFinishResult, receipt: ProcessTreeCpuObservation | null, spawned: boolean): NonNullable<RunRecord['cpuMeasurement']> {
+  if (boundary.boundary === null) { return boundary; }
+  if (receipt) { return { ...boundary, measured: true, reason: null }; }
+  const exit = providerProcessExit(result);
+  const reason = exit.signal ? `the supervised process tree closed on ${exit.signal} without a waited-tree time report`
+    : !spawned ? 'the launch recorded no spawned process, so no waited-tree time report could be written'
+      : exit.exitCode === null ? 'the supervisor recorded a spawn without a terminal outcome or waited-tree time report'
+        : `the supervised launch closed with code ${exit.exitCode} without a waited-tree time report`;
+  return { ...boundary, measured: false, reason };
+}
+
 /** Provider and input-contract reasons a launch cannot be tmux-hosted. */
+function selectedRunner(input: RunSessionInput): string | null {
+  return input.runner === undefined ? input.family : input.runner;
+}
+
 function launchRestriction(input: RunSessionInput, identity: AgentRunIdentity & { repositoryKey: string }, configuration: ParallixConfiguration): string | null {
   if (Buffer.byteLength(missionSocketPath(identity, configuration)) > 100) { return 'Mission terminal socket path exceeds the portable Unix socket limit'; }
-  return IN_PROCESS_FAMILIES.has(input.family) ? `${input.family} needs an outer mission command terminal` : null;
+  return selectedRunner(input) === 'pi' ? 'pi needs an outer mission command terminal' : null;
 }
 
 function reconcilePreviousTerminalSessions(input: RunSessionInput, identity: AgentRunIdentity & { repositoryKey: string }, deps: RunSessionDeps, configuration: ParallixConfiguration, useTmux: boolean, inheritedTerminal: boolean): void {

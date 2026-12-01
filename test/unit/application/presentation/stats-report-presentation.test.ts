@@ -37,3 +37,23 @@ test('durations read as ms, s or m and CPU microseconds read the same way (TASK-
     [365 * 86_400_000, '1y00mo'], [(365 + 65) * 86_400_000, '1y02mo']];
   for (const [ms, expected] of boundaries) { assert.equal(formatDuration(ms), expected, `${ms} ms`); }
 });
+
+test('only verbose stats show recent agent CPU receipts, bounded and ordered (PX-0068.04)', () => {
+  const base = verificationStatistics({ repositoryId: 'repo', history: [], operations: [], lifecycle: [] });
+  const runs = Array.from({ length: 25 }, (_, index) => {
+    const runId = `run-${index}`;
+    return { runId, missionId: 'mission', startedAt: new Date(index * 1000).toISOString(), role: 'review',
+      family: 'custom', runner: 'pi', cpuCoverage: 'measured' as const, state: 'exited' as const, exitCode: 1, signal: null,
+      model: null, provider: null, cpu: { userUs: 0, systemUs: 0, provenance: 'bash-time-waited-tree' as const, boundary: runId, parent: null } };
+  });
+  const report = { ...base, agentResources: { runs, cpuObservations: 25, cpuUs: 0 } };
+  for (const detail of ['full', 'summary'] as const) {
+    const result = renderVerificationStatistics(report, detail);
+    assert.ok(result.some(line => line.includes('Agent waited-tree CPU 0ms (observations 25/25')));
+    assert.ok(result.every(line => !line.startsWith('Agent CPU ')));
+  }
+  const verbose = renderVerificationStatistics(report, 'verbose');
+  const receipts = verbose.flatMap(line => /^Agent CPU mission\/(run-\d+) ·/.exec(line)?.[1] ?? []);
+  assert.deepEqual(receipts, runs.slice(5).reverse().map(run => run.runId));
+  assert.ok(verbose.some(line => line.includes('5 older receipts omitted')));
+});

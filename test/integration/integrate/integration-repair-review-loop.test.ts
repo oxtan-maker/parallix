@@ -1,6 +1,6 @@
-// TASK-2620 red-to-green reproduction for the supervised integration-repair
-// loop. A stale approval gives way to a successor round, where the
-// concurrent integration gate goes red before repair and re-review.
+// The stale-approval case exercises admission to a fresh concurrent round.
+// The repair case independently starts at that round's entry state and runs
+// a red integration gate through repair and re-review (TASK-2620).
 //
 // Durable assertions detect a run that skips the repair after the budget or
 // chains `px integrate` after `review` and merges the re-approved
@@ -36,7 +36,7 @@ import { recordApproval, recordImplementerResolution, recordRequestedChanges } f
 import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { verifiedPolicyTestsReceipt } from '../../../src/domain/repair-coverage.js';
-import { currentReviewRound, reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
+import { changeRevision, currentReviewRound, reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { createMissionAuthority } from '../../../src/composition/mission-authority.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
@@ -69,8 +69,74 @@ async function integrate(slug: string, worktree: string, args: string[] = []): P
   });
 }
 
-test('a stale approval and red gate lead to one repair and re-review before human approval (TASK-2620, PX-0079, PX-0081)', async (t) => {
-  const fixture = await openRepairFixture({ slug: 'px-2620', recordBaseline: true,
+function changeReviewedFeature(worktree: string) {
+  fs.writeFileSync(path.join(worktree, 'feature.txt'), 'changed after approval\n');
+  return changeRevision(seedGit(worktree, [
+    ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
+  ]));
+}
+
+test('a stale approval opens a fresh concurrent review round (TASK-2620, PX-0081)', async t => {
+  const fixture = await openRepairFixture({ slug: 'px-2620', recordBaseline: true, gateCommand: 'test -f feature.txt',
+    configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
+  t.after(() => fixture.close());
+  t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
+  const output: string[] = [];
+  const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
+  const previousLogger = setLogger({ log: capture, error: capture });
+  t.after(() => setLogger(previousLogger));
+  const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
+  const original = await fixture.load();
+  assert.equal(original.closedAt, null);
+  const originalRound = currentReviewRound(original.review!);
+  const changedCandidate = changeReviewedFeature(fixture.worktree);
+  setCommandPathProbe(() => '/fixture-agent');
+  setLauncherHealthProbe(() => ({ ok: true as const }));
+  const reviewed: string[] = [];
+  setWorkflowLaunchPort(({ prompt, worktree }) => ({
+    invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
+    resultPromise: (async () => {
+      assert.match(prompt, /^Mode: review\./m);
+      const current = await fixture.load();
+      const round = currentReviewRound(current.review!);
+      assert.equal(round.number, originalRound.number + 1);
+      assert.equal(round.subject.revision, changedCandidate);
+      const revision = round.reviewerPolicy?.revision ?? round.subject.revision;
+      reviewed.push(revision);
+      assert.deepEqual(await recordApproval(fixture.slug, {
+        revision, comment: 'Changed candidate verified', decidedAt: new Date().toISOString(), promotion: 'verdict',
+        result: reviewerResultAttribution(round.reviewer, { status: 0 }),
+      }, { missionStore: store, lifecycleService: lifecycle }), { outcome: 'recorded' });
+      return { status: 0, stdout: '', stderr: '' };
+    })(),
+  }));
+  const code = await run(['review', fixture.slug], { baseCwd: fixture.worktree, log: capture, error: capture });
+  assert.equal(code, 0, output.join('\n'));
+  const mission = await fixture.load();
+  assert.equal(mission.review!.rounds.length, original.review!.rounds.length + 1);
+  const priorRound = mission.review!.rounds[0];
+  assert.deepEqual(priorRound.subject, originalRound.subject, 'the prior round still names the original candidate');
+  assert.ok(priorRound.decision?.kind === 'approved');
+  const { revocation, supersession, ...judgment } = priorRound.decision;
+  assert.equal(revocation?.cause?.kind, 'stale-approval');
+  assert.equal(judgment.revision, fixture.approvedRevision);
+  assert.deepEqual(judgment, originalRound.decision, 'the stand-down preserves the prior judgment and its provenance');
+  assert.deepEqual(supersession, {
+    supersedingRevision: changedCandidate,
+    supersededAt: revocation?.revokedAt,
+    recordedBy: 'px review',
+  }, 'direct review records which candidate superseded the approval at stand-down');
+  assert.deepEqual(reviewed, [changedCandidate]);
+  const joined = `Started agent review, integration tests, and the human review request together for ${changedCandidate}`;
+  assert.ok(output.some(line => line.includes(joined)), 'the successor started the concurrent review plan');
+  const gate = readIntegrationGateResult(fixture.worktree);
+  assert.equal(gate?.status, 'passed');
+  assert.equal(gate.revision, changedCandidate, 'the concurrent gate verified the successor candidate');
+  assert.equal(mission.status, 'review', 'agent approval cannot advance the lane');
+});
+
+test('a red concurrent gate leads to one repair and re-review before human approval (TASK-2620, PX-0079)', async t => {
+  const fixture = await openRepairFixture({ slug: 'px-2621', state: 'approved-review', recordBaseline: true,
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
@@ -88,11 +154,17 @@ test('a stale approval and red gate lead to one repair and re-review before huma
   assert.equal(original.kind, 'found');
   const originalMission = original.mission;
   assert.equal(originalMission.closedAt, null);
-  const approvedRounds = originalMission.review!.rounds.length;
-  fs.writeFileSync(path.join(fixture.worktree, 'feature.txt'), 'changed after approval\n');
-  const changedCandidate = seedGit(fixture.worktree, [
-    ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
-  ]);
+  // Persist the successor at the boundary proved by the stale-approval case.
+  const initialCandidate = changeReviewedFeature(fixture.worktree);
+  const supersededAt = new Date().toISOString();
+  const superseded = recordApprovalSuperseded(originalMission.review!, {
+    supersedingRevision: initialCandidate, supersededAt, recordedBy: 'px review',
+  });
+  const freshReview = revokeApprovedDecision(superseded, currentReviewRound(superseded).number, {
+    revokedAt: supersededAt, revokedBy: 'operator', reason: 'The reviewed patch changed',
+    cause: { kind: 'stale-approval' },
+  }, { kind: 'stale', revision: initialCandidate });
+  await store.save({ ...originalMission, review: freshReview }, original.version);
 
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
@@ -107,6 +179,7 @@ test('a stale approval and red gate lead to one repair and re-review before huma
         // through the same decision owner without bootstrapping another CLI entry.
         const mission = await fixture.load();
         const round = mission.review!.rounds.at(-1)!;
+        if (prompts.review.length === 1) { assert.equal(round.subject.revision, initialCandidate); }
         const verdict = { comment: 'Repair verified', decidedAt: new Date().toISOString(),
           revision: round.reviewerPolicy?.revision ?? round.subject.revision,
           result: reviewerResultAttribution(round.reviewer, { status: 0 }) };
@@ -151,26 +224,17 @@ test('a stale approval and red gate lead to one repair and re-review before huma
   const events = await fixture.laneEvents();
 
   // The gate ran red and the bounded implementer budget attempted one repair.
-  assert.equal(mission.review!.rounds.length, approvedRounds + 2,
-    `the stale approval opens a fresh round and the repaired revision opens one re-review\n${output.join('\n')}`);
-  const originalRound = originalMission.review!.rounds[0];
-  const priorRound = mission.review!.rounds[0];
-  assert.deepEqual(priorRound.subject, originalRound.subject, 'the prior round still names the original candidate');
-  assert.ok(priorRound.decision?.kind === 'approved');
-  const { revocation, supersession, ...judgment } = priorRound.decision;
-  assert.equal(revocation?.cause?.kind, 'stale-approval');
-  assert.equal(judgment.revision, fixture.approvedRevision);
-  assert.deepEqual(judgment, originalRound.decision,
-    'the repair preserves the prior judgment and its provenance');
-  assert.deepEqual(supersession, {
-    supersedingRevision: changedCandidate,
-    supersededAt: revocation?.revokedAt,
-    recordedBy: 'px review',
-  }, 'direct review records which candidate superseded the approval at stand-down');
-  assert.equal(mission.review!.rounds[1]?.subject.revision, changedCandidate);
+  assert.equal(mission.review!.rounds.length, freshReview.rounds.length + 1,
+    `the repaired revision opens one re-review\n${output.join('\n')}`);
+  assert.deepEqual(mission.review!.rounds[0], freshReview.rounds[0],
+    'the repair preserves the withdrawn approval, its candidate and its provenance');
+  assert.equal(mission.review!.rounds[1]?.subject.revision, initialCandidate);
   assert.equal(prompts.repair.length, 1, 'the bounded repair budget attempted one repair');
   assert.equal(prompts.review.length, 2, 'the repaired revision received one independent re-review');
-  assert.equal(readIntegrationGateResult(fixture.worktree)?.status, 'passed', 'the real gate passed after the committed repair');
+  const repairedRound = currentReviewRound(mission.review!);
+  const gate = readIntegrationGateResult(fixture.worktree);
+  assert.equal(gate?.status, 'passed', 'the real gate passed after the committed repair');
+  assert.equal(gate.revision, repairedRound.subject.revision, 'the gate and re-review judged the same repaired revision');
   assert.ok(store.checkpointHistory, 'the production store must expose checkpoint history');
   const history = await store.checkpointHistory(mission.id);
   assert.deepEqual(history.find(version => version.checkpoint.name === 'CP-1')?.checkpoint.goalCheck,
@@ -185,16 +249,14 @@ test('a stale approval and red gate lead to one repair and re-review before huma
 
   // AC3: the repair agent sees the failed candidate, check and captured output.
   const repair = prompts.repair.join('\n');
-  assert.match(repair, new RegExp(changedCandidate), 'the repair prompt names the candidate that failed its tests');
+  assert.match(repair, new RegExp(initialCandidate), 'the repair prompt names the candidate that failed its tests');
   assert.match(repair, /Integration tests run \S+ failed on/, 'the repair prompt carries the failed policy tests join');
   assert.match(repair, /repaired\.txt is missing/, 'the repair prompt carries the captured gate output');
   // AC6: the re-review uses the normal reviewer contract and names the repaired interdiff.
-  const repairedRevision = String(mission.review!.rounds.at(-1)!.subject.revision);
-  const review = prompts.review.join('\n');
-  assert.notEqual(repairedRevision, fixture.approvedRevision, 'the re-reviewed round names the repaired commit');
+  const review = prompts.review[1];
+  assert.notEqual(repairedRound.subject.revision, initialCandidate, 'the re-reviewed round names the repaired commit');
   assert.match(review, /fullReviewArtifact/, 'the re-review points to the complete prior audit trail');
-  const repairedBaseline = mission.review!.rounds.at(-1)!.subject.baseline;
-  assert.ok(review.includes(`git diff ${repairedBaseline}..HEAD`), 'the re-review prompt names the repaired diff baseline');
+  assert.ok(review.includes(`git diff ${repairedRound.subject.baseline}..HEAD`), 'the re-review prompt names the repaired diff baseline');
 });
 
 test('public review resumes a completed tests repair with the provider disabled (TASK-2878)', async t => {

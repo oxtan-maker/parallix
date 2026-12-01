@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startPiWorker } from '../../../src/adapters/agents/pi-worker-client.js';
+import { probeProcessLiveness, processStartIdentity } from '../../../src/adapters/process/process-liveness.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
 
@@ -130,6 +133,98 @@ test('a Pi session that cannot be aborted still settles within its flush bound a
   assert.notEqual(child?.exitCode, null, 'no worker or wrapper survives the stop');
   assert.equal(child?.connected, false);
 });
+
+function identify(pid: number, group = false) { return { pid, startId: processStartIdentity(pid), group }; }
+type OwnedProcess = ReturnType<typeof identify>;
+const isLive = ({ pid, startId }: OwnedProcess) => probeProcessLiveness(pid, startId) === true;
+
+async function assertReaped(processes: readonly OwnedProcess[]): Promise<void> {
+  for (let attempt = 0; attempt < 30 && processes.some(isLive); attempt++) { await delay(10); }
+  for (const process of processes) { assert.equal(isLive(process), false, `process ${process.pid} was reaped`); }
+}
+
+function cleanUp(processes: readonly OwnedProcess[]): void {
+  for (const owned of processes.filter(isLive)) {
+    try { process.kill(owned.group ? -owned.pid : owned.pid, 'SIGKILL'); } catch { /* Already exited. */ }
+  }
+}
+
+const stalledWorkerEnvironment = () => ({ ...process.env, PARALLIX_NO_BUBBLEWRAP: '1', PI_WORKER_STALL_STARTUP: '1' });
+
+test('a timed Pi worker reaps the wrapper and tool when its startup exceeds the IPC flush bound (PX-0068.04)',
+  { timeout: 15000, skip: process.platform === 'win32' }, async t => {
+    const worktree = mkdtemp('pi-worker-flush-reap-');
+    const environment = stalledWorkerEnvironment();
+    const owned: OwnedProcess[] = [];
+    let requestStop: ((signal: NodeJS.Signals) => void) | undefined;
+    const receipts: unknown[] = [];
+    t.after(() => cleanUp(owned));
+    let output = '';
+    let toolStarted!: () => void;
+    const ready = new Promise<void>(resolve => { toolStarted = resolve; });
+    const pending = startPiWorker({ configuration: resolveConfiguration(environment), prompt: 'respond', worktree,
+      teeOptions: {
+        resourceBoundary: { boundary: 'pi-worker-flush', parent: null },
+        onProcessTreeCpu: receipt => receipts.push(receipt),
+        onSpawn(child) { owned.push(identify(child.pid!, true)); requestStop = child.terminateTree; },
+        stdoutSink: { write(chunk) {
+          output += String(chunk);
+          const tool = /tool-started (\d+)\n/.exec(output);
+          if (tool && owned.length === 1) { owned.push(identify(Number(tool[1]))); toolStarted(); }
+        } },
+        stderrSink: { write() {} },
+      },
+    }, { command: 'pi', args: [], options: { env: environment } }, async () => {}, worker);
+    await ready;
+    assert.ok(owned.every(isLive));
+    assert.ok(requestStop);
+    requestStop('SIGTERM');
+    const result = await pending;
+    assert.equal(result.status, 1);
+    assert.deepEqual(result.providerExit, { status: null, signal: 'SIGKILL' });
+    assert.deepEqual(receipts, [], 'the hard-killed wrapper produced no report');
+    await assertReaped(owned);
+  });
+
+test('a timed Pi worker reaps the wrapper and tool after its supervisor is killed (PX-0068.04)',
+  { timeout: 15000, skip: process.platform === 'win32' }, async t => {
+    const environment = stalledWorkerEnvironment();
+    const script = `
+      import { startPiWorker } from './src/adapters/agents/pi-worker-client.ts';
+      import { resolveConfiguration } from './src/composition/config.ts';
+      const worker = { command: process.execPath, args: JSON.parse(process.argv[2]) };
+      await startPiWorker({ configuration: resolveConfiguration(process.env), prompt: 'respond', worktree: process.argv[1],
+        teeOptions: {
+          resourceBoundary: { boundary: 'pi-worker-disconnect', parent: null },
+          onSpawn: child => console.log('timed-wrapper', child.pid),
+        },
+      }, { command: 'pi', args: [], options: { env: process.env } }, async () => {}, worker);
+    `;
+    const supervisor = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', script,
+      mkdtemp('pi-worker-disconnect-reap-'), JSON.stringify(worker.args)],
+    { env: environment, stdio: ['ignore', 'pipe', 'ignore'] });
+    const owned: OwnedProcess[] = [identify(supervisor.pid!)];
+    t.after(() => cleanUp(owned));
+    const closed = once(supervisor, 'close');
+    let output = '';
+    let observed: OwnedProcess[] | undefined;
+    for await (const chunk of supervisor.stdout) {
+      output += String(chunk);
+      const wrapper = /timed-wrapper (\d+)\n/.exec(output);
+      const tool = /tool-started (\d+)\n/.exec(output);
+      if (wrapper && owned.length === 1) { owned.push(identify(Number(wrapper[1]), true)); }
+      if (tool && owned.length === 2) {
+        owned.push(identify(Number(tool[1])));
+        observed = owned.slice(1);
+        assert.ok(observed.every(isLive));
+        supervisor.kill('SIGKILL');
+        break;
+      }
+    }
+    assert.ok(observed, output);
+    await assertReaped(observed);
+    assert.deepEqual(await closed, [null, 'SIGKILL']);
+  });
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   test(`parent ${signal} during a Pi worker run re-raises instead of returning a retryable result (TASK-2729)`, { timeout: 15000 }, async t => {

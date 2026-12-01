@@ -15,6 +15,9 @@ import type { OperationalHistoryEntry } from '../../../../src/application/ports/
 import { collectLocalStatsRecovery } from '../../../../src/adapters/review/stats-recovery-collector.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../../src/application/verification-policy/review-start-decision.js';
 
+import { renderVerificationStatistics } from '../../../../src/application/presentation/verification-statistics.js';
+import type { ProcessTreeCpuObservation, RunRecord } from '../../../../src/application/run-history-types.js';
+
 const instant = (ms: number) => new Date(Date.UTC(2026, 10, 2) + ms).toISOString();
 const operation = (): WorkflowOperation => ({ id: 'op', repositoryId: repositoryId('repo'), missionId: missionId('px-1'),
   requestKey: 'request', command: 'active:execute', generation: 1, phase: 'completed', providerStarted: true,
@@ -209,4 +212,52 @@ test('a malformed retained activity reports an unknown measurement', () => {
       sourceId: 'op', phase: 'review', state: 'invalid', revision: 'rev',
     }) }] });
   assert.ok(report.unknowns.includes('Malformed activity observation for px-1'));
+});
+
+test('FLOW CPU coverage follows the actual runner and measured boundary, not the configured family (PX-0068.04)', () => {
+  const lifecycle = [{ repositoryId: 'repo', missionId: 'px-1', fromStatus: 'integration', toStatus: 'done',
+    occurredAt: instant(40), trigger: 'land', agent: 'codex', idempotencyKey: 'px-1:coverage' }];
+  const receipt = (runId: string) => ({ userUs: 0, systemUs: 0, provenance: 'bash-time-waited-tree' as const, boundary: runId, parent: null });
+  const observed = (runId: string, family: string, coverage?: RunRecord['cpuMeasurement'], localProcessTreeCpu: ProcessTreeCpuObservation | null = null): RunRecord => ({
+    version: 1, runId, repositoryId: 'repo', missionId: 'px-1', captureKind: 'agent', operationId: 'op', operationGeneration: 1,
+    sourceId: runId, revision: 'rev', configuredModel: 'gpt-6.1-sol', dependencies: [], execution: { pid: 1, processIdentity: '11' },
+    role: 'review', family: agentFamily(family), runner: family, attempt: 1, terminalHost: 'pipe', hostFallbackReason: null, tmux: null,
+    supervisorPid: 1, state: 'exited', startedAt: instant(0), endedAt: instant(10), exitCode: 0, signal: null, providerSessionId: null,
+    redacted: false, streams: { stdout: { bytes: 0, retainedBytes: 0, omitted: [] }, stderr: { bytes: 0, retainedBytes: 0, omitted: [] } },
+    sources: [], omissions: [], ...(coverage === undefined ? {} : { cpuMeasurement: coverage }),
+    resources: { localProcessTreeCpu, provider: null } });
+  const died = (runId: string) => ({ boundary: runId, parent: null, measured: false, reason: 'the supervised pi process tree died on SIGTERM' });
+  const claimed = (boundary: string, parent: string | null = null) => ({ boundary, parent, measured: true, reason: null });
+  const runs: RunRecord[] = [{ ...observed('gap-pi', 'custom', died('gap-pi')), runner: 'pi' },
+    observed('claimed', 'pi', claimed('claimed')),
+    observed('wrong-boundary', 'pi', claimed('wrong-boundary'), receipt('unrelated')),
+    observed('wrong-parent', 'pi', claimed('wrong-parent', 'outer'), receipt('wrong-parent')),
+    { ...observed('abandoned', 'pi', { ...claimed('abandoned'), measured: false }), state: 'interrupted' as const, endedAt: null, exitCode: null },
+    observed('measured-zero', 'pi', { boundary: 'measured-zero', parent: null, measured: true, reason: null }, receipt('measured-zero')),
+    { ...observed('older-pi', 'pi'), runner: undefined },
+    { ...observed('older-codex', 'codex'), runner: undefined, signal: 'SIGTERM', exitCode: null },
+    { ...observed('older-custom', 'custom'), runner: undefined,
+      resources: { localProcessTreeCpu: null, provider: { provenance: 'provider-reported', provider: 'pi', model: null, values: [] } } },
+    observed('unsupported', 'pi', { boundary: null, parent: null, measured: false, reason: 'waited-tree CPU measurement is unavailable on win32' })];
+  const report = verificationStatistics({ repositoryId: 'repo', operations: [], history: [], lifecycle, runs });
+  const messages = (report.flowMissions[0]?.diagnostics ?? []).map(diagnostic => diagnostic.message);
+  assert.ok(messages.some(value => value.includes('run gap-pi') && value.includes('SIGTERM')), 'a named Pi boundary without a receipt stays a gap');
+  assert.ok(messages.some(value => value.includes('run older-codex') && value.includes('SIGTERM')), 'legacy instrumented runs still show a gap');
+  for (const id of ['claimed', 'wrong-boundary', 'wrong-parent']) {
+    assert.ok(messages.some(value => value.includes(`run ${id}`)), 'the named boundary requires a matching receipt');
+  }
+  assert.ok(report.flowMissions[0]?.diagnostics.some(value => value.sourceId === 'abandoned' && value.state === 'interrupted'
+    && value.message.includes('supervisor exited')));
+  assert.equal(messages.some(value => value.includes('measured-zero')), false, 'a measured zero is an observation, not a gap');
+  assert.ok(messages.some(value => /uninstrumented/.test(value) && value.includes('1 retained')));
+  assert.ok(messages.some(value => /coverage unknown/.test(value) && value.includes('1 retained')));
+  assert.ok(messages.some(value => /unsupported/.test(value) && value.includes('win32')), 'an unmeasurable platform is identified as unsupported');
+  assert.equal(report.agentResources.cpuObservations, 1, 'only the measured zero counts as an OS CPU observation');
+  assert.deepEqual(report.agentResources.runs.filter(run => run.missionId === 'px-1').map(run => [run.runId, run.runner, run.cpuCoverage]),
+    [['gap-pi', 'pi', 'gap'], ['claimed', 'pi', 'gap'], ['wrong-boundary', 'pi', 'gap'], ['wrong-parent', 'pi', 'gap'],
+      ['abandoned', 'pi', 'gap'], ['measured-zero', 'pi', 'measured'], ['older-pi', 'pi', 'uninstrumented'],
+      ['older-codex', 'codex', 'gap'], ['older-custom', 'pi', 'unknown'], ['unsupported', 'pi', 'unsupported']]);
+  const rendered = renderVerificationStatistics(report, 'verbose').join('\n');
+  assert.match(rendered, /Agent CPU px-1\/measured-zero · runner pi · exited, exit 0, signal null · userUs 0, systemUs 0, bash-time-waited-tree, boundary measured-zero, parent null/);
+  assert.doesNotMatch(rendered, /Agent CPU px-1\/wrong-parent/);
 });

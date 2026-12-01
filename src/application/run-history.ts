@@ -65,7 +65,7 @@ function join(...parts: string[]): string {
   return parts.join('/').replace(/\/{2,}/g, '/');
 }
 
-function effectiveState(record: RunRecord, isAlive: (_pid: number) => boolean): RunState {
+export function effectiveRunState(record: RunRecord, isAlive: (_pid: number) => boolean): RunState {
   return record.state === 'running' && !isAlive(record.supervisorPid) ? 'interrupted' : record.state;
 }
 
@@ -110,7 +110,7 @@ function readRecord(scope: RunHistoryScope, runId: string): RunLookup {
   try { record = retainedRunRecord(record); }
   catch { return { ok: false, error: 'malformed', detail: `run record ${runId} has an invalid agent family` }; }
   if (scope.acceptRecord && !scope.acceptRecord(record)) { return { ok: false, error: 'malformed', detail: `run record ${runId} is not attributed to this scope` }; }
-  const state = effectiveState(record, scope.isAlive);
+  const state = effectiveRunState(record, scope.isAlive);
   let executionProbeUnavailable = false;
   const execution = observeRunExecution(record, state, { executionAlive: scope.executionAlive, onInconclusive: () => { executionProbeUnavailable = true; } });
   return { ok: true, run: { record, state, execution, ...(executionProbeUnavailable ? { executionProbeUnavailable } : {}),

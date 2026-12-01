@@ -138,6 +138,8 @@ export type StartAgentLoopState = {
 
 export type PreparedLaunch = {
   launcher: AgentLauncher;
+  /** The runner the launcher actually implements; `chosen` can be a configured alias such as `custom`. */
+  runner: string | null;
   agentEnv: NodeJS.ProcessEnv;
   resume: boolean;
   sessionId: string | null;

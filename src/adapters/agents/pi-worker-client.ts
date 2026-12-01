@@ -9,7 +9,9 @@ import { createOutputWatchdog, type NoOutputWatchdog } from '../process/output-w
 import { processTreeMeasurement, type SpawnTeeOptions, type SupervisedChild } from '../process/spawn-tee.js';
 import type { RenderSink } from './agent-stream-view.js';
 import type { PiWorkerMessage, PiWorkerObservation, PiWorkerResult as Result } from './pi-worker-protocol.js';
+import { PI_WORKER_ISOLATED_GROUP } from './pi-worker-protocol.js';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
+import type { AgentProcessResult } from './agent-process-types.js';
 
 /**
  * The process surface the client drives. Production spawns the real confined
@@ -109,12 +111,22 @@ function reportWorkerTreeCpu(measured: ReturnType<typeof processTreeMeasurement>
   try { request.teeOptions?.onProcessTreeCpu?.(processTreeCpu); } catch { /* A resource report cannot change the run outcome. */ }
 }
 
+function workerEnvironment(request: PiWorkerRequest, inherited: NodeJS.ProcessEnv, detached: boolean,
+  measured: ReturnType<typeof processTreeMeasurement>): NodeJS.ProcessEnv {
+  const boundary = measured ? request.teeOptions?.resourceBoundary : undefined;
+  const environment: NodeJS.ProcessEnv = {
+    ...inherited,
+    [PI_WORKER_ISOLATED_GROUP]: detached ? '1' : undefined,
+    ...(boundary ? { PARALLIX_RESOURCE_BOUNDARY: boundary.boundary } : {}),
+  };
+  for (const key of DECISION_CREDENTIAL_ENV) { delete environment[key]; }
+  return environment;
+}
+
 /** The worker inherits the launch environment without changing the parent's. */
-export function startPiWorker(request: PiWorkerRequest, invocation: { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } }, clearStaleMarker: () => Promise<void>, worker: CliInvocation = cliInvocation(process.argv[1]), deps: PiWorkerClientDeps = {}): Promise<Result> {
+export function startPiWorker(request: PiWorkerRequest, invocation: { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } }, clearStaleMarker: () => Promise<void>, worker: CliInvocation = cliInvocation(process.argv[1]), deps: PiWorkerClientDeps = {}): Promise<Result & Pick<AgentProcessResult, 'providerExit'>> {
   const startedAt = new Date().toISOString();
   const cli = worker;
-  const environment = { ...invocation.options.env };
-  for (const key of DECISION_CREDENTIAL_ENV) { delete environment[key]; }
   return new Promise((resolve) => {
     let result: Result | null = null;
     let observed: PiWorkerObservation | null = null;
@@ -126,8 +138,9 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
     const spawnChild: PiWorkerSpawn = deps.spawn ?? ((command, args, options) => spawn(command, args, options));
     const measured = measureWorkerTree(confined, request);
     const launch = measured?.launch ?? confined;
+    const detached = process.platform !== 'win32';
     const child = spawnChild(launch.command, launch.args, {
-      cwd: request.worktree, env: environment, detached: process.platform !== 'win32',
+      cwd: request.worktree, detached, env: workerEnvironment(request, invocation.options.env, detached, measured),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced',
     });
     const watchdog = createOutputWatchdog(request.teeOptions?.noOutputWatchdog, { ...invocation, pid: child.pid });
@@ -155,7 +168,7 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
     process.once('exit', parentExit);
     process.on('SIGTERM', parentSignal);
     process.on('SIGINT', parentSignal);
-    const finish = (error: Error | null, signal: NodeJS.Signals | null = null) => {
+    const finish = (error: Error | null, code: number | null = null, signal: NodeJS.Signals | null = null) => {
       if (settled) { return; }
       settled = true;
       watchdog.clear();
@@ -164,7 +177,8 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
       process.removeListener('exit', parentExit);
       process.removeListener('SIGTERM', parentSignal); process.removeListener('SIGINT', parentSignal);
       const failure = timedOut ? Object.assign(new Error('No output before configured liveness deadline'), { code: 'NO_OUTPUT_TIMEOUT' }) : error;
-      resolve(result ? mergeResultObservation(result, observed) : interruptedWorkerResult(observed, failure ?? null, signal, startedAt));
+      const outcome = result ? mergeResultObservation(result, observed) : interruptedWorkerResult(observed, failure, signal, startedAt);
+      resolve({ ...outcome, providerExit: { status: code, signal } });
       // Give the launch continuation one event-loop turn to finalize durable run
       // history before the default signal action terminates this parent.
       const reraisedSignal = cancelSignal;
@@ -183,8 +197,14 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
         );
       }
     });
-    child.once('error', error => finish(error));
-    child.once('close', (_code, signal) => finish(null, signal));
+    let childError: Error | null = null;
+    const onError = (error: Error) => {
+      childError = error;
+      if (child.pid === undefined) { finish(error); }
+      else { stop(); }
+    };
+    child.once('error', onError);
+    child.once('close', (code, signal) => finish(childError, code, signal));
     const maxNoOutput = request.teeOptions?.noOutputWatchdog?.maxNoOutputMs;
     if (maxNoOutput && Number.isFinite(maxNoOutput) && maxNoOutput > 0) {
       deadline = setTimeout(() => {
@@ -196,6 +216,6 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
       request.teeOptions?.onSpawn?.(child as SupervisedChild);
       const { prompt, worktree, resume, sessionId, model, maxTransientRetries } = request;
       child.send({ kind: 'run', request: { prompt, worktree, resume, sessionId, model, maxTransientRetries } });
-    } catch (error) { stop(); finish(error as Error); }
+    } catch (error) { onError(error as Error); }
   });
 }

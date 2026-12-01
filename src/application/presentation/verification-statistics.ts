@@ -29,18 +29,33 @@ function appendControlledComparisons(lines: string[], report: VerificationStatis
   }
 }
 
+const AGENT_CPU_RECEIPT_LIMIT = 20;
+
+function appendAgentCpuReceipts(lines: string[], report: VerificationStatistics): void {
+  const receipts = report.agentResources.runs.filter(run => run.cpu !== null)
+    .sort((left, right) => right.startedAt.localeCompare(left.startedAt) || left.runId.localeCompare(right.runId));
+  for (const run of receipts.slice(0, AGENT_CPU_RECEIPT_LIMIT)) {
+    const cpu = run.cpu!;
+    lines.push(`Agent CPU ${run.missionId}/${run.runId} · runner ${run.runner ?? 'unknown'} · ${run.state}, exit ${run.exitCode ?? 'null'}, signal ${run.signal ?? 'null'} · userUs ${cpu.userUs}, systemUs ${cpu.systemUs}, ${cpu.provenance}, boundary ${cpu.boundary}, parent ${cpu.parent ?? 'null'}`);
+  }
+  const omitted = receipts.length - AGENT_CPU_RECEIPT_LIMIT;
+  if (omitted > 0) { lines.push(`Agent CPU receipts: ${omitted} older receipts omitted. Use px history to inspect individual runs.`); }
+}
+
 /**
  * Shared wording and units; FLOW and stats never recalculate measurements. The `summary` detail keeps the measurements
- * and names how many debugging lines it leaves out; `full` prints every gate batch, comparison, profile and unknown.
+ * and names how many debugging lines it leaves out; `full` adds verification detail for FLOW.
+ * The CLI's `verbose` view also shows a bounded sample of recent agent CPU receipts.
  */
 export function renderVerificationStatistics(report: VerificationStatistics | null | undefined,
-  detail: 'summary' | 'full' = 'full'): readonly string[] {
+  detail: 'summary' | 'full' | 'verbose' = 'full'): readonly string[] {
   if (!report) {return ['Verification measurements: unavailable'];}
   const lines = [
     `Verification measurements · retained history · ${report.completedMissions} completed missions`,
     `Attempts ${report.attemptCount}; failures ${report.failureCount} (infrastructure ${report.infrastructureFailureCount}); reruns ${report.rerunCount}; reused proofs ${report.reusedProofCount}; incomplete ${report.incompleteCount}`,
     `Elapsed lifetime union ${value(report.endToEndMs, 'ms')}; gate execution union ${value(report.executionMs, 'ms')}; exclusive observed waiting ${value(report.waitingMs, 'ms')}; overlapping execution ${value(report.overlapMs, 'ms')}`,
     `OS waited-tree CPU ${value(report.cpuUs, 'us')} (observations ${report.cpuObservations}/${report.attemptCount}; partial when missing)`,
+    `Agent waited-tree CPU ${value(report.agentResources.cpuUs, 'us')} (observations ${report.agentResources.cpuObservations}/${report.agentResources.runs.length}; partial when missing)`,
     `Rerun execution ${value(report.rerun.wallMs, 'ms')}; CPU ${value(report.rerun.cpuUs, 'us')}`,
     `Failure-to-success recovery ${value(report.recovery.wallMs, 'ms')}; observed gate CPU ${value(report.recovery.cpuUs, 'us')}; repair activity ${value(report.repairMs, 'ms')}; re-review activity ${value(report.reReviewMs, 'ms')}`,
     `Observed gate DAG critical path ${value(report.criticalPathMs, 'ms')}; end-to-end workflow critical path unknown`,
@@ -57,6 +72,7 @@ export function renderVerificationStatistics(report: VerificationStatistics | nu
     return lines;
   }
   appendRankings(lines, report);
+  if (detail === 'verbose') { appendAgentCpuReceipts(lines, report); }
   appendComparisons(lines, report);
   lines.push(`Profiling evidence: ${report.profileReferences.join(', ') || 'none'}; profiling is optional and OS CPU is not a V8 sample count.`);
   appendControlledComparisons(lines, report);

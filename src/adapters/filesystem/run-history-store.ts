@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { incidentDirName } from '../../application/recovery-evidence.js';
+import { effectiveRunState } from '../../application/run-history.js';
 import { attributeRunRecord, legacyMissionTokens, retainedRunRecord } from '../../application/mission-terminal-compat.js';
 import { missionId } from '../../domain/mission.js';
 import { resolveCanonicalRepositoryId } from '../git/repository-identity.js';
@@ -44,7 +45,7 @@ const MAX_PENDING_REDACTION_CHARS = 64 * 1024;
 export interface OpenRunCaptureInput {
   /** Any checkout of the repository; history goes to its canonical root. */
   readonly worktree: string;
-  readonly identity: Pick<RunRecord, 'missionId' | 'repositoryId' | 'role' | 'family' | 'attempt'>;
+  readonly identity: Pick<RunRecord, 'missionId' | 'repositoryId' | 'role' | 'family' | 'attempt' | 'runner'>;
   readonly captureKind?: 'agent' | 'coordinator';
   readonly runId: string;
   readonly operationGeneration?: number | null;
@@ -54,6 +55,8 @@ export interface OpenRunCaptureInput {
   readonly terminalHost: RunTerminalHost;
   readonly hostFallbackReason?: string | null;
   readonly tmuxSocketPath?: string | null;
+  /** The boundary named for waited-tree CPU at open, or why no boundary could be named. */
+  readonly cpuMeasurement?: RunRecord['cpuMeasurement'];
   /** Configured credential redactor (TASK-2642 `resolveConfiguredCredentialRedactor`). */
   readonly redactor?: ((_: string) => string) | null;
   readonly supervisorPid?: number;
@@ -69,6 +72,8 @@ export interface FinishRunInput {
   readonly sources?: readonly RunSource[];
   readonly omissions?: readonly string[];
   readonly resources?: RunRecord['resources'];
+  /** Closes the boundary named at open: measured, or why it produced no receipt. */
+  readonly cpuMeasurement?: RunRecord['cpuMeasurement'];
 }
 
 export interface RunCapture {
@@ -167,7 +172,10 @@ export function retainedRepositoryRunRecords(checkout: string): RunRecord[] {
       let record: RunRecord;
       try { record = JSON.parse(raw) as RunRecord; } catch { continue; }
       if (record.runId !== runId) { continue; }
-      try { records.push(retainedRunRecord(record)); }
+      try {
+        const retained = retainedRunRecord(record);
+        records.push({ ...retained, state: effectiveRunState(retained, supervisorAlive) });
+      }
       catch { /* a record with an invalid agent family stays unattributed */ }
     }
   }
@@ -308,6 +316,11 @@ function captureOperationId(file: string): string | null {
   try { return (JSON.parse(fs.readFileSync(file, 'utf8')) as RunRecord).operationId ?? null; } catch { return null; }
 }
 
+function streamCoverage(streams: Record<RunStreamName, StreamWriter>): RunRecord['streams'] {
+  const coverage = (stream: StreamWriter) => ({ bytes: stream.bytes, retainedBytes: stream.retained, omitted: [...stream.omitted] });
+  return { stdout: coverage(streams.stdout), stderr: coverage(streams.stderr) };
+}
+
 /** Open durable capture for one run; writes the `running` record immediately. */
 export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
   if (!isRunHistoryId(input.runId)) { throw new Error('Invalid retained capture id'); }
@@ -347,6 +360,7 @@ export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
     configuredModel: input.configuredModel ?? null,
     dependencies: input.dependencies ?? null,
     execution,
+    cpuMeasurement: input.cpuMeasurement ?? null,
     resources: { localProcessTreeCpu: null, provider: null },
     terminalHost,
     tmux: tmuxSocketPath ? { socketPath: tmuxSocketPath, sessions: [...sessions] } : null,
@@ -357,10 +371,7 @@ export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
     signal: null,
     providerSessionId: null,
     redacted: redactor !== null,
-    streams: {
-      stdout: { bytes: streams.stdout.bytes, retainedBytes: streams.stdout.retained, omitted: [...streams.stdout.omitted] },
-      stderr: { bytes: streams.stderr.bytes, retainedBytes: streams.stderr.retained, omitted: [...streams.stderr.omitted] },
-    },
+    streams: streamCoverage(streams),
     sources: [],
     omissions: [],
     ...patch,
@@ -405,6 +416,7 @@ export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
         sources: [...(result.sources ?? [])],
         omissions: [...(result.omissions ?? [])],
         resources: result.resources ?? { localProcessTreeCpu: null, provider: null },
+        ...(result.cpuMeasurement === undefined ? {} : { cpuMeasurement: result.cpuMeasurement }),
       });
       writeAtomic(recordPath, JSON.stringify(finished, null, 2));
       return finished;
@@ -478,6 +490,7 @@ function captureIdentity(input: OpenRunCaptureInput) {
     captureKind: input.captureKind ?? 'agent',
     role: input.identity.role,
     family: input.identity.family,
+    runner: input.identity.runner ?? null,
     attempt: input.identity.attempt,
     hostFallbackReason: input.hostFallbackReason ?? null,
     supervisorPid: input.supervisorPid ?? process.pid,

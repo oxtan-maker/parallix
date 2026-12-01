@@ -116,7 +116,7 @@ function renderStatsResult(result: StatsCommandResult, { mission, range, rootDir
     }
 
   }
-  return `${report}\n\n${renderVerificationStatistics(result.verification, verbose ? 'full' : 'summary').join('\n')}\n\n${renderVerificationModelStatistics(result.verification).join('\n')}`;
+  return `${report}\n\n${renderVerificationStatistics(result.verification, verbose ? 'verbose' : 'summary').join('\n')}\n\n${renderVerificationModelStatistics(result.verification).join('\n')}`;
 }
 
 const STATS_VALUE_FLAGS: Readonly<Record<string, 'mission' | 'outputFile' | 'today' | 'from' | 'to'>> = {

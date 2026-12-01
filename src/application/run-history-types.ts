@@ -113,6 +113,18 @@ export interface RunSource {
   readonly complete: boolean;
 }
 
+/** Whether a launch named a measurable OS waited-tree boundary and whether it produced a receipt. */
+export interface RunCpuMeasurement {
+  /** The named boundary, or null when the platform cannot measure a waited tree. */
+  readonly boundary: string | null;
+  /** The enclosing boundary this one nests in, when nested. */
+  readonly parent: string | null;
+  /** True when the boundary produced a receipt, including a measured zero. */
+  readonly measured: boolean;
+  /** Observed reason the named boundary produced no receipt, when it did not. */
+  readonly reason: string | null;
+}
+
 /** One stream's retained bytes; offsets are byte offsets into the stored stream. */
 export interface RunStreamCoverage {
   /** Bytes the stream produced (after redaction, when redaction ran). */
@@ -140,6 +152,13 @@ export interface RunRecord {
   /** Explicit causal predecessors; [] is an observed root, null/absent is historical unknown. */
   readonly dependencies?: readonly string[] | null;
   readonly execution?: { readonly pid: number; readonly processIdentity: string | null } | null;
+  /**
+   * The runner the launcher actually selected for this launch. `family` can be
+   * a configured alias such as `custom`, so coverage decisions read this.
+   */
+  readonly runner?: string | null;
+  /** Waited-tree CPU coverage for this launch. Older writers could omit the boundary metadata. */
+  readonly cpuMeasurement?: RunCpuMeasurement | null;
   readonly resources?: {
     readonly localProcessTreeCpu: ProcessTreeCpuObservation | null;
     readonly provider: ProviderResourceObservation | null;
@@ -170,6 +189,45 @@ export interface RunRecord {
 /** One owner for the concrete model retained for an agent run. */
 export function agentRunModel(run: RunRecord): string | null {
   return run.configuredModel ?? run.resources?.provider?.model ?? null;
+}
+
+export function agentRunRunner(run: RunRecord): string | null {
+  if (run.runner !== undefined) { return run.runner; }
+  if (run.family !== 'custom') { return run.family; }
+  // The legacy custom launchers report these fixed provider identities.
+  const reported = run.resources?.provider?.provider;
+  return reported === 'pi' || reported === 'opencode' ? reported : null;
+}
+
+/** How one retained run's OS waited-tree CPU is covered, from observed facts only. */
+export type WaitedTreeCpuCoverage = 'measured' | 'gap' | 'unsupported' | 'uninstrumented' | 'unknown';
+
+export function matchingAgentCpuReceipt(receipt: ProcessTreeCpuObservation | null | undefined, boundary: string | null,
+  measurement?: Pick<RunCpuMeasurement, 'parent'> | null): ProcessTreeCpuObservation | null {
+  return receipt && typeof boundary === 'string' && boundary.length > 0 && receipt.boundary === boundary
+    && (measurement ? receipt.parent === measurement.parent : receipt.parent === null || typeof receipt.parent === 'string')
+    && receipt.provenance === 'bash-time-waited-tree'
+    && Number.isFinite(receipt.userUs) && receipt.userUs >= 0
+    && Number.isFinite(receipt.systemUs) && receipt.systemUs >= 0 ? receipt : null;
+}
+
+export function agentCpuReceipt(run: RunRecord): ProcessTreeCpuObservation | null {
+  const measurement = run.cpuMeasurement;
+  const receipt = run.resources?.localProcessTreeCpu;
+  const boundary = measurement ? measurement.boundary : receipt?.boundary ?? null;
+  return matchingAgentCpuReceipt(receipt, boundary, measurement);
+}
+
+const LEGACY_MEASURED_RUNNERS = new Set(['codex', 'claude', 'vibe', 'qwen', 'opencode']);
+
+export function waitedTreeCpuCoverage(run: RunRecord): WaitedTreeCpuCoverage {
+  if (agentCpuReceipt(run)) { return 'measured'; }
+  if (run.cpuMeasurement) { return run.cpuMeasurement.boundary === null ? 'unsupported' : 'gap'; }
+  if (run.resources === undefined || (run.family === 'pi' && run.runner === undefined)) { return 'uninstrumented'; }
+  // Legacy CLI launchers named a boundary even before they retained that metadata.
+  // The custom family alone cannot identify which launcher actually executed.
+  const runner = agentRunRunner(run);
+  return run.execution && runner && LEGACY_MEASURED_RUNNERS.has(runner) ? 'gap' : 'unknown';
 }
 
 /** A stable, citable reference to bytes inside one run's stream. */

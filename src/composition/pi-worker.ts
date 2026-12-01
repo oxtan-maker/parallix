@@ -1,4 +1,4 @@
-import { resolveProcessConfiguration } from './config.js';
+import { consumePiWorkerGroupIsolation, resolveProcessConfiguration } from './config.js';
 import type { PiWorkerMessage } from '../adapters/agents/pi-worker-protocol.js';
 
 // A stop signal is a finite flush opportunity, not a licence to linger: the run
@@ -9,10 +9,13 @@ const PI_WORKER_FLUSH_MS = 1500;
 /** Private child entry: the SDK and its tools inherit only this process's environment. */
 export function runPiWorker(): void {
   if (!process.send) { throw new Error('Pi session worker requires its parent IPC channel'); }
+  const isolatedGroup = consumePiWorkerGroupIsolation();
   const interrupt = new AbortController();
   const reap = () => {
     if (process.platform !== 'win32') {
-      try { process.kill(-process.pid, 'SIGKILL'); } catch { /* The confinement parent may own the group. */ }
+      // The worker belongs to the supervisor's dedicated group even when the
+      // waited-tree wrapper or sandbox owns its leader PID.
+      try { process.kill(isolatedGroup ? 0 : -process.pid, 'SIGKILL'); } catch { /* Group unavailable. */ }
     }
     process.exit(1);
   };

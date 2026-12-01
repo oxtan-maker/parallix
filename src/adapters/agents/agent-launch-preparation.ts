@@ -3,7 +3,6 @@ import { git } from '../git/git.js';
 import * as fmt from "../../application/presentation/cli-format.js";
 import { resolveReviewArtifactDir } from "../config/product-config.js";
 import { RESUME_CAPABLE, LAUNCHERS, resolveNoOutputWatchdogConfig, resolveCustomLauncher } from "./launcher-selection.js";
-import { resolveCustomRunner } from "../config/product-config.js";
 import { filterBlockedFallback } from "./agent-block-selection.js";
 import { resolveSandboxProfile } from "../process/bubblewrap.js";
 import { selectConfinement, supportsNativeSandbox, ConfinementBlockedError, isBubblewrapDisabled, isBubblewrapAvailable, BUBBLEWRAP_COMMAND } from "../process/confinement.js";
@@ -257,20 +256,10 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
 async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null): Promise<PreparedLaunch> {
   const { step, log, opts, worktree } = deps;
 
-  // For custom agent, resolve the actual launcher based on configuration.
-  // resolveCustomRunner/resolveCustomLauncher default to process.cwd()
-  // when worktree is undefined, so this must not be gated behind worktree
-  // truthiness (LAUNCHERS has no "custom" key, so skipping this branch
-  // silently drops the launcher to undefined and later crashes the launch).
-  let launcher = LAUNCHERS[state.chosen || ''];
-  let customRunner: string | undefined;
-  if (state.chosen === 'custom') {
-    launcher = resolveCustomLauncher(worktree as string);
-    customRunner = resolveCustomRunner(worktree as string);
-  }
-  if (deps.launchAgentFn) {
-    launcher = deps.launchAgentFn;
-  }
+  const { launcher, runner } = deps.launchAgentFn ? { launcher: deps.launchAgentFn, runner: null }
+    : chosen === 'custom' ? resolveCustomLauncher(worktree)
+      : { launcher: LAUNCHERS[chosen], runner: chosen };
+  const customRunner = chosen === 'custom' ? runner ?? undefined : undefined;
   log(fmt.status('INFO', `Selected agent for step "${step}": ${fmt.agent(chosen, chosen, customRunner)}${state.iteration > 1 ? ` (attempt ${state.iteration})` : ''}`));
 
   // Enforce the agent family as the Forgejo identity (ADR 0029 / architecture migration).
@@ -331,5 +320,5 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
       log(fmt.status('INFO', 'Custom-agent capacity is saturated; waiting for an available slot.'));
     }, root => tryAcquireCustomCapacity(root, deps.configuration))
     : null;
-  return { launcher, agentEnv, resume, sessionId, launchSessionMarkerPort, sessionRole, actualPrompt, model, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };
+  return { launcher, runner, agentEnv, resume, sessionId, launchSessionMarkerPort, sessionRole, actualPrompt, model, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };
 }

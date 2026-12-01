@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { __setSdkForTest } from '../../../src/adapters/agents/pi-session-runtime.js';
 import { runPiWorker } from '../../../src/composition/pi-worker.js';
 
@@ -11,6 +11,11 @@ __setSdkForTest({
     continueRecent: () => { mode = 'recent'; return {}; },
   },
   createAgentSession: async () => {
+    if (process.env.PI_WORKER_STALL_STARTUP === '1') {
+      const tool = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      process.stdout.write(`tool-started ${tool.pid}\n`);
+      await new Promise<void>(() => {});
+    }
     let text = '';
     let releaseHang: (() => void) | null = null;
     let abortReleases = true;

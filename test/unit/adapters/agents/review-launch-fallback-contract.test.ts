@@ -15,6 +15,7 @@ import type { SessionMarkerPort } from '../../../../src/application/domain-ports
 import type { AgentLauncherInput } from '../../../../src/adapters/agents/agent-process-types.js';
 import type { StartAgentOptions } from '../../../../src/adapters/agents/agent-launch-context.js';
 import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
+import { missionRunsDir } from '../../../../src/adapters/filesystem/run-history-store.js';
 
 // Regression provenance: TASK-1036.
 
@@ -73,8 +74,8 @@ test('startAgent carries reviewer stdin isolation to the native process boundary
   let stdinPolicy: unknown;
   setBubblewrapProbeForTest(() => true);
   try {
-    await startAgent('review', {
-      configuration: resolveConfiguration(environment), worktree, prompt: 'review', agent: 'claude', stdinPolicy: 'ignore',
+    const { result } = await startAgent('review', {
+      configuration: resolveConfiguration(environment), worktree, slug: 'task-7', prompt: 'review', agent: 'claude', stdinPolicy: 'ignore',
       isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
       detectLimitHitFn: () => null, log: () => {}, launchAgentFn: input => {
         stdinPolicy = input.teeOptions?.stdinPolicy;
@@ -82,6 +83,10 @@ test('startAgent carries reviewer stdin isolation to the native process boundary
       },
     });
     assert.equal(stdinPolicy, 'ignore');
+    assert.ok(result.runId);
+    const retained = JSON.parse(fs.readFileSync(path.join(missionRunsDir(worktree, 'task-7'), result.runId, 'run.json'), 'utf8'));
+    assert.equal(retained.family, 'claude');
+    assert.equal(retained.runner, null, 'an injected launcher supplies no observed runner identity (PX-0068.04)');
   } finally {
     setBubblewrapProbeForTest(null);
     fs.rmSync(worktree, { recursive: true, force: true });

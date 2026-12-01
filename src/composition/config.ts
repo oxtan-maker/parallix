@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
+import { PI_WORKER_ISOLATED_GROUP } from '../adapters/agents/pi-worker-protocol.js';
 import { VERIFICATION_WORKFLOW_ENV, verificationWorkflowTag } from '../adapters/config/verification-environment.js';
 
 type Source = Readonly<Record<string, string | undefined>>;
@@ -127,9 +128,16 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
   });
 }
 
-/** Resolve from the live process environment; the single ambient read of the application. */
+/** Resolve configuration from the live process environment. */
 export function resolveProcessConfiguration(): ParallixConfiguration {
   return resolveConfiguration(process.env);
+}
+
+/** Consume the private launch marker before the Pi SDK or its tools can inherit it. */
+export function consumePiWorkerGroupIsolation(): boolean {
+  const isolated = process.env[PI_WORKER_ISOLATED_GROUP] === '1';
+  delete process.env[PI_WORKER_ISOLATED_GROUP];
+  return isolated;
 }
 
 function resolveGitIdentity(source: Source) {

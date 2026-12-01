@@ -14,7 +14,7 @@ import { bulkStorageProbe } from '../../../../src/adapters/process/bulk-storage.
 
 // Doubles for the tmux probe, config and repository key; no real tmux or git.
 
-function setup(host: 'pipe' | 'tmux', whenUnavailable: 'fallback' | 'fail' = 'fallback', available = false) {
+function setup(host: 'auto' | 'pipe' | 'tmux', whenUnavailable: 'fallback' | 'fail' = 'fallback', available = false) {
   const worktree = mkdtemp('px-run-session-');
   const logs: string[] = [];
   const deps = {
@@ -135,6 +135,8 @@ test('available tmux hosts the launch and records the attach target (TASK-2643)'
     assert.equal(rec.tmux.sessions.length, 1);
     assert.equal(rec.tmux.sessions[0], 'task-7');
     assert.ok(logs.some(line => line.includes('px attach task-7')));
+    session.finish({ status: 1 });
+    assert.match(record(worktree, session.runId).cpuMeasurement.reason, /closed with code 1/);
   } finally {
     hosted.cleanup();
   }
@@ -277,6 +279,7 @@ test('a refused prepared launch settles its reservation without invoking a provi
     agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null,
     actualPrompt: 'fixture', model: null, watchdogConfig: null, effectiveProfile: null, nativeSandbox: false,
     customReservation: { bindChild: () => {}, release: () => { releases++; } },
+    runner: null,
   };
   await assert.rejects(launchPrepared(prepared, { configuration: resolveConfiguration({}), step: 'execute', slug: null,
     worktree: undefined, role: null, stdinPolicy: 'inherit', onLaunch: undefined, unrefChild: false, log: () => {},
@@ -438,14 +441,17 @@ test('verdict-first Pi shutdown retains the observed model, session and telemetr
 test('a Pi worker run reports the CPU of the process tree it waited for (TASK-2867.07)', async t => {
   const { startPiWorker } = await import('../../../../src/adapters/agents/pi-worker-client.js');
   const worker = piWorkerDouble(t, false);
-  const spawned: { command: string; args: string[] }[] = [];
+  const spawned: { command: string; args: string[]; env?: NodeJS.ProcessEnv }[] = [];
   const reported: unknown[] = [];
   const resultPromise = startPiWorker({ prompt: 'review the branch', worktree: 'fixture',
     teeOptions: { resourceBoundary: { boundary: 'review-custom-a1-x', parent: null }, onProcessTreeCpu: observation => reported.push(observation) } },
-    { command: 'px-pi-worker-double', args: [], options: { env: {} } }, async () => {}, { command: 'px', args: [] },
-    { spawn: (command, args) => { spawned.push({ command, args }); return worker.child; } });
+    { command: 'px-pi-worker-double', args: [], options: { env: { PARALLIX_RESOURCE_BOUNDARY: 'parent' } } },
+    async () => {}, { command: 'px', args: [] },
+    { spawn: (command, args, { env }) => { spawned.push({ command, args, env }); return worker.child; } });
   // The wrapper's second argument names the file its `time` report is read from.
   assert.equal(spawned[0]!.command, 'bash');
+  assert.equal(spawned[0]!.env?.PARALLIX_RESOURCE_BOUNDARY, 'review-custom-a1-x',
+    'a measurement started inside the Pi worker can name this receipt as its parent');
   fs.writeFileSync(spawned[0]!.args[3]!, '0,25 0,50\n');
   worker.publish({ kind: 'result', result: { status: 0, signal: null, stdout: '', stderr: '', error: null, sessionId: null, provider: null, model: null,
     telemetry: null, transientRetries: 0, startedAt: new Date().toISOString(), endedAt: new Date().toISOString() } });
@@ -568,7 +574,7 @@ test('operator cancellation finalizes observed run metadata before re-raising th
     },
     agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null,
     actualPrompt: 'review the branch', model: 'configured-model', watchdogConfig: null,
-    customReservation: null, effectiveProfile: null, nativeSandbox: false,
+    customReservation: null, effectiveProfile: null, nativeSandbox: false, runner: 'pi',
   };
 
   const launched = await launchPrepared(prepared, { configuration, step: 'execute', slug: 'task-7', worktree,
@@ -586,4 +592,114 @@ test('operator cancellation finalizes observed run metadata before re-raising th
   assert.deepEqual(launched.result.providerResources, finished.resources.provider,
     'run history and stage recording receive the same named provider observation (TASK-2846.03)');
   assert.equal(launched.result.status, 1, 'operator cancellation is not rewritten as provider success');
+  assert.equal(finished.exitCode, null);
+  assert.equal(finished.signal, signal);
+});
+
+// PX-0068.04: the actual runner, not the configured family, decides whether a
+// supervised waited-tree CPU receipt is measurable, and a named boundary that
+// yields no receipt keeps an evidence-supported reason in the same record.
+
+test('a native Pi worker launch names the supervised boundary and persists its receipt (PX-0068.04)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const session = openRunSession({ ...input, family: 'pi', runner: 'pi' }, deps)!;
+  assert.deepEqual(session.teeOptions.resourceBoundary, { boundary: session.runId, parent: null },
+    'the Pi adapter supervises a child process, so its waited tree is measurable');
+  assert.equal(typeof session.teeOptions.onProcessTreeCpu, 'function', 'the worker reports its receipt to the supervisor');
+  session.observeExecution(process.pid);
+  session.teeOptions.onProcessTreeCpu?.({ userUs: 29_585_000, systemUs: 0, provenance: 'bash-time-waited-tree',
+    boundary: session.runId, parent: null });
+  session.finish({ status: 0, signal: null, sessionId: 'worker-session', provider: 'pi', model: 'edge0_145b', telemetry: null });
+  const finished = record(worktree, session.runId);
+  assert.equal(finished.runner, 'pi', 'the actual runner stays durable next to the configured family');
+  assert.deepEqual(finished.resources.localProcessTreeCpu, { userUs: 29_585_000, systemUs: 0,
+    provenance: 'bash-time-waited-tree', boundary: session.runId, parent: null });
+  assert.deepEqual(finished.cpuMeasurement, { boundary: session.runId, parent: null, measured: true, reason: null });
+});
+
+test('custom-to-Pi dispatch records the actual runner and persists the receipt on a failed exit (PX-0068.04)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const session = openRunSession({ ...input, family: 'custom', runner: 'pi' }, deps)!;
+  session.observeExecution(process.pid);
+  session.teeOptions.onProcessTreeCpu?.({ userUs: 4_000_000, systemUs: 500_000, provenance: 'bash-time-waited-tree',
+    boundary: session.runId, parent: null });
+  session.finish({ status: 1, signal: null, sessionId: null, provider: 'pi', model: null, telemetry: null });
+  const finished = record(worktree, session.runId);
+  assert.equal(finished.family, 'custom', 'the configured family is preserved');
+  assert.equal(finished.runner, 'pi', 'the runner selected by launcher selection is what FLOW measures');
+  assert.deepEqual(finished.resources.localProcessTreeCpu, { userUs: 4_000_000, systemUs: 500_000,
+    provenance: 'bash-time-waited-tree', boundary: session.runId, parent: null }, 'a failed exit still keeps its CPU receipt');
+  assert.equal(finished.exitCode, 1, 'the recorded exit matches the observed process outcome');
+  assert.equal(finished.cpuMeasurement.measured, true);
+});
+
+test('a tree-killed worker keeps its true terminal after an IPC verdict and records the missing receipt (PX-0068.04)', async t => {
+  const { worktree, deps, input } = setup('auto', 'fallback', true);
+  const probe = t.mock.fn(deps.probe);
+  const { awaitAgentResult } = await import('../../../../src/adapters/agents/agent-launch-process.js');
+  const { startPiWorker } = await import('../../../../src/adapters/agents/pi-worker-client.js');
+  const worker = piWorkerDouble(t, false);
+  const session = openRunSession({ ...input, family: 'custom', runner: 'pi' }, { ...deps, probe })!;
+  const result = startPiWorker({ prompt: 'review the branch', worktree,
+    teeOptions: { ...session.teeOptions, onSpawn: child => session.observeExecution(child.pid!) } },
+  { command: 'pi', args: [], options: { env: {} } }, async () => {}, { command: 'px', args: [] },
+  { spawn: () => worker.child });
+  worker.publish({ kind: 'result', result: {
+    ...observedPiSession, status: 0, signal: null, stdout: '', stderr: '', error: null, transientRetries: 0,
+    startedAt: new Date().toISOString(), endedAt: new Date().toISOString(),
+  } });
+  const outcome = await awaitAgentResult(result, async () => true, worker.child, () => {},
+    async () => { worker.settle(null, 'SIGTERM'); });
+  assert.equal(outcome.completedAuthoritatively, true);
+  session.finish(outcome);
+  const finished = record(worktree, session.runId);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(finished.terminalHost, 'pipe');
+  assert.equal(finished.execution.pid, worker.child.pid);
+  assert.equal(finished.signal, 'SIGTERM', 'termination is not rewritten as a provider exit');
+  assert.equal(finished.exitCode, null);
+  assert.equal(finished.resources.localProcessTreeCpu, null, 'a boundary whose report was never written has no receipt');
+  assert.equal(finished.cpuMeasurement.boundary, session.runId, 'the named boundary remains the measured-boundary evidence');
+  assert.equal(finished.cpuMeasurement.measured, false);
+  assert.match(finished.cpuMeasurement.reason, /SIGTERM/);
+  assert.ok(finished.omissions.some((line: string) => /waited-tree CPU/i.test(line)), 'the gap is stated where the history is read');
+});
+
+test('a supervised launch that never spawned records that fact instead of a silent gap (PX-0068.04)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const session = openRunSession({ ...input, family: 'custom', runner: 'pi' }, deps)!;
+  session.finish({ status: null, signal: null, provider: 'pi', telemetry: null });
+  const finished = record(worktree, session.runId);
+  assert.equal(finished.execution, null);
+  assert.equal(finished.cpuMeasurement.measured, false);
+  assert.match(finished.cpuMeasurement.reason, /no spawned process|never spawned/i);
+});
+
+test('a measured zero CPU receipt counts as measured (PX-0068.04)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const session = openRunSession({ ...input, family: 'pi', runner: 'pi' }, deps)!;
+  session.observeExecution(process.pid);
+  session.teeOptions.onProcessTreeCpu?.({ userUs: 0, systemUs: 0, provenance: 'bash-time-waited-tree',
+    boundary: session.runId, parent: null });
+  session.finish({ status: 0, signal: null, provider: 'pi', telemetry: null });
+  const finished = record(worktree, session.runId);
+  assert.deepEqual(finished.resources.localProcessTreeCpu, { userUs: 0, systemUs: 0,
+    provenance: 'bash-time-waited-tree', boundary: session.runId, parent: null });
+  assert.equal(finished.cpuMeasurement.measured, true, 'a measured zero is an observation, not a missing receipt');
+});
+
+test('a platform without waited-tree measurement names no boundary and says so (PX-0068.04)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    const session = openRunSession({ ...input, family: 'pi', runner: 'pi' }, deps)!;
+    assert.equal(session.teeOptions.resourceBoundary, undefined, 'no bash time wrapper is built where it cannot run');
+    session.finish({ status: 0, signal: null, provider: 'pi', telemetry: null });
+    const finished = record(worktree, session.runId);
+    assert.equal(finished.cpuMeasurement.boundary, null, 'an unsupported measurement is not a measured boundary');
+    assert.match(finished.cpuMeasurement.reason, /win32/);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
 });

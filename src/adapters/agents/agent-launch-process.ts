@@ -50,6 +50,13 @@ export async function stopLaunchedChild(child: ({ pid?: number } & Pick<Supervis
   }
 }
 
+async function stopRejectedLaunch(runner: PreparedLaunch['runner'], child: SupervisedChild | null,
+  result: Promise<AgentProcessResult> | undefined): Promise<AgentProcessResult | undefined> {
+  await stopLaunchedChild(child);
+  // Pi's client reports the terminal and CPU together when the worker closes.
+  if (runner === 'pi' && child?.pid && result) { return await result.catch(() => undefined); }
+}
+
 export async function awaitAgentResult(
   resultPromise: Promise<AgentProcessResult>,
   authoritativeCompletion: StartAgentLoopDeps['authoritativeCompletion'],
@@ -84,7 +91,7 @@ export async function awaitAgentResult(
   // stopped by us. Keep its real exit state so durable run history cannot report
   // an interrupted provider process as a clean provider exit (px-0036.01).
   return { ...stopped, status: 0, signal: null, error: null, failureReason: undefined, completedAuthoritatively: true,
-    providerExit: { status: stopped.status ?? null, signal: stopped.signal ?? null } };
+    providerExit: stopped.providerExit ?? { status: stopped.status ?? null, signal: stopped.signal ?? null } };
 }
 
 
@@ -134,6 +141,7 @@ function openLaunchRunSession(prepared: PreparedLaunch, deps: LaunchPreparedDeps
     slug,
     role: sessionRole ?? deps.role ?? step,
     family: chosen,
+    runner: prepared.runner,
     attempt,
     model,
     log: (line) => log(line)
@@ -221,7 +229,7 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
         // A rejecting launch callback (a refused authoritative boundary, a
         // failed current-work publication) must not leave the already-spawned
         // agent running: stop it, then propagate the failure (TASK-2582 F4).
-        await stopLaunchedChild(launchedChild);
+        result = await stopRejectedLaunch(prepared.runner, launchedChild, resultPromise);
         throw err;
       }
     }

@@ -31,7 +31,7 @@ import { missionId, missionLabels, type Mission } from '../../../src/domain/miss
 import { repositoryId } from '../../../src/domain/repository.js';
 import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, reviewStatus, startReview } from '../../../src/domain/review.js';
 import { seedGit } from '../../fixtures/git-repository.js';
-import { copyRepairSchema } from '../../lib/integration-repair-fixture.js';
+import { copyRepairGitMetadata, copyRepairSchema } from '../../lib/integration-repair-fixture.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
 
 const tmp = mkdtemp('task-2555-');
@@ -51,10 +51,8 @@ function repository(name: string, configuration?: object): { root: string; appro
   fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v1\n');
   fs.writeFileSync(path.join(root, 'contract.txt'), 'contract v1\n');
   if (configuration) { fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify(configuration)); }
+  copyRepairGitMetadata(root);
   seedGit(root, [
-    ['init', '-q', '-b', 'main'],
-    ['config', 'user.email', 'test@example.invalid'],
-    ['config', 'user.name', 'Test'],
     ['config', 'commit.gpgsign', 'false'],
     ['add', '.'], ['commit', '-qm', 'base'], ['checkout', '-qb', branch],
   ]);
@@ -65,10 +63,29 @@ function repository(name: string, configuration?: object): { root: string; appro
   return { root, approved };
 }
 
-function backlogTransition(root: string): string {
+function backlogTransition(root: string, nextBranch?: string): string {
   fs.mkdirSync(path.join(root, 'backlog', 'tasks'), { recursive: true });
   fs.writeFileSync(path.join(root, 'backlog', 'tasks', 'task.md'), 'status: ready-for-integration\n');
-  return seedGit(root, [['add', 'backlog'], ['commit', '-qm', 'backlog transition'], ['rev-parse', 'HEAD']]);
+  const transition = [['add', 'backlog'], ['commit', '-qm', 'backlog transition'], ['rev-parse', 'HEAD']];
+  if (nextBranch) { transition.push(['checkout', '-q', nextBranch]); }
+  return seedGit(root, transition);
+}
+
+function resolveFixtureConflict(root: string): void {
+  // Run the real fixture setup in one shell so coverage instrumentation does
+  // not fork the Node test worker separately for every Git command.
+  const prepared = spawnSync('sh', ['-e', '-s', '--', branch], { cwd: root, encoding: 'utf8', input: `
+git commit -qam 'upstream absorbs importer change and edits contract'
+git checkout -q "$1"
+status=0
+git rebase main >&2 || status=$?
+printf '%s\\n' "$status"
+git diff --name-only --diff-filter=U
+printf '%s\\n' 'upstream contract with mission change' > contract.txt
+git add contract.txt
+` });
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.deepEqual(prepared.stdout.trim().split('\n'), ['1', 'contract.txt'], prepared.stderr);
 }
 
 async function approvedMission(root: string, approved: string) {
@@ -128,24 +145,15 @@ test('a completed conflict rebase carries the judged approval when upstream abso
     const receipt = readIntegrationGateResult(root);
     assert.equal(receipt?.status, 'passed');
     assert.equal(receipt.revision, approved);
-    const transition = backlogTransition(root);
+    const transition = backlogTransition(root, 'main');
 
-    git(root, 'checkout', '-q', 'main');
     fs.writeFileSync(path.join(root, 'importer.txt'), 'importer v2\n');
     fs.writeFileSync(path.join(root, 'contract.txt'), 'upstream contract\n');
-    seedGit(root, [
-      ['commit', '-qam', 'upstream absorbs importer change and edits contract'],
-      ['checkout', '-q', branch],
-    ]);
-    const paused = spawnSync('git', ['-C', root, 'rebase', 'main'], { encoding: 'utf8' });
-    assert.equal(paused.status, 1, paused.stderr);
-    assert.equal(git(root, 'diff', '--name-only', '--diff-filter=U'), 'contract.txt');
-    fs.writeFileSync(path.join(root, 'contract.txt'), 'upstream contract with mission change\n');
-    git(root, 'add', 'contract.txt');
+    resolveFixtureConflict(root);
     assert.equal(await rebase(root, store), 0);
     const candidate = git(root, 'rev-parse', 'HEAD');
     const snapshot = new VerificationReadSnapshot();
-    const identity = createGitChangeIdentity(root, snapshot.git);
+    const identity = createGitChangeIdentity(root, snapshot.git, { snapshotBranchHeads: true });
     const approvedPatch = identity.changeIdentity(approved, 'main');
     const candidatePatch = identity.changeIdentity(candidate, 'main');
     assert.ok(approvedPatch && candidatePatch);

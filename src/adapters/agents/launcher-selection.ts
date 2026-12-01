@@ -55,9 +55,9 @@ const RESOLVERS: {[key: string]: (_configuration?: ParallixConfiguration) => str
 };
 
 // Runtime dispatch for custom agent family based on configured runner
-function resolveCustomLauncher(worktree: string) {
+function resolveCustomLauncher(worktree?: string) {
   const runner = resolveCustomRunner(worktree);
-  return LAUNCHERS[runner];
+  return { runner, launcher: LAUNCHERS[runner] };
 }
 
 const RESUME_CAPABLE = new Set(['claude', 'codex', 'custom', 'qwen']);

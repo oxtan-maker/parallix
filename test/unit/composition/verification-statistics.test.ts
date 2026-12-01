@@ -14,10 +14,10 @@ import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { REVIEW_START_OUTCOME_EVENT } from '../../../src/application/verification-policy/review-start-outcome.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
-import { RUN_RECORD_FILE } from '../../../src/application/run-history-types.js';
+import { RUN_RECORD_FILE, type RunRecord } from '../../../src/application/run-history-types.js';
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 
-function retainAgentRun(historyRoot: string, repositoryId: string, missionId: string, runId: string): void {
+function retainAgentRun(historyRoot: string, repositoryId: string, missionId: string, runId: string, facts: Partial<RunRecord> = {}): void {
   const dir = path.join(historyRoot, missionId, runId);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, RUN_RECORD_FILE), JSON.stringify({
@@ -26,6 +26,7 @@ function retainAgentRun(historyRoot: string, repositoryId: string, missionId: st
     tmux: null, state: 'exited', startedAt: '2026-11-01T00:00:00.000Z', endedAt: '2026-11-01T00:01:00.000Z',
     exitCode: 0, signal: null, providerSessionId: null, redacted: false, sources: [], omissions: [],
     streams: { stdout: { bytes: 0, retainedBytes: 0, omitted: [] }, stderr: { bytes: 0, retainedBytes: 0, omitted: [] } },
+    ...facts,
   }));
 }
 
@@ -59,7 +60,7 @@ test('repository verification narrows only the FLOW retained-run producer (PX-00
   assert.equal(flowRunScope, flowMissions, 'only the expensive per-Mission FLOW producer uses the weekly scope');
 });
 
-test('repository verification still observes agent runs outside the delivery cohort (PX-0055.04)', async () => {
+test('repository verification still observes agent runs outside the delivery cohort (PX-0055.04)', async t => {
   const root = registeredMkdtemp('px-0055.04-run-population-');
   try {
     const checkout = path.join(root, 'repository');
@@ -67,7 +68,16 @@ test('repository verification still observes agent runs outside the delivery coh
     const configuration = resolveConfiguration({ PARALLIX_HOME: path.join(root, 'operator') });
     const repositoryId = resolveCanonicalRepositoryId(checkout);
     // One delivered mission and one open mission, each with one retained agent run.
-    retainAgentRun(historyRoot, repositoryId, 'delivered-mission', 'execute-codex-a1-deliv1');
+    const abandoned = 'execute-codex-a1-deliv1';
+    const supervisorPid = 123_456;
+    const kill = process.kill;
+    t.mock.method(process, 'kill', (pid: number, signal?: number | NodeJS.Signals) => {
+      if (pid === supervisorPid && signal === 0) { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); }
+      return kill(pid, signal);
+    });
+    retainAgentRun(historyRoot, repositoryId, 'delivered-mission', abandoned, { supervisorPid,
+      state: 'running', endedAt: null, exitCode: null, execution: { pid: 123_457, processIdentity: 'started' },
+      cpuMeasurement: { boundary: abandoned, parent: null, measured: false, reason: null } });
     retainAgentRun(historyRoot, repositoryId, 'open-mission', 'execute-codex-a1-open01');
     const { db } = await initOperatorState({ configuration });
     const lifecycle = new SqliteBoardLaneEventRepository(db);
@@ -82,6 +92,8 @@ test('repository verification still observes agent runs outside the delivery coh
       'the per-Mission FLOW projection stays scoped to the delivery population');
     assert.deepEqual(statistics.agentResources.runs.map(run => run.missionId).sort(), ['delivered-mission', 'open-mission'],
       'the verification breakdown owns the repository-wide agent-run population, so an open mission cannot be dropped silently');
+    assert.ok(statistics.flowMissions[0]!.diagnostics.some(diagnostic => diagnostic.sourceId === abandoned
+      && diagnostic.kind === 'coverage' && diagnostic.state === 'interrupted' && diagnostic.message.includes('supervisor exited')));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

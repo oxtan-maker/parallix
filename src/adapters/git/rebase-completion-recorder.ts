@@ -6,6 +6,7 @@ import type { CompletedRebaseLineage } from '../../domain/integration-validation
 import { verificationEquivalentRevision } from './revision-equivalence.js';
 
 type RebaseGitReader = (...args: Parameters<GitReader>) => Pick<ReturnType<GitReader>, 'status' | 'stdout'>;
+const COMPLETION_LOG = 'rebase-completions.jsonl';
 
 export interface RebaseCompletion {
   from: string;
@@ -39,7 +40,7 @@ export function readRebaseCompletions(root: string, gitRunner: RebaseGitReader =
 
 function readCompletionLog(state: string): RebaseCompletion[] {
   try {
-    return fs.readFileSync(path.join(state, 'rebase-completions.jsonl'), 'utf8')
+    return fs.readFileSync(path.join(state, COMPLETION_LOG), 'utf8')
       .split('\n').filter(Boolean).map(line => JSON.parse(line) as RebaseCompletion);
   } catch { return []; }
 }
@@ -187,7 +188,7 @@ if (process.argv[2] === 'rebase') {
     const mappings = input.toString('utf8').trim().split('\\n').filter(Boolean).map(line => line.trim().split(/\\s+/).slice(0, 2));
     const record = { from: read(['rev-parse', 'ORIG_HEAD']), to: read(['rev-parse', 'HEAD']),
       branch: read(['symbolic-ref', '--quiet', '--short', 'HEAD']), mappings };
-    fs.appendFileSync(${JSON.stringify(path.join(state, 'rebase-completions.jsonl'))}, JSON.stringify(record) + '\\n', { mode: 0o600 });
+    fs.appendFileSync(${JSON.stringify(path.join(state, COMPLETION_LOG))}, JSON.stringify(record) + '\\n', { mode: 0o600 });
   } catch { process.stderr.write('Parallix: could not record completed rebase; verification and integration gates will run again.\\n'); }
 }
 process.exitCode = status;

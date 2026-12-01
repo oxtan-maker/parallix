@@ -163,11 +163,15 @@ test('resolveCustomRunner defaults to opencode for invalid runner value', () => 
 
 // ---------- resolveCustomLauncher ----------
 
-test('resolveCustomLauncher returns opencode launcher for default config', () => {
+test('resolveCustomLauncher returns a matching runner and launcher from the same selection (PX-0068.04)', () => {
   const { resolveCustomLauncher } = launcherSelection;
-  const launcher = resolveCustomLauncher('/home/magnus/code/parallix-task-2208');
-  assert.equal(typeof launcher, 'function');
-  assert.equal(launcher.name, 'startOpencodeAgent');
+  const checkout = registeredMkdtemp('custom-launcher-');
+  assert.equal(resolveCustomLauncher(checkout).runner, 'opencode');
+  assert.equal(resolveCustomLauncher(checkout).launcher.name, 'startOpencodeAgent');
+  fs.writeFileSync(path.join(checkout, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { runners: { custom: 'pi' } } } }));
+  const { runner, launcher } = resolveCustomLauncher(checkout);
+  assert.equal(runner, 'pi');
+  assert.equal(launcher, launcherSelection.LAUNCHERS.pi);
 });
 
 // ---------- WORKFLOW_AGENT_NAMES ----------

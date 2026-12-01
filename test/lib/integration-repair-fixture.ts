@@ -64,6 +64,11 @@ export function copyRepairSchema(databasePath: string): void {
   fs.copyFileSync(path.join(templateRoot, 'template.db'), databasePath);
 }
 
+/** Give each case its own empty repository and local Git configuration. */
+export function copyRepairGitMetadata(repo: string): void {
+  fs.cpSync(path.join(templateRoot, '.git'), path.join(repo, '.git'), { recursive: true });
+}
+
 export const REVIEWER = agentFamily('codex');
 export const IMPLEMENTER = agentFamily('custom');
 
@@ -185,7 +190,7 @@ function seedRepairCheckout(tempRoot: string, options: RepairFixtureOptions) {
     fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Fixture.md`),
       `---\nid: ${slug.toUpperCase()}\ntitle: Fixture\nstatus: ${options.state === 'approved-review' ? 'review' : 'ready-for-integration'}\nassignee: [custom]\nlabels: []\n---\n`);
   }
-  fs.cpSync(path.join(templateRoot, '.git'), path.join(repo, '.git'), { recursive: true });
+  copyRepairGitMetadata(repo);
   seedGit(repo, [
     // Draft pins its base before opening review.
     ['config', `branch.mission/${slug}.parallixBase`, 'main'],
