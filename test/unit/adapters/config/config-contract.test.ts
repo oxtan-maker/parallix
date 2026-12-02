@@ -79,17 +79,17 @@ test('policy loader pins canonical identity across artifact replacement (TASK-28
     { kind: 'fixed', reason: 'hash-mismatch' });
 });
 
-test('repository pins the recalculated time-objective contract-v2 artifact (TASK-2867.08)', () => {
+test('repository pins the money-objective contract-v2 artifact', () => {
   const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'workflow.config.json'), 'utf8')) as {
     verificationPolicy: { artifact: string };
   };
   assert.deepEqual(config.verificationPolicy,
-    { artifact: 'config/verification-policy/time-policy.json' });
+    { artifact: 'config/verification-policy/money-policy.json' });
   const loaded = createPolicyArtifactLoader(repoRoot, config.verificationPolicy)();
   assert.ok(loaded.kind === 'artifact');
   assert.deepEqual([loaded.hash, loaded.artifact.schemaVersion, loaded.artifact.objective,
     loaded.artifact.parameterHash, loaded.artifact.solverVersion], [
-    '1609517f1330bf2b7cb727f73faf7adc52d4316bde079df03b1899fdaece866d', 2, 'time',
+    '96c7c325a2831cbd02f3433fc370a3a594f1a6eaedab5a4be3fadacba8a48b02', 2, 'money',
     'bcf8b6dde93499ebefccbd6e7ae072c1930f21c44401ee93c632bbcd535eb06d', 'd914110',
   ]);
 });

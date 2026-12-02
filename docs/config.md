@@ -38,15 +38,17 @@ effect.
 
 ## Verification policy
 
-`verificationPolicy.artifact` selects the policy file. Parallix validates it,
-pins its SHA-256 hash when review starts, and keeps that pin for the Mission.
-Artifacts use `schemaVersion` 2; `px config` shows the pinned identity or why the
-artifact is unusable.
+`verificationPolicy.artifact` selects the policy file and its optimization
+objective. `px config` shows the configured artifact's SHA-256 hash or why the
+artifact is unusable. Parallix pins that hash when a Mission enters review. If a
+Mission resumes with a different artifact configured, Parallix reports a hash
+mismatch and follows the fallback rules below.
 
-For each revision, the policy opens one concurrent round: it records the human
-request, starts agent review and integration tests, then waits for both
-automated results. If either fails, their findings and any current human change
-request become one repair. If both pass, the round waits for the human verdict.
+Schema version 2 uses the same concurrent round for both objectives. For each
+revision, the policy records the human request, starts agent review and
+integration tests, then waits for both automated results. If either fails,
+their findings and any current human change request become one repair. If both
+pass, the round waits for the human verdict.
 Landing still requires current agent, test and human passes plus an explicit
 landing command.
 
