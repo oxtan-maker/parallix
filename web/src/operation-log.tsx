@@ -56,8 +56,14 @@ export function withLiveProgress(snapshot: WebBoardSnapshot, live: LiveProgress)
   return { ...snapshot, operationLog: merged.slice(-OPERATION_LOG_LIMIT) };
 }
 
+interface LogTimeFormats {
+  readonly short: Intl.DateTimeFormat;
+  readonly detail: Intl.DateTimeFormat;
+  readonly zone: string;
+}
+
 /** Native disclosure keeps the complete instant available to keyboard and AT users. */
-function Timestamp({ source }: { source: string }) {
+function Timestamp({ source, formats }: { source: string; formats: LogTimeFormats }) {
   // Date-only and timezone-less strings do not identify an instant honestly.
   const instant = typeof source === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(source)
     ? new Date(source) : new Date(Number.NaN);
@@ -68,13 +74,9 @@ function Timestamp({ source }: { source: string }) {
   const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
   // Date.parse normalizes impossible calendar dates such as February 30.
   const valid = Number.isFinite(instant.getTime()) && day >= 1 && day <= daysInMonth;
-  const short = valid ? new Intl.DateTimeFormat('en-GB', {
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).format(instant) : 'Time unavailable';
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const detail = valid ? `${new Intl.DateTimeFormat('en-GB', {
-    dateStyle: 'full', timeStyle: 'long', hourCycle: 'h23',
-  }).format(instant)} (${zone}); source: ${source}` : source || 'No timestamp supplied';
+  const short = valid ? formats.short.format(instant) : 'Time unavailable';
+  const detail = valid ? `${formats.detail.format(instant)} (${formats.zone}); source: ${source}`
+    : source || 'No timestamp supplied';
   return <details style={{ display: 'inline-block', verticalAlign: 'top' }}>
     <summary aria-label={`${short} — full timestamp details`} style={{ cursor: 'pointer' }}>{short}</summary>
     <span>{detail}</span>
@@ -82,6 +84,14 @@ function Timestamp({ source }: { source: string }) {
 }
 
 export function OperationLog({ snapshot }: { snapshot: WebBoardSnapshot }) {
+  // Use one view of the browser's current time zone for this render.
+  const short = new Intl.DateTimeFormat('en-GB', {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+  const zone = short.resolvedOptions().timeZone;
+  const formats: LogTimeFormats = { short, zone, detail: new Intl.DateTimeFormat('en-GB', {
+    dateStyle: 'full', timeStyle: 'long', hourCycle: 'h23', timeZone: zone,
+  }) };
   return (
     <section
       aria-label="Operation log"
@@ -93,7 +103,7 @@ export function OperationLog({ snapshot }: { snapshot: WebBoardSnapshot }) {
       {snapshot.operationLog.length === 0 && <div style={{ color: C.faint }}>no operations recorded</div>}
       {snapshot.operationLog.map((entry, index) => (
         <div key={`${index}:${entry.operationId}:${entry.sequence ?? ''}`} style={{ color: C.dim, whiteSpace: 'pre-wrap' }}>
-          <Timestamp source={entry.timestamp} />{'  '}{entry.phase}{entry.message === entry.phase ? '' : `  ${entry.message}`}{'agent' in entry ? `  (${entry.agent})` : ''}
+          <Timestamp source={entry.timestamp} formats={formats} />{'  '}{entry.phase}{entry.message === entry.phase ? '' : `  ${entry.message}`}{'agent' in entry ? `  (${entry.agent})` : ''}
         </div>
       ))}
     </section>

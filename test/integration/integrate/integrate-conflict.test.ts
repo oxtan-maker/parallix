@@ -144,6 +144,8 @@ test('maybeDropStashAfterCollision keeps the stash unless identity and a benign 
     const gitRunner = (args: string[]) => {
       calls.push(args);
       if (args.includes('list')) { return { status: 0, stdout: `stash@{0}\0recordedobject\0On main: ${marker}\n`, stderr: '' }; }
+      if (args.includes('ls-tree')) { return { status: 0, stdout: `100644 blob ${'a'.repeat(40)}\tkept.txt\0`, stderr: '' }; }
+      if (args.includes('hash-object')) { return { status: 0, stdout: `${'a'.repeat(40)}\n`, stderr: '' }; }
       return { status: 0, stdout: args.includes('rev-parse') ? 'recordedobject\n' : '', stderr: '' };
     };
     const collision = { stdout: 'kept.txt already exists, no checkout', stderr: '', status: 1 };

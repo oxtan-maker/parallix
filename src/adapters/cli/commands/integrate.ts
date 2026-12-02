@@ -231,7 +231,7 @@ function composeIntegrationCheckout(): IntegrateWorkflowPorts['checkout'] {
     getUnresolvedIndexConflicts: rootDir => conflict.getUnresolvedIndexConflicts(rootDir),
     areAllBacklogOnlyConflicts: files => conflict.areAllBacklogOnlyConflicts(files),
     findExistingSquashCommit: (rootDir, slug) => conflict.findExistingSquashCommit(rootDir, slug),
-    findLandedSquashOnBaseBranch: (rootDir, slug) => conflict.findLandedSquashOnBaseBranch(rootDir, slug),
+    findLandedSquashOnBaseBranch: (rootDir, slug, proof) => conflict.findLandedSquashOnBaseBranch(rootDir, slug, proof),
     buildConflictResolutionPrompt: (slug, area, options) => conflict.buildConflictResolutionPrompt(slug, area, options),
     rewriteWorktreePaths: (taskFile, slug, options) => conflict.rewriteWorktreePaths(taskFile, slug, options),
   };

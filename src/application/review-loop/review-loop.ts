@@ -218,15 +218,14 @@ async function handleHumanCorrection(context: LoopContext, round: ReviewRound, f
     const recorded = await recordHumanCorrection(context, round, feedback);
     if (recorded !== 'recorded') { return recorded; }
   }
-  if (context.state.phase !== 'fixing') { context.state.transitionTo('fixing'); }
   context.state.disposition = 'REQUEST_CHANGES';
   return await runImplementerPhase(context, round, 'REQUEST_CHANGES');
 }
 
 async function runAutomatedReview(context: LoopContext, round: ReviewRound,
   dismissedApproval: boolean, repairSelected: boolean): Promise<RoundResult> {
-  const resumesRepair = context.state.phase === 'fixing'
-    && (repairSelected || operatorOverridesRound(context, round.attempt));
+  const resumesRepair = context.state.phase === 'fixing' && (repairSelected || operatorOverridesRound(context, round.attempt))
+    || context.state.phase === 'pending-approval' && repairSelected;
   const reviewed = await runReviewerPhase(context, round, dismissedApproval).catch(async error => {
     await abortConcurrentPolicyRound(context, round);
     throw error;

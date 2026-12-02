@@ -305,6 +305,7 @@ export interface ReviewPreparationWorkflowPorts {
   readonly declaredGateExecution?: {
     run(_commands: string[], _root: string, _log: ReviewPreparationLog): Promise<{
       ok: boolean; error?: string; gate?: string; stdout?: string; stderr?: string; exitCode?: number | null;
+      signal?: string | null; failureReason?: import('../../domain/failure-reason.js').FailureReason;
     }> | null;
   };
   readonly fileSystem: ReviewPreparationFileSystemPort;

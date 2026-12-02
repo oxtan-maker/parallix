@@ -109,6 +109,7 @@ describe("squash landing commit message", () => {
   function landing(root: string) {
     const abort = new Error('IntegrationAbort');
     const { publishMission } = createMissionLanding(stubIntegrateWorkflowPorts({
+      process: { cwd: () => root },
       git: {
         git: gitRun,
         getCurrentBranch: () => BRANCH,
@@ -233,12 +234,87 @@ describe("squash landing commit message", () => {
     }
   });
 
+  test('ordinary landed recovery requires the matching Git payload still on the base (px-0095.07)', () => {
+    const root = buildDetectionFixture();
+    const slug = 'task-9103';
+    const proof = { baseBranch: 'main', missionBranch: `mission/${slug}` };
+    try {
+      git(root, ['switch', '-qc', proof.missionBranch]);
+      fs.writeFileSync(path.join(root, 'README.md'), 'mission payload\n');
+      git(root, ['commit', '-qam', 'change the payload']);
+      git(root, ['switch', '-q', 'main']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), null, 'the Task line alone proves no delivery');
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), null, 'review and explicit recovery also check a surviving mission ref');
+      git(root, ['merge', '--squash', proof.missionBranch]);
+      git(root, ['commit', '-qm', TITLE, '-m', `Task: ${slug}`]);
+      const landed = git(root, ['rev-parse', 'HEAD']).trim();
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), landed);
+      git(root, ['restore', '--source', `${landed}^`, '--worktree', 'README.md']);
+      git(root, ['commit', '-qam', 'restore the previous document']);
+      fs.appendFileSync(path.join(root, 'README.md'), 'new change after the undo\n');
+      git(root, ['commit', '-qam', 'later change']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), null, 'the later change cannot revive the undone payload');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('landed recovery survives a later edit to a payload path and refuses a subsequent revert (px-0095.07)', () => {
+    const root = buildDetectionFixture();
+    const slug = 'task-9103';
+    const proof = { baseBranch: 'main', missionBranch: `mission/${slug}` };
+    const file = path.join(root, 'README.md');
+    const context = Array.from({ length: 10 }, (_, index) => `paragraph ${index + 1}\n`).join('');
+    try {
+      fs.writeFileSync(file, `old introduction\n${context}old ending\n`);
+      git(root, ['commit', '-qam', 'establish the shared document']);
+      git(root, ['switch', '-qc', proof.missionBranch]);
+      fs.writeFileSync(file, `mission introduction\n${context}old ending\n`);
+      git(root, ['commit', '-qam', 'update the introduction']);
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['merge', '--squash', proof.missionBranch]);
+      git(root, ['commit', '-qm', TITLE, '-m', `Task: ${slug}`]);
+      const landed = git(root, ['rev-parse', 'HEAD']).trim();
+
+      fs.writeFileSync(file, `mission introduction\n${context}later ending\n`);
+      git(root, ['commit', '-qam', 'update the ending in a later delivery']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), landed, 'ordinary retry must find the original delivery');
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), landed, 'explicit recovery must find it without a transition record');
+
+      git(root, ['revert', '--no-edit', landed]);
+      assert.equal(fs.readFileSync(file, 'utf8'), `old introduction\n${context}later ending\n`);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), null, 'the revert preserved the later edit but undid the delivery');
+      git(root, ['branch', '-D', proof.missionBranch]);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), null, 'removing the branch cannot make a reverted delivery eligible');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('TASK-2595: landed-squash detection still recognises the legacy mission/<slug>: subject', () => {
     const root = buildDetectionFixture();
     try {
       assert.ok(findExistingSquashCommit(root, 'task-9102'), 'the HEAD-scoped scan still finds the legacy-shape squash by subject prefix');
       assert.ok(findLandedSquashOnBaseBranch(root, 'task-9102'), 'the base-branch scan still finds the legacy-shape squash by subject prefix');
       assert.equal(findLandedSquashOnBaseBranch(root, 'task-9104'), null, 'an unrelated slug is never reported as landed');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('legacy recovery finds a squash imported by a merge after its mission ref is gone (px-0095.07)', () => {
+    const root = buildDetectionFixture();
+    const slug = 'task-9105';
+    try {
+      git(root, ['switch', '-qc', 'delivery']);
+      fs.writeFileSync(path.join(root, 'README.md'), 'delivered legacy payload\n');
+      git(root, ['commit', '-qam', `mission/${slug}: legacy delivery`]);
+      const landed = git(root, ['rev-parse', 'HEAD']).trim();
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['merge', '--no-ff', 'delivery', '-m', 'import legacy delivery']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), landed);
+      git(root, ['revert', '--no-edit', landed]);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), null, 'merged legacy history also identifies a revert');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -279,12 +355,11 @@ const executionContext = mockModule<typeof import('../../../src/adapters/git/mis
   function createFakeStore(status: MissionStatus) {
     return inMemoryTransitionStore(
       integrateCommandMission(SLUG, status, status === 'review' ? approvedReview(SLUG) : null),
-      { persist: false },
     );
   }
 
   function servicesFor() {
-    const store = createFakeStore('done');
+    const store = createFakeStore('integration');
     return {
       store,
       lifecycle: new MissionLifecycleService(store),

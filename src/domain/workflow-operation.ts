@@ -178,7 +178,7 @@ export function requestWorkflowStop(operation: WorkflowOperation, now: string): 
 export function loseWorkflowOwner(operation: WorkflowOperation, generation: number, liveness: false | null, now: string): WorkflowOperation {
   requireWorkflowOwner(operation, generation);
   return { ...operation, phase: liveness === false ? 'interrupted' : 'stopping', updatedAt: now,
-    reason: liveness === false ? 'Workflow owner exited; reconcile external effects before explicitly resuming'
+    reason: liveness === false ? `Workflow owner exited at generation ${generation}; reconcile external effects before explicitly resuming`
       : 'Workflow ownership is uncertain; replacement is refused until termination is confirmed' };
 }
 

@@ -5,8 +5,9 @@ import { waitForAdmission, type AdmissionWaitPolicy } from './admission-wait.js'
 import { isSameLiveProcess, processIdentity } from './process-liveness.js';
 import { gateDescendants, isLiveProcessGroup } from './process-group-liveness.js';
 
-type GateLeases = CustomAgentLeaseRepository & {
-  bindProcessGroup(_lease: string, _identity: { pid: number; startId: string }): void;
+type GateLeases = Pick<CustomAgentLeaseRepository, 'acquire'> & {
+  bindProcessGroup(_lease: string, _identity: { pid: number; startId: string }): Promise<void>;
+  releaseGate(_lease: string): Promise<void>;
 };
 
 /**
@@ -66,17 +67,17 @@ export class SharedGateAdmission implements GateAdmissionPort {
       return await action({
         signal: controller.signal,
         environment: { PARALLIX_GATE_OWNER: lease },
-        bindProcessGroup(pid) {
+        async bindProcessGroup(pid) {
           const identity = processIdentity(pid);
           if (!identity?.startId) { throw new Error('Cannot establish gate child identity'); }
-          leases!.bindProcessGroup(lease!, { pid, startId: identity.startId });
+          await leases!.bindProcessGroup(lease!, { pid, startId: identity.startId });
           groups.push({ pid, startId: identity.startId });
         },
       });
     } finally {
       try {
         await settleDescendants(lease, groups, controller.signal);
-        if (lease) { leases!.release(lease); }
+        if (lease) { await leases!.releaseGate(lease); }
       } finally {
         signal?.removeEventListener('abort', cancel);
         process.removeListener('SIGINT', cancel);

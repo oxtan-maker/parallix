@@ -76,6 +76,15 @@ export class SqliteDatabaseAdapter {
     const turn = new Promise<void>((resolve) => { release = resolve; });
     const queued = predecessor.then(() => turn);
     SqliteDatabaseAdapter.immediateWriterTurns.set(key, queued);
+    const releaseTurn = () => {
+      release();
+      void queued.then(() => {
+        // A successor may have joined the queue since this turn was released.
+        if (SqliteDatabaseAdapter.immediateWriterTurns.get(key) === queued) {
+          SqliteDatabaseAdapter.immediateWriterTurns.delete(key);
+        }
+      });
+    };
     let timer: NodeJS.Timeout | null = null;
     try {
       await Promise.race([
@@ -85,59 +94,22 @@ export class SqliteDatabaseAdapter {
         }),
       ]);
     } catch (error) {
-      release();
+      releaseTurn();
       throw error;
     } finally {
       if (timer) { clearTimeout(timer); }
     }
-    return () => {
-      release();
-      if (SqliteDatabaseAdapter.immediateWriterTurns.get(key) === queued) {
-        void queued.then(() => SqliteDatabaseAdapter.immediateWriterTurns.delete(key));
-      }
-    };
+    return releaseTurn;
   }
 
   /**
    * Open (or create) the database.
    */
   async open(config: DatabaseConfig): Promise<void> {
-    this.config = config;
-    // Clamp the timeout so local command failure remains bounded (ADR 0053).
-    const rawTimeout = typeof config.busyTimeoutMs === 'number' ? config.busyTimeoutMs : 5000;
-    const busyTimeout = Math.min(5000, Math.max(0, Math.floor(rawTimeout)));
-    this.busyTimeoutMs = busyTimeout;
-    const enableWal = config.enableWal !== false;
-
-    // Ensure parent directory exists
-    const parentDir = path.dirname(config.path);
-    if (!fs.existsSync(parentDir)) {
-      fs.mkdirSync(parentDir, { recursive: true });
+    this.openSync(config);
+    if (this._configuration.storage.debugSql) {
+      process.stderr.write(`[sql-open] ${config.path} (busyTimeout=${this.busyTimeoutMs}ms, wal=${config.enableWal !== false}, pid=${process.pid})\n`);
     }
-
-    this.db = new DatabaseSync(config.path);
-    const debug = this._configuration.storage.debugSql;
-    if (debug) {
-      process.stderr.write(`[sql-open] ${config.path} (busyTimeout=${busyTimeout}ms, wal=${enableWal}, pid=${process.pid})\n`);
-    }
-
-    // Enable foreign keys
-    this.db.exec('PRAGMA foreign_keys = ON;');
-
-    // Set bounded busy timeout (clamped to 0–5000, no string interpolation of caller value)
-    this.db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
-
-    // Enable WAL mode with safe fallback
-    if (enableWal) {
-      try {
-        this.db.exec('PRAGMA journal_mode = WAL;');
-      } catch {
-        // WAL not supported on this filesystem; continue with default journal mode.
-      }
-    }
-
-    this.inTransaction = false;
-    this.transactionDepth = 0;
   }
 
   /**
@@ -152,6 +124,7 @@ export class SqliteDatabaseAdapter {
    */
   openSync(config: DatabaseConfig): void {
     this.config = config;
+    // Clamp the timeout so local command failure remains bounded (ADR 0053).
     const rawTimeout = typeof config.busyTimeoutMs === 'number' ? config.busyTimeoutMs : 5000;
     const busyTimeout = Math.min(5000, Math.max(0, Math.floor(rawTimeout)));
     this.busyTimeoutMs = busyTimeout;
@@ -180,12 +153,18 @@ export class SqliteDatabaseAdapter {
   /** Synchronous counterpart of `execute`. */
   executeSync(sql: string, params?: readonly SQLInputValue[]): number {
     this.assertOpen();
-    if (params && params.length > 0) {
-      const result = this.db!.prepare(sql).run(...params);
-      return (result as { changes?: number }).changes ?? 0;
+    this.traceSql('exec', sql);
+    try {
+      if (params && params.length > 0) {
+        const result = this.db!.prepare(sql).run(...params);
+        return (result as { changes?: number }).changes ?? 0;
+      }
+      this.db!.exec(sql);
+      return 0;
+    } catch (error) {
+      this.writeFailureDiagnostic(this._configuration.storage.debugSql);
+      throw error;
     }
-    this.db!.exec(sql);
-    return 0;
   }
 
   /** Synchronous counterpart of `query`. */
@@ -251,26 +230,22 @@ export class SqliteDatabaseAdapter {
     return this.config?.path;
   }
 
+  get transactionOpen(): boolean { return this.db?.isTransaction ?? this.inTransaction; }
+
   /**
    * Execute a parameterized SQL statement.
    * Returns the number of rows changed/affected by the statement.
    */
   async execute(sql: string, params?: readonly SQLInputValue[]): Promise<number> {
+    return this.executeSync(sql, params);
+  }
+
+  /** Run an independent autocommit write after this process's immediate writers. */
+  async executeWithWriterTurn(sql: string, params: readonly SQLInputValue[]): Promise<void> {
     this.assertOpen();
-    const debug = this._configuration.storage.debugSql;
-    this.traceSql('exec', sql);
-    try {
-      if (params && params.length > 0) {
-        const result = this.db!.prepare(sql).run(...params);
-        return (result as { changes?: number }).changes ?? 0;
-      } else {
-        this.db!.exec(sql);
-        return 0;
-      }
-    } catch (err) {
-      this.writeFailureDiagnostic(debug);
-      throw err;
-    }
+    const release = await this.acquireImmediateWriter();
+    try { await this.execute(sql, params); }
+    finally { release(); }
   }
 
   /** One debug line per statement under PARALLIX_DEBUG_SQL, so a run's statement counts are observable. */
@@ -325,11 +300,12 @@ export class SqliteDatabaseAdapter {
   }
 
   /** Acquire SQLite's writer lock before a read/count/write admission decision. */
-  async beginImmediateTransaction(): Promise<void> {
+  async beginImmediateTransaction({ independent = false } = {}): Promise<void> {
     this.assertOpen();
-    if (this.inTransaction) { throw new Error('BEGIN IMMEDIATE cannot nest'); }
+    if (!independent && this.inTransaction) { throw new Error('BEGIN IMMEDIATE cannot nest'); }
     const release = await this.acquireImmediateWriter();
     try {
+      if (this.inTransaction) { throw new Error('BEGIN IMMEDIATE cannot nest'); }
       this.db!.exec('BEGIN IMMEDIATE;');
       this.inTransaction = true;
       this.transactionDepth = 1;
@@ -428,6 +404,11 @@ export class SqliteDatabaseAdapter {
    * Returns the backup file path.
    */
   async backup(): Promise<string> {
+    return this.backupSync();
+  }
+
+  /** Synchronous counterpart of `backup`. */
+  backupSync(): string {
     const dbPath = this.getPath();
     if (!dbPath) {
       throw new Error('Cannot back up: database is not open.');

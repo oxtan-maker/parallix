@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import childProcess, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { clearOperatorStateCache } from '../../src/adapters/sqlite/adapter-factory.js';
@@ -75,12 +76,12 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
       'assignee: [codex]', 'labels: [ai_sdlc]', 'dependencies: []', '---', '',
       'Disposable public CLI publication recovery exercise.', '',
     ].join('\n'));
-    const base = path.join(root, 'base');
     const initialRevision = seedGit(worktree, [
       ['init', '-qb', `mission/${slug}`],
       ['config', 'user.name', 'Disposable publication exercise'],
       ['config', 'user.email', 'fixture@example.invalid'],
       ['config', 'maintenance.auto', 'false'],
+      ['config', `branch.mission/${slug}.parallixBase`, 'main'],
       ['add', '.'],
       ['commit', '-qm', 'fixture'],
       ['worktree', 'add', '-qb', 'main', base],
@@ -89,36 +90,46 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     const pull = { number: 739, html_url: 'http://fixture/manual/repo/pulls/739', user: { login: 'codex' },
       head: { ref: `mission/${slug}`, sha: initialRevision }, base: { ref: 'main' }, state: 'open' };
 
-    provider = http.createServer(async (request, response) => {
-      let raw = '';
-      for await (const chunk of request) { raw += chunk; }
-      const url = new URL(request.url!, 'http://fixture');
+    // Both transports use the same provider state. Setup calls run in-process,
+    // where synchronous curl would block the loopback server. Recovery enters
+    // through the real CLI subprocess and reaches the server over HTTP.
+    const respond = (method: string, url: URL, authorization: string, body: Record<string, unknown>) => {
       const api = url.pathname.replace('/api/v1/repos/manual/repo', '');
-      const actor = String(request.headers.authorization ?? '').replace('token ', '').replace('-token', '') || 'unknown';
-      const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+      const actor = authorization.replace('token ', '').replace('-token', '') || 'unknown';
       const laterPage = Number(url.searchParams.get('page') ?? 1) > 1;
       let data: unknown = [];
       if (api === '/pulls') { data = laterPage ? [] : [pull]; }
       else if (/^\/pulls\/main\//.test(api)) { data = [pull]; }
       else if (api === '/pulls/739') { data = pull; }
-      else if (api === '/issues/739/comments' && request.method === 'GET') { data = laterPage ? [] : comments; }
-      else if (api === '/pulls/739/reviews' && request.method === 'GET') { data = laterPage ? [] : reviews; }
+      else if (api === '/issues/739/comments' && method === 'GET') { data = laterPage ? [] : comments; }
+      else if (api === '/pulls/739/reviews' && method === 'GET') { data = laterPage ? [] : reviews; }
       else if (/^\/pulls\/739\/reviews\/[^/]+\/comments$/.test(api)) { data = []; }
-      else if (api === '/issues/739/comments' && request.method === 'POST') {
+      else if (api === '/issues/739/comments' && method === 'POST') {
         const record = { id: comments.length + 1, body: String(body.body ?? ''), user: { login: actor },
           created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
         comments.push(record);
-        if (interruptNextComment) { interruptNextComment = false; request.socket.destroy(); return; }
+        if (interruptNextComment) {
+          interruptNextComment = false;
+          return { interrupted: true, data: record };
+        }
         data = record;
-      } else if (api === '/pulls/739/reviews' && request.method === 'POST') {
+      } else if (api === '/pulls/739/reviews' && method === 'POST') {
         const record = { id: reviews.length + 1, body: String(body.body ?? ''), state: String(body.event ?? ''),
           commit_id: body.commit_id ?? pull.head.sha, user: { login: actor }, submitted_at: new Date().toISOString(), dismissed: false };
         reviews.push(record);
         data = record;
       }
+      return { interrupted: false, data };
+    };
+    provider = http.createServer(async (request, response) => {
+      let raw = '';
+      for await (const chunk of request) { raw += chunk; }
+      const result = respond(request.method!, new URL(request.url!, 'http://fixture'),
+        String(request.headers.authorization ?? ''), raw ? JSON.parse(raw) : {});
+      if (result.interrupted) { request.socket.destroy(); return; }
       response.statusCode = 200;
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify(data));
+      response.end(JSON.stringify(result.data));
     });
     await new Promise<void>(resolve => provider!.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(provider.address() as import('node:net').AddressInfo).port}`;
@@ -182,30 +193,6 @@ esac
     env.PI_BIN = path.join(launcherBin, 'pi');
     env.OPENCODE_BIN = path.join(launcherBin, 'opencode');
     env.PARALLIX_FIXTURE_UNEXPECTED_LAUNCH = unexpectedLaunch;
-    const recoveryPath = env.PATH ?? process.env.PATH ?? '';
-    const interruptedRequest = path.join(root, 'interrupted-request.json');
-    const interruptBin = path.join(root, 'interrupt-bin');
-    fs.mkdirSync(interruptBin);
-    fs.writeFileSync(path.join(interruptBin, 'curl'), `#!/bin/sh
-method=
-url=
-while test "$#" -gt 0; do
-  if test "$1" = -X; then shift; method="$1"; fi
-  url="$1"
-  shift
-done
-if test "$method" = POST; then
-  body=$(cat)
-  printf '%s\\t%s\\n' "$url" "$body" > '${interruptedRequest}'
-  exit 7
-fi
-case "$url" in
-  *issues/739/comments*|*pulls/739/reviews*) data='[]' ;;
-  *pulls/739*) data='${JSON.stringify(pull)}' ;;
-  *) data='[${JSON.stringify(pull)}]' ;;
-esac
-printf '%s\\n200' "$data"
-`, { mode: 0o755 });
     for (const key of ['PARALLIX_MISSION_SOCKET', 'PARALLIX_MISSION_TERMINAL', 'PARALLIX_OPERATION_CAPTURE',
       'PARALLIX_RESOURCE_BOUNDARY', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_WORKFLOW_OPERATION']) { delete env[key]; }
     const run = (args: string[], childEnv = env) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
@@ -215,24 +202,39 @@ printf '%s\\n200' "$data"
       let output = '';
       child.stdout.on('data', chunk => { output += chunk; });
       child.stderr.on('data', chunk => { output += chunk; });
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`CLI timeout: ${args.join(' ')}`)); }, 20_000);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 20_000);
       child.once('error', error => { clearTimeout(timer); reject(error); });
-      child.once('exit', code => { clearTimeout(timer); resolve({ code, output }); });
+      child.once('close', code => {
+        clearTimeout(timer);
+        if (timedOut) { reject(new Error(`CLI timeout: ${args.join(' ')}`)); }
+        else { resolve({ code, output }); }
+      });
     });
     // Only recovery needs a new process. Arrange both rounds through the
     // production verb handlers with the already-open Mission authority.
-    const runInProcess = async (command: 'verdict' | 'resolve', args: string[], commandPath: string) => {
+    const runInProcess = async (command: 'verdict' | 'resolve', args: string[]) => {
       const output: string[] = [];
-      const previousPath = process.env.PATH;
       const previousCwd = process.cwd();
       const collect = (line: unknown) => { output.push(String(line)); };
       const previousLogger = setLogger({ log: collect, error: collect });
-      process.env.PATH = commandPath;
+      const nativeSpawn = childProcess.spawnSync;
+      childProcess.spawnSync = ((executable: string, argv: string[], settings: childProcess.SpawnSyncOptionsWithStringEncoding) => {
+        if (executable !== 'curl') { return nativeSpawn(executable, argv, settings); }
+        const url = new URL(argv.at(-1)!);
+        assert.equal(url.origin, origin);
+        assert.ok(url.pathname.startsWith('/api/v1/repos/manual/repo/'));
+        const method = argv[argv.indexOf('-X') + 1];
+        const authorization = argv.find(arg => arg.startsWith('Authorization: '))?.slice('Authorization: '.length) ?? '';
+        const result = respond(method, url, authorization, settings.input ? JSON.parse(String(settings.input)) : {});
+        const stdout = result.interrupted ? '' : JSON.stringify(result.data) + '\n200';
+        return { pid: 0, output: [null, stdout, ''], stdout, stderr: '', signal: null, status: result.interrupted ? 7 : 0 };
+      }) as typeof nativeSpawn;
+      syncBuiltinESMExports();
       try {
         process.chdir(worktree);
         const ports = reviewVerbPorts({
-          rootDir: worktree, configuration: resolveConfiguration({ ...env, PATH: commandPath }),
-          mission: { store, lifecycle },
+          rootDir: worktree, configuration: resolveConfiguration(env), mission: { store, lifecycle },
         });
         const createCommand = command === 'resolve' ? createResolveCommand : createVerdictCommand;
         await createCommand(ports)(args);
@@ -240,22 +242,18 @@ printf '%s\\n200' "$data"
       } catch (error) {
         return { code: 1, output: [...output, String(error)].join('\n') };
       } finally {
+        childProcess.spawnSync = nativeSpawn;
+        syncBuiltinESMExports();
         process.chdir(previousCwd);
         setLogger(previousLogger);
-        if (previousPath === undefined) { delete process.env.PATH; } else { process.env.PATH = previousPath; }
       }
     };
     const verdict = ['request-changes', '--slug', slug, '--actor', 'claude', '--finding', 'F1',
       '--summary', 'Repair the controlled fixture', '--comment', 'Changes required.'];
-    const interrupted = await runInProcess('verdict', verdict, `${interruptBin}${path.delimiter}${process.env.PATH ?? ''}`);
+    const interrupted = await runInProcess('verdict', verdict);
     assert.notEqual(interrupted.code, 0, interrupted.output);
-    const [acceptedUrl, acceptedBody] = fs.readFileSync(interruptedRequest, 'utf8').trim().split('\t');
-    assert.match(acceptedUrl ?? '', /\/issues\/739\/comments$/);
-    const accepted = JSON.parse(acceptedBody ?? '') as { body?: unknown };
-    comments.push({ id: 1, body: String(accepted.body ?? ''), user: { login: 'claude' },
-      created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-    interruptNextComment = false;
-    env.PATH = recoveryPath;
+    assert.deepEqual([interruptNextComment, comments.length, reviews.length], [false, 1, 0],
+      'the provider accepted exactly one comment before losing its response');
     env.PARALLIX_REVIEW_SOURCE_ROUND = '1';
     const recovered = options.deferHistoricalReview ? null : await run(['verdict', ...verdict]);
     delete env.PARALLIX_REVIEW_SOURCE_ROUND;
@@ -269,42 +267,11 @@ printf '%s\\n200' "$data"
     fs.writeFileSync(path.join(worktree, 'repair.txt'), 'controlled repair\n');
     const fixedRevision = seedGit(worktree, [['add', '.'], ['commit', '-qm', 'repair'], ['rev-parse', 'HEAD']]);
     pull.head.sha = fixedRevision;
-    const resolvedRequest = path.join(root, 'resolved-request.json');
-    const resolvedBin = path.join(root, 'resolved-bin');
-    fs.mkdirSync(resolvedBin);
-    fs.writeFileSync(path.join(resolvedBin, 'curl'), `#!/bin/sh
-method=
-url=
-while test "$#" -gt 0; do
-  if test "$1" = -X; then shift; method="$1"; fi
-  url="$1"
-  shift
-done
-if test "$method" = POST; then
-  body=$(cat)
-  printf '%s\\t%s\\n' "$url" "$body" >> '${resolvedRequest}'
-  printf '{}\\n200'
-  exit 0
-fi
-case "$url" in
-  *issues/739/comments*) data='${JSON.stringify(comments)}' ;;
-  *pulls/739/reviews*) data='${JSON.stringify(reviews)}' ;;
-  *pulls/739*) data='${JSON.stringify(pull)}' ;;
-  *) data='[${JSON.stringify(pull)}]' ;;
-esac
-printf '%s\\n200' "$data"
-`, { mode: 0o755 });
     const resolved = await runInProcess('resolve', ['--slug', slug, '--actor', 'codex', '--finding', 'F1',
-      '--fixed', 'Controlled repair evidence', '--revision', fixedRevision],
-    `${resolvedBin}${path.delimiter}${process.env.PATH ?? ''}`);
+      '--fixed', 'Controlled repair evidence', '--revision', fixedRevision]);
     assert.equal(resolved.code, 0, resolved.output);
-    for (const [index, line] of fs.readFileSync(resolvedRequest, 'utf8').trim().split('\n').entries()) {
-      const [url, body] = line.split('\t');
-      assert.match(url ?? '', /\/issues\/739\/comments$/);
-      const parsed = JSON.parse(body ?? '') as { body?: unknown };
-      comments.push({ id: comments.length + 1, body: String(parsed.body ?? ''), user: { login: 'codex' },
-        created_at: new Date(Date.now() + index).toISOString(), updated_at: new Date(Date.now() + index).toISOString() });
-    }
+    assert.deepEqual([comments.length, reviews.length], options.deferHistoricalReview ? [3, 0] : [3, 1]);
+
     let loaded = await store.load(missionId(slug));
     assert.equal(loaded.kind, 'found');
     if (loaded.kind !== 'found') { throw new Error('fixture mission disappeared'); }
@@ -320,46 +287,9 @@ printf '%s\\n200' "$data"
       assert.deepEqual([comments.length, reviews.length], [3, 0], 'dry-run resume retires stale recovery without provider mutation');
       assert.equal(fs.existsSync(unexpectedLaunch), false, 'dry-run resume launches no agent');
     }
-    const approvedRequest = path.join(root, 'approved-request.json');
-    const approvedBin = path.join(root, 'approved-bin');
-    fs.mkdirSync(approvedBin);
-    fs.writeFileSync(path.join(approvedBin, 'curl'), `#!/bin/sh
-method=
-url=
-while test "$#" -gt 0; do
-  if test "$1" = -X; then shift; method="$1"; fi
-  url="$1"
-  shift
-done
-if test "$method" = POST; then
-  body=$(cat)
-  printf '%s\\t%s\\n' "$url" "$body" >> '${approvedRequest}'
-  printf '{}\\n200'
-  exit 0
-fi
-case "$url" in
-  *issues/739/comments*) data='${JSON.stringify(comments)}' ;;
-  *pulls/739/reviews*) data='${JSON.stringify(reviews)}' ;;
-  *pulls/739*) data='${JSON.stringify(pull)}' ;;
-  *) data='[${JSON.stringify(pull)}]' ;;
-esac
-printf '%s\\n200' "$data"
-`, { mode: 0o755 });
     const approved = await runInProcess('verdict',
-      ['approve', '--slug', slug, '--actor', 'claude', '--comment', 'Repair approved.'],
-      `${approvedBin}${path.delimiter}${recoveryPath}`);
+      ['approve', '--slug', slug, '--actor', 'claude', '--comment', 'Repair approved.']);
     assert.equal(approved.code, 0, approved.output);
-    for (const line of fs.readFileSync(approvedRequest, 'utf8').trim().split('\n')) {
-      const [url, body] = line.split('\t');
-      const parsed = JSON.parse(body ?? '') as Record<string, unknown>;
-      if (url?.includes('/issues/739/comments')) {
-        comments.push({ id: comments.length + 1, body: String(parsed.body ?? ''), user: { login: 'claude' },
-          created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-      } else if (url?.includes('/pulls/739/reviews')) {
-        reviews.push({ id: reviews.length + 1, body: String(parsed.body ?? ''), state: String(parsed.event ?? ''),
-          commit_id: parsed.commit_id ?? pull.head.sha, user: { login: 'claude' }, submitted_at: new Date().toISOString(), dismissed: false });
-      }
-    }
     loaded = await store.load(missionId(slug));
     assert.equal(loaded.kind, 'found');
     if (loaded.kind !== 'found') { throw new Error('approved fixture mission disappeared'); }

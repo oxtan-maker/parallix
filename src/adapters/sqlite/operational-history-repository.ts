@@ -14,6 +14,7 @@ import { parseReboundRepairHistoryEntry, type OperationLogSummary, type Operatio
  */
 export class SqliteOperationalHistoryRepository implements OperationalHistoryRepository {
   private db: SqliteDatabaseAdapter;
+  private recentLog = new Map<number, OperationLogSummary>();
 
   constructor(db: SqliteDatabaseAdapter) {
     this.db = db;
@@ -59,13 +60,14 @@ export class SqliteOperationalHistoryRepository implements OperationalHistoryRep
   }
 
   async revisionForTypes(types: readonly string[]): Promise<string> {
-    if (types.length === 0) { return '0:0:'; }
-    const rows = await this.db.query<{ row_count: unknown; newest_id: unknown; newest_at: unknown }>(
-      `SELECT COUNT(*) AS row_count, COALESCE(MAX(id), 0) AS newest_id,
-              COALESCE(MAX(created_at), '') AS newest_at
+    if (types.length === 0) { return '0:0'; }
+    // AUTOINCREMENT gives even backdated or post-clear appends a new id.
+    // Count and max id can use the event-type index without reading payload pages.
+    const rows = await this.db.query<{ row_count: unknown; newest_id: unknown }>(
+      `SELECT COUNT(*) AS row_count, COALESCE(MAX(id), 0) AS newest_id
        FROM operational_history WHERE event_type IN (${types.map(() => '?').join(',')})`, types);
     const row = rows[0];
-    return `${Number(row?.row_count ?? 0)}:${Number(row?.newest_id ?? 0)}:${String(row?.newest_at ?? '')}`;
+    return `${Number(row?.row_count ?? 0)}:${Number(row?.newest_id ?? 0)}`;
   }
 
   async findEarliestForMissions(missionIds: readonly string[], repositoryId: string): Promise<readonly OperationalHistoryEntry[]> {
@@ -134,6 +136,11 @@ export class SqliteOperationalHistoryRepository implements OperationalHistoryRep
   }
 
   async findRecentLogEntries(limit: number): Promise<readonly OperationLogSummary[]> {
+    // The migrated table uses AUTOINCREMENT, so clear() retires committed ids.
+    // Check tail membership and summarize new payloads in the same snapshot.
+    // Ids observed inside a write transaction may be reused after a rollback.
+    const cacheable = !this.db.transactionOpen;
+    const previous = cacheable ? this.recentLog : new Map<number, OperationLogSummary>();
     const rows = await this.db.query<{
       id: unknown;
       event_type: unknown;
@@ -153,12 +160,16 @@ export class SqliteOperationalHistoryRepository implements OperationalHistoryRep
        FROM (
          SELECT id, event_type, created_at, event_data,
                 CASE WHEN json_valid(event_data) THEN json_type(event_data) = 'object' ELSE 0 END AS is_object
-         FROM (SELECT id, event_type, event_data, created_at FROM operational_history ORDER BY id DESC LIMIT ?)
+         FROM (
+           SELECT id, event_type, created_at,
+                  CASE WHEN id NOT IN (SELECT value FROM json_each(?)) THEN event_data END AS event_data
+           FROM operational_history ORDER BY id DESC LIMIT ?
+         )
        ) ORDER BY id ASC`,
-      [limit],
+      [JSON.stringify([...previous.keys()]), limit],
     );
 
-    return rows.map((row) => ({
+    const summaries = rows.map((row) => previous.get(Number(row.id)) ?? ({
       id: Number(row.id),
       eventType: String(row.event_type),
       createdAt: String(row.created_at),
@@ -167,6 +178,8 @@ export class SqliteOperationalHistoryRepository implements OperationalHistoryRep
       ...(typeof row.operation_id === 'string' && typeof row.sequence === 'number' && Number.isFinite(row.sequence) ? { operationId: row.operation_id, sequence: row.sequence } : {}),
       rawData: row.raw_data === null || row.raw_data === undefined ? null : String(row.raw_data),
     }));
+    if (cacheable) { this.recentLog = new Map(summaries.map(summary => [summary.id, summary])); }
+    return summaries;
   }
 
   async findByType(type: string): Promise<readonly OperationalHistoryEntry[]> {

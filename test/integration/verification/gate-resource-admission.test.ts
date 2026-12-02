@@ -88,6 +88,10 @@ test('default admission stays independent from inherited workflow gate observati
   assert.deepEqual(terminal.map(value => value.gate).sort(), ['integration-ci', 'unit']);
   assert.ok(terminal.every(value => value.startedAt && value.startedAt <= value.finishedAt!),
     'every launched child has a durable start before its terminal observation');
+  for (const attempt of terminal) {
+    assert.deepEqual(observations.filter(value => value.id === attempt.id).map(value => [Boolean(value.startedAt), Boolean(value.finishedAt)]),
+      [[false, false], [true, false], [true, true]], 'the launch snapshot survives contention with the admission writer (px-0095.05)');
+  }
 
   const admissionState = await initCustomAdmissionState(configuration);
   const leaseCount = () => admissionState.db.query<{ count: number }>('SELECT COUNT(*) AS count FROM custom_agent_leases');
@@ -275,6 +279,14 @@ test('undeclared or invalid resources fail before any gate child launches (px-00
   const undeclared = await run([{ key: 'x', command: `touch ${launched}`, order: 0, resource: 'missing' }]);
   assert.equal(undeclared.ok, false);
   assert.match(undeclared.error!, /undeclared resource "missing"/);
+  const command = `touch ${launched}`;
+  const unavailable = await runPhaseGates('integration', {
+    slug: 'fixture', checkoutPath: root, gates: [{ key: 'x', command, order: 0, resource: 'test' }],
+    log: () => {}, error: () => {},
+  });
+  assert.deepEqual([unavailable.ok, unavailable.executed, unavailable.failedGate?.command, unavailable.failedGate?.failureReason?.code],
+    [false, 0, command, 'infrastructure'], 'missing admission capability refuses the exact gate (px-0095.05)');
+  assert.match(unavailable.failedGate?.stderr ?? '', /runtime with verification admission configured/);
   assert.equal(fs.existsSync(launched), false);
 });
 
@@ -331,8 +343,11 @@ test("declared review preparation gates and configured verification wait on the 
   runs.push(abandoned);
   while (!rows.length) { await delay(5); }
   stop.abort();
-  assert.equal((await abandoned).ok, false);
+  const cancelled = await abandoned;
+  assert.deepEqual([cancelled.ok, cancelled.cancelled, cancelled.executed, cancelled.failedGate, cancelled.cancelledGates],
+    [false, true, 0, null, ['abandoned']], 'the cancelled waiter settles without executing a child (px-0095.05)');
   assert.deepEqual(rows.map(row => [row.result, row.startedAt]), [['running', null], ['interrupted', null]]);
+  assert.equal(rows.at(-1)?.wallMs, null, 'a queued cancellation has no child wall time');
   assert.deepEqual(logs.filter(line => /abandoned (started|waiting)/.test(line)), ['Repository gate (handoff): abandoned waiting for resource "test".']);
   rows.length = logs.length = 0;
   const declared = createReviewPreparationPorts(configuration).declaredGateExecution!.run(['touch declared', 'test -e declared'], root, line => logs.push(line))!;
@@ -347,7 +362,13 @@ test("declared review preparation gates and configured verification wait on the 
   assert.equal((await declared).ok, true, 'the cancelled waiter strands no slot and declared order holds');
   const first = rows.filter(row => row.gate === 'declared-0');
   assert.deepEqual(first.map(row => [row.result, row.startedAt !== null]), [['running', false], ['running', true], ['passed', true]]);
+  const terminal = first.at(-1)!;
+  assert.ok(terminal.cpu && terminal.wallMs !== null);
+  assert.ok(terminal.wallMs <= Date.parse(terminal.finishedAt!) - Date.parse(terminal.startedAt!), 'wall time fits inside the admitted interval');
   assert.ok(logs.findIndex(line => /declared-0 started/.test(line)) < logs.findIndex(line => /declared-1 waiting/.test(line)));
   assert.equal(fs.existsSync(path.join(root, 'declared')), true);
   await verification;
+  const refusal = await createReviewPreparationPorts(configuration).declaredGateExecution!.run(['exit 75'], root, () => {})!;
+  assert.deepEqual([refusal.gate, refusal.exitCode, refusal.failureReason?.code], ['exit 75', 75, 'infrastructure'],
+    'the admitted declared-gate bridge preserves typed refusal and the exact command (px-0095.05)');
 });

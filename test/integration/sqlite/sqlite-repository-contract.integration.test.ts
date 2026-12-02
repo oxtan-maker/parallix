@@ -534,7 +534,8 @@ describe("SQLite repository contract", () => {
   });
 
   it('operational-history: bounded summaries retain producer identity without carrying payloads (TASK-2719)', async () => {
-    const { db, dir } = await createDbWithSchema();
+    const { db, dir, dbPath } = await createDbWithSchema();
+    const writerDb = new SqliteDatabaseAdapter();
     try {
       const repo = new SqliteOperationalHistoryRepository(db);
       await repo.append({ eventType: 'progress', eventData: JSON.stringify({ operationId: 'producer', sequence: 7, message: 'same', transcript: 'x'.repeat(500_000) }), createdAt: '2026-10-06T10:00:00Z' });
@@ -545,7 +546,19 @@ describe("SQLite repository contract", () => {
       assert.equal(rows[0].rawData, null);
       assert.ok(JSON.stringify(rows).length < 1000);
       assert.equal(rows[1].sequence, undefined);
-    } finally { await db.close(); cleanupTempDir(dir); }
+
+      // PX-0089: a clear and replacement can happen between two board reads.
+      // Keep count and timestamp equal to exercise the migrated table's id guarantee.
+      const before = await repo.revisionForTypes(['progress']);
+      await writerDb.open({ path: dbPath });
+      const writer = new SqliteOperationalHistoryRepository(writerDb);
+      await writer.clear();
+      await writer.append({ eventType: 'progress', eventData: '{"message":"replacement"}', createdAt: rows[0].createdAt });
+      const after = await repo.findRecentLogEntries(2);
+      assert.deepEqual(after.map(row => row.message), ['replacement']);
+      assert.ok(after[0].id > rows[1].id);
+      assert.notEqual(await repo.revisionForTypes(['progress']), before);
+    } finally { await writerDb.close(); await db.close(); cleanupTempDir(dir); }
   });
 
   it('operational-history: findRecentLogEntries keeps the newest entries and never carries a large payload (TASK-2681)', async () => {

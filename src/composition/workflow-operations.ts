@@ -171,16 +171,14 @@ async function superviseWorkflow(id: string, operation: import('../application/p
 function executionCheckout(operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord, root: string,
   configuration: ParallixConfiguration, dependencies: WorkerDependencies): { ok: true; root: string } | { ok: false; reason: string } {
   if (operation.command === 'draft:create') { return { ok: true, root }; }
-  // The board host's checkout only locates the repository. A mission checkout that
-  // integration closeout already removed still resolves, because the landing is
-  // proven on the receiving base; then no checkout remains to run the operation in.
-  // Read-only: the supervisor holds no integration claim, so the executor's own
-  // entry resolves, and may add, the base worktree once it has won that claim.
+  // The host checkout only locates the repository. The integration executor
+  // resolves the receiving checkout after acquiring its claim.
   const resolved = (dependencies.context ?? observeMissionCheckout)(operation.missionId, root, configuration,
     git, (baseWorktree, slug) => findLandedSquashOnBaseBranch(baseWorktree, slug));
   if (!resolved.ok) { return resolved; }
   const missionWorktree = resolved.missionWorktree;
   if (!missionWorktree) {
+    if (operation.command === 'integrate:merge' && operation.operatorInvocation) { return { ok: true, root }; }
     return { ok: false, reason: `Mission ${operation.missionId}: its landing is proven on ${resolved.baseBranch}, but no mission checkout remains. Run px integrate ${operation.missionId} --recover-landed to finish closeout.` };
   }
   return { ok: true, root: missionWorktree };

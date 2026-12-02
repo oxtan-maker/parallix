@@ -12,13 +12,14 @@ function storedResolution(resolved: boolean, overrides: { number?: number; imple
   return fixtureMission('task-2623', { assignee: agentFamily('claude'),
     review: { ...review, rounds: [{ ...review.rounds[0],
       number: overrides.number ?? 1, reviewer: agentFamily('codex'), implementer: agentFamily(overrides.implementer ?? 'claude'),
+      phase: resolved ? 'pending-approval' : 'fixing',
       disposition: resolved ? 'CHANGES_MADE' : null,
       response: resolved ? { kind: 'resolved', respondedAt: '2026-08-04T10:30:00Z', resolutions: [], resultingRevision: changeRevision(overrides.resultingRevision ?? 'committed-fix') } : null,
     }] },
   });
 }
 
-function missingOutput(events: string[], options: { missionStore?: MissionStore; head?: () => string; onLaunch?: (_role: string) => void } = {}) {
+function missingOutput(events: string[], options: { missionStore?: MissionStore; head?: () => string; onLaunch?: (_role: string) => void | Promise<void> } = {}) {
   let headReads = 0;
   return fakeReviewLoopPorts({
     slug: 'task-2623',
@@ -33,7 +34,11 @@ function missingOutput(events: string[], options: { missionStore?: MissionStore;
       consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES', reviewFindings: [{ id: 'F1', summary: 'preserve committed fix' }] }),
       consumeImplementer: async () => ({ consumed: false }),
     },
-    agents: { launch: async launch => { events.push(`launch:${launch.role}`); options.onLaunch?.(launch.role); return { agent: launch.agent, result: { status: 0 } }; } },
+    agents: { launch: async launch => {
+      events.push(`launch:${launch.role}`);
+      await options.onLaunch?.(launch.role);
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
     preReview: { head: options.head ?? (() => (++headReads === 1 ? 'before-fix' : 'committed-fix')) },
     output: { log: message => { events.push(`log:${message}`); }, error: message => { events.push(`error:${message}`); }, onAutonomousStop: reason => { events.push(`stop:${reason}`); } },
   });
@@ -76,9 +81,18 @@ test('task-2623: recovery accepts a matching stored resolution written by the re
 });
 
 test('task-2623: a stored resolution is consumed only for the exiting implementer, round, and committed revision', async () => {
+  const runWithCompletion = async (events: string[], overrides?: Parameters<typeof storedResolution>[1]) => {
+    const missionStore = inMemoryTransitionStore(storedResolution(false));
+    const fake = missingOutput(events, { missionStore, onLaunch: async role => {
+      if (role === 'implementer') {
+        const { version } = await missionStore.load();
+        await missionStore.save(storedResolution(true, overrides), version);
+      }
+    } });
+    await runReviewLoop(request, fake.ports);
+  };
   const events: string[] = [];
-  const matchingStore = inMemoryTransitionStore(storedResolution(true));
-  await runReviewLoop(request, missingOutput(events, { missionStore: matchingStore }).ports);
+  await runWithCompletion(events);
   assert.ok(events.some(event => /recognized stored workflow resolution/.test(event)), `matching resolution is recognized: ${events.join(' | ')}`);
   assert.ok(!events.includes('provider-poll'), `matching workflow resolution avoids provider polling: ${events.join(' | ')}`);
 
@@ -89,8 +103,7 @@ test('task-2623: a stored resolution is consumed only for the exiting implemente
   ];
   for (const mismatch of mismatches) {
     const rejected: string[] = [];
-    const missionStore = inMemoryTransitionStore(storedResolution(true, mismatch));
-    await runReviewLoop(request, missingOutput(rejected, { missionStore }).ports);
+    await runWithCompletion(rejected, mismatch);
     assert.ok(!rejected.some(event => /recognized stored workflow resolution/.test(event)), `mismatch is not accepted: ${JSON.stringify(mismatch)}`);
     assert.ok(rejected.some(event => /missing protocol output/.test(event)), `mismatch starts recovery and preserves the unanswered finding: ${JSON.stringify(mismatch)}`);
   }

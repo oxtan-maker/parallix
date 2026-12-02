@@ -81,20 +81,21 @@ async function readCurrentHumanPass(context: IntegrationContext, mission: Missio
 async function scheduleMissingVerification(context: IntegrationContext, mission: Mission, revision: string, reason: string,
   ports: IntegrateWorkflowPorts, factory: VerificationActionPolicyFactory | undefined,
   continueReview: ((_slug: string) => Promise<void>) | undefined, dryRun: boolean): Promise<null> {
-  if (!factory) { throw abortWith(ports.landing, reason); }
+  const review = `Run px review ${context.slug} to continue.`;
+  if (!factory) { throw abortWith(ports.landing, `${reason} ${review}`); }
   const policy = factory({ rootDir: context.missionWorktree, targetBranch: context.baseBranch, slug: context.slug });
   const selected = await selectPolicyAction({ missionId: mission.id, revision }, {
     ...policy, diagnostic: failure => fmt.log.warn(`POMDP for ${context.slug}: ${failure.message}`),
   });
-  if (!dryRun && selected.action && selected.action !== 'merge') {
-    if (!continueReview) {
-      throw abortWith(ports.landing, `${reason} POMDP selected ${selected.action}. Run px review ${context.slug} to continue.`);
-    }
-    fmt.log.info(`POMDP selected ${selected.action} for ${context.slug}; continuing through review.`);
-    await continueReview(context.slug);
-    return null;
+  const { action } = selected;
+  if (!action || action === 'merge') { throw abortWith(ports.landing, `${reason} ${review}`); }
+  if (dryRun) { throw abortWith(ports.landing, `${reason} Next action is ${action}.`); }
+  if (!continueReview) {
+    throw abortWith(ports.landing, `${reason} POMDP selected ${action}. ${review}`);
   }
-  throw abortWith(ports.landing, `${reason}${selected.action && selected.action !== 'merge' ? ` Next action is ${selected.action}.` : ''}`);
+  fmt.log.info(`POMDP selected ${action} for ${context.slug}; continuing through review.`);
+  await continueReview(context.slug);
+  return null;
 }
 
 /** The approval owner can commit Backlog bookkeeping. Recheck currency before pinning that head for landing. */

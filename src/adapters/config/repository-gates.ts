@@ -1,7 +1,7 @@
-import { failureReasonFromCause } from '../../domain/failure-reason.js';
+import { failureReason } from '../../domain/failure-reason.js';
 import { gateFailureReasonFromProcess } from '../../domain/failure-classification.js';
 import { randomUUID } from 'node:crypto';
-import { verificationObservation, type VerificationMeasurement } from '../../application/ports/verification-observation.js';
+import { verificationObservation } from '../../application/ports/verification-observation.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
 export { validateRepositoryGates, type RepositoryGate, type RepositoryGates } from './repository-gate-schema.js';
 import { loadPhaseGateParallelism, loadPhaseGates, type GatePlanPhase } from './phase-gate-plan.js';
@@ -22,12 +22,13 @@ import type { ParallixConfiguration } from "../../application/ports/configuratio
 // repository configuration, never inferred from the repository layout.
 import path from 'node:path';
 import { assertIndependentGateInvocation, gateAdmission, type GateAdmissionPort, type GateAdmissionRun } from '../../application/ports/gate-admission.js';
-import { runGateCommand } from './gate-command-runner.js';
+import { runGateCommand, type GateCommandOptions, type GateCommandResult } from './gate-command-runner.js';
 export { runGateCommand } from './gate-command-runner.js';
 import type { IntegrationVerificationEvidencePort, ReusableVerificationProofPort } from '../../application/ports/integration-verification-evidence.js';
 import { missionId } from '../../domain/mission.js';
 import { GateDashboard } from './gate-dashboard.js';
-import { blockDependents, evidenceOutcomes, phaseSummary, renderGateOutput, type BlockedGate, type GateRunOutcome, type PhaseGateRunResult } from './phase-gate-outcomes.js';
+import { blockDependents, evidenceOutcomes, gateLaunchFailure, gateOutcomeMeasurement,
+  phaseSummary, renderGateOutput, type BlockedGate, type GateRunOutcome, type PhaseGateRunResult } from './phase-gate-outcomes.js';
 import { PhaseGateResources } from './phase-gate-resources.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { resolveCanonicalGateResources, resolveCanonicalMaxConcurrentGates } from './product-config.js';
@@ -50,8 +51,8 @@ export type { GateRunOutcome, BlockedGate, PhaseGateRunResult } from './phase-ga
 export type GateCommandRunner = (
   _command: string,
   _args: string[],
-  _options: { cwd: string, env: NodeJS.ProcessEnv, stdio: string, signal?: globalThis.AbortSignal, onOutput?: (_chunk: string, _stream: 'stdout' | 'stderr') => void, forwardOutput?: boolean, bindProcessGroup?: (_pid: number) => void },
-) => { status: number | null, stdout: string, stderr: string, signal?: string | null, cpu?: VerificationMeasurement['cpu'], reused?: boolean } | Promise<{ status: number | null, stdout: string, stderr: string, signal?: string | null, cpu?: VerificationMeasurement['cpu'], reused?: boolean }>;
+  _options: GateCommandOptions,
+) => GateCommandResult | Promise<GateCommandResult>;
 
 /**
  * Build the fixed environment every configured gate receives. The three
@@ -219,7 +220,6 @@ function phaseExecutionState(phase: GatePhase, opts: PhaseGateOptions, gates: Re
 
 class PhaseGateExecution {
   private readonly batchId = randomUUID();
-  private readonly observations = new Map<string, Awaited<ReturnType<NonNullable<ReturnType<typeof verificationObservation>>['begin']>>>();
   private readonly state: ReturnType<typeof phaseExecutionState>;
   private readonly resources: PhaseGateResources;
   constructor(phase: GatePhase, opts: PhaseGateOptions, gates: RepositoryGate[], log: GateLog, error: GateLog) {
@@ -237,7 +237,6 @@ class PhaseGateExecution {
       this.resources.launch(gate);
       // A resource gate has no child until admission; it reports its start there.
       if (gate.resource) { this.logProgress(gate, `waiting for resource "${gate.resource}"`); }
-      else { this.reportStart(gate); }
       const verification = gate.reuse === 'clean-tree'
         ? await import('../verification/' + 'verification.js') as ReusableVerificationProofPort : null;
       this.state.running.add(this.launchGate(gate, verification));
@@ -249,33 +248,29 @@ class PhaseGateExecution {
     this.logProgress(gate, `started (${this.resources.active}/${this.state.maxParallel} active)`);
   }
 
-  private logProgress(gate: RepositoryGate, status: string): void {
+  private logProgress(gate: Pick<RepositoryGate, 'key'>, status: string): void {
     if (!this.state.dashboard) { this.state.log(`Repository gate (${this.state.phase}): ${gate.key} ${status}.`); }
   }
 
-  /** A tagged gate command holds its own resource slot until its process tree settles. */
-  private runAdmitted(gate: RepositoryGate) {
-    const { opts, controller } = this.state;
-    const invoke = async (slot?: GateAdmissionRun) => {
-      if (slot) { this.reportStart(gate); }
-      await this.observations.get(gate.key)?.started().catch(() => undefined);
-      return this.state.runner(gate.command, [], {
+  private invoke(gate: RepositoryGate, signal: AbortSignal, slot?: GateAdmissionRun) {
+    const { opts } = this.state;
+    return this.state.runner(gate.command, [], {
       cwd: path.resolve(this.state.checkoutPath), stdio: 'pipe', forwardOutput: this.state.liveSerial,
       env: { ...this.state.env, ...slot?.environment },
-      signal: slot ? AbortSignal.any([controller.signal, slot.signal]) : controller.signal,
-      bindProcessGroup: slot ? (pid: number) => { opts.admissionRun?.bindProcessGroup(pid); slot.bindProcessGroup(pid); } : opts.admissionRun?.bindProcessGroup,
+      signal,
+      bindProcessGroup: slot ? async (pid: number) => {
+        await opts.admissionRun?.bindProcessGroup(pid);
+        await slot.bindProcessGroup(pid);
+      } : opts.admissionRun?.bindProcessGroup,
       onOutput: chunk => this.state.dashboard?.append(gate.key, chunk)
-      });
-    };
-    return this.resources.run(gate, invoke);
+    });
   }
 
   async launchGate(gate: RepositoryGate, verification: ReusableVerificationProofPort | null): Promise<GateRunOutcome> {
-    const started = Date.now();
+    const identity = { key: gate.key, command: gate.command };
     const observation = await verificationObservation()?.begin({ root: this.state.checkoutPath, mission: this.state.slug,
       batchId: this.batchId, gate: gate.key, command: gate.command, phase: this.state.phase,
       after: gate.after ?? [], plan: this.state.gates.map(gate => gate.key) }).catch(() => null);
-    this.observations.set(gate.key, observation ?? null);
     // Delay proof loading until a clean-tree gate actually runs. This keeps
     // bootstrap-only gate planning independent of Git verification modules.
     const proofContext = JSON.stringify({ phase: this.state.phase, slug: this.state.slug, checkoutPath: path.resolve(this.state.checkoutPath), gate: gate.key });
@@ -287,40 +282,58 @@ class PhaseGateExecution {
     }
     // Reuse the freshly checked identity snapshot returned even on a cache miss.
     const beforeProof = { ok: Boolean(reusable.identity), identity: reusable.identity, error: reusable.error };
-    const run = Promise.resolve().then(() => this.runAdmitted(gate))
-      .then(result => {
+    let signal = this.state.controller.signal;
+    let started: number | undefined;
+    let outcome: GateRunOutcome;
+    try {
+      outcome = await this.resources.run(gate, async slot => {
+        if (slot) { signal = AbortSignal.any([signal, slot.signal]); }
+        signal.throwIfAborted();
+        this.reportStart(gate);
+        await observation?.started().catch(() => undefined);
+        started = Date.now();
+        const result = await this.invoke(gate, signal, slot);
         const exitCode = typeof result.status === 'number' ? result.status : null;
-        if (exitCode === 0 && gate.reuse === 'clean-tree') {
-          const persisted = beforeProof.ok
-            ? verification!.writeReusableVerificationProof(gate.command, this.state.checkoutPath, { context: proofContext, configuration: this.state.opts.configuration, expectedIdentity: beforeProof.identity })
-            : beforeProof;
-          return { key: gate.key, command: gate.command, exitCode, cpu: result.cpu, reused: result.reused, stdout: String(result.stdout || ''), stderr: persisted.ok ? String(result.stderr || '') : `${String(result.stderr || '')}\nproof unavailable: ${persisted.error}`, durationMs: Date.now() - started };
-        }
-        return { key: gate.key, command: gate.command, exitCode, cpu: result.cpu, reused: result.reused, signal: result.signal ?? null, failureReason: gateFailureReasonFromProcess(result), stdout: String(result.stdout || ''), stderr: String(result.stderr || ''), durationMs: Date.now() - started };
-      })
-      .catch(cause => ({ failureReason: failureReasonFromCause(cause, 'process'), key: gate.key, command: gate.command, exitCode: null, stdout: '', stderr: String(cause), durationMs: Date.now() - started }));
-    const outcome: GateRunOutcome = await run;
-    await observation?.complete({ result: outcome.reused ? 'reused' : outcome.exitCode === 0 ? 'passed'
-      : this.state.controller.signal.aborted ? 'interrupted' : 'failed', exitCode: outcome.exitCode,
-      failureReason: outcome.failureReason ?? null, wallMs: outcome.reused ? null : outcome.durationMs ?? null,
-      cpu: outcome.cpu ?? null }).catch(() => undefined);
+        const interrupted = result.interrupted ?? (signal.aborted && (exitCode === null || Boolean(result.signal)));
+        const durationMs = result.wallMs === null ? undefined : result.wallMs ?? Date.now() - started;
+        return { ...identity, exitCode, interrupted, durationMs, stderr: String(result.stderr ?? ''), stdout: String(result.stdout ?? ''),
+          cpu: result.cpu, reused: result.reused, signal: result.signal ?? null,
+          failureReason: interrupted ? failureReason('process-terminated', 'process') : result.failureReason ?? gateFailureReasonFromProcess(result) };
+      });
+      if (!outcome.interrupted && outcome.exitCode === 0 && gate.reuse === 'clean-tree') {
+        const persisted = beforeProof.ok
+          ? verification!.writeReusableVerificationProof(gate.command, this.state.checkoutPath, { context: proofContext, configuration: this.state.opts.configuration, expectedIdentity: beforeProof.identity })
+          : beforeProof;
+        if (!persisted.ok) { outcome.stderr += `\nproof unavailable: ${persisted.error}`; }
+      }
+    } catch (cause) {
+      outcome = gateLaunchFailure(identity, cause, signal, started);
+    }
+    await observation?.complete(gateOutcomeMeasurement(outcome)).catch(() => undefined);
     return outcome;
   }
 
   settleOutcome(run: Promise<GateRunOutcome>, outcome: GateRunOutcome): void {
     this.state.running.delete(run);
-    this.state.executed++;
+    if (outcome.durationMs !== undefined) { this.state.executed++; }
     this.state.outcomes.push(outcome);
     this.resources.complete(this.state.gates.find(gate => gate.key === outcome.key)!);
-    this.state.dashboard?.finishGate(outcome.key, outcome.exitCode, [outcome.stdout, outcome.stderr].filter(Boolean).join('\n'), outcome.durationMs ?? 0, this.state.controller.signal.aborted);
+    this.state.dashboard?.finishGate(outcome.key, outcome.exitCode, [outcome.stdout, outcome.stderr].filter(Boolean).join('\n'), outcome.durationMs ?? 0, outcome.interrupted);
+    if (outcome.interrupted) {
+      if (!this.state.controller.signal.aborted) { this.state.cancelByOperator(); }
+      this.state.failure.cancelled.push(outcome);
+      this.logProgress(outcome, 'cancelled');
+      return;
+    }
     if (outcome.exitCode === 0) {
       this.state.completed.add(outcome.key);
       if (!this.state.dashboard) { this.state.log(`Repository gate (${this.state.phase}): ${outcome.key} passed.`); }
       return;
     }
-    if (!this.state.dashboard && !this.state.liveSerial) { renderGateOutput(this.state.phase, outcome, this.state.log); }
-    if (this.state.cancellation.operatorCancelled && !this.state.failFast) { this.state.failure.cancelled.push(outcome); }
-    else if (!this.state.failFast || this.state.failure.failedGate === null) { this.settleFailure(outcome); }
+    if (!this.state.dashboard && (!this.state.liveSerial || outcome.exitCode === null)) {
+      renderGateOutput(this.state.phase, outcome, this.state.log);
+    }
+    if (!this.state.failFast || this.state.failure.failedGate === null) { this.settleFailure(outcome); }
   }
 
   private settleFailure(outcome: GateRunOutcome): void {
@@ -338,7 +351,7 @@ class PhaseGateExecution {
 
   /** Operator-stopped parts: killed children and gates that never started. */
   private cancelledKeys(): string[] {
-    return this.state.cancellation.operatorCancelled && !this.state.failFast
+    return this.state.cancellation.operatorCancelled
       ? [...this.state.failure.cancelled.map(outcome => outcome.key), ...this.state.pending.map(gate => gate.key)] : [];
   }
 
@@ -346,8 +359,8 @@ class PhaseGateExecution {
     const outcome = this.state.outcomes.find(item => item.key === gate.key);
     const blockedBy = this.state.failure.blocked.find(item => item.key === gate.key)?.blockedBy;
     if (!outcome) { return blockedBy ? `  ⊘ ${gate.key} blocked by ${blockedBy.join(', ')}` : `  · ${gate.key} not run`; }
-    const killed = this.state.controller.signal.aborted && outcome !== this.state.failure.failedGate && outcome.exitCode !== 0;
-    return `  ${killed ? '×' : outcome.exitCode === 0 ? '✓' : '✗'} ${gate.key} ${((outcome.durationMs ?? 0) / 1000).toFixed(1)}s`;
+    const duration = outcome.durationMs === undefined ? '' : ` ${(outcome.durationMs / 1000).toFixed(1)}s`;
+    return `  ${outcome.interrupted ? '×' : outcome.exitCode === 0 ? '✓' : '✗'} ${gate.key}${duration}`;
   }
 
   reportDashboard(): void {
@@ -356,7 +369,7 @@ class PhaseGateExecution {
       this.state.dashboard.close();
       this.state.log(`Repository gates (${this.state.phase}): ${this.state.cancellation.operatorCancelled ? 'cancelled' : this.state.failure.failedGate ? 'failed' : 'passed'}; ${this.state.executed}/${this.state.gates.length} completed in ${((Date.now() - this.state.phaseStarted) / 1000).toFixed(1)}s.`);
       for (const gate of this.state.gates) { this.state.log(this.dashboardLine(gate)); }
-      if (!this.state.cancellation.operatorCancelled) { for (const failed of this.state.failure.all) { renderGateOutput(this.state.phase, failed, this.state.error); } }
+      for (const failed of this.state.failure.all) { renderGateOutput(this.state.phase, failed, this.state.error); }
     }
   }
 
@@ -366,9 +379,15 @@ class PhaseGateExecution {
   }
 
   async execute(): Promise<PhaseGateRunResult> {
+    process.on('SIGINT', this.state.cancelByOperator);
+    process.on('SIGTERM', this.state.cancelByOperator);
     try { return await this.executeGates(); }
     catch (cause) { this.state.controller.abort(); await Promise.allSettled(this.state.running); throw cause; }
-    finally { this.close(); }
+    finally {
+      process.off('SIGINT', this.state.cancelByOperator);
+      process.off('SIGTERM', this.state.cancelByOperator);
+      this.close();
+    }
   }
 
   private recordUnresolvedDependencies(): void {

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
-import { BoardProjectionBuilder } from '../../../../src/application/projections/board-readers.js';
+import { BoardProjectionBuilder, type BoardProjectionOptions } from '../../../../src/application/projections/board-readers.js';
 import { ConcreteMissionReadAdapter } from '../../../../src/adapters/backlog/concrete-mission-read-adapter.js';
 import { ConcreteReviewReadAdapter } from '../../../../src/adapters/backlog/concrete-review-read-adapter.js';
 import { ConcreteAgentReadAdapter } from '../../../../src/adapters/backlog/concrete-agent-read-adapter.js';
@@ -25,6 +25,7 @@ import type { Mission } from '../../../../src/domain/mission.js';
 import type { OperationalHistoryEntry, BoardLaneEventEntry, ReboundRepairHistoryEntry } from '../../../../src/application/ports/operation-history.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { fixtureMission } from '../../../fixtures/mission-builders.js';
+import { emptyMetrics } from '../../../fixtures/board-projection.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -131,6 +132,31 @@ class MockUsageRepo implements UsageRepository {
 // ---------------------------------------------------------------------------
 // BoardProjectionBuilder wiring tests
 // ---------------------------------------------------------------------------
+
+test('historical-only rebuild prepares its read scope and forwards adapter inputs (PX-0094)', async t => {
+  const states = new Map([[missionId('task-1001'), 'active' as const]]);
+  const options = { signal: new AbortController().signal };
+  const prepareReads = t.mock.fn();
+  const buildMetrics = t.mock.fn(async () => {
+    assert.deepEqual(prepareReads.mock.calls.map(call => call.arguments), [['historical']]);
+    return emptyMetrics;
+  });
+  const unexpectedRead = () => assert.fail('historical reconstruction only needs the metrics adapter');
+  const builder = (config?: BoardProjectionOptions) => new BoardProjectionBuilder(
+    { loadAllMissions: unexpectedRead, loadMission: unexpectedRead, getSourceFacts: unexpectedRead },
+    { loadReviews: unexpectedRead },
+    { observeGate: unexpectedRead },
+    { loadAgentAvailability: unexpectedRead, loadAssignedAgent: unexpectedRead },
+    { loadRepositoryId: unexpectedRead, loadHeadCommit: unexpectedRead },
+    { loadOperationLog: unexpectedRead },
+    config,
+  );
+
+  await assert.rejects(builder().rebuildHistoricalMetrics(states), /Historical analytics are not configured/);
+  const configured = builder({ prepareReads, metricsAdapter: { buildMetrics } });
+  assert.equal(await configured.rebuildHistoricalMetrics(states, [], options), emptyMetrics);
+  assert.deepEqual(buildMetrics.mock.calls.map(call => call.arguments), [[states, [], options]]);
+});
 
 test('BoardProjectionBuilder is wired in composition root over all six concrete adapters', () => {
   const tmp = createTempBacklog({

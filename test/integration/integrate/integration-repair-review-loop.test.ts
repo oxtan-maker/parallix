@@ -18,7 +18,6 @@
 // fixture creation and teardown stay inside the budgeted case.
 import '../../../src/composition/cli-command-registry.js';
 import '../../../src/composition/cli-brief-writes.js';
-import '../../../src/composition/cli-review-verbs.js';
 import '../../../src/application/rebase-workflow.js';
 import '../../../src/adapters/rebase/rebase-workflow-adapter.js';
 import '../../../src/composition/production-capabilities.js';
@@ -43,6 +42,7 @@ import { missionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { loadPhaseGates, runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { reviewJoinPolicyArtifact, syntheticPolicyArtifactV2 } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
 import { fakeLifecycleAgent } from '../../fixtures/e2e-lifecycle-fake-agent.js';
@@ -51,7 +51,10 @@ import { MissionCheckpointService } from '../../../src/application/mission-check
 import { OperationalHistoryService } from '../../../src/application/services/operational-history-service.js';
 import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
 import { runPolicyTestsAction } from '../../../src/adapters/cli/commands/integrate.js';
-import { createMissionApplicationServices } from '../../../src/composition/mission-services.js';
+import { checkpointEvidenceReferences, createMissionApplicationServices } from '../../../src/composition/mission-services.js';
+import { createCheckpointCommand } from '../../../src/interfaces/cli/mission-writes.js';
+import { createResolveCommand } from '../../../src/interfaces/cli/review-verbs.js';
+import { reviewVerbPorts } from '../../../src/composition/cli-review-verbs.js';
 import { createVerificationPolicyReaders } from '../../../src/composition/verification-policy-readers.js';
 import { SqliteBoardLaneEventRepository } from '../../../src/adapters/sqlite/board-lane-event-repository.js';
 import { HUMAN_REVIEW_PASS_EVENT } from '../../../src/application/ports/verification-policy.js';
@@ -74,6 +77,20 @@ function changeReviewedFeature(worktree: string) {
   return changeRevision(seedGit(worktree, [
     ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
   ]));
+}
+
+/** Run the real gates for the original receipt consumed by the landing and rebase cases. */
+async function recordOriginalTests(fixture: Awaited<ReturnType<typeof openRepairFixture>>, configuration: ReturnType<typeof resolveConfiguration>) {
+  const { worktree, slug, approvedRevision } = fixture;
+  const result = await runPhaseGates('integration', {
+    slug, checkoutPath: worktree, gates: loadPhaseGates(worktree, 'preIntegration'), configuration,
+    verificationEvidence: createIntegrationVerificationEvidencePort(configuration), log: () => '', error: () => '',
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  const receipt = readIntegrationGateRun(worktree, configuration);
+  assert.ok(receipt?.gateRunId && receipt.current);
+  assert.equal(receipt.revision, approvedRevision);
+  return receipt;
 }
 
 test('a stale approval opens a fresh concurrent review round (TASK-2620, PX-0081)', async t => {
@@ -340,7 +357,12 @@ test('review-owned gate repair withdraws the prior approval and continues on the
   setCommandPathProbe(() => '/fixture-agent');
   setLauncherHealthProbe(() => ({ ok: true as const }));
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
+  // The fake agent shares the fixture's Mission authority, as the reviewer already does.
   const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
+  const recordCheckpoint = createCheckpointCommand(new MissionCheckpointService(store, checkpointEvidenceReferences()),
+    () => fixture.slug, fixture.worktree);
+  const resolveRepair = createResolveCommand(reviewVerbPorts({ rootDir: fixture.worktree,
+    configuration: resolveConfiguration(process.env), mission: { store, lifecycle } }));
   const original = await fixture.load();
   const baseHead = original.review!.rounds[0].subject.baseline;
   assert.ok(baseHead);
@@ -376,10 +398,10 @@ test('review-owned gate repair withdraws the prior approval and continues on the
         assert.ok(prompt.includes(`${repair.name} — unit`));
         fs.writeFileSync(path.join(fixture.worktree, 'repaired.txt'), 'ok\n');
         repairedRevision = seedGit(fixture.worktree, [['add', 'repaired.txt'], ['commit', '-qm', 'repair'], ['rev-parse', 'HEAD']]);
-        assert.equal(await run(['checkpoint', 'record', '--slug', fixture.slug, '--name', repair.name,
-          '--criterion', 'feature ships', '--evidence', 'repaired.txt', '--next', 'Return to verification'], { baseCwd: fixture.worktree }), 0);
-        assert.equal(await run(['resolve', '--slug', fixture.slug, '--actor', round.implementer,
-          '--finding', 'TESTS', '--fixed', 'Committed repaired.txt'], { baseCwd: fixture.worktree }), 0);
+        await recordCheckpoint(['record', '--slug', fixture.slug, '--name', repair.name,
+          '--criterion', 'feature ships', '--evidence', 'repaired.txt', '--next', 'Return to verification']);
+        await resolveRepair(['--slug', fixture.slug, '--actor', round.implementer,
+          '--finding', 'TESTS', '--fixed', 'Committed repaired.txt']);
       }
       return { status: 0, stdout: '', stderr: '' };
     })(),
@@ -601,17 +623,7 @@ test('public integrate lands with the original tests after a clean rebase and ve
   setWorkflowLaunchPort(() => { launches++; throw new Error('covered landing must not launch an agent'); });
   t.after(() => setWorkflowLaunchPort(null));
 
-  const services = await createMissionApplicationServices(worktree);
-  const configuration = resolveConfiguration(process.env);
-  const tests = await runPolicyTestsAction(slug, {
-    configuration,
-    preparedRevision: approvedRevision,
-    executionContext: { missionId: slug, missionWorktree: worktree, missionBranch: `mission/${slug}`, baseWorktree: repo, baseBranch: 'main' },
-    missionServicesFn: async () => services });
-  assert.ok(tests.kind === 'completed' && tests.verdict === 'passed', JSON.stringify(tests));
-  const original = readIntegrationGateRun(worktree, configuration);
-  assert.ok(original?.gateRunId && original.current);
-  assert.equal(original.revision, approvedRevision);
+  const original = await recordOriginalTests(fixture, resolveConfiguration(process.env));
   assert.deepEqual(original.outcomes.map(({ key, exitCode }) => [key, exitCode]), [['unit', 0], ['types', 0]]);
   const before = await fixture.load();
   assert.equal(before.status, 'integration');
@@ -692,13 +704,9 @@ test('policy replay and integration admit the same evidence after completed conf
   const runCommand = (args: string[]) => run(args, { baseCwd: worktree, log: capture, error: capture });
   const configuration = resolveConfiguration(process.env);
   const mission = await fixture.load();
-  const services = await createMissionApplicationServices(worktree);
-  const tests = await runPolicyTestsAction(slug, { configuration, preparedRevision: approvedRevision,
-    executionContext: { missionId: slug, missionWorktree: worktree, missionBranch: `mission/${slug}`, baseWorktree: repo, baseBranch: 'main' },
-    missionServicesFn: async () => services });
-  assert.ok(tests.kind === 'completed' && tests.verdict === 'passed');
+  const tested = await recordOriginalTests(fixture, configuration);
   const originalReceipt = readIntegrationGateResult(worktree);
-  assert.equal(originalReceipt?.gateRunId, tests.evidence.gateRunId);
+  assert.equal(originalReceipt?.gateRunId, tested.gateRunId);
   const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(database));
   await recordHumanReviewPass(mission, approvedRevision, 'Original operator approval', pass => history.recordHumanReviewPass(pass));
   const humanRows = () => history.loadAllByTypeForMission(HUMAN_REVIEW_PASS_EVENT, mission.id);

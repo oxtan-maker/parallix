@@ -11,12 +11,12 @@ import { setLogger } from '../../../src/application/presentation/cli-format.js';
 
 function fixture(reserved = true, claimed = false, settled = true) {
   const events: string[] = [];
-  let operation = { id: 'operation', missionId: 'task-test', repositoryId: 'repo', command: 'active:execute', phase: 'accepted', owner: null } as WorkflowOperation;
+  let operation = { id: 'operation', missionId: 'task-test', repositoryId: 'repo', command: 'active:execute', phase: 'accepted', generation: 0, owner: null } as WorkflowOperation;
   const service = {
     operation: async () => operation,
     recover: (id: string) => WorkflowOperationService.prototype.recover.call({
       _operations: { readOnly: async (read: () => unknown) => read(), open: async () => [operation], get: async () => operation, transaction: async (write: () => unknown) => write(), replace: async (next: WorkflowOperation) => { operation = next; } },
-      _processes: { alive: async () => false, effectsSettled: async () => settled },
+      _processes: { launch: async () => { events.push('launched'); }, alive: async () => false, effectsSettled: async () => settled },
       publish: async () => { events.push(operation.phase); },
     } as unknown as WorkflowOperationService, id),
     reserveLaunch: async () => reserved,
@@ -28,7 +28,7 @@ function fixture(reserved = true, claimed = false, settled = true) {
   const dependencies = { compose, context: () => ({ ok: true as const, missionWorktree: '/unused', baseBranch: 'main' }), worktree: () => null,
     capture: (() => ({ correlateOperation: () => {}, finish: () => { events.push('capture-ended'); } })) as never,
     host: async () => {
-      if (claimed) { operation = { ...operation, phase: 'executing', owner: { pid: 99, identity: 'executor' } }; }
+      if (claimed) { operation = { ...operation, phase: 'executing', generation: 1, owner: { pid: 99, identity: 'executor' } }; }
       return { exitCode: 17, signal: null };
     },
   };
@@ -40,8 +40,10 @@ test('executor exit before claim settles accepted intent instead of relaunching 
   const code = await runWorkflowWorker('operation', '/unused', resolveConfiguration({}), false,
     async () => { throw new Error('Supervisor must not build the application graph'); }, f.dependencies);
   assert.equal(code, 17);
-  assert.equal((await f.service.operation()).phase, 'blocked');
-  assert.match((await f.service.operation()).reason!, /before claiming.*17/);
+  const operation = await f.service.operation();
+  assert.equal(operation.phase, 'blocked');
+  assert.equal(operation.generation, 0);
+  assert.match(operation.reason!, /before claiming.*17/);
   assert.deepEqual(f.events, ['blocked', 'capture-ended', 'closed']);
 });
 
@@ -64,7 +66,10 @@ for (const settled of [true, false]) {
     const code = await runWorkflowWorker('operation', '/unused', resolveConfiguration({}), false,
       async () => { throw new Error('Supervisor must not build the application graph'); }, f.dependencies);
     assert.equal(code, 17);
-    assert.equal((await f.service.operation()).phase, settled ? 'interrupted' : 'stopping');
+    const operation = await f.service.operation();
+    assert.equal(operation.phase, settled ? 'interrupted' : 'stopping');
+    assert.equal(operation.generation, 1);
+    assert.match(operation.reason!, settled ? /owner exited at generation 1.*resum/i : /ownership is uncertain/i);
     assert.deepEqual(f.events, [settled ? 'interrupted' : 'stopping', 'capture-ended', 'closed']);
   });
 }
@@ -368,4 +373,15 @@ test('unresolved board integration context blocks with its reason before any exe
   assert.match((await f.service.operation()).reason!, /^Mission task-test: no worktree is checked out on mission\/task-test/);
   assert.match(written.join(''), /Mission task-test: no worktree/);
   assert.deepEqual(f.events, ['blocked', 'capture-ended', 'closed']);
+});
+
+test('operator integration retry hosts proven landed closeout after checkout removal (px-0095.07)', async () => {
+  const f = fixture();
+  Object.assign(await f.service.operation(), { command: 'integrate:merge', operatorInvocation: true });
+  const roots: string[] = [];
+  await runWorkflowWorker('operation', '/repository', resolveConfiguration({}), false, undefined, { ...f.dependencies,
+    context: () => ({ ok: true, missionWorktree: null, baseBranch: 'main' }),
+    host: async (_cli, _operation, root) => { roots.push(root); return { exitCode: 0, signal: null }; },
+  });
+  assert.deepEqual(roots, ['/repository']);
 });

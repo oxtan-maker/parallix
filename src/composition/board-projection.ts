@@ -407,7 +407,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
         const result = missionTerminal().execution?.(scope.missionId, currentOperationId);
         return result && 'invocations' in result ? result : failedExecution();
       } },
-      prepareReads: () => {
+      prepareReads: scope => {
         topology = snapshotWorktreeTopology({
           cwd: deps.rootDir,
           gitFn: deps.gitFn ?? null,
@@ -415,6 +415,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
         });
         missionReader.reset();
         metricsSession.reset();
+        if (scope === 'historical') { return; }
         gateEvidence.beginRead?.();
         changeIdentity.beginRead();
         runningSessions.beginRead();
@@ -469,7 +470,7 @@ export function composeTuiCapabilities(
   currentWork: ExecutionActivityPort,
   controller?: BoardCommandController,
   missionServices: BoardMissionServices = {},
-): TuiCapabilities {
+) {
   const board = composeBoardProjection(deps);
   const sharedController = controller ?? new BoardCommandController(executePorts, undefined, missionServices, currentWork, deps.missionStore);
   return {
@@ -477,5 +478,5 @@ export function composeTuiCapabilities(
     missionDetails: board.missionQuery,
     commandControllerFactory: (progress) => new BoardCommandController(executePorts, progress, missionServices, currentWork, deps.missionStore),
     commandController: sharedController,
-  };
+  } satisfies TuiCapabilities;
 }

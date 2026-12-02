@@ -1,6 +1,4 @@
 import type { RebaseWorkflowPort } from './ports/rebase-workflow.js';
-import { isCancellation, markRebaseInterrupted, rebaseWasInterrupted, type RebaseContext } from './rebase-context.js';
-import { settleUnfinishedRebase } from './rebase-observation.js';
 import { runRebaseWorkflow } from './rebase-workflow.js';
 
 /**
@@ -30,22 +28,13 @@ export class RebaseCommandUseCase {
    */
   async execute(args: string[]): Promise<void> {
     const workflow = this._workflow;
-    let attempt: RebaseContext | undefined;
     let status: number | undefined;
     const port = withOverrides(workflow, {
       exit: code => { status ??= code; },
-      observeRebase: workflow.observeRebase && (async observation => {
-        if (observation.outcome === 'failed' && attempt && rebaseWasInterrupted(attempt)) { return; }
-        await workflow.observeRebase?.(observation);
-      }),
     });
     try {
-      await runRebaseWorkflow(args, port, { onStart: ctx => { attempt = ctx; } });
-    } catch (error) {
-      if (attempt && isCancellation(error)) { markRebaseInterrupted(attempt); }
-      throw error;
+      await runRebaseWorkflow(args, port);
     } finally {
-      if (attempt) { await settleUnfinishedRebase(attempt); }
       if (status !== undefined) { workflow.exit(status); }
     }
   }

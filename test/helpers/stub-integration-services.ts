@@ -1,4 +1,3 @@
-import type { MissionStore } from '../../src/application/domain-ports.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import type { IntegrationMissionServices, IntegrationMissionServicesFactory } from '../../src/application/ports/integration-records.js';
 import { repositoryId } from '../../src/domain/repository.js';
@@ -7,12 +6,12 @@ import { reviewActionStarted } from '../../src/application/review-action-history
 import type { ReviewActionStarted } from '../../src/application/ports/review-action-history.js';
 
 type Overrides = Omit<Partial<IntegrationMissionServices>, 'store' | 'lifecycle' | 'integration'> & {
-  store?: Partial<MissionStore>;
+  store?: Partial<IntegrationMissionServices['store']>;
   lifecycle?: Partial<IntegrationMissionServices['lifecycle']>;
   integration?: Partial<IntegrationMissionServices['integration']>;
 };
 
-function completeStore(store: Partial<MissionStore> | undefined): store is MissionStore {
+function completeStore(store: Overrides['store']): store is IntegrationMissionServices['store'] {
   return typeof store?.load === 'function' && typeof store.save === 'function';
 }
 

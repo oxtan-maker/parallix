@@ -84,6 +84,7 @@ interface RebaseObservationBase {
   readonly conflicts: readonly string[];
   readonly dependencies: readonly string[];
   readonly occurredAt: string;
+  readonly failureReason?: import('../../domain/failure-reason.js').FailureReason;
 }
 export type RebaseObservationInput = RebaseObservationBase & (
   | { readonly outcome: Exclude<RebaseObservationOutcome, 'inapplicable'>; readonly inapplicability?: never }

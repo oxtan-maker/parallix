@@ -33,8 +33,8 @@ async function openOperatorAdmissionState(file: string, configuration?: Parallix
     // here would itself require a writer while an observation may be active.
     await db.open({ path: file, busyTimeoutMs: 100, enableWal: false });
     // Acquisition uses the short timeout above so polling remains cancellable.
-    // Bind and release are synchronous port operations, so their independent
-    // connection retains the adapter's bounded 5 s writer tolerance.
+    // Bind and release retain the bounded 5 s tolerance for other processes.
+    // Gate writes also queue behind in-process writers before touching SQLite.
     await leaseDb.open({ path: file, enableWal: false });
     return { db, leaseDb };
   } catch (error) {

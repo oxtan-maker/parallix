@@ -9,7 +9,7 @@ test.afterEach(() => { mock.timers.reset(); mock.restoreAll(); });
 class FakeTerminal {
   readonly input = Object.assign(new EventEmitter(), {
     isRaw: false, paused: true, raw: [] as boolean[],
-    isPaused() { return this.paused; },
+    readableFlowing: false as boolean | null,
     setRawMode(mode: boolean) { this.raw.push(mode); this.isRaw = mode; return this; },
     pause() { this.paused = true; return this; },
     resume() { this.paused = false; return this; },
@@ -90,6 +90,7 @@ function openDashboard(keys = ['unit', 'lint', 'build'], cancel = () => {}, prio
   const fake = new FakeTerminal();
   fake.input.isRaw = prior.raw;
   fake.input.paused = prior.paused;
+  fake.input.readableFlowing = !prior.paused;
   const dashboard = new GateDashboard('verify', keys, cancel, fake.terminal);
   return { fake, dashboard };
 }
@@ -278,5 +279,14 @@ test('close restores a paused, non-raw input', () => {
   const { fake, dashboard } = openDashboard(['unit']);
   dashboard.close();
   assert.equal(fake.input.raw.at(-1), false);
+  assert.equal(fake.input.paused, true);
+});
+
+test('close releases previously idle terminal input so the command can exit (px-0095.05)', () => {
+  const fake = new FakeTerminal();
+  fake.input.readableFlowing = null;
+  fake.input.paused = false;
+  const dashboard = new GateDashboard('verify', ['unit'], () => {}, fake.terminal);
+  dashboard.close();
   assert.equal(fake.input.paused, true);
 });

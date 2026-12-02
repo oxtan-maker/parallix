@@ -1,6 +1,5 @@
 import type { SqlParameter } from './database-adapter.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import fs from 'node:fs';
 
 import type {
   MeasurementRecord,
@@ -11,7 +10,6 @@ import { MeasurementStoreUnavailableError } from '../../application/measurement-
 import type { Migration } from './database-adapter.js';
 import { SqliteDatabaseAdapter } from './database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from './migration-runner.js';
-import { acceptsMigrationChecksum } from './migration-checksums.js';
 import { resolveDatabasePath } from './database-path-resolver.js';
 
 /**
@@ -85,8 +83,9 @@ export class SqliteMeasurementStore implements MeasurementStorePort {
     this.db = new SqliteDatabaseAdapter();
     try {
       this.db.openSync({ path: dbPath, busyTimeoutMs: 5000, enableWal: true });
-      applyPendingMigrationsSync(this.db, dbPath, options.migrations ?? loadDefaultMigrations());
+      new SqliteMigrationRunner(this.db).applyPendingSync(options.migrations ?? loadDefaultMigrations());
     } catch (error) {
+      this.close();
       throw new MeasurementStoreUnavailableError(
         `Measurement database unavailable at ${dbPath}: ${
           error instanceof Error ? error.message : String(error)}`,
@@ -255,78 +254,7 @@ function normalizeForCompare(value: unknown): string {
   return String(value);
 }
 
-function backupIrreversibleMigration(db: SqliteDatabaseAdapter, dbPath: string, migration: Migration): void {
-  if (migration.down || !fs.existsSync(dbPath)) { return; }
-  try { db.executeSync('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* plain copy remains self-contained */ }
-  fs.copyFileSync(dbPath, `${dbPath}.bak.${Date.now()}`);
-}
-
-function appliedMigrationChecksums(db: SqliteDatabaseAdapter): Map<string, string> {
-  const applied = new Map<string, string>();
-  try {
-    for (const row of db.querySync<Record<string, unknown>>('SELECT id, checksum FROM schema_migrations ORDER BY id ASC')) {
-      applied.set(String(row.id), String(row.checksum));
-    }
-  } catch { /* fresh database has no ledger table */ }
-  return applied;
-}
-
-/**
- * Apply pending migrations synchronously against the same `schema_migrations`
- * ledger the async `SqliteMigrationRunner` uses, with the same immutable
- * checksum rule and the same pre-migration backup for irreversible migrations.
- */
-function applyPendingMigrationsSync(
-  db: SqliteDatabaseAdapter,
-  dbPath: string,
-  migrations: readonly Migration[],
-): void {
-  const applied = appliedMigrationChecksums(db);
-
-  for (const migration of migrations) {
-    const existing = applied.get(migration.id);
-    if (existing !== undefined && !acceptsMigrationChecksum(migration.id, existing, migration.checksum)) {
-      throw new Error(
-        `Checksum mismatch for migration ${migration.id}: ` +
-          `expected ${migration.checksum}, found ${existing}. ` +
-          'Migration file may have been modified after application.',
-      );
-    }
-  }
-
-  const pending = migrations.filter((migration) => !applied.has(migration.id));
-  if (pending.length === 0) {
-    return;
-  }
-
-  for (const migration of pending) {
-    backupIrreversibleMigration(db, dbPath, migration);
-    // IMMEDIATE, not deferred: a deferred BEGIN takes the write lock lazily on
-    // the first DDL statement and fails outright ("database is locked") when a
-    // concurrent connection holds it, instead of waiting out `busy_timeout`.
-    db.executeSync('BEGIN IMMEDIATE;');
-    try {
-      db.executeSync(migration.up);
-      db.executeSync(
-        'INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?, ?, ?);',
-        [migration.id, migration.checksum, new Date().toISOString()],
-      );
-      db.executeSync('COMMIT;');
-    } catch (error) {
-      try {
-        db.executeSync('ROLLBACK;');
-      } catch {
-        // Already unwound.
-      }
-      throw new Error(
-        `Migration ${migration.id} failed and was rolled back: ` +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    }
-  }
-}
-
-/** Checksum helper kept aligned with the async runner. */
+/** Compatibility alias for the shared migration checksum helper. */
 export const computeMeasurementMigrationChecksum = SqliteMigrationRunner.computeChecksum;
 
 const openStores = new Map<string, SqliteMeasurementStore>();

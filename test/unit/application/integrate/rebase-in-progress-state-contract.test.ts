@@ -28,6 +28,40 @@ mockModule('../../../../src/application/rebase-workflow.js', import.meta.url);
 mockModule('../../../../src/application/integrate/rebase.js', import.meta.url);
 await installModuleMocks();
 
+test('integration rebase keeps a cancelled index wait as an interruption (px-0095.07)', async () => {
+  const { createIntegrationRebase } = await importFresh<typeof import('../../../../src/application/integrate/rebase.js')>('../../../../src/application/integrate/rebase.js', import.meta.url);
+  const observations: RebaseObservationInput[] = [];
+  const executionContext = missionExecutionContext({ missionId: 'task-2503', missionWorktree: '/worktree', baseWorktree: '/base' });
+  const lock = { kind: 'lock-contention', family: 'index', scope: 'worktree', owner: 'unknown', ownerPid: null, ageMs: 0,
+    removable: false, diagnostics: 'fixture index.lock', lockPath: '/worktree/index.lock' } as const;
+  let rebaseStarted = false;
+  const git = (args: string[]) => {
+    if (!args.includes('rebase')) { return { status: 0, stdout: 'tip', stderr: '' }; }
+    assert.equal(rebaseStarted, false, 'no replay, continue or abort after cancelling the wait');
+    rebaseStarted = true;
+    return { status: 128, stdout: '', stderr: 'fixture index.lock' };
+  };
+  const ports = stubIntegrateWorkflowPorts({
+    git: { git, getCurrentBranch: () => executionContext.missionBranch },
+    landing: { createAbort: reason => new Error(reason) },
+    rebase: { createRebaseWorkflowPort: options => rebaseWorkflowFixture({ git, exit: options.exitFn,
+      cwd: () => '/base', inferSlug: slug => slug ?? null, findMissionDir: () => null,
+      detectRebaseState: () => ({ inProgress: rebaseStarted, unmergedFiles: [] }),
+      readReviewState: async () => ({ implementer: 'codex' }), resolveTaskFile: () => ({ ok: false }),
+      resolveExecutionContext: () => ({ ok: true, context: executionContext }),
+      missionBranchName: () => executionContext.missionBranch, newRebaseObservationId: () => 'integration-attempt',
+      rebaseObservationStage: 'integration-rebase', observeRebase: async observation => { observations.push(observation); },
+      gitContention: { inspect: () => lock, waitForRelease: async () => ({ released: false, attempts: 1,
+        waitedMs: 10, evidence: lock, stopReason: 'cancelled' }) },
+    }) },
+  });
+  await assert.rejects(createIntegrationRebase(ports).runIntegrationRebase(executionContext.missionId, {
+    baseWorktree: '/base', baseBranch: 'main', executionContext, git,
+  }), /rebase dead-ended.*Git wait stopped \(cancelled\): fixture index\.lock.*Lock and sequencer preserved/);
+  assert.ok(rebaseStarted);
+  assert.deepEqual(observations.map(row => row.outcome), ['running']);
+});
+
 test('integration shared conflicts use the fresh shared resolver and resolved base (px-0021)', async () => {
   const { createIntegrationRebase } = await importFresh<typeof import('../../../../src/application/integrate/rebase.js')>('../../../../src/application/integrate/rebase.js', import.meta.url);
   const store = inMemoryTransitionStore(fixtureMission('task-2503', { assignee: agentFamily('codex'),

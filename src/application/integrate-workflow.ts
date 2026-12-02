@@ -34,7 +34,7 @@ import { buildIntegrationReadiness, printIntegrationReadiness } from './integrat
 import { createIntegrationRebase } from './integrate/rebase.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
 import { checkIntegrationVerification, recheckIntegrationAfterApproval } from './integrate/policy-admission.js';
-import { recoverLandedIntegration } from './integrate/landed-recovery.js';
+import { recordedLandedCommit, recoverLandedIntegration } from './integrate/landed-recovery.js';
 import type { IntegrateRunState } from './integrate/squash.js';
 import {
   VARIANT_B_AUTOMATION_SUMMARY,
@@ -100,14 +100,9 @@ class IntegrateWorkflow {
   private readonly dependencies: ReturnType<typeof composeIntegrateWorkflowDependencies>;
   constructor(ports: IntegrateWorkflowPorts) { this.dependencies = composeIntegrateWorkflowDependencies(ports); }
 
-  // TASK-2517 CP-3: a mission whose squash already landed on the base branch but
-  // whose aggregate is stranded in `active`/`review` has no remote effect left to
-  // perform. Recover the lane through the same authoritative recovery that owns
-  // the timestamps (never assign Mission.status), close it to `done`, and remove
-  // the worktree and local branch. Every effect reuses a tested integration
-  // port, so the closeout performs zero new remote side effects.
-  /** @param {string} slug @param {any} missionServices @param {MissionExecutionContext} execution */
-  async recoverLandedCloseout(slug: string, missionServices: IntegrationMissionServices, execution: MissionExecutionContext): Promise<0> {
+  /** Reconcile an already-landed squash through the lifecycle owner (TASK-2517). */
+  async recoverLandedCloseout(slug: string, missionServices: IntegrationMissionServices, execution: MissionExecutionContext,
+    requireRecordedDelivery = false): Promise<0> {
     // The landing already happened on the resolved receiving base; the closeout
     // runs there and never re-derives the base from a working directory.
     const baseBranch = execution.baseBranch;
@@ -131,6 +126,7 @@ class IntegrateWorkflow {
         updateGraphifyRepository: this.dependencies.ports.landing.updateGraphifyRepository,
         createAbort: this.dependencies.landing.createAbort,
         baseBranch,
+        requireRecordedDelivery,
         hasIntegrationMeasurement: this.dependencies.landing.hasIntegrationMeasurement,
         hasCleanupArtifacts: (mission: string) => {
           const branch = this.dependencies.missionPaths.missionBranchName(mission, baseWorktree);
@@ -195,13 +191,10 @@ class IntegrateWorkflow {
     const { baseWorktree, baseBranch } = context;
     const git = this.dependencies.ports.git.git;
     if (!dryRun) {
-      // SC5 / AC6: if a previous partial integration already landed the mission
-      // squash onto the local base, rebasing the full mission history onto that
-      // base conflicts and never reaches the resume path (the 2026-09-15
-      // dead-end). Detect the landed squash here, before the rebase, and skip it
-      // so the publish step resumes the landing closeout instead of replaying
-      // mission history.
-      const existingSquash = this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(baseWorktree, slug);
+      // TASK-2520: a proven squash already contains the admitted payload. Replaying
+      // the mission commits over it can conflict, so leave Git as it is for closeout.
+      const existingSquash = this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(baseWorktree, slug,
+        { baseBranch, missionBranch: context.branch });
       if (existingSquash) {
         fmt.log.info(`Landed squash ${existingSquash.slice(0, 12)} already on ${baseBranch}; skipping rebase and resuming landing closeout.`);
         await this.dependencies.recordIntegrationRebaseInapplicable(slug,
@@ -284,19 +277,9 @@ class IntegrateWorkflow {
       return 0;
     }
     const existing = await missionServices.store.load(missionId(slug));
-    if (existing.kind === 'found' && existing.mission.status === 'done' && existing.mission.closedAt) {
-      const landed = this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(execution.baseWorktree, slug);
-      if (!landed) {
-        throw abortWith(this.dependencies.landing, `Mission ${slug} is closed in SQLite, but its landed commit is absent from the base branch. Inspect the lifecycle record before retrying integration.`);
-      }
-      const primary = execution.baseWorktree;
-      const branch = this.dependencies.missionPaths.missionBranchName(slug, primary);
-      const branchExists = this.dependencies.ports.git.git(['-C', primary, 'show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).status === 0;
-      if (branchExists || this.dependencies.ports.fileSystem.existsSync(this.dependencies.missionPaths.conventionalWorktreePath(slug))) {
-        throw abortWith(this.dependencies.landing, `Mission ${slug} is marked closed but its branch or worktree remains. Preserve any work in the mission worktree, then run px integrate ${slug} --recover-landed to finish closeout.`);
-      }
-      fmt.log.info(`Mission ${slug} already integrated as ${landed.slice(0, 12)}; no tests admission or merge rerun.`);
-      return 0;
+    if (existing.kind === 'found' && existing.mission.status === 'done') {
+      if (existing.mission.closedAt) { return this.confirmClosedIntegration(slug, missionServices, execution); }
+      if (!request.dryRun) { return this.recoverLandedCloseout(slug, missionServices, execution, true); }
     }
     if (existing.kind === 'found' && integrationRepairNeedsReview(existing.mission)) {
       if (request.dryRun) {
@@ -308,6 +291,22 @@ class IntegrateWorkflow {
     return null;
   }
 
+  private async confirmClosedIntegration(slug: string, missionServices: IntegrationMissionServices, execution: MissionExecutionContext): Promise<0> {
+    const { checkout, git, fileSystem } = this.dependencies.ports;
+    const { baseWorktree, baseBranch, missionBranch } = execution;
+    const recordedCommit = await recordedLandedCommit(slug, missionServices.store);
+    const landed = checkout.findLandedSquashOnBaseBranch(baseWorktree, slug, recordedCommit ? { baseBranch, recordedCommit } : undefined);
+    if (!landed) {
+      throw abortWith(this.dependencies.landing, `Mission ${slug} is closed in SQLite, but its landed commit is absent from the base branch. Inspect the lifecycle record before retrying integration.`);
+    }
+    const branchExists = git.git(['-C', baseWorktree, 'show-ref', '--verify', '--quiet', `refs/heads/${missionBranch}`]).status === 0;
+    if (branchExists || fileSystem.existsSync(this.dependencies.missionPaths.conventionalWorktreePath(slug))) {
+      throw abortWith(this.dependencies.landing, `Mission ${slug} is marked closed but its branch or worktree remains. Preserve any work in the mission worktree, then run px integrate ${slug} --recover-landed to finish closeout.`);
+    }
+    fmt.log.info(`Mission ${slug} already integrated as ${landed.slice(0, 12)}; no tests admission or merge rerun.`);
+    return 0;
+  }
+
   private resolveMissionHead(slug: string, context: IntegrationContext): void {
     const integrationCheckout = this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
     const headResolution = this.dependencies.ports.git.git(['-C', integrationCheckout, 'rev-parse', 'HEAD']);
@@ -317,7 +316,8 @@ class IntegrateWorkflow {
   private landingNeedsRebase(slug: string, context: IntegrationContext): boolean {
     // A squash does not preserve mission ancestry. An already-landed payload
     // must reach the existing closeout path instead of retrying its landing.
-    if (this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(context.baseWorktree, slug)) { return false; }
+    if (this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(context.baseWorktree, slug,
+      { baseBranch: context.baseBranch, missionBranch: context.branch })) { return false; }
     return this.dependencies.predictIntegrationRebase(slug, {
       baseWorktree: context.baseWorktree, baseBranch: context.baseBranch, git: this.dependencies.ports.git.git,
     }).needed;
@@ -359,10 +359,8 @@ class IntegrateWorkflow {
     const { dryRun } = request;
     const { missionServicesFn, executionContext } = options;
     if (typeof missionServicesFn !== 'function') { throw new Error('integrate command requires injected mission services'); }
-    // Resolve the authoritative store before buildIntegrationContext so the
-    // reviewer lookup (TASK-2420 review round 2, F1) receives its `missionStore`
-    // argument; the store is rootDir-independent.
     const execution = this.validatedExecutionContext(slug, executionContext);
+    // TASK-2420: the context builder reads review from this Mission store.
     const missionServices = await missionServicesFn(this.dependencies.ports.process.cwd());
     const resumed = await this.tryResumeIntegration(slug, request, missionServices, seams, execution);
     if (resumed !== null) { return resumed; }
@@ -373,6 +371,7 @@ class IntegrateWorkflow {
       getCurrentBranchFn: () => this.dependencies.ports.git.getCurrentBranch(checkouts.missionWorktree),
     });
     const missionLoad = await this.loadMissionAuthority(slug, context, missionServices);
+    const landingBase = { baseWorktree: context.baseWorktree, baseBranch: context.baseBranch };
     this.requireReadableApprovedRevision(context, missionLoad);
     requireNonStaleIntegrationApproval(this.dependencies.ports, slug, context.missionWorktree, context.missionReview);
     const preflight = (phase: 'preview' | 'landing') => {
@@ -392,12 +391,7 @@ class IntegrateWorkflow {
 
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
 
-    // Resolve the repository's integration mode and build the capability
-    // boundary. An invalid mode throws the actionable configuration error here
-    // (fail closed) before any merge authority is exercised. From now on the
-    // real integration operations run through `strategy.run`, so a non-local
-    // mode refuses the local primary merge / unimplemented steps instead of
-    // silently performing them (SC4 / SC6).
+    // Select the configured mode before landing. Non-local modes cannot publish a local squash.
     const strategy = createIntegrationStrategy(this.dependencies.ports.productConfig.resolveIntegrationMode(context.baseWorktree));
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
@@ -438,7 +432,6 @@ class IntegrateWorkflow {
       requireVerifiedHead();
       return (await this.dependencies.landThroughGithubPr({ slug, context, missionServices, strategy })) ? 0 : 1;
     }
-    const landingBase = { baseWorktree: context.baseWorktree, baseBranch: context.baseBranch };
     for (let attempt = 0; attempt < 3; attempt++) {
       const landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
         if (this.landingNeedsRebase(slug, context)) { return false; }

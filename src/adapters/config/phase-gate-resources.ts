@@ -28,7 +28,7 @@ export class PhaseGateResources {
   async run<T>(gate: RepositoryGate, invoke: (_slot?: GateAdmissionRun) => Promise<T>): Promise<T> {
     if (!gate.resource) { return invoke(); }
     return this.admission().runOnResource(this.root, { name: gate.resource, capacity: this.limits[gate.resource] }, async slot => {
-      if (!this.executing.has(gate.key)) { await this.claim(gate.key, slot.signal); }
+      if (!this.executing.has(gate.key)) { await this.claim(gate.key, AbortSignal.any([this.signal, slot.signal])); }
       return invoke(slot);
     }, this.signal);
   }

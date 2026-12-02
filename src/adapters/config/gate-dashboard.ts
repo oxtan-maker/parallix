@@ -11,7 +11,7 @@ export function retainGateOutput(current: string, chunk: string): string {
 }
 
 export type GateTerminal = {
-  input: Pick<NodeJS.ReadStream, 'isRaw' | 'isPaused' | 'setRawMode' | 'on' | 'off' | 'pause' | 'resume'>;
+  input: Pick<NodeJS.ReadStream, 'isRaw' | 'readableFlowing' | 'setRawMode' | 'on' | 'off' | 'pause' | 'resume'>;
   output: Pick<NodeJS.WriteStream, 'write' | 'columns' | 'rows'>;
 };
 
@@ -62,7 +62,7 @@ export class GateDashboard {
   private readonly input: GateTerminal['input'];
   private readonly output: GateTerminal['output'];
   private readonly wasRaw: boolean;
-  private readonly wasPaused: boolean;
+  private readonly wasFlowing: boolean;
   private readonly onKey = (_text: string, key: { name?: string; ctrl?: boolean }) => {
     if (key.ctrl && key.name === 'c') { this.cancel(); return; }
     if (key.name === 'q' && !this.details) { this.cancel(); return; }
@@ -83,11 +83,12 @@ export class GateDashboard {
     this.cancel = cancel;
     this.rows = keys.map(key => ({ key, state: 'waiting', output: '' }));
     this.wasRaw = Boolean(this.input.isRaw);
-    this.wasPaused = this.input.isPaused();
+    this.wasFlowing = this.input.readableFlowing === true;
     this.output.write('\u001b[?1049h\u001b[?25l\u001b[?7l');
     readline.emitKeypressEvents(this.input as NodeJS.ReadStream);
     this.input.setRawMode(true);
     this.input.on('keypress', this.onKey);
+    this.input.resume();
     this.timer = setInterval(() => this.draw(), 250);
     this.draw();
   }
@@ -119,7 +120,7 @@ export class GateDashboard {
     clearInterval(this.timer);
     this.input.off('keypress', this.onKey);
     this.input.setRawMode(this.wasRaw);
-    if (this.wasPaused) { this.input.pause(); }
+    if (!this.wasFlowing) { this.input.pause(); }
     else { this.input.resume(); }
     this.output.write('\u001b[?7h\u001b[?25h\u001b[?1049l');
   }

@@ -26,6 +26,7 @@ export interface VerificationMeasurement {
   readonly result: 'running' | 'passed' | 'failed' | 'interrupted' | 'reused';
   readonly failureReason: FailureReason | null;
   readonly exitCode: number | null;
+  readonly signal?: string | null;
   readonly wallMs: number | null;
   readonly cpu: { readonly userUs: number; readonly systemUs: number;
     readonly provenance: 'bash-time-waited-tree'; readonly boundary: string; readonly parent: string | null } | null;
@@ -48,7 +49,7 @@ export interface VerificationOperationContext {
 export interface VerificationObservationPort {
   begin(_input: VerificationObservationInput): Promise<{
     started(): Promise<void>;
-    complete(_result: Pick<VerificationMeasurement, 'result' | 'failureReason' | 'exitCode' | 'wallMs' | 'cpu'>): Promise<void>;
+    complete(_result: Pick<VerificationMeasurement, 'result' | 'failureReason' | 'exitCode' | 'signal' | 'wallMs' | 'cpu'>): Promise<void>;
   } | null>;
 }
 let observation: VerificationObservationPort | null = null;

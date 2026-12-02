@@ -257,7 +257,8 @@ export interface IntegrateCheckoutPort {
   getUnresolvedIndexConflicts(_rootDir: string): { ok: boolean; error?: string; files: string[] };
   areAllBacklogOnlyConflicts(_files: string[]): boolean;
   findExistingSquashCommit(_rootDir: string, _slug: string): string | null;
-  findLandedSquashOnBaseBranch(_rootDir: string, _slug: string): string | null;
+  findLandedSquashOnBaseBranch(_rootDir: string, _slug: string,
+    _proof?: { baseBranch: string; missionBranch: string } | { baseBranch: string; recordedCommit: string }): string | null;
   buildConflictResolutionPrompt(_slug: string, _area: string, _options: { baseBranch: string }): string[];
   rewriteWorktreePaths(_taskFile: string, _slug: string, _options: { rootDir: string }): void;
 }

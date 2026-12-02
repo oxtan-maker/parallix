@@ -1,13 +1,37 @@
-import type { MissionStore } from './domain-ports.js';
+import type { MissionStore, MissionVersion } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
+import type { ReviewLoopState, ReviewStatePort } from './ports/review-round.js';
 import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause } from '../domain/mission-workflow.js';
 import { agentFamily } from '../domain/agents.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, type ReviewRound, type ConfiguredReviewerEligibility } from '../domain/review.js';
+import { planReviewRepairPhases, type ReviewPhase } from '../domain/review-phase-policy.js';
 
 import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
 import { completedTestsRepair } from './integrate/test-repair-checkpoints.js';
+
+/** Save each legal phase on the same Mission version chain before dispatch. */
+export async function persistReviewRepairPhases(state: ReviewLoopState, persistence: ReviewStatePort,
+  phase: ReviewPhase, version: MissionVersion | undefined, approvedTestsRepair: boolean): Promise<string | null> {
+  const plan = planReviewRepairPhases(phase);
+  if (!plan.ok && !(phase === 'approved' && approvedTestsRepair)) { return plan.failure.message; }
+  const phases = plan.ok ? plan.phases : [];
+  state.phase = phase;
+  if (!phases.length) {
+    await persistence.persist(state, version);
+    return null;
+  }
+  for (const next of phases) {
+    state.transitionTo(next);
+    const savedVersion = await persistence.persist(state, version);
+    if (version !== undefined && savedVersion === undefined && next !== phases.at(-1)) {
+      throw new Error('Review repair phase persistence did not return its committed Mission version');
+    }
+    version = savedVersion ?? version;
+  }
+  return null;
+}
 
 export function testsRepairSuccessor(mission: Mission | null): ReviewRound | null {
   const successor = pendingApprovalSuccessor(mission?.review);

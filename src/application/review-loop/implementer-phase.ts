@@ -4,12 +4,15 @@ import { recordProviderResolution } from './provider-observations.js';
  * its disposition, and decide the next step — another review round, a stop for
  * a blocked/parked implementer, or human escalation when no new revision exists.
  */
-import { currentReviewRound, isPausedImplementerDisposition, reviewStatus } from '../../domain/review.js';
+import { currentReviewRound, isPausedImplementerDisposition, reviewStatus, type ReviewRound as StoredReviewRound } from '../../domain/review.js';
 import { startReviewAction } from './action-limit.js';
-import { missionId } from '../../domain/mission.js';
+import { missionId, type Mission } from '../../domain/mission.js';
+import { isStaleWrite, type MissionVersion } from '../domain-ports.js';
+import type { ReviewPhase } from '../../domain/review-phase-policy.js';
+import { durableHumanHandoff } from '../review-recovery.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isArtifactInfraFailure, isPollTimeout, type ImplementerArtifactFacts } from '../ports/review-round.js';
-import { transitionReviewRepair } from '../review-repair-lifecycle.js';
+import { persistReviewRepairPhases, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 
 /** Implementer-phase scratch for one round. */
@@ -67,7 +70,8 @@ export function strictlyLaterIso(earlierIso: string, nowMs = Date.now()): string
 }
 
 /** Persist the request-changes outcome and launch act-on-review. */
-async function launchImplementer(context: LoopContext, round: ReviewRound, reviewState: unknown, disposition: Disposition): Promise<'stop' | null> {
+async function launchImplementer(context: LoopContext, round: ReviewRound, reviewState: unknown, disposition: Disposition,
+  candidate: RepairDispatchCandidate): Promise<'stop' | null> {
   const { ports, state, identities } = context;
   if (context.dryRun) {
     context.emit({ kind: 'implementer-dry-run-header', implementer: identities.implementer });
@@ -77,7 +81,7 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
     }
     return 'stop';
   }
-  await ports.state.persist(state);
+  if (await persistImplementerStart(context, round, candidate)) { return 'stop'; }
   context.emit({ kind: 'review-verdict', disposition: state.disposition, findings: round.blockingFindings, verbose: context.verbose });
   if (round.blockingFindings.length > 0) {
     context.emit({ kind: 'acting-on-review' });
@@ -359,18 +363,89 @@ async function publishImplementerRevision(context: LoopContext, round: ReviewRou
 export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown): Promise<Step> {
   const preFixHead = context.ports.preReview.head();
   const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
-  if (!round.testsRepairRevision) { await existingDispositionOnContinue(context, round, disposition); }
   if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
+  let candidate = await repairDispatchCandidate(context, round);
+  if (!candidate) { return 'stop'; }
+  if (!round.testsRepairRevision) { await existingDispositionOnContinue(context, round, disposition); }
+  if (!round.testsRepairRevision && context.isContinue && round.attempt === context.state.round && context.ports.provider) {
+    if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
+    candidate = await repairDispatchCandidate(context, round);
+    if (!candidate) { return 'stop'; }
+  }
   if (disposition.value) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;
   } else {
     if (!await startReviewAction(context, 'repair', `review:${round.attempt}:repair`)) { return 'stop'; }
-    if (await launchImplementer(context, round, reviewState, disposition)) { return 'stop'; }
+    if (await launchImplementer(context, round, reviewState, disposition, candidate)) { return 'stop'; }
     if (await consumeImplementerOutput(context, round, reviewState, disposition)) { return 'stop'; }
     if (await pollDisposition(context, round, reviewState, disposition)) { return 'stop'; }
   }
   return applyDisposition(context, round, disposition, preFixHead);
+}
+
+interface RepairDispatchCandidate {
+  readonly phase: ReviewPhase;
+  readonly version?: MissionVersion;
+}
+
+function refuseRepair(context: LoopContext, reason: string): 'stop' {
+  context.ports.output.error(`Review repair for ${context.slug} stopped: ${reason}. Run px review ${context.slug}.`);
+  return 'stop';
+}
+
+async function persistImplementerStart(context: LoopContext, round: ReviewRound, candidate: RepairDispatchCandidate): Promise<'stop' | null> {
+  const { ports, state } = context;
+  try {
+    if (round.testsRepairRevision && candidate.phase === 'reviewing') {
+      await ports.state.persist(state, candidate.version);
+      return null;
+    }
+    const refusal = await persistReviewRepairPhases(state, ports.state, candidate.phase, candidate.version, Boolean(round.approvedTestsRepair));
+    return refusal ? refuseRepair(context, refusal) : null;
+  } catch (error) {
+    if (!isStaleWrite(error)) { throw error; }
+    const loaded = await ports.missionStore?.load(missionId(context.slug));
+    const current = loaded?.kind === 'found' ? loaded.mission.review?.rounds.at(-1) : undefined;
+    const blocker = loaded?.kind === 'found' ? durableHumanHandoff(loaded.mission) : null;
+    return refuseRepair(context, blocker ?? (current
+      ? `the Mission changed to round ${current.number}, revision ${current.subject.revision}, phase ${current.phase}`
+      : 'the current review could not be reloaded after a concurrent write'));
+  }
+}
+
+/** Re-read repair authority after policy selection and before consulting implementer output. */
+async function repairDispatchCandidate(context: LoopContext, round: ReviewRound): Promise<RepairDispatchCandidate | null> {
+  const { ports, state } = context;
+  if (!ports.missionStore || context.dryRun) { return { phase: state.phase }; }
+  const loaded = await ports.missionStore.load(missionId(context.slug));
+  if (loaded.kind !== 'found' || !loaded.mission.review) {
+    refuseRepair(context, 'the current review is unavailable');
+    return null;
+  }
+  const current = currentReviewRound(loaded.mission.review);
+  const blocker = repairDispatchBlocker(context, round, loaded.mission, current);
+  if (blocker) { refuseRepair(context, blocker); return null; }
+  return { phase: current.phase, version: loaded.version };
+}
+
+function repairDispatchBlocker(context: LoopContext, round: ReviewRound, mission: Mission, current: StoredReviewRound): string | null {
+  const handoff = durableHumanHandoff(mission);
+  if (handoff) { return handoff; }
+  const selection = context.selectedRepair;
+  const selected = selection?.round.number === context.state.round ? selection : undefined;
+  const changedSubject = selected && (current.startedAt !== selected.round.startedAt
+    || current.subject.revision !== selected.round.subject.revision);
+  if (current.number !== context.state.round || changedSubject) {
+    return `current round ${current.number}, revision ${current.subject.revision}, phase ${current.phase} superseded this repair`;
+  }
+  if (!round.testsRepairRevision && current.response) {
+    return `round ${current.number} already recorded a repair at ${current.response.resultingRevision} and is ${current.phase}`;
+  }
+  if (!selected?.head) { return null; }
+  const head = context.ports.preReview.head();
+  return selected.head === head ? null
+    : `checkout revision changed to ${head ?? 'unavailable'} while round ${current.number} was ${current.phase}`;
 }
 
 function committedImplementation(disposition: Disposition, preFixHead: string | null, postFixHead: string | null): boolean {

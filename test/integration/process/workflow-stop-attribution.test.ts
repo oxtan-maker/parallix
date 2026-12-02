@@ -96,13 +96,16 @@ test('CLI stop settles its tree, detached run and reparented test worker before 
   const stop = await promisify(execFile)(process.execPath, pxNodeArgs(resolvePxEntryLoader(), ['stop', fixture.slugs[0]]), {
     cwd: fixture.root, env: { ...fixture.configuration.forwardedEnvironment }, timeout: 10_000,
   });
+  assert.match(stop.stdout, /owned-work shutdown confirmed/);
   assert.equal(probeProcessLiveness(workerPid, workerIdentity), false, `reparented test worker still live after successful CLI stop: ${stop.stdout.trim()}`);
   await until(() => detached.signalCode !== null && owner.signalCode !== null, 'owned processes stopped');
   assert.equal(owner.signalCode, 'SIGTERM'); assert.equal(detached.signalCode, 'SIGTERM');
   const processes = new WorkflowProcessAdapter({ command: process.execPath, args: [] }, fixture.root, fixture.configuration);
   await until(async () => await processes.alive({ pid: descendantPid, identity: descendantIdentity }) === false, 'owned descendant stopped');
   assert.equal(probeProcessLiveness(unrelated.pid!, processStartIdentity(unrelated.pid!)!), true);
-  assert.equal((await fixture.service.operation(original))?.phase, 'stopped');
+  const stopped = await fixture.service.operation(original);
+  assert.equal(stopped?.phase, 'stopped');
+  assert.equal(stopped.generation, 2);
   assert.equal((await fixture.service.operation(other))?.phase, 'executing');
   const loaded = await fixture.store.load(fixture.slugs[0] as never);
   assert.equal(loaded.kind === 'found' && loaded.mission.status, 'active');
@@ -110,13 +113,16 @@ test('CLI stop settles its tree, detached run and reparented test worker before 
   capture.finish({ exitCode: detached.exitCode, signal: detached.signalCode });
   const replacement = await fixture.service.admit({ operationId: 'replacement', kind: 'active:execute', missionId: fixture.slugs[0], capabilities: new Set(['active:execute']) });
   assert.equal(replacement.status, 'accepted');
+  assert.equal(replacement.operation.generation, 0);
   const replacementCapture = openRunCapture({ worktree: fixture.root, runId: `workflow-${randomUUID()}`, captureKind: 'coordinator', terminalHost: 'pipe',
     identity: { repositoryId: resolveCanonicalRepositoryId(fixture.root), missionId: fixture.slugs[0], role: 'active', family: null, attempt: null } });
   replacementCapture.correlateOperation('replacement');
   t.after(() => replacementCapture.finish({ exitCode: 0, signal: null }));
   await fixture.service.run('replacement', async () => completed({}));
   replacementCapture.finish({ exitCode: 0, signal: null });
-  assert.equal((await fixture.service.operation('replacement'))?.phase, 'completed');
+  const completedReplacement = await fixture.service.operation('replacement');
+  assert.equal(completedReplacement?.phase, 'completed');
+  assert.equal(completedReplacement.generation, 1);
   assert.equal((await fixture.service.operation(original))?.phase, 'stopped');
   const history = fixture.terminal.history(fixture.slugs[0]); assert.ok(history.ok);
   assert.ok(history.runs.some(run => run.record.operationId === original));

@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { flushCompileCache } from 'node:module';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
-import type { BoardProjection } from '../application/projections/board.js';
+import type { BoardMetrics, BoardProjection } from '../application/projections/board.js';
+import type { MetricsReadAdapter } from '../application/projections/metrics-read-adapter.js';
+import type { MissionId, MissionStatus } from '../domain/mission.js';
 import type { ProviderExecutionSnapshot } from '../application/projections/provider-execution.js';
 import { resolveKnownAgentFamilies } from '../adapters/agents/known-agent-families.js';
 import type { MissionHistoryPageRequest, MissionHistorySearchQuery } from '../application/ports/mission-terminal.js';
@@ -13,7 +15,9 @@ export const workflowObservationSystem = { spawn };
 
 type Observation = { readonly kind: 'board' } | { readonly kind: 'provider-execution'; readonly repository?: ResolvedMissionRepository } | { readonly kind: 'overview'; readonly mission: string } | { readonly kind: 'live'; readonly mission: string }
   | { readonly kind: 'page'; readonly mission: string; readonly request: MissionHistoryPageRequest }
-  | { readonly kind: 'search'; readonly mission: string; readonly request: MissionHistorySearchQuery };
+  | { readonly kind: 'search'; readonly mission: string; readonly request: MissionHistorySearchQuery }
+  | { readonly kind: 'board-analytics'; readonly states: readonly (readonly [MissionId, MissionStatus])[];
+      readonly availability: BoardMetrics['agentAvailability'] | undefined };
 type ObservationRequest = { readonly id: number; readonly observation: Observation; readonly deadlineAt?: number };
 /** Caller-counted observer load: queued and running work still owed to live callers, plus expired callers discarded so far. */
 export type ObservationQueueCounters = { readonly queued: number; readonly running: number; readonly expired: number };
@@ -120,22 +124,25 @@ function observer(root: string, configuration: ParallixConfiguration, cli: CliIn
       });
       const flight: Flight = joined ?? { key, observation, owner: current, requestId: id, callers: new Set<number>() };
       flight.callers.add(id); flights.set(key, flight);
-      const deadlineAt = Date.now() + OBSERVATION_TIMEOUT_MS;
-      const timer = setTimeout(() => {
+      // HistoricalBoardMetrics owns the longer reconstruction lifetime and
+      // aborts its dedicated process. Current reads keep their caller deadline.
+      const historical = observation.kind === 'board-analytics';
+      const deadlineAt = historical ? Number.POSITIVE_INFINITY : Date.now() + OBSERVATION_TIMEOUT_MS;
+      const timer = historical ? null : setTimeout(() => {
         pending.get(id)?.finish(new Error('Workflow observation timed out'));
         // The deadline belongs to this caller. Keep finite cold work and its
         // warm graph alive for later requests; close owns child termination.
       }, OBSERVATION_TIMEOUT_MS);
       pending.set(id, { owner: current, deadlineAt, flight, finish(error, value) {
         if (!pending.delete(id)) { return; }
-        clearTimeout(timer);
+        if (timer !== null) { clearTimeout(timer); }
         flight.callers.delete(id);
         if (error) { reject(error); } else { resolve(value as T); }
       } });
       if (!joined) { sendFlight(flight); }
       return promise;
     },
-    async close(): Promise<void> {
+    async close(terminate = false): Promise<void> {
       closed = true;
       flights.clear(); outstanding.clear();
       for (const call of pending.values()) { call.finish(new Error('Workflow observer closed')); }
@@ -144,7 +151,7 @@ function observer(root: string, configuration: ParallixConfiguration, cli: CliIn
       await new Promise<void>(resolve => {
         const timer = setTimeout(() => { current.kill('SIGKILL'); resolve(); }, 2000);
         current.once('exit', () => { clearTimeout(timer); resolve(); });
-        if (current.connected) { current.disconnect(); } else { current.kill('SIGTERM'); }
+        if (!terminate && current.connected) { current.disconnect(); } else { current.kill('SIGTERM'); }
       });
     },
   };
@@ -158,8 +165,7 @@ export async function observeWorkflow<T>(root: string, configuration: ParallixCo
 type QueuedCaller = { readonly id: number; readonly deadlineAt: number };
 type QueuedObservation = { readonly key: string; readonly observation: Observation; readonly arrivedAt: number; callers: QueuedCaller[] };
 
-const queueLane = (observation: Observation) => observation.kind === 'board' || observation.kind === 'provider-execution'
-  ? `\0${observation.kind}` : observation.mission;
+const queueLane = (observation: Observation) => 'mission' in observation ? observation.mission : `\0${observation.kind}`;
 
 /**
  * The observer's finite wait queue. Equivalent observations coalesce; callers whose
@@ -212,6 +218,41 @@ function observationQueue(onExpired: (_callers: readonly QueuedCaller[]) => void
   };
 }
 
+/** A rebuild abort retires the child. Observer shutdown also stops admission. */
+function createHistoricalObserver(root: string, configuration: ParallixConfiguration) {
+  let reader: ReturnType<typeof observer> | null = null;
+  let retiring: Promise<void> | null = null;
+  let closed = false;
+  const retire = () => {
+    if (reader) {
+      retiring = reader.close(true);
+      reader = null;
+    }
+    return retiring;
+  };
+  const buildMetrics: MetricsReadAdapter['buildMetrics'] = async (initialStates, availability, { signal } = {}) => {
+    await retiring;
+    signal?.throwIfAborted();
+    if (closed) { throw new Error('Workflow observer is closed'); }
+    const current = reader ??= observer(root, configuration, cliInvocation(process.argv[1]));
+    const abort = () => { void retire(); };
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      return await current.request<BoardMetrics>({ kind: 'board-analytics', states: [...initialStates], availability });
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      await retiring;
+    }
+  };
+  return {
+    buildMetrics,
+    close() {
+      closed = true;
+      return retire();
+    },
+  };
+}
+
 export function runWorkflowObservation(root: string, configuration: ParallixConfiguration, terminalFactory: typeof createMissionTerminalCapability = createMissionTerminalCapability,
   createGraph: typeof createProductionApplicationServices = createProductionApplicationServices): void {
   type ProductionServices = Awaited<ReturnType<typeof createProductionApplicationServices>>;
@@ -225,6 +266,7 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
   let sweepTimer: ReturnType<typeof setTimeout> | null = null;
   let closing = false;
   let finalized = false;
+  const historical = createHistoricalObserver(root, configuration);
   const send = (value: Omit<ObservationResponse, 'queue'>) => {
     if (process.connected) { process.send?.({ ...value, queue: { queued: queue.callers(), running: runningCallers, expired: expiredCallers } } satisfies ObservationResponse); }
   };
@@ -241,6 +283,8 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
   const finalize = async () => {
     if (finalized || running || !closing) { return; }
     finalized = true;
+    graph?.presentationCapabilities?.boardProjection.cancelPendingBuilds?.();
+    await historical.close();
     await graph?.operatorState.close();
     process.exit(0);
   };
@@ -256,10 +300,13 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
       if (!providerTerminal.providerSnapshot) { throw new Error('Provider execution snapshot unavailable'); }
       return providerTerminal.providerSnapshot(resolveKnownAgentFamilies(root));
     }
-    if (observation.kind === 'board') {
+    if (observation.kind === 'board' || observation.kind === 'board-analytics') {
       const board = await ensureGraph();
       if (!board.presentationCapabilities || !board.mission) { throw new Error('Board authority unavailable'); }
-      return board.presentationCapabilities.boardProjection.build();
+      const { boardProjection } = board.presentationCapabilities;
+      return observation.kind === 'board'
+        ? boardProjection.build({ rebuildHistoricalMetrics: historical.buildMetrics })
+        : boardProjection.rebuildHistoricalMetrics(new Map(observation.states), observation.availability);
     }
     terminal ??= terminalFactory(root, configuration);
     return observation.kind === 'overview' ? terminal.overview(observation.mission)
@@ -302,6 +349,7 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
   process.on('message', enqueue);
   process.once('disconnect', () => {
     closing = true;
+    void historical.close();
     if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
     drain();
   });

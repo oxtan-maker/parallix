@@ -38,6 +38,14 @@ function repository(t: test.TestContext, slugs: readonly string[]) {
   return { primary, worktrees, configuration };
 }
 
+function landFixturePayload(base: string, mission: string, slug: string): void {
+  fs.writeFileSync(path.join(mission, 'payload.txt'), 'mission payload\n');
+  git(mission, 'add', 'payload.txt');
+  git(mission, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'Mission payload');
+  git(base, 'merge', '--squash', `mission/${slug}`);
+  git(base, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', `Fixture landing\n\nTask: ${slug}\n`);
+}
+
 /** Supervise one board-admitted operation; the injected host records where the executor would run. */
 async function supervise(slug: string, root: string, configuration: ReturnType<typeof resolveConfiguration>, command: WorkflowOperation['command'] = 'integrate:merge', invocation?: WorkflowOperation['invocation']) {
   let operation = { id: `operation-${slug}`, missionId: slug, repositoryId: 'repo', command, invocation, phase: 'accepted', owner: null, generation: 0 } as unknown as WorkflowOperation;
@@ -235,7 +243,7 @@ test('a removed mission checkout stays a failure until the landing on the receiv
   const fixture = repository(t, [slug]);
   // Integration landed the squash on the receiving base and closeout removed the
   // checkout; the commit is the durable evidence, so recovery still resolves.
-  git(fixture.primary, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', `Fixture landing\n\nTask: ${slug}\n`);
+  landFixturePayload(fixture.primary, fixture.worktrees[slug], slug);
   fs.rmSync(fixture.worktrees[slug], { recursive: true, force: true });
   // Without the landing probe the same repository state is the ordinary missing
   // checkout failure; a removed checkout is never assumed to be a landing.
@@ -311,7 +319,7 @@ test('a recorded non-main base is checked out beside its own repository only onc
   assert.equal(worktrees(), created, 'a second resolution reuses the base checkout');
   assert.doesNotMatch(git(other, 'worktree', 'list', '--porcelain'), /base-base-paid/);
   // Once the landing on the base is proven, a removed base checkout is recreated for the closeout.
-  git(expectedBase, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', `Fixture landing\n\nTask: ${slug}\n`);
+  landFixturePayload(expectedBase, fixture.worktrees[slug], slug);
   git(fixture.primary, 'worktree', 'remove', expectedBase);
   fs.rmSync(fixture.worktrees[slug], { recursive: true, force: true });
   const proven = resolveMissionExecutionContext(slug, fixture.primary, configuration, args => gitModule.git(args), probe);

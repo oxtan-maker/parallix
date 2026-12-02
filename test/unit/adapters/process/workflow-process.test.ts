@@ -5,6 +5,23 @@ import { WorkflowProcessAdapter, workflowProcessSystem as system } from '../../.
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
 
+for (const observation of ['live owner', 'inaccessible group', 'unavailable process listing', 'unreadable group member'] as const) {
+  test(`workflow liveness preserves authoritative absence: ${observation} (PX-0095.06)`, async t => {
+    t.mock.method(system, 'probeProcessLiveness', () => observation === 'live owner');
+    t.mock.method(system, 'readFile', async () => { throw Object.assign(new Error('Cannot read stat'), { code: 'EACCES' }); });
+    t.mock.method(system, 'kill', () => {
+      if (observation === 'inaccessible group') { throw Object.assign(new Error('Cannot probe group'), { code: 'EPERM' }); }
+      return true;
+    });
+    t.mock.method(system, 'readdir', async () => {
+      if (observation === 'unavailable process listing') { throw new Error('Cannot list processes'); }
+      return ['101'];
+    });
+    const adapter = new WorkflowProcessAdapter({ command: 'unused', args: [] }, '/unused', resolveConfiguration({}));
+    assert.equal(await adapter.alive({ pid: 100, identity: '1000' }), observation === 'live owner' ? true : null);
+  });
+}
+
 test('stop signals descendants and reparented group members, preserves other missions and rejects recycled PID (TASK-2750 F9)', async t => {
   const live = new Map([[100, '1000'], [101, '1001'], [102, '1002'], [200, '2000']]);
   const signals: Array<[number, string | number]> = [];
@@ -22,7 +39,9 @@ test('stop signals descendants and reparented group members, preserves other mis
   mock.method(system, 'kill', (pid: number, signal: NodeJS.Signals | 0) => {
     signals.push([pid, signal]);
     if (signal === 'SIGTERM') { live.delete(pid); }
-    if (signal === 0 && ![...live.keys()].some(p => p < 200 && pid === -100)) { throw new Error('ESRCH'); }
+    if (signal === 0 && ![...live.keys()].some(p => p < 200 && pid === -100)) {
+      throw Object.assign(new Error('No such process'), { code: 'ESRCH' });
+    }
     return true;
   });
   const adapter = new WorkflowProcessAdapter({ command: 'unused', args: [] }, '/unused', resolveConfiguration({}));
@@ -65,7 +84,9 @@ for (const outcome of ['terminated', 'recycled', 'permission-denied'] as const) 
     });
     mock.method(system, 'kill', (pid: number, signal: NodeJS.Signals | 0) => {
       if (signal === 0) {
-        if (![...live.keys()].some(member => member < 200 && pid === -100)) { throw new Error('ESRCH'); }
+        if (![...live.keys()].some(member => member < 200 && pid === -100)) {
+          throw Object.assign(new Error('No such process'), { code: 'ESRCH' });
+        }
         return true;
       }
       signals.push([pid, signal]);

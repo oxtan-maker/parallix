@@ -382,5 +382,6 @@ function admittedGateResult(result: AdmittedGateOutcome, cleanCommands: string[]
     ? { ok: true, skipped: false, count: cleanCommands.length, reason: 'all-gates-passed' }
     : { ok: false, reason: 'gate-failed', gate: result.gate ?? cleanCommands[0],
       error: result.error ?? 'Declared verification failed', stdout: result.stdout ?? '',
-      stderr: result.stderr ?? '', exitCode: result.exitCode ?? null };
+      stderr: result.stderr ?? '', exitCode: result.exitCode ?? null,
+      signal: result.signal ?? null, failureReason: result.failureReason };
 }

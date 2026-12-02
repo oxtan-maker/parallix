@@ -364,14 +364,26 @@ which refuses to drop if the reference now names a different object. If the
 stash cannot be matched, every stash is kept and only `git stash list` is
 suggested. Parallix restores only that stash, found again by object and marker, so an
 unrelated stash above it is never applied; with no verified owner nothing is
-restored. If the restore applied all tracked changes and failed only because a
-stashed untracked path is already present from the landed commit, Parallix
-re-resolves and revalidates the responsible stash's current reference before
-removing it; an unrelated stash above it remains untouched. No bare
+restored. After a restore collision, Parallix drops its temporary stash only
+after verifying the stashed index, tracked changes, and untracked file contents
+in the checkout. It checks the stash reference again before removing it. No bare
 `git stash drop` is recommended. Path commands use `--literal-pathspecs`, so a
 file named like pathspec magic names only itself. If the index cannot be read,
 only read-only inspection is suggested. A failed integration's closing summary
 states the blocker as its cause and the retry command as the next step.
+
+If the squash is already on the receiving branch, retry `px integrate <slug>`
+to finish closeout. For a live Mission, Parallix checks the approved branch's
+payload against the historical squash on the receiving branch. A later edit to
+the same file permits recovery. A Git revert of the squash or a commit that
+restores its original payload paths stops recovery. After delivery is recorded,
+Parallix verifies the recorded commit is still on the receiving branch and can
+resume even after the mission checkout has been removed.
+
+If Git refuses to remove the mission checkout, preserve the remaining changes
+there before retrying. Closeout skips the statistics, post-integrate hook, and
+Graphify steps that were recorded as complete for that delivery. Keep any stash
+reported by a failed restore until you have verified and recovered its contents.
 
 ## Correcting an unfounded review approval
 
@@ -739,6 +751,9 @@ that approval and the durable lifetime action count. Repair budgets and
 mandatory gates still apply. An interrupted repair resumes the implementer
 even with unfinished checkpoints. Checkpoint evidence is required before
 leaving active work for reviewer review preparation.
+Review resumes repair against the current recorded round and revision. If the
+candidate moves during selection, run `px review` again to continue on the
+current candidate. A recorded repair response is reused on continuation.
 Continuation advances once the repair agent and each check have exited; a
 background process they leave holding their output is read for at most half a
 second, never awaited beyond that, and never signalled. Admitted gates still keep their lease until their process group

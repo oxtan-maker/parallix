@@ -103,32 +103,20 @@ class MissionLanding {
   }
 
   /** Resume from the sync-merged step when an earlier run already landed the squash commit. */
-  async resumeLandedSquash(run: LandingRun, branch: string, existingSquash: string, landedFromSha: string) {
-    const { baseBranch } = run;
+  async resumeLandedSquash(run: LandingRun, existingSquash: string) {
+    const { baseWorktree, baseBranch, slug } = run;
+    this.leaveMissionCheckout(slug, baseWorktree);
+    const branch = this.dependencies.missionPaths.missionBranchName(slug, baseWorktree);
     fmt.log.warn(`Squash commit already exists on local ${baseBranch} from a previous partial integration (${existingSquash.slice(0, 12)}). Resuming from sync-merged step.`);
     await this.dependencies.finishLanding(run, { branch, mergedCommit: existingSquash, stepLabel: 'Step 6 (resume)', variant: 'variant-b-resumed' });
     fmt.log.plain('');
     fmt.log.pass(`✓ integrated into ${baseBranch} (resumed from partial state)`);
-    fmt.log.plain(`  ${baseBranch}  ${landedFromSha} → ${existingSquash}`);
   }
 
-  /**
-   * Probe-merge the mission branch. Returns true when the squash step should
-   * run; false when an earlier landing was resumed instead. Conflicts abort.
-   */
-  async probeMerge(run: LandingRun, branch: string, landedFromSha: string): Promise<boolean> {
-    const { slug, baseWorktree } = run;
+  /** Probe-merge the mission branch and abort on unresolved conflicts. */
+  async probeMerge(run: LandingRun, branch: string): Promise<void> {
+    const { baseWorktree } = run;
     fmt.log.debug(`Step 2: Checking merge conflicts against local ${run.baseBranch} in the base worktree...`, run.configuration?.runtime.debug);
-    // SC5 / AC6: a retry after a failed sync-merged has the mission squash already
-    // on the local base branch. Detect it before the probe merge and resume the
-    // landing closeout (finishLanding / sync-merged) instead of squashing again
-    // or replaying mission history.
-    const landedSquash = this.dependencies.checkout.findLandedSquashOnBaseBranch(baseWorktree, slug);
-    if (landedSquash) {
-      const resumeSha = this.dependencies.git(['-C', baseWorktree, 'rev-parse', run.baseBranch]).stdout.trim() || landedFromSha;
-      await this.resumeLandedSquash(run, branch, landedSquash, resumeSha);
-      return false;
-    }
     const dryMerge = this.dependencies.git(['-C', baseWorktree, 'merge', '--no-commit', '--no-ff', branch]);
     const unmerged = dryMerge.status === 0 ? null : this.dependencies.git(['-C', baseWorktree, 'diff', '--name-only', '--diff-filter=U', '-z']);
     const conflictFiles = unmerged?.status === 0 ? [...new Set(unmerged.stdout.split('\0').filter(Boolean))] : [];
@@ -139,7 +127,7 @@ class MissionLanding {
       if (abortFailed) {
         throw abortWith(this.dependencies.landing, 'Dry-run merge could not be aborted cleanly. Inspect the local integration checkout before retrying integrate.');
       }
-      return true;
+      return;
     }
 
     // Classify conflicts BEFORE deciding on abort failure, so backlog-only
@@ -147,29 +135,34 @@ class MissionLanding {
     if (this.dependencies.checkout.areAllBacklogOnlyConflicts(conflictFiles) && conflictFiles.length > 0) {
       fmt.log.info('Backlog-only conflicts detected — refreshing base branch and retrying probe merge...');
       const retry = this.retryProbeAfterBaseRefresh(run, branch, abortFailed);
-      if (retry.clean) { return true; }
+      if (retry.clean) { return; }
       abortFailed = retry.abortFailed;
     }
     if (abortFailed) {
       throw abortWith(this.dependencies.landing, 'Dry-run merge could not be aborted cleanly. Inspect the local integration checkout before retrying integrate.');
     }
-    const existingSquash = this.dependencies.checkout.findExistingSquashCommit(baseWorktree, slug);
-    if (!existingSquash) { this.reportRunMergeConflicts(run, conflictFiles); }
-    await this.resumeLandedSquash(run, branch, existingSquash, landedFromSha);
-    return false;
+    this.reportRunMergeConflicts(run, conflictFiles);
+  }
+
+  private leaveMissionCheckout(slug: string, baseWorktree: string): void {
+    const missionWorktree = this.dependencies.missionPaths.conventionalWorktreePath(slug);
+    const process = this.dependencies.ports.process;
+    const cwd = process.cwd();
+    if (cwd === missionWorktree || cwd.startsWith(missionWorktree + '/')) {
+      fmt.log.info(`Moving process directory to ${baseWorktree} before mission worktree deletion.`);
+      process.chdir(baseWorktree);
+    }
   }
 
   async publishMission(run: LandingRun) {
     const { slug, context, baseWorktree, baseBranch, state } = run;
+    // The operator's current approval and tests were admitted before entering
+    // the base mutation claim. Recheck the Git payload there before sync-merged.
+    const landedSquash = this.dependencies.checkout.findLandedSquashOnBaseBranch(baseWorktree, slug,
+      { baseBranch, missionBranch: this.dependencies.missionPaths.missionBranchName(slug, baseWorktree) });
+    if (landedSquash) { return this.resumeLandedSquash(run, landedSquash); }
     state.temporaryStash = this.dependencies.checkout.stashMainCheckoutIfNeeded({ slug, dirtyEntries: context.mainDirtyEntries, rootDir: baseWorktree });
-
-    // End-context check: if we are in the worktree that is about to be deleted,
-    // move the Node process to the base worktree to avoid being left in a ghost directory.
-    const missionWorktree = this.dependencies.missionPaths.conventionalWorktreePath(slug);
-    if (process.cwd() === missionWorktree || process.cwd().startsWith(missionWorktree + '/')) {
-      fmt.log.info(`Moving process directory to ${baseWorktree} before mission worktree deletion.`);
-      process.chdir(baseWorktree);
-    }
+    this.leaveMissionCheckout(slug, baseWorktree);
 
     const branch = this.dependencies.missionPaths.missionBranchName(slug, baseWorktree);
     // TASK-2479: capture the pre-integration base-branch tip so the landing
@@ -192,9 +185,8 @@ class MissionLanding {
     fmt.log.debug(`Selecting integration variant: Variant B (local squash-merge)`, run.configuration?.runtime.debug);
     fmt.log.debug(`\nStep 1: Using base worktree ${baseWorktree} on ${baseBranch} as the squash-merge target...`, run.configuration?.runtime.debug);
 
-    if (await this.probeMerge(run, branch, landedFromSha)) {
-      await this.dependencies.squashAndLand(run, { branch, summary, landedFromSha, mainTaskFile });
-    }
+    await this.probeMerge(run, branch);
+    await this.dependencies.squashAndLand(run, { branch, summary, landedFromSha, mainTaskFile });
   }
 
   surface() {

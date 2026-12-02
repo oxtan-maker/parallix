@@ -25,6 +25,7 @@ import {
 import { loadEffectiveConfig, resolveGateResources, resolveMaxConcurrentGates, resolveVerificationResource, validateWorkflowConfig } from '../../../src/adapters/config/product-config.js';
 import { unitGroupFailure } from '../../lib/unit-group-failure.js';
 import { elideBounceOutput } from '../../../src/application/output-elision.js';
+import { configureVerificationObservation } from '../../../src/application/ports/verification-observation.js';
 
 test('parallel unit gate retains failed assertions after a passing group for repair prompts (TASK-2637.03)', () => {
   const assertion = 'AssertionError: checkpointValidation is missing from the execute fixture';
@@ -64,7 +65,7 @@ test('clean-tree gates reuse only an exact successful proof and never cache fail
   try {
     let runs = 0;
     const gate = [{ key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' as const }];
-    const runner: NonNullable<NonNullable<Parameters<typeof runPhaseGates>[1]>["commandRunner"]> = () => ({ status: ++runs === 2 ? 1 : 0, stdout: '', stderr: '' });
+    const runner: GateCommandRunner = () => ({ status: ++runs === 2 ? 1 : 0, interrupted: runs === 3, stdout: '', stderr: '' });
     assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
     assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).executed, 1, 'an exact proof skips the runner but remains a completed gate');
     assert.equal(runs, 1, 'the second exact invocation reuses the pass');
@@ -72,11 +73,13 @@ test('clean-tree gates reuse only an exact successful proof and never cache fail
     assert.equal(spawnSync('git', ['-C', checkout, 'add', 'next.txt']).status, 0);
     assert.equal(spawnSync('git', ['-C', checkout, 'commit', '-m', 'next']).status, 0);
     assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, false, 'a failed clean-tree gate must not create a reusable proof');
+    const cancelled = await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} });
+    assert.deepEqual([cancelled.ok, cancelled.cancelled], [false, true], 'a cancelled child reporting zero cannot create a reusable proof (px-0095.05)');
     assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
-    assert.equal(runs, 3, 'the failed run was not cached and the next invocation executes');
+    assert.equal(runs, 4, 'the failed and cancelled runs were not cached and the next invocation executes');
     fs.writeFileSync(path.join(checkout, 'README.md'), 'dirty\n');
     assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
-    assert.equal(runs, 4, 'dirty input executes and cannot reuse');
+    assert.equal(runs, 5, 'dirty input executes and cannot reuse');
   } finally {
     if (previousHome === undefined) { delete process.env.PARALLIX_HOME; } else { process.env.PARALLIX_HOME = previousHome; }
     fs.rmSync(home, { recursive: true, force: true });
@@ -634,12 +637,16 @@ test('operator cancellation stops owned children and reports cancelled parts dis
   const checkout = makeCheckout();
   try {
     const controller = new AbortController();
+    configureVerificationObservation({ async begin({ gate }) {
+      return { async started() {}, async complete() {
+        if (gate === 'red') { controller.abort(); }
+      } };
+    } });
     const started: string[] = [];
     const runner: Runner = (command, _args, options) => new Promise(resolve => {
       started.push(command);
       if (command === 'red') { resolve({ status: 7, stdout: '', stderr: 'red' }); return; }
       options.signal?.addEventListener('abort', () => resolve({ status: null, stdout: '', stderr: 'stopped', signal: 'SIGTERM' }), { once: true });
-      if (started.length === 2) { setTimeout(() => controller.abort(), 20); }
     });
     const result = await runPhaseGates('integration', {
       slug: 'task-2558', checkoutPath: checkout, maxParallel: 2, commandRunner: runner, signal: controller.signal, log: () => {}, error: () => {},
@@ -647,12 +654,13 @@ test('operator cancellation stops owned children and reports cancelled parts dis
     });
     assert.equal(result.cancelled, true);
     assert.equal(result.ok, false);
-    assert.deepEqual(result.failures?.map(outcome => outcome.key), ['red'], 'a stopped child is cancelled, not a failure');
+    assert.deepEqual(result.failures?.map(outcome => [outcome.key, outcome.exitCode]), [['red', 7]],
+      'an observed red exit remains a failure when cancellation wins the race to coordinator settlement (px-0095.05)');
     assert.deepEqual([...result.cancelledGates!].sort(), ['later', 'slow']);
     assert.deepEqual(result.blocked, []);
     assert.deepEqual(started.sort(), ['red', 'slow']);
     assert.match(result.error!, /cancelled/);
-  } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
+  } finally { configureVerificationObservation(null); fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
 test('a parallel gate waits for its declared artifact producer', async () => {

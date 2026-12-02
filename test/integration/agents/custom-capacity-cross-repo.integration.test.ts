@@ -178,7 +178,7 @@ test('default-home lease bindings and release tolerate external writer contentio
   const exit = new Promise<number | null>(resolve => child.once('exit', resolve));
   const actions = [
     () => gates.bindProcessGroup(gateLease, { pid: process.pid, startId: identity.startId! }),
-    () => gates.release(gateLease),
+    () => gates.releaseGate(gateLease),
   ];
   let failure: unknown;
   for (const [turn, action] of actions.entries()) {
@@ -187,7 +187,7 @@ test('default-home lease bindings and release tolerate external writer contentio
       assert.equal(child.exitCode, null, 'external writer must acquire each transaction');
       await delay(5);
     }
-    try { action(); } catch (error) { failure ??= error; }
+    try { await action(); } catch (error) { failure ??= error; }
     fs.writeFileSync(path.join(temp, `continue-${turn}`), 'continue');
   }
   assert.equal(await exit, 0);

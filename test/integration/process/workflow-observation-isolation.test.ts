@@ -56,10 +56,20 @@ test('held historical reconstruction cannot delay current board or terminal read
   const release = path.join(fixture.root, 'historical-reconstruction.release');
   try {
     assert.equal(fs.existsSync(release), false, 'historical reconstruction remains held during the reads');
-    const [board, overview] = await within(Promise.all([
-      fixture.observation.board(),
-      fixture.observation.terminal.overview(fixture.slugs[0]),
-    ]));
+    const slug = fixture.slugs[0];
+    const loaded = await fixture.store.load(slug as never);
+    assert.equal(loaded.kind, 'found');
+    if (loaded.kind !== 'found') { throw new Error('Missing fixture mission'); }
+    const title = 'Committed while historical reconstruction is held';
+    await fixture.store.save({ ...loaded.mission, title }, loaded.version);
+    const readChanged = async () => {
+      const current = await fixture.observation.board();
+      // The detector may already own a board read begun before the save.
+      if (current.stages.flatMap(stage => stage.cards).find(card => card.id === slug)?.title === title) { return current; }
+      return fixture.observation.board();
+    };
+    const [board, overview] = await within(Promise.all([readChanged(), fixture.observation.terminal.overview(slug)]));
+    assert.equal(board.stages.flatMap(stage => stage.cards).find(card => card.id === slug)?.title, title);
     assert.ok(overview);
     assert.ok(['unavailable', 'stale'].includes(board.metrics.analytics?.freshness ?? ''));
     assert.match(board.metrics.analytics?.reason ?? '', /Historical analytics/);
@@ -67,8 +77,11 @@ test('held historical reconstruction cannot delay current board or terminal read
     // A held historical refresh is the analytics family's alone: it never demotes the workflow
     // snapshot (TASK-2854.04), and the analytics read reports its own unobserved state.
     const http = await workflowHttp(host);
-    const snapshot = await within(http.snapshot());
-    assert.equal(snapshot.freshness.state, 'fresh');
+    await until(async () => {
+      const snapshot = await http.snapshot();
+      return snapshot.freshness.state === 'fresh'
+        && snapshot.stages.flatMap((stage: WebStage) => stage.cards).some((card: WebMissionCard) => card.id === slug && card.title === title);
+    }, 'fresh changed board before analytics release');
     const analytics = await within(http.analytics());
     assert.ok(['unavailable', 'stale'].includes(analytics.freshness.state));
     assert.match(analytics.freshness.reason, /Historical analytics/);

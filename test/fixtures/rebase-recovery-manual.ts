@@ -102,6 +102,11 @@ async function checkApprovedConflict(approvedRevision: string) {
   assert.equal(afterRecovery.reviewHistory[1]?.startRevision, rebasedRevision);
 
   await database.open({ path: path.join(home, 'parallix.db') });
+  const history = await database.query<{ event_data: string }>("SELECT event_data FROM operational_history WHERE event_type = 'flow.rebase' ORDER BY id");
+  const rebase = history.map(row => JSON.parse(row.event_data)).filter(row => row.missionId === slug);
+  assert.deepEqual(rebase.map(row => row.outcome), ['running', 'conflict', 'failed']);
+  assert.deepEqual(rebase.at(-1)?.failureReason, { version: 1, code: 'git-conflict', source: 'git',
+    context: { operation: 'rebase', resolver: 'codex', exitCode: 17 } });
   const lanes = await database.query('SELECT from_status, to_status, trigger FROM board_lane_events WHERE mission_id = ? ORDER BY id', [slug]);
   assert.deepEqual(lanes.map(row => ({ ...row })), [
     { from_status: 'integration', to_status: 'review', trigger: 'revoke-approval' },

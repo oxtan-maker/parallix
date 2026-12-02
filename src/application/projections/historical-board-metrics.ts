@@ -26,7 +26,7 @@ interface HistoricalBoardMetricsRead {
 
 interface HistoricalRefresh {
   readonly key: string;
-  readonly adapter: MetricsReadAdapter;
+  readonly rebuild: MetricsReadAdapter['buildMetrics'];
   readonly initialStates: ReadonlyMap<MissionId, MissionStatus>;
   readonly input: HistoricalBoardMetricsRead;
 }
@@ -54,14 +54,15 @@ export class HistoricalBoardMetrics {
     active?.controller.abort();
   }
 
-  async build(input: HistoricalBoardMetricsRead, settle = false): Promise<BoardMetrics> {
+  async build(input: HistoricalBoardMetricsRead, settle = false, rebuild?: MetricsReadAdapter['buildMetrics']): Promise<BoardMetrics> {
     const key = this.key(input);
     const cached = this.freshCache(key, input);
     if (cached) { return cached; }
     if (this.options.metrics) { return this.fixedMetrics(key, input, this.options.metrics); }
 
     const adapter = this.options.metricsAdapter;
-    if (!adapter) {
+    const reconstruct = rebuild ?? adapter?.buildMetrics.bind(adapter);
+    if (!reconstruct) {
       return this.withAnalytics(this.defaults(input.agentAvailability), {
         freshness: 'unavailable', revision: input.evidenceRevision, refreshedAt: null,
         reason: 'Historical analytics are not configured.',
@@ -69,12 +70,12 @@ export class HistoricalBoardMetrics {
     }
 
     const initialStates = new Map(input.missions.map(mission => [mission.id, mission.status] as const));
-    return this.refreshable(key, adapter, initialStates, input, settle);
+    return this.refreshable(key, reconstruct, initialStates, input, settle);
   }
 
   private async refreshable(
     key: string,
-    adapter: MetricsReadAdapter,
+    rebuild: HistoricalRefresh['rebuild'],
     initialStates: ReadonlyMap<MissionId, MissionStatus>,
     input: HistoricalBoardMetricsRead,
     settle: boolean,
@@ -82,10 +83,10 @@ export class HistoricalBoardMetrics {
     if (input.evidenceRevision === null) { return this.missingIdentity(input); }
     if (this.retryIsDelayed(key, input.nowMs)) { return this.failedRefresh(input, key); }
 
-    const pending = this.start(key, adapter, initialStates, input, !settle);
+    const pending = this.start(key, rebuild, initialStates, input, !settle);
     if (settle) {
       await this.settle(pending, key);
-      return this.build(input);
+      return this.build(input, false, rebuild);
     }
     if (this.cache) { return this.staleCache(input, key); }
     return this.unavailable(
@@ -177,12 +178,12 @@ export class HistoricalBoardMetrics {
 
   private start(
     key: string,
-    adapter: MetricsReadAdapter,
+    rebuild: HistoricalRefresh['rebuild'],
     initialStates: ReadonlyMap<MissionId, MissionStatus>,
     input: HistoricalBoardMetricsRead,
     deferred: boolean,
   ): Promise<void> {
-    const request = { key, adapter, initialStates, input };
+    const request = { key, rebuild, initialStates, input };
     if (this.refresh) {
       this.queued = this.refresh.key === key ? null : request;
       if (input.nowMs - this.refresh.startedAtMs >= (this.options.historicalRefreshStallTimeoutMs ?? BACKGROUND_REFRESH_HANG_MS)) {
@@ -212,12 +213,12 @@ export class HistoricalBoardMetrics {
     request: HistoricalRefresh,
     active: NonNullable<HistoricalBoardMetrics['refresh']>,
   ): Promise<void> {
-    await Promise.resolve().then(() => request.adapter.buildMetrics(
+    await Promise.resolve().then(() => request.rebuild(
       request.initialStates,
       request.input.agentAvailability,
       { signal: active.controller.signal },
     )).then(metrics => {
-      if (this.refresh === active) {
+      if (this.refresh === active && !active.controller.signal.aborted) {
         this.cache = {
           key: request.key,
           metrics,

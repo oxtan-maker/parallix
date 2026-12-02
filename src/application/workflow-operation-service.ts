@@ -419,7 +419,9 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     if (!ownerStopped && stopping.owner && await this._processes.alive(stopping.owner) !== false) {
       return this.pendingStop(stopping, `Stop is pending: termination is unconfirmed; replacement is refused. ${pendingGuidance}`);
     }
-    if (!launcherStopped) { return this.pendingStop(stopping, `Stop is pending: launcher termination is unconfirmed. ${pendingGuidance}`); }
+    if (!launcherStopped && stopping.launcher && await this._processes.alive(stopping.launcher) !== false) {
+      return this.pendingStop(stopping, `Stop is pending: launcher termination is unconfirmed. ${pendingGuidance}`);
+    }
     await this._operations.transaction(async () => {
       const current = await this._operations.get(stopping.id);
       if (current?.phase === 'stopped') { return; }

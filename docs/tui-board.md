@@ -411,12 +411,12 @@ nothing is drafted, no agent starts and no worktree is created. Use
 | Success criteria | Edit each criterion in its own row. **Add criterion** adds a focused blank row; **Remove** deletes only that criterion. Remove every row to clear the list. Line breaks within a row stay part of that criterion. |
 | Dependencies | Pick any number of unfinished missions from the dropdown. Finished, closed and unknown missions are refused. Dependencies are recorded for operators and agents; nothing enforces them. |
 
-Parallix assigns the mission its identity (`px-NNNN`) and the new card
-appears in the backlog lane. Fields that fail validation keep what you typed and
-say what to fix. Retrying a submission that did reach the host returns the
-mission it already created, rather than creating a second one. `Escape` or **Cancel** closes the dialog without creating anything.
-The terminal and TUI have no equivalent button; they create missions through
-`px draft`.
+Parallix confirms the assigned mission ID (`px-NNNN`) as soon as the backlog
+mission is saved. Its card appears when the shared board refresh finishes.
+If validation fails, the dialog keeps your entries and tells you what to fix.
+Retrying an accepted submission returns the existing mission. `Escape` or
+**Cancel** closes the dialog without creating anything. In the terminal, use
+`px draft` to create a mission.
 
 Each unfinished card has an **Edit** action. It loads the mission's current
 planning values into the same keyboard-accessible form. **Save changes** replaces
@@ -538,16 +538,11 @@ checkpoint, review and terminal detail reads, until detection replaces it.
 The current workflow board, the historical analytics family and mission detail
 answer on their own paths, and each response carries the freshness of the family
 it delivers: its state, its revision, when it was observed and why it is not
-current. After a board command changes state, its response waits for the same
-retained
-projection to refresh, so the browser's immediate follow-up read cannot present
-the earlier board as fresh.
-While historical FLOW reconstruction is pending, the retained projection names
-that condition instead of displaying zeroes or a generic missing projection; a
-later detected refresh publishes the loaded analytics.
+current. After a board command changes state, the host refreshes the shared
+projection before notifying browsers to read it again.
 Closing `px web` also stops its board readers.
 
-Each observer process stays warm, so a caller that gives up never restarts it.
+Workflow and terminal observers stay warm when a caller's deadline expires.
 Board reads, current-state terminal reads (overview, live) and history reads
 (pages, searches) each use their own observer, started on first use. An observer
 holds at most 64 waiting or running callers and refuses further demand as busy,
@@ -562,13 +557,11 @@ an observer still building its first board keeps that finite work for the next r
 If a projection refresh fails, the browser keeps the last validated board visible
 with its prior identity, a stale warning and the server's failure message. A
 failure before any projection completes is unavailable, never an empty board.
-Historical FLOW reconstruction runs on its own read, after the current board
-response. While that read is pending the board keeps its own fresh state, and the
-flow view says the historical family is not observed yet instead of showing empty
-or zero statistics. A prior historical summary stays explicitly stale with its
-own revision, observation time and reason, and an absent summary stays
-unavailable; neither is presented as current. A stale or unavailable historical
-family offers re-observation on its own read without touching the current board.
+Historical FLOW reconstructs independently of current workflow reads. While
+it runs, mission cards can keep updating. A prior historical summary carries
+its stale state, revision, observation time and reason. When no summary is
+available, FLOW reports why. A later refresh publishes the completed analytics,
+and FLOW offers its own re-observation control for stale or unavailable data.
 When the workflow observation moves, the browser re-reads the historical family
 in the background. A previously validated value and its FLOW view stay as they were
 until the newest read settles, so healthy rechecks do not flash a stale label or

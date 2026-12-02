@@ -238,6 +238,7 @@ test('an aggregate integration run persists every failure, blocked and cancelled
     assert.equal(record.revision, revision, 'the tested revision is retained');
     const byKey = Object.fromEntries(record.outcomes.map((outcome: { key: string }) => [outcome.key, outcome]));
     assert.deepEqual([byKey.unit.result, byKey.unit.exitCode, byKey.unit.diagnostics, byKey.unit.command], ['failed', 3, 'unit-defect', 'printf unit-defect >&2; exit 3']);
+    assert.equal(byKey.unit.failureReason.code, 'gate-failed', 'the failed receipt keeps the machine reason (px-0095.05)');
     assert.deepEqual([byKey.lint.result, byKey.lint.exitCode, byKey.lint.diagnostics], ['failed', 4, 'lint-defect']);
     assert.equal(byKey.good.result, 'passed');
     assert.deepEqual([byKey.sonar.result, byKey.sonar.exitCode, byKey.sonar.blockedBy], ['blocked', null, ['unit']]);

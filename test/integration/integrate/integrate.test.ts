@@ -2678,6 +2678,9 @@ test('maybeDropStashAfterCollision drops the stash on a benign file-collision', 
       const cmd = args.join(' ');
       if (cmd.includes('ls-files')) {return { status: 0, stdout: '', stderr: '' };}
       if (cmd.includes('stash list')) {return { status: 0, stdout: `stash@{0}\0recordedobject\0On main: ${marker}\n`, stderr: '' };}
+      if (args.includes('diff')) {return { status: 0, stdout: '', stderr: '' };}
+      if (args.includes('ls-tree')) {return { status: 0, stdout: `100644 blob ${'a'.repeat(40)}\tconfig/agents.json\0`, stderr: '' };}
+      if (args.includes('hash-object')) {return { status: 0, stdout: `${'a'.repeat(40)}\n`, stderr: '' };}
       if (cmd.includes('rev-parse')) {return { status: 0, stdout: 'recordedobject\n', stderr: '' };}
       if (cmd.includes('stash') && cmd.includes('drop')) {return { status: 0, stdout: '', stderr: '' };}
       return { status: 1, stdout: '', stderr: '' };
@@ -2821,7 +2824,7 @@ test('a benign collision drops the verified integration stash below an unrelated
     task2862RealGit(rootDir, 'add', '-A');
     task2862RealGit(rootDir, 'commit', '-qm', 'base');
     fs.writeFileSync(path.join(rootDir, 'tracked.txt'), 'integration-local\n');
-    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'stashed-untracked\n');
+    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'landed\n');
     const gitRunner = task2862GitRunner(rootDir);
     const stash = stashMainCheckoutIfNeeded({
       slug: 'task-1',
@@ -2844,11 +2847,16 @@ test('a benign collision drops the verified integration stash below an unrelated
     assert.equal(fs.readFileSync(path.join(rootDir, 'collision.txt'), 'utf8'), 'landed\n',
       'landed collision content was preserved');
 
-    const dropped = maybeDropStashAfterCollision(restore, rootDir, {
+    const identity = {
       gitRunner,
       expectedObjectId: stash.objectId,
       marker: stash.message,
-    });
+    };
+    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'different checkout bytes\n');
+    assert.equal(maybeDropStashAfterCollision(restore, rootDir, identity), null);
+    assert.equal(task2862RealGit(rootDir, 'rev-parse', 'stash@{1}').stdout.trim(), stash.objectId);
+    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'landed\n');
+    const dropped = maybeDropStashAfterCollision(restore, rootDir, identity);
     assert.deepEqual(dropped, { ok: true, ref: 'stash@{1}' });
     const remaining = task2862RealGit(rootDir, 'stash', 'list').stdout;
     assert.match(remaining, /operator work/);

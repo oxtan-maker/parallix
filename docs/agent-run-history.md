@@ -33,6 +33,9 @@ when needed and checks again for surviving processes. Each confirmation stage
 polls for up to two seconds, plus process inspection time. If termination cannot
 be confirmed, Parallix reports a pending stop and refuses replacement. Inspect
 the retained history and retry `px stop` after the surviving execution exits.
+If startup reconciliation confirms the owner and its executions have exited,
+it records the interruption with the workflow generation. Inspect the retained
+output and any external effects before explicitly resuming the workflow.
 
 Review has a detached owner. Once admitted, closing the foreground `px review`
 client, Ctrl+C or SIGTERM ends observation while the owner and reviewer continue

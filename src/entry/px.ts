@@ -27,9 +27,18 @@ if (process.argv[2] === '--terminal-transcript-writer') {
   const { runWorkflowObservation } = await import('../composition/workflow-observation.js');
   void runWorkflowObservation(process.argv[3], configuration);
 } else if (process.argv[2] === '--workflow-worker' || process.argv[2] === '--workflow-execute') {
-  const { runWorkflowWorker } = await import('../composition/workflow-operations.js');
-  runWorkflowWorker(process.argv[3], process.argv[4], configuration, process.argv[2] === '--workflow-execute')
-    .then(code => process.exit(code), error => { console.error(error); process.exit(1); });
+  try {
+    const [, , mode, operation, root] = process.argv;
+    if (!operation || !root) { throw new Error('an operation ID and checkout path are required'); }
+    // Both worker modes run at the path selected by their supervisor. A
+    // reused terminal can still start inside a checkout Git already removed.
+    process.chdir(root);
+    const { runWorkflowWorker } = await import('../composition/workflow-operations.js');
+    process.exit(await runWorkflowWorker(operation, root, configuration, mode === '--workflow-execute'));
+  } catch (error) {
+    console.error(`Workflow startup failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
 } else if (process.argv[2] === '--pi-session-worker') {
   const { runPiWorker } = await import('../composition/pi-worker.js');
   runPiWorker();

@@ -16,7 +16,9 @@ import { missionId as fixtureMissionId } from '../../../src/domain/mission.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
 import * as net from 'node:net';
+import * as path from 'node:path';
 import {
   WEB_COMMANDS_PATH,
   WEB_SNAPSHOT_PATH,
@@ -39,6 +41,15 @@ import {
 import { makeCard, makeProjection } from '../../fixtures/board-projection.js';
 import type { CommandAvailability, MissionCard } from '../../../src/application/projections/mission-board.js';
 import type { MissionId } from '../../../src/domain/mission.js';
+import { repositoryId } from '../../../src/domain/repository.js';
+import { BoardCommandController } from '../../../src/application/controller/board-controller.js';
+import { MissionCreationService } from '../../../src/application/mission-creation-service.js';
+import { MissionIntakeService } from '../../../src/application/mission-intake-service.js';
+import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
+import { loadDefaultMigrations, SqliteMigrationRunner } from '../../../src/adapters/sqlite/migration-runner.js';
+import { makeExecutePorts } from '../../fixtures/execute-mission-ports.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
 /** The one card this suite drives: task-2433 in the active lane. */
 function commandCard(
@@ -696,30 +707,103 @@ function createBody(overrides: Record<string, unknown> = {}): Record<string, unk
   };
 }
 
-test('web mutation: Create new mission dispatches once with host-owned identity and no card precondition (TASK-2693)', async () => {
-  const spy = makeDispatcherSpy();
-  spy.setOutcome(completed({ missionId: 'px-0001' }));
-  await withHost({
-    // No card in the projection: creation must not depend on one.
-    buildProjection: async () => makeProjection({}),
-    commandDispatcher: () => spy.dispatcher,
-  }, async info => {
-    const res = await postCommand(info, await launchValue(info), createBody({ description: 'Why', context: 'Because' }));
-    assert.equal(res.status, 200);
-    const validation = validateWebCommandResult(await res.json());
-    assert.ok(validation.ok);
-    assert.equal(validation.value.status, 'completed');
-    assert.deepEqual(validation.value.value, { missionId: 'px-0001' });
-    assert.equal(spy.requests.length, 1);
-    const [request] = spy.requests;
-    assert.equal(request.kind, 'mission:create');
-    assert.match(request.operationId, /^[0-9a-f-]{36}$/);
-    assert.deepEqual([...request.capabilities], ['mission:intake']);
-    assert.deepEqual(request.payload, {
-      kind: 'mission:create', requestKey: 'form-1', title: 'Capture the idea', description: 'Why', context: 'Because',
-      labels: ['ux'], successCriteria: ['It works'], dependencies: ['task-2433'],
+test('web mutation: Create new mission acknowledges durable intake and replay before a held board refresh (PX-0089, TASK-2693)', async () => {
+  const directory = mkdtemp('px-web-create-');
+  const pathToDb = path.join(directory, 'operator.db');
+  const db = new SqliteDatabaseAdapter();
+  const reader = new SqliteDatabaseAdapter();
+  const release = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const repository = repositoryId('repository');
+  const missionId = fixtureMissionId('px-0001');
+  const dependency = fixtureMissionId('task-2433');
+  const timers = manualTimers();
+  try {
+    await db.open({ path: pathToDb });
+    await new SqliteMigrationRunner(db).applyPending(loadDefaultMigrations());
+    await reader.open({ path: pathToDb });
+    const stored = new SqliteMissionStore(reader);
+    const store = new SqliteMissionStore(db);
+    await new MissionIntakeService(store).execute({
+      operationId: 'seed', missionId: dependency, repositoryId: repository,
+      title: 'Unfinished dependency', capabilities: new Set(['mission:intake']),
     });
-  });
+    let allocations = 0;
+    const creation = () => new MissionCreationService(new MissionIntakeService(store),
+      { loadAllMissions: () => store.loadByRepository(repository) },
+      { allocate: () => { allocations++; return missionId; } }, repository, store);
+    const dispatch = () => new BoardCommandController(makeExecutePorts().ports, undefined, { creation: creation() });
+    let controller = dispatch();
+    const requests: BoardCommandRequest[] = [];
+    let builds = 0;
+    await withHost({
+      subscription: timers.options,
+      buildProjection: async () => {
+        const build = ++builds;
+        const row = await stored.load(missionId);
+        if (build === 2) { held.resolve(); await release.promise; }
+        return makeProjection(row.kind === 'found'
+          ? { backlog: [makeCard({ id: row.mission.id, title: row.mission.title, lane: 'backlog', status: 'backlog' })] } : {});
+      },
+      commandDispatcher: () => ({
+        canExecute: kind => controller.canExecute(kind),
+        dispatch: request => { requests.push(request); return controller.dispatch(request); },
+      }),
+    }, async info => {
+      const readBacklog = async () => {
+        const snapshot = validateWebBoardSnapshot(await (await fetch(`${info.origin}${WEB_SNAPSHOT_PATH}`)).json());
+        assert.ok(snapshot.ok);
+        return snapshot.value.stages.find(stage => stage.lane === 'backlog')?.cards ?? [];
+      };
+      const launch = await launchValue(info);
+      assert.deepEqual(await readBacklog(), [], 'the card is absent before intake');
+      const client = openSse(info);
+      const deadline = Promise.withResolvers<never>();
+      const timeout = setTimeout(() => deadline.reject(new Error('Create acknowledgement or publication blocked')), 800);
+      try {
+        await Promise.race([client.ready, deadline.promise]);
+        await timers.tick();
+        await Promise.race([held.promise, deadline.promise]);
+        const body = createBody({ description: 'Why', context: 'Because' });
+        const submit = async () => {
+          const response = await Promise.race([postCommand(info, launch, body), deadline.promise]);
+          assert.equal(response.status, 200);
+          const validation = validateWebCommandResult(await response.json());
+          assert.ok(validation.ok);
+          assert.equal(validation.value.status, 'completed');
+          assert.deepEqual(validation.value.value, { missionId });
+        };
+        await submit();
+        assert.equal(requests.length, 1);
+        const [request] = requests;
+        assert.equal(request.kind, 'mission:create');
+        assert.match(request.operationId, /^[0-9a-f-]{36}$/);
+        assert.deepEqual([...request.capabilities], ['mission:intake']);
+        assert.deepEqual(request.payload, body);
+        // Use a fresh creation service so replay resolves its key from durable intake evidence.
+        controller = dispatch();
+        await submit();
+        assert.equal(allocations, 1);
+        assert.deepEqual((await stored.loadByRepository(repository)).filter(mission => mission.id !== dependency)
+          .map(mission => [mission.id, mission.status]), [[missionId, 'backlog']]);
+        assert.equal(builds, 2, 'both acknowledgements arrived with the pre-create refresh still held');
+        assert.deepEqual(await readBacklog(), []);
+        release.resolve();
+        await Promise.race([client.waitFor(1), deadline.promise]);
+        assert.equal(client.frames[0].event, 'invalidate');
+        assert.deepEqual((await readBacklog()).map(card => card.id), [missionId]);
+        assert.equal(builds, 3, 'one shared post-commit refresh publishes the committed card');
+      } finally {
+        clearTimeout(timeout);
+        release.resolve();
+        await client.close();
+      }
+    });
+  } finally {
+    await reader.close();
+    await db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('web mutation: Create new mission keeps the Origin, session and CSRF boundary (TASK-2693)', async () => {

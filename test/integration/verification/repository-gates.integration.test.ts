@@ -192,6 +192,17 @@ test('a gate settles on its own exit while a quiet descendant keeps its pipes, w
   assert.deepEqual({ status: result.status, signal: result.signal, stdout: result.stdout }, { status: 0, signal: null, stdout: 'done' });
   assert.ok(Date.now() - started < 2000, 'the gate result does not wait for the descendant');
   assert.equal(alive(descendant.pids()[0]), true, 'the descendant is left running');
+  assert.ok(result.wallMs !== null && result.wallMs !== undefined && result.wallMs < Date.now() - started,
+    'child wall time ends at exit and excludes the inherited-output drain (px-0095.05)');
+});
+
+test('a missing gate shell is an infrastructure refusal with no child measurement (px-0095.05)', async t => {
+  const { file } = descendantPids(t);
+  const result = await runGateCommand('true', [], { cwd: process.cwd(), env: { ...process.env, PATH: path.dirname(file) }, stdio: 'pipe' });
+  assert.deepEqual([result.status, result.signal, result.wallMs, result.cpu], [null, null, null, null]);
+  assert.equal(result.failureReason?.code, 'infrastructure');
+  assert.equal(result.failureReason?.context?.errno, 'ENOENT');
+  assert.match(result.stderr, /Ensure Bash is executable on PATH/);
 });
 
 test('a continuously writing descendant cannot hold a settled gate open (TASK-2806 F1)', { timeout: 5000 }, async t => {

@@ -1,10 +1,10 @@
 import { missionId } from '../../domain/mission.js';
-import { currentReviewIntervention, currentReviewRound, reviewStatus } from '../../domain/review.js';
-import type { PolicyActionPort, PolicyTestsOutcome, ReviewStartFailure } from '../ports/verification-policy.js';
+import { currentReviewIntervention, currentReviewRound, reviewStatus, type Review } from '../../domain/review.js';
+import type { PolicyActionPort, PolicyTestsOutcome, RetainedTestsFailure, ReviewStartFailure } from '../ports/verification-policy.js';
 import { agentReviewCoversRevision } from '../approval-coverage.js';
 import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
-import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, type LoopContext, type ReviewRound } from './round.js';
+import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
 import { startReviewAction } from './action-limit.js';
 import { startConcurrentPolicyRound } from './concurrent-policy-round.js';
@@ -41,16 +41,20 @@ export const TESTS_ACTION_HANDOFF = 'TESTS_ACTION';
 export async function runPolicyTestsAction(context: LoopContext, afterRound = false,
   round = context.state.round, reviewedRevision?: string | null): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
+  context.selectedRepair = undefined;
   // Start from the judged revision after a verdict. If the tests executor rebased
   // and settled a pass on the current head, continue from that exact receipt.
   const head = schedulableRevision(context);
   const revision = afterRound && (context.policyTestsRevision ?? context.testsPassedRevision) !== head ? reviewedRevision ?? head : head;
-  const decided = await stepBeforeSelection(context, revision, round, afterRound);
-  if (decided) { return decided; }
+  const window = await stepBeforeSelection(context, revision, round, afterRound);
+  if (typeof window === 'string') { return window; }
   // Each step is a new selection; a transient fallback it meets is kept until an action start records it.
   const selection = await selectForCandidate(context, revision!, () =>
     ports.policyActions!.select({ missionId: missionId(slug), revision: revision! }));
   if (!selection) { return 'stop'; }
+  if (selection.action?.startsWith('repair-') && window.review) {
+    context.selectedRepair = { round: currentReviewRound(window.review), head };
+  }
   return dispatchPolicySelection(context, selection, revision!, head);
 }
 
@@ -105,7 +109,7 @@ async function approvedFallbackAction(context: LoopContext, revision: string,
 
 /** What is decided before the policy is asked: an explicit command, no policy services, or a closed window. */
 async function stepBeforeSelection(context: LoopContext, revision: string | null, round: number,
-  afterRound: boolean): Promise<PolicyTestsStep | null> {
+  afterRound: boolean): Promise<PolicyTestsStep | PolicySchedulingWindow> {
   const actions = context.ports.policyActions;
   // An explicit recovery command owns only the stopped round it admitted, and only while that round still
   // has a review action to authorize: an approved round asks what comes next, which is the policy's decision,
@@ -115,9 +119,9 @@ async function stepBeforeSelection(context: LoopContext, revision: string | null
   if (!actions && !context.dryRun) { return policyUnavailable(context); }
   // A closed scheduling window decides nothing. A dry run still shows the round it would run, because it
   // starts no work; any other entry stops rather than scheduling a round the policy could not select.
-  if (!await policySchedulingEligibility(context, revision, round)) { return context.dryRun ? 'agent' : 'none'; }
-  if (!actions || !revision) { return 'none'; }
-  return await humanCorrectionPending(context, round) ? 'agent' : null;
+  const window = await policySchedulingWindow(context, revision);
+  if (!window) { return context.dryRun ? 'agent' : 'none'; }
+  return await humanCorrectionPending(context, round) ? 'agent' : window;
 }
 
 /** Start the selected tests once and settle their outcome; the policy chooses again afterwards. */
@@ -183,17 +187,22 @@ export async function runSelectedTestsRepair(context: LoopContext, round: Review
   }
   round.testsRepairRevision = revision;
   const findings = round.jointAgentFindings || await repairAgentFindings(context, round);
+  if (await stopIfControllerSuperseded(context, 'test repair preparation')) { return 'stop' as const; }
   let checkpoints = '';
   try {
-    const refs = await actions.openTestsRepair?.(failure, revision);
-    if (refs?.length) {
-      round.testsRepairRunId = failure.runId;
-      checkpoints = `\n\nRecord fix evidence with px checkpoint record for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref => `${ref.name} — ${ref.gateKey}`).join('\n')}`;
-    }
+    checkpoints = await openTestsRepairCheckpoints(actions, round, failure, revision);
   } catch (error) { return await stopTestsRepair(context, 'REFUSED', String(error)); }
   round.jointRepair = failure.brief + checkpoints + (findings ? `\n\nJoint agent findings: ${findings}` :
     `\n\nFor a tests-only repair, submit the response with px resolve --slug ${slug} --actor ${context.identities.implementer} --finding TESTS --fixed "<evidence>".`);
   return await runImplementerPhase(context, round, reviewState);
+}
+
+async function openTestsRepairCheckpoints(actions: PolicyActionPort, round: ReviewRound,
+  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, revision: string): Promise<string> {
+  const refs = await actions.openTestsRepair?.(failure, revision);
+  if (!refs?.length) { return ''; }
+  round.testsRepairRunId = failure.runId;
+  return `\n\nRecord fix evidence with px checkpoint record for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref => `${ref.name} — ${ref.gateKey}`).join('\n')}`;
 }
 
 /**
@@ -204,7 +213,7 @@ export async function runSelectedTestsRepair(context: LoopContext, round: Review
 export async function runPreparedPolicyRound(context: LoopContext, round: ReviewRound): Promise<PreparedPolicyRound> {
   const actions = context.ports.policyActions;
   const revision = round.verifiedRevision;
-  if (!await policySchedulingEligibility(context, revision, round.attempt)) {
+  if (!await policySchedulingWindow(context, revision)) {
     // A dry run schedules nothing yet still shows the round it would run; any other closed scheduling
     // window decides nothing, and an entry that cannot ask the policy starts no automatic round at all.
     return context.dryRun ? 'agent' : 'stop';
@@ -275,12 +284,16 @@ function policyUnavailable(context: LoopContext): PolicyTestsStep {
 }
 
 /** One eligibility boundary for every policy-controlled scheduling decision. */
-async function policySchedulingEligibility(context: LoopContext, revision: string | null | undefined,
-  _round = context.state.round): Promise<boolean> {
+interface PolicySchedulingWindow {
+  readonly review: Review | null;
+}
+
+async function policySchedulingWindow(context: LoopContext, revision: string | null | undefined): Promise<PolicySchedulingWindow | null> {
   const actions = context.ports.policyActions;
-  if (!(actions && !context.policyDisabled && !context.dryRun && revision && !actions.rebaseInProgress())) { return false; }
+  if (!(actions && !context.policyDisabled && !context.dryRun && revision && !actions.rebaseInProgress())) { return null; }
   const loaded = await context.ports.missionStore?.load(missionId(context.slug));
-  return !(loaded?.kind === 'found' && currentReviewIntervention(loaded.mission.review));
+  const review = loaded?.kind === 'found' ? loaded.mission.review : null;
+  return currentReviewIntervention(review) ? null : { review };
 }
 
 async function routeSelectedAction(context: LoopContext, action: PolicyActionName | null): Promise<PolicyTestsStep> {

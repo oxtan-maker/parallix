@@ -109,20 +109,20 @@ async function createOperatorState(
   dbPath: string,
   options: AdapterInitOptions,
 ): Promise<OperatorStateAdapter> {
-  // Open database with configured settings
   const db = new SqliteDatabaseAdapter(options.configuration);
-  await db.open({
-    path: dbPath,
-    busyTimeoutMs: options.busyTimeoutMs ?? 5000,
-    enableWal: options.enableWal !== false,
-  });
-
-  // Create migration runner and apply pending migrations
-  const migrations = new SqliteMigrationRunner(db);
-  const migrationList = options.migrations ?? loadDefaultMigrations();
-  await migrations.applyPending(migrationList);
-
-  return { db, migrations };
+  try {
+    await db.open({
+      path: dbPath,
+      busyTimeoutMs: options.busyTimeoutMs ?? 5000,
+      enableWal: options.enableWal !== false,
+    });
+    const migrations = new SqliteMigrationRunner(db);
+    await migrations.applyPending(options.migrations ?? loadDefaultMigrations());
+    return { db, migrations };
+  } catch (error) {
+    await db.close().catch(() => { /* Preserve the initialization error. */ });
+    throw error;
+  }
 }
 
 /**

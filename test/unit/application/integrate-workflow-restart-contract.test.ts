@@ -92,3 +92,57 @@ test('integrate --dry-run reports a pending review-required repair without enter
     setLogger(previousLogger);
   }
 });
+
+test('ordinary retry closes a delivered Mission after checkout cleanup (px-0095.07)', async () => {
+  const { ports } = restartFixture();
+  const effects: string[] = [];
+  const commit = 'a'.repeat(40);
+  const records: import('../../../src/application/ports/operation-history.js').OperationalHistoryEntry[] = [];
+  let recordedDelivery = false;
+  let cleanupBlocked = true;
+  let mission = fixtureMission(SLUG, { status: 'done', closedAt: null });
+  const services = integrationServices({
+    store: {
+      load: async () => ({ kind: 'found', mission, version: missionVersion(1) }),
+      findTransitions: async () => recordedDelivery ? [{ trigger: 'integrate', toStatus: 'done', idempotencyKey: `integrate:${SLUG}:${commit}` }] : [],
+    },
+    operationalHistory: {
+      recordIntegrationValidation: async () => {},
+      append: async (eventType, eventData) => { records.push({ eventType, eventData, createdAt: '2026-12-02T10:00:00Z' }); },
+      loadAllByTypeForMission: async () => [...records],
+    },
+  });
+  ports.missionContext.resolve = () => ({ ok: true, context: { ...missionExecutionContext({ missionId: SLUG,
+    baseWorktree: '/fixture/main' }), missionWorktree: cleanupBlocked ? '/fixture/dirty' : null } });
+  ports.missionPaths.conventionalWorktreePath = () => '/fixture/removed';
+  ports.checkout.findLandedSquashOnBaseBranch = (_root, _slug, proof) => {
+    assert.deepEqual(proof, { baseBranch: 'main', recordedCommit: commit });
+    return commit;
+  };
+  ports.landing.recordPostIntegrationStatsOrAbort = async () => { effects.push('stats'); };
+  ports.landing.runPostIntegrateHookOrAbort = () => { effects.push('hook'); };
+  ports.landing.updateGraphifyRepository = () => { effects.push('graphify'); };
+  ports.landing.cleanupMissionWorktree = () => { effects.push('cleanup'); return !cleanupBlocked; };
+  ports.landing.closeLandedIntegrationOrAbort = async () => {
+    effects.push('close');
+    mission = { ...mission, status: 'done', closedAt: '2026-12-02T10:00:00Z' };
+  };
+  ports.fileSystem.existsSync = () => false;
+  ports.missionPaths.missionBranchName = () => `mission/${SLUG}`;
+  ports.git.git = () => ({ status: 1, stdout: '', stderr: '' });
+  const integrate = (flags: string[] = []) => createIntegrateWorkflow(ports).integrate([SLUG, ...flags], {
+    missionServicesFn: async () => services, exitFn: () => {},
+  });
+  assert.equal((await integrate())?.exitCode, 1, 'a message-only candidate cannot bypass the recorded delivery');
+  assert.deepEqual(effects, []);
+  recordedDelivery = true;
+  assert.equal((await integrate())?.exitCode, 1);
+  assert.equal((await integrate())?.exitCode, 1);
+  assert.deepEqual(effects, ['stats', 'hook', 'graphify', 'cleanup', 'cleanup']);
+  assert.equal(mission.closedAt, null);
+  cleanupBlocked = false;
+  assert.equal((await integrate(['--dry-run']))?.exitCode, 1);
+  assert.equal((await integrate())?.exitCode, 0);
+  assert.equal((await integrate())?.exitCode, 0);
+  assert.deepEqual(effects, ['stats', 'hook', 'graphify', 'cleanup', 'cleanup', 'cleanup', 'close']);
+});

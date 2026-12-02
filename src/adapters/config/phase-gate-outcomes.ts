@@ -1,5 +1,6 @@
 import type { VerificationMeasurement } from '../../application/ports/verification-observation.js';
 import type { IntegrationGateEvidenceOutcome } from '../../application/ports/integration-verification-evidence.js';
+import { failureReason, failureReasonFromCause } from '../../domain/failure-reason.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
 import type { GateLog, GatePhase } from './repository-gates.js';
 
@@ -7,6 +8,7 @@ import type { GateLog, GatePhase } from './repository-gates.js';
 export interface GateRunOutcome {
   cpu?: VerificationMeasurement['cpu'];
   reused?: boolean;
+  interrupted?: boolean;
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
   signal?: string | null;
   key: string;
@@ -15,6 +17,25 @@ export interface GateRunOutcome {
   stdout: string;
   stderr: string;
   durationMs?: number;
+}
+
+export function gateLaunchFailure(gate: Pick<RepositoryGate, 'key' | 'command'>, cause: unknown,
+  signal: AbortSignal, started: number | undefined): GateRunOutcome {
+  const interrupted = (signal.aborted && cause === signal.reason) || (cause instanceof Error && cause.name === 'AbortError');
+  return { key: gate.key, command: gate.command, interrupted, exitCode: null, stdout: '', stderr: String(cause),
+    durationMs: started === undefined ? undefined : Date.now() - started,
+    failureReason: interrupted ? failureReason('process-terminated', 'process') : failureReasonFromCause(cause, 'process') };
+}
+
+export function gateOutcomeMeasurement(outcome: GateRunOutcome): Pick<VerificationMeasurement, 'result' | 'exitCode' | 'signal' | 'failureReason' | 'wallMs' | 'cpu'> {
+  return {
+    result: outcome.interrupted ? 'interrupted' : outcome.reused ? 'reused' : outcome.exitCode === 0 ? 'passed' : 'failed',
+    exitCode: outcome.exitCode,
+    signal: outcome.signal ?? null,
+    failureReason: outcome.failureReason ?? null,
+    wallMs: outcome.reused ? null : outcome.durationMs ?? null,
+    cpu: outcome.cpu ?? null,
+  };
 }
 
 /** A gate that never ran because a prerequisite failed or was itself blocked. */
@@ -32,7 +53,7 @@ export interface PhaseGateRunResult {
   phase: GatePhase;
   /** Gates that were configured for this phase. */
   gates: RepositoryGate[];
-  /** Number of gates actually executed. */
+  /** Number of gates executed or satisfied by reusable proof. */
   executed: number;
   /** True when no gates were configured (nothing ran). */
   skipped: boolean;
@@ -46,9 +67,9 @@ export interface PhaseGateRunResult {
   failures?: GateRunOutcome[];
   /** Integration gates that did not run because a prerequisite failed. */
   blocked?: BlockedGate[];
-  /** Integration gates stopped or never started by operator cancellation. */
+  /** Gates stopped or never started by operator cancellation. */
   cancelledGates?: string[];
-  /** Complete captured output for every gate that ran. */
+  /** Settlements for gates that were attempted, including admission refusals. */
   outcomes?: GateRunOutcome[];
   /** Whether the complete phase minted reusable integration proof. */
   proofReusable?: boolean;
@@ -84,7 +105,8 @@ export function evidenceOutcomes(gates: readonly RepositoryGate[], outcomes: rea
     if (cancelledKeys.has(ran.key)) { return [{ ...base, result: 'cancelled', signal: ran.signal ?? null }]; }
     if (ran.exitCode === 0) { return [{ ...base, result: 'passed' }]; }
     const diagnostics = [ran.stdout, ran.stderr].filter(text => text?.trim()).join('\n').trim().slice(-DIAGNOSTIC_TAIL);
-    return [{ ...base, result: 'failed', signal: ran.signal ?? null, diagnostics }];
+    return [{ ...base, result: 'failed', signal: ran.signal ?? null, diagnostics,
+      ...(ran.failureReason ? { failureReason: ran.failureReason } : {}) }];
   });
 }
 

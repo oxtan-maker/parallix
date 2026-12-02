@@ -11,6 +11,7 @@ import type { OperatorReviewSource, ReviewDisposition, ReviewFinding, ReviewItem
  */
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import type { ReviewStateData } from './review-persistence.js';
+import type { MissionVersion } from '../domain-ports.js';
 import type { ReviewLoopEvent } from './review-loop-output.js';
 import type { ReviewerAvailabilityProbe, ReviewerPolicy } from '../../domain/reviewer-policy.js';
 import type { PullRequestReference, Review } from '../../domain/review.js';
@@ -94,8 +95,8 @@ export type ReviewObservationRecordResult = 'recorded' | 'ignored';
 export interface ReviewStatePort {
   read(): Promise<ReviewLoopState | null>;
   verdictBlock?(): Promise<import('../review-verdict-readiness.js').VerdictBlock | null>;
-  /** Persist an already-decided state; throws when the write does not commit. */
-  persist(_state: ReviewLoopState): Promise<void>;
+  /** Persist an already-decided state. A guarded write returns its committed version. */
+  persist(_state: ReviewLoopState, _expectedVersion?: MissionVersion): Promise<MissionVersion | void>;
   /** Record or replay approval evidence. Replan when the recovered evidence still owes a reviewer. */
   recordApproval(_state: ReviewLoopState, _observation?: ProviderApproval): Promise<ReviewObservationRecordResult | 'replan'>;
   recordRequestedChanges(_state: ReviewLoopState, _observation: ProviderReviewChanges): Promise<ReviewObservationRecordResult>;

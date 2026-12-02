@@ -12,7 +12,24 @@ import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../..
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { bindReviewOperatorResume } from '../../../../src/composition/review-operator-resume.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
-import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, reviewFindingId, startReview } from '../../../../src/domain/review.js';
+import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, reviewFindingId, startReview } from '../../../../src/domain/review.js';
+
+test('repair bookkeeping cannot approve a recovered active Mission (TASK-2579)', async () => {
+  const slug = 'task-2579';
+  const review = pendingReview(slug);
+  const round = currentReviewRound(review);
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', review, assignee: round.implementer }));
+  const worktree = '/fixture/recovered-active';
+  const before = await store.load();
+  const result = await writeReviewState(slug, { round: round.number, phase: 'approved', disposition: 'APPROVED' },
+    worktree, { missionStore: store });
+  assert.equal(result.outcome, 'validation-failed');
+  assert.ok('diagnostic' in result);
+  assert.match(result.diagnostic, /Loop bookkeeping cannot approve the Mission while it is active/);
+  assert.deepEqual(await store.load(), before);
+  assert.equal(store.mission().status, 'active');
+  assert.equal(currentReviewRound(store.mission().review!).decision, null);
+});
 
 // Regression provenance: TASK-1221.
 describe("stale blocked relaunch", { concurrency: false }, () => {
@@ -374,6 +391,7 @@ describe("human correction on an approved round", { concurrency: false }, () => 
     const request = { slug, isContinue: true, actionLimit: 40 };
     await runReviewLoop(request, fake.ports);
     const stopped = await store.load();
+    assert.equal(stopped.mission.status, 'review');
     assert.equal(stopped.mission.review?.intervention?.reason, 'APPROVED_ROUND_HUMAN_CORRECTION');
     assert.deepEqual(observed, [correction.source]);
 

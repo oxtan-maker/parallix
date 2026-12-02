@@ -35,8 +35,8 @@ export function bindReviewPersistence(store: MissionStore | null, lifecycleServi
     params: Parameters<typeof createEvent>[2],
     options: Parameters<typeof createEvent>[3],
   ) => createEvent(slug, eventType, params, { ...options, missionStore: store });
-  const boundWriteReviewState: typeof writeReviewState = (slug, state, rootDir) =>
-    writeReviewState(slug, state, rootDir, { missionStore: store });
+  const boundWriteReviewState: typeof writeReviewState = (slug, state, rootDir, options) =>
+    writeReviewState(slug, state, rootDir, { ...options, missionStore: store });
   return {
     readReviewState: boundReadReviewState,
     readReviewRounds: (slug: string, rootDir?: string) => readReviewRounds(slug, rootDir, store),

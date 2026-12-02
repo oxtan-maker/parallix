@@ -1,5 +1,5 @@
 import type { ReviewerProgress, ReviewLoopState, ReviewStatePort } from '../../application/ports/review-round.js';
-import type { ReviewStatePersistenceResult, ReviewStateData, ReviewStateWriter } from '../../application/ports/review-persistence.js';
+import type { ReviewStatePersistenceResult, ReviewStateData, ReviewStateWriter, ReviewStateWriteOptions } from '../../application/ports/review-persistence.js';
 export type { ReviewStatePersistenceResult, ReviewStateData, ReviewStateWriter } from '../../application/ports/review-persistence.js';
 import { diagnosticFrom, resolveMissionStore } from './review-state-store.js';
 export { resetReviewState } from './review-state-store.js';
@@ -25,7 +25,7 @@ import { resolveWorktree } from '../filesystem/mission-utils.js';
 import { missionId } from '../../domain/mission.js';
 
 import { applyReviewStateToReview, reviewStateDataFrom } from './review-state-mapping.js';
-import { isStaleWrite, type MissionStore } from '../../application/domain-ports.js';
+import { isStaleWrite, MissionStaleVersion, type MissionStore, type MissionVersion } from '../../application/domain-ports.js';
 import { agentFamily } from '../../domain/agents.js';
 import {
   changeRevision, currentReviewRound, currentRevisionApprovals, replaceCurrentRound, reviewStatus,
@@ -73,8 +73,11 @@ export async function persistReviewStateOrThrow(
   state: ReviewStateData,
   worktree: string,
   missionStore?: MissionStore | null,
+  expectedVersion?: MissionVersion,
 ): Promise<ReviewStatePersistenceResult> {
-  const result = await writeFn(slug, state, worktree, { missionStore });
+  const result = await writeFn(slug, state, worktree, {
+    missionStore, ...(expectedVersion === undefined ? {} : { expectedVersion }),
+  });
   assertReviewStatePersisted(result, {
     slug,
     phase: state.phase,
@@ -364,10 +367,10 @@ export class ReviewState implements ReviewLoopState {
   /**
    * Persist review state to the operator database.
    *
-   * Retries once on a version conflict: several loop paths read, mutate and
+   * Unguarded bookkeeping retries once on a version conflict. Several loop paths read, mutate and
    * write in quick succession, and losing a phase transition to a concurrent
    * bookkeeping write would strand the loop. A second conflict is reported
-   * rather than retried forever, so a genuinely contended mission fails loudly.
+   * rather than retried forever. A guarded repair write reports the first conflict.
    *
    * @param {string} [worktree]
    * @param {{ missionStore?: MissionStore | null }} [options]
@@ -375,7 +378,7 @@ export class ReviewState implements ReviewLoopState {
    */
   async save(
     worktree: string = resolveWorktree(this.slug) || process.cwd(),
-    options: { missionStore?: MissionStore | null } = {},
+    options: ReviewStateWriteOptions = {},
   ): Promise<ReviewStatePersistenceResult> {
     const opts = options;
     const missionStore = opts.missionStore ?? this.missionStore;
@@ -391,12 +394,13 @@ export class ReviewState implements ReviewLoopState {
 
     for (let attempt = 0;attempt < 2;attempt += 1) {
       try {
-        return await this.saveToStore(store);
+        return await this.saveToStore(store, opts.expectedVersion);
       } catch (error) {
         // A stale write means someone else committed between our load and save.
         // Reload and reapply once; the review-state fields are last-writer-wins
         // per field, so a replay onto the newer version is well defined.
         const stale = isStaleWrite(error);
+        if (stale && opts.expectedVersion !== undefined) { throw error; }
         if (stale && attempt === 0) { continue; }
         if (error instanceof ReviewPhaseViolation) {
           return { outcome: 'validation-failed', stage: 'validation', kind: 'validation', diagnostic: error.message };
@@ -408,11 +412,14 @@ export class ReviewState implements ReviewLoopState {
     return { outcome: 'write-failed', stage: 'write', diagnostic: `Review state for ${this.slug} lost a version race twice; another process is writing this mission` };
   }
 
-  private async saveToStore(store: NonNullable<Awaited<ReturnType<typeof resolveMissionStore>>>): Promise<ReviewStatePersistenceResult> {
+  private async saveToStore(store: MissionStore, expectedVersion?: MissionVersion): Promise<ReviewStatePersistenceResult> {
     requireReviewPhase(this.phase);
     const result = await store.load(missionId(this.slug));
     if (result.kind !== 'found') {
       return { outcome: 'write-failed', stage: 'write', diagnostic: `Mission ${this.slug} is not in the operator database` };
+    }
+    if (expectedVersion !== undefined && result.version !== expectedVersion) {
+      throw new MissionStaleVersion(result.mission.id, expectedVersion, result.version);
     }
     const mission = result.mission;
     if (!mission.review) {
@@ -432,8 +439,8 @@ export class ReviewState implements ReviewLoopState {
       throw new ReviewPhaseViolation(`Loop bookkeeping cannot approve the Mission while it is ${mission.status}; record the reviewer decision through the review workflow`);
     }
     const review = applyReviewStateToReview(mission.review, this.toJSON());
-    await store.save({ ...mission, review }, result.version);
-    return { outcome: 'committed' };
+    const version = await store.save({ ...mission, review }, result.version);
+    return expectedVersion === undefined ? { outcome: 'committed' } : { outcome: 'committed', version };
   }
 
 }
@@ -451,7 +458,7 @@ export async function writeReviewState(
   slug: string,
   state: ReviewStateData,
   worktree: string = resolveWorktree(slug) || process.cwd(),
-  options: { missionStore?: MissionStore | null } = {},
+  options: ReviewStateWriteOptions = {},
 ): Promise<ReviewStatePersistenceResult> {
   const opts = options;
   try {

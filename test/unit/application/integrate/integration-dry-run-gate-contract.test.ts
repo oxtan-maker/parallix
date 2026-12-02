@@ -86,7 +86,7 @@ test('integration asks POMDP only while evidence is missing, including after Git
   const finalized = 'a'.repeat(40);
   const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
   assert.ok(parsed.ok);
-  const artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'tests') };
+  let artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'tests') };
   const mission = fixtureMission(slug, { status: 'review', review: approvedReview(slug) });
   const calls: string[] = [];
   let head = revision;
@@ -110,7 +110,9 @@ test('integration asks POMDP only while evidence is missing, including after Git
     readHistory: async () => {
       calls.push('select');
       const entries: VerificationHistoryEntry[] = [{ kind: 'verdict', check: 'human', passed: true }];
-      return { ok: true, entries, record: verificationHistoryRecord(entries), tests: 'unobserved' };
+      const failed = run?.status === 'failed';
+      if (failed) { entries.push({ kind: 'verdict', check: 'tests', passed: false }); }
+      return { ok: true, entries, record: verificationHistoryRecord(entries), tests: failed ? 'failed' : 'unobserved' };
     },
     identity: { branchHead: () => revision, changeIdentity: () => revision, onlyBookkeepingSince: () => false },
     writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async input => reviewEntryPin(input),
@@ -137,12 +139,17 @@ test('integration asks POMDP only while evidence is missing, including after Git
   await assert.rejects(select({ dryRun: false }), /POMDP selected tests.*Run px review task-policy-admission to continue/);
   await assert.rejects(select({ record: true, dryRun: true, continueReview: async () => assert.fail('preview continued review') }),
     /needs current .*passing tests.*Next action is tests/);
+  artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'human') };
+  run = { gateRunId: 'red', revision, status: 'failed', current: true, carried: null,
+    gates, outcomes: [{ ...passedGateOutcomes[0], exitCode: 1 }, passedGateOutcomes[1]] };
+  await assert.rejects(select({ dryRun: false, continueReview: async () => assert.fail('no policy action was selected') }),
+    /needs current passing tests.*Run px review task-policy-admission/);
   head = finalized;
   run = { gateRunId: 'green', revision, status: 'passed', current: false,
     carried: [{ from: revision, to: finalized }], gates, outcomes: passedGateOutcomes };
   assert.match((await select({ dryRun: false }))?.tests ?? '', /recorded run green/,
     'Git-backed evidence admits landing even without a merge vector');
-  assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select']);
+  assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select', 'select']);
 });
 
 test('operator admission with durable history respects the repository gate opt-in (TASK-2457)', async () => {

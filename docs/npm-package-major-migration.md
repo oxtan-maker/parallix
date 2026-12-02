@@ -106,6 +106,9 @@ The database lives at `<PARALLIX_HOME>/parallix.db` and is never created inside 
 target repository, mission worktree, executable directory, or the package
 directory. The npm bundle and native executable both ship the immutable SQLite
 migrations under their payload root and apply them before operator-state reads.
+When operator state or measurements apply an irreversible schema migration,
+Parallix takes a pre-migration snapshot alongside the database and keeps the
+three newest managed snapshots after each new one is written.
 
 ## Optional agent SDK: `@earendil-works/pi-coding-agent`
 

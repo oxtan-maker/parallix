@@ -303,19 +303,32 @@ export function restoreMainCheckoutStash({ message, objectId, rootDir = getPrima
   return gitRunner(['-C', rootDir, 'stash', 'pop', '--index', owned.ref], { cwd: rootDir });
 }
 
-/**
- * Decide whether a failed `git stash pop --index` can be resolved by simply
- * dropping the temporary stash. The outcome is benign when it is a pure
- * file-collision: a stashed *untracked* file could not be restored because it
- * now already exists on disk (it was committed by the landed squash merge, so
- * it is tracked and its content is intact). Nothing is dropped unless the
- * recorded stash identity and at least one such collision are proven; an index
- * that cannot be scanned, unmerged entries, a missing colliding file or an
- * unidentified stash leave data at stake and the caller must surface the failure.
- *
- * @returns {{ok: true, ref: string} | null} a drop token when safe to drop,
- *   or null when the failure needs a human.
- */
+/** Prove the stashed index, tracked changes and untracked files survived a failed pop. */
+function stashContentsRestored(run: (args: string[]) => ReturnType<GitReader>, root: string, objectId: string): boolean {
+  const tracked = [objectId, `${objectId}^2`].map(revision => run(['diff', '--name-only', '--no-renames', '-z', `${objectId}^1`, revision, '--']));
+  if (tracked.some(result => result.status !== 0)) { return false; }
+  const paths = [...new Set(tracked.flatMap(result => result.stdout.split('\0')).filter(Boolean))];
+  if (paths.length > 0 && (run(['--literal-pathspecs', 'diff', '--quiet', '--no-ext-diff', objectId, '--', ...paths]).status !== 0
+    || run(['--literal-pathspecs', 'diff', '--cached', '--quiet', '--no-ext-diff', `${objectId}^2`, '--', ...paths]).status !== 0)) { return false; }
+  const untracked = run(['ls-tree', '-rz', `${objectId}^3`]);
+  const entries = untracked.stdout.split('\0').filter(Boolean);
+  if (untracked.status !== 0 || !entries.length) { return false; }
+  return entries.every(entry => {
+    const match = /^(100644|100755) blob ([a-f\d]{40,64})\t([^]+)$/.exec(entry);
+    if (!match) { return false; }
+    const [, mode, oid, file] = match;
+    try {
+      const filePath = path.resolve(root, file);
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || !fs.realpathSync(filePath).startsWith(fs.realpathSync(root) + path.sep)
+        || Boolean(stat.mode & 0o100) !== (mode === '100755')) { return false; }
+      const actual = run(['hash-object', '--no-filters', '--', file]);
+      return actual.status === 0 && actual.stdout.trim() === oid;
+    } catch { return false; }
+  });
+}
+
+/** Drop a failed pop's stash only when its identity and entire contents are verified. */
 export function maybeDropStashAfterCollision(
   restoreResult: {stdout: string, stderr: string, status: number | null},
   rootDir: string,
@@ -323,50 +336,17 @@ export function maybeDropStashAfterCollision(
 ): {ok: true, ref: string} | null {
   const runner = opts.gitRunner || git;
   const output = [restoreResult.stdout, restoreResult.stderr].filter(Boolean).join('\n');
-
-  // Unmerged index entries mean a real merge conflict that needs resolution.
   const conflicts = getUnresolvedIndexConflicts(rootDir, {gitRunner: runner});
-  if (!conflicts.ok || conflicts.files.length > 0) {
-    return null;
-  }
+  if (!conflicts.ok || conflicts.files.length > 0 || !parseStashPopCollisionFiles(output).length) { return null; }
 
-  // Every file git refused to checkout because it already exists must in fact
-  // exist on disk for the data to be preserved. A collision file that is
-  // missing would mean the stash could not be recovered at all.
-  const collisionFiles = parseStashPopCollisionFiles(output);
-  const missing = collisionFiles.filter((file: string) => !fs.existsSync(path.join(rootDir, file)));
-  // An arbitrary failure with no parsed collision proves nothing benign, so the stash is kept.
-  if (collisionFiles.length === 0 || missing.length > 0) {
-    return null;
-  }
-
-  // Resolve the recorded object and marker to its current ref, then guard that same ref again
-  // immediately before dropping it so a shifted reference cannot delete an unrelated stash.
   const owned = responsibleStash(runner, rootDir, { objectId: opts.expectedObjectId, marker: opts.marker });
-  if (!owned || runner(['-C', rootDir, 'rev-parse', '--verify', '-q', owned.ref]).stdout.trim() !== owned.objectId) {
-    return null;
-  }
+  if (!owned || !stashContentsRestored(args => runner(['-C', rootDir, ...args]), rootDir, owned.objectId)
+    || runner(['-C', rootDir, 'rev-parse', '--verify', '-q', owned.ref]).stdout.trim() !== owned.objectId) { return null; }
 
   const drop = runner(['-C', rootDir, 'stash', 'drop', owned.ref]);
-  if (drop.status !== 0) {
-    return null;
-  }
-  return { ok: true, ref: owned.ref };
+  return drop.status === 0 ? { ok: true, ref: owned.ref } : null;
 }
 
-/**
- * Detect merge conflicts in the mission worktree and emit a bounded resolution plan.
- *
- * Categories:
- *   - Mission-specific: the adapter-resolved mission directory and backlog/{tasks,completed}/ files matching the slug.
- *     These can be resolved by taking the mission's own version (--theirs during rebase).
- *   - Shared: everything else — warn only, do not auto-skip.
- *
- * @param {string} slug - Backlog task key (e.g. "architecture migration")
- * @param {string} area - Mission gate area passed to the configured verification command
- * @param {{ getConflictFilesFn?: Function }} [options] - Overrides for testing
- * @returns {{ ok: boolean, conflictFiles: string[], sharedFiles: string[], missionSpecificFiles: string[], error?: string, worktreePath?: string }}
- */
 /** Unmerged files of a paused rebase, or null when Git state has none to report. */
 function pausedRebaseConflicts(worktreePath: string, overridden: boolean): string[] | null {
   const paused = overridden ? null : detectRebaseState(worktreePath);

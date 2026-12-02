@@ -18,24 +18,33 @@ import type { IntegrateLandingPort, IntegrateCheckoutPort } from '../ports/integ
 import type { LiveMissionExecutionContextResolution } from '../ports/mission-execution-context.js';
 import { completeLandedCloseout } from './landed-closeout.js';
 
+/** The integration decision already records its landed SHA in the lane-event key. */
+export async function recordedLandedCommit(slug: string, store: IntegrationMissionServices['store']): Promise<string | null> {
+  const events = await store.findTransitions?.(missionId(slug)) ?? [];
+  const prefix = `integrate:${slug}:`;
+  const key = events.findLast(event => event.trigger === 'integrate' && event.toStatus === 'done'
+    && event.idempotencyKey?.startsWith(prefix))?.idempotencyKey;
+  const revision = key?.slice(prefix.length);
+  return revision && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) ? revision : null;
+}
+
 /** @param {string[]} messages */
 function fail(createAbort: () => Error, ...messages: string[]): never {
   messages.forEach((message) => fmt.log.fail(message));
   throw createAbort();
 }
 
-/**
- * @param {string} slug
- * @param {any} missionServices
- * @param {string} rootDir
- */
-function closedRecoveryEvidence(mission: Extract<MissionLoadResult, { kind: 'found' }>['mission'], slug: string, rootDir: string, hasIntegrationMeasurement?: (slug: string, rootDir: string) => boolean, hasCleanupArtifacts?: (slug: string, rootDir: string) => boolean) {
-  const alreadyClosed = typeof mission.closedAt === 'string';
-  const alreadyMeasured = alreadyClosed && hasIntegrationMeasurement
-    ? hasIntegrationMeasurement(slug, rootDir) : false;
-  const artifactsRemain = alreadyClosed && hasCleanupArtifacts
-    ? hasCleanupArtifacts(slug, rootDir) : false;
-  return { alreadyClosed, alreadyMeasured, artifactsRemain };
+function closedRecoveryEvidence(slug: string, closedAt: string | null, rootDir: string,
+  createAbort: () => Error, hasIntegrationMeasurement?: (slug: string, rootDir: string) => boolean,
+  hasCleanupArtifacts?: (slug: string, rootDir: string) => boolean): 'finished' | { skipStats: boolean } | undefined {
+  if (typeof closedAt !== 'string') { return undefined; }
+  const measured = hasIntegrationMeasurement?.(slug, rootDir) ?? false;
+  if (hasCleanupArtifacts?.(slug, rootDir)) { return { skipStats: measured }; }
+  if (measured) { return 'finished'; }
+  if (hasCleanupArtifacts) {
+    fail(createAbort, `Mission ${slug} is closed with no cleanup artifacts but lacks integration statistics; recovery cannot prove whether its post-integrate hook ran.`);
+  }
+  return undefined;
 }
 
 function needsLandedReconciliation(mission: Extract<MissionLoadResult, { kind: 'found' }>['mission']): boolean {
@@ -88,11 +97,12 @@ export async function recoverLandedIntegration(
     updateGraphifyRepository,
     createAbort,
     baseBranch,
+    requireRecordedDelivery,
     hasIntegrationMeasurement,
     hasCleanupArtifacts,
     liveExecutionContext,
   }: {
-    findSquashCommit: IntegrateCheckoutPort['findExistingSquashCommit'];
+    findSquashCommit: IntegrateCheckoutPort['findLandedSquashOnBaseBranch'];
     recoverMissionForIntegration: (_context: IntegrationRecoveryContext, _opts: { missionServices: IntegrationMissionServices; missionLoad: MissionLoadResult }) => Promise<{ status: string }>;
     persistLandedIntegrationOrAbort: IntegrateLandingPort['persistLandedIntegrationOrAbort'];
     recordPostIntegrationStatsOrAbort: IntegrateLandingPort['recordPostIntegrationStatsOrAbort'];
@@ -102,25 +112,28 @@ export async function recoverLandedIntegration(
     updateGraphifyRepository: IntegrateLandingPort['updateGraphifyRepository'];
     createAbort: () => Error;
     baseBranch: string;
+    /** Plain retries require SQLite's delivery identity before skipping landing admission. */
+    requireRecordedDelivery?: boolean;
     hasIntegrationMeasurement?: (_slug: string, _rootDir: string) => boolean;
     hasCleanupArtifacts?: (_slug: string, _rootDir: string) => boolean;
     /** Resolved live checkout for the Mission; the lane restore is a mutation. */
     liveExecutionContext: LiveMissionExecutionContextResolution;
   },
 ): Promise<void> {
-  const landedCommit = findSquashCommit(rootDir, slug);
-  if (!landedCommit) {
-    fail(createAbort, `No landed squash commit found for ${slug}; nothing to recover.`);
-  }
   const missionLoad = await missionServices.store.load(missionId(slug));
   if (missionLoad.kind !== 'found') {
     fail(createAbort, `Mission ${missionId(slug)} is unavailable for closeout.`);
   }
-  const { alreadyClosed, alreadyMeasured, artifactsRemain } = closedRecoveryEvidence(missionLoad.mission, slug, rootDir, hasIntegrationMeasurement, hasCleanupArtifacts);
-  if (alreadyClosed && alreadyMeasured && !artifactsRemain) { return; }
-  if (alreadyClosed && !artifactsRemain && hasCleanupArtifacts && !alreadyMeasured) {
-    fail(createAbort, `Mission ${slug} is closed with no cleanup artifacts but lacks integration statistics; recovery cannot prove whether its post-integrate hook ran.`);
+  const recorded = missionLoad.mission.status === 'done' ? await recordedLandedCommit(slug, missionServices.store) : null;
+  if (requireRecordedDelivery && !recorded) {
+    fail(createAbort, `Mission ${slug} has no recorded delivery commit. Inspect its landing, then use px integrate ${slug} --recover-landed for legacy closeout.`);
   }
+  const landedCommit = findSquashCommit(rootDir, slug, recorded ? { baseBranch, recordedCommit: recorded } : undefined);
+  if (!landedCommit) {
+    fail(createAbort, `No landed squash commit found for ${slug}; nothing to recover.`);
+  }
+  const legacyClosedRecovery = closedRecoveryEvidence(slug, missionLoad.mission.closedAt, rootDir, createAbort, hasIntegrationMeasurement, hasCleanupArtifacts);
+  if (legacyClosedRecovery === 'finished') { return; }
   const strandedWithoutCurrentApproval = needsLandedReconciliation(missionLoad.mission);
   // A current approval still recovers through the normal lifecycle owner. A
   // later orphaned round cannot undo an already-landed Git fact, so the typed
@@ -129,7 +142,7 @@ export async function recoverLandedIntegration(
   await completeLandedCloseout({
     slug, landedCommit, missionServices, baseWorktree: rootDir, baseBranch, variant: 'variant-b-resumed',
     ...(strandedWithoutCurrentApproval ? { landedRecovery: true } : {}),
-    ...(alreadyClosed && artifactsRemain ? { legacyClosedRecovery: { skipStats: alreadyMeasured } } : {}),
+    legacyClosedRecovery,
     landing: {
       createAbort, persistLandedIntegrationOrAbort, recordPostIntegrationStatsOrAbort,
       cleanupMissionWorktree, runPostIntegrateHookOrAbort, updateGraphifyRepository, closeLandedIntegrationOrAbort,

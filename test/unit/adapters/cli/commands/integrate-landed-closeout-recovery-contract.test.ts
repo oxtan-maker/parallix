@@ -9,14 +9,8 @@ import { integrationContext, landedLiveExecutionContext } from '../../../../fixt
 import { stubIntegrateWorkflowPorts } from '../../../../helpers/stub-integrate-workflow-ports.js';
 import { missionVersion as fixtureVersion } from '../../../../../src/application/domain-ports.js';
 import { missionId as fixtureMissionId } from '../../../../../src/domain/mission.js';
-import type { DecideIntegrationRequest } from "../../../../../src/application/mission-integration-service.js";
-import type { CloseMissionRequest } from "../../../../../src/application/mission-integration-service.js";
-// Historical regression provenance: TASK-2551, TASK-2604, TASK-2605, TASK-2517, TASK-2508, TASK-2515, TASK-2614, TASK-2622.17.
-// Behavior-owned suite (TASK-2622.09): recovery and closeout of an already-landed integration —
-// post-integrate hook ordering (task-2551), closed-Mission recovery (task-2604, task-2605), landed
-// payload guards (task-2517), interrupted landing (task-2508), lifecycle precedence (task-2515) and
-// the post-integrate hook (task-2206 unit seams) and the local px refresh before cleanup (task-2614,
-// TASK-2622.17). Legacy case names unchanged.
+import type { CloseMissionRequest, DecideIntegrationRequest } from '../../../../../src/application/mission-integration-service.js';
+// Landed closeout regression provenance: TASK-2551, TASK-2604, TASK-2605, TASK-2517, TASK-2508, TASK-2515, TASK-2206, TASK-2614 and TASK-2622.17.
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -615,16 +609,22 @@ describe("interrupted landed integration", () => {
     const worktree = conventionalWorktreePath('task-2508', rootDir);
     let branchExists = true;
     let worktreeExists = true;
+    let dirty = true;
     const gitRunner: (args: string[], options?: import("../../../../../src/adapters/git/git.js").GitOptions) => import("../../../../../src/adapters/git/git.js").GitResult = (args) => {
       if (args.slice(-2).join(' ') === 'branch --show-current') return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('show-ref')) return { signal: null,  status: branchExists ? 0 : 1, stdout: '', stderr: '' };
       if (args.slice(-2).join(' ') === 'list --porcelain') return { signal: null,  status: 0, stdout: `worktree ${worktree}\n`, stderr: '' };
+      if (args.includes('remove') && dirty && !args.includes('--force')) return { signal: null, status: 1, stdout: '', stderr: 'modified or untracked files' };
       if (args.includes('-D')) branchExists = false;
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     };
     const retired: string[] = [];
     const options = { retireTerminal: (slug: string) => { retired.push(slug); }, rootDir, gitRunner, existsSync: target => target === worktree && worktreeExists, removeDir: () => { worktreeExists = false; } } satisfies NonNullable<Parameters<typeof cleanupMissionWorktree>[1]>;
 
+    assert.equal(cleanupMissionWorktree('task-2508', options), false, 'Git refusal preserves modified or untracked mission files');
+    assert.equal(worktreeExists, true);
+    assert.equal(branchExists, true);
+    dirty = false;
     assert.equal(cleanupMissionWorktree('task-2508', options), true);
     assert.equal(cleanupMissionWorktree('task-2508', options), true);
     assert.deepEqual(retired, ['task-2508', 'task-2508']);

@@ -1,8 +1,10 @@
+import { StructuredFailure, failureReason } from '../../domain/failure-reason.js';
+
 /** A run owns exclusion until its children and their process groups settle. */
 export interface GateAdmissionRun {
   readonly signal: AbortSignal;
   readonly environment: Readonly<Record<string, string>>;
-  bindProcessGroup(_pid: number): void;
+  bindProcessGroup(_pid: number): void | Promise<void>;
 }
 export interface GateAdmissionPort {
   assertIndependent(): void;
@@ -15,7 +17,10 @@ let admission: GateAdmissionPort | null = null;
 /** Composition binds the process capability before any command effects. */
 export function configureGateAdmission(port: GateAdmissionPort | null): void { admission = port; }
 export function gateAdmission(): GateAdmissionPort {
-  if (!admission) { throw new Error('Verification admission is not bound by composition'); }
+  if (!admission) {
+    throw new StructuredFailure('Verification admission is unavailable. Use a Parallix runtime with verification admission configured, then rerun the gate.',
+      failureReason('infrastructure', 'verification', { capability: 'verification admission' }));
+  }
   return admission;
 }
 

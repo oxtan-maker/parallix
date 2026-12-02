@@ -556,6 +556,7 @@ for (const providerFeedback of [true, false, 'unavailable'] as const) {
         effects.push('revoke');
         const outcome = await revoke.execute({ ...input, slug, occurredAt: '2026-10-01T12:00:00Z' });
         assert.equal(outcome.status, 'completed');
+        assert.equal(store.mission().status, 'review');
         return { ok: true };
       } },
       retainedRepair: {

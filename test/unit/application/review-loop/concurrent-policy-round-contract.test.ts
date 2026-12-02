@@ -590,8 +590,12 @@ test('dual automated failure withdraws human and releases exactly one joint repa
     withdrawHuman: async () => { order.push('human-withdrawn'); return true; },
   });
   const actionHistory = recordedActions(SLUG);
+  const mission = reviewing();
+  const round = currentReviewRound(mission.review!);
   const fake = fakeReviewLoopPorts({
-    slug: SLUG, missionStore: storeFor(reviewing()), state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' }),
+    slug: SLUG, missionStore: storeFor(mission),
+    state: new ReviewState(SLUG, { reviewer: round.reviewer, implementer: round.implementer,
+      round: round.number, startedAt: round.startedAt }),
     policyActions: actions,
     actionHistory: actionHistory.history,
     reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start`); } },

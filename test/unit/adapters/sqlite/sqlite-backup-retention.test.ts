@@ -1,6 +1,8 @@
 // Historical regression provenance: TASK-2530, TASK-2569.
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
+import { clearOperatorStateCache, initOperatorState } from '../../../../src/adapters/sqlite/adapter-factory.js';
 import { type Migration } from '../../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteMeasurementStore } from '../../../../src/adapters/sqlite/measurement-store.js';
 import { SqliteMigrationRunner } from '../../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteDatabaseAdapter } from '../../../../src/adapters/sqlite/database-adapter.js';
 import os from 'node:os';
@@ -55,14 +57,17 @@ function retentionMigrations(): readonly Migration[] {
   ];
 }
 
-// Count the `<database-path>.bak.*` sidecars the adapter would prune.
+// Count the managed `<database-path>.bak.<timestamp>` snapshots.
 function countBackups(dbPath: string): number {
   const base = path.basename(dbPath);
   const dir = path.dirname(dbPath);
   if (!fs.existsSync(dir)) {
     return 0;
   }
-  return fs.readdirSync(dir).filter((f) => f.startsWith(`${base}.bak.`)).length;
+  const prefix = `${base}.bak.`;
+  return fs.readdirSync(dir).filter((file) =>
+    file.startsWith(prefix) && /^\d{13}$/.test(file.slice(prefix.length)),
+  ).length;
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +75,43 @@ function countBackups(dbPath: string): number {
 // ---------------------------------------------------------------------------
 
 describe("bounded SQLite backup retention (repro)", () => {
+  it('retains three managed snapshots through both initialization paths (px-0088.02)', async (t) => {
+    const measurementHome = createTempDir('measurement');
+    const operatorHome = createTempDir('operator');
+    const measurementPath = path.join(measurementHome, 'parallix.db');
+    const operatorPath = path.join(operatorHome, 'parallix.db');
+    const migrations = retentionMigrations();
+    let timestamp = 1_800_000_000_000;
+    t.mock.method(Date, 'now', () => timestamp++);
+    let store: SqliteMeasurementStore | undefined;
+    const measurementDb = new SqliteDatabaseAdapter();
+    try {
+      store = new SqliteMeasurementStore(measurementPath, { migrations });
+      const { db: operatorDb } = await initOperatorState({ homeDir: operatorHome, migrations });
+
+      assert.deepEqual(
+        { measurement: countBackups(measurementPath), operator: countBackups(operatorPath) },
+        { measurement: 3, operator: 3 },
+      );
+
+      store.close();
+      await measurementDb.open({ path: measurementPath });
+      for (const db of [measurementDb, operatorDb]) {
+        assert.ok(await db.recoverFromBackup(), `recover ${db.getPath()} from its newest snapshot`);
+        const applied = await new SqliteMigrationRunner(db).getAppliedMigrations();
+        assert.deepEqual(applied.map(({ id }) => id), migrations.slice(0, -1).map(({ id }) => id));
+        await db.query('SELECT id FROM marker_5;');
+        await assert.rejects(db.query('SELECT id FROM marker_6;'), /no such table/);
+      }
+    } finally {
+      store?.close();
+      await measurementDb.close();
+      await clearOperatorStateCache();
+      cleanupTempDir(measurementHome);
+      cleanupTempDir(operatorHome);
+    }
+  });
+
   it('does not accumulate unbounded .bak.* files beyond the retention cap', async () => {
     const dir = createTempDir('retention');
     const dbPath = path.join(dir, 'parallix.db');
@@ -86,9 +128,7 @@ describe("bounded SQLite backup retention (repro)", () => {
         await sleep(5);
       }
 
-      // Seven irreversible migrations produce seven snapshots. The production
-      // retention cap must bound this count; on the unfixed parent commit the
-      // count is unbounded and this assertion fails.
+      // Applying migrations in separate calls still shares one retention cap.
       assert.ok(
         countBackups(dbPath) <= 3,
         `.bak.* count ${countBackups(dbPath)} must not exceed the retention cap`,

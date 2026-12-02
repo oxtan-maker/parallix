@@ -1,6 +1,7 @@
 import type { GitRunner, GitCommandResult, RebaseWorkflowPort } from './ports/rebase-workflow.js';
 import { liveMissionExecutionContext } from './ports/mission-execution-context.js';
 import type { AgentLaunchResult, AgentLaunchSettlement } from './ports/agent-launch-result.js';
+import type { FailureReason } from '../domain/failure-reason.js';
 
 /** Everything the rebase phases share, resolved once at the command boundary. */
 export interface RebaseContext {
@@ -10,6 +11,7 @@ export interface RebaseContext {
   rebaseAttempt?: number;
   rebaseObservationPredecessor?: string;
   rebaseTerminalObserved?: boolean;
+  rebaseFailureReason?: FailureReason;
   /** Which attempt a cancellation ended; that attempt keeps no ordinary failure terminal, later attempts still settle. */
   rebaseInterruptedAttempt?: number;
   /** Base tip resolved immediately before the current fresh `git rebase`. */

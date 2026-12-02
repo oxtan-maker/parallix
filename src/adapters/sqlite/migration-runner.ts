@@ -42,8 +42,12 @@ export class SqliteMigrationRunner {
    * Return all applied migrations from the ledger.
    */
   async getAppliedMigrations(): Promise<readonly MigrationLedgerEntry[]> {
+    return this.getAppliedMigrationsSync();
+  }
+
+  private getAppliedMigrationsSync(): readonly MigrationLedgerEntry[] {
     try {
-      const rows = await this.db.query<Record<string, unknown>>(
+      const rows = this.db.querySync<Record<string, unknown>>(
         'SELECT id, checksum, applied_at FROM schema_migrations ORDER BY id ASC',
       );
       return rows.map((row) => ({
@@ -64,7 +68,12 @@ export class SqliteMigrationRunner {
   async applyPending(
     migrations: readonly Migration[],
   ): Promise<readonly MigrationLedgerEntry[]> {
-    const applied = await this.getAppliedMigrations();
+    return this.applyPendingSync(migrations);
+  }
+
+  /** Apply the same migration policy for callers that initialize synchronously. */
+  applyPendingSync(migrations: readonly Migration[]): readonly MigrationLedgerEntry[] {
+    const applied = this.getAppliedMigrationsSync();
     const appliedMap = new Map<string, MigrationLedgerEntry>();
     for (const entry of applied) {
       appliedMap.set(entry.id, entry);
@@ -94,12 +103,7 @@ export class SqliteMigrationRunner {
     // Apply each pending migration in its own transaction.
     const newEntries: MigrationLedgerEntry[] = [];
     for (const migration of pending) {
-      await this.applyMigration(migration);
-      newEntries.push({
-        id: migration.id,
-        checksum: migration.checksum,
-        appliedAt: new Date().toISOString(),
-      });
+      newEntries.push(this.applyMigration(migration));
     }
 
     return [...applied, ...newEntries];
@@ -116,28 +120,38 @@ export class SqliteMigrationRunner {
     return applied[applied.length - 1].id;
   }
 
-  private async applyMigration(migration: Migration): Promise<void> {
+  private applyMigration(migration: Migration): MigrationLedgerEntry {
     // For irreversible migrations, create a pre-migration database backup so a
     // failed or corrupting migration can be recovered from a known-good copy.
     const dbPath = this.db.getPath();
-    if (dbPath && !migration.down) {
-      await this.db.backup();
+    if (dbPath && dbPath !== ':memory:' && !migration.down) {
+      this.db.backupSync();
     }
 
-    await this.db.beginTransaction();
+    // Reserve the writer up front so contention is subject to busy_timeout.
+    this.db.executeSync('BEGIN IMMEDIATE;');
     try {
-      // Execute the migration SQL
-      await this.db.execute(migration.up);
+      this.db.executeSync(migration.up);
 
-      // Record in the ledger (table created by 0001 migration or ensured here)
-      await this.db.execute(
-        `INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?, ?, ?);`,
-        [migration.id, migration.checksum, new Date().toISOString()],
+      const appliedAt = new Date().toISOString();
+      this.db.executeSync(
+        'INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?, ?, ?);',
+        [migration.id, migration.checksum, appliedAt],
       );
 
-      await this.db.commitTransaction();
+      this.db.executeSync('COMMIT;');
+      return { id: migration.id, checksum: migration.checksum, appliedAt };
     } catch (error) {
-      await this.db.rollbackTransaction();
+      // BEGIN succeeded before entering the try block. Attempt rollback even
+      // on SQLite drivers that cannot report whether the transaction is open.
+      try {
+        this.db.executeSync('ROLLBACK;');
+      } catch (rollbackError) {
+        // SQLite can unwind the transaction itself, e.g. ON CONFLICT ROLLBACK.
+        if (!(rollbackError instanceof Error && rollbackError.message === 'cannot rollback - no transaction is active')) {
+          throw new AggregateError([error, rollbackError], `Migration ${migration.id} failed and could not be rolled back`);
+        }
+      }
       throw new Error(
         `Migration ${migration.id} failed and was rolled back: ` +
           (migration.down ? 'reversible' : 'irreversible') +
@@ -145,7 +159,6 @@ export class SqliteMigrationRunner {
       );
     }
   }
-
 }
 
 /**

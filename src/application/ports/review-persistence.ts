@@ -1,9 +1,9 @@
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import type { PullRequestReference } from '../../domain/review.js';
-import type { MissionStore } from '../domain-ports.js';
+import type { MissionStore, MissionVersion } from '../domain-ports.js';
 
 export type ReviewStatePersistenceResult =
-  | { outcome: 'committed' }
+  | { outcome: 'committed'; version?: MissionVersion }
   | { outcome: 'unchanged' }
   | { outcome: 'validation-failed'; stage: 'validation'; kind: 'validation'; diagnostic: string }
   | { outcome: 'write-failed'; stage: 'write'; diagnostic: string };
@@ -27,5 +27,5 @@ export interface ReviewStateData {
    */
   pullRequest?: PullRequestReference | null;
 }
-export type ReviewStateWriteOptions = { missionStore?: MissionStore | null };
+export type ReviewStateWriteOptions = { missionStore?: MissionStore | null; expectedVersion?: MissionVersion };
 export type ReviewStateWriter = (slug: string, state: ReviewStateData, worktree?: string, options?: ReviewStateWriteOptions) => Promise<ReviewStatePersistenceResult>;

@@ -684,7 +684,10 @@ describe("Variant B landing", () => {
       if (args.includes('rev-parse') || args.includes('merge-base')) return { signal: null,  status: 0, stdout: 'deadbeef', stderr: '' };
       if (args.includes('merge') && args.includes('--no-commit')) return { signal: null,  status: 1, stdout: 'conflict', stderr: 'conflict' };
       if (args.includes('merge') && args.includes('--abort')) return { signal: null,  status: 1, stdout: '', stderr: 'There is no merge to abort' };
+      if (args.includes('log') && args.includes('--ancestry-path')) return { signal: null, status: 0, stdout: '', stderr: '' };
       if (args.includes('log') && args.includes('--format=%x00%H%x00%B')) return { signal: null,  status: 0, stdout: `\0deadbeef\0mission/${TEST_SLUG}: Test Mission\n`, stderr: '' };
+      if (args.includes('rev-list') && args.includes('--parents')) return { signal: null, status: 0, stdout: 'deadbeef parent\n', stderr: '' };
+      if (args.includes('--name-only') && args.includes('deadbeef')) return { signal: null, status: 0, stdout: 'payload.txt\0', stderr: '' };
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     });
     mock.method(forgejo, 'syncMerged', () => ({ ok: false as const, error: 'api-failed', statusCode: 500 }));

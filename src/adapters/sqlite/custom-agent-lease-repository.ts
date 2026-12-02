@@ -5,6 +5,7 @@ import { gateDescendants, isLiveProcessGroup } from '../process/process-group-li
 import { isSameLiveProcess } from '../process/process-liveness.js';
 
 type LeaseRow = { lease_id: string; capacity: number | null; launcher_pid: number; launcher_start_id: string | null; child_pid: number | null; child_start_id: string | null };
+const RELEASE_LEASE_SQL = 'DELETE FROM custom_agent_leases WHERE lease_id = ?';
 
 export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseRepository {
   constructor(private readonly _db: SqliteDatabaseAdapter, private readonly resource = 'agents',
@@ -12,7 +13,7 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
 
   async acquire(repositoryRoot: string, capacity: number, launcher: {pid: number; startId: string | null}): Promise<string | null> {
     try {
-      await this._db.beginImmediateTransaction();
+      await this._db.beginImmediateTransaction({ independent: true });
     } catch (error) {
       if (sqliteBusy(error)) { return null; }
       throw error;
@@ -26,7 +27,7 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
           ? await this._db.query<{ pid: number; start_id: string }>('SELECT pid, start_id FROM admission_process_groups WHERE lease_id = ?', [row.lease_id]) : [];
         const descendants = verification && !live ? gateDescendants(row.lease_id) : [];
         if (!live && descendants.length === 0 && !groups.some(group => isLiveProcessGroup(group.pid, group.start_id))) {
-          await this._db.execute('DELETE FROM custom_agent_leases WHERE lease_id = ?', [row.lease_id]);
+          await this._db.execute(RELEASE_LEASE_SQL, [row.lease_id]);
         }
       }
       const liveRows = await this._db.query<LeaseRow>('SELECT lease_id, capacity, launcher_pid, launcher_start_id, child_pid, child_start_id FROM custom_agent_leases WHERE resource = ?', [this.resource]);
@@ -50,11 +51,15 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
     this.leaseDb.executeSync('UPDATE custom_agent_leases SET child_pid = ?, child_start_id = ? WHERE lease_id = ?', [child.pid, child.startId, leaseId]);
   }
 
-  bindProcessGroup(leaseId: string, child: { pid: number; startId: string }): void {
-    this.leaseDb.executeSync('INSERT INTO admission_process_groups (lease_id, pid, start_id) VALUES (?, ?, ?)', [leaseId, child.pid, child.startId]);
+  bindProcessGroup(leaseId: string, child: { pid: number; startId: string }): Promise<void> {
+    return this.leaseDb.executeWithWriterTurn('INSERT INTO admission_process_groups (lease_id, pid, start_id) VALUES (?, ?, ?)', [leaseId, child.pid, child.startId]);
   }
 
-  release(leaseId: string): void { this.leaseDb.executeSync('DELETE FROM custom_agent_leases WHERE lease_id = ?', [leaseId]); }
+  release(leaseId: string): void { this.leaseDb.executeSync(RELEASE_LEASE_SQL, [leaseId]); }
+
+  releaseGate(leaseId: string): Promise<void> {
+    return this.leaseDb.executeWithWriterTurn(RELEASE_LEASE_SQL, [leaseId]);
+  }
 }
 
 function sqliteBusy(error: unknown): boolean {

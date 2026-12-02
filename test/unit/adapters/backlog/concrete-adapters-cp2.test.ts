@@ -11,6 +11,8 @@ import { ConcreteReviewReadAdapter } from '../../../../src/adapters/backlog/conc
 import { ConcreteAgentReadAdapter } from '../../../../src/adapters/backlog/concrete-agent-read-adapter.js';
 import { BOARD_OPERATION_LOG_LIMIT, ConcreteOperationLogReadAdapter } from '../../../../src/adapters/backlog/concrete-operation-log-read-adapter.js';
 import { ConcreteGitReadAdapter } from '../../../../src/adapters/backlog/concrete-git-read-adapter.js';
+import { SqliteDatabaseAdapter } from '../../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteOperationalHistoryRepository } from '../../../../src/adapters/sqlite/operational-history-repository.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import { missionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
@@ -281,6 +283,37 @@ test('OperationLogReadAdapter loadOperationLog carries only the newest 256 entri
   const viaRecent = await new ConcreteOperationLogReadAdapter({ historyRepo: bounded }).loadOperationLog();
   assert.deepEqual(viaRecent.map((entry) => entry.message), viaFindAll.map((entry) => entry.message));
   assert.equal(findAllCalls, 0, 'a repository that can answer the newest entries is never asked for all of them');
+});
+
+test('the board log summarizes only uncached tail rows and publishes durable appends (PX-0089)', async t => {
+  const db = new SqliteDatabaseAdapter();
+  const row = (id: number, message: string) => ({
+    id, message, event_type: 'rebound.repair', created_at: '2026-07-20T10:00:00Z',
+  });
+  let tail = [row(3, 'previous repair')];
+  let inTransaction = false;
+  const payloadsRead: number[][] = [];
+  t.mock.getter(db, 'transactionOpen', () => inTransaction);
+  t.mock.method(db, 'query', async (_sql: string, [cached, limit]: [string, number]) => {
+    assert.equal(limit, BOARD_OPERATION_LOG_LIMIT);
+    const cache = new Set<number>(JSON.parse(cached));
+    payloadsRead.push(tail.filter(entry => !cache.has(entry.id)).map(entry => entry.id));
+    return tail.map(entry => cache.has(entry.id) ? { id: entry.id } : entry);
+  });
+  const adapter = new ConcreteOperationLogReadAdapter({ historyRepo: new SqliteOperationalHistoryRepository(db) });
+  const messages = async () => (await adapter.loadOperationLog()).map(entry => entry.message);
+
+  assert.deepEqual(await messages(), ['previous repair']);
+  assert.deepEqual(await messages(), ['previous repair']);
+  inTransaction = true;
+  tail.push(row(4, 'rolled back'));
+  assert.deepEqual(await messages(), ['previous repair', 'rolled back']);
+  inTransaction = false;
+  tail[1] = row(4, 'committed repair');
+  assert.deepEqual(await messages(), ['previous repair', 'committed repair']);
+  tail = [];
+  assert.deepEqual(await messages(), []);
+  assert.deepEqual(payloadsRead, [[3], [], [3, 4], [4], []]);
 });
 
 // ---------------------------------------------------------------------------

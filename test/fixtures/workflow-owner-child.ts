@@ -32,8 +32,8 @@ const createGraph: typeof createProductionApplicationServices = async (root, pro
     ConcreteMetricsReadAdapter.prototype.buildMetrics = async function(initialStates, availability, buildOptions) {
       if (!held) {
         held = true;
-        const { barrier } = await import('./workflow-provider.js');
-        await barrier(fixtureRoot, 'historical-reconstruction');
+        fs.writeFileSync(path.join(fixtureRoot, 'historical-reconstruction.entered'), 'entered');
+        synchronousBarrier(path.join(fixtureRoot, 'historical-reconstruction.release'));
       }
       return buildMetrics.call(this, initialStates, availability, buildOptions);
     };
@@ -157,9 +157,9 @@ if (process.argv[2] === '--fixture-public') {
       const target = { ...graph, presentationCapabilities: { ...graph.presentationCapabilities!, commandController: owned.service } };
       const scope = { ...createCliServiceScope(root, configuration), openWorkflowServices: async () => target };
       // Only the board queue is controlled; borrowing, forwarding, signals and ownership are real.
-      target.presentationCapabilities.boardProjection = {
-        buildMissionCard: graph.presentationCapabilities!.boardProjection.buildMissionCard.bind(graph.presentationCapabilities!.boardProjection),
-        build: async () => ({ attentionQueue: [{ missionId: slug, card: { lane: 'active', gate: 'PASS', currentWork: null }, reason: { kind: 'none' }, action: { kind: 'active:execute', display: `px active ${slug}` } }] }) as never };
+      target.presentationCapabilities.boardProjection.build = async () => ({
+        attentionQueue: [{ missionId: slug, card: { lane: 'active', gate: 'PASS', currentWork: null }, reason: { kind: 'none' }, action: { kind: 'active:execute', display: `px active ${slug}` } }],
+      }) as never;
       const forwards = new Set<Promise<unknown>>();
       try {
         process.exitCode = await createLeadCommand(createLeadSupervisorPort(target, forwards, { rootDir: root, scope, configuration,

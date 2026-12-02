@@ -83,7 +83,7 @@ function declaredCommandRunner(root: string, log: (message: string) => void, con
       ? { ok: true, identity: reusable.identity }
       : createVerificationProofIdentity(command, root, { configuration });
     const result = await runGateCommand(command, args, options);
-    if (result.status === 0 && before.ok) {
+    if (result.status === 0 && !result.interrupted && before.ok) {
       const written = writeReusableVerificationProof(command, root, { configuration, expectedIdentity: before.identity });
       if (written.ok) { log(`  Gate executed; stored proof ${written.identity}: ${command}`); }
     }
@@ -99,9 +99,12 @@ function createDeclaredGateExecution(configuration?: ParallixConfiguration): Non
       const resource = resolveVerificationResource(root);
       return runPhaseGates('handoff', { configuration, slug: '', checkoutPath: root, log,
         maxParallel: 1, commandRunner: declaredCommandRunner(root, log, configuration), gates: commands.map((command, order) => ({ key: `declared-${order}`, command, order, resource })),
-      }).then(result => ({ ok: result.ok, error: result.error ?? undefined,
-        gate: result.failedGate?.command ?? commands[0], stdout: result.failedGate?.stdout,
-        stderr: result.failedGate?.stderr, exitCode: result.failedGate?.exitCode ?? null }));
+      }).then(result => {
+        const outcome = result.failedGate ?? result.outcomes?.find(gate => gate.interrupted);
+        return { ok: result.ok, error: result.error ?? undefined, gate: outcome?.command ?? commands[0],
+          stdout: outcome?.stdout, stderr: outcome?.stderr, exitCode: outcome?.exitCode ?? null,
+          signal: outcome?.signal, failureReason: outcome?.failureReason };
+      });
     },
   };
 }

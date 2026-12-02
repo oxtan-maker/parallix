@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createReviewLivenessReader, reviewLivenessSystem } from '../../../src/composition/review-liveness.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
+import type { MetricsReadAdapter } from '../../../src/application/projections/metrics-read-adapter.js';
 import { workflowOperation } from '../../../src/domain/workflow-operation.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
@@ -627,6 +628,92 @@ test('observer child completes cold work before building the fresh next board re
   ], 'each completed request receives the projection built for it, never the preceding completed value');
   disconnect();
   for (let turn = 0; turn < 20; turn++) { await Promise.resolve(); }
+});
+
+test('historical observation waits for retirement on abort and stops admitting reads on shutdown (PX-0094)', async t => {
+  const { runWorkflowObservation } = await import('../../../src/composition/workflow-observation.js');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const ipc = new EventEmitter();
+  t.mock.method(process, 'on', (event: string, listener: (...args: unknown[]) => void) => { ipc.on(event, listener); return process; });
+  t.mock.method(process, 'once', (event: string, listener: (...args: unknown[]) => void) => { ipc.once(event, listener); return process; });
+  type Request = { id: number; deadlineAt: number; observation: { kind: string; states: readonly unknown[]; availability: readonly unknown[] } };
+  const children: EventEmitter[] = [];
+  const requests: Request[] = [];
+  const signals: string[] = [];
+  t.mock.method(workflowObservationSystem, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), {
+      connected: true,
+      send: (request: Request) => { requests.push(request); },
+      kill(signal: string) { signals.push(signal); return true; },
+      disconnect() { assert.fail('historical retirement must signal a blocked child'); },
+    });
+    children.push(child);
+    return child;
+  });
+  const responses: Array<{ id: number; value: unknown }> = [];
+  for (const [key, value] of [['connected', true], ['send', (response: typeof responses[number]) => { responses.push(response); }]] as const) {
+    const previous = Object.getOwnPropertyDescriptor(process, key);
+    Object.defineProperty(process, key, { configurable: true, writable: true, value });
+    t.after(() => { if (previous) { Object.defineProperty(process, key, previous); } else { Reflect.deleteProperty(process, key); } });
+  }
+  const exited = Promise.withResolvers<void>();
+  t.mock.method(process, 'exit', () => { exited.resolve(); return undefined as never; });
+  const historicalRead = Promise.withResolvers<MetricsReadAdapter['buildMetrics']>();
+  const states = new Map([[missionId('task-test'), 'active' as const]]);
+  let graphClosed = false;
+  const graphFactory = async () => ({ mission: { repositoryId: 'repo' },
+    operatorState: { close: async () => { graphClosed = true; } },
+    presentationCapabilities: { boardProjection: {
+      build: async ({ rebuildHistoricalMetrics }: { rebuildHistoricalMetrics: MetricsReadAdapter['buildMetrics'] }) => {
+        historicalRead.resolve(rebuildHistoricalMetrics);
+        return 'board';
+      },
+      rebuildHistoricalMetrics: async (received: typeof states, availability: []) => {
+        assert.deepEqual(received, states);
+        assert.deepEqual(availability, []);
+        return 'local-metrics';
+      },
+    } },
+  });
+  runWorkflowObservation('/unused', resolveConfiguration({}), (() => assert.fail('terminal factory is unused')) as never, graphFactory as never);
+  ipc.emit('message', { id: 1, observation: { kind: 'board' } });
+  const rebuild = await historicalRead.promise;
+  await assert.rejects(rebuild(states, [], { signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.equal(children.length, 0);
+
+  const controller = new AbortController();
+  const aborted = assert.rejects(rebuild(states, [], { signal: controller.signal }), /observer closed/);
+  await Promise.resolve();
+  assert.deepEqual(requests[0], { id: 1, deadlineAt: Infinity, observation: { kind: 'board-analytics', states: [...states], availability: [] } });
+  t.mock.timers.tick(10_001);
+  assert.deepEqual(signals, []);
+  controller.abort();
+  assert.deepEqual(signals, ['SIGTERM']);
+  const replacement = rebuild(states, []);
+  await Promise.resolve();
+  assert.equal(children.length, 1, 'replacement must wait for the first child to exit');
+  children[0]!.emit('exit', 0);
+  await aborted;
+  assert.equal(children.length, 2);
+  children[1]!.emit('message', { id: requests[1]!.id, value: 'rebuilt' });
+  assert.equal(await replacement, 'rebuilt');
+
+  ipc.emit('message', { id: 2, observation: requests[0]!.observation });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(responses.find(response => response.id === 2)?.value, 'local-metrics');
+  assert.equal(children.length, 2, 'the analytics request rebuilds locally');
+
+  const closing = assert.rejects(rebuild(states, []), /observer closed/);
+  await Promise.resolve();
+  ipc.emit('disconnect');
+  assert.equal(requests.length, 3, 'a successful rebuild leaves its child available for reuse');
+  assert.deepEqual(signals, ['SIGTERM', 'SIGTERM']);
+  assert.equal(graphClosed, false);
+  children[1]!.emit('exit', 0);
+  await Promise.all([closing, exited.promise]);
+  await assert.rejects(rebuild(states, []), /observer is closed/);
+  assert.equal(children.length, 2);
+  assert.equal(graphClosed, true);
 });
 
 test('one-shot observation always closes the reader after a response (TASK-2750)', async t => {

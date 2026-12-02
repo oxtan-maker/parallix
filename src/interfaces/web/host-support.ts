@@ -99,11 +99,16 @@ export async function dispatchCreateMission(reply: FastifyReply, dispatcher: Boa
   } catch (error) {
     outcome = failure('execution', errorMessage(error));
   }
-  await afterDispatch();
   try {
-    reply.code(200).type('application/json; charset=utf-8').send(toWebCommandResult(outcome));
+    sendCommandResult(reply, 200, outcome);
   } catch (error) {
     sendCommandResult(reply, 500, failure('execution', errorMessage(error)));
+    return;
+  }
+  if (outcome.status === 'completed') {
+    // Intake is already durable. The host refreshes the shared projection and
+    // publishes its invalidation independently of the create acknowledgement.
+    void afterDispatch().catch(error => reply.log.error({ err: error }, 'Post-create board refresh failed'));
   }
 }
 

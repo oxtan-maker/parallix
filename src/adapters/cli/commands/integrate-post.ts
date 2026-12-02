@@ -362,8 +362,7 @@ export function runPreCommitHookOrAbort(slug: string, {
 }
 
 /**
- * Runs the repo-configured post-integrate hook (adapters.integrate.postIntegrateCommand)
- * exactly once from the base checkout, after a successful non-dry-run integrate closeout.
+ * Runs the repo-configured post-integrate hook from the base checkout before closure.
  * A repo with no hook configured is a silent no-op, so integrate's behavior is unchanged.
  * @param {string} slug
  * @param{{baseWorktree: string, baseBranch: string, variant: string, runPostIntegrateHookFn?: typeof postIntegrateHook.runPostIntegrateHook}} opts
@@ -380,11 +379,12 @@ export function runPostIntegrateHookOrAbort(slug: string, {
   }
 
   if (!result.ok) {
-    fmt.log.fail(`Post-integrate hook failed (exit code ${result.exitCode}): ${result.command}`);
+    const reason = `Post-integrate hook failed (exit code ${result.exitCode}): ${result.command}`;
+    fmt.log.fail(reason);
     if (result.output) {
       fmt.log.fail(result.output);
     }
-    throw new IntegrationAbort();
+    throw new IntegrationAbort(reason);
   }
 
   fmt.log.pass(`Post-integrate hook completed: ${result.command}`);
@@ -480,8 +480,8 @@ function removeMissionWorktree(rootDir: string, worktreePath: string, isRegister
 function removeRegisteredWorktree(rootDir: string, worktreePath: string, isRegistered: boolean, gitRunner: typeof git, existsSync: typeof fs.existsSync): boolean {
   if (!existsSync(worktreePath) || !isRegistered) { return true; }
   const removed = gitRunner(['-C', rootDir, 'worktree', 'remove', worktreePath]);
-  if (removed.status === 0) { return true; }
-  return gitRunner(['-C', rootDir, 'worktree', 'remove', '--force', worktreePath]).status === 0;
+  if (removed.status !== 0) { fmt.log.warn(`Git could not remove ${worktreePath}: ${removed.stderr.trim()}`); }
+  return removed.status === 0;
 }
 
 function removeMissionDirectory(target: string, rootDir: string, configuration?: ParallixConfiguration): void {

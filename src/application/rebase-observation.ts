@@ -18,6 +18,7 @@ export async function observeRebase(ctx: RebaseContext, outcome: ApplicableRebas
   await ctx.port.observeRebase({ id: ctx.rebaseObservationId, missionId: ctx.slug, root: ctx.executionRoot,
     stage: ctx.port.rebaseObservationStage ?? 'direct-rebase', attempt, outcome,
     baseBranch: ctx.baseBranch, revisionBefore: ctx.movedFrom, revisionAfter,
+    ...(outcome === 'failed' && ctx.rebaseFailureReason ? { failureReason: ctx.rebaseFailureReason } : {}),
     conflicts: ctx.rebaseConflicts ?? [], dependencies: ctx.rebaseObservationPredecessor ? [ctx.rebaseObservationPredecessor] : [], occurredAt: new Date().toISOString() });
   ctx.rebaseObservationPredecessor = snapshot;
   if (isTerminalRebaseOutcome(outcome)) { ctx.rebaseTerminalObserved = true; }

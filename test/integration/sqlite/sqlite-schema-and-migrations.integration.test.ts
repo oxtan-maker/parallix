@@ -10,11 +10,13 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
-import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteDatabaseAdapter, type Migration } from '../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteMeasurementStore } from '../../../src/adapters/sqlite/measurement-store.js';
 import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { resolveDatabasePath, verifyDatabasePathIsolation } from '../../../src/adapters/sqlite/database-path-resolver.js';
 import { initOperatorState, clearOperatorStateCache, clearOperatorStateCacheSync } from '../../../src/adapters/sqlite/adapter-factory.js';
+import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -202,6 +204,43 @@ describe("SQLite schema and migration runner", () => {
   });
 
   // --- Migration runner ---
+
+  it('rolls back failed irreversible migrations on the same connection (px-0088.02)', async () => {
+    const dir = registeredMkdtemp('parallix-migration-rollback-');
+    const db = new SqliteDatabaseAdapter();
+    const runner = new SqliteMigrationRunner(db);
+    const [initial] = loadDefaultMigrations();
+    const migration = {
+      id: 'test-rollback',
+      checksum: 'rollback-probe',
+      up: 'CREATE TABLE migration_probe (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK);',
+    };
+    try {
+      await db.open({ path: path.join(dir, 'parallix.db') });
+      await runner.applyPending([initial]);
+
+      // The first failure leaves the transaction open. The second makes SQLite unwind it.
+      for (const [sql, message] of [
+        ['INSERT INTO absent_table VALUES (1);', /no such table: absent_table/],
+        ['INSERT INTO migration_probe VALUES (1), (1);', /UNIQUE constraint failed/],
+      ] as const) {
+        await assert.rejects(runner.applyPending([{ ...migration, up: `${migration.up} ${sql}` }]), error => {
+          assert.match(String(error), /failed and was rolled back/);
+          assert.match(String(error), message);
+          return true;
+        });
+        await assert.rejects(db.query('SELECT id FROM migration_probe;'), /no such table/);
+        assert.deepEqual(await db.query('SELECT id FROM schema_migrations WHERE id = ?', [migration.id]), []);
+      }
+
+      await runner.applyPending([migration]);
+      await db.execute('INSERT INTO migration_probe VALUES (1);');
+      assert.equal((await db.query<{ id: number }>('SELECT id FROM migration_probe;'))[0]?.id, 1);
+    } finally {
+      await db.close();
+      cleanupTempDir(dir);
+    }
+  });
 
   it('applies clean-install migrations from scratch', async () => {
     const { db, dir } = createTempDb();
@@ -591,6 +630,62 @@ describe("SQLite schema and migration runner", () => {
       cleanupTempDir(home);
     }
   });
+
+  for (const caller of ['measurement store', 'operator state'] as const) {
+    it(`${caller} preserves ledger checks, migration order and rollback across reopens`, async () => {
+      const home = registeredMkdtemp('parallix-migration-policy-');
+      const dbPath = path.join(home, 'parallix.db');
+      const db = new SqliteDatabaseAdapter();
+      const migrations = loadDefaultMigrations();
+      const legacyId = '0038-success-criterion-identity';
+      const legacyChecksum = '674db493a344c3d3ffd5c0d9e4eca5f51672d442e9c591380a0ba0888ca9ed3c';
+      const createProbe = {
+        id: 'test-2-create', checksum: 'create',
+        up: 'CREATE TABLE migration_probe (value TEXT);', down: 'DROP TABLE migration_probe;',
+      };
+      const insertProbe = {
+        id: 'test-1-insert', checksum: 'insert',
+        up: "INSERT INTO migration_probe VALUES ('ordered');", down: 'DELETE FROM migration_probe;',
+      };
+      const initialize = async (migrationList: readonly Migration[]) => {
+        if (caller === 'measurement store') {
+          new SqliteMeasurementStore(dbPath, { migrations: migrationList }).close();
+        } else {
+          try {
+            await initOperatorState({ homeDir: home, migrations: migrationList });
+          } finally {
+            await clearOperatorStateCache();
+          }
+        }
+      };
+      try {
+        await initialize(migrations);
+        await db.open({ path: dbPath });
+        assert.equal((await new SqliteMigrationRunner(db).getAppliedMigrations()).length, migrations.length);
+        await db.execute('UPDATE schema_migrations SET checksum = ? WHERE id = ?', [legacyChecksum, legacyId]);
+
+        const drifted = migrations.map(migration => migration.id === legacyId
+          ? { ...migration, checksum: 'unapproved-drift' } : migration);
+        await assert.rejects(initialize([createProbe, ...drifted]), /Checksum mismatch for migration 0038/);
+        await assert.rejects(db.query('SELECT value FROM migration_probe;'), /no such table/);
+
+        const failing = { ...createProbe, up: `${createProbe.up} INSERT INTO absent_table VALUES (1);` };
+        await assert.rejects(initialize([...migrations, failing]), /failed and was rolled back.*absent_table/);
+        await assert.rejects(db.query('SELECT value FROM migration_probe;'), /no such table/);
+        assert.deepEqual(await db.query('SELECT id FROM schema_migrations WHERE id = ?', [failing.id]), []);
+
+        // The INSERT depends on CREATE even though its ID sorts earlier.
+        await initialize([...migrations, createProbe, insertProbe]);
+        const rows = await db.query<{ value: string }>('SELECT value FROM migration_probe;');
+        assert.deepEqual(rows.map(({ value }) => value), ['ordered']);
+        const [entry] = await db.query<{ checksum: string }>('SELECT checksum FROM schema_migrations WHERE id = ?', [legacyId]);
+        assert.equal(entry.checksum, legacyChecksum);
+      } finally {
+        await db.close();
+        cleanupTempDir(home);
+      }
+    });
+  }
 
   // --- Singleton cache: shared connection per database path ---
 

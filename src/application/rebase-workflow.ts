@@ -29,9 +29,9 @@ import { buildCurrentRebasePrompt } from './rebase-prompt.js';
 export { buildRebasePrompt } from './rebase-prompt.js';
 import { parseConflictFilesFromGitStatus } from './rebase-conflict-files.js';
 export { parseConflictFilesFromGitStatus } from './rebase-conflict-files.js';
-import { combineOutput, continueSucceeded, hasConflictMarkers, isCancellationSignal, markRebaseInterrupted, observeResolverLaunch, resolveRebaseLocation, runRebaseGit, type RebaseContext } from './rebase-context.js';
+import { combineOutput, continueSucceeded, hasConflictMarkers, isCancellation, isCancellationSignal, markRebaseInterrupted, observeResolverLaunch, resolveRebaseLocation, runRebaseGit, type RebaseContext } from './rebase-context.js';
 import { recoverAgentRebaseCompletion } from './rebase-agent-completion.js';
-import { completedRebaseOutcome, currentRevision, observeRebase } from './rebase-observation.js';
+import { completedRebaseOutcome, currentRevision, observeRebase, settleUnfinishedRebase } from './rebase-observation.js';
 
 function reportRebaseAlreadyInProgress(existingRebase: ReturnType<RebaseWorkflowPort['detectRebaseState']>, branch: string, port: RebaseWorkflowPort): void {
   fmt.log.fail(`Rebase already in progress for ${fmt.branch(branch)}.`);
@@ -97,13 +97,11 @@ async function finishRebase(ctx: RebaseContext, message: string): Promise<void> 
   const state = ctx.port.detectRebaseState(ctx.executionRoot);
   if (state.inProgress || state.otherOperation || state.unmergedFiles.length > 0) {
     fmt.log.fail('Rebase is unfinished. Skipping automatic push.');
-    await observeRebase(ctx, 'failed', currentRevision(ctx));
     ctx.port.exit(1);
     return;
   }
   if (ctx.port.getCurrentBranch(ctx.executionRoot) !== ctx.branch) {
     fmt.log.fail(`Rebase postcondition failed: expected branch ${ctx.branch}; inspect git status and refs before publication.`);
-    await observeRebase(ctx, 'failed', currentRevision(ctx));
     ctx.port.exit(1);
     return;
   }
@@ -118,7 +116,6 @@ async function finishRebase(ctx: RebaseContext, message: string): Promise<void> 
       return;
     }
     reportFailedBaseAncestry(ctx);
-    await observeRebase(ctx, 'failed', currentRevision(ctx));
     return;
   }
   const after = (ctx.gitFn(['-C', ctx.executionRoot, 'rev-parse', 'HEAD']).stdout || '').trim() || null;
@@ -337,6 +334,8 @@ async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: Missio
   if (!completion) { return; }
   if (agentResult.status !== 0) {
     if (isCancellationSignal(agentResult.signal)) { markRebaseInterrupted(ctx); }
+    ctx.rebaseFailureReason = failureReason('git-conflict', 'git',
+      { operation: 'rebase', resolver: agent, exitCode: agentResult.status ?? null });
     fmt.log.fail(`Agent (${fmt.agent(agent)}) exited with status ${agentResult.status}.`);
     fmt.log.info(`You may need to abort the rebase: ${fmt.command('git rebase --abort')}`);
     port.exit(agentResult.status || 1);
@@ -378,13 +377,7 @@ function initialRebaseResult(ctx: RebaseContext, existingRebase: ReturnType<Reba
   return startRebaseRound(ctx, Boolean(opts?.resumeInPlace), existingRebase);
 }
 
-type RebaseRunOptions = { resumeInPlace?: boolean; context?: RebaseContext; onStart?: (_ctx: RebaseContext) => void };
-
-/** Retain the start of a new attempt, then hand its context to the entry that settles it. */
-async function recordRebaseStart(ctx: RebaseContext, opts?: RebaseRunOptions): Promise<void> {
-  await observeRebase(ctx, 'running', ctx.movedFrom);
-  opts?.onStart?.(ctx);
-}
+type RebaseRunOptions = { resumeInPlace?: boolean; context?: RebaseContext };
 
 export async function runRebaseWorkflow(
   args: string[],
@@ -417,15 +410,23 @@ export async function runRebaseWorkflow(
   if (resumeRecorded === null) { return; }
 
   const ctx = opts?.context ?? await prepareRebaseContext(args, port, slug, branch, executionRoot, baseBranch, missionDir, flags, gitFn);
-  if (!opts?.context) { await recordRebaseStart(ctx, opts); }
+  if (!opts?.context) { await observeRebase(ctx, 'running', ctx.movedFrom); }
+  await runRebaseRound(ctx, existingRebase, resumeRecorded, opts);
+}
 
-  let rebaseResult = initialRebaseResult(ctx, existingRebase, resumeRecorded, opts);
-
-  const recovered = await recoverRebaseLock(ctx, rebaseResult, ['-C', executionRoot, 'rebase', resumeRecorded ? '--continue' : ctx.baseBranch]);
-  if (!recovered) { await observeRebase(ctx, 'failed', currentRevision(ctx)); return; }
-  rebaseResult = recovered;
-
-  await handleRebaseRound(ctx, rebaseResult);
+async function runRebaseRound(ctx: RebaseContext, existingRebase: ReturnType<RebaseWorkflowPort['detectRebaseState']>,
+  resumeRecorded: boolean, opts?: RebaseRunOptions): Promise<void> {
+  ctx.rebaseFailureReason = undefined;
+  try {
+    const result = initialRebaseResult(ctx, existingRebase, resumeRecorded, opts);
+    const recovered = await recoverRebaseLock(ctx, result, ['-C', ctx.executionRoot, 'rebase', resumeRecorded ? '--continue' : ctx.baseBranch]);
+    if (recovered) { await handleRebaseRound(ctx, recovered); }
+  } catch (error) {
+    if (isCancellation(error)) { markRebaseInterrupted(ctx); }
+    throw error;
+  } finally {
+    await settleUnfinishedRebase(ctx);
+  }
 }
 
 async function handleRebaseRound(ctx: RebaseContext, rebaseResult: GitCommandResult): Promise<void> {
@@ -439,7 +440,6 @@ async function handleRebaseRound(ctx: RebaseContext, rebaseResult: GitCommandRes
       fmt.log.warn('Rebase is still in progress. Skipping automatic push.');
       fmt.log.info('Verification: the workflow handles integration checks.');
       fmt.log.info(`Next: ${fmt.command('git rebase --continue')}`);
-      await observeRebase(ctx, 'failed', currentRevision(ctx));
       port.exit(0);
       return;
     }
@@ -448,18 +448,17 @@ async function handleRebaseRound(ctx: RebaseContext, rebaseResult: GitCommandRes
   }
   // Rebase paused on conflicts — classify and resolve.
   const rebaseOutput = combineOutput(rebaseResult);
+  ctx.rebaseFailureReason = rebaseResult.failureReason;
   if (!hasConflictMarkers(rebaseResult)) {
     if (await handleNonConflictRebaseFailure(ctx, rebaseResult, rebaseOutput)) {
       await finishRebase(ctx, 'Rebase completed after hook fix.');
-    } else {
-      await observeRebase(ctx, 'failed', currentRevision(ctx));
     }
     return;
   }
 
   fmt.log.warn('Rebase paused on conflicts. Classifying...');
   const conflictResult = classifyRebaseConflicts(ctx, rebaseOutput);
-  if (!conflictResult) { await observeRebase(ctx, 'failed', currentRevision(ctx)); return; }
+  if (!conflictResult) { return; }
   ctx.rebaseConflicts = [...conflictResult.conflictFiles];
   await observeRebase(ctx, 'conflict', (gitFn(['-C', executionRoot, 'rev-parse', 'HEAD']).stdout || '').trim() || null);
 
@@ -473,7 +472,6 @@ async function handleRebaseRound(ctx: RebaseContext, rebaseResult: GitCommandRes
   }
 
   await resolveSharedConflicts(ctx, conflictResult);
-  if (!ctx.rebaseTerminalObserved) { await observeRebase(ctx, 'failed', currentRevision(ctx)); }
 }
 
 async function prepareRebaseContext(args: string[], port: RebaseWorkflowPort, slug: string, branch: string, executionRoot: string, baseBranch: string, missionDir: ReturnType<RebaseWorkflowPort['findMissionDir']>, flags: string[], gitFn: GitRunner): Promise<RebaseContext> {

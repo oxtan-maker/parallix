@@ -121,7 +121,7 @@ export interface BoardProjectionOptions {
   /** Workflow ownership and liveness probes behind the review recovery decision. */
   readonly reviewExecution?: ReviewLivenessReader;
   /** Creates the ephemeral shared read snapshot immediately before each build. */
-  prepareReads?: () => void;
+  prepareReads?: (_scope?: 'historical') => void;
   /** Time-based metrics. Prefer MetricsReadAdapter for production use. */
   metrics?: BoardMetrics;
   /** Derives metrics from board_lane_events + usage_statistics. */
@@ -203,8 +203,17 @@ export class BoardProjectionBuilder {
     this.historicalMetrics.cancelPendingRefresh();
   }
 
+  /** Reconstruct analytics from their existing adapter in a dedicated observation scope. */
+  rebuildHistoricalMetrics(...args: Parameters<MetricsReadAdapter['buildMetrics']>): Promise<BoardMetrics> {
+    this._options?.prepareReads?.('historical');
+    const adapter = this._options?.metricsAdapter;
+    if (!adapter) { return Promise.reject(new Error('Historical analytics are not configured.')); }
+    return adapter.buildMetrics(...args);
+  }
+
   /** Build the full BoardProjection from all authority adapters. */
-  async build(options: { readonly settleHistoricalAnalytics?: boolean } = {}): Promise<BoardProjection> {
+  async build(options: { readonly settleHistoricalAnalytics?: boolean;
+    readonly rebuildHistoricalMetrics?: MetricsReadAdapter['buildMetrics'] } = {}): Promise<BoardProjection> {
     this._options?.prepareReads?.();
     const nowMs = this.now();
     const [repositoryId, missions, operationLog, agentAvailability, runningSessions, activitySnapshots, operations, deliveryIdentity] = await Promise.all([
@@ -268,7 +277,7 @@ export class BoardProjectionBuilder {
     // Build metrics from event history (or use provided/default)
     const metrics = await this.historicalMetrics.build({ repositoryId, missions,
       agentAvailability: projectAgentAvailability(agentAvailability, nowMs), nowMs, deliveries,
-      evidenceRevision: deliveryIdentity?.revision ?? null }, options.settleHistoricalAnalytics);
+      evidenceRevision: deliveryIdentity?.revision ?? null }, options.settleHistoricalAnalytics, options.rebuildHistoricalMetrics);
 
     const projection = buildBoardProjection(
       repositoryId,

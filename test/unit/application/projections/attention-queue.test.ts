@@ -155,9 +155,15 @@ test('attention active mission with live work stays quiet', async () => {
   }
 });
 
-// A mission genuinely closed in the store must never be mistaken for stranded.
-test('attention a done mission is not stranded', async () => {
-  const { projection } = await board(storeFor([mission('task-done', 'done')]));
+test('a delivered Mission stays out of automatic attention and admits an explicit closeout retry (px-0095.07)', async () => {
+  const delivered = mission('task-done', 'done');
+  const { workflowEligible } = await import('../../../../src/domain/workflow-command-policy.js');
+  for (const closedAt of [null, '2026-12-02T10:00:00Z']) {
+    const candidate = { ...delivered, status: 'done' as const, closedAt };
+    assert.equal(workflowEligible('integrate:merge', candidate), false);
+    assert.equal(workflowEligible('integrate:merge', candidate, 'status', true), true);
+  }
+  const { projection } = await board(storeFor([delivered]));
   const item = projection.attentionQueue.find((i) => i.missionId === missionId('task-done'));
   assert.equal(item, undefined, 'a done mission must never surface an orphaned-active item');
 });

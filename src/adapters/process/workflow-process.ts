@@ -44,14 +44,8 @@ export class WorkflowProcessAdapter implements WorkflowProcessPort {
     child.unref();
   }
   async alive(owner: OwnedProcess): Promise<boolean | null> {
-    let live = workflowProcessSystem.probeProcessLiveness(owner.pid, owner.identity);
-    if (live === true && process.platform === 'linux') {
-      try {
-        const stat = await workflowProcessSystem.readFile(`/proc/${owner.pid}/stat`, 'utf8');
-        if (stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z')) { live = false; }
-      } catch { return false; }
-    }
-    if (live === false && await groupHasLivingProcesses(owner.pid)) { return null; }
+    const live = workflowProcessSystem.probeProcessLiveness(owner.pid, owner.identity);
+    if (live === false && await groupHasLivingProcesses(owner.pid) !== false) { return null; }
     return live;
   }
   async stop(owner: OwnedProcess): Promise<boolean> {
@@ -133,11 +127,13 @@ async function attributedProcesses(operation: WorkflowOperation): Promise<OwnedP
   return owned;
 }
 
-async function groupHasLivingProcesses(group: number): Promise<boolean> {
+async function groupHasLivingProcesses(group: number): Promise<boolean | null> {
   if (process.platform === 'win32') { return false; }
-  try { workflowProcessSystem.kill(-group, 0); } catch { return false; }
+  try { workflowProcessSystem.kill(-group, 0); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? false : null; }
   if (process.platform !== 'linux') { return true; }
-  for await (const _pid of livingGroupPids(group)) { return true; }
+  try { for await (const _pid of livingGroupPids(group)) { return true; } }
+  catch { return null; }
   return false;
 }
 
@@ -158,7 +154,11 @@ function livingGroupPids(group: number): AsyncGenerator<number> {
       const stat = await workflowProcessSystem.readFile(`/proc/${pid}/stat`, 'utf8');
       const fields = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/);
       return Number(fields[2]) === group && fields[0] !== 'Z' ? pid : null;
-    } catch { return null; } // Exited during inspection.
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') { return null; }
+      throw error;
+    }
   });
 }
 

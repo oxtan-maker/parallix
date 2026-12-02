@@ -689,12 +689,13 @@ different operator homes can share lease-only state through
 integration, workflow and browser test gates instead of serializing whole runs;
 quality-gate, agent-smoke, implementation work and agent capacity remain independent.
 
-A waiting run (or a gate waiting for a resource) starts when the previous holder
-and its gate descendants have settled. A queued gate
-reports that it is waiting for the resource and reports its start only when it is
-admitted.
-Cancellation while waiting launches no gate children; cancellation while running
-terminates the gate process groups before releasing ownership. Interrupted owners
+A waiting run or gate starts when the previous holder and its gate descendants
+have settled. The terminal shows the resource wait before the gate starts, and
+the recorded child wall time begins after admission.
+Cancelling a queued gate records an interruption without a child start or wall
+time. Cancelling a running gate terminates its owned process groups before
+releasing the slot. A child exit observed before cancellation keeps its result.
+Interrupted owners
 are recovered using process identity and liveness, including surviving descendants.
 Nested public gate invocations from a gate are rejected before launching children,
 so a gate cannot wait on its own owner. This policy reduces contention; it does

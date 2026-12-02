@@ -336,6 +336,12 @@ function gateFacts(result: Awaited<ReturnType<typeof runPreReviewGate>>): PreRev
     : { ok: false, area: result.area, exitCode: result.exitCode, diagnostic: [result.stdout, result.stderr, result.error].filter(Boolean).join('\n'), reason: gateFailureReason(result) };
 }
 
+async function hasNoBacklogMirror(slug: string, missionStore: MissionStore | null): Promise<boolean> {
+  const loaded = await missionStore?.load(missionId(slug));
+  const mission = loaded?.kind === 'found' ? loaded.mission : { id: missionId(slug), waveParentId: null };
+  return backlogMirrorOwnership(mission).kind === 'none';
+}
+
 /**
  * Bind every review-loop mechanism for one Mission. The composition root
  * supplies the review authority; the request supplies the worktree, prompt
@@ -347,13 +353,6 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
   const providerEnabled = (bindings.isProviderEnabled ?? isProviderEnabled)(worktree);
   const changeIdentity = createGitChangeIdentity(worktree);
   const withdrawalFence = createHumanWithdrawalFence(slug, bindings.reviewStartPolicy);
-  const hasNoBacklogMirror = async () => {
-    if (missionStore) {
-      const loaded = await missionStore.load(missionId(slug));
-      if (loaded.kind === 'found') { return backlogMirrorOwnership(loaded.mission).kind === 'none'; }
-    }
-    return backlogMirrorOwnership({ id: missionId(slug), waveParentId: null }).kind === 'none';
-  };
   const artifactOptions = (state?: ReviewLoopState) => ({ executionContext: target.executionContext, tmpDir: artifactDir, buildMetadataFooterFn: buildMetadataFooter, forgejoEnabled: providerEnabled, configuration: bindings.configuration, log, error, ...(state ? { currentState: state } : {}) });
   return {
     branch,
@@ -368,7 +367,10 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
         await recoverBeforeStateRead(slug, target, bindings, providerEnabled, missionStore, log, error);
         return await Promise.resolve(readState(slug, worktree, missionStore));
       },
-      persist: async state => { await persistReviewStateOrThrow(writeState, slug, state, worktree, missionStore); },
+      persist: async (state, expectedVersion) => {
+        const result = await persistReviewStateOrThrow(writeState, slug, state, worktree, missionStore, expectedVersion);
+        return result.outcome === 'committed' ? result.version : undefined;
+      },
       ...createReviewObservationRecorder(slug, () => headRevision(worktree), providerEnabled, { missionStore, lifecycleService }),
       async reset() {
         const result = await (bindings.resetReviewState ?? resetReviewState)(slug, target.executionContext);
@@ -387,10 +389,10 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       status: () => (task.ok ? getTaskStatus(task.taskFile!) : null),
       reportUnresolved: () => reportTaskResolution(task, slug, error),
       mirror: async (lane, implementer) => {
-        if (!await hasNoBacklogMirror()) { await transitionTask(slug, lane, { ...(implementer ? { implementer } : {}), rootDir: worktree, log }); }
+        if (!await hasNoBacklogMirror(slug, missionStore)) { await transitionTask(slug, lane, { ...(implementer ? { implementer } : {}), rootDir: worktree, log }); }
       },
       mirrorApproved: async () => {
-        if (!await hasNoBacklogMirror()) { await transitionVirtual(transitionTask, slug, 'approved', { log }); }
+        if (!await hasNoBacklogMirror(slug, missionStore)) { await transitionVirtual(transitionTask, slug, 'approved', { log }); }
       },
       assign: implementer => Boolean(task.ok && enforceTaskAssignee(task.taskFile!, implementer)),
     },

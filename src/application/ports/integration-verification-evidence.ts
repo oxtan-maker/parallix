@@ -27,13 +27,13 @@ export interface IntegrationTestsActionObservationPort {
   settle(_facts: { readonly missionId: MissionId; readonly gateRunId: string; readonly passed: boolean; readonly finishedAt: string }): Promise<void>;
 }
 
-/** One configured gate's settled part of an integration run. Blocked and cancelled
- * parts carry no exit status and are never passes or failures. `result` is absent
- * on records written before aggregate outcomes. */
+/** One configured gate's settlement. Cancelled children can have an observed exit
+ * status. `result` is absent on records written before aggregate outcomes. */
 export interface IntegrationGateEvidenceOutcome {
   key: string; command: string; exitCode: number | null;
   result?: 'passed' | 'failed' | 'blocked' | 'cancelled';
   blockedBy?: string[]; signal?: string | null;
+  failureReason?: import('../../domain/failure-reason.js').FailureReason;
   /** Bounded tail of a failed gate's captured output. */
   diagnostics?: string;
 }

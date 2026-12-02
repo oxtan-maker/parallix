@@ -1,22 +1,18 @@
 import { memoryExecutionActivity } from '../../fixtures/execution-activity.js';
-import { missionId } from '../../../src/domain/mission.js';
+import { missionId, missionLabels } from '../../../src/domain/mission.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { ExecuteMissionService } from '../../../src/application/execute-mission-service.js';
 import { makeExecutePorts } from '../../fixtures/execute-mission-ports.js';
 import { missionBrief } from '../../../src/domain/mission-brief.js';
-import { missionLabels } from '../../../src/domain/mission.js';
 import { failureReason } from '../../../src/domain/failure-reason.js';
-// Admission/owner contract is new: execution-service tests own launch ordering,
-// while this suite owns durable command identity, exclusion and recovery policy.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkflowOperationService } from '../../../src/application/workflow-operation-service.js';
 import type { WorkflowOperationStore, WorkflowProcessPort } from '../../../src/application/ports/workflow-operation.js';
 import type { LaneTransitionEvent } from '../../../src/domain/board-event.js';
 import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
-import type { MissionTransitionStore } from '../../../src/application/domain-ports.js';
-import { missionVersion } from '../../../src/application/domain-ports.js';
+import { missionVersion, type MissionTransitionStore } from '../../../src/application/domain-ports.js';
 import type { BoardCommandRequest } from '../../../src/application/controller/board-command.js';
 import { completed, failure } from '../../../src/application/contracts.js';
 import { fixtureMission, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
@@ -658,8 +654,9 @@ test('recovery dispatches accepted intent and never replays a crashed external w
     assert.equal((await f.service.operation('request-one'))?.phase, 'interrupted');
     assert.equal((await f.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.terminal?.state, 'interrupted');
     assert.deepEqual(f.activity.snapshots()[0]?.frames, []);
-    assert.equal(f.launches.length, 2);
+    await f.service.recover();
   } finally { release(); await run; }
+  assert.equal(f.launches.length, 2);
   assert.equal((await f.service.operation('request-one'))?.phase, 'interrupted');
 });
 
@@ -743,23 +740,27 @@ test('failed spawn retains accepted intent and recovery uses the same command id
   assert.deepEqual(f.events, ['refined:active']);
 });
 
-test('uncertain external execution keeps ownership until reconciliation confirms stop (TASK-2750, TASK-2875)', async () => {
+test('uncertain external execution keeps ownership until reconciliation confirms stop (TASK-2750, TASK-2875)', async t => {
   const f = fixture(); await f.service.admit(request());
+  t.mock.method(f.processes, 'identity', () => ({ pid: 101, identity: 'launcher-start' }), { times: 1 });
+  assert.equal(await f.service.reserveLaunch('request-one'), true);
   let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
   const running = f.service.run('request-one', async () => { await gate; return completed({}); });
   try {
     await f.operations.transaction(async () => {});
     f.setLive(false); f.setEffectsSettled(false); await f.service.recover();
     assert.equal(f.activity.snapshots()[0]?.pendingTermination?.workflowBoundary, 'ownership-uncertain');
-    assert.equal((await f.service.operation('request-one'))?.phase, 'stopping');
     assert.equal((await f.service.admit({ ...request('replacement'), missionStatusAtRequest: 'active' })).status, 'failed');
     f.processes.stopEffects = async () => false;
     assert.match((await f.service.stop('task-one')).error!.message, /attributed execution termination is unconfirmed/);
-    assert.equal((await f.service.operation('request-one'))?.generation, 1);
     f.processes.stopEffects = async () => true;
-    assert.equal((await f.service.stop('task-one')).status, 'failed');
-    assert.match((await f.service.current('task-one'))!.reason!, /Stop is pending.*(unconfirmed|not yet reconciled)/);
-    f.setEffectsSettled(true); assert.equal((await f.service.stop('task-one')).status, 'completed');
+    assert.match((await f.service.stop('task-one')).error!.message, /external execution is not yet reconciled/);
+    f.setEffectsSettled(true); f.setStopped(false);
+    f.processes.alive = async ({ identity }) => identity === 'launcher-start' ? null : false;
+    assert.match((await f.service.stop('task-one')).error!.message, /launcher termination is unconfirmed.*rerun px stop task-one/);
+    assert.equal((await f.service.current('task-one'))?.generation, 1);
+    f.processes.alive = async () => false;
+    assert.equal((await f.service.stop('task-one')).status, 'completed', 'the final probe confirmed both recorded identities exited');
   } finally { release(); await running; }
 });
 
@@ -898,7 +899,6 @@ test('normal active continuation retains the authoritative implementer (TASK-279
 test('first activation selects once and execution uses the admitted family (TASK-2793)', async () => {
   let selections = 0;
   const f = fixture(false, undefined, { select: async () => { selections++; return 'custom'; } });
-  // Draft ownership is not an activated implementer.
   f.missions.set('task-one', { ...f.missions.get('task-one')!, assignee: agentFamily('claude') });
   assert.equal((await f.service.admit(request())).status, 'accepted');
   assert.equal(f.missions.get('task-one')?.assignee, 'custom');

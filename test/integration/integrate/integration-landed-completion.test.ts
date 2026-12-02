@@ -42,6 +42,7 @@ await installModuleMocks();
 
 import { MissionIntegrationService } from '../../../src/application/mission-integration-service.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
+import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import type { MissionStatus } from '../../../src/domain/mission.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
@@ -193,9 +194,12 @@ async function runIntegrate(scenario: Scenario) {
     if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(LANDED_SHA); }
     const joined = args.join(' ');
     if (joined.includes('branch --show-current')) { return ok(scenario.graphify ? 'feature/base\n' : 'main\n'); }
-    if (joined.includes('log --format=%x00%H%x00%B')) {
+    if (args.includes('log') && args.includes('--ancestry-path')) { return ok(); }
+    if (args.includes('log') && args.includes('--format=%x00%H%x00%B')) {
       return ok(scenario.resume ? `\0${LANDED_SHA}\0mission/${SLUG}: fixture\n` : '\0other0\0unrelated subject\n');
     }
+    if (scenario.resume && args.includes('rev-list') && args.includes('--parents')) { return ok(`${LANDED_SHA} parent\n`); }
+    if (scenario.resume && args.includes('--name-only') && args.includes(LANDED_SHA)) { return ok('fixture.ts\0'); }
     // Landed-commit metadata read: the timestamp must come from this commit.
     if (args.includes('show')) {
       if (scenario.gitShowFails) { return { signal: null,  status: 1, stdout: '', stderr: 'fatal: bad revision' }; }
@@ -253,6 +257,9 @@ async function runIntegrate(scenario: Scenario) {
 
   const configuration = resolveConfiguration({ ...process.env, ...(scenario.graphify ? { GRAPHIFY_BIN: '/resolved/graphify' } : {}) });
   let error: Error | undefined;
+  const diagnostics: string[] = [];
+  const capture = (...values: unknown[]) => { diagnostics.push(values.join(' ')); return ''; };
+  const previousLogger = scenario.fencedCompletion ? setLogger({ log: capture, error: capture }) : undefined;
   let graphs: string[] = [];
   let baseGraphDirExists = false;
   try {
@@ -260,6 +267,7 @@ async function runIntegrate(scenario: Scenario) {
   } catch (e) {
     error = e as Error;
   } finally {
+    if (previousLogger) { setLogger(previousLogger); }
     if (scenario.graphify) {
       graphs = [root, baseRoot, missionRoot].map(worktree => {
         const file = path.join(worktree, 'graphify-out', 'graph.json');
@@ -270,7 +278,7 @@ async function runIntegrate(scenario: Scenario) {
     mock.reset();
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { store, order, occurredAt, mission: store.mission(), error, exitCode, graphCalls, graphs, baseGraphDirExists, baseRoot };
+  return { store, order, occurredAt, mission: store.mission(), error, exitCode, diagnostics, graphCalls, graphs, baseGraphDirExists, baseRoot };
 }
 
 // --- R1 --------------------------------------------------------------------
@@ -358,6 +366,7 @@ test('R4: a resumed integration is stamped with the landed commit time, not the 
 test('a restart completes a landed squash once after the owner fence refused completion (wr-landed-closeout-fenced)', async () => {
   const fenced = await runIntegrate({ taskStatus: 'approved', missionStatus: 'integration', resume: true, fencedCompletion: true });
   assert.ok(fenced.error || fenced.exitCode, 'the refused completion stops the run');
+  assert.match([fenced.error?.message, ...fenced.diagnostics].join('\n'), /workflow owner fence refused the completion write/);
   assert.equal(fenced.mission.status, 'integration');
   assert.equal(doneEvents(fenced.store).length, 0);
   assert.ok(!fenced.order.includes('stats'), 'no post-completion effect runs without the completion write');

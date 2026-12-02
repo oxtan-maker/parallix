@@ -54,6 +54,7 @@ export function createIntegrationRebase({ missionPaths, rebase, landing, git: gi
     { baseWorktree, baseBranch, git, executionContext, missionServicesFn }: IntegrationRebaseMutationTarget & { missionServicesFn?: IntegrationMissionServicesFactory },
   ): Promise<void> {
     let rebaseExitCode: number | null = null;
+    let failureOutput: string | undefined;
     const port = rebase.createRebaseWorkflowPort({
       gitFn: git,
       rebaseObservationStage: 'integration-rebase',
@@ -73,6 +74,8 @@ export function createIntegrationRebase({ missionPaths, rebase, landing, git: gi
     // Observe the actual mission checkout, including in the success
     // postcondition. The target branch comes solely from executionContext.
     port.getCurrentBranch = root => gitPorts.getCurrentBranch(root);
+    const reportFailure = port.onFailure?.bind(port);
+    port.onFailure = failure => { failureOutput = failure.output; reportFailure?.(failure); };
     try {
       await runRebaseWorkflow([slug], port);
     } catch (error) {
@@ -86,7 +89,8 @@ export function createIntegrationRebase({ missionPaths, rebase, landing, git: gi
     // mission HEAD. Only then announce the rebase and continue to recorded-tests
     // admission (F1 / task-2506).
     if (rebaseExitCode !== 0) {
-      throw abortWith(landing, `Integration-time rebase dead-ended with exit code ${rebaseExitCode}.`);
+      const detail = failureOutput ? ` ${failureOutput}` : '';
+      throw abortWith(landing, `Integration-time rebase dead-ended with exit code ${rebaseExitCode}.${detail}`);
     }
     // The rebase runs in the mission worktree, not the base worktree (the shared
     // workflow resolves the mission worktree internally). Checking the base

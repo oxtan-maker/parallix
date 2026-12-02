@@ -5,6 +5,8 @@ import type { ReviewOperation } from './review-command-policy.js';
 
 /** Business eligibility shared by command acceptance, continuation and action projection. */
 export function workflowEligible(command: WorkflowCommand, mission: Mission, reviewMode: ReviewOperation = 'status', operatorInvocation = false, approval?: ReviewedRevision | null): boolean {
+  // An explicit retry can reconcile a delivered squash or report its existing closure.
+  if (command === 'integrate:merge' && operatorInvocation && mission.status === 'done') { return true; }
   if (isClosedMission(mission)) { return false; }
   if (blockedByRepair(command, mission, operatorInvocation)) { return false; }
   switch (command) {

@@ -257,7 +257,7 @@ test('admission retains and cancels surviving descendants before releasing capac
     children.push(child);
     exits.push(new Promise(resolve => child.once('exit', resolve)));
     assert.ok(child.pid);
-    run.bindProcessGroup(child.pid);
+    await run.bindProcessGroup(child.pid);
     await untilGateFile(path.join(root, 'ready'));
     returned();
   }, controller.signal).then(() => { settled = true; });

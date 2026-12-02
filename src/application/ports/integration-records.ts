@@ -1,5 +1,5 @@
 import type { Mission, MissionStatus } from '../../domain/mission.js';
-import type { MissionStore, MissionVersion } from '../domain-ports.js';
+import type { MissionStore, MissionTransitionStore, MissionVersion } from '../domain-ports.js';
 import type { MissionLifecycleService } from '../mission-lifecycle-service.js';
 import type { MissionIntegrationService } from '../mission-integration-service.js';
 import type { OperationalHistoryService } from '../services/operational-history-service.js';
@@ -45,11 +45,11 @@ export type IntegrationReviewSnapshot = {
 };
 
 export interface IntegrationMissionServices {
-  store: MissionStore;
+  store: MissionStore & Pick<MissionTransitionStore, 'findTransitions'>;
   lifecycle: Pick<MissionLifecycleService, 'transition'>;
   integration: Pick<MissionIntegrationService, 'decideIntegration' | 'close'>;
   operationalHistory?: (Pick<OperationalHistoryService, 'recordIntegrationValidation'>
-    & Partial<Pick<OperationalHistoryService, 'recordHumanReviewPass' | 'loadAllByTypeForMission'>>) | null;
+    & Partial<Pick<OperationalHistoryService, 'recordHumanReviewPass' | 'loadAllByTypeForMission' | 'append'>>) | null;
   /** Durable lifetime review-action owner, bound to the same operational history. */
   reviewActions?: Pick<OperationalHistoryService, 'countReviewActions' | 'recordReviewAction'> | null;
   readStatsMissionFlow?: () => Promise<readonly StatsMissionFlow[] | null>;

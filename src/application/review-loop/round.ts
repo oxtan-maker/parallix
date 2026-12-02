@@ -10,7 +10,7 @@
 import type { ReviewLoopEvent } from '../ports/review-loop-output.js';
 import { recordImplementerLaunch } from '../rebase-identity.js';
 import { missionId } from '../../domain/mission.js';
-import { ConfiguredReviewerEligibility, currentReviewIntervention, currentReviewRound, pendingApprovalSuccessor, type Review } from '../../domain/review.js';
+import { ConfiguredReviewerEligibility, currentReviewIntervention, currentReviewRound, pendingApprovalSuccessor, type Review, type ReviewRound as StoredReviewRound } from '../../domain/review.js';
 import { isStaleApprovalCause } from '../../domain/review-decision-source.js';
 import { agentFamily } from '../../domain/agents.js';
 import type { AgentLaunchResult } from '../ports/agent-launch-result.js';
@@ -60,6 +60,7 @@ export interface LoopContext {
   readonly dryRun: boolean;
   readonly isContinue: boolean;
   readonly operatorInvocation: boolean;
+  selectedRepair?: { readonly round: Pick<StoredReviewRound, 'number' | 'startedAt' | 'subject'>; readonly head: string | null };
   readonly recoverApprovalAfterPreparation?: () => Promise<import('./entry-route.js').ReviewEntryRoute>;
   /** The one round whose requested action overrides policy scheduling. */
   readonly operatorOverrideRound?: number;
@@ -251,14 +252,23 @@ export function configuredReviewerEligibility(context: LoopContext): ConfiguredR
 }
 
 /**
- * A later authoritative round proves this controller's snapshot is stale: stop
- * rather than write it. An approval of this same round is an outcome, not a
- * competing controller, and is reconciled by the reviewer outcome.
+ * Stop an obsolete controller when the round advances or a selected repair's
+ * round is rebound. Same-round approvals are reconciled by the reviewer outcome.
  */
 export async function stopIfControllerSuperseded(context: LoopContext, boundary: string): Promise<boolean> {
   const authoritative = await context.ports.state.read();
-  if (!authoritative || authoritative.round <= context.state.round) { return false; }
-  context.emit({ kind: 'controller-superseded', slug: context.slug, boundary: boundary, round: authoritative.round, phase: authoritative.phase });
+  if (authoritative && authoritative.round > context.state.round) {
+    context.emit({ kind: 'controller-superseded', slug: context.slug, boundary: boundary, round: authoritative.round, phase: authoritative.phase });
+    return true;
+  }
+  const selected = context.selectedRepair?.round;
+  if (!selected || selected.number !== context.state.round) { return false; }
+  const loaded = await context.ports.missionStore?.load(missionId(context.slug));
+  const current = loaded?.kind === 'found' ? loaded.mission.review?.rounds.at(-1) : undefined;
+  if (current && current.number === selected.number && current.startedAt === selected.startedAt
+    && current.subject.revision === selected.subject.revision) { return false; }
+  const reason = current ? `current round ${current.number}, revision ${current.subject.revision}, phase ${current.phase}` : 'current review is unavailable';
+  context.ports.output.error(`Review repair for ${context.slug} was superseded before ${boundary}: ${reason}. Run px review ${context.slug}.`);
   return true;
 }
 

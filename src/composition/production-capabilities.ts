@@ -70,7 +70,7 @@ export interface ProductionBoardRepositories {
 /** Shared presentation capabilities from one production composition graph. */
 export interface ProductionCapabilities {
   readonly tui: TuiCapabilities;
-  readonly boardProjection: Pick<BoardProjectionBuilder, 'build' | 'buildMissionCard'>;
+  readonly boardProjection: Pick<BoardProjectionBuilder, 'build' | 'buildMissionCard' | 'rebuildHistoricalMetrics' | 'cancelPendingBuilds'>;
   readonly missionDetails: MissionProjectionQuery;
   readonly executePorts: ExecuteMissionPorts;
   /** Single dispatcher instance shared by CLI and TUI. */
