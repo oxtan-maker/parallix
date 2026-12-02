@@ -19,6 +19,7 @@ export interface PolicyHistoryPorts {
   readonly operations: { all(): Promise<readonly WorkflowOperation[]> };
   readonly identity: ChangeIdentityPort & { beginRead?(): void };
   readonly targetBranch?: () => string;
+  readonly worktree?: string;
 }
 /** Read through the existing typed owners only. */
 export async function readVerificationHistory(ports: PolicyHistoryPorts, scope: GateEvidenceScope): Promise<PolicyHistory> {
@@ -46,7 +47,7 @@ export async function readVerificationHistory(ports: PolicyHistoryPorts, scope: 
     const review = loaded.mission.review ?? null;
     const testsRuns = settledTestsRuns(scope, testStarts, testOutcomes);
     return adaptVerificationHistory(review, gates, repairs, loaded.mission.checkpoints,
-      { scope, lifecycle, identity: ports.identity, testsRuns, humanPasses,
+      { scope, worktree: ports.worktree, lifecycle, identity: ports.identity, testsRuns, humanPasses,
         targetBranch: testsRuns.length && !review?.rounds.length ? ports.targetBranch?.() : undefined });
   } catch { return { ok: false, failure: { kind: 'unavailable', message: 'verification history could not be read' } }; }
 }

@@ -2,6 +2,7 @@ import { missionId } from '../../domain/mission.js';
 import { currentReviewIntervention, currentReviewRound, reviewStatus, type Review } from '../../domain/review.js';
 import type { PolicyActionPort, PolicyTestsOutcome, RetainedTestsFailure, ReviewStartFailure } from '../ports/verification-policy.js';
 import { agentReviewCoversRevision } from '../approval-coverage.js';
+import { recordedTestsRepairCanRecheck } from '../integrate/test-repair-checkpoints.js';
 import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
 import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
@@ -63,11 +64,19 @@ async function dispatchPolicySelection(context: LoopContext, selection: Awaited<
   context.selectionFailure = selection.failure;
   context.selectedAction = selection.action;
   if (selection.action === 'tests') { return await runSelectedTests(context, revision); }
-  if (selection.action === 'repair-tests') { context.selectedTestsRepairRevision = revision; return 'repair-tests'; }
+  if (selection.action === 'repair-tests') {
+    const recheckRunId = await approvedTestsRecheck(context, revision);
+    if (recheckRunId) {
+      context.selectedAction = 'tests';
+      return await runSelectedTests(context, revision, { recheckRunId });
+    }
+    context.selectedTestsRepairRevision = revision;
+    return 'repair-tests';
+  }
   if (selection.action === null && selection.failure && head) {
     const fixed = await approvedFallbackAction(context, head, selection.failure);
     context.selectedAction = fixed;
-    if (fixed === 'tests') { return await runSelectedTests(context, head, selection.failure); }
+    if (fixed === 'tests') { return await runSelectedTests(context, head, { fallback: selection.failure }); }
     if (fixed === 'human') { return await routeSelectedAction(context, fixed); }
   }
   return await routeSelectedAction(context, selection.action);
@@ -89,6 +98,15 @@ async function currentApprovedMission(context: LoopContext, revision: string) {
   if (!mission.review || currentReviewRound(mission.review).number !== state.round || ports.preReview.head() !== revision) { return null; }
   const coverage = ports.preReview.approvalCoverage?.(mission.review) ?? null;
   return agentReviewCoversRevision(mission.review, revision, coverage) ? mission : null;
+}
+
+async function approvedTestsRecheck(context: LoopContext, revision: string): Promise<string | null> {
+  if (context.state.phase !== 'approved') { return null; }
+  const mission = await currentApprovedMission(context, revision);
+  if (!mission || currentReviewIntervention(mission.review)) { return null; }
+  const failure = context.ports.policyActions?.retainedTestsFailure?.(revision);
+  return failure?.kind === 'ready' && recordedTestsRepairCanRecheck(mission, context.ports.worktree, revision, failure)
+    ? failure.runId : null;
 }
 
 async function approvedFallbackAction(context: LoopContext, revision: string,
@@ -124,9 +142,13 @@ async function stepBeforeSelection(context: LoopContext, revision: string | null
   return await humanCorrectionPending(context, round) ? 'agent' : window;
 }
 
-/** Start the selected tests once and settle their outcome; the policy chooses again afterwards. */
-async function runSelectedTests(context: LoopContext, revision: string, fallback?: ReviewStartFailure): Promise<PolicyTestsStep> {
+type TestsDispatch = { fallback?: ReviewStartFailure; recheckRunId?: string };
+
+/** Start the selected tests once and settle their outcome. */
+async function runSelectedTests(context: LoopContext, revision: string,
+  dispatch: TestsDispatch = {}): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
+  const { fallback, recheckRunId } = dispatch;
   const actions = ports.policyActions!;
   // A completed check is evidence, not a repeating action: re-selecting tests for the revision that
   // already passed in this entry dispatches nothing new, so the policy cannot spin on its own result.
@@ -147,6 +169,11 @@ async function runSelectedTests(context: LoopContext, revision: string, fallback
       }
       const again = await actions.select({ missionId: missionId(slug), revision: head });
       context.selectionFailure ??= again.failure;
+      if (recheckRunId) {
+        return head === revision && again.action === 'repair-tests'
+          && !await stopIfControllerSuperseded(context, 'test repair recheck')
+          && await approvedTestsRecheck(context, head) === recheckRunId;
+      }
       if (again.action === 'tests') { return true; }
       replannedRevision = head;
       return false;
@@ -164,7 +191,7 @@ async function runSelectedTests(context: LoopContext, revision: string, fallback
     }
     if (context.selectionFailure) { return await routeSelectedAction(context, null); }
   }
-  return await settleTestsAction(context, outcome, revision, fallback);
+  return await settleTestsAction(context, outcome, revision, dispatch);
 }
 
 /** Deliver the retained failure to the same implementer that answers review findings. */
@@ -188,21 +215,29 @@ export async function runSelectedTestsRepair(context: LoopContext, round: Review
   round.testsRepairRevision = revision;
   const findings = round.jointAgentFindings || await repairAgentFindings(context, round);
   if (await stopIfControllerSuperseded(context, 'test repair preparation')) { return 'stop' as const; }
-  let checkpoints = '';
-  try {
-    checkpoints = await openTestsRepairCheckpoints(actions, round, failure, revision);
-  } catch (error) { return await stopTestsRepair(context, 'REFUSED', String(error)); }
+  const checkpoints = await openSelectedTestRepair(context, round, failure, revision);
+  if (checkpoints === null) { return 'stop' as const; }
   round.jointRepair = failure.brief + checkpoints + (findings ? `\n\nJoint agent findings: ${findings}` :
     `\n\nFor a tests-only repair, submit the response with px resolve --slug ${slug} --actor ${context.identities.implementer} --finding TESTS --fixed "<evidence>".`);
   return await runImplementerPhase(context, round, reviewState);
 }
 
-async function openTestsRepairCheckpoints(actions: PolicyActionPort, round: ReviewRound,
-  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, revision: string): Promise<string> {
-  const refs = await actions.openTestsRepair?.(failure, revision);
-  if (!refs?.length) { return ''; }
-  round.testsRepairRunId = failure.runId;
-  return `\n\nRecord fix evidence with px checkpoint record for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref => `${ref.name} — ${ref.gateKey}`).join('\n')}`;
+async function openSelectedTestRepair(context: LoopContext, round: ReviewRound,
+  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, revision: string): Promise<string | null> {
+  const { ports, slug } = context;
+  try {
+    const refs = await ports.policyActions!.openTestsRepair?.(failure, revision);
+    if (refs === undefined) { return ''; }
+    if (!refs.length) {
+      ports.output.log(`Integration repair ${failure.runId} already handed off for verification. Reload px status ${slug}.`);
+      return null;
+    }
+    round.testsRepairRunId = failure.runId;
+    return `\n\nRecord fix evidence with px checkpoint record for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref => `${ref.name} — ${ref.gateKey}`).join('\n')}`;
+  } catch (error) {
+    await stopTestsRepair(context, 'REFUSED', String(error));
+    return null;
+  }
 }
 
 /**
@@ -344,10 +379,10 @@ async function promoteApprovedReview(context: LoopContext): Promise<boolean> {
 }
 
 async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutcome, revision: string,
-  fallback?: ReviewStartFailure): Promise<PolicyTestsStep> {
+  { fallback, recheckRunId }: TestsDispatch): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
   switch (outcome.kind) {
-    case 'not-selected': return 'none';
+    case 'not-selected': return recheckRunId ? stopTestsRecheck(context, recheckRunId) : 'none';
     case 'completed':
       context.policyTestsRevision = outcome.evidence?.revision ?? revision;
       if (fallback && outcome.verdict === 'failed') {
@@ -358,11 +393,20 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
       ports.output.log(`${fallback ? 'Fixed-sequence' : 'Policy-selected'} integration tests ${outcome.verdict} for ${slug}.`);
       if (outcome.verdict === 'passed') { context.testsPassedRevision = context.policyTestsRevision; return 'ran'; }
       // A failed check is evidence for the next selection. A concurrent round move needs a fresh entry.
-      if (outcome.verdict === 'failed') { return await durableRoundMoved(context) ? 'repaired' : 'ran'; }
+      if (outcome.verdict === 'failed') {
+        if (recheckRunId) { return stopTestsRecheck(context, recheckRunId); }
+        return await durableRoundMoved(context) ? 'repaired' : 'ran';
+      }
       await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_CANCELLED`);
       return 'stop';
     case 'human-handoff': return await settleTestsHandoff(context, outcome);
   }
+}
+
+function stopTestsRecheck(context: LoopContext, runId: string): 'stop' {
+  context.ports.output.error(`The integration recheck for repair ${runId} did not pass for ${context.slug}. Inspect px status ${context.slug}.`);
+  context.exit(1);
+  return 'stop';
 }
 
 async function settleTestsHandoff(context: LoopContext,
@@ -373,7 +417,7 @@ async function settleTestsHandoff(context: LoopContext,
     if (recovered === 'stop') { return 'stop'; }
   }
   context.ports.output.error(detail);
-  if (reason === 'stale-approval' || reason === 'unknown-approval-coverage') { context.exit(1); return 'stop'; }
+  if (reason === 'stale-approval' || reason === 'unknown-approval-coverage' || reason === 'unsettled-test-repair') { context.exit(1); return 'stop'; }
   // Another actor owns the action: refuse without escalating a mission nobody abandoned.
   if (reason !== 'concurrent-entry') {
     await context.escalateToHumanReview(`${TESTS_ACTION_HANDOFF}_${reason.toUpperCase().replaceAll('-', '_')}`);

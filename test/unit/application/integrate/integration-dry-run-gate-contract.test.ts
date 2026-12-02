@@ -390,6 +390,33 @@ test('tests certify matching checkpoints independently and recover a recorded pa
   const secondProof = verifiedPolicyTestsReceipt(store.mission().checkpoints[2]);
   assert.equal(secondProof?.execution.id, 'recorded-green');
   assert.equal(secondProof?.verifiedOccurrence.checkpoint, refs[1].name);
+  assert.deepEqual(await repairs.openTestsRepair(slug, '/fixture/mission', 'a'.repeat(40), {
+    kind: 'ready', runId: 'original-red', brief: 'replayed failure', failedGate: failing[0], failedGates: failing,
+  }), [], 'a replay cannot open another repair for the settled run');
+  assert.deepEqual(verifiedPolicyTestsReceipt(store.mission().checkpoints[1]), firstProof);
+});
+
+test('a concurrent or mismatched integration receipt leaves the open repair visible (px-0095.04)', async () => {
+  const slug = 'px-tests-action';
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review: pendingReview(slug),
+    brief: { goal: 'Goal', why: 'Why', scope: 'Scope', outOfScope: [] }, successCriteria: ['criterion'] }));
+  const repairs = new RepairCheckpointService(store);
+  const failedGate = { ...plan[0], exitCode: 1 };
+  const [owed] = await repairs.openTestsRepair(slug, '/fixture/mission', 'a'.repeat(40), {
+    kind: 'ready', runId: 'owed-red', brief: 'failure', failedGate, failedGates: [failedGate],
+  });
+  const at = new Date().toISOString();
+  const samePlanButUnrelated = { ...passedRun('not-the-repair'), startedAt: at, finishedAt: at };
+  const refused = await testsAction({ store, previous: samePlanButUnrelated, claim: false });
+  const concurrent = await refused.run();
+  assert.equal(concurrent.kind === 'human-handoff' && concurrent.reason, 'concurrent-entry');
+  assert.deepEqual(refused.calls, []);
+  const restarted = await testsAction({ store, previous: samePlanButUnrelated });
+  const outcome = await restarted.run();
+  assert.equal(outcome.kind === 'human-handoff' && outcome.reason, 'unsettled-test-repair');
+  assert.match(outcome.kind === 'human-handoff' ? outcome.detail : '', new RegExp(owed.name));
+  assert.deepEqual(restarted.calls, ['rebase', 'release']);
+  assert.equal(store.mission().checkpoints.at(-1)?.repair?.verified, false);
 });
 
 test('review and integration name the stale approval before missing gate evidence (PX-0077)', async () => {

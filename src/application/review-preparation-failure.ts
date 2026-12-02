@@ -4,9 +4,13 @@ import type { ReviewPreparationResult } from './ports/review-preparation-workflo
 
 /** One boundary for producer-owned identity and recovery evidence. */
 export function preparationFailure(error: string, code: FailureReasonCode, source: FailureSource = 'review-preparation', context?: FailureReason['context']): ReviewPreparationResult & { ok: false; error: string } {
-  const reason = failureReason(code, source, context);
-  return { ok: false, error, failureReason: reason,
-    recoveryFailure: { kind: 'review-preparation-verification', error, failureReason: reason } };
+  return completePreparationFailure({ ok: false, error, failureReason: failureReason(code, source, context) });
+}
+
+export function completePreparationFailure(result: ReviewPreparationResult): ReviewPreparationResult & { ok: false; error: string } {
+  const failure = { ...result, ok: false as const, error: result.error ?? 'Review preparation failed',
+    failureReason: result.failureReason ?? failureReason('unexpected', 'review-preparation') };
+  return { ...failure, recoveryFailure: preparationRecoveryReason(failure) };
 }
 
 export function preparationRecoveryReason(result: ReviewPreparationResult | import('./ports/execute-mission.js').ReviewPreparationRunResult) {

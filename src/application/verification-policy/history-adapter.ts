@@ -1,13 +1,19 @@
-import type { Review, ReviewRound } from '../../domain/review.js'; import type { CheckpointData } from '../../domain/checkpoint.js';
+import type { Review, ReviewRound } from '../../domain/review.js';
+import type { CheckpointData } from '../../domain/checkpoint.js';
+import { isUnpaidPolicyTestsRepair } from '../../domain/repair-coverage.js';
 import { isEffectiveReviewerResult } from '../../domain/reviewer-result.js';
 import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
 import type { GateEvidenceScope, IntegrationGateEvidence } from '../ports/gate-evidence.js';
 import type { LifecycleHistoryEntry, OperationalHistoryEntry } from '../ports/operation-history.js';
-import { DECLARED_GATES_RETURN_STAGE, parseWorkflowReturnIdentity } from '../../domain/board-event.js';
+import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { missionApprovalCoverage, type ChangeIdentityPort } from '../approval-coverage.js';
 import { verificationHistoryRecord, type BeliefRecord, type VerificationHistoryEntry } from './belief.js';
 import { currentHumanReviewPass } from './human-review-pass.js';
 import { testsRunsForChanges, type SettledTestsRun } from './review-start-outcome.js';
+import { blocksPassingTestsReceipt, readPolicyTestRepairs, legacyTestRepairs,
+  type LegacyTestRepair, type PolicyTestRepair } from './history-test-repairs.js';
+import { HistoryReadError, instant, reject, type HistoryFailureKind } from './history-replay-errors.js';
+import { hasSameRevisionIdentity } from './history-revision-identity.js';
 /**
  * The executor receipt supplies the current pass or failure. Gate rows without
  * a receipt indicate evidence that cannot certify the current checkout and plan.
@@ -15,54 +21,19 @@ import { testsRunsForChanges, type SettledTestsRun } from './review-start-outcom
 export type IntegrationTestsState = 'passed' | 'failed' | 'not-current' | 'unobserved';
 export type PolicyHistory = { readonly ok: true; readonly entries: readonly VerificationHistoryEntry[];
   readonly record: BeliefRecord; readonly tests: IntegrationTestsState }
-  | { readonly ok: false; readonly failure: { readonly kind: 'unavailable' | 'invalid' | 'contradiction' | 'unmodelled-history'; readonly message: string } };
-type FailureKind = Extract<PolicyHistory, { ok: false }>['failure']['kind'];
-type Slot = { readonly at: number; readonly order: number; readonly entry: VerificationHistoryEntry; readonly repairOf?: Slot; readonly gateRunId?: string };
-type Repair = { readonly occurrence: string; readonly gates: ReadonlySet<string>; readonly at: number; readonly complete: boolean };
+  | { readonly ok: false; readonly failure: { readonly kind: HistoryFailureKind; readonly message: string } };
+type Slot = { readonly at: number; readonly order: number; readonly entry: VerificationHistoryEntry; readonly repairOf?: Slot;
+  readonly gateRunId?: string; readonly policyRepair?: PolicyTestRepair };
 const compareSlots = (left: Slot, right: Slot) => left.at - right.at || left.order - right.order;
 type ApprovedDecision = Extract<NonNullable<ReviewRound['decision']>, { readonly kind: 'approved' }>;
 export interface VerificationHistoryFacts {
   readonly scope?: GateEvidenceScope;
+  readonly worktree?: string;
   readonly lifecycle?: readonly LifecycleHistoryEntry[];
   readonly identity?: ChangeIdentityPort;
   readonly humanPasses?: readonly OperationalHistoryEntry[];
   readonly testsRuns?: readonly SettledTestsRun[];
   readonly targetBranch?: string;
-}
-class Unmapped extends Error { constructor(readonly kind: FailureKind, message: string) { super(message); } }
-const reject = (kind: FailureKind, message: string): never => { throw new Unmapped(kind, message); };
-const instant = (value: unknown, label: string): number => { const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
-  return Number.isFinite(parsed) ? parsed : reject('invalid', `${label} has no valid time`); };
-function repairGates(checkpoints: readonly CheckpointData[]): Map<string, Set<string>> {
-  const gates = new Map<string, Set<string>>();
-  for (const checkpoint of checkpoints) {
-    const repair = checkpoint.repair;
-    if (!repair) { continue; }
-    const incidentGates = gates.get(repair.incidentId) ?? new Set<string>();
-    if (repair.gateKey) { incidentGates.add(repair.gateKey); }
-    gates.set(repair.incidentId, incidentGates);
-  }
-  return gates;
-}
-function repairsFrom(rows: readonly OperationalHistoryEntry[], checkpoints: readonly CheckpointData[]): Repair[] {
-  const gates = repairGates(checkpoints);
-  const repairs = new Map<string, Repair>();
-  for (const row of rows) {
-    let value = {} as Record<string, unknown>;
-    try { value = JSON.parse(row.eventData) as Record<string, unknown>; } catch { reject('invalid', 'a repair record is malformed'); }
-    if (typeof value.occurrenceId !== 'string' || typeof value.reasonKind !== 'string'
-      || !['pass', 'rescue', 'advance', 'escalate'].includes(String(value.outcome))) {
-      reject('invalid', 'a repair record is incomplete');
-    }
-    if (value.reasonKind !== 'gate-failure') { continue; }
-    // Retained declared checks can reuse an integration incident ID. Their result only certifies that check.
-    if (parseWorkflowReturnIdentity(value.returnIdentity)?.stage === DECLARED_GATES_RETURN_STAGE) { continue; }
-    const candidate: Repair = { occurrence: value.occurrenceId as string, gates: gates.get(value.occurrenceId as string) ?? new Set(), at: instant(row.createdAt, 'repair record'), complete: value.outcome === 'pass' || value.outcome === 'rescue' };
-    const prior = repairs.get(candidate.occurrence);
-    if (prior && candidate.at < prior.at) { reject('contradiction', 'repair attempts disagree'); }
-    if (!prior || candidate.complete) { repairs.set(candidate.occurrence, candidate); }
-  }
-  return [...repairs.values()];
 }
 function isOperatorCorrection(round: ReviewRound): boolean {
   return round.decision?.kind === 'changes-requested' && round.decision.source?.kind === 'operator';
@@ -94,14 +65,14 @@ function changeSlots(round: ReviewRound, decided: number, label: string): Slot[]
   return [...slots, { at: responded, order: round.number * 10 + 1, entry: { kind: 'repair', check }, repairOf: failure }];
 }
 function incidentRepair(gate: string, failed: number, next: ReviewRound | undefined,
-  repairs: readonly Repair[]): Repair | undefined {
+  repairs: readonly LegacyTestRepair[]): LegacyTestRepair | undefined {
   const nextDecision = next?.decision ? instant(next.decision.decidedAt, `round ${next.number} decision`) : Number.POSITIVE_INFINITY;
   return repairs.find(item => item.complete && item.gates.has(gate)
     && item.at >= failed && item.at <= nextDecision);
 }
 
 function incidentFailureRun(runs: readonly Slot[], approved: number, revoked: number,
-  repairFor: (_failedAt: number) => Repair | undefined): Slot | undefined {
+  repairFor: (_failedAt: number) => LegacyTestRepair | undefined): Slot | undefined {
   const window = runs.filter(slot => slot.at >= approved && slot.at <= revoked);
   const latest = window.at(-1);
   if (latest?.entry.kind !== 'verdict') { return undefined; }
@@ -113,7 +84,7 @@ function incidentFailureRun(runs: readonly Slot[], approved: number, revoked: nu
 }
 
 function integrationIncidentSlots(round: ReviewRound, next: ReviewRound | undefined,
-  repairs: readonly Repair[], decision: ApprovedDecision, label: string, runSlots: readonly Slot[]): Slot[] {
+  repairs: readonly LegacyTestRepair[], decision: ApprovedDecision, label: string, runSlots: readonly Slot[]): Slot[] {
   const revocation = decision.revocation;
   if (revocation?.cause?.kind !== 'integration-gate-failure' || !revocation.cause.gate) { return []; }
   const { gate } = revocation.cause;
@@ -123,7 +94,7 @@ function integrationIncidentSlots(round: ReviewRound, next: ReviewRound | undefi
   const existing = incidentFailureRun(runSlots, approved, failed, repairFor);
   const failure: Slot = existing ?? { at: failed, order: round.number * 10 + 2, entry: { kind: 'verdict', check: 'tests', passed: false } };
   // Closeout can revoke the old approval after the repair and its green rerun have already completed.
-  const repairedAt = repairFor(failure.at)?.at;
+  const repairedAt = failure.policyRepair ? undefined : repairFor(failure.at)?.at;
   const slots = existing ? [] : [failure];
   if (repairedAt !== undefined) {
     slots.push({ at: repairedAt, order: Math.max(round.number * 10 + 3, failure.order + 1),
@@ -131,7 +102,7 @@ function integrationIncidentSlots(round: ReviewRound, next: ReviewRound | undefi
   }
   return slots;
 }
-function approvalSlots(round: ReviewRound, next: ReviewRound | undefined, repairs: readonly Repair[], decided: number, label: string,
+function approvalSlots(round: ReviewRound, next: ReviewRound | undefined, repairs: readonly LegacyTestRepair[], decided: number, label: string,
   runSlots: readonly Slot[]): Slot[] {
   const decision = round.decision!;
   if (decision.kind !== 'approved') { return []; }
@@ -154,18 +125,6 @@ function sameChange(left: ReviewRound['subject']['change'], right: ReviewRound['
 function expectedNextRevision(prior: ReviewRound): string | null {
   if (prior.response) { return prior.response.resultingRevision; }
   return reviewerRequirementRevision(prior);
-}
-function hasSameRevisionIdentity(left: string | null, right: string | null, targetBranch: string,
-  identity: ChangeIdentityPort | undefined, sourceBranch?: string): boolean {
-  if (left === right) { return true; }
-  if (!left || !right || !identity) { return false; }
-  if (identity.sameReviewedChange?.(left, right, targetBranch, sourceBranch)) { return true; }
-  const leftIdentity = identity.changeIdentity(left, targetBranch);
-  const rightIdentity = identity.changeIdentity(right, targetBranch);
-  if (leftIdentity === null || rightIdentity === null) {
-    reject('unavailable', `change identity for ${targetBranch} is unavailable`);
-  }
-  return leftIdentity === rightIdentity;
 }
 /**
  * Older operator corrections bound to the open round without writing a separate
@@ -214,7 +173,7 @@ function validateRoundIdentity(round: ReviewRound, prior: ReviewRound | undefine
 }
 type SettledRunSlot = { readonly change: string; readonly slot: Slot };
 
-function roundDecisionSlots(round: ReviewRound, next: ReviewRound | undefined, repairs: readonly Repair[],
+function roundDecisionSlots(round: ReviewRound, next: ReviewRound | undefined, repairs: readonly LegacyTestRepair[],
   identity: ChangeIdentityPort | undefined, runs: readonly SettledRunSlot[], decided: number, label: string): Slot[] {
   const decision = round.decision!;
   if (decision.kind === 'changes-requested') { return changeSlots(round, decided, label); }
@@ -232,7 +191,7 @@ function decisionAppliesAtCheckout(round: ReviewRound, slots: readonly Slot[], c
     || reviewedChangeMatchesCheckout(reviewerRequirementRevision(round), checkout, targetBranch, identity, sourceBranch);
 }
 
-function roundSlots(rounds: readonly ReviewRound[], repairs: readonly Repair[],
+function roundSlots(rounds: readonly ReviewRound[], repairs: readonly LegacyTestRepair[],
   identity: ChangeIdentityPort | undefined, runs: readonly SettledRunSlot[], checkoutRevision?: string): Slot[] {
   return rounds.flatMap((round, index) => {
     const prior = rounds[index - 1], next = rounds.slice(index + 1).find(item => item.decision), label = `round ${round.number}`;
@@ -273,15 +232,19 @@ type VerdictEntry = Extract<VerificationHistoryEntry, { readonly kind: 'verdict'
 function updatePendingVerdicts(pending: VerdictEntry['check'][], entry: VerdictEntry, slot: Slot,
   retained: readonly Slot[]): 'keep' | 'skip' | 'defer' | 'stop' {
   const previous = pending.indexOf(entry.check);
+  if (previous >= 0 && entry.check === 'tests' && entry.passed && lastTestsVerdict(retained)?.policyRepair) { return 'skip'; }
   if (previous >= 0) { pending.splice(previous, 1); }
   else if (entry.passed && pending.length > 0) {
     // A tests pass on a rejected revision cannot clear review debt or stop replay of the response.
     if (slot.gateRunId) { return 'skip'; }
-    const tests = retained.findLast(item => item.entry.kind === 'verdict' && item.entry.check === 'tests');
-    return pending.includes('tests') && tests?.gateRunId ? 'defer' : 'stop';
+    return pending.includes('tests') && lastTestsVerdict(retained)?.gateRunId ? 'defer' : 'stop';
   }
   if (!entry.passed) { pending.push(entry.check); }
   return 'keep';
+}
+
+function lastTestsVerdict(slots: readonly Slot[]): Slot | undefined {
+  return slots.findLast(item => item.entry.kind === 'verdict' && item.entry.check === 'tests');
 }
 
 function retainVerdict(slot: Slot, entry: VerdictEntry, pending: VerdictEntry['check'][],
@@ -314,6 +277,7 @@ function normalizeRepairAttempts(slots: Slot[]): Slot[] {
     if (entry.kind === 'repair') {
       // A response can finish after a recovery reset the verdict it addresses.
       if (lastReset && slot.repairOf && compareSlots(slot.repairOf, lastReset) < 0) { continue; }
+      if (slot.repairOf?.policyRepair && lastTestsVerdict(retained) !== slot.repairOf) { continue; }
       if (pending.length === 0 || !pending.includes(entry.check)) { retained.push(slot); continue; }
       retained.push(...pending.map((check, index) => ({ ...slot, order: slot.order + index / 10,
         entry: { kind: 'repair' as const, check } })));
@@ -328,21 +292,52 @@ function normalizeRepairAttempts(slots: Slot[]): Slot[] {
   return retained;
 }
 function mappedHistorySlots(review: Review | null, gates: IntegrationGateEvidence | null, repairRows: readonly OperationalHistoryEntry[],
-  repairCheckpoints: readonly CheckpointData[], facts: VerificationHistoryFacts): Slot[] {
-  const repairs = repairsFrom(repairRows, repairCheckpoints);
+  repairCheckpoints: readonly CheckpointData[], facts: VerificationHistoryFacts, testsRepairs: readonly PolicyTestRepair[]): Slot[] {
+  const repairs = legacyTestRepairs(repairRows, repairCheckpoints, facts.scope);
   const rounds = review?.rounds ?? [];
   const identity = facts.identity;
   const checkout = gates?.checkout;
-  const runs = testsRunsForChanges(facts.testsRuns ?? [], checkout, rounds, identity, facts.targetBranch, gates?.receipt?.id).map((run, index) => {
+  const target = facts.targetBranch ?? rounds.at(-1)?.subject.change.targetBranch;
+  const retained = new Map(testsRepairs.map(repair => [repair.id, {
+    repair, change: target && identity?.changeIdentity(repair.revision, target),
+  }]));
+  const settled = facts.testsRuns ?? [];
+  const eligible = new Set(testsRunsForChanges(settled, checkout, rounds, identity, facts.targetBranch, gates?.receipt?.id));
+  const runs = settled.flatMap((run, index) => {
+    const match = retained.get(run.id);
+    const policyRepair = !run.passed && match?.change === run.changeIdentity ? match?.repair : undefined;
+    if (!policyRepair && !eligible.has(run)) { return []; }
     const slot: Slot = { at: run.settledAt, order: 2e6 + index, gateRunId: run.id,
+      policyRepair,
       entry: { kind: 'verdict', check: 'tests', passed: run.passed } };
-    return { change: run.changeIdentity, slot };
+    return [{ change: run.changeIdentity, slot }];
   });
   const checkoutRevision = checkout?.kind === 'present' ? checkout.revision : undefined;
+  const typed = policyTestsRepairSlots(runs, testsRepairs, gates);
   const slots = [...roundSlots(rounds, repairs, identity, runs, checkoutRevision),
-    ...runs.map(run => run.slot), ...lifecycleSlots(facts.lifecycle ?? [])];
+    ...runs.map(run => run.slot), ...typed, ...lifecycleSlots(facts.lifecycle ?? [])];
   slots.sort(compareSlots);
   return orderSettledPassesAfterRepair(slots);
+}
+
+function policyTestsRepairSlots(runs: readonly SettledRunSlot[], repairs: readonly PolicyTestRepair[],
+  gates: IntegrationGateEvidence | null): Slot[] {
+  const receipt = gates?.receipt;
+  const failedReceipt = receipt?.passed === false ? receipt : undefined;
+  return repairs.flatMap(repair => {
+    const recordedFailure = runs.find(({ slot }) => slot.gateRunId === repair.id && slot.policyRepair)?.slot;
+    const currentFailure = failedReceipt?.id === repair.id && failedReceipt.revision === repair.revision
+      ? instant(failedReceipt.observedAt, 'failed tests receipt') : undefined;
+    const failureAt = recordedFailure?.at ?? currentFailure ?? repair.evidenceAt ?? repair.completedAt;
+    if (failureAt === undefined) { return []; }
+    const failure: Slot = recordedFailure ?? { at: failureAt, order: 2e6, gateRunId: repair.id, policyRepair: repair,
+      entry: { kind: 'verdict', check: 'tests', passed: false } };
+    const slots = recordedFailure ? [] : [failure];
+    if (repair.completedAt !== undefined && repair.completedAt >= failureAt) {
+      slots.push({ at: repair.completedAt, order: failure.order + 0.1, repairOf: failure, entry: { kind: 'repair', check: 'tests' } });
+    }
+    return slots;
+  });
 }
 
 function replayAfter(slot: Slot, ...anchors: readonly (Slot | undefined)[]): Slot {
@@ -362,7 +357,9 @@ function orderSettledPassesAfterRepair(slots: Slot[]): Slot[] {
     if (entry.kind === 'repair' && entry.check === 'tests') { repair = slot; }
     if (slot.gateRunId && entry.kind === 'verdict' && entry.passed
       && repair?.repairOf && compareSlots(repair.repairOf, slot) < 0) {
-      slots[index] = replayAfter(slot, repair);
+      const policyRepair = repair.repairOf.policyRepair;
+      if (!policyRepair || policyRepair.receiptIds.includes(slot.gateRunId)) { slots[index] = replayAfter(slot, repair); }
+      else { slots.splice(index, 1); }
     }
   }
   return slots.sort(compareSlots);
@@ -419,6 +416,10 @@ function withGateSlot(mapped: Slot[], gates: IntegrationGateEvidence | null) {
   const distinctRun = Boolean(receipt && lastTests?.gateRunId !== undefined && receipt.id !== lastTests.gateRunId);
   const failed = lastTests?.entry.kind === 'verdict' && !lastTests.entry.passed;
   const gate = gateSlot(gates, failed && !distinctRun);
+  if (gate.tests === 'passed' && gate.slot) {
+    const repair = testsRepairCompletedAfter(history, gate.slot.at)?.repairOf?.policyRepair;
+    if (repair && !repair.receiptIds.includes(gate.slot.gateRunId)) { return { mapped: history, tests: 'not-current' as const }; }
+  }
   addGateSnapshot(mapped, history, gate, distinctRun);
   mapped.sort(compareSlots);
   return { mapped: normalizeRepairAttempts(mapped), tests: gate.tests };
@@ -437,28 +438,43 @@ function currentHumanPass(review: Review | null, gates: IntegrationGateEvidence 
     entry: { kind: 'verdict', check: 'human', passed: true } } : null;
 }
 
-/** Keep replayed actions in history, while admitting only evidence that still covers this checkout. */
+/** A current verdict stays visible while checkpoint certification still defers policy convergence. */
 function currentRecord(entries: readonly VerificationHistoryEntry[], review: Review | null, gates: IntegrationGateEvidence | null,
-  identity: ChangeIdentityPort | undefined, tests: IntegrationTestsState): BeliefRecord {
+  identity: ChangeIdentityPort | undefined, testsReady: boolean): BeliefRecord {
   const record = verificationHistoryRecord(entries);
   const approved = review?.rounds.at(-1)?.decision?.kind === 'approved';
   const agentCurrent = approved && gates?.checkout.kind === 'present' && gates.checkout.clean && identity
     && missionApprovalCoverage(review, identity, gates.checkout.revision)?.kind === 'covers';
-  return { ...record, passed: record.passed.filter(check => (check !== 'tests' || tests === 'passed')
+  return { ...record, passed: record.passed.filter(check => (check !== 'tests' || testsReady)
     && (check !== 'agent' || !gates || !approved || agentCurrent)) };
 }
+/** Keep gate snapshots and their matching replay rows subject to the same handoff boundary. */
+function observeTestsDuringRepairs(review: Review | null, gates: IntegrationGateEvidence | null,
+  checkpoints: readonly CheckpointData[], facts: VerificationHistoryFacts) {
+  const scope = { missionId: facts.scope?.missionId, worktree: facts.worktree };
+  const repairs = readPolicyTestRepairs(checkpoints, scope);
+  const unpaid = checkpoints.filter(cp => isUnpaidPolicyTestsRepair(cp, scope));
+  const change = review?.rounds.at(-1)?.subject.change;
+  const blocked = gates && blocksPassingTestsReceipt(gates.receipt, unpaid, repairs, facts.identity,
+    facts.targetBranch ?? change?.targetBranch, change?.sourceBranch);
+  return { repairs, pending: unpaid.length > 0, current: blocked ? { ...gates, receipt: null } : gates,
+    observed: blocked && facts.testsRuns
+      ? { ...facts, testsRuns: facts.testsRuns.filter(run => run.id !== gates.receipt?.id) } : facts };
+}
+
 export function adaptVerificationHistory(review: Review | null, gates: IntegrationGateEvidence | null,
   repairRows: readonly OperationalHistoryEntry[] = [], repairCheckpoints: readonly CheckpointData[] = [],
   facts: VerificationHistoryFacts = {}): PolicyHistory {
   try {
-    const slots = mappedHistorySlots(review, gates, repairRows, repairCheckpoints, facts);
+    const { repairs, pending, current, observed } = observeTestsDuringRepairs(review, gates, repairCheckpoints, facts);
+    const slots = mappedHistorySlots(review, current, repairRows, repairCheckpoints, observed, repairs);
     const human = currentHumanPass(review, gates, facts);
     if (human) { slots.push(human); slots.sort(compareSlots); }
-    const { mapped, tests } = withGateSlot(slots, gates);
+    const { mapped, tests } = withGateSlot(slots, current);
     const entries = mapped.map(item => item.entry);
-    return { ok: true, entries, record: currentRecord(entries, review, gates, facts.identity, tests), tests };
+    return { ok: true, entries, record: currentRecord(entries, review, gates, facts.identity, tests === 'passed' && !pending), tests };
   } catch (error) {
-    const failure = error instanceof Unmapped ? { kind: error.kind, message: error.message }
+    const failure = error instanceof HistoryReadError ? { kind: error.kind, message: error.message }
       : { kind: 'invalid' as const, message: 'recorded facts could not be read' };
     return { ok: false, failure };
   }

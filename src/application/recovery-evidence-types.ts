@@ -53,6 +53,7 @@ export const RECOVERY_EVIDENCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 da
 /** Error kinds a retrieval reports honestly, each with a fallback. */
 export type RecoveryEvidenceErrorKind =
   | 'missing'       // no record for this incident/attempt
+  | 'ambiguous'     // more than one original matches a legacy checkpoint
   | 'interrupted'   // metadata written but output truncated mid-write
   | 'truncated'     // output exceeded the retention cap
   | 'expired'       // older than the retention window
@@ -93,6 +94,18 @@ export interface RecoveryEvidenceRef {
   readonly capturedAt: string;
 }
 
+type RecoveryEvidenceIdentity = Pick<RecoveryEvidenceRef, 'incidentId' | 'attempt'>;
+
+export function recoveryEvidenceId({ incidentId, attempt }: RecoveryEvidenceIdentity): string {
+  return `${incidentId}:${attempt}`;
+}
+
+export function parseRecoveryEvidenceId(id: string): RecoveryEvidenceIdentity | undefined {
+  const match = /^([a-f0-9]{64}):([1-9]\d*)$/.exec(id);
+  if (!match || !Number.isSafeInteger(Number(match[2]))) { return undefined; }
+  return { incidentId: match[1], attempt: Number(match[2]) };
+}
+
 /** A bounded, honest view of a retrieval, never a claim of completeness. */
 export interface RecoveryEvidenceLookup {
   ok: boolean;
@@ -125,7 +138,7 @@ export interface CaptureInput {
   readonly stdout: string;
   /** Complete captured stderr, before any presentation truncation. */
   readonly stderr: string;
-  /** The diagnostic the failure produced, for the incident fingerprint. */
+  /** Diagnostic supplied by the failing command's caller. */
   readonly diagnostic?: string;
   /** Mission identity for isolation; falls back to the worktree when absent. */
   readonly missionId?: string;
@@ -144,9 +157,8 @@ export interface CaptureInput {
   readonly redacted?: boolean;
   /**
    * When set, this invocation is a retry of an already-recorded failure and is
-   * written into that incident rather than opening a new one. The retry knows
-   * its incident from the record it appended to, so a changed `capturedRevision`
-   * (which would otherwise move the fingerprint) cannot split the series.
+   * written into that incident. The original ID keeps the series together
+   * across revisions.
    */
   readonly incidentId?: string;
 }

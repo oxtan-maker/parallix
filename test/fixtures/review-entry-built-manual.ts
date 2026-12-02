@@ -22,6 +22,7 @@ import { readIntegrationGateRun } from '../../src/adapters/verification/integrat
 import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
 import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../src/application/ports/verification-policy.js';
 import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
+import { verifiedRepairReceipt } from '../../src/domain/repair-coverage.js';
 
 const BUILT = path.resolve('build/px.mjs');
 const exec = promisify(execFile);
@@ -167,18 +168,47 @@ test('built px verdict waits for the owner of a concurrent review (px-0082.07)',
 
 for (const phase of ['recovery', 'failed-check'] as const) {
   test(`built px review: retained repair ${phase}`, { timeout: 60000 }, async t => {
-    const { fixture, opened, command } = await seedRetainedRepair(phase, t);
-    const env = builtEnvironment(t);
+    const trace = '.workflow/retained-exact-runs';
+    const checked = 'if shopt -q login_shell; then cd .workflow && echo exact >> retained-exact-runs; fi';
+    const { fixture, opened, command, repair } = await seedRetainedRepair(phase, t, false,
+      phase === 'recovery' ? checked : 'false');
+    if (phase === 'recovery') {
+      fs.writeFileSync(path.join(fixture.worktree, 'repaired.txt'), 'disposable fix\n');
+      fixture.git(fixture.worktree, ['add', 'repaired.txt']);
+      fixture.git(fixture.worktree, ['commit', '-qm', 'Commit the disposable fix']);
+    }
+    const env = builtEnvironment(t, phase === 'recovery' ? approvingReviewer(fixture.slug) : undefined);
     const px = (...args: string[]) => spawnSync('node', [BUILT, ...args], { cwd: fixture.worktree, env, encoding: 'utf8', timeout: 50000 });
-    const recorded = px('checkpoint', 'record', '--slug', fixture.slug, '--name', opened.name, '--criterion', 'feature ships', '--evidence', 'feature.txt', '--next', 'Run authorized checks');
-    t.diagnostic(`checkpoint record exit=${recorded.status}`);
-    captureRecoveryEvidence({ missionId: fixture.slug, cwd: fixture.worktree, command, capturedRevision: fixture.approvedRevision, signal: null, exitCode: 1, stdout: 'original interrupted check', stderr: 'original gate failure' });
+    const input = { missionId: fixture.slug, cwd: fixture.worktree, command, capturedRevision: fixture.approvedRevision,
+      signal: null, exitCode: 1, stdout: 'original interrupted check', stderr: 'original gate failure' };
+    const original = captureRecoveryEvidence(input).ref!;
+    let selectedOriginal = original;
+    let selectedName = opened.name;
+    if (phase === 'recovery') {
+      const current = (await fixture.load()).checkpoints.at(-1)!.repair!;
+      const failureEvidenceId = `${original.incidentId}:${original.attempt}`;
+      await repair.open({ slug: fixture.slug, incidentId: current.incidentId, command, attempt: current.attempt,
+        worktree: fixture.worktree, failureRevision: fixture.approvedRevision, failureEvidenceId });
+      const anotherRevision = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fixture.worktree, encoding: 'utf8' }).stdout.trim();
+      assert.notEqual(anotherRevision, fixture.approvedRevision);
+      selectedOriginal = captureRecoveryEvidence({ ...input, capturedRevision: anotherRevision, stdout: 'different invocation' }).ref!;
+      const selected = await repair.open({ slug: fixture.slug, incidentId: 'second-interrupted-incident', command, attempt: 1,
+        worktree: fixture.worktree, failureRevision: anotherRevision,
+        failureEvidenceId: `${selectedOriginal.incidentId}:${selectedOriginal.attempt}` });
+      assert.ok(selected);
+      selectedName = selected.name;
+    }
+    for (const name of new Set([opened.name, selectedName])) {
+      const recorded = px('checkpoint', 'record', '--slug', fixture.slug, '--name', name, '--criterion', 'feature ships', '--evidence', 'feature.txt', '--next', 'Run authorized checks');
+      assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+    }
     const result = px('review', fixture.slug);
     const output = `${result.stdout}${result.stderr}`;
     t.diagnostic(`built px review ${phase}: exit=${result.status}\n${output.slice(-1200)}`);
     assert.doesNotMatch(output, /Review is not ready to resume/);
     const after = await fixture.load();
-    t.diagnostic(`status=${after.status} repair.verified=${after.checkpoints.at(-1)?.repair?.verified}`);
+    const selected = after.checkpoints.find(cp => cp.name === selectedName)!;
+    t.diagnostic(`status=${after.status} ${selected.name} verified=${selected.repair?.verified}`);
     if (phase === 'failed-check') {
       assert.notEqual(result.status, 0, 'a false original check never succeeds');
       assert.equal(after.checkpoints.at(-1)?.repair?.verified, false);
@@ -193,6 +223,26 @@ for (const phase of ['recovery', 'failed-check'] as const) {
         'the built CLI records the gate send-back return at declared-gates');
       assert.ok(returns.every(event => event.return_stage !== 'agent-review'),
         'a declared-gate send-back never claims an agent-review return');
+    } else {
+      assert.equal(result.status, 0, output);
+      const receipt = verifiedRepairReceipt(selected);
+      assert.ok(receipt, output);
+      assert.equal(receipt.verifiedOccurrence.failureRevision, selectedOriginal.capturedRevision);
+      assert.equal(receipt.verifiedOccurrence.failureEvidenceId, `${selectedOriginal.incidentId}:${selectedOriginal.attempt}`);
+      assert.deepEqual(receipt.coveredOccurrences.map(item => [item.checkpoint, item.failureRevision, item.failureEvidenceId]),
+        [[opened.name, fixture.approvedRevision, `${original.incidentId}:${original.attempt}`]]);
+      assert.match(output, /recorded evidence was certified by the exact check/);
+      assert.equal(fs.readFileSync(path.join(fixture.worktree, trace), 'utf8'), 'exact\n');
+      const replay = px('review', fixture.slug);
+      assert.doesNotMatch(replay.stdout + replay.stderr, /recorded evidence was certified by the exact check|selected occurrence/);
+      assert.equal(fs.readFileSync(path.join(fixture.worktree, trace), 'utf8'), 'exact\n');
+      assert.deepEqual(verifiedRepairReceipt((await fixture.load()).checkpoints.find(cp => cp.name === selectedName)!), receipt);
+      const status = px('status', fixture.slug);
+      assert.equal(status.status, 0, status.stderr);
+      const next = status.stdout.split('\n').filter(line => /Next action|Review:|harness verified:/.test(line));
+      assert.ok(next.some(line => line.includes('px integrate') || line.includes('human review')), status.stdout);
+      t.diagnostic(JSON.stringify({ occurrence: receipt.verifiedOccurrence, covered: receipt.coveredOccurrences, check: receipt.execution,
+        replay: 'reused receipt', next }));
     }
   });
 }

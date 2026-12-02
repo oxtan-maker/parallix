@@ -20,9 +20,8 @@
  *  - **Isolation by construction.** Evidence lives under the mission worktree
  *    (`.workflow/recovery-evidence/`), which is unique to one mission and one
  *    repository, so original and retry evidence cannot overwrite or be confused
- *    with another concurrent mission or repository. A per-failure incident
- *    fingerprint groups the original with its retries; an attempt number
- *    distinguishes them.
+ *    with another concurrent mission or repository. A generated incident ID groups
+ *    one original with its retries. An attempt number distinguishes them.
  *  - **Honest reporting.** A record states exactly what it captured and what it
  *    did not. Truncation, interruption, expiry, oversize, and access denial are
  *    each their own error kind with an actionable fallback; a bound on bytes and
@@ -32,12 +31,11 @@
  *    never a reporter's prose. Structured summaries may annotate but cannot
  *    rewrite a non-zero exit as a pass.
  *
- * Application layer: path resolution, fingerprinting, and the read/write
- * contract are pure; all filesystem work arrives through `node:fs`.
+ * Filesystem operations go through the recovery evidence port.
  */
 
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 
 // The pure type contract lives in recovery-evidence-types.ts; import it for use
 // in this file and re-export so callers keep importing from the module root.
@@ -46,6 +44,7 @@ import {
   MAX_RECOVERY_EVIDENCE_BYTES,
   MAX_RECOVERY_EVIDENCE_INCIDENTS,
   RECOVERY_EVIDENCE_RETENTION_MS,
+  parseRecoveryEvidenceId,
 } from './recovery-evidence-types.js';
 import type {
   RecoveryEvidenceErrorKind,
@@ -139,38 +138,18 @@ function tryRealpath(cwd: string): string {
   try { return requireFileSystem().realpathSync(path.resolve(cwd)); } catch { return path.resolve(cwd); }
 }
 
-/**
- * A stable identity for one failing command occurrence — the failing gate
- * itself (which command, in which working directory). It is deliberately
- * invariant across the retries of a bounded repair loop, so the whole
- * original-plus-retries series lands in one incident instead of splitting.
- *
- * The identity omits the captured revision, the diagnostic text, and the exit
- * status. A bounded repair loop re-runs the same gate after each repair, so a
- * later attempt can legitimately succeed on a different revision, report a
- * different diagnostic, or fail with a different (or signalled) exit while
- * remaining the very same gate failing again. Grouping on any of those would
- * open a fresh incident on every relaunch and strand the recovery series behind
- * only the latest failure (TASK-2642). The attempt number, appended by the
- * caller, orders the series inside the incident; the gate identity keeps the
- * whole series together. Command plus working directory uniquely identifies the
- * gate, so exit is not needed to tell gates apart.
- */
-export function failureIncidentFingerprint(input: Pick<CaptureInput, 'command' | 'cwd'>): string {
-  const basis = [
-    'gate',
-    input.command,
-    input.cwd,
-  ].join('\u0000');
-  return createHash('sha256').update(basis).digest('hex').slice(0, 64);
-}
-
 function incidentDir(cwd: string, missionId: string | undefined, incidentId: string): string {
   return path.join(storeRoot(cwd, missionId), incidentId);
 }
 
+function attemptStem(attempt: number): string {
+  return `attempt-${attempt}`;
+}
+
+const attemptMetadataName = (attempt: number) => `${attemptStem(attempt)}.json`;
+
 function metadataPath(cwd: string, missionId: string | undefined, incidentId: string, attempt: number): string {
-  return path.join(incidentDir(cwd, missionId, incidentId), `attempt-${attempt}.json`);
+  return path.join(incidentDir(cwd, missionId, incidentId), attemptMetadataName(attempt));
 }
 
 function redact(value: string): string {
@@ -252,9 +231,8 @@ function writeOutputFile(filePath: string, content: string, cap: number, fsMod: 
 export function captureRecoveryEvidence(input: CaptureInput, options: { now?: () => Date; fs?: RecoveryFileSystem } = {}): WriteResult {
   const fsMod = options.fs ?? requireFileSystem();
   const now = options.now ?? (() => new Date());
-  // A retry names its incident so the series stays together; otherwise open a
-  // new incident from the fingerprint of this failure.
-  const incidentId = input.incidentId ?? failureIncidentFingerprint(input);
+  // Distinct failures of the same command must keep independently readable originals.
+  const incidentId = input.incidentId ?? randomBytes(32).toString('hex');
   // Default to the original failure; a retry passes its attempt number through.
   const attempt = (input as { attempt?: number }).attempt ?? 1;
   // Apply the configured credential redactor to the retained streams before they
@@ -272,8 +250,8 @@ export function captureRecoveryEvidence(input: CaptureInput, options: { now?: ()
   try {
     ensureStoreIgnored(input.cwd, fsMod);
     fsMod.mkdirSync(dir, { recursive: true });
-    stdoutPath = path.join(dir, `attempt-${attempt}.stdout.txt`);
-    stderrPath = path.join(dir, `attempt-${attempt}.stderr.txt`);
+    stdoutPath = path.join(dir, `${attemptStem(attempt)}.stdout.txt`);
+    stderrPath = path.join(dir, `${attemptStem(attempt)}.stderr.txt`);
     const stdoutWrite = writeOutputFile(stdoutPath, stdoutValue, MAX_RECOVERY_EVIDENCE_BYTES, fsMod);
     stdoutBytes = stdoutWrite.bytes;
     const stderrWrite = writeOutputFile(stderrPath, stderrValue, MAX_RECOVERY_EVIDENCE_BYTES, fsMod);
@@ -325,15 +303,13 @@ export function captureRecoveryEvidence(input: CaptureInput, options: { now?: ()
  * exists so the caller can capture the original first.
  */
 export function captureRecoveryEvidenceRetry(input: CaptureInput & { incidentId: string }, options?: Parameters<typeof captureRecoveryEvidence>[1]): WriteResult {
-  const prior = readMetadata(input.cwd, input.missionId, input.incidentId, 1, options?.fs ?? requireFileSystem());
-  if (!prior.ok) { return { ok: false, error: 'missing' }; }
-  const attempt = prior.ref!.attempt + 1;
-  const ref = { ...input, attempt } as CaptureInput & { attempt: number };
-  const result = captureRecoveryEvidence(ref, options);
-  // The nested capture already wrote attempt+1; normalize the returned ref's
-  // attempt so the caller reads the value it asked for.
-  if (result.ok && result.ref) { result.ref = { ...result.ref, attempt }; }
-  return result;
+  const fs = options?.fs ?? requireFileSystem();
+  const prior = readMetadata(input.cwd, input.missionId, input.incidentId, 1, fs).ref;
+  if (!prior || prior.command !== input.command || prior.cwd !== input.cwd) { return { ok: false, error: 'missing' }; }
+  const attempts = storedAttempts(incidentDir(input.cwd, input.missionId, input.incidentId), fs);
+  const last = attempts.reduce((highest, attempt) => Math.max(highest, attempt), 1);
+  const retry = { ...input, attempt: last + 1 };
+  return captureRecoveryEvidence(retry, options);
 }
 
 function accessCode(error: unknown): RecoveryEvidenceErrorKind {
@@ -359,9 +335,8 @@ function listIncidentDirs(cwd: string, missionId: string | undefined, fsMod: Rec
 function retireOldIncidents(cwd: string, missionId: string | undefined, fsMod: RecoveryFileSystem): void {
   const now = Date.now();
   const dirs = listIncidentDirs(cwd, missionId, fsMod);
-  // Oldest first: directory names are incident fingerprints, so fall back to
-  // mtime when the name carries no time. Age-based retirement is best-effort;
-  // a failure here never fails the capture that just succeeded.
+  // The directory mtime reflects the most recent attempt in the incident.
+  // Retirement is best-effort so a pruning error cannot fail a capture.
   const withAge: Array<{ dir: string; ageMs: number }> = dirs.map((dir) => {
     let mtime = now;
     try { mtime = fsMod.statSync(dir).mtimeMs; } catch { /* keep now */ }
@@ -419,37 +394,57 @@ function streamFilesExist(fsMod: RecoveryFileSystem, ref: RecoveryEvidenceRef): 
  * Bounded retrieval of retained evidence, usable by both resumed-targeted and
  * fresh-context repairs within their actual launch environment (the worktree).
  * A process restart does not invalidate references: the ref carries absolute
- * paths and an incident fingerprint, both stable across processes.
+ * paths and an incident ID, both stable across processes.
  */
-export function lookupRecoveryEvidence(options: {
+interface CaptureLookup {
   missionId?: string;
   cwd: string;
   incidentId?: string;
   attempt?: number;
   now?: () => Date;
   fs?: RecoveryFileSystem;
-}): RecoveryEvidenceLookup {
+}
+
+export function lookupRecoveryEvidence(options: CaptureLookup): RecoveryEvidenceLookup {
   const fsMod = options.fs ?? requireFileSystem();
-  const now = options.now ?? (() => new Date());
-  const attempt = options.attempt ?? 1;
+  const recent = listRecoveryEvidence({ cwd: options.cwd, missionId: options.missionId, fs: fsMod });
+  return { ...lookupStoredCapture(options, fsMod), recent };
+}
 
-  const recent = listRecentIncidents(options.cwd, options.missionId, fsMod);
+function lookupStoredCapture({ cwd, missionId, incidentId, attempt = 1, now = () => new Date() }: CaptureLookup,
+  fs: RecoveryFileSystem): RecoveryEvidenceLookup {
+  if (!incidentId) { return { ok: false, error: 'missing' }; }
+  const { ref, error } = readMetadata(cwd, missionId, incidentId, attempt, fs);
+  if (!ref) { return { ok: false, error: error ?? 'missing' }; }
+  return Number(now()) - new Date(ref.capturedAt).getTime() > RECOVERY_EVIDENCE_RETENTION_MS
+    ? { ok: false, error: 'expired' }
+    : { ok: true, evidence: ref };
+}
 
-  if (options.incidentId) {
-    const prior = readMetadata(options.cwd, options.missionId, options.incidentId, attempt, fsMod);
-    if (prior.ok && prior.ref) {
-      if (Number(now()) - new Date(prior.ref.capturedAt).getTime() > RECOVERY_EVIDENCE_RETENTION_MS) {
-        return { ok: false, error: 'expired', recent };
-      }
-      return { ok: true, evidence: prior.ref, recent };
-    }
-    if (prior.error && prior.error !== 'missing') {
-      return { ok: false, error: prior.error, recent };
-    }
-    return { ok: false, error: 'missing', recent };
-  }
+/** Resolve an exact capture, or read every incident's original for a legacy checkpoint. */
+export function lookupRetainedRecoveryEvidence(options: {
+  cwd: string; missionId: string; command: string; failureEvidenceId?: string;
+}): RecoveryEvidenceLookup {
+  const { cwd, missionId, command, failureEvidenceId } = options;
+  const fs = requireFileSystem();
+  const identity = failureEvidenceId === undefined ? legacyOriginal(options, fs) : parseRecoveryEvidenceId(failureEvidenceId);
+  if (!identity || typeof identity === 'string') { return { ok: false, error: identity ?? 'malformed' }; }
+  const lookup = lookupStoredCapture({ cwd, missionId, ...identity }, fs);
+  const evidence = lookup.evidence;
+  if (evidence && (evidence.incidentId !== identity.incidentId || evidence.attempt !== identity.attempt
+    || evidence.command !== command || evidence.cwd !== cwd)) { return { ok: false, error: 'malformed' }; }
+  return lookup;
+}
 
-  return { ok: false, error: 'missing', recent };
+function legacyOriginal({ cwd, missionId, command }: { cwd: string; missionId: string; command: string }, fs: RecoveryFileSystem) {
+  const originals = listIncidentDirs(cwd, missionId, fs).flatMap(dir => {
+    const id = path.basename(dir);
+    const original = readOneMetadata(metadataPath(cwd, missionId, id, 1), fs);
+    return original?.incidentId === id && original.attempt === 1 && original.command === command && original.cwd === cwd
+      ? [original] : [];
+  });
+  return originals.length === 1 ? { incidentId: originals[0].incidentId, attempt: 1 }
+    : originals.length ? 'ambiguous' as const : 'missing' as const;
 }
 
 /** Bounded list of the most recent records across all incidents. */
@@ -458,9 +453,8 @@ export function listRecoveryEvidence(options?: { missionId?: string; cwd: string
   const dirs = listIncidentDirs(options?.cwd ?? process.cwd(), options?.missionId, fsMod);
   const refs: RecoveryEvidenceRef[] = [];
   for (const dir of dirs) {
-    const files = safeReaddir(dir, fsMod).filter((f) => /^attempt-\d+\.json$/.test(f));
-    for (const file of files.sort((a, b) => a.localeCompare(b))) {
-      const parsed = readOneMetadata(path.join(dir, file), fsMod);
+    for (const attempt of storedAttempts(dir, fsMod)) {
+      const parsed = readOneMetadata(path.join(dir, attemptMetadataName(attempt)), fsMod);
       if (parsed) { refs.push(parsed); }
     }
   }
@@ -470,12 +464,12 @@ export function listRecoveryEvidence(options?: { missionId?: string; cwd: string
     .slice(0, MAX_RECOVERY_EVIDENCE_INCIDENTS);
 }
 
-function listRecentIncidents(cwd: string, missionId: string | undefined, fsMod: RecoveryFileSystem): RecoveryEvidenceRef[] {
-  return listRecoveryEvidence({ cwd, missionId, fs: fsMod });
-}
-
-function safeReaddir(dir: string, fsMod: RecoveryFileSystem): string[] {
-  try { return fsMod.readdirSync(dir, { withFileTypes: true }).map((entry) => entry.name); } catch { return []; }
+function storedAttempts(dir: string, fsMod: RecoveryFileSystem): number[] {
+  try {
+    return fsMod.readdirSync(dir, { withFileTypes: true })
+      .map(entry => Number(/^attempt-([1-9]\d*)\.json$/.exec(entry.name)?.[1]))
+      .filter(Number.isSafeInteger);
+  } catch { return []; }
 }
 
 function readOneMetadata(file: string, fsMod: RecoveryFileSystem): RecoveryEvidenceRef | null {

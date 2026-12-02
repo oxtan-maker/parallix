@@ -95,7 +95,8 @@ export function policyTestsEvidencePredatesExecution(checkpoint: CheckpointData,
 export function validCheckpointExecution(execution: RepairSuccessReceipt['execution'], checkpoint: CheckpointData): boolean {
   const repair = checkpoint.repair!;
   const matchesAuthority = repair.testsAction
-    ? execution?.producer === 'policy-tests-gate-run' && Boolean(repair.gateKey) && execution.gateKey === repair.gateKey
+    ? execution?.producer === 'policy-tests-gate-run' && Boolean(policyTestsRepairOccurrence(checkpoint, { runId: repair.incidentId }))
+      && execution.gateKey === repair.gateKey
       && execution.id !== repair.incidentId && policyTestsEvidencePredatesExecution(checkpoint, execution.startedAt)
     : execution?.producer === 'rebound-exact-verifier';
   return matchesAuthority && Boolean(execution.id) && execution.exitCode === 0
@@ -111,6 +112,32 @@ export function verifiedRepairReceipt(source: CheckpointData): ExactSuccessCover
 export function verifiedPolicyTestsReceipt(source: CheckpointData): PolicyTestsSuccessReceipt | undefined {
   const proof = source.repair?.exactSuccessCoverage;
   return proof && isPolicyTestsSuccessReceipt(proof) && validReceipt(source, proof) ? proof : undefined;
+}
+
+export interface PolicyTestsRepairScope {
+  readonly missionId?: string;
+  readonly worktree?: string;
+}
+
+export function isPolicyTestsRepair(checkpoint: CheckpointData, scope: PolicyTestsRepairScope): boolean {
+  return Boolean(checkpoint.repair?.testsAction
+    && (scope.missionId === undefined || checkpoint.missionId === scope.missionId)
+    && (scope.worktree === undefined || checkpoint.repair.occurrence?.worktree === scope.worktree));
+}
+
+/** An explicit policy receipt settles the repair in its own Mission checkout. */
+export function isUnpaidPolicyTestsRepair(checkpoint: CheckpointData, scope: PolicyTestsRepairScope): boolean {
+  return isPolicyTestsRepair(checkpoint, scope) && !verifiedPolicyTestsReceipt(checkpoint);
+}
+
+/** A checkpoint must name its failed executor run in both identity fields. */
+export function policyTestsRepairOccurrence(checkpoint: CheckpointData, scope: PolicyTestsRepairScope & {
+  readonly runId: string; readonly failureRevision?: string;
+}): CoveredRepairOccurrence | undefined {
+  if (!isPolicyTestsRepair(checkpoint, scope) || !checkpoint.repair?.gateKey) { return undefined; }
+  const occurrence = repairOccurrence(checkpoint);
+  return occurrence?.incidentId === scope.runId && occurrence.failureEvidenceId === scope.runId
+    && (scope.failureRevision === undefined || occurrence.failureRevision === scope.failureRevision) ? occurrence : undefined;
 }
 
 function isExactSuccessCoverage(proof: RepairSuccessReceipt): proof is ExactSuccessCoverage {
@@ -172,4 +199,18 @@ export function isExplicitlyCovered(checkpoint: CheckpointData, checkpoints: rea
 export function effectiveRepairObligations(checkpoints: readonly CheckpointData[], gates?: readonly string[],
   criteria?: readonly string[], worktree?: string): readonly CheckpointData[] {
   return checkpoints.filter(cp => cp.repair && !cp.repair.verified && !isExplicitlyCovered(cp, checkpoints, gates, criteria, worktree));
+}
+
+/** Open siblings the same exact command could cover under the current repair authority. */
+export function repairCoverageCandidates(mission: Mission, source: CheckpointData, worktree: string): CoveredRepairOccurrence[] {
+  if (!source.repair || source.repair.testsAction) { return []; }
+  const { command, authorizedGates, authorizedCriteria } = source.repair;
+  return effectiveRepairObligations(mission.checkpoints, mission.declaredGates, mission.successCriteria, worktree).flatMap(cp => {
+    const repair = cp.repair!;
+    if (cp.name === source.name || cp.missionId !== source.missionId || repair.testsAction || repair.command !== command
+      || !sameRepairAuthority(repair.authorizedGates, authorizedGates)
+      || !sameRepairAuthority(repair.authorizedCriteria, authorizedCriteria)) { return []; }
+    const occurrence = repairOccurrence(cp);
+    return occurrence?.worktree === worktree ? [occurrence] : [];
+  });
 }

@@ -1,18 +1,37 @@
 import { missionId, type Mission } from '../../domain/mission.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
-import { policyTestsEvidencePredatesExecution, sameRepairAuthority } from '../../domain/repair-coverage.js';
-import { RepairCheckpointService } from '../repair-checkpoint-service.js';
-import type { CheckpointData } from '../../domain/checkpoint.js';
+import { isUnpaidPolicyTestsRepair, policyTestsEvidencePredatesExecution,
+  policyTestsRepairOccurrence, sameRepairAuthority, verifiedPolicyTestsReceipt } from '../../domain/repair-coverage.js';
+import { repairContractFailure, RepairCheckpointService } from '../repair-checkpoint-service.js';
+import { freshGoalCheckRows, type CheckpointData } from '../../domain/checkpoint.js';
 import { currentImplementerPaused, currentReviewRound, type ReviewRound } from '../../domain/review.js';
 import { reviewedChangeCovers, type ChangeIdentityPort } from '../approval-coverage.js';
 import type { MissionStore } from '../domain-ports.js';
 import type { IntegrateWorkflowPorts, IntegrationGateRunRecord } from '../ports/integrate-workflow.js';
 import type { PolicyTestsRepairProof } from '../ports/repair-checkpoint.js';
+import type { RetainedTestsFailure } from '../ports/verification-policy.js';
 
 type Run = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt'>
   & Partial<Pick<IntegrationGateRunRecord, 'current' | 'carried' | 'gates' | 'configured'>>;
 type SettledRun = Run & { gateRunId: string; startedAt: string; finishedAt: string };
 type Candidate = { checkout: string; revision: string | null; target: string };
+
+/** A repair recorded by the current approved round can be checked on the unchanged failed revision. */
+export function recordedTestsRepairCanRecheck(mission: Mission, checkout: string, revision: string,
+  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>): boolean {
+  const { checkpoints, declaredGates, successCriteria, review } = mission;
+  if (!review || repairContractFailure(checkpoints, declaredGates, successCriteria)) { return false; }
+  const round = currentReviewRound(review);
+  const scope = { missionId: mission.id, worktree: checkout, failureRevision: revision, runId: failure.runId };
+  const pending = checkpoints.filter(cp => isUnpaidPolicyTestsRepair(cp, scope) && policyTestsRepairOccurrence(cp, scope));
+  return pending.length > 0 && pending.length === failure.failedGates.length && failure.failedGates.every(gate => {
+    const matches = pending.filter(cp => cp.repair!.gateKey === gate.key && cp.repair!.command === gate.command);
+    if (matches.length !== 1) { return false; }
+    const [cp] = matches;
+    return !cp.repair!.testsAction!.completedAt && !cp.repair!.testsAction!.repairedRevision && cp.repair!.evidenceRecorded
+      && Boolean(recordingForTurn(cp, round)) && freshGoalCheckRows(cp.goalCheck).length > 0;
+  });
+}
 
 /** The active approval, completed occurrence, and live candidate must describe one repair. */
 export function completedApprovalRepair(mission: Mission, worktree: string, candidate: string | null,
@@ -34,7 +53,7 @@ export function completedTestsRepair(mission: Mission, round: ReviewRound, workt
   const latest = mission.checkpoints.findLast(cp => {
     const occurrence = cp.repair?.occurrence;
     return cp.repair?.testsAction && occurrence?.worktree === worktree
-      && (cp.recording ? cp.recording.recordedRound === round.number : coversFailure(occurrence.failureRevision));
+      && (cp.recording ? recordingForTurn(cp, round) : coversFailure(occurrence.failureRevision));
   })?.repair;
   if (!latest) { return null; }
   const incident = mission.checkpoints.filter(cp => cp.repair?.testsAction && cp.repair.incidentId === latest.incidentId);
@@ -55,12 +74,16 @@ function sameCompletedRepairScope(mission: Mission, cp: CheckpointData, worktree
 }
 
 function completionMatchesTurn(round: ReviewRound, cp: CheckpointData, revision: string, approvedAt?: string): boolean {
-  const { testsAction, verified } = cp.repair!;
-  if (!testsAction?.repairedRevision) { return verified && !testsAction?.completedAt; }
-  const { recording } = cp;
-  return recording?.recordedRound === round.number && testsAction.repairedRevision === revision && Boolean(testsAction.completedAt)
+  const { testsAction } = cp.repair!;
+  if (!testsAction?.repairedRevision) { return !!verifiedPolicyTestsReceipt(cp) && !testsAction?.completedAt; }
+  const recording = recordingForTurn(cp, round);
+  return Boolean(recording && testsAction.repairedRevision === revision && testsAction.completedAt
     && (!testsAction.implementer || testsAction.implementer === round.implementer)
-    && (!approvedAt || Date.parse(recording.recordedAt) >= Date.parse(approvedAt));
+    && (!approvedAt || Date.parse(recording.recordedAt) >= Date.parse(approvedAt)));
+}
+
+function recordingForTurn(cp: CheckpointData, round: ReviewRound): CheckpointData['recording'] {
+  return cp.recording?.recordedRound === round.number ? cp.recording : undefined;
 }
 
 /** Retry the existing handoff after a committed repair outlives its implementer process. */
@@ -69,13 +92,14 @@ export async function resumeTestsRepairHandoffs(store: MissionStore, slug: strin
   if (!revision) { return; }
   const loaded = await store.load(missionId(slug));
   if (loaded.kind !== 'found') { return; }
+  const scope = { missionId: loaded.mission.id, worktree: checkout };
   const incomplete = loaded.mission.checkpoints.filter(cp =>
-    cp.repair?.testsAction && !cp.repair.testsAction.completedAt && !cp.repair.verified);
+    isUnpaidPolicyTestsRepair(cp, scope) && !cp.repair?.testsAction?.completedAt);
   const service = new RepairCheckpointService(store);
   for (const [runId, repairs] of Map.groupBy(incomplete, cp => cp.repair!.incidentId)) {
     if (repairs.every(cp => {
-      const occurrence = cp.repair!.occurrence;
-      if (occurrence?.worktree !== checkout) { return false; }
+      const occurrence = policyTestsRepairOccurrence(cp, { ...scope, runId });
+      if (!occurrence) { return false; }
       const failedAt = commitInCandidate(git, checkout, occurrence.failureRevision, revision);
       return failedAt !== null && failedAt !== revision;
     })) {
@@ -94,7 +118,12 @@ export async function reconcileTestRepairCheckpoints(store: MissionStore, slug: 
   if (!revision || !isSettledRun(run)) { return false; }
   const loaded = await store.load(missionId(slug));
   if (loaded.kind !== 'found') { return false; }
-  const pending = loaded.mission.checkpoints.filter(cp => outstandingForRun(cp, candidate.checkout, run));
+  const scope = { missionId: loaded.mission.id, worktree: candidate.checkout };
+  const pending = loaded.mission.checkpoints.filter(cp => {
+    const runId = cp.repair?.incidentId;
+    return runId && runId !== run.gateRunId && isUnpaidPolicyTestsRepair(cp, scope)
+      && policyTestsRepairOccurrence(cp, { ...scope, runId });
+  });
   if (!pending.length) { return false; }
   const configured = ports.gates.loadPhaseGates(candidate.checkout, 'preIntegration');
   if (!runCoversCandidate(run, revision, configured)) { return false; }
@@ -125,12 +154,6 @@ function runCoversCandidate(run: SettledRun, revision: string, configured: Integ
 
 function isSettledRun(run: Run | null | undefined): run is SettledRun {
   return Boolean(run?.gateRunId && run.startedAt && run.finishedAt && (run.status === 'failed' || run.status === 'passed'));
-}
-
-function outstandingForRun(cp: CheckpointData, checkout: string, run: SettledRun): boolean {
-  const repair = cp.repair;
-  return Boolean(repair?.testsAction && !repair.verified
-    && repair.occurrence?.worktree === checkout && repair.incidentId !== run.gateRunId);
 }
 
 function gatePassed(run: SettledRun, gate: { key: string; command: string }): boolean {

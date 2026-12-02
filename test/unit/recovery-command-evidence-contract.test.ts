@@ -1,4 +1,5 @@
-import { captureGateFailureEvidence } from '../../src/application/rebound-evidence.js';
+import { captureGateFailureEvidence, captureOriginalFailureEvidence, captureRetryEvidence } from '../../src/application/rebound-evidence.js';
+import { recoveryEvidenceId, parseRecoveryEvidenceId } from '../../src/application/recovery-evidence-types.js';
 import { classifyRecoveryReason } from '../../src/application/rebound-classification.js';
 import type { FixPromptSlots } from '../../src/application/rebound-prompts.js';
 import test from 'node:test';
@@ -13,6 +14,7 @@ import {
   captureRecoveryEvidence,
   captureRecoveryEvidenceRetry,
   lookupRecoveryEvidence,
+  lookupRetainedRecoveryEvidence,
   listRecoveryEvidence,
   RECOVERY_EVIDENCE_VERSION,
   type RecoveryEvidenceRef,
@@ -604,10 +606,7 @@ test('TASK-2760 a spawn failure keeps the retained gate evidence and adds its co
   }
 });
 
-test('typed failure reason round-trips with process and completeness metadata while legacy records remain readable', async () => {
-  const { setRecoveryEvidenceFileSystem } = await import('../../src/application/recovery-evidence.js');
-  const { recoveryEvidenceFileSystem } = await import('../../src/adapters/filesystem/recovery-evidence-fs.js');
-  const { captureFailedVerification } = await import('../../src/adapters/verification/verification-failure-capture.js');
+function memoryRecoveryEvidenceStore() {
   const files = new Map<string, string>();
   const memory: import('../../src/application/recovery-evidence-types.js').RecoveryFileSystem = {
     realpathSync: target => target,
@@ -628,6 +627,14 @@ test('typed failure reason round-trips with process and completeness metadata wh
     rmSync: target => { for (const file of files.keys()) { if (file === target || file.startsWith(`${target}/`)) { files.delete(file); } } },
     renameSync: (source, target) => { const content = files.get(source); assert.notEqual(content, undefined); files.set(target, content!); files.delete(source); },
   };
+  return { files, memory };
+}
+
+test('typed failure reason round-trips with process and completeness metadata while legacy records remain readable', async () => {
+  const { setRecoveryEvidenceFileSystem } = await import('../../src/application/recovery-evidence.js');
+  const { recoveryEvidenceFileSystem } = await import('../../src/adapters/filesystem/recovery-evidence-fs.js');
+  const { captureFailedVerification } = await import('../../src/adapters/verification/verification-failure-capture.js');
+  const { files, memory } = memoryRecoveryEvidenceStore();
   setRecoveryEvidenceFileSystem(memory);
   try {
     const failure = captureFailedVerification({ ok: true, rootDir: '/isolated-mission', commit: 'revision-a', tree: 'tree-a' }, {
@@ -681,4 +688,57 @@ test('typed failure reason round-trips with process and completeness metadata wh
     files.set(metadata, JSON.stringify({ ...legacy, failureReason: { version: 1, code: 'gate-failed' }, captureComplete: false, truncatedFrom: 'stdout' }));
     assert.equal(lookupRecoveryEvidence({ cwd: original.cwd, incidentId: original.incidentId, attempt: 1, fs: memory }).evidence?.captureComplete, false);
   } finally { setRecoveryEvidenceFileSystem(recoveryEvidenceFileSystem); files.clear(); }
+});
+
+test('legacy original lookup stays independent of the recent attempt limit (px-0095.04)', async () => {
+  const { setRecoveryEvidenceFileSystem, MAX_RECOVERY_EVIDENCE_INCIDENTS } = await import('../../src/application/recovery-evidence.js');
+  const { recoveryEvidenceFileSystem } = await import('../../src/adapters/filesystem/recovery-evidence-fs.js');
+  const { memory } = memoryRecoveryEvidenceStore();
+  setRecoveryEvidenceFileSystem(memory);
+  try {
+    const input = { cwd: '/fixture', missionId: 'legacy-attempts', command: 'npm test', capturedRevision: 'original',
+      exitCode: 1, signal: null, stdout: '', stderr: 'failed' };
+    const original = captureRecoveryEvidence(input).ref!;
+    for (let attempt = 0; attempt < MAX_RECOVERY_EVIDENCE_INCIDENTS; attempt++) {
+      const { ref } = captureRecoveryEvidenceRetry({ ...input, incidentId: original.incidentId });
+      assert.equal(ref?.attempt, attempt + 2);
+    }
+    assert.equal(listRecoveryEvidence(input).length, MAX_RECOVERY_EVIDENCE_INCIDENTS);
+    assert.deepEqual(lookupRetainedRecoveryEvidence(input).evidence, original);
+    captureRecoveryEvidence({ ...input, capturedRevision: 'another-failure' });
+    assert.equal(lookupRetainedRecoveryEvidence(input).error, 'ambiguous');
+  } finally { setRecoveryEvidenceFileSystem(recoveryEvidenceFileSystem); }
+});
+
+test('a resumed retry reads the checkpoint-named original from disk (px-0095.04)', async () => {
+  const { setRecoveryEvidenceFileSystem } = await import('../../src/application/recovery-evidence.js');
+  const { recoveryEvidenceFileSystem } = await import('../../src/adapters/filesystem/recovery-evidence-fs.js');
+  const { memory } = memoryRecoveryEvidenceStore();
+  setRecoveryEvidenceFileSystem(memory);
+  try {
+    const input = { cwd: '/fixture', missionId: 'restart', command: 'npm test', capturedRevision: 'original',
+      exitCode: 1, signal: null, stdout: '', stderr: 'original failure' };
+    const original = captureRecoveryEvidence(input).ref!;
+    const later = captureRecoveryEvidence({ ...input, capturedRevision: 'later' }).ref!;
+    const id = recoveryEvidenceId(original);
+    assert.deepEqual(parseRecoveryEvidenceId(id), { incidentId: original.incidentId, attempt: 1 });
+    const retainedCheckpoint = { name: 'CP-2', command: input.command, incidentId: 'repair', occurrence: {
+      openedMissionRevision: 1, worktree: input.cwd, failureRevision: input.capturedRevision, failureEvidenceId: id,
+    } };
+    const context = { slug: input.missionId, worktree: input.cwd, implementer: 'codex', retainedCheckpoint,
+      readHead: () => 'retry-head', startAgent: async () => assert.fail('capture cannot launch'),
+      verify: () => assert.fail('capture cannot verify') };
+    const reason = { kind: 'gate-failure' as const, area: 'unit', command: input.command,
+      exitCode: input.exitCode, stdout: input.stdout, stderr: 'retry failure' };
+    const state: { reason: typeof reason; capturedEvidence?: RecoveryEvidenceRef | null } = { reason };
+    await captureOriginalFailureEvidence(state, input.cwd, context, assert.fail);
+    assert.deepEqual(state.capturedEvidence, original);
+    const retry = await captureRetryEvidence({ reason }, input.cwd, context);
+    assert.equal(retry?.incidentId, original.incidentId);
+    assert.equal(retry?.attempt, 2);
+    assert.equal(retry?.capturedRevision, 'retry-head');
+    assert.deepEqual(lookupRetainedRecoveryEvidence({ ...input, failureEvidenceId: recoveryEvidenceId(later) }).evidence, later);
+    const mismatch = { ...retainedCheckpoint, occurrence: { ...retainedCheckpoint.occurrence, failureRevision: 'mismatch' } };
+    assert.equal(await captureRetryEvidence({ reason }, input.cwd, { ...context, retainedCheckpoint: mismatch }), undefined);
+  } finally { setRecoveryEvidenceFileSystem(recoveryEvidenceFileSystem); }
 });

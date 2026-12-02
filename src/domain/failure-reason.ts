@@ -20,15 +20,19 @@ export type ProducedFailureReason = FailureReason & { readonly version: 1; reado
 export function failureReason(code: FailureReasonCode, source: FailureSource, context?: FailureReason['context']): ProducedFailureReason {
   return { version: FAILURE_REASON_VERSION, code, source, ...(context ? { context } : {}) };
 }
-export function recognizedFailureReason(value: unknown): (FailureReason & { readonly version: 1; readonly code: FailureReasonCode }) | null {
+export function recognizedFailureReason(value: unknown): ProducedFailureReason | null {
   if (!value || typeof value !== 'object') { return null; }
   const record = value as FailureReason;
-  return record.version === FAILURE_REASON_VERSION && FAILURE_REASON_CODES.includes(record.code as FailureReasonCode)
-    ? record as FailureReason & { readonly version: 1; readonly code: FailureReasonCode } : null;
+  if (record.version !== FAILURE_REASON_VERSION) { return null; }
+  return FAILURE_REASON_CODES.includes(record.code as FailureReasonCode) ? record as ProducedFailureReason : null;
 }
-export function legacyFailureReason(value: unknown): 'missing' | 'unknown-code' | 'unsupported-version' | null {
+export function legacyFailureReason(value: unknown): 'missing' | 'unknown-code' | 'unsupported-version' | 'retired-lifecycle' | null {
   if (recognizedFailureReason(value)) { return null; }
   if (value === undefined || value === null) { return 'missing'; }
+  const record = value as Partial<FailureReason>;
+  if (record.version === FAILURE_REASON_VERSION && record.code === 'approval-retention-pending' && record.source === 'lifecycle') {
+    return 'retired-lifecycle';
+  }
   return typeof value === 'object' && 'version' in value && value.version !== FAILURE_REASON_VERSION ? 'unsupported-version' : 'unknown-code';
 }
 

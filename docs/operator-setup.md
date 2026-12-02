@@ -651,9 +651,11 @@ Parallix withdraws that evidence and requires a fresh recording. Missing repair
 evidence or a contract blocker requires recovery before integration.
 
 When `px review` resumes a retained gate repair through its authorized verifier,
-it selects the gate's checkpoint and captured failure. A passing exact rerun
-certifies that checkpoint and preserves other gates' receipts. Review skips
-failures already covered by a valid exact-check receipt.
+it reads the checkpoint's original failure. A passing exact rerun can also
+cover open checkpoints for the same command, worktree and repair authority
+when each checkpoint's own retained failure matches. Review reuses the receipt
+on later entries. If a selected capture has expired, is ambiguous, or has a
+different identity, review stops and names the outstanding checkpoint.
 
 This resume behavior also applies to captured repairs for configured gates
 outside the Mission's declared gates. Review preparation requires fix
@@ -685,16 +687,20 @@ the handed-off checkpoints await verification.
 
 After an interrupted handoff, record any missing checkpoint evidence and resume
 in the same worktree. Review can recognize the committed repair after a recorded
-rebase. If the failed candidate has no new repair commit and a policy-selected
-rerun passes, a fresh receipt from that exact candidate can settle the gate
-after checkpoint evidence is recorded. Each passing gate certifies its own
-checkpoint. On restart, Parallix can apply a recorded pass that still satisfies
-these requirements. Landing still requires current passing verification evidence.
+rebase. If the approved revision is unchanged and the retained failed gates
+have fresh evidence from that round, a `repair-tests` selection rechecks the
+candidate through the integration tests action. A passing receipt settles its
+matching checkpoint and preserves the approval. On restart, Parallix can reuse a
+recorded pass that still satisfies these requirements. Landing still requires
+current passing verification evidence.
 
 On reopening with `px review <slug>`, the pinned policy replays the failed
-verdict and completed repair before passing validation observed during that
-repair. If tests are due for the current candidate, the same review invocation
-can run them and record a receipt for the configured plan.
+integration run and its completed repair before eligible passing validation.
+A matching run started after the recorded repair handoff can appear as passed
+in history while its checkpoint still awaits certification. The policy still
+requires that certification to count the tests as complete. Declared checks
+have their own repair evidence. If a recorded integration receipt leaves a
+gate repair outstanding, review names that checkpoint.
 
 If policy evaluation fails for an eligible approved candidate with configured
 tests, review can use the fixed sequence once it can verify the checkout,

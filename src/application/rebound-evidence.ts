@@ -2,7 +2,8 @@ import * as fmt from './presentation/cli-format.js';
 import type { ReboundContext, ReboundReason } from './rebound-kernel.js';
 import type { FixPromptSlots } from './rebound-prompts.js';
 import { reboundDiagnostic } from '../domain/rebound-policy.js';
-import { captureRecoveryEvidence, failureIncidentFingerprint, listRecoveryEvidence, resolveConfiguredCredentialRedactor, type RecoveryEvidenceRef } from './recovery-evidence.js';
+import { captureRecoveryEvidence, captureRecoveryEvidenceRetry, listRecoveryEvidence, lookupRetainedRecoveryEvidence,
+  resolveConfiguredCredentialRedactor, type RecoveryEvidenceRef } from './recovery-evidence.js';
 /**
  * Attach a retrieval route to a repair prompt from evidence already on disk.
  *
@@ -57,74 +58,43 @@ export async function captureGateFailureEvidence(
   return result.ok ? result.ref : undefined;
 }
 
-/**
- * Persist a failed repair retry as the next evidence attempt in the same
- * incident as the original failure, so a restarted agent can see the whole
- * recovery series (original plus every relaunch) rather than only the latest.
- *
- * The kernel captures the original failure once up front; each subsequent
- * `verify()` failure reaches this point. The fingerprint is the failing gate's
- * identity (command, working directory, exit) and is stable across the repair
- * loop: the implementer commits between relaunches, so the revision moves and
- * the diagnostic text changes, but the gate still fails. Grouping on the gate
- * identity keeps every relaunch in the original incident instead of opening a
- * new incident per relaunch and stranding the series behind only the latest
- * failure. The attempt number advances within the incident so each failure
- * keeps its own record instead of overwriting the original.
- */
+/** Attach a retry to the original capture of this gate. A different gate starts its own series. */
 export async function captureRetryEvidence(
-  state: { reason: ReboundReason },
+  state: { reason: ReboundReason; capturedEvidence?: RecoveryEvidenceRef | null },
   worktree: string,
   context: ReboundContext,
 ): Promise<RecoveryEvidenceRef | undefined> {
-  if (!worktree || state.reason.kind !== 'gate-failure') { return undefined; }
-  const reason = state.reason;
-  const capturedRevision = context.readHead ? (await context.readHead()) : context.head ?? null;
-  const diagnostic = reason.error ?? reboundDiagnostic(reason);
-  // Fingerprint omits exit status (F7): the same gate legitimately fails with a
-  // different or signalled exit on a retry, and grouping on it would split the
-  // recovery series. Command plus cwd uniquely identify the gate.
-  const fingerprint = failureIncidentFingerprint({
-    command: reason.command,
-    cwd: worktree,
-  });
-  // `lookupRecoveryEvidence` resolves only a named incident; without an id it
-  // returns `{ ok: false }`. Match the retry to its incident by fingerprint.
-  // Among the matching records, advance from the highest attempt, not the most
-  // recently captured: two captures in the same millisecond share a
-  // `capturedAt`, so ordering by recency is unreliable and selecting the newest
-  // would re-advance from the oldest record and overwrite the prior attempt.
-  const sameIncidentRef = listRecoveryEvidence({ cwd: worktree, missionId: context.slug })
-    .filter((record) => record.incidentId === fingerprint)
-    .reduce<RecoveryEvidenceRef | undefined>((best, record) =>
-      best === undefined || record.attempt > best.attempt ? record : best, undefined);
-  const sameIncident = sameIncidentRef !== undefined;
-  const attempt = sameIncident ? sameIncidentRef.attempt + 1 : 1;
-  // Re-resolve the configured redactor for this attempt too: a retry is a fresh
-  // capture of the same gate, so it honours the same credential-redaction
-  // policy. The resolver is a pure function of configuration, so it returns the
-  // same redactor (or `null`) as the original capture, keeping the series
-  // consistent. `redacted` then honestly reflects redaction across the series.
+  const { reason } = state;
+  if (!worktree || reason.kind !== 'gate-failure') { return undefined; }
+  const capturedEvidence = state.capturedEvidence ?? retainedOriginal(context, worktree);
+  if (!capturedEvidence && context.retainedCheckpoint?.occurrence) { return undefined; }
+  const capturedRevision = context.readHead ? await context.readHead() : context.head ?? null;
   const redactor = resolveConfiguredCredentialRedactor();
-  const result = captureRecoveryEvidence({
+  const input = {
+    ...failureCaptureFields(reason),
     failureReason: reason.failureReason,
-    command: reason.command,
     cwd: worktree,
     capturedRevision,
-    exitCode: reason.exitCode,
-    signal: reason.signal ?? null,
-    stdout: reason.stdout ?? '',
-    stderr: reason.stderr ?? '',
-    diagnostic,
+    diagnostic: reason.error ?? reboundDiagnostic(reason),
     missionId: context.slug,
-    ...(sameIncident ? { incidentId: fingerprint } : {}),
-    ...(attempt > 1 ? { attempt } : {}),
     ...(redactor ? { redactor } : {}),
-  });
+  };
+  const result = capturedEvidence?.command === reason.command && capturedEvidence.cwd === worktree
+    ? captureRecoveryEvidenceRetry({ ...input, incidentId: capturedEvidence.incidentId })
+    : captureRecoveryEvidence(input);
   return result.ok ? result.ref : undefined;
 }
 
-/** Prompt slots derived from a structured reason. */
+/** The durable checkpoint can identify the original after a process restart. */
+function retainedOriginal(context: ReboundContext, worktree: string): RecoveryEvidenceRef | undefined {
+  const selected = context.retainedCheckpoint;
+  const occurrence = selected?.occurrence;
+  if (!selected || occurrence?.worktree !== worktree) { return undefined; }
+  const { evidence } = lookupRetainedRecoveryEvidence({ cwd: worktree, missionId: context.slug,
+    command: selected.command, failureEvidenceId: occurrence.failureEvidenceId });
+  return evidence?.captureComplete && evidence.exitCode !== 0 && evidence.capturedRevision === occurrence.failureRevision
+    ? evidence : undefined;
+}
 
 export async function captureOriginalFailureEvidence(state: { reason: ReboundReason; capturedEvidence?: RecoveryEvidenceRef | null }, worktree: string, context: ReboundContext, log: NonNullable<ReboundContext['log']>): Promise<void> {
   if (!state.capturedEvidence && worktree) {
@@ -132,7 +102,8 @@ export async function captureOriginalFailureEvidence(state: { reason: ReboundRea
     // captureGateFailureEvidence reports a write failure as `undefined`, not an
     // error, so an absent worktree store simply skips retention here.
     try {
-      state.capturedEvidence = await captureGateFailureEvidence(state.reason, worktree, context);
+      state.capturedEvidence = context.retainedCheckpoint?.occurrence
+        ? retainedOriginal(context, worktree) : await captureGateFailureEvidence(state.reason, worktree, context);
     } catch (cause) {
       log(fmt.status('WARN', `Could not persist original gate failure evidence (${worktree}): ${String(cause)}`));
       state.capturedEvidence = undefined;

@@ -54,12 +54,12 @@ export function createVerificationPolicyReaders(
     const gates = new VerificationGateEvidenceReader({ configuration, resolveWorktree: () => worktree,
       integrationValidation: id => validations.read(id), isProcessAlive: processLivenessProbe });
     gates.beginRead(snapshot);
-    return { gates, historyIdentity, snapshot, scope: { repositoryId: services.repositoryId, missionId: id } };
+    return { gates, historyIdentity, snapshot, worktree, scope: { repositoryId: services.repositoryId, missionId: id } };
   };
   const readHistoryFor = async (slug: string, _signal?: AbortSignal) => {
-    const { gates, historyIdentity, snapshot, scope } = gateReadFor(slug);
+    const { gates, historyIdentity, snapshot, worktree, scope } = gateReadFor(slug);
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
-      lifecycle: services.lifecycle, operations, identity: historyIdentity,
+      lifecycle: services.lifecycle, operations, identity: historyIdentity, worktree: worktree ?? undefined,
       targetBranch: () => missionCheckout?.targetBranch ?? resolveMissionBaseBranch(slug, rootDir, { gitFn: snapshot.git }) },
     scope);
   };

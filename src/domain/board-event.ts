@@ -2,11 +2,12 @@ import type { MissionId, MissionStatus } from './mission.js';
 import type { MissionCommand } from './mission-workflow.js';
 import type { RepositoryId } from './repository.js';
 
+export const DECLARED_GATES_RETURN_STAGE = 'declared-gates';
+export const INTEGRATION_GATES_RETURN_STAGE = 'integration-gates';
 const WORKFLOW_RETURN_STAGES = [
-  'agent-review', 'human-review', 'declared-gates', 'integration-gates', 'pre-review-rebase',
+  'agent-review', 'human-review', DECLARED_GATES_RETURN_STAGE, INTEGRATION_GATES_RETURN_STAGE, 'pre-review-rebase',
 ] as const;
 export type WorkflowReturnStage = typeof WORKFLOW_RETURN_STAGES[number];
-export const DECLARED_GATES_RETURN_STAGE: WorkflowReturnStage = 'declared-gates';
 /** Facts not already owned by the Review, lane event, or repair record. */
 export interface WorkflowReturnIdentity {
   readonly stage: WorkflowReturnStage;

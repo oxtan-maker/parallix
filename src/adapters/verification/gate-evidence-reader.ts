@@ -81,9 +81,10 @@ function integrationOutcome(gate: { key: string; command: string }, checkout: Ex
 function outcomeOfRun(gate: { key: string; command: string }, checkout: Extract<GateCheckout, { kind: 'present' }>,
   run: IntegrationGateRun | null): IntegrationGateOutcome {
   const observed = run?.outcomes.find(record => record.key === gate.key);
-  if (!run || !observed) { return { key: gate.key, proof: { state: 'absent' }, failure: null }; }
+  const observedAt = run?.finishedAt ?? run?.startedAt;
+  if (!run || !observed || !observedAt) { return { key: gate.key, proof: { state: 'absent' }, failure: null }; }
   const result = { state: coversCheckout(run, gate, checkout) ? 'current' as const : 'stale' as const,
-    revision: run.revision, observedAt: run.finishedAt ?? run.startedAt };
+    revision: run.revision, observedAt };
   // A blocked or cancelled part never ran to a verdict: neither proof nor failure.
   if (observed.result === 'blocked' || observed.result === 'cancelled') { return { key: gate.key, proof: { state: 'absent' }, failure: null }; }
   return { key: gate.key,
@@ -98,13 +99,19 @@ function outcomeOfRun(gate: { key: string; command: string }, checkout: Extract<
  */
 function runningAttempt(run: IntegrationGateRun | null, operation: Pick<WorkflowOperation, 'id' | 'generation' | 'phase'> | null,
   checkout: Extract<GateCheckout, { kind: 'present' }>, isProcessAlive?: VerificationGateEvidenceOptions['isProcessAlive']): RunningIntegrationGate | null {
-  if (!run || !run.current || run.status !== 'running' || !checkout.clean || run.revision !== checkout.revision) { return null; }
+  if (!run || !run.current || !run.startedAt || run.status !== 'running' || !checkout.clean || run.revision !== checkout.revision) { return null; }
   const attemptKey = operation?.phase === 'executing' ? `${operation.id}:${operation.generation}` : null;
   if (run.attempt !== null) { return attemptKey === run.attempt ? { attempt: run.attempt, startedAt: run.startedAt } : null; }
   if (!run.owner) { return null; }
   const live = isProcessAlive?.(run.owner.pid, run.owner.startId);
-  if (live === null || live === undefined) { throw new Error('Integration gate executor liveness is unavailable'); }
+  if (typeof live !== 'boolean') { throw new Error('Integration gate executor liveness is unavailable'); }
   return live ? { attempt: null, startedAt: run.startedAt } : null;
+}
+
+/** A retry on the same inputs supersedes earlier marker coverage once it starts. */
+function runSupersedesMarker(run: IntegrationGateRun | null, markerTime: string): boolean {
+  return Boolean((run?.current || run?.carried?.length) && run.startedAt
+    && Date.parse(run.startedAt) >= Date.parse(markerTime));
 }
 
 function integrationReceipt(run: IntegrationGateRun | null, configured: IntegrationGateRun['configured'],
@@ -112,7 +119,8 @@ function integrationReceipt(run: IntegrationGateRun | null, configured: Integrat
   if (!checkout.clean || !run?.gateRunId || !run.finishedAt || (!run.current && !run.carried?.length)) { return null; }
   const failed = run.status === 'failed';
   if (!failed && !passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent')) { return null; }
-  return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed };
+  return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed,
+    startedAt: run.startedAt, gates: run.gates };
 }
 
 /**
@@ -191,10 +199,7 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
     const observed = readIntegrationGateRun(worktree, this._options.configuration, this._snapshot);
     const run = applyPlanCurrency(observed, configured);
     const recordedMarker = await this._options.integrationValidation(scope.missionId);
-    // A retry supersedes earlier marker coverage, including cancelled and
-    // partially executed runs on the same inputs.
-    const marker = (observed?.current || observed?.carried) && recordedMarker && Date.parse(observed.startedAt) >= Date.parse(recordedMarker.createdAt)
-      ? null : recordedMarker;
+    const marker = recordedMarker && runSupersedesMarker(observed, recordedMarker.createdAt) ? null : recordedMarker;
     const markerCarried = Boolean(marker && checkout.clean && marker.sha !== checkout.revision
       && completedRebaseLineageForCheckout(worktree, marker.sha, checkout.revision, this._snapshot?.git ?? this._options.gitRunner));
     const gates = configured.map(gate => integrationOutcome(gate, checkout, run, marker, markerCarried));

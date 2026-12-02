@@ -208,7 +208,8 @@ export interface IntegrationGateRun {
   readonly gateRunId: string | null;
   readonly attempt: string | null;
   readonly owner: IntegrationRunOwner | null;
-  readonly startedAt: string;
+  /** Older proofs can have an observation time without a recorded executor start. */
+  readonly startedAt?: string;
   readonly finishedAt: string | null;
   readonly revision: string;
   readonly gates: readonly Gate[];
@@ -249,8 +250,9 @@ function runConfiguredPlan(data: StoredRun, observed: Gate[]): Gate[] {
 function runTimes(data: StoredRun, status: RunStatus) {
   const stored = data.run;
   const verifiedAt = typeof data.verifiedAt === 'string' ? data.verifiedAt : null;
-  const startedAt = typeof stored?.startedAt === 'string' ? stored.startedAt : verifiedAt;
-  const finishedAt = typeof stored?.finishedAt === 'string' ? stored.finishedAt : status === 'running' ? null : startedAt;
+  const startedAt = typeof stored?.startedAt === 'string' ? stored.startedAt : undefined;
+  const finishedAt = status === 'running' ? null
+    : typeof stored?.finishedAt === 'string' ? stored.finishedAt : verifiedAt ?? startedAt ?? null;
   return { startedAt, finishedAt };
 }
 
@@ -309,7 +311,7 @@ function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { d
     const observedGates = runGates(data, outcomes);
     const stored = data.run;
     const { startedAt, finishedAt } = runTimes(data, status);
-    if (!startedAt) { return null; } // a record without run identity predates observation
+    if (!startedAt && !finishedAt) { return null; }
     const run: RecordedIntegrationGateRun = {
       status, attempt: typeof stored?.attempt === 'string' ? stored.attempt : null,
       gateRunId: storedGateRunId(data),
@@ -388,7 +390,7 @@ export function readIntegrationVerificationProof(command: string, root: string, 
 
 /** The run facts a report is built from: a pending or settled record, or a prior run found unsettled. */
 interface ReportableRun {
-  readonly gateRunId: string | null; readonly revision: string; readonly startedAt: string; readonly finishedAt: string | null;
+  readonly gateRunId: string | null; readonly revision: string; readonly startedAt?: string; readonly finishedAt: string | null;
   readonly gates: readonly Gate[]; readonly outcomes: readonly Outcome[];
 }
 
@@ -407,7 +409,7 @@ function reportedGate(gate: Gate, outcomes: readonly Outcome[], state: GateRunRe
  */
 export function gateRunReport(missionId: MissionId, run: ReportableRun, state: GateRunReportState,
   plan: readonly Gate[] = run.gates): GateRunReport | null {
-  if (!run.gateRunId) { return null; }
+  if (!run.gateRunId || !run.startedAt) { return null; }
   const executed = new Set(run.gates.map(gate => gate.key));
   const listed = [...plan, ...run.gates.filter(gate => !plan.some(planned => planned.key === gate.key))];
   const gates = listed.map((gate): GateRunReportGate => executed.has(gate.key) ? reportedGate(gate, run.outcomes, state)

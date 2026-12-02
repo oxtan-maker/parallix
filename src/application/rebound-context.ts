@@ -1,6 +1,7 @@
 import type { AgentLaunchResult, AgentLaunchSettlement } from './ports/agent-launch-result.js';
 import type { ReboundStartAgent } from './ports/repair-agent-launch.js';
 import type { RepairCheckpointPort, RetainedRepairCheckpoint } from './ports/repair-checkpoint.js';
+import type { CoveredRepairOccurrence } from '../domain/repair-coverage.js';
 import type { RecoveryEvidenceRef } from './recovery-evidence.js';
 import type { GateFailureReason, ReboundReason } from '../domain/rebound-policy.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
@@ -38,6 +39,7 @@ interface ReboundContextBase {
   retainedFailure?: RecoveryEvidenceRef;
   repairIncidentId?: string;
   retainedCheckpoint?: RetainedRepairCheckpoint;
+  retainedSiblings?: readonly CoveredRepairOccurrence[];
   /** Actual failed gates from one aggregate execution; each owns a checkpoint before launch. */
   repairObligations?: readonly { readonly gateKey: string; readonly reason: GateFailureReason }[];
   slug: string;

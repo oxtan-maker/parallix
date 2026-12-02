@@ -2,11 +2,11 @@ import { missionId, type Mission } from '../../domain/mission.js';
 import type { ReviewLoopPorts, ReviewLoopRequest } from '../ports/review-round.js';
 import { rebound, causeText, DEFAULT_REBOUND_ATTEMPTS } from '../rebound-kernel.js';
 import { repairContractFailure } from '../repair-checkpoint-service.js';
-import { effectiveRepairObligations } from '../../domain/repair-coverage.js';
+import { effectiveRepairObligations, repairCoverageCandidates, type CoveredRepairOccurrence } from '../../domain/repair-coverage.js';
 import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { failureOccurrence, isRetainedGateRepair } from '../rebound-checkpoints.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
-import type { RecoveryEvidenceRef } from '../recovery-evidence-types.js';
+import { recoveryEvidenceId, type RecoveryEvidenceRef } from '../recovery-evidence-types.js';
 import type { RetainedRepairCheckpoint } from '../ports/repair-checkpoint.js';
 
 /** Gate checkpoints alone own retained process output; workflow repairs do not. */
@@ -17,26 +17,31 @@ export function pendingRetainedRepair(mission: Mission, worktree?: string) {
 
 /** Continuation is recovery until the original check and checkpoint are verified. */
 export async function resumeRetainedRepair(request: ReviewLoopRequest, mission: Mission, implementer: string, ports: ReviewLoopPorts, reviewer?: string): Promise<boolean> {
+  const checkpoint = pendingRetainedRepair(mission, ports.worktree)!;
   try {
     const contractFailure = repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
     if (contractFailure) { throw new Error(contractFailure); }
-    const checkpoint = pendingRetainedRepair(mission, ports.worktree)!;
     const { command, incidentId, gateKey, occurrence } = checkpoint.repair!;
     const selected = { name: checkpoint.name, command, incidentId, gateKey, occurrence };
     const retained = ports.retainedRepair;
     if (!retained) { throw new Error('Retained repair evidence port is unavailable'); }
     const { evidence, stdout, stderr } = await retained.read(command, occurrence?.failureEvidenceId);
     assertRetainedFailure(selected, ports.worktree, evidence);
+    if (!occurrence && mission.checkpoints.some(cp => cp.repair?.occurrence?.failureEvidenceId === recoveryEvidenceId(evidence))) {
+      throw new Error('Legacy repair has no unclaimed original capture');
+    }
     if (request.dryRun) {
       ports.output.log(`Retained repair: ${command}\nWorking directory: ${evidence.cwd}\nstdout: ${evidence.stdoutPath}\nstderr: ${evidence.stderrPath}`);
       return false;
     }
+    const retainedSiblings = await readMatchingSiblings(retained, command, ports.worktree,
+      repairCoverageCandidates(mission, checkpoint, ports.worktree));
     const result = await rebound({ kind: 'gate-failure', area: 'retained verification', command,
       failureReason: evidence.failureReason, signal: evidence.signal, exitCode: evidence.exitCode, stdout, stderr }, {
       slug: request.slug, worktree: ports.worktree, implementer,
       returnStage: DECLARED_GATES_RETURN_STAGE,
       retainedFailure: evidence, repairIncidentId: incidentId, repairCheckpoints: retained.checkpoints,
-      retainedCheckpoint: selected,
+      retainedCheckpoint: selected, retainedSiblings,
       maxAttempts: request.reboundsPerRound !== undefined && request.reboundsPerRound >= 0
         ? Math.min(DEFAULT_REBOUND_ATTEMPTS, request.reboundsPerRound) : DEFAULT_REBOUND_ATTEMPTS,
       readHead: () => ports.preReview.head(),
@@ -58,13 +63,27 @@ export async function resumeRetainedRepair(request: ReviewLoopRequest, mission: 
     if (result.outcome !== 'fixed') { ports.output.exit(1); return false; }
     return true;
   } catch (cause) {
-    ports.output.error(`Retained verification repair failed: ${causeText(cause)}`);
+    ports.output.error(`Retained verification repair failed for ${checkpoint?.name ?? request.slug}: ${causeText(cause)}`);
     ports.output.exit(1);
     return false;
   }
 }
 
-function assertRetainedFailure({ command, name, occurrence }: RetainedRepairCheckpoint, worktree: string, evidence: RecoveryEvidenceRef): void {
+async function readMatchingSiblings(retained: NonNullable<ReviewLoopPorts['retainedRepair']>, command: string, worktree: string,
+  siblings: readonly CoveredRepairOccurrence[]) {
+  const matched: CoveredRepairOccurrence[] = [];
+  for (const occurrence of siblings) {
+    try {
+      const { evidence } = await retained.read(command, occurrence.failureEvidenceId);
+      assertRetainedFailure({ name: occurrence.checkpoint, command, occurrence }, worktree, evidence);
+      matched.push(occurrence);
+    } catch { /* Leave this obligation for its own recovery entry. */ }
+  }
+  return matched;
+}
+
+function assertRetainedFailure({ command, name, occurrence }: Pick<RetainedRepairCheckpoint, 'command' | 'name' | 'occurrence'>,
+  worktree: string, evidence: RecoveryEvidenceRef): void {
   const captured = failureOccurrence(command, worktree, evidence);
   if (!captured.worktree) {
     throw new Error('Retained failure does not match the authorized command and working directory or is incomplete');

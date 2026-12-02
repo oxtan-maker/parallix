@@ -21,6 +21,7 @@ import { IntegrationStopsForHuman } from './review-before-integration.js';
 import { abortWith } from './support.js';
 import type { IntegrateOptions } from '../integrate-workflow.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
+import { isUnpaidPolicyTestsRepair } from '../../domain/repair-coverage.js';
 import { staleApprovalRecovery } from '../approval-coverage.js';
 import type { ReviewStartFailure } from '../ports/verification-policy.js';
 import { reconcileTestRepairCheckpoints } from './test-repair-checkpoints.js';
@@ -44,7 +45,8 @@ type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, '
 
 export type TestsActionHandoffReason =
   | 'concurrent-entry' | 'mission-unavailable' | 'mission-checkout-unavailable' | 'rebase-dead-end'
-  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'interrupted' | 'stale-approval' | 'unknown-approval-coverage';
+  | 'gate-evidence-unavailable' | 'gate-evidence-refused' | 'interrupted' | 'stale-approval' | 'unknown-approval-coverage'
+  | 'unsettled-test-repair';
 
 export type TestsActionOutcome =
   | { readonly kind: 'not-selected' }
@@ -129,6 +131,15 @@ function readGateResult(ports: IntegrateWorkflowPorts, checkout: string): Record
   try {
     return ports.gates.readGateResult ? ports.gates.readGateResult(checkout) : readGateRun(ports, checkout);
   } catch { return null; }
+}
+
+async function unpaidTestsRepair(services: IntegrationMissionServices, slug: string, checkout: string): Promise<TestsActionOutcome | null> {
+  const loaded = await services.store.load(missionId(slug));
+  if (loaded.kind !== 'found') { return handoff('mission-unavailable', `Cannot read ${slug} after tests.`); }
+  const scope = { missionId: loaded.mission.id, worktree: checkout };
+  const pending = loaded.mission.checkpoints.find(cp => isUnpaidPolicyTestsRepair(cp, scope));
+  return pending ? handoff('unsettled-test-repair',
+    `The integration receipt did not settle ${pending.name} (${pending.repair!.incidentId}). Inspect its repair evidence in px status ${slug}.`) : null;
 }
 
 /** Share the retained case output between serial repair and the concurrent join. */
@@ -305,7 +316,10 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     const previous = readGateRun(ports, checkout);
     if (completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'))) {
       const needsFreshRun = await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, previous);
-      if (!needsFreshRun) { return { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true }; }
+      if (!needsFreshRun) {
+        return await unpaidTestsRepair(services, slug, checkout)
+          ?? { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true };
+      }
     }
     try {
       const verdict = await dependencies.runRequiredLocalGates({ slug, context, missionServices: services,
@@ -313,11 +327,12 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
         configuration: request.configuration });
       const record = readGateResult(ports, checkout);
       const outcome = settle(slug, verdict, record, tested, previous);
-      if (outcome.kind === 'completed' && record?.startedAt) {
+      if (outcome.kind !== 'completed') { return outcome; }
+      if (record?.startedAt) {
         const current = ports.gates.captureFinalIntegrationTree(checkout);
         if (current.ok && current.commit === tested) { await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, record); }
       }
-      return outcome;
+      return outcome.verdict === 'passed' ? await unpaidTestsRepair(services, slug, checkout) ?? outcome : outcome;
     } catch (error) {
       if (!stoppedByGateStep(ports, error)) { throw error; }
       return handoff('gate-evidence-refused', messageOf(error));

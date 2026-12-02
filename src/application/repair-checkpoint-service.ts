@@ -1,16 +1,17 @@
+import { assertRepairCheckpointOpenAuthority, assertRetainedRepair, nextRepairCheckpointName, openRepairCheckpoint, priorRepairCheckpoint, sameFailureOccurrence } from './repair-checkpoint-opening.js';
 import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
 import type { CheckpointEvidenceReferences } from './mission-checkpoint-service.js';
 import { findUnverifiableRecordedRow } from './static-evidence.js';
 import type { MissionStore } from './domain-ports.js';
 import type { OpenRepairCheckpoint, OperatorResumeVerdict, PolicyTestsRepairProof, RepairCheckpointPort, RepairVerificationProof, RepairVerificationScope, RetainedRepairCheckpoint } from './ports/repair-checkpoint.js';
 import type { RetainedTestsFailure } from './ports/verification-policy.js';
-import { effectiveRepairObligations, repairOccurrence, sameRepairAuthority, sameRepairOccurrence, validCheckpointExecution, type RepairOccurrence } from '../domain/repair-coverage.js';
+import { effectiveRepairObligations, repairCoverageCandidates, repairOccurrence, sameRepairAuthority, sameRepairOccurrence, validCheckpointExecution, verifiedPolicyTestsReceipt } from '../domain/repair-coverage.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import { currentImplementerPaused, currentReviewRound } from '../domain/review.js';
 import { assertInvalidContractBlocker, type InvalidContractBlocker } from '../domain/rebound-policy.js';
 import { loadForCommand, isLoaded, writeFailure, type MissionCommandRequest } from './mission-command-support.js';
 import { completed, failure, type ApplicationOutcome, type Capability } from './contracts.js';
-import { carriedGoalCheckRows, freshGoalCheckRows, missingCheckpointEvidence, type CheckpointData } from '../domain/checkpoint.js';
+import { freshGoalCheckRows, missingCheckpointEvidence, type CheckpointData } from '../domain/checkpoint.js';
 
 /** Only inferred completion of a paused repair to the approved patch is withheld. */
 function pausedApprovedTestsRepair(mission: Mission, repairs: readonly CheckpointData[], compare: ChangeIdentityPort['sameReviewedChange']): boolean {
@@ -64,20 +65,20 @@ export class RepairCheckpointService implements RepairCheckpointPort {
       throw new Error('Test repair needs an identified failed run with distinct gates');
     }
     const checkpoints = [...mission.checkpoints];
-    const refs = failedGates.map(({ key: gateKey, command }) => {
+    const refs = failedGates.flatMap(({ key: gateKey, command }) => {
       const request = { slug, incidentId: runId, gateKey, command, attempt: 1,
         worktree, failureRevision: revision, failureEvidenceId: runId };
       const prior = priorRepairCheckpoint(checkpoints, request);
       assertRepairCheckpointOpenAuthority(mission, checkpoints, prior);
       if (prior) {
         if (!prior.repair?.testsAction || !sameFailureOccurrence(prior, request)) { throw new Error(`Conflicting test repair for ${gateKey}`); }
-        return { name: prior.name, gateKey };
+        return verifiedPolicyTestsReceipt(prior) || prior.repair.testsAction.completedAt ? [] : [{ name: prior.name, gateKey }];
       }
       const name = nextRepairCheckpointName(checkpoints);
       const checkpoint = openRepairCheckpoint(mission, version, checkpoints, request, undefined, name);
       checkpoints.push({ ...checkpoint, repair: { ...checkpoint.repair!, testsAction: {} },
         nextActionText: 'Record the fix evidence and submit the repaired revision for verification.' });
-      return { name, gateKey };
+      return [{ name, gateKey }];
     });
     if (checkpoints.length !== mission.checkpoints.length) { await this._store.save({ ...mission, checkpoints }, version); }
     return refs;
@@ -89,7 +90,7 @@ export class RepairCheckpointService implements RepairCheckpointPort {
     if (!mission.brief) { return; }
     const incident = mission.checkpoints.filter(cp => cp.repair?.testsAction && cp.repair.incidentId === runId);
     // A gate already settled by an exact rerun still owns its original receipt.
-    const repairs = incident.filter(cp => !cp.repair!.verified || cp.repair!.testsAction!.completedAt);
+    const repairs = incident.filter(cp => !verifiedPolicyTestsReceipt(cp) || cp.repair!.testsAction!.completedAt);
     if (!revision || !incident.length || repairs.some(cp => cp.repair!.occurrence?.failureRevision === revision)) {
       throw new Error(`Test repair ${runId} needs a committed repair revision`);
     }
@@ -114,7 +115,7 @@ export class RepairCheckpointService implements RepairCheckpointPort {
     const loaded = await this.load(request.slug);
     const prior = loaded.mission.brief ? priorRepairCheckpoint(loaded.mission.checkpoints, request) : undefined;
     // Blockers and changed authority stay with open(), which refuses them; nothing here widens that.
-    if (!prior || loaded.mission.checkpoints.some(cp => cp.repair?.blocker) || !sameFailureOccurrence(prior, request)
+    if (!prior || prior.repair?.verified || loaded.mission.checkpoints.some(cp => cp.repair?.blocker) || !sameFailureOccurrence(prior, request)
       || !prior.recording || !prior.repair!.evidenceRecorded || !freshGoalCheckRows(prior.goalCheck).length
       || !sameRepairAuthority(prior.repair!.authorizedGates, loaded.mission.declaredGates ?? [])
       || !sameRepairAuthority(prior.repair!.authorizedCriteria, loaded.mission.successCriteria ?? [])) { return null; }
@@ -225,7 +226,7 @@ export class RepairCheckpointService implements RepairCheckpointPort {
     } catch (cause) { return writeFailure(cause); }
   }
 
-  async prepareVerification(slug: string, name: string, { worktree, executionRevision, retained }: RepairVerificationScope) {
+  async prepareVerification(slug: string, name: string, { worktree, executionRevision, retained, retainedSiblings }: RepairVerificationScope) {
     const loaded = await this.load(slug);
     const checkpoint = loaded.mission.checkpoints.find(cp => cp.name === name);
     if (retained) { assertRetainedRepair(checkpoint, retained); }
@@ -237,19 +238,14 @@ export class RepairCheckpointService implements RepairCheckpointPort {
     }
     const contractFailure = repairContractFailure(loaded.mission.checkpoints, loaded.mission.declaredGates, loaded.mission.successCriteria);
     if (contractFailure) { throw new Error(contractFailure); }
-    // Coverage is optional; missing evidence cannot consume a gate rerun or retry.
-    // Certification still refuses success without fresh authorized evidence.
     if (!checkpoint.repair.evidenceRecorded || !freshGoalCheckRows(checkpoint.goalCheck).length || !checkpoint.recording) { return undefined; }
     return { missionId: slug, command: checkpoint.repair.command, worktree, executionRevision,
       executionMissionRevision: loaded.version,
       checkpointEvidenceRevision: checkpoint.recording.missionRevision,
       authorizedGates: [...checkpoint.repair.authorizedGates], authorizedCriteria: [...checkpoint.repair.authorizedCriteria],
       verifiedOccurrence: own,
-      coveredOccurrences: effectiveRepairObligations(loaded.mission.checkpoints, loaded.mission.declaredGates, loaded.mission.successCriteria, worktree)
-        .filter(cp => !checkpoint.repair!.testsAction && !cp.repair?.testsAction && cp.name !== name && cp.repair?.command === checkpoint.repair!.command
-          && sameRepairAuthority(cp.repair.authorizedGates, checkpoint.repair!.authorizedGates)
-          && sameRepairAuthority(cp.repair.authorizedCriteria, checkpoint.repair!.authorizedCriteria))
-        .flatMap(cp => { const occurrence = repairOccurrence(cp); return occurrence?.worktree === worktree ? [occurrence] : []; }),
+      coveredOccurrences: repairCoverageCandidates(loaded.mission, checkpoint, worktree)
+        .filter(sibling => !retained || retainedSiblings?.some(matched => sameRepairOccurrence(matched, sibling))),
     };
   }
 
@@ -263,7 +259,6 @@ export class RepairCheckpointService implements RepairCheckpointPort {
       ? { ...cp, repair: { ...checkpoint.repair!, verified: true, ...(exactSuccessCoverage ? { exactSuccessCoverage } : {}) } } : cp) } as Mission, loaded.version);
   }
 
-  /** One authorized gate rerun is one CAS write for its whole checkpoint collection. */
   async verifyAll(slug: string, checks: readonly CheckWithProof<RepairVerificationProof>[]): Promise<void> {
     await this.verifyCollection(slug, checks);
   }
@@ -279,8 +274,11 @@ export class RepairCheckpointService implements RepairCheckpointPort {
     const loaded = await this.load(slug);
     const byName = new Map(checks.map(check => [check.name, check]));
     for (const check of checks) {
-      this.assertVerifiable(loaded.mission, loaded.mission.checkpoints.find(cp => cp.name === check.name), check.name, check.proof);
+      const checkpoint = loaded.mission.checkpoints.find(cp => cp.name === check.name);
+      this.assertVerifiable(loaded.mission, checkpoint, check.name, check.proof);
+      if (verifiedPolicyTestsReceipt(checkpoint)) { byName.delete(check.name); }
     }
+    if (!byName.size) { return; }
     await this._store.save({ ...loaded.mission, checkpoints: loaded.mission.checkpoints.map(cp => {
       const check = byName.get(cp.name);
       if (!check) { return cp; }
@@ -330,6 +328,7 @@ export class RepairCheckpointService implements RepairCheckpointPort {
         const current = mission.checkpoints.find(cp => cp.name === item.checkpoint);
         const occurrence = current && repairOccurrence(current);
         return !occurrence || !sameRepairOccurrence(item, occurrence) || item.worktree !== snapshot.worktree
+        || current!.missionId !== snapshot.missionId || current!.repair!.testsAction !== undefined
           || current!.repair!.command !== snapshot.command
           || !sameRepairAuthority(current!.repair!.authorizedGates, snapshot.authorizedGates)
           || !sameRepairAuthority(current!.repair!.authorizedCriteria, snapshot.authorizedCriteria);
@@ -350,98 +349,6 @@ export class RepairCheckpointService implements RepairCheckpointPort {
       return completed({ version }, []);
     } catch (cause) { return writeFailure(cause); }
   }
-}
-
-function priorRepairCheckpoint(checkpoints: readonly CheckpointData[], request: OpenRepairCheckpoint): CheckpointData | undefined {
-  const { retained } = request;
-  if (retained) {
-    const checkpoint = checkpoints.find(cp => cp.name === retained.name);
-    assertRetainedRepair(checkpoint, retained);
-    if (request.command !== retained.command || request.incidentId !== retained.incidentId || request.gateKey !== retained.gateKey
-      || (retained.occurrence && !sameFailureOccurrence(checkpoint, request))) {
-      throw new Error(`Retained failure does not match the selected occurrence of ${retained.name}`);
-    }
-    return checkpoint;
-  }
-  return checkpoints.find(cp => cp.repair?.incidentId === request.incidentId && cp.repair?.gateKey === request.gateKey);
-}
-
-function assertRetainedRepair(checkpoint: CheckpointData | undefined, retained: RetainedRepairCheckpoint): asserts checkpoint is CheckpointData {
-  const repair = checkpoint?.repair;
-  const expected = retained.occurrence;
-  if (!checkpoint || !repair || checkpoint.name !== retained.name || repair.verified || repair.blocker
-    || repair.incidentId !== retained.incidentId || repair.gateKey !== retained.gateKey || repair.command !== retained.command
-    || (expected && (repair.occurrence?.openedMissionRevision !== expected.openedMissionRevision
-      || !sameFailureOccurrence(checkpoint, { ...expected, command: retained.command })))) {
-    throw new Error(`Selected retained repair ${retained.name} changed during recovery`);
-  }
-}
-
-function assertRepairCheckpointOpenAuthority(mission: Mission, checkpoints: readonly CheckpointData[],
-  prior: CheckpointData | undefined): void {
-  if (checkpoints.some(cp => cp.repair?.blocker)) { throw new Error('Invalid locked contract awaits operator decision'); }
-  const repair = prior?.repair;
-  if (repair && (JSON.stringify(repair.authorizedGates) !== JSON.stringify(mission.declaredGates ?? [])
-    || JSON.stringify(repair.authorizedCriteria) !== JSON.stringify(mission.successCriteria ?? []))) {
-    throw new Error('Authorized required checks changed during repair; operator decision required');
-  }
-}
-
-function nextRepairCheckpointName(checkpoints: readonly CheckpointData[]): string {
-  const number = Math.max(0, ...checkpoints.map(cp => Number(cp.name.slice(3)))) + 1;
-  return `CP-${number}`;
-}
-
-function openRepairCheckpoint(mission: Mission, version: number, checkpoints: readonly CheckpointData[],
-  request: OpenRepairCheckpoint, prior: CheckpointData | undefined, name: string): CheckpointData {
-  const { recording, occurrence } = reusableRepairHistory(prior, request);
-  return {
-    missionId: mission.id,
-    name,
-    firstLine: `Repair incident ${request.incidentId}${request.gateKey ? ` gate ${request.gateKey}` : ''}: ${request.command}`,
-    // Reopening keeps its rows and provenance; a new incident carries accepted coverage.
-    goalCheck: prior?.goalCheck ?? carriedGoalCheckRows(checkpoints),
-    nextActionText: 'Record authorized repair evidence, complete remaining checkpoints and rerun the authorized required check.',
-    // The identical occurrence keeps the evidence recorded for it; the exact verifier still owns certification.
-    ...(recording ? { recording } : {}),
-    repair: openRepairRow(request, mission, prior?.repair, occurrence ?? newFailureOccurrence(request, version + 1),
-      Boolean(recording && prior?.repair?.evidenceRecorded)),
-  };
-}
-
-function reusableRepairHistory(prior: CheckpointData | undefined, request: OpenRepairCheckpoint) {
-  if (!prior?.repair || !sameFailureOccurrence(prior, request)) { return {}; }
-  if (prior.repair.attempt === request.attempt) {
-    return { occurrence: prior.repair.occurrence, recording: prior.recording };
-  }
-  // Retained review retries spend a new attempt on the selected failure occurrence.
-  return request.retained ? { occurrence: prior.repair.occurrence } : {};
-}
-
-/** Same worktree, failure revision and failure evidence of an unsettled repair, whatever attempt it reached. */
-function sameFailureOccurrence(prior: CheckpointData, request: Pick<OpenRepairCheckpoint, 'command' | 'worktree' | 'failureRevision' | 'failureEvidenceId'>): boolean {
-  const repair = prior.repair;
-  const own = repair?.occurrence;
-  return Boolean(repair && own && !repair.verified && !repair.blocker && repair.command === request.command
-    && request.worktree && request.failureRevision && request.failureEvidenceId
-    && own.worktree === request.worktree && own.failureRevision === request.failureRevision
-    && own.failureEvidenceId === request.failureEvidenceId);
-}
-
-function openRepairRow(request: OpenRepairCheckpoint, mission: Mission, prior: CheckpointData['repair'],
-  occurrence: RepairOccurrence | undefined, evidenceRecorded: boolean): NonNullable<CheckpointData['repair']> {
-  const priorUsed = prior?.attemptsUsed;
-  const attemptsUsed = request.attempt === 1
-    ? 0
-    : typeof priorUsed === 'number' && Number.isInteger(priorUsed) && priorUsed >= 0 ? priorUsed : 0;
-  return {
-    ...prior, incidentId: request.incidentId, ...(request.gateKey ? { gateKey: request.gateKey } : {}),
-    command: request.command,
-    authorizedGates: mission.declaredGates ?? [], authorizedCriteria: mission.successCriteria ?? [],
-    attempt: request.attempt, attemptsUsed, evidenceRecorded, verified: false,
-    ...(request.maxAttempts === undefined ? {} : { maxAttempts: request.maxAttempts }),
-    occurrence,
-  };
 }
 
 export function repairContractFailure(checkpoints: readonly CheckpointData[], gates?: readonly string[], criteria?: readonly string[]): string | null {
@@ -489,9 +396,4 @@ export function correctRepairBlocker(checkpoint: CheckpointData, operator: strin
     corrections: [...(repair.corrections ?? []), { blocker, operator, decision, evidence, occurredAt, missionRevision,
       authorizedCriteria: [...repair.authorizedCriteria], authorizedGates: [...repair.authorizedGates] }],
   } };
-}
-
-function newFailureOccurrence(request: OpenRepairCheckpoint, openedMissionRevision: number) {
-  if (!request.worktree || !request.failureRevision || !request.failureEvidenceId) { return undefined; }
-  return { openedMissionRevision, worktree: request.worktree, failureRevision: request.failureRevision, failureEvidenceId: request.failureEvidenceId };
 }

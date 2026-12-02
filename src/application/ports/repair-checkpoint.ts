@@ -14,6 +14,8 @@ export interface RepairVerificationScope {
   readonly worktree: string;
   readonly executionRevision: string | null;
   readonly retained?: RetainedRepairCheckpoint;
+  /** Sibling occurrences whose original captures the retained reader has matched. */
+  readonly retainedSiblings?: readonly CoveredRepairOccurrence[];
 }
 
 export interface RepairVerificationSnapshot {

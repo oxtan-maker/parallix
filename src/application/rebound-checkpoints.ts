@@ -4,6 +4,7 @@ import type { OpenRepairCheckpoint, RepairCheckpointPort } from './ports/repair-
 import { repairCheckpointPort } from './ports/repair-checkpoint.js';
 import { captureGateFailureEvidence, recoveryEvidenceForPrompt } from './rebound-evidence.js';
 import type { RecoveryEvidenceRef } from './recovery-evidence.js';
+import { recoveryEvidenceId } from './recovery-evidence-types.js';
 import { buildFreshDiagnosticRepairPrompt, promptSlotsFor, recoveryEvidenceRoute } from './rebound-prompts.js';
 import { renderRepairPrompt } from './ports/repair-prompts.js';
 import type { FixLaunch } from './rebound-launch-result.js';
@@ -201,7 +202,7 @@ export async function runCheckpointVerification(context: ReboundContext, prepare
   }
   const snapshots = await Promise.all(refs.map(async ref => ({ ref,
     snapshot: await repairPort?.prepareVerification?.(context.slug, ref.name,
-      { worktree: context.worktree, executionRevision, retained }) })));
+      { worktree: context.worktree, executionRevision, retained, retainedSiblings: context.retainedSiblings }) })));
   if (collectionBased && snapshots.some(item => !item.snapshot)) {
     throw new Error('Every gate repair checkpoint needs fresh authorized evidence before the integration gates rerun');
   }
@@ -241,5 +242,5 @@ function preparedCheckpointSet(prepared: PreparedRepairPrompt): readonly { reado
 export function failureOccurrence(command: string, worktree: string, failure?: RecoveryEvidenceRef | null): Pick<OpenRepairCheckpoint, 'worktree' | 'failureRevision' | 'failureEvidenceId'> {
   if (!failure || failure.command !== command || failure.cwd !== worktree || failure.exitCode === 0 || !failure.captureComplete) { return {}; }
   return { worktree, failureRevision: failure.capturedRevision,
-    failureEvidenceId: `${failure.incidentId}:${failure.attempt}` };
+    failureEvidenceId: recoveryEvidenceId(failure) };
 }

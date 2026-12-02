@@ -1,4 +1,4 @@
-import { failureReasonFromCause, recognizedFailureReason, type FailureReason } from './failure-reason.js';
+import { failureReasonFromCause, legacyFailureReason, recognizedFailureReason, type FailureReason } from './failure-reason.js';
 /** One dispatch policy over versioned producer facts. Diagnostics never decide recovery. */
 export const FailureClass = {
   UnverifiableClaims: 'UnverifiableClaims',
@@ -90,7 +90,7 @@ const REASON_CLASSES: Readonly<Record<string, FailureClassType>> = {
 
 export function classifyFailure(failureReason: unknown): { failureClass: FailureClassType; dispatchAction: DispatchActionType; reason?: GitBlockerReason } {
   const typed = recognizedFailureReason(failureReason);
-  const code = typed?.code;
+  const code = typed?.code ?? (legacyFailureReason(failureReason) === 'retired-lifecycle' ? 'state-machine' : undefined);
   const failureClass = REASON_CLASSES[code ?? ''] ?? FailureClass.InfraBlocker;
   return { failureClass, dispatchAction: code === 'git-failed' || code === 'git-remote-missing' ? DispatchAction.HumanOnly : DISPATCH_TABLE[failureClass],
     ...(code === 'git-dirty' ? { reason: 'dirty' as const } : code === 'git-behind' ? { reason: 'behind' as const } : {}) };
@@ -105,15 +105,23 @@ export function gateFailureReasonFromProcess(input: { status?: number | null; si
   if (input.failureReason !== undefined && (!prior || prior.code !== 'process-failed')) { return input.failureReason as FailureReason; }
   if (input.error) { return failureReasonFromCause(input.error, 'process'); }
   if (input.status === 0 && !input.signal) { return undefined; }
-  for (const line of [input.stdout, input.stderr].flatMap(value => String(value ?? '').split('\n'))) {
-    try {
-      const event = JSON.parse(line) as { type?: unknown; failureReason?: unknown };
-      const reason = event?.type === 'parallix.failure' ? recognizedFailureReason(event.failureReason) : null;
-      if (reason) { return reason; }
-    } catch { /* Non-protocol output remains diagnostic evidence only. */ }
-  }
+  const reported = reportedFailureReason(input.stdout, input.stderr);
+  if (reported) { return reported; }
   // EX_TEMPFAIL is the runner-health admission protocol.
   return { version: 1, code: input.status === 75 ? 'infrastructure' : input.signal ? 'process-terminated' : 'gate-failed',
     ...(prior ? { source: 'verification' as const, context: prior.context } : {}) };
 
+}
+
+function reportedFailureReason(stdout: unknown, stderr: unknown): FailureReason | undefined {
+  for (const line of [stdout, stderr].flatMap(value => String(value ?? '').split('\n'))) {
+    try {
+      const event = JSON.parse(line) as { type?: unknown; failureReason?: unknown };
+      if (event?.type !== 'parallix.failure') { continue; }
+      const reason = event.failureReason;
+      const legacy = legacyFailureReason(reason);
+      if (legacy === null || legacy === 'retired-lifecycle') { return reason as FailureReason; }
+    } catch { /* Non-protocol output remains diagnostic evidence only. */ }
+  }
+  return undefined;
 }

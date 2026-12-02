@@ -1,5 +1,5 @@
-import { preparationFailure, preparationGateFailure, preparationRecoveryReason } from './review-preparation-failure.js';
-import { failureReasonFromCause, recognizedFailureReason } from '../domain/failure-reason.js';
+import { completePreparationFailure, preparationFailure, preparationGateFailure, preparationRecoveryReason } from './review-preparation-failure.js';
+import { failureReasonFromCause } from '../domain/failure-reason.js';
 import { missionId } from '../domain/mission.js';
 import { transitionReviewRepair } from './review-repair-lifecycle.js';
 
@@ -91,10 +91,10 @@ export class ReviewPreparationExecutor {
     catch (cause) {
       const reason = failureReasonFromCause(cause, 'review-preparation');
       const error = cause instanceof Error ? cause.message : String(cause);
-      prepared = { ok: false, error, failureReason: reason, recoveryFailure: { kind: 'review-preparation-verification', error, failureReason: reason } };
+      return completePreparationFailure({ ok: false, error, failureReason: reason });
     }
-    return !prepared.ok && !prepared.recoveryFailure && !prepared.gateFailure
-      ? { ...preparationFailure(prepared.error ?? 'Review preparation failed', recognizedFailureReason(prepared.failureReason)?.code ?? 'unexpected'), ...prepared } : prepared;
+    if (prepared.ok || prepared.recoveryFailure || prepared.gateFailure) { return prepared; }
+    return completePreparationFailure(prepared);
   }
 
   private async prepareReview(slug: string, options: PerformReviewPreparationOptions, checkHandoffCandidate?: ReviewPreparationPublicationCheck): Promise<ReviewPreparationResult> {

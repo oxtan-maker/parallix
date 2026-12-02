@@ -10,6 +10,10 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { effectiveRepairObligations, repairOccurrence, verifiedRepairReceipt } from '../../../src/domain/repair-coverage.js';
 import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../fixtures/mission-builders.js';
 import { fakeReviewLoopPorts } from '../../helpers/review-loop-ports.js';
+import { captureRecoveryEvidence, lookupRecoveryEvidence } from '../../../src/application/recovery-evidence.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
+import { rmSync } from 'node:fs';
+import { recoveryEvidenceFileSystem } from '../../../src/adapters/filesystem/recovery-evidence-fs.js';
 
 const slug = 'retained-gate-identity';
 const worktree = '/fixture/retained-gate-identity';
@@ -91,12 +95,111 @@ async function retainedGateFixture({ legacy = false, outsideDeclared = false, re
     await verification.certify();
     return legacy;
   };
-  return { fake, store, checkpoints, retainedRepair, read, first, second, seedCoverage, reads, checks,
+  return { fake, store, checkpoints, retainedRepair, read, first, second, seedCoverage, record, reads, checks,
     preparations: () => preparations,
     run: (options: Partial<ReviewLoopRequest> = {}) => runReviewLoop({ slug, isContinue: true, implementer: 'codex', ...options }, ports) };
 }
 
+async function sameCommandRepairs() {
+  const f = await retainedGateFixture();
+  const covered = await f.seedCoverage();
+  const later = await f.checkpoints.open({ slug, command: commands[1], incidentId: 'later-incident', gateKey: 'gate-two',
+    attempt: 1, worktree, failureRevision: 'later-head', failureEvidenceId: 'failure-three:1' });
+  assert.ok(later);
+  await f.record(later.name);
+  const read = f.retainedRepair.read;
+  f.retainedRepair.read = async (command, id) => {
+    const capture = await read(command, id);
+    return id === 'failure-three:1' ? { ...capture,
+      evidence: { ...capture.evidence, incidentId: 'failure-three', capturedRevision: 'later-head' } } : capture;
+  };
+  return { ...f, covered, later };
+}
+
 describe('retained review gate checkpoint identity', () => {
+  test('CP-6 keeps its original capture when the same command fails again (PX-0078.01)', t => {
+    const cwd = mkdtemp('px-cp6-capture-');
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const fs = recoveryEvidenceFileSystem;
+    const input = { cwd, missionId: slug, command: commands[0], exitCode: 1, signal: null, stderr: '' };
+    const original = captureRecoveryEvidence({ ...input, capturedRevision: 'cp6-original', stdout: 'original failure' }, { fs }).ref!;
+    const later = captureRecoveryEvidence({ ...input, capturedRevision: 'later-head', stdout: 'later failure' }, { fs }).ref!;
+    const retained = lookupRecoveryEvidence({ cwd, missionId: slug, incidentId: original.incidentId, attempt: original.attempt, fs });
+    assert.equal(retained.evidence?.capturedRevision, 'cp6-original');
+    assert.notEqual(`${original.incidentId}:${original.attempt}`, `${later.incidentId}:${later.attempt}`);
+  });
+
+  test('two matching retained captures share one exact recheck (human-review-5058)', async () => {
+    const f = await sameCommandRepairs();
+    const before = await f.read();
+    const verify = f.retainedRepair.verify;
+    f.retainedRepair.verify = async (command, cwd) => {
+      assert.deepEqual(f.reads, [[commands[1], 'failure-three:1'], [commands[1], 'failure-two:1']]);
+      return verify(command, cwd);
+    };
+    await f.run();
+    const after = await f.read();
+    assert.deepEqual(f.checks, [commands[1]]);
+    assert.deepEqual(f.fake.launches, []);
+    const selected = after.checkpoints.find(cp => cp.name === f.later.name)!;
+    const sibling = after.checkpoints.find(cp => cp.name === f.second.name)!;
+    const receipt = verifiedRepairReceipt(selected);
+    assert.deepEqual(receipt?.verifiedOccurrence, repairOccurrence(selected));
+    assert.deepEqual(receipt?.coveredOccurrences, [repairOccurrence(sibling)]);
+    assert.deepEqual(sibling, before.checkpoints.find(cp => cp.name === sibling.name));
+    assert.deepEqual(effectiveRepairObligations(after.checkpoints, after.declaredGates, after.successCriteria, worktree), []);
+
+    await f.run();
+    assert.equal(f.checks.length, 1, 'receipts make another exact execution unnecessary');
+    assert.equal(f.reads.length, 2);
+    assert.deepEqual((await f.read()).checkpoints, after.checkpoints);
+    assert.ok(verifiedRepairReceipt(after.checkpoints.find(cp => cp.name === f.covered.name)!));
+  });
+
+  for (const [field, value] of [['command', commands[0]], ['cwd', '/other/worktree'],
+    ['capturedRevision', 'other-failure-head'], ['attempt', 2]] as const) {
+    test(`a sibling with mismatched retained ${field} stays outstanding (human-review-5058)`, async () => {
+      const f = await sameCommandRepairs();
+      const before = await f.read();
+      const read = f.retainedRepair.read;
+      f.retainedRepair.read = async (command, id) => {
+        const capture = await read(command, id);
+        return id === 'failure-two:1' ? { ...capture, evidence: { ...capture.evidence, [field]: value } } : capture;
+      };
+
+      await f.run();
+
+      const after = await f.read();
+      assert.deepEqual(f.reads, [[commands[1], 'failure-three:1'], [commands[1], 'failure-two:1'], [commands[1], 'failure-two:1']]);
+      assert.deepEqual(f.checks, [commands[1]]);
+      assert.deepEqual(f.fake.launches, []);
+      assert.deepEqual(f.fake.exits, [1]);
+      assert.match(f.fake.errors.join('\n'), new RegExp(f.second.name));
+      assert.deepEqual(verifiedRepairReceipt(after.checkpoints.find(cp => cp.name === f.later.name)!)?.coveredOccurrences, []);
+      const [owed] = effectiveRepairObligations(after.checkpoints, after.declaredGates, after.successCriteria, worktree);
+      assert.deepEqual(owed, before.checkpoints.find(cp => cp.name === f.second.name));
+    });
+  }
+
+  test('a sibling replaced during the shared recheck cannot inherit coverage (human-review-5058)', async () => {
+    const f = await sameCommandRepairs();
+    const verify = f.retainedRepair.verify;
+    f.retainedRepair.verify = async (command, cwd) => {
+      await f.checkpoints.open({ slug, command, worktree: cwd, incidentId, gateKey: 'gate-two', attempt: 1,
+        failureRevision: 'failed-head', failureEvidenceId: 'failure-two:2' });
+      return verify(command, cwd);
+    };
+
+    await f.run();
+
+    const after = await f.read();
+    const owed = effectiveRepairObligations(after.checkpoints, after.declaredGates, after.successCriteria, worktree);
+    assert.deepEqual(owed.map(cp => cp.name), [f.second.name, f.later.name]);
+    assert.deepEqual(f.checks, [commands[1]]);
+    assert.deepEqual(f.fake.exits, [1]);
+    assert.match(f.fake.errors.join('\n'), /coverage authority, occurrence, revision or provenance changed/);
+  });
+
   test('an unrecorded configured integration repair resumes the selected retained checkpoint (TASK-2880)', async () => {
     const f = await retainedGateFixture({ outsideDeclared: true, recordSecond: false });
     const legacy = await f.seedCoverage();

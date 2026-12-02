@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyRecoveryReason } from '../../../src/application/rebound-classification.js';
 import { classifyError, gateFailureReasonFromProcess } from '../../../src/application/failure-classification.js';
-import { recognizedFailureReason } from '../../../src/domain/failure-reason.js';
+import { legacyFailureReason, recognizedFailureReason } from '../../../src/domain/failure-reason.js';
+import { completePreparationFailure } from '../../../src/application/review-preparation-failure.js';
 import { gateFailureReason } from '../../../src/adapters/review/review-gate-handling.js';
 import { rebound, type GateFailureReason } from '../../../src/application/rebound-kernel.js';
 
@@ -82,4 +83,25 @@ test('gate ownership normalizes generic exits and consumes typed budget events w
   assert.equal(gateFailureReasonFromProcess({ status: 0, stdout: event }), undefined);
   assert.equal(gateFailureReasonFromProcess({ status: 1, stdout: event, failureReason: { version: 99, code: 'future' } })?.version, 99);
   assert.equal(gateFailureReasonFromProcess({ status: 1, stdout: 'CPU budget exceeded' })?.code, 'gate-failed');
+});
+
+test('a retained approval-retention reason is still a typed lifecycle failure (TASK-2829)', () => {
+  const failureReason = { version: 1, code: 'approval-retention-pending', source: 'lifecycle' };
+  const diagnostic = 'Forgejo token expired';
+  const event = JSON.stringify({ type: 'parallix.failure', failureReason });
+  assert.equal(recognizedFailureReason(failureReason), null);
+  assert.equal(legacyFailureReason(failureReason), 'retired-lifecycle');
+  assert.deepEqual(gateFailureReasonFromProcess({ status: 1, stdout: event, stderr: diagnostic }), failureReason);
+  const classification = classifyRecoveryReason({ kind: 'review-preparation-verification', error: diagnostic, failureReason });
+  assert.equal(classification.failureClass, 'StateMachineViolation');
+  assert.equal(classification.isRelaunchable, false);
+});
+
+test('preparation preserves the incoming typed reason and gate output (px-0095.04)', () => {
+  const reason = { version: 1, code: 'state-machine', source: 'lifecycle' as const, context: { operation: 'submit-for-review' } };
+  const result = completePreparationFailure({ ok: false, error: 'cannot submit', failureReason: reason,
+    gateOutput: { stdout: 'verification details', stderr: '' } });
+  assert.equal(result.failureReason, reason);
+  assert.deepEqual(result.recoveryFailure, { kind: 'review-preparation-verification', error: 'cannot submit',
+    failureReason: reason, gateOutput: 'verification details' });
 });

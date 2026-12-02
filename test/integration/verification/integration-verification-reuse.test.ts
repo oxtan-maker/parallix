@@ -312,7 +312,8 @@ test('completed lineage keeps receipt currency subject to toolchain, plan comple
   seedGit(root, [['checkout', 'main'], ['add', 'upstream.txt'], ['commit', '-m', 'upstream'], ['rebase', 'main', `mission/${slug}`]]);
   const candidate = repo.git('rev-parse', 'HEAD').trim();
   assert.equal(readIntegrationGateRun(root)?.carried?.length, 1);
-  assert.deepEqual((await view()).receipt, { id: tested.gateRunId, revision: tested.revision, observedAt: tested.finishedAt, passed: true });
+  assert.deepEqual((await view()).receipt, { id: tested.gateRunId, revision: tested.revision, observedAt: tested.finishedAt, passed: true,
+    startedAt: tested.startedAt, gates: tested.gates });
   const bin = path.join(root, '.git', 'alternate-bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });

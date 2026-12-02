@@ -1,6 +1,7 @@
 import { repairedCandidateFixture } from '../../../helpers/completed-repair-review.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createPolicyArtifactLoader } from '../../../../src/adapters/config/verification-policy.js';
 import { createIntegrationGateStep } from '../../../../src/application/integrate/gates.js';
 import { reconcileTestRepairCheckpoints, resumeTestsRepairHandoffs } from '../../../../src/application/integrate/test-repair-checkpoints.js';
 import { createTestsActionExecutor, readRetainedTestsFailure } from '../../../../src/application/integrate/tests-action.js';
@@ -8,10 +9,14 @@ import { MissionCheckpointService } from '../../../../src/application/mission-ch
 import { evaluateMissionEvidence } from '../../../../src/application/mission-evidence-readiness.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import type { IntegrationGateRunRecord } from '../../../../src/application/ports/integrate-workflow.js';
+import type { PolicyActionPort } from '../../../../src/application/ports/verification-policy.js';
 import { RepairCheckpointService } from '../../../../src/application/repair-checkpoint-service.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { beginReviewPreparation } from '../../../../src/application/review-submission-service.js';
+import { adaptVerificationHistory } from '../../../../src/application/verification-policy/history-adapter.js';
 import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
+import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
+import type { SettledTestsRun } from '../../../../src/application/verification-policy/review-start-outcome.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { applyReviewStateToReview, reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
@@ -22,6 +27,7 @@ import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../..
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { integrationServices } from '../../../helpers/stub-integration-services.js';
 import { stubIntegrateWorkflowPorts } from '../../../helpers/stub-integrate-workflow-ports.js';
+import { gate as gateEvidence } from '../verification-policy/history-adapter.fixture.js';
 
 const slug = 'task-policy-undecided';
 const worktree = '/fixture/mission';
@@ -30,16 +36,19 @@ const repairedHead = 'b'.repeat(40);
 const rebasedHead = 'd'.repeat(40);
 const rebasedFailure = 'e'.repeat(40);
 const evidencePath = 'test/unit/application/review-loop/policy-action-retained-repair.cases.ts';
-const gates = [
+const defaultGates = [
   { key: 'unit', command: 'npm test', order: 0 },
   { key: 'workflow', command: 'npm run test:lifecycle', order: 1 },
 ];
-const gateCommands = gates.map(gate => gate.command);
+const gateCommands = defaultGates.map(gate => gate.command);
 
-function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchanged = false }:
-  { incomplete?: boolean; omittedGate?: string; leaveHeadUnchanged?: boolean } = {}) {
+function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchanged = false, approved = false, gates = defaultGates }:
+  { incomplete?: boolean; omittedGate?: string; leaveHeadUnchanged?: boolean; approved?: boolean; gates?: typeof defaultGates } = {}) {
+  const pending = pendingReview(slug);
+  const review = approved ? applyReviewerCommand(pending, { type: 'approve', revision: changeRevision(failedHead),
+    decidedAt: '2026-08-04T10:30:00Z', comment: null, source: { kind: 'local' } }) : pending;
   const initial = fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'),
-    review: pendingReview(slug), brief: { goal: 'Goal', why: 'Why', scope: 'Scope', outOfScope: [] },
+    review, brief: { goal: 'Goal', why: 'Why', scope: 'Scope', outOfScope: [] },
     successCriteria: ['criterion'], completedSuccessCriteria: [0] });
   const implementation = { ...initial.checkpoints[0], goalCheck: [{ criterion: 'criterion', evidence: evidencePath }] };
   const checkpoints = incomplete ? [implementation, { ...implementation, name: 'CP-2', goalCheck: [] }] : [implementation];
@@ -57,6 +66,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
   let failedKeys = gates.map(gate => gate.key);
   let savedRun: IntegrationGateRunRecord | null = null;
   let runNumber = 0;
+  const testsRuns: SettledTestsRun[] = [];
   const rewrites = new Map<string, string>();
   const context = integrationContext({ slug, missionWorktree: worktree });
   const services = integrationServices({ store, lifecycle });
@@ -87,6 +97,8 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
         savedRun = { gateRunId: `run-${++runNumber}`, revision: head, status: ok ? 'passed' : 'failed',
           current: true, carried: null, gates, startedAt, finishedAt: startedAt,
           outcomes: outcomes.map(({ key, command, exitCode, stderr }) => ({ key, command, exitCode, diagnostics: stderr })) };
+        testsRuns.push({ id: savedRun.gateRunId!, changeIdentity: head,
+          startedAt: Date.parse(startedAt), settledAt: Date.parse(startedAt), passed: ok });
         order.push(`settled:${savedRun.gateRunId}`);
         return { ok, phase: 'integration', gates, executed: gates.length, proofReusable: true,
           outcomes, failures, failedGate: failures[0] ?? null };
@@ -129,7 +141,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
     return { ok: true };
   }
 
-  async function run(...choices: Array<PolicyActionName | null>) {
+  async function runWithSelection(select: PolicyActionPort['select']) {
     const fake = fakeReviewLoopPorts({
       slug, worktree, missionStore: store, lifecycle,
       stateport: {
@@ -148,11 +160,10 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
       },
       reviewPreparation: { reviewPreparation: prepareReview },
       policyActions: {
-        select: async ({ revision }) => {
-          const action = choices.shift();
-          assert.notEqual(action, undefined, 'the scripted policy received an unexpected selection');
-          order.push(`select:${action}:${revision}`);
-          return { action: action!, failure: null };
+        select: async facts => {
+          const selection = await select(facts);
+          order.push(`select:${selection.action}:${facts.revision}`);
+          return selection;
         },
         runTests: stillSelected => executor.runTestsAction({
           slug, executionContext: context.executionContext, missionServicesFn: async () => services, stillSelected,
@@ -160,6 +171,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
         retainedTestsFailure: revision => readRetainedTestsFailure(integration.gates, worktree, revision),
         openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, worktree, revision, failure),
         completeTestsRepair: (runId, revision) => repairs.completeTestsRepair(slug, runId, revision),
+        completeApprovedTestsRepair: async () => assert.fail('an unchanged recovery must preserve approval'),
         reconcileTestsCheckpoints: async () => {
           const candidate = { checkout: worktree, revision: head, target: 'main' };
           await resumeTestsRepairHandoffs(store, slug, integration.git, candidate);
@@ -170,7 +182,8 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
       agents: { launch: async launch => {
         if (launch.role === 'implementer') {
           assert.equal(head, failedHead);
-          assert.deepEqual(commandTrace, gateCommands);
+          const commands = gates.map(gate => gate.command);
+          assert.deepEqual(commandTrace, approved ? [...commands, ...commands] : commands);
           const prompt = launch.prompt?.jointRepair ?? '';
           const repairsToRecord = testRepairs();
           assert.deepEqual(repairsToRecord.map(cp => cp.repair?.gateKey), gates.map(gate => gate.key));
@@ -197,6 +210,31 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
     return fake;
   }
 
+  const run = (...choices: Array<PolicyActionName | null>) => runWithSelection(async () => {
+    const action = choices.shift();
+    assert.notEqual(action, undefined, 'the scripted policy received an unexpected selection');
+    return { action: action!, failure: null };
+  });
+
+  function runWithShippedPolicy() {
+    const configuration = { artifact: 'config/verification-policy/time-policy.json' };
+    const loadPolicy = createPolicyArtifactLoader(process.cwd(), configuration);
+    const scope = { repositoryId: initial.repositoryId, missionId: initial.id };
+    const identity = { branchHead: () => head, changeIdentity: (revision: string) => revision };
+    return runWithSelection(facts => selectPolicyAction(facts, {
+      configuration, repositoryId: scope.repositoryId, targetBranch: 'main', operationId: null, loadPolicy, identity,
+      readHistory: async () => {
+        const mission = store.mission();
+        const evidence = savedRun && gateEvidence(savedRun.status === 'passed' ? 'pass' : 'fail',
+          savedRun.revision!, head, savedRun.finishedAt!, savedRun.gateRunId!);
+        return adaptVerificationHistory(mission.review, evidence, [], mission.checkpoints, { scope, worktree, identity, testsRuns });
+      },
+      writer: { resolveReviewEntryPin: async input => reviewEntryPin(input), recordReviewStartDecision: async () => true,
+        settleReviewStartOutcomes: async () => 0 },
+      readOutcomeFacts: async () => ({ review: null, runs: [] }), diagnostic: () => {},
+    }));
+  }
+
   async function record(name: string) {
     const recorded = await checkpointService.record({ missionId: initial.id, operationId: `record-${name}`,
       capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: initial.id, name,
@@ -205,7 +243,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
     assert.equal(recorded.status, 'completed', recorded.error?.message ?? 'record fix evidence');
   }
 
-  return { store, run, testRepairs, commandTrace, order, blocked, gateWriter, record,
+  return { store, run, runWithShippedPolicy, testRepairs, commandTrace, order, blocked, gateWriter, record,
     moveHead: (revision: string) => { head = revision; },
     rewrite: (original: string, mapped: string, revision = mapped) => { head = revision; rewrites.set(`${original}:${revision}`, mapped); },
     failGates: (...keys: string[]) => { failedKeys = keys; } };
@@ -255,7 +293,7 @@ test('policy-selected tests after restart certify each passing gate independentl
   assert.equal(verifiedRepairReceipt(unit), undefined, 'a policy gate receipt cannot supply rebound coverage');
   assert.equal(unitProof?.execution.id, 'run-2');
   assert.equal(unitProof?.execution.producer === 'policy-tests-gate-run' && unitProof.execution.gateKey, 'unit');
-  assert.equal(unitProof?.command, gates[0].command);
+  assert.equal(unitProof?.command, gateCommands[0]);
   assert.equal(unitProof?.executionRevision, repairedHead);
   assert.deepEqual(unitProof?.verifiedOccurrence, repairOccurrence(before[0]));
   assert.deepEqual(unitProof?.coveredOccurrences, []);
@@ -270,7 +308,7 @@ test('policy-selected tests after restart certify each passing gate independentl
   const workflowProof = verifiedPolicyTestsReceipt(fixture.testRepairs()[1]);
   assert.equal(workflowProof?.execution.id, 'run-3');
   assert.equal(workflowProof?.execution.producer === 'policy-tests-gate-run' && workflowProof.execution.gateKey, 'workflow');
-  assert.equal(workflowProof?.command, gates[1].command);
+  assert.equal(workflowProof?.command, gateCommands[1]);
   assert.equal(workflowProof?.executionRevision, repairedHead);
   assert.deepEqual(workflowProof?.verifiedOccurrence, repairOccurrence(before[1]));
   assert.deepEqual(workflowProof?.coveredOccurrences, []);
@@ -421,6 +459,59 @@ for (const rewritten of [false, true]) {
     assert.deepEqual(proof?.verifiedOccurrence, repairOccurrence(original[1]));
   });
 }
+
+async function interruptedApprovedTestsRepair() {
+  const command = 'PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt';
+  const fixture = policyRepairFixture({ approved: true, leaveHeadUnchanged: true,
+    gates: [{ key: 'integration-ci', command, order: 0 }] });
+  const approval = currentReviewRound(fixture.store.mission().review!).decision;
+  await fixture.gateWriter();
+  await fixture.gateWriter();
+  const first = await fixture.runWithShippedPolicy();
+  assert.deepEqual(first.launches.map(launch => launch.role), ['implementer']);
+  const [original] = structuredClone(fixture.testRepairs());
+  assert.equal(original.repair?.incidentId, 'run-2');
+  assert.equal(original.repair?.evidenceRecorded, true);
+  assert.equal(verifiedPolicyTestsReceipt(original), undefined);
+  const stopped = fixture.store.mission();
+  await fixture.store.save({ ...stopped, review: resumeReview(stopped.review!) });
+  return { fixture, command, approval, original };
+}
+
+test('shipped policy resumes an unchanged approved tests repair with one exact recheck (human-review-5049)', async () => {
+  const { fixture, command, approval, original } = await interruptedApprovedTestsRepair();
+  fixture.failGates();
+
+  const resumeAt = fixture.order.length;
+  const resumed = await fixture.runWithShippedPolicy();
+  assert.equal(fixture.order[resumeAt], `select:repair-tests:${failedHead}`);
+  assert.deepEqual(resumed.launches, [], [...fixture.order, ...resumed.errors].join('\n'));
+  assert.deepEqual(resumed.exits, [], resumed.errors.join('\n'));
+  assert.deepEqual(fixture.commandTrace, [command, command, command]);
+  const [settled] = fixture.testRepairs();
+  const receipt = verifiedPolicyTestsReceipt(settled);
+  assert.equal(receipt?.execution.id, 'run-3');
+  assert.equal(receipt.executionRevision, failedHead);
+  assert.deepEqual(receipt.verifiedOccurrence, repairOccurrence(original));
+  assert.deepEqual(currentReviewRound(fixture.store.mission().review!).decision, approval);
+
+  const replay = await fixture.runWithShippedPolicy();
+  assert.deepEqual(replay.launches, []);
+  assert.deepEqual(fixture.testRepairs(), [settled]);
+  assert.deepEqual(fixture.commandTrace, [command, command, command]);
+});
+
+test('a red approved recheck leaves the original repair open and ends the entry (human-review-5049)', async () => {
+  const { fixture, command, approval, original } = await interruptedApprovedTestsRepair();
+
+  const resumed = await fixture.runWithShippedPolicy();
+  assert.deepEqual(resumed.launches, []);
+  assert.deepEqual(resumed.exits, [1]);
+  assert.match(resumed.errors.join('\n'), /recheck for repair run-2 did not pass/);
+  assert.deepEqual(fixture.commandTrace, [command, command, command]);
+  assert.deepEqual(fixture.testRepairs(), [original]);
+  assert.deepEqual(currentReviewRound(fixture.store.mission().review!).decision, approval);
+});
 
 test('a later committed fix preserves the sibling receipt from an exact no-commit rerun (TASK-2880)', async () => {
   const fixture = policyRepairFixture({ leaveHeadUnchanged: true, omittedGate: 'workflow' });

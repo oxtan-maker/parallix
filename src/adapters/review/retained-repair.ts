@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import type { RetainedRepairPort } from '../../application/ports/review-round.js';
 import type { MissionStore } from '../../application/domain-ports.js';
 import { RepairCheckpointService } from '../../application/repair-checkpoint-service.js';
-import { failureIncidentFingerprint, lookupRecoveryEvidence } from '../../application/recovery-evidence.js';
+import { lookupRetainedRecoveryEvidence } from '../../application/recovery-evidence.js';
 import { gateFailureReason } from './review-gate-handling.js';
 import { isOutputLimitFailure, runToExit, type run } from '../git/git.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
@@ -13,10 +13,7 @@ export function retainedRepairPort(slug: string, worktree: string, store: Missio
   return {
     checkpoints: new RepairCheckpointService(store),
     async read(command, failureEvidenceId) {
-      const incidentId = failureIncidentFingerprint({ command, cwd: worktree });
-      const attempt = failureEvidenceId === undefined ? 1 : retainedAttempt(incidentId, failureEvidenceId);
-      const lookup = lookupRecoveryEvidence({ missionId: slug, cwd: worktree,
-        incidentId, attempt });
+      const lookup = lookupRetainedRecoveryEvidence({ missionId: slug, cwd: worktree, command, failureEvidenceId });
       if (!lookup.ok || !lookup.evidence) { throw new Error(`Retained evidence unavailable: ${lookup.error}`); }
       const evidence = lookup.evidence;
       return { evidence, stdout: fs.readFileSync(evidence.stdoutPath, 'utf8'), stderr: fs.readFileSync(evidence.stderrPath, 'utf8') };
@@ -37,14 +34,6 @@ export function retainedRepairPort(slug: string, worktree: string, store: Missio
         : failedRetainedVerification(command, `${stdout}\n${stderr}`, result.status, result.signal);
     },
   };
-}
-
-function retainedAttempt(incidentId: string, failureEvidenceId: string): number {
-  const match = /^([a-f0-9]{64}):([1-9]\d*)$/.exec(failureEvidenceId);
-  if (match?.[1] !== incidentId || !Number.isSafeInteger(Number(match[2]))) {
-    throw new Error('Retained evidence identity does not match the authorized gate');
-  }
-  return Number(match[2]);
 }
 
 function failedRetainedVerification(command: string, diagnostic: string, exitCode: number | null, signal: string | null) {

@@ -9,7 +9,7 @@
 import type { Mission } from '../../domain/mission.js';
 import { missionId } from '../../domain/mission.js';
 import { currentReviewRound, reviewStatus } from '../../domain/review.js';
-import { retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
+import { isUnpaidPolicyTestsRepair, retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
 import { recordedApprovalCoverage } from '../approval-coverage.js';
 import { durableHumanHandoff } from '../review-recovery.js';
 import type { ApprovalCoverage } from '../../domain/approval-coverage.js';
@@ -60,7 +60,9 @@ export async function routeVerificationAction(request: ReviewLoopRequest, start:
 
 async function reconcileTestCheckpoints(start: Start, mission: Mission | null, ports: ReviewLoopPorts): Promise<Mission | null> {
   const reconcile = ports.policyActions?.reconcileTestsCheckpoints;
-  if (!reconcile || start.dryRun || !mission?.checkpoints.some(cp => cp.repair?.testsAction && !cp.repair.verified)) { return mission; }
+  if (!reconcile || start.dryRun || !mission) { return mission; }
+  const scope = { missionId: mission.id, worktree: ports.worktree };
+  if (!mission.checkpoints.some(cp => isUnpaidPolicyTestsRepair(cp, scope))) { return mission; }
   await reconcile();
   const current = await ports.missionStore?.load(missionId(start.slug));
   if (current?.kind !== 'found') { throw new Error('Mission disappeared during reconciliation'); }
