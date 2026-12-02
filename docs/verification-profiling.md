@@ -73,6 +73,23 @@ set `PARALLIX_INTEGRATION_TEST_CONCURRENCY` to an integer from 1 through 8.
 Invalid values use the automatic default. Set
 `PARALLIX_TEST_PROFILE` to a file path to collect per-suite timings.
 
+Routine repository integration runs locally with the existing npm commands and
+requires no SSH setup.
+
+At `b62c34194`, splitting covered early CI across five local and four remote
+workers saved 11–15 seconds in three paired runs. All three splits produced the
+same source-line coverage and matched two of the three full-local controls. The
+remaining control hit 31 extra lines while reading the live process table in a
+suite that also ran locally in the split. Qualification requires identical
+per-process source-line hit sets within each pair. The variable control left
+parity unresolved, so this route stays local.
+
+Earlier experiments in `px-0086.02` and `px-0086.03` used revisions `51269c232`
+and `509ea6b26`. The three-worker and smaller remote-cohort covered splits lack
+verified coverage parity. The covered split on a second SSH worker failed or
+took longer. Plain splits showed no repeatable speedup, and the whole-lane
+SSH trials yielded no qualified route.
+
 To reference a retained experiment in subsequent command measurements, set
 `PARALLIX_VERIFICATION_PROFILE_REPORT` to its existing report path. FLOW and
 `px stats` display this reference. It is contextual evidence: they do not claim
