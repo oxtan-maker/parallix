@@ -133,7 +133,12 @@ function providerPort(slug: string, branch: string, worktree: string, target: Re
   const timeoutMs = resolvePollTimeoutMs(target.pollTimeoutSeconds || 0, configuration);
   let prNumber: number | null = null;
   let token: string | null | undefined;
-  const credentials = () => (token === undefined ? (token = readToken(resolveReviewUser('', configuration) as string, { rootDir: worktree, configuration }) as string | null) : token);
+  const observationContext = { rootDir: worktree, configuration };
+  const credentials = () => (token === undefined ? (token = readToken(resolveReviewUser('', configuration) as string, observationContext)) : token);
+  const readReview = (pr: number, reviewer: string, since: string, token: string) =>
+    getLatestReviewForPr(pr, reviewer, since, token, observationContext);
+  const readDisposition = (pr: number, implementer: string, since: string, token: string) =>
+    getLatestDispositionEvidenceForPr(pr, implementer, since, token, observationContext);
   const poll = (request: ProviderPollRequest, quickTimeoutMs: number) => ({
     intervalMs: request.quick ? 1000 : intervalMs,
     timeoutMs: request.quick ? quickTimeoutMs : timeoutMs,
@@ -173,15 +178,20 @@ function providerPort(slug: string, branch: string, worktree: string, target: Re
       return { kind: 'pull-request', provider: 'forgejo', id, url: typeof pr.url === 'string' && pr.url.trim() ? pr.url : null, sourceBranch: branch, targetBranch: primaryBranch(worktree) };
     },
     async latestReview(reviewer, sinceIso) {
-      return providerReviewObservation(await getLatestReviewForPr(prNumber as number, reviewer, sinceIso, credentials() as string, { rootDir: worktree, configuration }));
+      return providerReviewObservation(await readReview(prNumber as number, reviewer, sinceIso, credentials() as string));
     },
-    readRequestedChanges: async (reviewer, since) => providerReviewChanges(await getLatestReviewForPr(prNumber as number, reviewer, since, credentials() as string, { rootDir: worktree, configuration })),
-    readResolution: async (implementer, since) => providerResolution(await getLatestDispositionEvidenceForPr(prNumber as number, implementer, since, credentials() as string, { rootDir: worktree, configuration })),
+    readRequestedChanges: async (reviewer, since) => providerReviewChanges(await readReview(prNumber as number, reviewer, since, credentials() as string)),
+    readResolution: async (implementer, since) => providerResolution(await readDisposition(prNumber as number, implementer, since, credentials() as string)),
     async pollReview(reviewer, sinceIso, request) {
-      const outcome = await pollForReview(prNumber as number, reviewer, sinceIso, credentials() as string, poll(request, 2000));
+      const outcome = await pollForReview(prNumber as number, reviewer, sinceIso, credentials(), {
+        ...poll(request, 2000), getLatestReviewForPrFn: readReview,
+      });
       return outcome && 'state' in outcome ? providerReviewObservation(outcome) : outcome;
     },
-    pollDisposition: async (implementer, sinceIso, request) => await pollForDisposition(prNumber as number, implementer, sinceIso, credentials() as string, poll(request, CONTINUE_SKIP_CHECK_TIMEOUT_MS)),
+    pollDisposition: (implementer, sinceIso, request) => pollForDisposition(prNumber as number, implementer, sinceIso, credentials(), {
+      ...poll(request, CONTINUE_SKIP_CHECK_TIMEOUT_MS),
+      getLatestDispositionForPrFn: async (...args) => (await readDisposition(...args))?.disposition ?? null,
+    }),
     publishRevision() {
       if (!credentials()) { return null; }
       // Refresh a stale lease once; a concurrent remote update must remain protected.

@@ -1107,7 +1107,7 @@ if retries are exhausted, the output gives the recovery command.
 | `FORGEJO_AUTHORIZED_APPROVER` | string | unset | Forgejo login | Only this login's approval counts. |
 | `FORGEJO_GATEKEEPER_USER` | string | built-in gatekeeper user | Forgejo login | Account used by the gatekeeper. |
 | `FORGEJO_HOME` | path | state-home default | directory | Forgejo credential and token home. |
-| `FORGEJO_REPO` | string | derived from git remote or config | `owner/repo` | Review repository. |
+| `FORGEJO_REPO` | string | derived from git remote or config | `owner/repo` | Repository used for direct review and resolution reads and for polling. |
 | `FORGEJO_TOKEN` | secret | unset | any | API token for the current Forgejo user. |
 | `FORGEJO_TOKEN_FILE` | path | per-user token file | file path | Token file for the current Forgejo user. |
 | `FORGEJO_URL` | URL | config `baseUrl`, else `http://localhost:3300` | URL | Forgejo base URL. |

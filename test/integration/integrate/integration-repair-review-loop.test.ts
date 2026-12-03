@@ -21,10 +21,8 @@ import '../../../src/composition/cli-brief-writes.js';
 import '../../../src/application/rebase-workflow.js';
 import '../../../src/adapters/rebase/rebase-workflow-adapter.js';
 import '../../../src/composition/production-capabilities.js';
-import test, { type TestContext } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -66,6 +64,7 @@ import { recordApprovalSuperseded } from '../../../src/domain/approval-coverage.
 import { missionApprovalCoverage, recordBranchMove } from '../../../src/application/approval-coverage.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
 import { recordTestsRepair } from '../../helpers/completed-repair-review.js';
+import { reuseFixtureGitPaths } from '../../fixtures/git-repository.js';
 
 async function integrate(slug: string, worktree: string, args: string[] = []): Promise<number> {
   return await run(['integrate', slug, ...args], {
@@ -80,27 +79,6 @@ function changeReviewedFeature(worktree: string) {
   return changeRevision(seedGit(worktree, [
     ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
   ]));
-}
-
-function reuseFixtureGitPaths(t: TestContext, worktree: string): void {
-  const spawn = childProcess.spawnSync;
-  const paths = new Map<string, ReturnType<typeof spawn>>();
-  const mock = t.mock.method(childProcess, 'spawnSync', (...call: Parameters<typeof spawn>) => {
-    const [command, args, options] = call;
-    if (command !== 'git' || !Array.isArray(args) || options?.encoding !== 'utf8'
-      || args[0] !== '-C' || args[1] !== worktree || args[2] !== 'rev-parse') { return spawn(...call); }
-    // These paths stay fixed for this checkout, while HEAD and proof contents change.
-    const query = args.slice(3).join('\0');
-    if (query !== '--absolute-git-dir' && query !== '--git-dir'
-      && query !== '--git-path\0integration-verification-proof.json') { return spawn(...call); }
-    const cached = paths.get(query);
-    if (cached) { return cached; }
-    const result = spawn(...call);
-    if (result.status === 0) { paths.set(query, result); }
-    return result;
-  });
-  syncBuiltinESMExports();
-  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
 }
 
 /** Run the real gates for the original receipt consumed by the landing and rebase cases. */

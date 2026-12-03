@@ -15,9 +15,12 @@ const environment: NodeJS.ProcessEnv = { ...process.env };
 
 import test, { describe, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import { detectLimitHit, formatBlockUntil, ceilToNextHour } from '../../../../src/application/services/agent-limit.js';
@@ -623,7 +626,7 @@ describe('Codex rollout quota identity', () => {
     { type: 'event_msg', payload: { type: 'token_count', info: retainedTokenCount.payload.info, rate_limits: { primary: null, secondary: null } } }, usageLimitComplete,
   ];
 
-  function fakeAppServer(rateLimits: unknown, mode: 'success' | 'init-error' | 'response-error' | 'malformed' | 'non-object' | 'hang-init' | 'hang-response' = 'success') {
+  function fakeAppServer(rateLimits: unknown, mode: 'success' | 'init-error' | 'response-error' | 'malformed' | 'non-object' = 'success') {
     const bin = registeredMkdtemp('task-2868-app-server-');
     const logPath = path.join(bin, 'probe.jsonl');
     const executable = path.join(bin, 'codex');
@@ -642,11 +645,9 @@ input.on('line', line => {
   const request = JSON.parse(line);
   log({ event: 'request', method: request.method });
   if (request.method === 'initialize') {
-    if (mode === 'hang-init') return;
     const response = mode === 'init-error' ? { id: request.id, error: { code: -1 } } : { id: request.id, result: {} };
     process.stdout.write(JSON.stringify(response) + '\\n');
   } else if (request.method === 'account/rateLimits/read') {
-    if (mode === 'hang-response') return;
     if (mode === 'malformed') { process.stdout.write('not-json\\n'); return; }
     if (mode === 'non-object') { process.stdout.write('null\\n'); return; }
     const response = mode === 'response-error'
@@ -810,15 +811,53 @@ exec "$@"
     }
   });
 
-  test('initialization and response timeouts preserve fallback and reap the probe (TASK-2868)', async () => {
-    codexModule.__setRateLimitProbeTimeoutForTest(100);
-    for (const mode of ['hang-init', 'hang-response'] as const) {
-      const server = fakeAppServer(null, mode);
-      try {
-        const result = await launchWritingRollout(noRolloutWindows, { PATH: `${server.bin}${path.delimiter}${process.env.PATH || ''}` });
-        assertFallback(result, mode);
-        assertStopped(server, mode);
-      } finally { fs.rmSync(server.bin, { recursive: true, force: true }); }
+  test('initialization and response timeouts preserve fallback and reap the probe (TASK-2868)', async (t) => {
+    const deadlineMs = 100;
+    codexModule.__setRateLimitProbeTimeoutForTest(deadlineMs);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const probeProcess: {
+      spawn: (...args: Parameters<typeof childProcess.spawn>) => childProcess.ChildProcess;
+    } = childProcess;
+    const spawn = t.mock.method(probeProcess, 'spawn', () => { throw new Error('probe child not configured'); });
+    syncBuiltinESMExports();
+    try {
+      for (const phase of ['initialization', 'response'] as const) {
+        const child = Object.assign(new childProcess.ChildProcess(), { stdin: new PassThrough(), stdout: new PassThrough() });
+        const kill = t.mock.method(child, 'kill', () => true);
+        const methods: string[] = [];
+        child.stdin.on('data', chunk => methods.push(JSON.parse(String(chunk)).method));
+        spawn.mock.mockImplementation(() => child);
+        const result = launchWritingRollout(noRolloutWindows);
+        try {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          assert.deepEqual(methods, ['initialize']);
+          if (phase === 'response') {
+            t.mock.timers.tick(deadlineMs - 1);
+            child.stdout.write('{"id":1,"result":{}}\n');
+            assert.deepEqual(methods, ['initialize', 'initialized', 'account/rateLimits/read']);
+          }
+
+          t.mock.timers.tick(deadlineMs - 1);
+          assert.equal(kill.mock.callCount(), 0, phase);
+          t.mock.timers.tick(1);
+          assert.deepEqual(kill.mock.calls.map(call => call.arguments), [['SIGTERM']], phase);
+          assert.equal(child.stdin.writableEnded, true, phase);
+          const completedBeforeClose = await Promise.race([
+            result.then(() => true),
+            new Promise<false>(resolve => setImmediate(() => resolve(false))),
+          ]);
+          assert.equal(completedBeforeClose, false, phase);
+        } finally {
+          child.emit('close', null, 'SIGTERM');
+          child.stdin.destroy();
+          child.stdout.destroy();
+          await result;
+        }
+        assertFallback(await result, phase);
+      }
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
     }
   });
 

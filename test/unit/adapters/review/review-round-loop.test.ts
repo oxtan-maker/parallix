@@ -16,6 +16,14 @@ import { persistReviewingRound } from '../../../../src/adapters/review/review-ro
 import { reviewFindingId } from '../../../../src/domain/review.js';
 import { persistReviewerRunAttribution, reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
 import { reviewPublicationBody } from '../../../../src/adapters/review/review-publication.js';
+import childProcess from 'node:child_process';
+import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
+import { DEFAULT_CONFIGURATION } from '../../../../src/application/ports/configuration.js';
+import * as reviewAdapter from '../../../../src/adapters/review/review-adapter.js';
+import { importFresh, moduleMockOptions } from '../../../lib/module-mock.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 
 /**
  * The request-changes review contract over an injected MissionTransitionStore.
@@ -58,6 +66,47 @@ const CAPABILITIES = new Set(['mission:intake', 'mission:transition', 'checkpoin
 const reviewer = agentFamily('codex');
 const implementer = agentFamily('custom');
 const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+
+it('keeps review and disposition polling on the configured Forgejo PR (PX-0088.01)', async t => {
+  t.mock.module(new URL('../../../../src/adapters/review/review-adapter.js', import.meta.url), moduleMockOptions({
+    ...reviewAdapter, getPrStatus: () => ({ exists: true, number: 305, state: 'open' }),
+  }));
+  t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: 'main\n', stderr: '' }));
+  const requests: string[] = [];
+  const observedAt = '2026-08-16T13:21:00Z';
+  const outcomes = [[{ user: { login: 'codex' }, state: 'APPROVED', submitted_at: observedAt, body: 'Verified', commit_id: 'reviewed-head' }],
+    [{ user: { login: 'custom' }, created_at: observedAt, body: 'Autonomous review disposition: CHANGES_MADE' }]];
+  t.mock.method(http, 'request', (url: URL, _options: http.RequestOptions, respond: (response: PassThrough) => void) => ({
+    on() {},
+    end() {
+      const response = Object.assign(new PassThrough(), { statusCode: 200 });
+      requests.push(url.href);
+      const payload = requests.length === 3 || requests.length === 5 ? [] : outcomes[Number(url.pathname.endsWith('/comments'))];
+      respond(response);
+      response.end(JSON.stringify(payload));
+    },
+  }));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const { createReviewLoopPorts } = await importFresh<typeof import('../../../../src/adapters/review/review-loop.js')>(
+    '../../../../src/adapters/review/review-loop.js', import.meta.url);
+  const executionContext = missionExecutionContext({ missionId: MISSION, missionWorktree: process.cwd() });
+  const configuration = { ...DEFAULT_CONFIGURATION, forgejo: { ...DEFAULT_CONFIGURATION.forgejo,
+    url: 'http://configured.invalid:4317', repo: 'fixture/review', token: 'fixture-token' },
+    runtime: { ...DEFAULT_CONFIGURATION.runtime, reviewPollIntervalMs: 1, reviewPollTimeoutMs: 1000 } };
+  const provider = createReviewLoopPorts(MISSION, { executionContext }, { configuration, log: () => {} }).provider!;
+  assert.equal(provider.openPullRequest()?.id, '305');
+  const since = '2026-08-16T13:20:00Z';
+  const directReview = await provider.latestReview('codex', since);
+  const directResolution = await provider.readResolution('custom', since);
+  const polledReview = await provider.pollReview('codex', since, { label: 'review' });
+  const polledDisposition = await provider.pollDisposition('custom', since, { label: 'disposition' });
+  const reviews = 'http://configured.invalid:4317/api/v1/repos/fixture/review/pulls/305/reviews';
+  const comments = 'http://configured.invalid:4317/api/v1/repos/fixture/review/issues/305/comments';
+  assert.deepEqual(requests, [reviews, comments, reviews, reviews, comments, comments]);
+  assert.deepEqual(polledReview, directReview);
+  assert.equal(polledDisposition, directResolution?.disposition);
+});
 
 beforeEach(() => configureMissionWriteAuthorization({
   operationId: 'review-operation', generation: 4, assert: async () => {},
