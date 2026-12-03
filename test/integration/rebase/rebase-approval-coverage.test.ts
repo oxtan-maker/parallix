@@ -16,7 +16,7 @@ import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import type { GitRunner } from '../../../src/application/ports/rebase-workflow.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
-import { ensureRebaseCompletionRecorder } from '../../../src/adapters/git/rebase-completion-recorder.js';
+import { ensureRebaseCompletionRecorder, movementPin, readRebaseCompletions, recordCompletedFastForward } from '../../../src/adapters/git/rebase-completion-recorder.js';
 import { writeJson } from '../../../src/adapters/storage/storage.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
@@ -189,6 +189,12 @@ test('completed rebase lineage rejects substantive gaps, a different checkout an
   ensureRebaseCompletionRecorder(root, { writeJson });
   const first = rebaseOntoNewUpstream('first-upstream');
   assert.equal(covers(approved, first), true);
+  // The installed hook pins its record to the branch update it followed, in a primary checkout too.
+  const hooked = readRebaseCompletions(root).at(-1)!;
+  const rows = fs.readFileSync(path.join(root, '.git', 'logs', 'refs', 'heads', branch), 'utf8').split('\n');
+  const row = rows.findLastIndex(line => line.startsWith(`${hooked.from} ${hooked.to} `));
+  assert.ok(row >= 0, 'the branch reflog holds the rebase update');
+  assert.equal(hooked.movement, movementPin(rows[row], row + 1));
   fs.writeFileSync(path.join(root, 'importer.txt'), 'substantive edit outside rebase\n');
   const edited = seedGit(root, [['commit', '-qam', 'substantive gap'], ['rev-parse', 'HEAD']]);
   assert.equal(covers(approved, edited), false, 'edit after the first rebase');
@@ -387,4 +393,45 @@ test('isolated active conflict repair verifies its tree while integration stays 
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(path.join(tmp, 'active-repair.db'), { force: true });
   }
+});
+
+test('a linked mission worktree records and reads its branch updates from the shared reflog (PX-0087)', t => {
+  const { root } = repository('linked-worktree');
+  const linked = path.join(tmp, 'linked-mission');
+  const linkedBranch = 'mission/linked';
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  git(root, 'checkout', '-q', 'main');
+  git(root, 'worktree', 'add', '-q', '-b', linkedBranch, linked, 'main');
+  ensureRebaseCompletionRecorder(linked, { writeJson });
+  const commit = (checkout: string, name: string) => {
+    fs.writeFileSync(path.join(checkout, name), `${name}\n`);
+    git(checkout, 'add', name);
+    git(checkout, 'commit', '-qm', name);
+    return git(checkout, 'rev-parse', 'HEAD');
+  };
+  const identity = createGitChangeIdentity(linked);
+  const covers = (from: string, to: string) => identity.completedRebaseCovers?.(from, to, linkedBranch);
+
+  // A managed fast-forward: the branch has no commits of its own, so Git performs no rewrite and no hook.
+  const behind = git(linked, 'rev-parse', 'HEAD');
+  const upstream = commit(root, 'upstream-one');
+  const action = 'px-rebase-linked';
+  const forwarded = spawnSync('git', ['-C', linked, 'rebase', '-q', 'main'], { encoding: 'utf8', env: { ...process.env, GIT_REFLOG_ACTION: action } });
+  assert.equal(forwarded.status, 0, forwarded.stderr);
+  assert.equal(git(linked, 'rev-parse', 'HEAD'), upstream);
+  assert.equal(readRebaseCompletions(linked).length, 0, 'Git ran no post-rewrite hook');
+  assert.equal(recordCompletedFastForward(linked, linkedBranch, action), true);
+  assert.equal(covers(behind, upstream), true, 'the fast-forward edge is read back from the linked worktree');
+
+  // A rewriting rebase, recorded by the hook installed in the linked worktree.
+  const own = commit(linked, 'mission-change');
+  const moved = commit(root, 'upstream-two');
+  git(linked, 'rebase', '-q', 'main');
+  const rewritten = git(linked, 'rev-parse', 'HEAD');
+  assert.notEqual(rewritten, own);
+  assert.ok(readRebaseCompletions(linked).at(-1)?.movement, 'the hook pinned its record from the linked worktree');
+  assert.equal(covers(own, rewritten), true, 'the hook record is read back from the linked worktree');
+  assert.equal(covers(behind, rewritten), false, 'the mission commit between the two rebases is a substantive gap');
+  assert.ok(moved);
+  git(root, 'worktree', 'remove', '--force', linked);
 });

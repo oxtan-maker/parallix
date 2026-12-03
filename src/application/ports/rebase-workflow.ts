@@ -179,6 +179,13 @@ export interface RebaseWorkflowPort {
    */
   gitContention?: GitContentionPort;
 
+  /**
+   * Persist the fast-forward the managed `git rebase` run under reflog `action`
+   * performed on the mission branch, which Git finishes without post-rewrite.
+   * Absent for callers that did not compose it.
+   */
+  recordFastForward?: (_root: string, _branch: string, _action: string) => void;
+
   // --- mission filesystem adapter ---------------------------------------
   /** Working directory the command was launched from. */
   cwd(): string;

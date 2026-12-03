@@ -1587,6 +1587,13 @@ export const MACHINE_WRITTEN_PATH_INVENTORY: readonly MachineWrittenPathInventor
     persistencePolicy: 'Worktree-local original Git hook path retained across recorder installation through the composed RepositoryMetadataWriter with mode 0o600.',
   },
   {
+    id: 'rebase-completion-log',
+    pathPattern: '<git-worktree-state>/parallix/rebase-completions.jsonl',
+    writer: 'src/adapters/git/rebase-completion-recorder.ts#appendCompletion',
+    classification: 'cache-scratch-data',
+    persistencePolicy: 'Append-only direct-write exception for worktree-local Git observations shared with the post-rewrite hook. Missing or invalid lineage cannot carry verification evidence.',
+  },
+  {
     id: 'coverage-manifest',
     pathPattern: '<tmp>/parallix-temp-root-manifests/{<pid>.json,test-run-<pid>/{owner,runner,<worker-pid>}.json}',
     writer: 'src/adapters/verification/temp-root-registry.ts',

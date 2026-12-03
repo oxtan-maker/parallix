@@ -24,7 +24,7 @@ import type {
 // bounce itself is the rebound kernel's (TASK-2377.05).
 import { classifyHookFailure } from './hook-failure-workflow.js';
 export { classifyHookFailure };
-import { autoResolveMissionConflicts, handleNonConflictRebaseFailure, rebaseBaseFreshness, startRebaseRound, type ContinueOutcome } from './rebase-continuation.js';
+import { autoResolveMissionConflicts, handleNonConflictRebaseFailure, settleFreshRebase, startRebaseRound, type ContinueOutcome } from './rebase-continuation.js';
 import { buildCurrentRebasePrompt } from './rebase-prompt.js';
 export { buildRebasePrompt } from './rebase-prompt.js';
 import { parseConflictFilesFromGitStatus } from './rebase-conflict-files.js';
@@ -105,7 +105,7 @@ async function finishRebase(ctx: RebaseContext, message: string): Promise<void> 
     ctx.port.exit(1);
     return;
   }
-  const freshness = rebaseBaseFreshness(ctx);
+  const freshness = settleFreshRebase(ctx);
   if (freshness.kind !== 'current') {
     if (freshness.kind === 'advanced') {
       fmt.log.warn(`Local ${fmt.branch(ctx.baseBranch)} advanced during the rebase (${freshness.from.slice(0, 12)} -> ${freshness.to.slice(0, 12)}). Rebasing again in the same review round.`);

@@ -17,6 +17,7 @@ import { changeRevision } from '../../../src/domain/review.js';
 import { approvedReview } from '../../fixtures/mission-builders.js';
 import { syntheticPolicyArtifactV2, v2State } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../../../src/application/ports/verification-observation.js';
+import { movementPin } from '../../../src/adapters/git/rebase-completion-recorder.js';
 
 const repository = repositoryId('task-2438-repository');
 const foreignRepository = repositoryId('task-2438-foreign');
@@ -98,9 +99,19 @@ test('board refresh reuses immutable review Git reads and checks lineage in the 
   const before = 'd'.repeat(40);
   const resolved = 'e'.repeat(40);
   const completions = path.join(lineageDirectory, 'rebase-completions.jsonl');
-  const recordCompletion = (from: string, to: string) => {
-    fs.appendFileSync(completions, JSON.stringify({ from, to, branch, mappings: [[from, to]] }) + '\n');
+  const branchReflog = path.join(checkout, '.git', 'logs', 'refs', 'heads', branch);
+  fs.mkdirSync(path.dirname(branchReflog), { recursive: true });
+  let movements = 0;
+  const recordMovement = (from: string, to: string, subject: string) => {
+    const row = `${from} ${to} Fixture <fixture@example.invalid> 1700000000 +0000\t${subject}`;
+    fs.appendFileSync(branchReflog, `${row}\n`);
+    return movementPin(row, ++movements);
   };
+  const recordCompletion = (from: string, to: string) => {
+    const movement = recordMovement(from, to, 'rebase (finish)');
+    fs.appendFileSync(completions, JSON.stringify({ from, to, branch, mappings: [[from, to]], movement }) + '\n');
+  };
+  recordMovement(judged, before, 'commit: Backlog bookkeeping');
   recordCompletion(before, landed);
   let head = landed;
   const review = approvedReview(id);
@@ -120,6 +131,7 @@ test('board refresh reuses immutable review Git reads and checks lineage in the 
     }
     if (command === 'symbolic-ref') { return { status: 0, stderr: '', stdout: branch }; }
     if (command === 'rev-parse' && args[3] === '--absolute-git-dir') { return { status: 0, stderr: '', stdout: path.join(checkout, '.git') }; }
+    if (command === 'rev-parse' && args[3] === '--git-path') { return { status: 0, stderr: '', stdout: path.relative(checkout, branchReflog) }; }
     if (command === 'merge-base' && args[3] === '--is-ancestor') { return { status: 1, stderr: '', stdout: '' }; }
     if (command === 'merge-base') { return { status: 0, stderr: '', stdout: base }; }
     if (command === 'diff' && args[3] === '--name-only') {

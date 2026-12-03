@@ -107,14 +107,17 @@ export function startRebaseRound(ctx: RebaseContext, resumeInPlace: boolean,
   }
   const base = ctx.gitFn(['-C', ctx.executionRoot, 'rev-parse', '--verify', ctx.baseBranch]);
   ctx.rebaseTargetRevision = base.status === 0 ? base.stdout.trim() || undefined : undefined;
+  // A unique reflog action lets the branch reflog prove what this invocation moved.
+  ctx.rebaseReflogAction = `px-rebase-${globalThis.crypto.randomUUID()}`;
+  const env = { GIT_REFLOG_ACTION: ctx.rebaseReflogAction };
   fmt.log.info(`Rebasing ${fmt.branch(ctx.branch)} onto local ${fmt.branch(ctx.baseBranch)}...`);
   const target = ctx.rebaseTargetRevision;
   const boundary = target ? exactTreeReplayBoundary(ctx, target) : null;
   if (boundary && target) {
     return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no',
-      'rebase', '--onto', target, boundary]);
+      'rebase', '--onto', target, boundary], { env });
   }
-  return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', ctx.baseBranch]);
+  return runRebaseGit(ctx, ['-C', ctx.executionRoot, '-c', 'core.editor=true', '-c', 'merge.autoedit=no', 'rebase', ctx.baseBranch], { env });
 }
 
 export function rebaseBaseFreshness(ctx: RebaseContext):
@@ -129,6 +132,22 @@ export function rebaseBaseFreshness(ctx: RebaseContext):
   if (!to || to === from) { return { kind: 'invalid' }; }
   const advanced = ctx.gitFn(['-C', ctx.executionRoot, 'merge-base', '--is-ancestor', from, to]);
   return advanced.status === 0 ? { kind: 'advanced', from, to } : { kind: 'invalid' };
+}
+
+/**
+ * Freshness of a completed rebase, after persisting its fast-forward edge. Git
+ * skips post-rewrite when the mission branch only fast-forwards, so the edge is
+ * recorded here, but only when the branch reflog proves this invocation's own
+ * fresh rebase moved the branch. Any other movement, such as a commit or
+ * fast-forward by another process or a resumed rebase, has no edge here; a
+ * rewrite keeps its hook record.
+ */
+export function settleFreshRebase(ctx: RebaseContext): ReturnType<typeof rebaseBaseFreshness> {
+  const freshness = rebaseBaseFreshness(ctx);
+  const action = ctx.rebaseReflogAction;
+  ctx.rebaseReflogAction = undefined;
+  if (freshness.kind !== 'invalid' && action) { ctx.port.recordFastForward?.(ctx.executionRoot, ctx.branch, action); }
+  return freshness;
 }
 
 /**

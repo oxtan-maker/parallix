@@ -12,6 +12,7 @@ const _require = createRequire(import.meta.url);
 const ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 const RUNTIME_LIB = path.join(ROOT, 'src');
 const DIRECT_JSON_EXCEPTIONS = new Map([
+  ['src/adapters/git/rebase-completion-recorder.ts:log', 'rebase-completion-log'],
   ['src/adapters/review/review-statistics-evidence.ts:temporary', 'review-patch-proof-cache'],
   ['src/adapters/verification/temp-root-registry.ts:manifestPath', 'coverage-manifest'],
   ['src/adapters/verification/temp-root-registry.ts:temporary', 'coverage-manifest'],

@@ -264,6 +264,7 @@ describe('rebase agent completion', () => {
       let rebased = false;
       let pushes = 0;
       let branchMoves = 0;
+      let fastForwards = 0;
       let resumes = 0;
       const h = sharedConflictHarness({
         git: (args) => {
@@ -275,10 +276,12 @@ describe('rebase agent completion', () => {
         isForgejoReviewEnabled: () => true,
         createPr: () => { pushes += 1; return { ok: true as const }; },
         recordBranchMove: async () => { branchMoves += 1; return null; },
+        recordFastForward: () => { fastForwards += 1; },
         resumeReviewAfterRepair: async () => { resumes += 1; },
       });
       await run(h, ['task-2503', '--push']);
       assert.equal(rebased, true);
+      assert.equal(fastForwards, 0, 'an unfinished rebase records no completed movement (PX-0087)');
       assert.deepEqual(h.exitCodes, [1]);
       assert.equal(pushes, 0);
       assert.equal(branchMoves, 0);

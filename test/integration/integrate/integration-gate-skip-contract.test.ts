@@ -33,7 +33,8 @@ import type { OperationalHistoryService } from '../../../src/application/service
 import { openRepairFixture } from '../../lib/integration-repair-fixture.js';
 import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
 import { bookkeepingCommitMessage } from '../../../src/domain/approval-coverage.js';
-import { verificationEquivalentRevision } from '../../../src/adapters/git/revision-equivalence.js';
+import { verificationEquivalentRevision, verificationInputSignature } from '../../../src/adapters/git/revision-equivalence.js';
+import { recordCompletedFastForward } from '../../../src/adapters/git/rebase-completion-recorder.js';
 import { createMissionRecovery } from '../../../src/application/integrate/recovery.js';
 import { checkIntegrationVerification } from '../../../src/application/integrate/policy-admission.js';
 import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../../src/application/ports/verification-policy.js';
@@ -41,13 +42,17 @@ import { publishIntegrationApproval } from '../../../src/application/integrate/a
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { changeRevision, type Review } from '../../../src/domain/review.js';
-import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { seedGit } from '../../fixtures/git-repository.js';
 import { VerificationReadSnapshot } from '../../../src/adapters/verification/verification-read-snapshot.js';
+import { runRebaseWorkflow } from '../../../src/application/rebase-workflow.js';
+import { createRebaseWorkflowPort } from '../../../src/adapters/rebase/rebase-workflow-adapter.js';
+import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 
 const EVENT = INTEGRATION_VALIDATION_EVENT_TYPE;
 const SLUG = 'task-2625';
+const MISSION_BRANCH = `mission/${SLUG}`;
 
 // ── buildIntegrationValidationMarker ─────────────────────────────────────────
 
@@ -161,10 +166,15 @@ const TASK_FILE = 'backlog/tasks/task-9001 - Example-task.md';
  */
 function gitFixture(root: string) {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull };
-  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
+  const runGit = (args: string[], overrides?: NodeJS.ProcessEnv) => execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, ...overrides },
   }).trim();
+  const git = (...args: string[]) => runGit(args);
+  const taggedRebase = (action: string) => runGit(['rebase', '-q', 'main'], { GIT_REFLOG_ACTION: action });
   const batch = (commands: readonly (readonly string[])[]) => seedGit(root, commands, env);
+  const importHistory = (input: string) => execFileSync('git', ['-C', root, 'fast-import', '--quiet'], {
+    encoding: 'utf8', env, input,
+  }).trim();
   const write = (files: Record<string, string>) => {
     for (const [file, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -176,10 +186,11 @@ function gitFixture(root: string) {
     return batch([['add', '-A'], ['commit', '-q', '--no-verify', '-m', message], ['rev-parse', 'HEAD']]);
   };
   const close = () => fs.rmSync(root, { recursive: true, force: true });
-  return { root, git, commit, write, batch, close };
+  return { root, git, commit, write, batch, importHistory, taggedRebase, close };
 }
 
 let baseRepo: ReturnType<typeof gitFixture>;
+let initialRevision: string;
 test.before(() => {
   baseRepo = gitFixture(mkdtemp('px-validation-base-'));
   baseRepo.git('init', '-q', '-b', 'main');
@@ -187,9 +198,9 @@ test.before(() => {
   baseRepo.git('config', 'user.email', 'fixture@example.invalid');
   baseRepo.git('config', 'commit.gpgsign', 'false');
   baseRepo.git('config', 'maintenance.auto', 'false');
-  baseRepo.commit({ 'src/a.ts': 'export const a = 1;\n', [TASK_FILE]: 'status: active\n',
+  initialRevision = baseRepo.commit({ 'src/a.ts': 'export const a = 1;\n', [TASK_FILE]: 'status: active\n',
     'package.json': '{\n  "version": "1.0.0"\n}\n' }, 'base');
-  baseRepo.git('checkout', '-q', '-b', 'mission');
+  baseRepo.git('checkout', '-q', '-b', MISSION_BRANCH);
 });
 test.after(() => baseRepo?.close());
 
@@ -225,7 +236,7 @@ test('a complete green policy tests receipt survives agent and human approval an
     const readRun = () => runState.receipt;
     const ports = stubIntegrateWorkflowPorts({
       process: { cwd: () => repo.root, claimIntegration: async () => async () => {} },
-      git: { getCurrentBranch: () => 'mission' },
+      git: { getCurrentBranch: () => MISSION_BRANCH },
       gates: {
         resolveIntegrationVerificationWorktree: () => repo.root,
         captureFinalIntegrationTree: () => candidate,
@@ -259,7 +270,7 @@ test('a complete green policy tests receipt survives agent and human approval an
       runIntegrationRebase: async () => {},
       runRequiredLocalGates: request => createIntegrationGateStep(ports).runRequiredLocalGates(request),
     }).runTestsAction({ slug: SLUG, missionServicesFn: async () => services,
-      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' } });
+      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: MISSION_BRANCH, baseWorktree: repo.root, baseBranch: 'main' } });
     if (outcome.kind !== 'completed' || outcome.verdict !== 'passed') { assert.fail(JSON.stringify(outcome)); }
     const originalRunId = runState.receipt?.gateRunId;
     assert.ok(originalRunId);
@@ -346,17 +357,33 @@ const REBOUND_GATES = [
 // ── TASK-2872.02: integrate reads the recorded receipt over real git movement ──
 
 /** Admission ports over a real checkout and its production receipt reader. */
-function landingPorts(repo: ReturnType<typeof openGitRepo>, snapshot?: VerificationReadSnapshot) {
+function landingPorts(repo: ReturnType<typeof openGitRepo>, { snapshot, observeReceipt }: {
+  snapshot?: VerificationReadSnapshot;
+  observeReceipt?: (_receipt: ReturnType<typeof readIntegrationGateRun>) => void;
+} = {}) {
   return stubIntegrateWorkflowPorts({
     process: { cwd: () => repo.root, claimIntegration: async () => async () => {} },
     gates: {
       resolveIntegrationVerificationWorktree: () => repo.root,
       captureFinalIntegrationTree: root => captureFinalIntegrationTree(root, { gitRunner: snapshot?.git }),
       loadPhaseGates: () => REBOUND_GATES, loadRequirePreIntegration: () => true,
-      readGateRun: checkout => readIntegrationGateRun(checkout, undefined, snapshot),
+      readGateRun: checkout => {
+        const receipt = readIntegrationGateRun(checkout, undefined, snapshot);
+        observeReceipt?.(receipt);
+        return receipt;
+      },
     },
     landing: { createAbort: message => Object.assign(new Error(message), { name: 'IntegrationAbort' }) },
   });
+}
+
+/** Inspect the same freshly read receipt that landing used to admit the candidate. */
+function requirePassingReceipt(repo: ReturnType<typeof openGitRepo>): IntegrationGateRunRecord {
+  const observed: { receipt: IntegrationGateRunRecord | null } = { receipt: null };
+  const ports = landingPorts(repo, { observeReceipt: receipt => { observed.receipt = receipt; } });
+  assert.match(requireCurrentIntegrationTests(ports, SLUG, repo.root), /2 integration test\(s\) passed/);
+  assert.ok(observed.receipt);
+  return observed.receipt;
 }
 
 /** Record a complete green receipt for the checkout's current head, as the tests action would. */
@@ -378,9 +405,9 @@ test('the restarted tests action reuses the original receipt after a same-tree r
     const testedTree = repo.batch([['rev-parse', tested + '^{tree}'],
       ['checkout', '-q', 'main'], ['commit', '-q', '--allow-empty', '-m', 'advance base'],
       // Exercise Git tree equivalence independently of the completed-rebase recorder.
-      ['-c', 'core.hooksPath=/dev/null', 'rebase', '-q', 'main', 'mission']]);
+      ['-c', 'core.hooksPath=/dev/null', 'rebase', '-q', 'main', MISSION_BRANCH]]);
     const snapshot = new VerificationReadSnapshot();
-    const ports = landingPorts(repo, snapshot);
+    const ports = landingPorts(repo, { snapshot });
     const candidate = ports.gates.captureFinalIntegrationTree(repo.root);
     assert.ok(candidate.ok);
     assert.notEqual(candidate.commit, tested);
@@ -395,7 +422,7 @@ test('the restarted tests action reuses the original receipt after a same-tree r
       runRequiredLocalGates: async () => { launches++; return 'passed'; },
     }).runTestsAction({ slug: SLUG, preparedRevision: candidate.commit,
       missionServicesFn: async () => integrationServices(),
-      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' } });
+      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: MISSION_BRANCH, baseWorktree: repo.root, baseBranch: 'main' } });
     assert.equal(launches, 0, 'an equivalent passing receipt should prevent a gate launch');
     assert.deepEqual(outcome, { kind: 'completed', verdict: 'passed', recorded: true,
       evidence: { gateRunId: original.gateRunId, revision: tested, outcomes: original.outcomes } });
@@ -414,10 +441,236 @@ test('a completed rebase recorded by the gate-run writer carries the recorded te
     await recordGreenTests(repo);
     repo.write({ 'src/c.ts': 'export const c = 1;\n' });
     const rebased = repo.batch([['checkout', '-q', 'main'], ['add', 'src/c.ts'],
-      ['commit', '-q', '--no-verify', '-m', 'upstream before landing'], ['rebase', '-q', 'main', 'mission'], ['rev-parse', 'HEAD']]);
+      ['commit', '-q', '--no-verify', '-m', 'upstream before landing'], ['rebase', '-q', 'main', MISSION_BRANCH], ['rev-parse', 'HEAD']]);
     assert.notEqual(rebased, tested, 'the rebase moved the candidate');
     assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
   } finally { setLogger(previous); repo.close(); }
+});
+
+/** Run the production managed rebase over the fixture checkout, which holds the mission branch. */
+async function managedRebase(repo: ReturnType<typeof openGitRepo>): Promise<number> {
+  let code = -1;
+  await runRebaseWorkflow([SLUG], createRebaseWorkflowPort({
+    cwd: repo.root,
+    executionContext: missionExecutionContext({ missionId: SLUG, missionWorktree: repo.root, baseWorktree: repo.root }),
+    inferSlugFn: () => SLUG, findMissionDirFn: () => null,
+    resolveTaskFileFn: () => ({ matches: [], reason: 'missing' as const, ok: false as const }),
+    isForgejoReviewEnabledFn: () => false, exitFn: exitCode => { code = exitCode; },
+  }));
+  return code;
+}
+
+/** Seed receipt-lineage cases with the same Git movement and recorder as a managed rebase. */
+function recordFixtureFastForward(repo: ReturnType<typeof openGitRepo>): void {
+  const action = `px-rebase-${globalThis.crypto.randomUUID()}`;
+  repo.taggedRebase(action);
+  assert.equal(recordCompletedFastForward(repo.root, MISSION_BRANCH, action), true);
+}
+
+/** The tagged patch-version bookkeeping commit the integration pre-commit hook adds. */
+function versionHookCommit(repo: ReturnType<typeof openGitRepo>): string {
+  return repo.commit({ 'package.json': '{\n  "version": "1.0.1"\n}\n' },
+    bookkeepingCommitMessage('chore(px-0087): integrate pre-commit hook', 'pre-commit-hook'));
+}
+
+/** Seed real commits on a separate ref without checking it out or changing the mission reflog. */
+function seedHistory(repo: ReturnType<typeof openGitRepo>, branch: string, parent: string,
+  commits: readonly { file: string; content: string; message: string }[]): string {
+  const data = (value: string) => `data ${Buffer.byteLength(value)}\n${value}\n`;
+  const records = commits.map(({ file, content, message }, index) =>
+    `commit refs/heads/${branch}\n`
+    + (index === commits.length - 1 ? 'mark :1\n' : '')
+    + `committer Fixture <fixture@example.invalid> ${1700000000 + index} +0000\n`
+    + data(message)
+    + (index === 0 ? `from ${parent}\n` : '')
+    + `M 100644 inline "${file}"\n`
+    + data(content)
+    + '\n');
+  return repo.importHistory([...records, 'get-mark :1\n'].join(''));
+}
+
+function advanceBaseBeyondMission(repo: ReturnType<typeof openGitRepo>, file = 'src/c.ts', parent = 'refs/heads/main^0'): string {
+  return seedHistory(repo, 'main', parent, [{ file, content: 'export const c = 1;\n', message: 'upstream before landing' }]);
+}
+
+test('a managed fast-forward keeps the recorded tests current through the tagged version hook (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    const tested = initialRevision;
+    await recordGreenTests(repo);
+    const original = readIntegrationGateResult(repo.root);
+    const upstream = advanceBaseBeyondMission(repo);
+    assert.equal(await managedRebase(repo), 0);
+    versionHookCommit(repo);
+    assert.deepEqual(repo.git('rev-list', '--first-parent', `${tested}..HEAD`).split('\n').length, 2,
+      'upstream then the version commit: the rebase only fast-forwarded');
+    assert.equal(repo.git('rev-parse', 'HEAD~1'), upstream);
+    const carried = requirePassingReceipt(repo);
+    assert.ok(original?.gateRunId);
+    assert.equal(carried?.gateRunId, original.gateRunId, 'the original gate run carries through');
+    assert.equal(carried?.revision, tested);
+    assert.deepEqual(carried?.carried, [{ from: tested, to: upstream }]);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('the original receipt survives a later recorded rebase after the fast-forward, and an implementation edit still refuses (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    await recordGreenTests(repo);
+    advanceBaseBeyondMission(repo);
+    recordFixtureFastForward(repo);
+    versionHookCommit(repo);
+    advanceBaseBeyondMission(repo, 'src/d.ts');
+    repo.git('rebase', '-q', 'main');
+    assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
+    repo.commit({ 'src/a.ts': 'export const a = 9;\n' }, 'new implementation');
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('a standalone fast-forward followed by a no-op managed rebase leaves no edge, so tests are required (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    await recordGreenTests(repo);
+    advanceBaseBeyondMission(repo);
+    repo.git('merge', '-q', '--ff-only', 'main');
+    assert.equal(await managedRebase(repo), 0);
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+/** The `@{n}` reflog selector for a branch update, counted from the newest row; null when it is absent. */
+function reflogRow(repo: ReturnType<typeof openGitRepo>, branch: string, from: string, to: string): number | null {
+  const rows = fs.readFileSync(path.join(repo.root, '.git', 'logs', 'refs', 'heads', branch), 'utf8').split('\n');
+  const index = rows.findIndex(line => line.startsWith(`${from} ${to} `));
+  return index < 0 ? null : rows.length - 2 - index;
+}
+
+test('a recorded fast-forward keeps its own branch update when an older identical one is removed (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    const tested = initialRevision;
+    await recordGreenTests(repo);
+    const first = advanceBaseBeyondMission(repo);
+    recordFixtureFastForward(repo);
+    advanceBaseBeyondMission(repo, 'src/d.ts');
+    recordFixtureFastForward(repo);
+
+    // Git drops the older branch update; every later row shifts up one place, so neither completion
+    // points at its own movement any more.
+    const oldest = reflogRow(repo, MISSION_BRANCH, tested, first);
+    assert.ok(oldest !== null, 'the first movement left its branch update behind');
+    repo.git('reflog', 'delete', '--rewrite', `${MISSION_BRANCH}@{${oldest}}`);
+    assert.equal(reflogRow(repo, MISSION_BRANCH, tested, first), null, 'that update is gone from the log');
+
+    // Standalone Git repeats the same movement; nothing in the record file proves it happened.
+    repo.batch([['update-ref', 'refs/heads/main', first], ['reset', '-q', '--hard', tested], ['merge', '-q', '--ff-only', 'main']]);
+    assert.equal(repo.git('rev-parse', 'HEAD'), first, 'the branch stands again at the tip it reached before');
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/,
+      'a completion pinned to a removed update carries no evidence into an unrecorded movement');
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('an earlier recorded movement carries no receipt into a later unrecorded repeat of it (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    const start = initialRevision;
+    const upstream = advanceBaseBeyondMission(repo);
+    assert.equal(await managedRebase(repo), 0, 'the movement is recorded once');
+    repo.git('reset', '-q', '--hard', start);
+    await recordGreenTests(repo);
+    // Plain Git repeats the movement with every reflog row intact; this occurrence has no completion.
+    repo.git('merge', '-q', '--ff-only', 'main');
+    assert.equal(repo.git('rev-parse', 'HEAD'), upstream);
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('a version commit reached again without the recorded movement carries no receipt (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    await recordGreenTests(repo);
+    advanceBaseBeyondMission(repo);
+    recordFixtureFastForward(repo);
+    const released = versionHookCommit(repo);
+    // Back to the tested revision, then plain Git straight to the version commit.
+    const reached = repo.batch([['reset', '-q', '--hard', initialRevision],
+      ['merge', '-q', '--ff-only', released], ['rev-parse', 'HEAD']]);
+    assert.equal(reached, released);
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+    advanceBaseBeyondMission(repo, 'src/d.ts', released);
+    assert.equal(await managedRebase(repo), 0);
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('the latest recorded arrival needs its own covered source even when the candidate repeats (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    const tested = initialRevision;
+    await recordGreenTests(repo);
+    const intermediate = advanceBaseBeyondMission(repo);
+    const candidate = advanceBaseBeyondMission(repo, 'src/d.ts');
+    recordFixtureFastForward(repo);
+    assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
+
+    repo.batch([['reset', '-q', '--hard', tested], ['merge', '-q', '--ff-only', intermediate]]);
+    assert.equal(await managedRebase(repo), 0);
+    assert.equal(repo.git('rev-parse', 'HEAD'), candidate);
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('a tagged release bridge survives more than 64 commits before the next managed rebase (PX-0087)', async () => {
+  const previous = setLogger({ log: () => {}, error: () => {} });
+  const repo = openGitRepo();
+  try {
+    const tested = initialRevision;
+    await recordGreenTests(repo);
+    const original = readIntegrationGateResult(repo.root);
+    const upstream = advanceBaseBeyondMission(repo);
+    recordFixtureFastForward(repo);
+    versionHookCommit(repo);
+
+    // Build the Backlog history off-branch and publish it as one neutral movement.
+    // The following rebase source is beyond the old 64-commit release bridge search.
+    const source = seedHistory(repo, 'bookkeeping', 'HEAD', Array.from({ length: 64 }, (_, index) => ({
+      file: TASK_FILE, content: `status: active\nnotes: ${index}\n`, message: 'Backlog bookkeeping',
+    })));
+    repo.git('merge', '-q', '--ff-only', source);
+    assert.equal(repo.git('rev-list', '--count', `${upstream}..${source}`), '65');
+    advanceBaseBeyondMission(repo, 'src/d.ts', source);
+    assert.equal(await managedRebase(repo), 0);
+
+    const carried = requirePassingReceipt(repo);
+    assert.ok(original?.gateRunId);
+    assert.equal(carried?.gateRunId, original.gateRunId);
+    assert.equal(carried?.revision, tested);
+  } finally { setLogger(previous); repo.close(); }
+});
+
+test('revisions that differ only by bookkeeping share an input signature, so a differing one proves non-equivalence (PX-0087)', () => {
+  const repo = openGitRepo();
+  try {
+    const base = repo.git('rev-parse', 'HEAD');
+    const backlog = repo.commit({ [TASK_FILE]: 'status: review\n' }, 'backlog bookkeeping');
+    const version = versionHookCommit(repo);
+    const source = repo.commit({ 'src/a.ts': 'export const a = 7;\n' }, 'new implementation');
+    const signature = (revision: string) => verificationInputSignature(repo.root, revision)?.content;
+    assert.ok(signature(base));
+    assert.equal(signature(backlog), signature(base));
+    assert.equal(signature(version), signature(base));
+    assert.notEqual(signature(source), signature(base));
+    assert.equal(verificationEquivalentRevision(repo.root, base, version), true, 'the equivalent revisions the prefilter keeps are still decided by the owner');
+    assert.equal(verificationEquivalentRevision(repo.root, base, source), false);
+  } finally { repo.close(); }
 });
 
 test('a later edit after the recorded tests refuses naming tests; bookkeeping-only movement keeps them current (TASK-2646, TASK-2872.02)', async () => {

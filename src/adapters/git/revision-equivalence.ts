@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { BOOKKEEPING_TRAILER } from '../../domain/approval-coverage.js';
 import { isVerificationBookkeeping } from '../../domain/integration-validation-policy.js';
-import { git, type GitReader } from './git.js';
+import { git, type GitOptions, type GitReader } from './git.js';
 
 interface JsonManifest { version: unknown; packages?: Record<string, { version: unknown }>; [key: string]: unknown }
 const manifest = (raw: string): JsonManifest => JSON.parse(raw) as JsonManifest;
@@ -26,9 +27,9 @@ export function releaseVersionOnly(before: string, after: string, filePath: stri
   } catch { return false; }
 }
 
-function read(root: string, args: string[], gitRunner: RevisionReader): string | null {
+function read(root: string, args: string[], gitRunner: RevisionReader, options?: GitOptions): string | null {
   try {
-    const result = gitRunner(['-C', root, ...args]);
+    const result = gitRunner(['-C', root, ...args], options);
     return result.status === 0 ? result.stdout : null;
   } catch { return null; }
 }
@@ -77,4 +78,30 @@ export function verificationEquivalentRevision(
   if (ancestry === null) { return false; }
   const revisions = read(root, ['rev-list', '--reverse', `${from}..${to}`], gitRunner)?.trim().split('\n').filter(Boolean);
   return Boolean(revisions?.length) && revisions!.every(commit => verifiedVersionCommit(root, commit, gitRunner));
+}
+
+/** A whole-tree listing is about 70 bytes per file, far past the default capture limit in a large checkout. */
+const TREE_LISTING: GitOptions = { maxBuffer: 64 * 1024 * 1024 };
+
+export interface VerificationSignature {
+  /** Every tracked path but Backlog task records and the release manifests. */
+  readonly content: string;
+  /** Every tracked path but Backlog task records. */
+  readonly exact: string;
+}
+
+const digest = (entries: readonly string[]): string => createHash('sha256').update(entries.join('\0')).digest('hex');
+const listedPath = (entry: string): string => entry.slice(entry.indexOf('\t') + 1);
+
+/**
+ * Two digests of one tree listing, cheaper than a diff per pair. Equivalent revisions
+ * always share `content`, so differing ones prove non-equivalence; equal ones prove
+ * nothing and `verificationEquivalentRevision` decides. Revisions sharing `exact`
+ * differ only by Backlog task records, so they are equivalent whatever their ancestry.
+ */
+export function verificationInputSignature(root: string, revision: string, gitRunner: RevisionReader = git): VerificationSignature | null {
+  const listing = REVISION.test(revision) ? read(root, ['ls-tree', '-r', '-z', '--full-tree', revision], gitRunner, TREE_LISTING) : null;
+  if (listing === null) { return null; }
+  const tracked = listing.split('\0').filter(entry => entry !== '' && !isVerificationBookkeeping(listedPath(entry)));
+  return { content: digest(tracked.filter(entry => !RELEASE_MANIFESTS.has(listedPath(entry)))), exact: digest(tracked) };
 }

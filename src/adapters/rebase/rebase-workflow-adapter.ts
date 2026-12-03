@@ -32,6 +32,7 @@ import { buildRebasePrompt as buildRebasePromptPolicy } from '../../application/
 import type { GitRunner, RebaseWorkflowPort } from '../../application/ports/rebase-workflow.js';
 import { transitionRebaseRepair, resumeRebaseReview } from '../../application/rebase-repair-lifecycle.js';
 import { describeBranchMove, recordBranchMove } from '../../application/approval-coverage.js';
+import { recordCompletedFastForward } from '../git/rebase-completion-recorder.js';
 import { createGitChangeIdentity } from '../git/change-identity.js';
 import { agentFamily } from '../../domain/agents.js';
 import { ConfiguredReviewerEligibility } from '../../domain/review.js';
@@ -167,6 +168,7 @@ export function createRebaseWorkflowPort(options: RebaseCommandOptions): RebaseW
     git: gitFn,
     gitContention: createGitContentionPort(),
     detectRebaseState: detectRebaseStateFn,
+    recordFastForward: (root, branch, action) => { recordCompletedFastForward(root, branch, action, gitFn); },
     getCurrentBranch: getCurrentBranchFn,
 
     cwd: () => options.cwd,

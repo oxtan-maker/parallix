@@ -86,6 +86,7 @@ export type LegacyInventoryId =
   | 'agent-blocklist'
   | 'backlog-task'
   | 'rebase-hook-overlay'
+  | 'rebase-completion-log'
   | 'coverage-manifest'
   | 'checkout-cache-owner'
   | 'review-patch-proof-cache'
@@ -102,6 +103,7 @@ export const LEGACY_INVENTORY_AUTHORITY = {
   'agent-blocklist': OPERATOR_CONCERN_AUTHORITY.agentBlocks,
   'backlog-task': MISSION_FIELD_AUTHORITY.status,
   'rebase-hook-overlay': targetSource,
+  'rebase-completion-log': { owner: 'operator-local', role: 'cache' } as const,
   'coverage-manifest': { owner: 'operator-local', role: 'cache' } as const,
   'checkout-cache-owner': { owner: 'operator-local', role: 'cache' } as const,
   'review-patch-proof-cache': { owner: 'operator-local', role: 'cache' } as const,

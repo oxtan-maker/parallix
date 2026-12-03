@@ -212,7 +212,10 @@ mission's declared gates, and the repository's unit suite runs as part of
 verification. Backlog task bookkeeping does not invalidate it. Completed rebases,
 including conflicts resolved in a terminal before restarting Parallix, advance
 the recorded SHA without repeating the check. Parallix records completion through
-a worktree-local Git `post-rewrite` hook that forwards existing hooks. New
+a worktree-local Git `post-rewrite` hook that forwards existing hooks. A
+`px rebase` that only fast-forwards the mission branch runs no such hook, so
+Parallix records that movement itself when the branch reflog proves its own
+rebase moved the branch; the before and after revisions are the real ones. New
 implementation changes or toolchain changes require fresh verification.
 Integration runs its explicitly configured checks. Local squash landing and
 review-baseline mirroring add no publication verification tests; downstream CI
@@ -265,13 +268,20 @@ After a restart, the tests action can reuse the complete passing integration
 receipt when Git proves the clean candidate has the same tree or differs only
 by recognized bookkeeping. It uses the same receipt coverage as integration
 admission and skips the gates when no repair requires fresh evidence.
-Eligible agent and human approvals can also carry forward. For a rebase that
-changes substantive inputs, reuse requires a completed rebase recorded by Git
-in the same mission worktree and branch. The record can cover conflict
-resolutions made in Parallix or a terminal and can link multiple rebases.
-Only verification-neutral bookkeeping may bridge gaps in that chain. An
-unfinished rebase, a substantive edit outside the chain or missing lineage
-prevents that carry-forward.
+
+Parallix can carry eligible agent and human approvals and a complete passing
+integration receipt to a clean candidate after a completed rebase. Git must
+record the completed rebase in the same mission worktree and branch; a
+successful `px rebase` that only fast-forwards the branch is recorded by
+Parallix. A fast-forward made directly with Git is not recorded. Each record
+covers its own branch update. Evidence must reach that update's source and
+follow the branch to the candidate's latest arrival. If the branch leaves a
+covered path, repeating a later update requires a new record. A branch without
+a Git reflog (for example `core.logAllRefUpdates=false`) keeps its hook-recorded
+rewrites. Records can cover conflict resolutions made in Parallix or a
+terminal and can link multiple rebases. Only verification-neutral bookkeeping
+may bridge gaps in that chain. An unfinished rebase, a substantive edit outside
+the chain or missing lineage prevents this reuse.
 
 Policy replay and landing use the original judged revisions, review round,
 and gate-run identity and times. A mechanical supersession remains in review

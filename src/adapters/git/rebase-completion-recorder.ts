@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { git, type GitReader } from './git.js';
 import type { RepositoryMetadataWriter } from '../../application/ports/repository-metadata.js';
 import type { CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
-import { verificationEquivalentRevision } from './revision-equivalence.js';
+import { verificationEquivalentRevision, verificationInputSignature } from './revision-equivalence.js';
 
 type RebaseGitReader = (...args: Parameters<GitReader>) => Pick<ReturnType<GitReader>, 'status' | 'stdout'>;
 const COMPLETION_LOG = 'rebase-completions.jsonl';
@@ -13,6 +14,21 @@ export interface RebaseCompletion {
   to: string;
   branch: string;
   mappings: Array<[string, string]>;
+  /**
+   * Identity of the branch update this completion attests: see `movementPin`. A reader re-reads
+   * that row, so a later repeat of the same endpoints, a deleted or moved row, or a row that
+   * replaced it leaves the record proving nothing.
+   */
+  movement?: string;
+}
+
+/**
+ * Identity of one branch reflog row: its one-based position plus a digest of its text (endpoints,
+ * committer, time and subject). Removing an older row moves the position, and a replacement row
+ * carries other text, so a completion cannot be paired with a different update of the branch.
+ */
+export function movementPin(row: string, position: number): string {
+  return `${position}:${createHash('sha256').update(row).digest('hex')}`;
 }
 
 function gitText(root: string, args: string[], gitRunner: RebaseGitReader = git): string {
@@ -38,11 +54,75 @@ export function readRebaseCompletions(root: string, gitRunner: RebaseGitReader =
   catch { return []; }
 }
 
+/** Each line stands alone: a torn or unreadable one attests nothing and hides no other completion. */
 function readCompletionLog(state: string): RebaseCompletion[] {
+  let log: string;
+  try { log = fs.readFileSync(path.join(state, COMPLETION_LOG), 'utf8'); }
+  catch { return []; }
+  return log.split('\n').flatMap(line => {
+    try {
+      const record = JSON.parse(line) as RebaseCompletion | null;
+      return record && typeof record === 'object' ? [record] : [];
+    } catch { return []; }
+  });
+}
+
+/**
+ * Persist the fast-forward that one managed `git rebase` performed on `branch`,
+ * which Git completes without running post-rewrite. The invocation ran under a
+ * unique reflog action, so the branch reflog proves what it did: its finish
+ * entry contains both the previous tip and the target it landed on.
+ * Anything the invocation did not move, or that is not a strict
+ * descendant of its start, leaves no edge. Endpoints are real revisions with no
+ * rewrite mappings, and hook-written records stay as they are.
+ */
+export function recordCompletedFastForward(root: string, branch: string, action: string,
+  gitRunner: RebaseGitReader = git): boolean {
   try {
-    return fs.readFileSync(path.join(state, COMPLETION_LOG), 'utf8')
-      .split('\n').filter(Boolean).map(line => JSON.parse(line) as RebaseCompletion);
-  } catch { return []; }
+    const located = gitRunner(['-C', root, 'rev-parse', '--git-path', `logs/refs/heads/${branch}`]);
+    // Without a files reflog (or with logging off) there is no proof, so no edge.
+    if (located.status !== 0) { return false; }
+    const lines = fs.readFileSync(path.resolve(root, located.stdout.trim()), 'utf8').split('\n');
+    const move = provenFastForward(lines, `refs/heads/${branch}`, action);
+    if (!move || gitRunner(['-C', root, 'merge-base', '--is-ancestor', move.from, move.to]).status !== 0) { return false; }
+    const state = stateDirectory(root, gitRunner);
+    const file = path.join(state, COMPLETION_LOG);
+    fs.mkdirSync(state, { recursive: true });
+    appendCompletion(file, { ...move, branch, mappings: [] });
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * Append one record on its own line, even after a torn one. Only the last byte is read,
+ * so the cost does not grow with the log. The post-rewrite hook does the same.
+ */
+function appendCompletion(file: string, record: RebaseCompletion): void {
+  const log = fs.openSync(file, 'a+', 0o600);
+  try {
+    const { size } = fs.fstatSync(log);
+    const last = Buffer.alloc(1);
+    const torn = size > 0 && fs.readSync(log, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+    fs.writeFileSync(log, `${torn ? '\n' : ''}${JSON.stringify(record)}\n`);
+  } finally { fs.closeSync(log); }
+}
+
+/**
+ * Both endpoints come from the one tagged reflog update, `<old> <new> <ident>\t<subject>`:
+ * the tip the ref held when Git replaced it, and the target it landed on. The
+ * newest matching update wins; neighbouring entries are never consulted. The row
+ * identity travels with the record as the pin for the update it attests.
+ */
+function provenFastForward(lines: readonly string[], ref: string, action: string): { from: string; to: string; movement: string } | null {
+  const finish = `${action} (finish): ${ref} onto `;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const [head, subject = ''] = lines[i].split('\t');
+    const [from, to] = head.split(' ');
+    if (subject.startsWith(finish) && subject.slice(finish.length) === to) {
+      return revision(from) && revision(to) && from !== to ? { from, to, movement: movementPin(lines[i], i + 1) } : null;
+    }
+  }
+  return null;
 }
 
 const revision = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value);
@@ -63,25 +143,199 @@ export function completedRebaseLineage(root: string, branch: string, from: strin
   return readCompletedLineage(root, branch, from, to, readRebaseCompletions(root, gitRunner), gitRunner, through);
 }
 
+interface BranchLog {
+  /** `old new` per reflog row in the order Git performed them; null for an unreadable row. */
+  readonly keys: readonly (string | null)[];
+  /** The reflog rows as written. */
+  readonly rows: readonly string[];
+  /** The branch has no reflog file at all, as with `core.logAllRefUpdates=false`. */
+  readonly absent?: boolean;
+}
+
+function branchLog(root: string, branch: string, gitRunner: RebaseGitReader): BranchLog {
+  try {
+    const located = gitRunner(['-C', root, 'rev-parse', '--git-path', `logs/refs/heads/${branch}`]);
+    if (located.status !== 0) { return { keys: [], rows: [] }; }
+    const rows = fs.readFileSync(path.resolve(root, located.stdout.trim()), 'utf8').split('\n');
+    const keys = rows.map(line => {
+      const [old, next] = line.split('\t')[0].split(' ');
+      return revision(old) && revision(next) ? `${old} ${next}` : null;
+    });
+    return { keys, rows };
+  } catch (error) { return { keys: [], rows: [], absent: (error as NodeJS.ErrnoException).code === 'ENOENT' }; }
+}
+
+const stepKey = (record: RebaseCompletion): string => `${record?.from} ${record?.to}`;
+
+/**
+ * The completion attesting each branch update, by reflog row. The pin is the position and
+ * digest of the row recorded with the completion, so a later repeat of the same endpoints
+ * cannot borrow an older record, and a deleted, replaced or rewritten row leaves the record
+ * proving nothing. A completion written before pins existed counts only while its endpoints
+ * name one update. Rows and claims are indexed once, so the work stays linear in the log.
+ */
+function pinnedUpdates(completions: readonly RebaseCompletion[], log: BranchLog): Map<number, RebaseCompletion> {
+  const claims = new Map<string, number>();
+  for (const record of completions) { claims.set(stepKey(record), (claims.get(stepKey(record)) ?? 0) + 1); }
+  const rowsByKey = new Map<string, number[]>();
+  log.keys.forEach((key, row) => {
+    if (key === null) { return; }
+    const rows = rowsByKey.get(key);
+    if (rows) { rows.push(row); } else { rowsByKey.set(key, [row]); }
+  });
+  const pinned = new Map<number, RebaseCompletion>();
+  for (const record of completions) {
+    const key = stepKey(record);
+    if (record.movement !== undefined) {
+      const row = typeof record.movement === 'string' ? /^([1-9]\d{0,8}):/.exec(record.movement)?.[1] : undefined;
+      const position = row === undefined ? -1 : Number(row) - 1;
+      if (log.keys[position] === key && movementPin(log.rows[position], position + 1) === record.movement) { pinned.set(position, record); }
+      continue;
+    }
+    const rows = rowsByKey.get(key);
+    if (claims.get(key) === 1 && rows?.length === 1) { pinned.set(rows[0], record); }
+  }
+  return pinned;
+}
+
+/** One movement of the mission branch, attested when a completed rebase made it. */
+interface Movement {
+  readonly from: string;
+  readonly to: string;
+  readonly record?: RebaseCompletion;
+}
+
+/**
+ * The branch's movements oldest first, from its reflog. A branch without one offers only its
+ * hook-written rewrites in log order, between the two revisions asked about; a managed
+ * fast-forward is never recorded there.
+ */
+function branchMovements(completions: readonly RebaseCompletion[], log: BranchLog, from: string, to: string): (Movement | null)[] {
+  if (log.absent) {
+    const movements: Movement[] = [];
+    let tip = from;
+    for (const record of completions) {
+      if (record.movement !== undefined || !record.mappings.length) { continue; }
+      movements.push({ from: tip, to: record.from }, { from: record.from, to: record.to, record });
+      tip = record.to;
+    }
+    return [...movements, { from: tip, to }];
+  }
+  const pinned = pinnedUpdates(completions, log);
+  return log.keys.slice(0, log.rows.at(-1) === '' ? -1 : undefined).map((key, row) => {
+    if (key === null) { return null; }
+    const [old, next] = key.split(' ');
+    return { from: old, to: next, record: pinned.get(row) };
+  });
+}
+
+/** The completed rebases behind a covered revision, newest first. */
+interface Trail { readonly record: RebaseCompletion; readonly previous: Trail | null }
+interface Covered { readonly revision: string; readonly trail: Trail | null; readonly passed: boolean }
+
+function trailSteps(root: string, trail: Trail, gitRunner: RebaseGitReader): CompletedRebaseLineage | null {
+  const steps: { from: string; to: string }[] = [];
+  for (let current: Trail | null = trail; current; current = current.previous) {
+    const { from, to } = current.record;
+    if (gitRunner(['-C', root, 'rev-list', '--no-walk', `${from}^{commit}`, `${to}^{commit}`]).status !== 0) { return null; }
+    steps.push({ from, to });
+  }
+  return steps.reverse();
+}
+
+/**
+ * Follow the actual branch updates through the latest arrival at the candidate. A completion
+ * carries the evidence only if its own source was covered. A return to a covered tip or its
+ * Backlog-only sibling discards coverage of the path the branch left.
+ */
+function followBranch(root: string, movements: readonly (Movement | null)[], from: string, to: string,
+  through: string | undefined, gitRunner: RebaseGitReader): CompletedRebaseLineage | null {
+  const equivalent = (left: string, right: string) => verificationEquivalentRevision(root, left, right, gitRunner);
+  const history: Covered[] = [];
+  const covered = new Map<string, number>();
+  const signatures = new Map<string, string | null>();
+  const siblings = new Map<string, number[]>();
+  let indexed = 0;
+  const signature = (revisionId: string): string | null => {
+    if (!signatures.has(revisionId)) {
+      signatures.set(revisionId, verificationInputSignature(root, revisionId, gitRunner)?.exact ?? null);
+    }
+    return signatures.get(revisionId) ?? null;
+  };
+  // Build the sibling index only when adjacent revisions fail the ordinary bookkeeping check.
+  const siblingOf = (next: string): number | undefined => {
+    const target = signature(next);
+    if (target === null) { return undefined; }
+    while (indexed < history.length) {
+      const key = signature(history[indexed].revision);
+      if (key !== null) {
+        const matches = siblings.get(key);
+        if (matches) { matches.push(indexed); } else { siblings.set(key, [indexed]); }
+      }
+      indexed += 1;
+    }
+    const sibling = siblings.get(target)?.at(-1);
+    return sibling !== undefined && equivalent(history[sibling].revision, next) ? sibling : undefined;
+  };
+  const rewind = (length: number): void => {
+    while (history.length > length) {
+      const { revision: departed } = history.pop()!;
+      covered.delete(departed);
+      if (indexed > history.length) {
+        indexed = history.length;
+        const key = signatures.get(departed) ?? null;
+        const matches = key === null ? undefined : siblings.get(key);
+        matches?.pop();
+      }
+    }
+  };
+  const cover = (next: string, trail: Trail | null, passed: boolean): void => {
+    covered.set(next, history.length);
+    history.push({ revision: next, trail, passed: passed || (through !== undefined && equivalent(next, through)) });
+  };
+  let position: string | undefined;
+  let carried: Trail | null = null;
+  const arrive = (next: string, record?: RebaseCompletion): void => {
+    const standing = history.at(-1);
+    if (next === from) {
+      rewind(0);
+      cover(next, null, through === undefined);
+    } else if (standing) {
+      const prior = covered.get(next);
+      if (record) {
+        if (prior !== undefined) { rewind(prior); }
+        cover(next, { record, previous: standing.trail }, standing.passed);
+      } else if (prior !== undefined) {
+        rewind(prior + 1);
+      } else if (equivalent(standing.revision, next)) {
+        cover(next, standing.trail, standing.passed);
+      } else {
+        const sibling = siblingOf(next);
+        const earlier = sibling === undefined ? undefined : history[sibling];
+        rewind(sibling === undefined ? 0 : sibling + 1);
+        if (earlier) { cover(next, earlier.trail, earlier.passed); }
+      }
+    }
+    position = next;
+    const arrival = history.at(-1);
+    if (next === to) { carried = arrival?.passed ? arrival.trail : null; }
+  };
+  for (const movement of movements) {
+    if (!movement) { rewind(0); position = undefined; carried = null; continue; }
+    // Missing rows cannot supply continuity, but a later update can start at the tested revision.
+    if (movement.from !== position) { rewind(0); arrive(movement.from); }
+    if (movement.to !== position) { arrive(movement.to, movement.record); }
+  }
+  return carried ? trailSteps(root, carried, gitRunner) : null;
+}
+
+/** Lineage over the branch's own movements and the completions that attest them. */
 function readCompletedLineage(root: string, branch: string, from: string, to: string,
   completions: readonly RebaseCompletion[], gitRunner: RebaseGitReader, through?: string): CompletedRebaseLineage | null {
-  let covered = from;
-  let reachedWaypoint = through === undefined;
-  const steps: { from: string; to: string }[] = [];
-  for (const record of completions) {
-    if (!recordedStep(branch, record) || !verificationEquivalentRevision(root, covered, record.from, gitRunner)
-      || gitRunner(['-C', root, 'rev-list', '--no-walk', `${record.from}^{commit}`, `${record.to}^{commit}`]).status !== 0) { continue; }
-    // Git invokes post-rewrite only after completion. It may drop already
-    // upstream commits, so the covered HEAD need not occur in its mapping list.
-    covered = record.to;
-    steps.push({ from: record.from, to: record.to });
-    if (!reachedWaypoint && through && verificationEquivalentRevision(root, covered, through, gitRunner)) {
-      reachedWaypoint = true;
-      covered = through;
-    }
-    if (reachedWaypoint && verificationEquivalentRevision(root, covered, to, gitRunner)) { return steps; }
-  }
-  return null;
+  const recorded = completions.filter(record => recordedStep(branch, record));
+  if (!recorded.length) { return null; }
+  return followBranch(root, branchMovements(recorded, branchLog(root, branch, gitRunner), from, to),
+    from, to, through, gitRunner);
 }
 
 /** Lineage on the checked-out branch, with the optional source branch pinned by the review. */
@@ -174,7 +428,9 @@ export function ensureRebaseCompletionRecorder(root: string, metadata: Repositor
   const recorder = path.join(state, 'record-rewrite.mjs');
   const source = `
 import fs from 'node:fs';
+import path from 'node:path';
 import cp from 'node:child_process';
+import { createHash } from 'node:crypto';
 const input = fs.readFileSync(0);
 const original = ${JSON.stringify(path.join(previous, 'post-rewrite'))};
 let status = 0;
@@ -188,7 +444,28 @@ if (process.argv[2] === 'rebase') {
     const mappings = input.toString('utf8').trim().split('\\n').filter(Boolean).map(line => line.trim().split(/\\s+/).slice(0, 2));
     const record = { from: read(['rev-parse', 'ORIG_HEAD']), to: read(['rev-parse', 'HEAD']),
       branch: read(['symbolic-ref', '--quiet', '--short', 'HEAD']), mappings };
-    fs.appendFileSync(${JSON.stringify(path.join(state, COMPLETION_LOG))}, JSON.stringify(record) + '\\n', { mode: 0o600 });
+    // Pin the record to the branch update this rebase just performed, so a later reader cannot pair it
+    // with a different movement of the same branch. With no matching row the record stays unambiguous only.
+    try {
+      // Git prints this path relative to the hook's working directory, so resolve it against that.
+      const rows = fs.readFileSync(path.resolve(read(['rev-parse', '--git-path', 'logs/refs/heads/' + record.branch])), 'utf8').split('\\n');
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const [was, now] = rows[i].split('\\t')[0].split(' ');
+        if (was === record.from && now === record.to) {
+          record.movement = (i + 1) + ':' + createHash('sha256').update(rows[i]).digest('hex');
+          break;
+        }
+      }
+    } catch {}
+    // A torn final line must not be joined by this record.
+    const log = ${JSON.stringify(path.join(state, COMPLETION_LOG))};
+    const file = fs.openSync(log, 'a+', 0o600);
+    try {
+      const size = fs.fstatSync(file).size;
+      const last = Buffer.alloc(1);
+      const torn = size > 0 && fs.readSync(file, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+      fs.writeFileSync(file, (torn ? '\\n' : '') + JSON.stringify(record) + '\\n');
+    } finally { fs.closeSync(file); }
   } catch { process.stderr.write('Parallix: could not record completed rebase; verification and integration gates will run again.\\n'); }
 }
 process.exitCode = status;

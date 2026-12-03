@@ -44,6 +44,7 @@ import { missionVersion } from '../../../src/application/domain-ports.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { VerificationReadSnapshot } from '../../../src/adapters/verification/verification-read-snapshot.js';
 import { loadPhaseGates, runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { reviewJoinPolicyArtifact, syntheticPolicyArtifactV2 } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
@@ -791,7 +792,8 @@ test('policy replay and integration admit the same evidence after completed conf
 
   fs.appendFileSync(path.join(worktree, 'contract.txt'), 'substantive edit outside rebase\n');
   const edited = seedGit(worktree, [['commit', '-qam', 'substantive edit'], ['rev-parse', 'HEAD']]);
-  const identity = createGitChangeIdentity(worktree);
+  // The candidate is fixed for the remaining assertions. Only SQLite changes.
+  const identity = createGitChangeIdentity(worktree, new VerificationReadSnapshot().git);
   assert.deepEqual(missionApprovalCoverage(legacyReview, identity), { kind: 'stale', round: 1,
     approvedRevision, landedRevision: edited, recorded: null });
   const record = () => recordBranchMove({ store, slug, identity, landedRevision: edited, movedFrom: candidate,

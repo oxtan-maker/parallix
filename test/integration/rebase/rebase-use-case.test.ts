@@ -318,6 +318,52 @@ test('base advancement during conflict resolution rebases again without another 
   assert.doesNotMatch(h.lines.join('\n'), /Rebase postcondition failed/);
 });
 
+test('each fresh rebase records under its own reflog action across a base advance (PX-0087)', async () => {
+  let baseRevision = 'base-1';
+  let ancestryChecks = 0;
+  const rebaseActions: Array<unknown> = [];
+  const recorded: string[][] = [];
+  const h = harness({
+    recordFastForward: (_root, branch, action) => { recorded.push([branch, action]); },
+    git: (args: string[], options?: Record<string, unknown>) => {
+      const tail = subcommand(args);
+      if (tail[0] === 'rev-parse' && (tail[1] === 'main' || tail.join(' ') === 'rev-parse --verify main')) { return { ...OK, stdout: `${baseRevision}\n` }; }
+      if (tail[0] === 'merge-base' && tail[1] === '--is-ancestor' && tail[2] === 'main') {
+        ancestryChecks += 1;
+        return ancestryChecks === 1 ? { ...OK, status: 1 } : OK;
+      }
+      if (tail[0] === 'rebase' && tail[1] === 'main') {
+        rebaseActions.push((options?.env as Record<string, string> | undefined)?.GIT_REFLOG_ACTION);
+        baseRevision = 'base-2';
+      }
+      return OK;
+    },
+  });
+
+  await run(h);
+
+  assert.deepEqual(h.exitCodes, [0]);
+  assert.equal(rebaseActions.length, 2);
+  assert.match(String(rebaseActions[0]), /^px-rebase-/);
+  assert.notEqual(rebaseActions[0], rebaseActions[1], 'every invocation proves its own branch update');
+  assert.deepEqual(recorded, [['mission/task-2332.12', String(rebaseActions[0])], ['mission/task-2332.12', String(rebaseActions[1])]]);
+});
+
+test('a rebase whose base postcondition fails records no edge (PX-0087)', async () => {
+  const recorded: string[] = [];
+  const h = harness({
+    recordFastForward: (_root, _branch, action) => { recorded.push(action); },
+    git: (args: string[]) => {
+      const tail = subcommand(args);
+      if (tail[0] === 'merge-base' && tail[1] === '--is-ancestor' && tail[2] === 'main') { return { ...OK, status: 1 }; }
+      return OK;
+    },
+  });
+  await run(h);
+  assert.deepEqual(h.exitCodes, [1]);
+  assert.deepEqual(recorded, []);
+});
+
 /** Harness variant whose shared-file conflict forces the agent-assisted path. */
 function sharedConflictHarness(shared: string, overrides: Partial<RebaseWorkflowPort> = {}): Harness {
   return harness({

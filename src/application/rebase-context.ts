@@ -12,6 +12,8 @@ export interface RebaseContext {
   rebaseObservationPredecessor?: string;
   rebaseTerminalObserved?: boolean;
   rebaseFailureReason?: FailureReason;
+  /** Unique reflog action of the current fresh `git rebase`, so its branch update can be proven. */
+  rebaseReflogAction?: string;
   /** Which attempt a cancellation ended; that attempt keeps no ordinary failure terminal, later attempts still settle. */
   rebaseInterruptedAttempt?: number;
   /** Base tip resolved immediately before the current fresh `git rebase`. */
