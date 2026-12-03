@@ -31,8 +31,10 @@ workers from the stopped generation that outlive their launcher and run outside
 the workflow's original process groups. Cleanup escalates to forced termination
 when needed and checks again for surviving processes. Each confirmation stage
 polls for up to two seconds, plus process inspection time. If termination cannot
-be confirmed, Parallix reports a pending stop and refuses replacement. Inspect
-the retained history and retry `px stop` after the surviving execution exits.
+be confirmed, Parallix reports a pending stop and refuses replacement. When
+reconciliation cannot confirm the workflow owner's exit, the pending-stop
+message names `px stop <slug>`. Inspect the retained history and retry the stop
+after the surviving execution exits.
 If startup reconciliation confirms the owner and its executions have exited,
 it records the interruption with the workflow generation. Inspect the retained
 output and any external effects before explicitly resuming the workflow.

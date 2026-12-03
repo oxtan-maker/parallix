@@ -9,14 +9,14 @@ import type { WorkflowOperation } from '../../../src/domain/workflow-operation.j
 import { runWorkflowRecovery, startWorkflowRecovery, workflowRecoverySystem } from '../../../src/composition/workflow-recovery.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 
-function fixture(reserved = true, claimed = false, settled = true) {
+function fixture(reserved = true, claimed = false, settled = true, liveness: false | null = false) {
   const events: string[] = [];
   let operation = { id: 'operation', missionId: 'task-test', repositoryId: 'repo', command: 'active:execute', phase: 'accepted', generation: 0, owner: null } as WorkflowOperation;
   const service = {
     operation: async () => operation,
     recover: (id: string) => WorkflowOperationService.prototype.recover.call({
       _operations: { readOnly: async (read: () => unknown) => read(), open: async () => [operation], get: async () => operation, transaction: async (write: () => unknown) => write(), replace: async (next: WorkflowOperation) => { operation = next; } },
-      _processes: { launch: async () => { events.push('launched'); }, alive: async () => false, effectsSettled: async () => settled },
+      _processes: { launch: async () => { events.push('launched'); }, alive: async () => liveness, effectsSettled: async () => settled },
       publish: async () => { events.push(operation.phase); },
     } as unknown as WorkflowOperationService, id),
     reserveLaunch: async () => reserved,
@@ -73,6 +73,16 @@ for (const settled of [true, false]) {
     assert.deepEqual(f.events, [settled ? 'interrupted' : 'stopping', 'capture-ended', 'closed']);
   });
 }
+
+test('unknown workflow owner liveness names the Mission stop command (px-0095.08)', async () => {
+  const f = fixture(true, true, true, null);
+  await runWorkflowWorker('operation', '/unused', resolveConfiguration({}), false,
+    async () => { throw new Error('Supervisor must not build the application graph'); }, f.dependencies);
+  const operation = await f.service.operation();
+  assert.equal(operation.phase, 'stopping');
+  assert.match(operation.reason!, /replacement is refused until termination is confirmed/);
+  assert.match(operation.reason!, /\bpx stop task-test\b/);
+});
 
 test('recovery waits for each pass and closes after in-flight work on host disconnect (TASK-2750)', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

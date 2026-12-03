@@ -179,7 +179,7 @@ export function loseWorkflowOwner(operation: WorkflowOperation, generation: numb
   requireWorkflowOwner(operation, generation);
   return { ...operation, phase: liveness === false ? 'interrupted' : 'stopping', updatedAt: now,
     reason: liveness === false ? `Workflow owner exited at generation ${generation}; reconcile external effects before explicitly resuming`
-      : 'Workflow ownership is uncertain; replacement is refused until termination is confirmed' };
+      : `Workflow ownership is uncertain; replacement is refused until termination is confirmed. Run px stop ${operation.missionId} to confirm termination.` };
 }
 
 /** An admitted command has no executing owner until one process claims it. */
