@@ -3,7 +3,7 @@ import { resolveCanonicalRepositoryId } from '../../../src/adapters/git/reposito
 import fs from 'node:fs';
 import path from 'node:path';
 // SQLite and HTTP/SSE boundaries; worker execution is held at the process port.
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { workflowBoard, until } from '../../fixtures/workflow-board.js';
 import { workflowHttp } from '../../fixtures/workflow-http.js';
@@ -22,6 +22,19 @@ function admitBurst(slugs: readonly string[], post: (_slug: string, _requestKey:
   }));
 }
 
+function isolateProcessTable(t: TestContext, root: string): void {
+  // These admission cases hold their workers at the process port.
+  const bin = path.join(root, '.fixture-bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath ?? ''}`;
+  t.after(() => {
+    if (previousPath === undefined) { delete process.env.PATH; }
+    else { process.env.PATH = previousPath; }
+  });
+}
+
 test('ten admissions commit active, one lane event and preparing before held work; retries join and competitors conflict (TASK-2750)', { timeout: 10_000 }, async t => {
   const timers = manualTimers();
   let admitting = false;
@@ -34,17 +47,7 @@ test('ten admissions commit active, one lane event and preparing before held wor
     },
   });
   t.after(() => fixture.close());
-  // This admission contract holds its workers at an in-process boundary;
-  // unrelated host sessions do not contribute to its projected operation facts.
-  const bin = path.join(fixture.root, '.fixture-bin');
-  fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  const previousPath = process.env.PATH;
-  process.env.PATH = `${bin}:${previousPath ?? ''}`;
-  t.after(() => {
-    if (previousPath === undefined) { delete process.env.PATH; }
-    else { process.env.PATH = previousPath; }
-  });
+  isolateProcessTable(t, fixture.root);
   const activity = new SqliteExecutionActivityStore(fixture.database, resolveCanonicalRepositoryId(fixture.root));
   const host = await fixture.start();
   await timers.tick();
@@ -105,6 +108,7 @@ test('a refused admission surfaces while another response waits for workers (px-
     },
   });
   t.after(() => fixture.close());
+  isolateProcessTable(t, fixture.root);
   const http = await workflowHttp(await fixture.start());
   await http.snapshot();
 

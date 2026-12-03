@@ -41,8 +41,8 @@ async function prepareArchive(root: string, testNode: string, stage: string, sig
   fs.symlinkSync('../lib/npm/bin/npx-cli.js', path.join(toolchain, 'bin', 'npx'));
   const archive = path.join(stage, 'input.tar.zst');
   const tar = spawn('tar', ['--use-compress-program=zstd -T2 -1', '-cf', archive,
-    '--transform=flags=rh;s,^node_modules,checkout/node_modules,;s,^build,checkout/build,',
-    '-C', stage, 'checkout/.git', 'toolchain', '-C', root, 'node_modules', 'build'],
+    '--transform=flags=rh;s,^node_modules,checkout/node_modules,;s,^build,checkout/build,;s,^NOTICES$,checkout/NOTICES,',
+    '-C', stage, 'checkout/.git', 'toolchain', '-C', root, 'node_modules', 'build', 'NOTICES'],
   { stdio: ['ignore', 'ignore', 'inherit'], signal });
   if (await settled(tar) !== 0) { throw new Error('Cannot archive the built checkout and dependency inputs'); }
   const hash = createHash('sha256');

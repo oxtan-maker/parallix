@@ -119,6 +119,7 @@ const executedNodeArgs = fastUnit
   ? ['--import', 'tsx', path.join(testRoot, 'run-fast-unit-tests.ts')]
   : suiteNodeArgs;
 const checkoutCacheBases = new Set<string>();
+const shardFixtureBase = shardDir ? process.env.PARALLIX_TEST_FIXTURE_TMPDIR : undefined;
 function runnerCheckoutTmpdir(base?: string): string {
   const root = checkoutTestTmpdir(executionRoot, base);
   checkoutCacheBases.add(path.dirname(root));
@@ -248,7 +249,7 @@ const child = spawn(launch.command, launch.args, {
     ...(childCpuModule ? { PARALLIX_CHILD_CPU_USAGE_MODULE: childCpuModule } : {}),
     PARALLIX_EXECUTION_ROOT: executionRoot,
     PARALLIX_TEST_MANIFEST_DIR: testManifestDir,
-    PARALLIX_TEST_FIXTURE_TMPDIR: runnerCheckoutTmpdir(),
+    PARALLIX_TEST_FIXTURE_TMPDIR: runnerCheckoutTmpdir(shardFixtureBase),
     // Coverage scratch already lives below the checkout's temporary root.
     // Use it directly to keep tsx IPC paths within Unix socket limits.
     TMPDIR: coverageScratchDir ?? runnerCheckoutTmpdir(),

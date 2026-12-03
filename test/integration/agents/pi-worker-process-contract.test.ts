@@ -43,14 +43,24 @@ test('Pi workers isolate concurrent SDK/tool environments and preserve stream, r
 test('Pi worker interruption settles and reaps the isolated process (TASK-2668.08)', { timeout: 15000 }, async t => {
   const worktree = mkdtemp('pi-worker-interrupt-');
   const environment = { ...process.env, PARALLIX_NO_BUBBLEWRAP: '1' };
+  // Acknowledge the run request before killing the child. The fixture has no
+  // signal handler, so the immediate-death case cannot race the client's send.
+  const interruptibleWorker = {
+    command: process.execPath,
+    args: ['-e', 'process.on("message", ({ kind }) => { if (kind === "run") process.send("request-received"); });', '--'],
+  };
   let child: ChildProcess | undefined;
   t.after(() => child?.kill('SIGKILL'));
   const result = await startPiWorker({ configuration: resolveConfiguration(environment), prompt: 'hang', worktree,
-    teeOptions: { stdoutSink: { write() {} }, stderrSink: { write() {} }, onSpawn(spawned) { child = spawned; spawned.kill('SIGTERM'); } },
-  }, { command: 'pi', args: [], options: { env: environment } }, async () => {}, worker);
+    teeOptions: {
+      stdoutSink: { write() {} }, stderrSink: { write() {} },
+      onSpawn(spawned) {
+        child = spawned;
+        spawned.once('message', () => spawned.kill('SIGTERM'));
+      },
+    },
+  }, { command: 'pi', args: [], options: { env: environment } }, async () => {}, interruptibleWorker);
   assert.equal(result.status, 1);
-  // Signalled before the worker installs its handlers, so this stays the
-  // immediate-death path; the mid-run flush path has its own case below.
   if (child && child.exitCode === null && child.signalCode === null) { await new Promise(resolve => child!.once('exit', resolve)); }
   assert.equal(child?.signalCode, 'SIGTERM');
   assert.equal(child?.connected, false);

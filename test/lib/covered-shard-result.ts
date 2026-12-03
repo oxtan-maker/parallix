@@ -21,7 +21,7 @@ export function gitText(root: string, ...args: string[]): string {
 }
 
 export function shardIdentity(root: string, testNode: string) {
-  const inputs = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'node_modules/.modules.yaml', 'build/manifest.sha256'];
+  const inputs = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'node_modules/.modules.yaml', 'build/manifest.sha256', 'NOTICES'];
   return {
     revision: gitText(root, 'rev-parse', 'HEAD'),
     dependencies: hash(inputs.map(file => hash(fs.readFileSync(path.join(root, file)))).join('\n')),

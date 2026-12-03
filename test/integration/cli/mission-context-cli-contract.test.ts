@@ -691,6 +691,7 @@ describe('Mission title', () => {
           historyRepo: { async findAll() { return []; }, async findByType() { return []; }, async append() { throw new Error('Unexpected history append'); }, async clear() { throw new Error('Unexpected history clear'); } },
           laneEventRepo: { async findAll() { return []; }, async findByMissionId() { return []; }, async findByRepositoryId() { return []; }, async append() { throw new Error('Unexpected lane append'); }, async clear() { throw new Error('Unexpected lane clear'); } },
           usageRepo: { async findAll() { return []; }, async findWhere() { return []; } },
+          listRunningProcesses: async () => [],
           knownAgentFamilies: [],
         });
         const projection = await board.builder.build();

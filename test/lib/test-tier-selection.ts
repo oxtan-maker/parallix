@@ -77,9 +77,9 @@ export function suiteIdentity(testRoot: string, file: string): string {
  */
 export const EARLY_CI_CPU_CUTOFF_MS = 3500;
 
-/** Preserve the measured cohorts while letting the early tier own membership. */
+/** Assign cohorts to the worker while letting the early tier own membership. */
 export function splitEarlyCiSuites(executionRoot: string, suites: readonly string[]) {
-  const remoteDirectories = new Set(['integrate', 'review', 'sqlite', 'verification']);
+  const remoteDirectories = new Set(['integrate', 'packaging', 'process', 'review', 'sqlite', 'verification']);
   const local: string[] = [];
   const remote: string[] = [];
   for (const suite of suites) {

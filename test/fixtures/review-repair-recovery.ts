@@ -65,9 +65,11 @@ function settledDescendantCommand(t: TestContext): { command: string; releasePip
   });
   // Open the FIFO before forking so a writer can detect the reader as soon as
   // the gate exits. The read timeout is a fallback if the test worker is killed.
+  // Give the file-capture poll time to run before the gate exits on either host.
   fs.writeFileSync(script, `pipe="\${0%/*}/$$.fifo"
 mkfifo "$pipe" && exec 7<>"$pipe" || exit 1
 read -r -t 30 -u 7 &
+sleep .15
 `);
   return { command: `bash ${shellQuote(script)}`, releasePipes };
 }

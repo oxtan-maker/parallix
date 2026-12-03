@@ -8,7 +8,8 @@ supervise() {
   local root=$1 session=$2
   shift 2
   cleanup_root=$root
-  trap 'rm -rf -- "$cleanup_root"' EXIT
+  cleanup_fixtures=${PARALLIX_TEST_FIXTURE_TMPDIR:?}
+  trap 'rm -rf -- "$cleanup_root" "$cleanup_fixtures"' EXIT
   local worker watcher status=0
   timeout --kill-after=20s 620s bash -c 'exec 9>&-; exec "$@"' _ \
     node --import tsx test/run-default-tests.ts --covered-ci-shard=4 "$@" &
@@ -62,6 +63,7 @@ if ! flock -n 9; then
   exit 0
 fi
 root=$(mktemp -d /var/tmp/px-ci.XXXXXX)
+fixtures=
 supervisor=
 watcher=
 tailer=
@@ -73,6 +75,7 @@ cleanup() {
   else
     rm -rf -- "$root"
   fi
+  if [[ -n "$fixtures" ]]; then rm -rf -- "$fixtures"; fi
   for child in "$watcher" "$tailer"; do
     if [[ -n "$child" ]]; then
       kill "$child" 2>/dev/null || true
@@ -95,6 +98,9 @@ git restore --source=HEAD --staged --worktree .
 git branch -M main
 git remote remove origin
 test -z "$(git status --porcelain --untracked-files=normal)"
+# Keep SQLite fixture writes on the system temp filesystem while the staged
+# checkout and bulk V8 coverage stay on disk.
+fixtures=$(mktemp -d /tmp/px-fixtures.XXXXXX)
 printf 'STAGED\n'
 IFS= read -r invocation
 [[ "$invocation" =~ ^[a-f0-9-]{36}$ ]]
@@ -103,6 +109,7 @@ printf '%s' "$invocation" > "$root/result/invocation"
 IFS=' ' read -r -a suites
 for suite in "${suites[@]}"; do [[ "$suite" =~ ^test/[a-zA-Z0-9._/-]+$ ]]; done
 export HOME="$root/home" TMPDIR="$root/tmp" XDG_RUNTIME_DIR="$runtime"
+export PARALLIX_TEST_FIXTURE_TMPDIR="$fixtures"
 export PARALLIX_TEST_NODE="$root/toolchain/bin/node"
 export PARALLIX_TEST_COVERAGE=1 PARALLIX_PREBUILT_PACK=1 PARALLIX_EXECUTION_ROOT="$PWD"
 export PARALLIX_COVERED_CI_SHARD="$root/result" FORCE_COLOR=0
