@@ -23,6 +23,7 @@ import { createSharedProjection } from './shared-build.js';
 import { registerBoardReadRoutes } from './board-read-routes.js';
 export { WEB_BOARD_ANALYTICS_PATH, WEB_MISSION_DETAIL_PATH, WEB_SNAPSHOT_PATH, type WebBoardSnapshotError } from './board-read-routes.js';
 import type { BoardProjection } from '../../application/projections/board.js';
+import type { AgentBlockRoute, AgentFamily } from '../../domain/agents.js';
 import {
   subscribeToBoardProjection,
   boardFingerprint,
@@ -70,6 +71,8 @@ export interface WebAssets {
   readonly shellHtml: string;
 }
 
+export type ClearAgentRuntimeBlock = (_family: AgentFamily, _route?: AgentBlockRoute) => Promise<void>;
+
 export interface WebHostOptions {
   /** Explicit loopback bind literal. Defaults to `127.0.0.1`. */
   host?: LoopbackLiteral;
@@ -94,8 +97,8 @@ export interface WebHostOptions {
    * constructs no controller, read, or effect adapter (ADR 0051).
    */
   commandDispatcher?: () => BoardCommandDispatcher | null;
-  /** Codex runtime clear capability resolved from the composed board source. */
-  clearCodexRuntimeBlock?: () => (() => Promise<void>) | undefined;
+  /** Scoped runtime clear capability resolved from the composed board source. */
+  clearAgentRuntimeBlock?: () => ClearAgentRuntimeBlock | undefined;
   /**
    * Timer/interval seam for the shared projection subscription. Tests drive
    * the loop through this rather than a real clock; production takes the

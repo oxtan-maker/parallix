@@ -12,9 +12,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentBlockService } from '../../../../src/application/services/agent-block-service.js';
 import type { AgentBlockEntry } from '../../../../src/application/ports/agent-blocklist.js';
+import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
 import { registerCommandRoute } from '../../../../src/interfaces/web/command-route.js';
 import { installHostRequestPolicy, WEB_CSRF_HEADER } from '../../../../src/interfaces/web/host-request-policy.js';
-import { WEB_CODEX_RUNTIME_BLOCK_PATH } from '../../../../src/interfaces/web/transport.js';
+import { WEB_AGENT_RUNTIME_BLOCK_PATH, WEB_CODEX_RUNTIME_BLOCK_PATH } from '../../../../src/interfaces/web/transport.js';
 import {
   actualOrigin,
   cookieValue,
@@ -36,6 +37,7 @@ const LAUNCH_VALUE = 'launch-value-0123456789abcdef0123456789abcdef';
 
 function codexClearHost(failDelete = false) {
   const app = Fastify();
+  const keyOf = (agent: string, route?: AgentBlockRoute) => route ? JSON.stringify([agent, route.provider, route.model]) : agent;
   const rows = new Map<string, AgentBlockEntry>([
     ['codex', { agent: 'codex', blocked: true }],
     ['claude', { agent: 'claude', blocked: true }],
@@ -43,19 +45,20 @@ function codexClearHost(failDelete = false) {
   const deletes: string[] = [];
   const blocks = new AgentBlockService({
     findAll: async () => [...rows.values()],
-    findByAgent: async agent => rows.get(agent),
-    save: async entry => { rows.set(entry.agent, entry); },
-    deleteByAgent: async agent => {
-      deletes.push(agent);
+    findByAgent: async (agent, route) => rows.get(keyOf(agent, route)),
+    save: async entry => { rows.set(keyOf(entry.agent, entry.route), entry); },
+    deleteByAgent: async (agent, route) => {
+      const key = keyOf(agent, route);
+      deletes.push(key);
       if (failDelete) { throw new Error('private database diagnostic'); }
-      rows.delete(agent);
+      rows.delete(key);
     },
     clear: async () => { assert.fail('must never clear the entire blocklist'); },
   });
   const refreshed: string[][] = [];
   installHostRequestPolicy(app, () => BINDING, 1024, LAUNCH_VALUE);
   registerCommandRoute(app, {
-    clearCodexRuntimeBlock: () => async () => { await blocks.unblock('codex'); },
+    clearAgentRuntimeBlock: () => async (family, route) => { await blocks.unblock(family, route); },
   }, undefined, async () => { refreshed.push([...rows.keys()]); });
   const headers = {
     host: expectedHostHeader(BINDING),
@@ -64,10 +67,10 @@ function codexClearHost(failDelete = false) {
     [WEB_CSRF_HEADER]: LAUNCH_VALUE,
     'content-type': 'application/json',
   };
-  const post = (payload: string, overrides: Record<string, string> = {}) => app.inject({
-    method: 'POST', url: WEB_CODEX_RUNTIME_BLOCK_PATH, headers: { ...headers, ...overrides }, payload,
+  const post = (payload: string, overrides: Record<string, string> = {}, url = WEB_CODEX_RUNTIME_BLOCK_PATH) => app.inject({
+    method: 'POST', url, headers: { ...headers, ...overrides }, payload,
   });
-  return { app, rows, deletes, refreshed, post };
+  return { app, rows, deletes, refreshed, post, blocks, keyOf };
 }
 
 test('web Codex clear rejects unauthorized or invalid requests before touching operator state (px-0080)', async (t) => {
@@ -112,6 +115,52 @@ test('web Codex clear reports a persistence failure without refreshing as succes
   assert.equal(response.json().error.message, 'Could not clear the Codex runtime block');
   assert.deepEqual([...rows.keys()], ['codex', 'claude']);
   assert.deepEqual(refreshed, []);
+});
+
+test('scoped web clear rejects missing confirmation and malformed targets before mutation (px-0097.04)', async (t) => {
+  const { app, deletes, refreshed, post } = codexClearHost();
+  t.after(() => app.close());
+  for (const body of [
+    { family: 'codex' },
+    { confirm: false, family: 'codex' },
+    { confirm: true, family: ' codex' },
+    { confirm: true, family: 'codex/alternate' },
+    { confirm: true, model: 'gpt', provider: 'openai' },
+    { confirm: true, family: 'codex', model: 'gpt', provider: 'openai' },
+    ...[null, [], {}, { model: 'gpt' }, { provider: 'openai' }, { model: ' ', provider: 'openai' },
+      { model: 'gpt', provider: 8 }, { model: 'gpt', provider: 'openai', family: 'claude' }].map(route => ({ confirm: true, family: 'codex', route })),
+  ]) {
+    const response = await post(JSON.stringify(body), {}, WEB_AGENT_RUNTIME_BLOCK_PATH);
+    assert.equal(response.statusCode, 400, JSON.stringify(body));
+    assert.equal(response.json().status, 'rejected');
+  }
+  assert.deepEqual(deletes, []);
+  assert.deepEqual(refreshed, []);
+});
+
+test('scoped web clear deletes only the selected tuple and preserves the family-wide block (px-0097.04)', async (t) => {
+  const { app, deletes, refreshed, post, blocks, keyOf } = codexClearHost();
+  t.after(() => app.close());
+  const route = { provider: 'openai', model: 'models/gpt' };
+  const sameModel = { ...route, provider: 'other-provider' };
+  const sameProvider = { ...route, model: 'another-model' };
+  for (const target of [route, sameModel, sameProvider]) {
+    await blocks.block('codex', 'indefinite', 'quota', target);
+  }
+  const request = (target: object) => post(JSON.stringify({ confirm: true, family: 'codex', ...target }), {}, WEB_AGENT_RUNTIME_BLOCK_PATH);
+  const exact = await request({ route });
+  assert.equal(exact.statusCode, 200);
+  assert.equal(exact.json().status, 'completed');
+  assert.deepEqual(deletes, [keyOf('codex', route)]);
+  const survivors = [keyOf('codex'), keyOf('claude'), keyOf('codex', sameModel), keyOf('codex', sameProvider)];
+  assert.deepEqual(refreshed, [survivors]);
+  assert.equal((await blocks.query('codex', Date.now(), route)).blocked, false);
+  assert.equal((await blocks.query('codex')).blocked, true);
+
+  const family = await request({});
+  assert.equal(family.statusCode, 200);
+  assert.deepEqual(deletes, [keyOf('codex', route), 'codex']);
+  assert.deepEqual(refreshed, [survivors, survivors.slice(1)]);
 });
 
 test('web security: isLoopbackHost accepts only explicit loopback literals', () => {

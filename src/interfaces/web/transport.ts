@@ -64,3 +64,13 @@ export { isCreateMissionBody, validateWebCreateMissionRequest } from './transpor
 export type { WebCreateMissionRequest, WebCreateMissionValidation } from './transport-create-mission.js';
 
 export const WEB_CODEX_RUNTIME_BLOCK_PATH = '/api/agents/codex/runtime-block/clear';
+export const WEB_AGENT_RUNTIME_BLOCK_PATH = '/api/agents/runtime-block/clear';
+
+export interface WebAgentBlockTarget {
+  readonly family: string;
+  readonly route?: import('../../domain/agents.js').AgentBlockRoute;
+}
+
+export interface WebAgentBlockClearRequest extends WebAgentBlockTarget {
+  readonly confirm: true;
+}

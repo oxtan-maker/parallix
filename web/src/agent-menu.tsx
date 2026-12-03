@@ -1,15 +1,51 @@
 import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { WebAgentAvailability } from '../../src/interfaces/web/transport.js';
-import { durationText } from './format.js';
+import type { WebAgentAvailability, WebAgentBlockTarget } from '../../src/interfaces/web/transport.js';
+import { agentBlockLabel, durationText } from './format.js';
 
-export const AgentFamilies = createContext<readonly WebAgentAvailability[]>([]);
+export const AgentMenuContext = createContext<{
+  readonly families: readonly WebAgentAvailability[];
+  readonly clearingBlock: boolean;
+  readonly onClearBlock?: (_target: WebAgentBlockTarget) => Promise<void>;
+}>({ families: [], clearingBlock: false });
 export const AGENT_HOLD_MS = 450;
 const selectable = (family: WebAgentAvailability) => family.available && family.blockedFor.kind === 'finite' && family.blockedFor.ms === 0;
 
+function AgentMenuRow({ family, onSelect, onClearBlock, clearingBlock }: {
+  family: WebAgentAvailability;
+  onSelect: (_family: string) => void;
+  onClearBlock?: (_target: WebAgentBlockTarget) => void;
+  clearingBlock: boolean;
+}) {
+  const canSelect = selectable(family);
+  const blocked = family.blockedFor.kind === 'indefinite' || family.blockedFor.ms > 0;
+  const target = { family: family.family, ...(family.blockRoute && { route: family.blockRoute }) };
+  const label = blocked ? agentBlockLabel(target) : family.family;
+  return <div role="presentation">
+    <button type="button" role="menuitem" disabled={!canSelect}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (canSelect) { onSelect(family.family); }
+      }}
+      style={{ display: 'block', width: '100%', textAlign: 'left', padding: 8, background: 'transparent', border: 0, color: canSelect ? 'inherit' : '#8a95a2', cursor: canSelect ? 'pointer' : 'not-allowed', overflowWrap: 'anywhere' }}>
+      {label} — {canSelect ? 'available' : family.reason ?? (blocked ? 'blocked' : 'unavailable')}
+      {blocked && ` · ${durationText(family.blockedFor)}`}
+    </button>
+    {blocked && family.runtimeBlocked && onClearBlock && <button type="button" role="menuitem"
+      disabled={clearingBlock} aria-label={`Clear runtime block for ${label}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        onClearBlock(target);
+      }}
+      style={{ margin: '0 8px 8px', cursor: clearingBlock ? 'wait' : 'pointer' }}>
+      Clear…
+    </button>}
+  </div>;
+}
+
 /** One gesture owns its timer and synthesized click, including touch cancellation. */
 export function useAgentMenu(enabled: boolean, invoke: (family: string, control: HTMLButtonElement) => void) {
-  const families = useContext(AgentFamilies);
+  const { families, clearingBlock, onClearBlock } = useContext(AgentMenuContext);
   const id = useId();
   const control = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -44,6 +80,16 @@ export function useAgentMenu(enabled: boolean, invoke: (family: string, control:
     if (press.current) { suppressClick.current = true; }
     press.current = null; clearTimer();
   };
+  const selectFamily = (family: string) => {
+    if (!enabled || !control.current) { return; }
+    const button = control.current;
+    dismiss();
+    invoke(family, button);
+  };
+  const clearBlock = onClearBlock && ((target: WebAgentBlockTarget) => {
+    menu.current?.focus();
+    void onClearBlock(target);
+  });
   const view = position && enabled ? createPortal(
     <div ref={menu} id={id} role="menu" aria-label="Choose agent family" tabIndex={-1}
       onKeyDown={(event) => {
@@ -61,18 +107,8 @@ export function useAgentMenu(enabled: boolean, invoke: (family: string, control:
       style={{ position: 'fixed', ...position, zIndex: 1000, width: 244, maxHeight: 'min(300px, 80vh)', overflowY: 'auto', background: '#18212b', color: '#dce4ed', border: '1px solid #536373', borderRadius: 6, padding: 6, boxShadow: '0 6px 24px #0008' }}>
       <div style={{ fontSize: 12, padding: 6 }}>Choose agent family</div>
       {families.length === 0 && <p role="status">Agent availability unavailable. Refresh the board.</p>}
-      {families.map(family => <button key={family.family} type="button" role="menuitem" disabled={!selectable(family)}
-        onClick={(event) => {
-          event.stopPropagation();
-          if (!enabled || !selectable(family) || !control.current) { return; }
-          const button = control.current;
-          dismiss(); invoke(family.family, button);
-        }}
-        style={{ display: 'block', width: '100%', textAlign: 'left', padding: 8, background: 'transparent', border: 0, color: selectable(family) ? 'inherit' : '#8a95a2', cursor: selectable(family) ? 'pointer' : 'not-allowed' }}>
-        {family.family} — {selectable(family) ? 'available' : family.reason ?? 'unavailable'}
-        {!selectable(family) && family.blockedFor.kind === 'finite' && family.blockedFor.ms > 0
-          && ` · ${durationText(family.blockedFor)}`}
-      </button>)}
+      {families.map(family => <AgentMenuRow key={family.family} family={family}
+        onSelect={selectFamily} onClearBlock={clearBlock} clearingBlock={clearingBlock} />)}
     </div>, document.body) : null;
   return {
     view,

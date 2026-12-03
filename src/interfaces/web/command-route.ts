@@ -4,31 +4,48 @@ import type { BoardProjection } from '../../application/projections/board.js';
 import { completed, failure, rejected } from '../../application/contracts.js';
 import type { WebHostOptions } from './host.js';
 import { isEditMissionBody } from './transport-edit-mission.js';
-import { toWebBoardSnapshot, isCreateMissionBody, isInvalidWebCommandRequest, validateWebCommandRequest, WEB_CODEX_RUNTIME_BLOCK_PATH } from './transport.js';
+import { toWebBoardSnapshot, isCreateMissionBody, isInvalidWebCommandRequest, validateWebCommandRequest, WEB_AGENT_RUNTIME_BLOCK_PATH, WEB_CODEX_RUNTIME_BLOCK_PATH } from './transport.js';
 import { dispatchProjectedCommand, dispatchEditMission, dispatchCreateMission, readFreshProjection, sendCommandResult } from './host-support.js';
 import type { SharedProjectionRead } from './shared-build.js';
+import { agentFamily, type AgentBlockRoute, type AgentFamily } from '../../domain/agents.js';
+import { isPlainObject } from './transport-validation-primitives.js';
 
 export const WEB_COMMANDS_PATH = '/api/commands';
 
-export function registerCommandRoute(app: FastifyInstance, options: Pick<WebHostOptions, 'commandDispatcher' | 'clearCodexRuntimeBlock'>,
+export function registerCommandRoute(app: FastifyInstance, options: Pick<WebHostOptions, 'commandDispatcher' | 'clearAgentRuntimeBlock'>,
   readProjection?: () => Promise<SharedProjectionRead<BoardProjection>>, afterDispatch: () => Promise<void> = async () => {}) {
-  app.post(WEB_CODEX_RUNTIME_BLOCK_PATH, async (request, reply) => {
-    const body = request.body;
-    if (typeof body !== 'object' || body === null || Object.keys(body).length !== 1
-      || !('confirm' in body) || body.confirm !== true) {
-      return sendCommandResult(reply, 400, rejected('validation', 'Explicit confirmation is required to clear the Codex runtime block'));
-    }
-    const clear = options.clearCodexRuntimeBlock?.();
+  async function clearBlock(reply: FastifyReply, family: AgentFamily, route?: AgentBlockRoute, label = 'agent runtime block') {
+    const clear = options.clearAgentRuntimeBlock?.();
     if (clear === undefined) {
-      return sendCommandResult(reply, 503, failure('unavailable', 'Clearing the Codex runtime block is unavailable'));
+      return sendCommandResult(reply, 503, failure('unavailable', `Clearing the ${label} is unavailable`));
     }
     try {
-      await clear();
+      await clear(family, route);
     } catch {
-      return sendCommandResult(reply, 500, failure('execution', 'Could not clear the Codex runtime block'));
+      return sendCommandResult(reply, 500, failure('execution', `Could not clear the ${label}`));
     }
     await afterDispatch();
     return sendCommandResult(reply, 200, completed(null));
+  }
+
+  app.post(WEB_CODEX_RUNTIME_BLOCK_PATH, async (request, reply) => {
+    const body = request.body;
+    if (!isPlainObject(body) || Object.keys(body).length !== 1 || body.confirm !== true) {
+      return sendCommandResult(reply, 400, rejected('validation', 'Explicit confirmation is required to clear the Codex runtime block'));
+    }
+    return clearBlock(reply, agentFamily('codex'), undefined, 'Codex runtime block');
+  });
+
+  app.post(WEB_AGENT_RUNTIME_BLOCK_PATH, async (request, reply) => {
+    const body = request.body;
+    if (!isPlainObject(body) || body.confirm !== true) {
+      return sendCommandResult(reply, 400, rejected('validation', 'Explicit confirmation is required to clear an agent runtime block'));
+    }
+    const target = parseBlockTarget(body);
+    if (!target) {
+      return sendCommandResult(reply, 400, rejected('validation', 'Supply an agent family and, for a route block, both model and provider'));
+    }
+    return clearBlock(reply, target.family, target.route);
   });
 
   app.post(WEB_COMMANDS_PATH, async (request, reply) => {
@@ -53,6 +70,19 @@ export function registerCommandRoute(app: FastifyInstance, options: Pick<WebHost
   });
 }
 
+function parseBlockTarget(body: Record<string, unknown>): { family: AgentFamily; route?: AgentBlockRoute } | null {
+  if (Object.keys(body).some(key => key !== 'confirm' && key !== 'family' && key !== 'route')
+    || typeof body.family !== 'string') { return null; }
+  let family: AgentFamily;
+  try { family = agentFamily(body.family); } catch { return null; }
+  if (family !== body.family) { return null; }
+  if (!Object.hasOwn(body, 'route')) { return { family }; }
+  const { route } = body;
+  if (!isPlainObject(route) || Object.keys(route).length !== 2
+    || typeof route.model !== 'string' || !route.model.trim()
+    || typeof route.provider !== 'string' || !route.provider.trim()) { return null; }
+  return { family, route: { model: route.model, provider: route.provider } };
+}
 
 function validateFamily(reply: FastifyReply, agent: string | undefined,
   read: SharedProjectionRead<BoardProjection>): boolean {

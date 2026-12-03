@@ -99,7 +99,7 @@ export function TopBar({ snapshot, analytics, onNavigate, onCreate, onClearCodex
         style={{ display: 'flex', alignItems: 'center', gap: SPACE.xl, flexShrink: 1, minWidth: 0, overflowX: 'auto' }}
       >
         {snapshot.agentAvailability.map((metric) => {
-          const clearable = onClearCodex && snapshot.freshness.state === 'fresh' && metric.family === 'codex' && metric.runtimeBlocked;
+          const clearable = onClearCodex && snapshot.freshness.state === 'fresh' && metric.family === 'codex' && metric.runtimeBlocked && !metric.blockRoute;
           const Pill = clearable ? 'button' : 'div';
           return <Pill key={metric.family} title={metric.reason ?? undefined}
             {...(clearable && { type: 'button', disabled: clearingCodex, 'aria-label': 'Codex blocked. Clear runtime block', onClick: () => { void onClearCodex?.(); } })}

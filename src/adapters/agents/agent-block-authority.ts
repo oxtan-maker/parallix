@@ -45,7 +45,7 @@ function resolveAgentBlockAuthority(
   if (family.blocked || !route) { return family; }
   const override = localOverride(agent, findRouteOverride(config, agent, route), nowMs);
   if (override) { return override.blocked ? { ...override, route } : family; }
-  return routeState?.blocked ? routeState : family;
+  return routeState?.blocked ? { ...routeState, runtimeBlocked: true } : family;
 }
 
 function findRouteOverride(config: AgentConfig | null | undefined, agent: string, route: AgentBlockRoute) {

@@ -13,7 +13,7 @@ import type {
   BoardCommandDispatcher,
   BoardProgressSink,
 } from '../../application/controller/board-command.js';
-import { createWebHost, type WebAssets, type WebHostInfo, type WebMissionTerminal, type WebProviderExecution } from '../web/host.js';
+import { createWebHost, type ClearAgentRuntimeBlock, type WebAssets, type WebHostInfo, type WebMissionTerminal, type WebProviderExecution } from '../web/host.js';
 import type { LoopbackLiteral } from '../web/security.js';
 
 /**
@@ -28,8 +28,8 @@ export interface WebBoardSource {
    * through; absent or `null` when the source has no Mission authority.
    */
   readonly commandDispatcher?: BoardCommandDispatcher | null;
-  /** Clears the persisted Codex runtime block in operator state. */
-  readonly clearCodexRuntimeBlock?: () => Promise<void>;
+  /** Clears one persisted block in operator state at the requested scope. */
+  readonly clearAgentRuntimeBlock?: ClearAgentRuntimeBlock;
   /** The application's mission terminal capability, read-only part. */
   readonly missionTerminal?: WebMissionTerminal;
   /** Hints that durable state changed, so the host refreshes before its next poll. */
@@ -98,7 +98,7 @@ export async function runWebCommand(args: string[] = [], cli: WebCliOptions = {}
     commandDispatcher: cli.createBoardSource
       ? () => (source === null ? null : source.commandDispatcher ?? null)
       : undefined,
-    clearCodexRuntimeBlock: () => source?.clearCodexRuntimeBlock,
+    clearAgentRuntimeBlock: () => source?.clearAgentRuntimeBlock,
     missionTerminal: cli.createBoardSource
       ? () => source?.missionTerminal ?? null
       : undefined,

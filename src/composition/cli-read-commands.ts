@@ -102,7 +102,7 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
             // endpoint adds a route, never a second dispatch path; the controller's
             // progress sink is this host's SSE sink.
             commandDispatcher: capabilities.commandController,
-            clearCodexRuntimeBlock: blocks && (async () => { await blocks.unblock('codex'); }),
+            clearAgentRuntimeBlock: blocks && (async (family, route) => { await blocks.unblock(family, route); }),
             missionTerminal,
             providerExecution: observation.providerExecution,
             close: async () => { await observation.close(); await services.operatorState.close(); },

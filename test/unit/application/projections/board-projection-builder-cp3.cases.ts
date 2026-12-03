@@ -15,7 +15,7 @@ import { agentFamily } from '../../../../src/domain/agents.js';
 import { missionId, missionLabels } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import type {
-  AgentBlocklistRepository,
+  AgentBlockEntry, AgentBlocklistRepository,
 } from '../../../../src/application/ports/agent-blocklist.js';
 import type { BoardLaneEventRepository, OperationalHistoryRepository } from '../../../../src/application/ports/operation-history.js';
 import type { UsageRepository } from '../../../../src/application/ports/mission-measurements.js';
@@ -47,7 +47,8 @@ function createTempBacklog(files: Record<string, string>): string {
 }
 
 class MockBlocklistRepo implements AgentBlocklistRepository {
-  async findAll() { return []; }
+  constructor(readonly entries: readonly AgentBlockEntry[] = []) {}
+  async findAll() { return this.entries; }
   async findByAgent() { return undefined; }
   async save() {}
   async deleteByAgent() {}
@@ -183,6 +184,56 @@ test('BoardProjectionBuilder is wired in composition root over all six concrete 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Board availability follows effective route and family scope across refreshes (px-0097.04)', async (t) => {
+  const route = { provider: 'fixture-provider', model: 'models/fixture' };
+  const rootDir = createTempBacklog({
+    'workflow.config.json': JSON.stringify({ adapters: { agents: { models: { opencode: `${route.provider}/${route.model}` } } } }),
+  });
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const entries: AgentBlockEntry[] = [
+    { agent: 'opencode', blocked: true, until: new Date(Date.now() + 60_000).toISOString(), reason: 'route quota', route },
+    { agent: 'opencode', blocked: true, reason: 'sibling overload', route: { ...route, provider: 'sibling' } },
+    { agent: 'opencode', blocked: true, reason: 'legacy family quota' },
+  ];
+  let familyOverride: boolean | undefined;
+  let routeOverride: boolean | undefined;
+  const { builder } = composeBoardProjection({
+    rootDir, missionStore: null, repositoryId: repositoryId('test-repo'), blocklistRepo: new MockBlocklistRepo(entries),
+    historyRepo: new MockHistoryRepo(), laneEventRepo: new MockLaneEventRepo(), usageRepo: new MockUsageRepo(),
+    knownAgentFamilies: [agentFamily('opencode')], launcherProbe: () => ({ available: true, detail: null }),
+    gitFn: () => ({ status: 0, stdout: '', stderr: '' }), detectRunningSessions: () => [],
+    readAgentConfig: () => ({
+      blocklist: { opencode: familyOverride },
+      routeBlocklist: routeOverride === undefined ? [] : [{ agent: 'opencode', ...route, blocked: routeOverride }],
+    }),
+  });
+  const availability = async () => (await builder.build()).metrics.agentAvailability[0];
+  const family = await availability();
+  assert.equal(family.blockedForMs, Infinity);
+  assert.equal(family.reason, 'legacy family quota');
+  assert.equal(family.blockRoute, undefined);
+  assert.equal(family.runtimeBlocked, true);
+
+  familyOverride = false;
+  const exact = await availability();
+  assert.ok(exact.blockedForMs > 0 && exact.blockedForMs <= 60_000);
+  assert.equal(exact.reason, 'route quota');
+  assert.deepEqual(exact.blockRoute, route);
+  assert.equal(exact.runtimeBlocked, true);
+
+  routeOverride = true;
+  const local = await availability();
+  assert.equal(local.blockedForMs, Infinity);
+  assert.deepEqual(local.blockRoute, route);
+  assert.equal(local.runtimeBlocked, undefined);
+
+  routeOverride = false;
+  const unblocked = await availability();
+  assert.equal(unblocked.available, true);
+  assert.equal(unblocked.blockRoute, undefined);
+  assert.equal(unblocked.runtimeBlocked, undefined);
 });
 
 test('board without Mission authority shows only uningested inputs', async () => {

@@ -128,14 +128,20 @@ individually accessible.
 
 On the web board, hold an enabled refinement, execution, or review button with
 mouse or touch to choose an agent family for that launch. A short click keeps
-the usual automatic selection. The menu shows the server's known families and
-availability; unavailable families cannot be selected. Choosing an available
-family sends one launch request. If that family becomes unavailable, the request
-reports the problem instead of silently choosing another family.
+the usual automatic selection. The menu shows which families are available.
+Choosing an available family sends one launch request. If that family becomes
+unavailable, the request reports the problem instead of silently choosing
+another family.
+
+The picker shows the effective block's family and, for a route block, its
+provider and model. It also shows the reason and the time remaining or
+**indefinite**. Select **Clear…** next to a stored runtime block and confirm its
+scope in the browser dialog. The picker refreshes after clearing that scope.
+Other stored blocks and local configuration overrides continue to apply.
 
 With the button focused, press Arrow Down or Shift+F10 to open the menu. Use
-arrow keys, Home or End to move between available families, and Enter or Space
-to choose. Escape closes the menu and returns focus to the button; clicking
+arrow keys, Home or End to move between available families and clear actions,
+and Enter or Space to activate one. Escape closes the menu and returns focus to the button; clicking
 outside also dismisses it. Releasing a hold, cancelling a touch gesture, or
 moving away before the hold completes does not choose a family. Family choice
 is unavailable while a command is pending and does not replace a running worker.

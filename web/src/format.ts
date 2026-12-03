@@ -4,12 +4,17 @@
  * success — an omitted, null and observed-zero value each print as itself.
  */
 import type {
+  WebAgentBlockTarget,
   WebAgentAvailability,
   WebDurationMs,
   WebMissionCard,
 } from '../../src/interfaces/web/transport.js';
 import type { AnalyticsState } from './board-data.js';
 import { C } from './palette.js';
+
+export function agentBlockLabel({ family, route }: WebAgentBlockTarget): string {
+  return route ? `${family} (${route.provider}/${route.model})` : `${family} (family-wide)`;
+}
 
 /** `finite` renders as its remaining span; `indefinite` never collapses to a number. */
 export function durationText(duration: WebDurationMs): string {

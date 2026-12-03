@@ -185,7 +185,7 @@ test('AgentReadAdapter reports the effective scope for the configured route and 
   localOverride(unblockFamily);
   assert.deepEqual((await availability()).block, { kind: 'indefinite', reason: 'overload' });
   assert.deepEqual((await availability()).blockRoute, route);
-  assert.equal((await availability()).runtimeBlocked, undefined);
+  assert.equal((await availability()).runtimeBlocked, true);
   localOverride({ ...unblockFamily, routeBlocklist: [{ agent: 'custom', ...route, blocked: false }] });
   assert.deepEqual((await availability()).block, { kind: 'none' });
   assert.equal((await blocklist.findByAgent('custom', route))?.blocked, true);
@@ -195,6 +195,7 @@ test('AgentReadAdapter reports the effective scope for the configured route and 
   assert.deepEqual((await availability()).block, { kind: 'none' });
   localOverride({ ...unblockFamily, routeBlocklist: [{ agent: 'custom', provider: 'sibling', model: 'deepseek', blocked: true }] });
   assert.deepEqual((await availability()).blockRoute, { provider: 'sibling', model: 'deepseek' });
+  assert.equal((await availability()).runtimeBlocked, undefined);
   localOverride({ routeBlocklist: [{ agent: 'custom', provider: 'sibling', model: 'deepseek', blocked: false }],
     blocklist: { custom: true } });
   assert.deepEqual((await availability()).block, { kind: 'indefinite', reason: null });

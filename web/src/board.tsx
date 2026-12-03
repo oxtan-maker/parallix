@@ -1,4 +1,4 @@
-import { AgentFamilies } from './agent-menu.js';
+import { AgentMenuContext } from './agent-menu.js';
 import { MissionEditor } from './mission-editor.js';
 /**
  * The board composition: it groups the received stages into the reference's
@@ -17,7 +17,7 @@ import { VisibleCommandOutcomes } from './command-outcome.js';
 import { dispatchBoardCommand } from './board-command-controller.js';
 export { restoreActionFocus } from './board-command-controller.js';
 import { CancelConfirmation } from './cancel-confirmation.js';
-import { useCodexClear } from './codex-runtime-block.js';
+import { useRuntimeBlockClear } from './agent-runtime-block.js';
 import { AttentionRail } from './attention-rail.js';
 import { CreateMissionDialog } from './create-mission-dialog.js';
 import { DoneRail } from './done-rail.js';
@@ -223,7 +223,7 @@ cancelPrompt !== null && (
 
 export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onRefresh: () => Promise<void> }) {
   const { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal } = useBoardModel(snapshot, onRefresh);
-  const { clearingCodex, codexClearError, confirmCodexClear } = useCodexClear(onRefresh);
+  const { clearingBlock, clearError, confirmClear } = useRuntimeBlockClear(onRefresh);
   // The historical analytics family is read on its own path, off the workflow
   // observation, and renders with its own freshness (TASK-2854.04).
   const analytics = useBoardAnalytics(workflowObservationKey(snapshot.freshness));
@@ -244,7 +244,11 @@ export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onR
 
   return (
     <VisibleCommandOutcomes.Provider value={visibleOutcomes}>
-    <AgentFamilies.Provider value={snapshot.agentAvailability}>
+    <AgentMenuContext.Provider value={{
+      families: snapshot.agentAvailability,
+      clearingBlock,
+      onClearBlock: snapshot.freshness.state === 'fresh' ? confirmClear : undefined,
+    }}>
     <div ref={root} tabIndex={-1} onKeyDown={moveSelection} onClick={selectTerminal}
       style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}
       onPointerDownCapture={(event) => {
@@ -261,10 +265,10 @@ export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onR
         event.preventDefault(); event.stopPropagation();
         publishOutcome(pressed.missionId, 'Action was not sent: the control changed during the press. Select the refreshed action to try again.');
       }}>
-      {codexClearError && <p role="alert" style={{ margin: SPACE.md, color: MODAL.muted }}>{codexClearError}</p>}
+      {clearError && <p role="alert" style={{ margin: SPACE.md, color: MODAL.muted }}>{clearError}</p>}
       {view === 'flow' ? <FlowPanel snapshot={snapshot} analytics={analytics.state} onReobserve={analytics.reobserve} onNavigate={setView} /> : <>
       <TopBar snapshot={snapshot} analytics={analytics.state} onNavigate={setView} onCreate={setCreateFrom}
-        onClearCodex={confirmCodexClear} clearingCodex={clearingCodex} />
+        onClearCodex={confirmClear} clearingCodex={clearingBlock} />
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <AttentionRail reasonCards={[...intake.flatMap(stage => stage.cards), ...flight.flatMap(stage => stage.cards)]} snapshot={snapshot} selectedId={selectedId} pendingCommands={pendingCommands} onSelect={setSelectedId} onAction={(item, control, agent) => {
           const card = snapshot.stages.flatMap((stage) => stage.cards).find((candidate) => candidate.id === item.missionId);
@@ -319,7 +323,7 @@ export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onR
       <OperationLog snapshot={snapshot} />
       </>}
     </div>
-    </AgentFamilies.Provider>
+    </AgentMenuContext.Provider>
     </VisibleCommandOutcomes.Provider>
   );
 }

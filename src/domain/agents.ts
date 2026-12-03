@@ -49,7 +49,7 @@ export interface AgentAvailability {
   readonly block: AgentBlock;
   /** The effective block applies only to this route when present. */
   readonly blockRoute?: AgentBlockRoute;
-  /** The effective block is a persisted family-wide runtime block. */
+  /** The effective block is persisted at its route or family scope. */
   readonly runtimeBlocked?: true;
   /**
    * Why the launcher is unavailable (`launcher missing`, `launcher

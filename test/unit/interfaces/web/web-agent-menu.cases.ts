@@ -129,7 +129,9 @@ test('timed Claude block shows its reason and countdown on board and picker thro
     await act(async () => { button.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
     const claude = () => [...page.window.document.querySelectorAll<DomButton>('[role="menuitem"]')].find(item => item.textContent.includes('claude'))!;
     assert.equal(claude().disabled, true);
+    assert.match(claude().textContent, /claude \(family-wide\)/);
     assert.match(claude().textContent, /parsed: Claude 5-hour limit · 1m 30s/);
+    assert.equal(page.window.document.querySelector('button[aria-label^="Clear runtime block"]'), null);
     assert.ok(page.mount.querySelector(`[title="${reason}"]`));
     assert.match(page.mount.textContent, /blocked · 1m 30s/);
     await page.rerender({ ...board, agentAvailability: board.agentAvailability.map(metric => metric.family === 'claude'
@@ -140,5 +142,54 @@ test('timed Claude block shows its reason and countdown on board and picker thro
     assert.equal(page.mount.querySelector(`[title="${reason}"]`), null);
     assert.doesNotMatch(page.mount.textContent, /blocked · 1m 30s/);
     assert.equal(page.calls.length, 0);
+  } finally { await page.close(); }
+});
+
+test('picker confirms the selected route, refreshes, and retains other effective blocks (px-0097.04)', async () => {
+  const board = familyBoard();
+  const route = { provider: 'openai', model: 'models/fixture' };
+  const localRoute = { provider: 'local', model: 'fixture' };
+  const availableCodex = board.agentAvailability[0];
+  board.agentAvailability[0] = { ...availableCodex, available: false, blockedFor: { kind: 'finite', ms: 90_000 },
+    blockRoute: route, runtimeBlocked: true, reason: 'overloaded' };
+  board.agentAvailability[1] = { family: 'custom', available: false, blockedFor: { kind: 'indefinite' },
+    blockRoute: localRoute, reason: 'local override' };
+  board.agentAvailability[2] = { ...board.agentAvailability[2], runtimeBlocked: true };
+  let refreshed = 0;
+  const page = await renderBoard({ board, refresh: async () => { refreshed++; } });
+  try {
+    const action = page.mount.querySelector<DomButton>('button[data-action-kind="active:execute"]')!;
+    await act(async () => { action.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    const menu = page.window.document.querySelector('[role="menu"]')!;
+    const routeLabel = 'codex (openai/models/fixture)';
+    const clearRoute = () => menu.querySelector<DomButton>(`[aria-label="Clear runtime block for ${routeLabel}"]`);
+    const clearFamily = () => menu.querySelector<DomButton>('[aria-label="Clear runtime block for claude (family-wide)"]');
+    assert.ok([...menu.querySelectorAll<DomButton>('button')].find(button => button.textContent.includes('overloaded'))?.disabled);
+    assert.match(menu.textContent, /codex \(openai\/models\/fixture\) — overloaded · 1m 30s/);
+    assert.match(menu.textContent, /claude \(family-wide\) — usage blocked · indefinite/);
+    assert.match(menu.textContent, /custom \(local\/fixture\) — local override · indefinite/);
+    assert.equal(menu.querySelector('[aria-label="Clear runtime block for custom (local/fixture)"]'), null);
+    assert.ok(clearFamily());
+
+    window.confirm = message => {
+      assert.equal(message, `Clear the local runtime block for ${routeLabel}?`);
+      return false;
+    };
+    await act(async () => { clearRoute()!.click(); });
+    assert.equal(page.calls.length, 0);
+    window.confirm = () => true;
+    await act(async () => { clearRoute()!.click(); });
+    assert.deepEqual(payload(page.calls), { confirm: true, family: 'codex', route });
+    assert.equal(refreshed, 1);
+    assert.ok(clearRoute());
+
+    await page.rerender({ ...board, agentAvailability: [availableCodex, ...board.agentAvailability.slice(1)] });
+    assert.ok(menu.isConnected);
+    assert.match(menu.textContent, /codex — available/);
+    assert.equal(clearRoute(), null);
+    assert.ok(clearFamily());
+    await act(async () => { clearFamily()!.click(); });
+    assert.deepEqual(JSON.parse(String(page.calls[1].body)), { confirm: true, family: 'claude' });
+    assert.equal(refreshed, 2);
   } finally { await page.close(); }
 });
