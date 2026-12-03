@@ -244,26 +244,26 @@ test('throughputSeries skip fallback produces empty series', () => {
   assert.equal(series.series.length, 0);
 });
 
-// ---------------------------------------------------------------------------
-// SC3: Lifecycle review-bounce rate with missingHistoryFallback
-// ---------------------------------------------------------------------------
-
+// Lifecycle review-bounce rate
 test('reviewBounceRateSeries returns estimate fallback when no lifecycle history exists', () => {
   const series = reviewBounceRateSeries([], [now]);
   assert.equal(series.missingHistoryFallback, 'estimate');
   assert.equal(series.series.length, 0);
 });
 
-test('reviewBounceRateSeries derives bounces from lifecycle events, not review-fix telemetry', () => {
+test('reviewBounceRateSeries counts lifecycle events through each inclusive cutoff (px-0088.04)', () => {
   const transitions = [
     { missionId: id1, from: 'active' as const, to: 'review' as const, trigger: 'submit-for-review' as const, actor: 'codex', occurredAt: earlier },
     { missionId: id1, from: 'review' as const, to: 'active' as const, trigger: 'request-changes' as const, actor: 'codex', occurredAt: now },
-    { missionId: id2, from: 'active' as const, to: 'review' as const, trigger: 'submit-for-review' as const, actor: 'codex', occurredAt: earlier },
+    { missionId: id2, from: 'active' as const, to: 'review' as const, trigger: 'submit-for-review' as const, actor: 'codex', occurredAt: later },
   ];
-  const series = reviewBounceRateSeries(transitions, [now]);
+  const series = reviewBounceRateSeries(transitions, [earlier, now, later]);
   assert.equal(series.missingHistoryFallback, 'estimate');
-  assert.equal(series.series[0]?.value, 0.5);
-  assert.equal(series.series[0]?.observationCount, 2);
+  assert.deepEqual(series.series, [
+    { at: earlier, value: 0, observationCount: 1 },
+    { at: now, value: 1, observationCount: 1 },
+    { at: later, value: 0.5, observationCount: 2 },
+  ]);
 });
 
 test('reviewBounceRateSeries reports no value when no mission has entered review', () => {

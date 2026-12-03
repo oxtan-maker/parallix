@@ -1,7 +1,7 @@
 import type { MissionId } from '../../domain/mission.js';
 import type { MissionTransition } from '../../domain/mission-workflow.js';
 import type { MissionOutcome } from '../../domain/usage.js';
-import { agentRuntimeMinutes, deriveLaneIntervals, outcomesCompletedInWindow } from './metrics.js';
+import { agentRuntimeMinutes, deriveLaneIntervals, outcomesCompletedInWindow, reviewPassagesByMission } from './metrics.js';
 import type { DecisionWindow } from '../../domain/decision-window.js';
 
 // ---------------------------------------------------------------------------
@@ -170,39 +170,6 @@ function dwellMinutesByMission(
     dwell.set(interval.missionId, (dwell.get(interval.missionId) ?? 0) + minutes);
   }
   return dwell;
-}
-
-/** Per mission: whether it ever entered review, and how often it bounced out. */
-export interface ReviewPassage {
-  readonly enteredReview: boolean;
-  readonly bounces: number;
-}
-
-/**
- * Read each mission's review passage from lane history.
- *
- * A bounce is a recorded `review → active` transition. This is deliberately not
- * `pr_fix_rounds`: that column counts what a usage row claimed about a review,
- * while the lane events record what the board actually did, and the two diverge
- * whenever a round was never written to telemetry.
- */
-export function reviewPassagesByMission(
-  transitions: readonly MissionTransition[],
-): ReadonlyMap<MissionId, ReviewPassage> {
-  const passages = new Map<MissionId, { enteredReview: boolean; bounces: number }>();
-  for (const transition of transitions) {
-    const passage = passages.get(transition.missionId)
-      ?? { enteredReview: false, bounces: 0 };
-    if (transition.to === 'review') { passage.enteredReview = true; }
-    if (transition.from === 'review' && transition.to === 'active') {
-      passage.bounces += 1;
-      // A mission can only bounce out of review if it was in review, even when
-      // the entering transition itself was never recorded.
-      passage.enteredReview = true;
-    }
-    passages.set(transition.missionId, passage);
-  }
-  return passages;
 }
 
 // ---------------------------------------------------------------------------

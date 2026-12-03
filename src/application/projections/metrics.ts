@@ -95,6 +95,38 @@ function transitionsOf(
 // Review bounce rate — lifecycle review → active transitions
 // ---------------------------------------------------------------------------
 
+/** Per mission: whether it ever entered review, and how often it bounced out. */
+export interface ReviewPassage {
+  readonly enteredReview: boolean;
+  readonly bounces: number;
+}
+
+/**
+ * Read each mission's review passage from lane history.
+ *
+ * A bounce is a recorded `review → active` transition. This is deliberately not
+ * `pr_fix_rounds`: that column counts what a usage row claimed about a review,
+ * while the lane events record what the board actually did, and the two diverge
+ * whenever a round was never written to telemetry.
+ */
+export function reviewPassagesByMission(
+  transitions: readonly MissionTransition[],
+): ReadonlyMap<MissionId, ReviewPassage> {
+  const passages = new Map<MissionId, { enteredReview: boolean; bounces: number }>();
+  for (const transition of transitions) {
+    const passage = passages.get(transition.missionId)
+      ?? { enteredReview: false, bounces: 0 };
+    if (transition.to === 'review') { passage.enteredReview = true; }
+    if (transition.from === 'review' && transition.to === 'active') {
+      passage.bounces += 1;
+      // The bounce establishes a review passage even if the entry is missing.
+      passage.enteredReview = true;
+    }
+    passages.set(transition.missionId, passage);
+  }
+  return passages;
+}
+
 /**
  * Compute lifecycle review bounces per mission that entered review.
  *
@@ -112,17 +144,7 @@ export function reviewBounceRateSeries(
   }
   return {
     series: instants.map((at) => {
-      const passages = new Map<MissionId, { enteredReview: boolean; bounces: number }>();
-      for (const transition of scoped) {
-        if (transition.occurredAt > at) { continue; }
-        const passage = passages.get(transition.missionId) ?? { enteredReview: false, bounces: 0 };
-        if (transition.to === 'review') { passage.enteredReview = true; }
-        if (transition.from === 'review' && transition.to === 'active') {
-          passage.enteredReview = true;
-          passage.bounces += 1;
-        }
-        passages.set(transition.missionId, passage);
-      }
+      const passages = reviewPassagesByMission(scoped.filter((transition) => transition.occurredAt <= at));
       const entered = [...passages.values()].filter((passage) => passage.enteredReview);
       const bounces = entered.reduce((total, passage) => total + passage.bounces, 0);
       return { at, value: entered.length === 0 ? null : bounces / entered.length, observationCount: entered.length };

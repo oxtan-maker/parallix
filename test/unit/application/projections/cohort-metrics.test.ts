@@ -21,7 +21,8 @@ import { COHORT_REPORT_COLUMNS, LOW_SAMPLE_MARKER, renderCohortComparison } from
 import { statsCohorts, parseCohortArgs } from '../../../../src/adapters/cli/commands/stats-cohorts.js';
 import { createStatisticsCommand, type StatsCompositionOptions } from '../../../../src/composition/stats.js';
 import type { UsageRecord } from '../../../../src/application/ports/mission-measurements.js';
-import { LOW_SAMPLE_THRESHOLD, UNASSIGNED_COHORT, compareCohorts, groupIntoCohorts, percentile75, type CohortMetrics, type CohortComparison, reviewPassagesByMission } from '../../../../src/application/projections/cohorts.js';
+import { LOW_SAMPLE_THRESHOLD, UNASSIGNED_COHORT, compareCohorts, groupIntoCohorts, percentile75, type CohortMetrics, type CohortComparison } from '../../../../src/application/projections/cohorts.js';
+import { reviewBounceRateSeries, reviewPassagesByMission } from '../../../../src/application/projections/metrics.js';
 import { missionCohortMetadata } from '../../../../src/application/projections/metrics-read-adapter.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { MissionTransition } from '../../../../src/domain/mission-workflow.js';
@@ -603,12 +604,36 @@ describe("Review bounce rate — SC4", () => {
     assert.deepEqual(passages.get(missionId(CLEAN)), { enteredReview: true, bounces: 0 });
   });
 
-  test('SC4: a mission that never entered review is excluded from the rate denominator', () => {
-    const abandoned = missionId('task-2347.09-never-reviewed');
-    const passages = reviewPassagesByMission([
-      ...TRANSITIONS,
-      { missionId: abandoned, from: 'backlog', to: 'active', trigger: 'activate', actor: 'codex', occurredAt: '2026-08-01T09:00:00Z' },
+  test('Board and label cohorts agree on incomplete review history for the same members (px-0088.04)', () => {
+    const bounced = missionId(BOUNCED_B);
+    const clean = missionId(CLEAN);
+    const neverReviewed = missionId('task-2347.09-never-reviewed');
+    const cutoff = '2026-08-01T15:00:00Z';
+    const transitions: readonly MissionTransition[] = [
+      ...TRANSITIONS.filter(transition => transition.missionId !== bounced || transition.to !== 'review'),
+      { missionId: neverReviewed, from: 'backlog', to: 'active', trigger: 'activate', actor: 'codex', occurredAt: '2026-08-01T09:00:00Z' },
+    ];
+    const passages = reviewPassagesByMission(transitions);
+    assert.deepEqual(passages.get(bounced), { enteredReview: true, bounces: 1 });
+    assert.deepEqual(passages.get(neverReviewed), { enteredReview: false, bounces: 0 });
+
+    const outcomes = [
+      missionOutcome({ missionId: bounced, closedAt: cutoff, labels: missionLabels(['experiment']) }),
+      missionOutcome({ missionId: clean, closedAt: cutoff, labels: missionLabels(['experiment', 'clean']) }),
+      missionOutcome({ missionId: neverReviewed, closedAt: cutoff, labels: missionLabels(['experiment', 'never-reviewed']) }),
+    ];
+    const { cohorts } = compareCohorts({ outcomes, transitions, dimension: 'label' });
+    assert.deepEqual(cohorts.map(cohort => [cohort.key, cohort.n, cohort.reviewBounceRate, cohort.observationCounts.reviewBounce]), [
+      ['experiment', 3, 0.5, 2],
+      ['clean', 1, 0, 1],
+      ['never-reviewed', 1, null, 0],
     ]);
-    assert.deepEqual(passages.get(abandoned), { enteredReview: false, bounces: 0 });
+    for (const cohort of cohorts) {
+      const members = new Set(outcomes.filter(outcome => outcome.labels.some(label => label === cohort.key)).map(outcome => outcome.missionId));
+      const board = reviewBounceRateSeries(transitions, [cutoff], members);
+      assert.deepEqual(board.series, [
+        { at: cutoff, value: cohort.reviewBounceRate, observationCount: cohort.observationCounts.reviewBounce },
+      ]);
+    }
   });
 });
