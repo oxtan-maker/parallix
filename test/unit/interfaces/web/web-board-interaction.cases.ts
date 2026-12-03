@@ -212,7 +212,7 @@ test('board conflict refreshes without retry and preserves the typed outcome', a
     await act(async () => { page.mount.querySelector<DomButton>('button[aria-label^="px "][aria-label*=" — enabled"]')!.click(); });
     assert.equal(page.calls.length, 1);
     assert.equal(refreshed, 1);
-    assert.match(page.mount.querySelector('[role="status"]')?.textContent ?? '', /stale action.*refreshed action/i);
+    assert.match(page.mount.querySelector('[role="status"]')?.textContent ?? '', /stale action.*refreshed Mission state/i);
   } finally { await page.close(); }
 });
 

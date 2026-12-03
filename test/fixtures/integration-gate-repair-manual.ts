@@ -7,6 +7,11 @@ import { workflowBoard } from './workflow-board.js';
 import { fixtureMission } from './mission-builders.js';
 import { agentFamily } from '../../src/domain/agents.js';
 import { missionId, missionLabels } from '../../src/domain/mission.js';
+import { runPhaseGates } from '../../src/adapters/config/repository-gates.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateResult } from '../../src/adapters/verification/integration-verification-proof.js';
+import { retainedFailureBrief } from '../../src/application/integrate/tests-action.js';
+import { RepairCheckpointService } from '../../src/application/repair-checkpoint-service.js';
+import { resolveConfiguration } from '../../src/composition/config.js';
 import {
   applyReviewerCommand,
   changeRevision,
@@ -15,6 +20,7 @@ import {
 } from '../../src/domain/review.js';
 
 const entry = path.resolve('build/px.mjs');
+const shippedPolicy = path.resolve('config/verification-policy/time-policy.json');
 
 function executableSource(): string {
   return `#!${process.execPath}
@@ -98,7 +104,50 @@ function runCli(root: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   return output;
 }
 
-async function scenario(name: string, gateKeys: string[]): Promise<void> {
+async function retainedRecheck(store: Awaited<ReturnType<typeof workflowBoard>>['store'], slug: string, worktree: string,
+  env: NodeJS.ProcessEnv, revision: string): Promise<void> {
+  const configuration = resolveConfiguration(env);
+  const result = await runPhaseGates('integration', {
+    slug, checkoutPath: worktree, configuration, verificationEvidence: createIntegrationVerificationEvidencePort(configuration),
+    log: console.log, error: console.log,
+  });
+  assert.equal(result.ok, false);
+  const failed = readIntegrationGateResult(worktree);
+  assert.ok(failed?.gateRunId);
+  assert.deepEqual(failed.outcomes.map(outcome => outcome.result), ['passed', 'failed']);
+  const failure = retainedFailureBrief(failed, true);
+  assert.ok(failure);
+  const refs = await new RepairCheckpointService(store).openTestsRepair(slug, worktree, revision, failure);
+  assert.equal(refs.length, 1);
+  runCli(worktree, env, 'checkpoint', 'record', '--slug', slug, '--name', refs[0].name,
+    '--criterion', 'feature ships', '--evidence', 'feature.txt', '--next', 'Resume the approved tests recheck');
+
+  const gitStatePath = (name: string) => path.resolve(worktree, git(worktree, 'rev-parse', '--git-path', name));
+  fs.writeFileSync(gitStatePath('retained-recheck-fixed'), '');
+  const transcript = runCli(worktree, env, 'review', slug);
+  console.log(transcript);
+  assert.match(transcript, new RegExp(`unit reused pass from run ${failed.gateRunId} on ${revision}`));
+  assert.match(transcript, /repair started/);
+  const launches = fs.readFileSync(gitStatePath('retained-recheck-trace'), 'utf8').trim().split('\n');
+  assert.deepEqual(launches, ['unit', 'repair', 'repair']);
+  const passed = readIntegrationGateResult(worktree);
+  assert.ok(passed?.gateRunId && passed.status === 'passed');
+  assert.notEqual(passed.gateRunId, failed.gateRunId);
+  assert.equal(passed.revision, revision);
+  assert.deepEqual(passed.outcomes.map(outcome => [outcome.key, outcome.result, outcome.reusedFrom]), [
+    ['unit', 'passed', { gateRunId: failed.gateRunId, revision, result: 'passed' }], ['repair', 'passed', undefined],
+  ]);
+  const settled = await store.load(missionId(slug));
+  assert.ok(settled.kind === 'found' && settled.mission.checkpoints.find(cp => cp.name === refs[0].name)?.repair?.verified);
+  const status = runCli(worktree, env, 'status', slug);
+  console.log(status);
+  assert.match(status, /integration tests passed/);
+  assert.match(status, /Human review due:/);
+  assert.ok(!fs.existsSync(env.PARALLIX_MANUAL_AGENT_LOG!));
+  console.log(JSON.stringify({ launches, failedRun: failed.gateRunId, receipt: passed.gateRunId, revision, outcomes: passed.outcomes }));
+}
+
+async function scenario(name: string, gateKeys: string[], retained = false): Promise<void> {
   const fixture = await workflowBoard(1, { cli: { command: process.execPath, args: [entry] } });
   const slug = fixture.slugs[0];
   const worktree = path.join(fixture.root, 'worktrees', fixture.slugs[0]);
@@ -117,8 +166,9 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
     FORCE_COLOR: '0',
     PATH: `${bin}:${process.env.PATH}`,
   };
-  for (const key of ['PARALLIX_WORKFLOW_OPERATION', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_MISSION_TERMINAL',
-    'PARALLIX_MISSION_SOCKET', 'PARALLIX_OPERATION_CAPTURE']) { delete env[key as keyof typeof env]; }
+  for (const key of ['PARALLIX_GATE_OWNER', 'PARALLIX_WORKFLOW_OPERATION', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_MISSION_TERMINAL',
+    'PARALLIX_MISSION_SOCKET', 'PARALLIX_OPERATION_CAPTURE', 'PARALLIX_AGENT_LAUNCH', 'PARALLIX_VERIFICATION_WORKFLOW',
+    'PARALLIX_CLI_COMMAND', 'PARALLIX_CLI_ENTRYPOINT']) { delete env[key as keyof typeof env]; }
   try {
     fs.mkdirSync(bin);
     for (const executable of ['opencode', 'codex']) {
@@ -127,8 +177,10 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
     fs.mkdirSync(path.join(fixture.root, 'backlog', 'tasks'), { recursive: true });
     fs.mkdirSync(path.join(fixture.root, 'config'), { recursive: true });
     fs.writeFileSync(path.join(fixture.root, '.gitignore'), '.workflow/\nparallix.db*\n');
+    if (retained) { fs.copyFileSync(shippedPolicy, path.join(fixture.root, 'config', 'time-policy.json')); }
     const config = {
       product: { name: 'manual-gate-repair' },
+      ...(retained ? { verificationPolicy: { artifact: 'config/time-policy.json' } } : {}),
       adapters: {
         terminal: { host: 'pipe', whenUnavailable: 'fallback' },
         tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
@@ -136,7 +188,10 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
         review: { provider: 'none' },
         verification: { command: ':' },
         agents: { models: { custom: 'stub/manual' }, runners: { custom: 'opencode' } },
-        gates: { requirePreIntegration: true, preIntegration: gateKeys.map((key, index) => ({
+        gates: { requirePreIntegration: true, preIntegration: retained ? [
+          { key: 'unit', order: 1, command: 'echo unit >> "$(git rev-parse --git-path retained-recheck-trace)"' },
+          { key: 'repair', order: 2, after: ['unit'], command: 'echo repair >> "$(git rev-parse --git-path retained-recheck-trace)"; test -f "$(git rev-parse --git-path retained-recheck-fixed)" || { echo defect >&2; exit 7; }' },
+        ] : gateKeys.map((key, index) => ({
           key, order: index + 1,
           command: `test -f ${key}.ok || { echo "${key} failed" >&2; exit ${index + 2}; }`,
         })) },
@@ -177,7 +232,7 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
       repositoryId: loaded.mission.repositoryId,
       title: `Manual ${name} gate repair`,
       labels: missionLabels(['ai_sdlc']),
-      status: 'integration', assignee: implementer,
+      status: retained ? 'review' : 'integration', assignee: implementer,
       checkpoints: [{ missionId: missionId(slug), name: 'CP-1', rawFilename: 'CP-1.md', firstLine: 'CP-1',
         goalCheck: [{ criterion: 'feature ships', evidence: 'feature.txt' }], nextActionText: 'integrate' }],
       brief: { goal: 'Exercise gate repair', why: 'Manual E2E proof', scope: 'feature.txt', outOfScope: [] },
@@ -186,6 +241,7 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
         decidedAt: '2026-11-16T08:30:00.000Z', comment: 'Approved manual fixture', source: { kind: 'local' } }),
     }), loaded.version);
 
+    if (retained) { await retainedRecheck(fixture.store, slug, worktree, env, revision); return; }
     runCli(worktree, env, 'integrate', slug);
     const status = runCli(worktree, env, 'status', slug);
     const repairLines = status.split('\n').filter(line => line.includes('Repair incident:'));
@@ -220,5 +276,8 @@ async function scenario(name: string, gateKeys: string[]): Promise<void> {
 }
 
 assert.ok(fs.existsSync(entry), 'run npm run build before the manual probe');
-await scenario('one', ['gate-one']);
-await scenario('multi', ['gate-one', 'gate-two']);
+if (process.argv.includes('--retained-recheck')) { await scenario('retained recheck', [], true); }
+else {
+  await scenario('one', ['gate-one']);
+  await scenario('multi', ['gate-one', 'gate-two']);
+}

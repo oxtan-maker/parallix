@@ -6,7 +6,8 @@ import { selectAgent, assertAgentSupported, resolveNoOutputWatchdogConfig } from
 import { type BlockContext } from "./agent-block-selection.js";
 import { resolveSandboxProfile } from "../process/bubblewrap.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
-import type { SessionLaunchPolicy, SessionRole } from "../../domain/session.js";
+import type { SessionLaunchPolicy, SessionRole, SessionRouteKey } from "../../domain/session.js";
+import type { AgentBlockRoute } from '../../domain/agents.js';
 
 
 export interface LaunchResultLike {
@@ -21,7 +22,7 @@ export interface LaunchResultLike {
 
 export type AgentLog = (text: string) => unknown;
 
-export type AgentBlockWriter = (agent: string, until: string, options?: { reason?: string }) => { reason?: string | null } | Promise<{ reason?: string | null }>;
+export type AgentBlockWriter = (agent: string, until: string, options?: { reason?: string; route?: AgentBlockRoute }) => { reason?: string | null } | Promise<{ reason?: string | null }>;
 
 export type AgentFailureDetails = Pick<AgentProcessResult, 'status' | 'signal' | 'stdout' | 'stderr'> & { exitInfo?: string };
 
@@ -35,6 +36,7 @@ export interface StartAgentOptions {
   exclude?: string[] | Set<string>;
   onLimitHit?: (event: { agent: string; until: string; source?: string }) => unknown;
   launchAdmission?: import('../../application/ports/repair-agent-launch.js').AgentLaunchAdmission;
+  launchHistory?: Pick<import('../../application/ports/operation-history.js').OperationalHistoryRepository, 'append'>;
   onLaunch?: (event: { agent: string; model: string | null; invocation: AgentInvocation | null | undefined; startedAtMs: number; runId?: string | null }) => unknown | Promise<unknown>;
   /**
    * A persisted workflow decision can finish an agent's assignment before the
@@ -50,7 +52,7 @@ export interface StartAgentOptions {
   updateAgentBlockFn?: AgentBlockWriter;
   selectAgentFn?: typeof selectAgent;
   resolveAgentModelFn?: typeof resolveAgentModel;
-  isAgentBlockedFn?: (agent: string) => boolean | Promise<boolean>;
+  isAgentBlockedFn?: (agent: string, route?: AgentBlockRoute) => boolean | Promise<boolean>;
   /** Checked application port for session markers (architecture migration cutover). */
   sessionMarkerPort?: SessionMarkerPort;
   /** Whether this launch may resume its normal session or requires fresh context. */
@@ -100,7 +102,7 @@ export type StartAgentLoopDeps = {
   agentOverride: string | undefined;
   log: AgentLog;
   selectAgentFn: typeof selectAgent;
-  isAgentBlockedFn: (agent: string) => boolean | Promise<boolean>;
+  isAgentBlockedFn: NonNullable<StartAgentOptions['isAgentBlockedFn']>;
   assertAgentSupportedFn: typeof assertAgentSupported;
   resolveAgentModelFn: typeof resolveAgentModel;
   detectLimitHitFn: typeof detectLimitHit;
@@ -109,6 +111,7 @@ export type StartAgentLoopDeps = {
   onLaunch: StartAgentOptions['onLaunch'];
   authoritativeCompletion?: StartAgentOptions['authoritativeCompletion'];
   launchAdmission?: StartAgentOptions['launchAdmission'];
+  launchHistory?: () => Promise<NonNullable<StartAgentOptions['launchHistory']>>;
   onLimitHit: StartAgentOptions['onLimitHit'];
   sessionMarkerPort: SessionMarkerPort | undefined;
   worktree: string | undefined;
@@ -130,6 +133,7 @@ export type StartAgentLoopState = {
   chosen: string | undefined;
   tried: Set<string>;
   launched: Set<string>;
+  blocked: Set<string>;
   agentErrors: Map<string, AgentFailureDetails>;
   lastLaunchSignal?: string | null;
   iteration: number;
@@ -145,8 +149,10 @@ export type PreparedLaunch = {
   sessionId: string | null;
   launchSessionMarkerPort: SessionMarkerPort | undefined;
   sessionRole: SessionRole | null;
+  sessionRouteKey: SessionRouteKey | undefined;
   actualPrompt: string;
   model: string | null;
+  blockRoute?: AgentBlockRoute;
   watchdogConfig: ReturnType<typeof resolveNoOutputWatchdogConfig>;
   customReservation: { release: () => void; bindChild: (_pid?: number) => void } | null;
   effectiveProfile: ReturnType<typeof resolveSandboxProfile> | null;

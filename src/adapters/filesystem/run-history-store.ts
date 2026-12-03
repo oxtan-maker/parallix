@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { incidentDirName } from '../../application/recovery-evidence.js';
-import { effectiveRunState } from '../../application/run-history.js';
+import { effectiveRunState, readRunRecord } from '../../application/run-history.js';
 import { attributeRunRecord, legacyMissionTokens, retainedRunRecord } from '../../application/mission-terminal-compat.js';
 import { missionId } from '../../domain/mission.js';
 import { resolveCanonicalRepositoryId } from '../git/repository-identity.js';
@@ -48,6 +48,7 @@ export interface OpenRunCaptureInput {
   readonly identity: Pick<RunRecord, 'missionId' | 'repositoryId' | 'role' | 'family' | 'attempt' | 'runner'>;
   readonly captureKind?: 'agent' | 'coordinator';
   readonly runId: string;
+  readonly startedAt?: string;
   readonly operationGeneration?: number | null;
   readonly revision?: string | null;
   readonly configuredModel?: string | null;
@@ -136,10 +137,8 @@ export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: str
   const moved: string[] = [];
   for (const { runsDir } of missionHistoryLocations(worktree, identity.missionId, null)) {
     for (const runId of runHistoryFileSystem.listDirs(runsDir)) {
-      const raw = runHistoryFileSystem.readText(path.join(runsDir, runId, RUN_RECORD_FILE));
-      let record: Partial<RunRecord> | null = null;
-      try { record = raw ? JSON.parse(raw) as Partial<RunRecord> : null; } catch { record = null; }
-      if (!record || record.runId !== runId || attributeRunRecord(identity, record, { legacy: true }, owner.repositoryKey).kind !== 'attributed') { continue; }
+      const read = readRunRecord({ fs: runHistoryFileSystem, runsDir }, runId);
+      if (!read.ok || attributeRunRecord(identity, read.record, { legacy: true }, owner.repositoryKey).kind !== 'attributed') { continue; }
       const destination = path.join(target, runId);
       if (fs.existsSync(destination)) { continue; }
       ensureHistoryRoot(repositoryRoot);
@@ -149,6 +148,8 @@ export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: str
       moved.push(runId);
     }
   }
+  // A move into the canonical store must still honor the transcript count and age limits.
+  if (moved.length > 0) { retireOldRuns(target, Date.now()); }
   return moved;
 }
 
@@ -344,7 +345,7 @@ export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
   const recordPath = path.join(dir, RUN_RECORD_FILE);
   let finished: RunRecord | null = null;
   const sessions: string[] = [];
-  const startedAt = now().toISOString();
+  const startedAt = input.startedAt ?? now().toISOString();
   let operationId: string | null = null;
   let terminalHost = input.terminalHost;
   let tmuxSocketPath = input.tmuxSocketPath ?? null;

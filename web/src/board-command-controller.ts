@@ -28,9 +28,9 @@ function isRequestKind(kind: WebCommandAction['kind']): kind is 'workflow:stop' 
 
 async function publishCommandResult(result: Awaited<ReturnType<typeof sendCommand>>, card: WebMissionCard, action: WebCommandAction, context: BoardCommandContext) {
   const { onRefresh, publishOutcome } = context;
-  if (result.error?.kind === 'conflict') {
+  if (result.error?.kind === 'conflict' || result.status === 'rejected') {
     await onRefresh();
-    publishOutcome(card.id, `${result.error.message} Select the refreshed action to try again.`);
+    publishOutcome(card.id, `${result.error?.message ?? 'Action refused.'} Review the refreshed Mission state.`);
     return;
   }
   if (result.status === 'accepted') {
@@ -40,10 +40,14 @@ async function publishCommandResult(result: Awaited<ReturnType<typeof sendComman
   }
   if (result.status !== 'completed') { publishOutcome(card.id, result.error?.message ?? result.status); return; }
   await onRefresh();
-  publishOutcome(card.id, action.kind === 'mission:cancel'
-    ? `Cancelled ${card.id}: its lifecycle rows are gone and its card has left the board.`
-    : action.kind === 'workflow:stop' ? `Stopped run for ${card.id}; mission retained.`
-    : `${action.display} ${result.value !== null && typeof result.value === 'object' && 'phase' in result.value && result.value.phase === 'completed' ? 'completed' : 'started'}.`);
+  publishOutcome(card.id, completedCommandMessage(card, action, result.value));
+}
+
+function completedCommandMessage(card: WebMissionCard, action: WebCommandAction, value: unknown): string {
+  if (action.kind === 'mission:cancel') { return `Cancelled ${card.id}: its lifecycle rows are gone and its card has left the board.`; }
+  if (action.kind === 'workflow:stop') { return `Stopped run for ${card.id}; mission retained.`; }
+  const completed = value !== null && typeof value === 'object' && 'phase' in value && value.phase === 'completed';
+  return `${action.display} ${completed ? 'completed' : 'started'}.`;
 }
 
 export async function dispatchBoardCommand(card: WebMissionCard, action: WebCommandAction, control: HTMLButtonElement | undefined, context: BoardCommandContext, agent?: string) {

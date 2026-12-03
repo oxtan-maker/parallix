@@ -15,6 +15,7 @@ import { missionId } from '../domain/mission.js';
 import { repositoryId } from '../domain/repository.js';
 import type { MissionTerminalScope } from './ports/mission-terminal.js';
 import { resolveMissionSession } from './mission-terminal-compat.js';
+import { legacyLaunchHistory } from './run-launch-history.js';
 import { getRun, readRunPage, searchRuns, showRun, stripTerminalControl } from './run-history.js';
 import type { RunHistoryScope, RunSummary } from './run-history.js';
 import { MAX_RUN_SEARCH_HITS, MAX_RUN_SEARCH_SCAN_BYTES, MAX_RUN_STREAM_BYTES, MAX_RUNS_PER_MISSION, RUN_HISTORY_RETENTION_MS } from './run-history-types.js';
@@ -237,6 +238,8 @@ export function createMissionTerminalService(deps: MissionTerminalServiceDeps): 
       const { runs, unattributed } = indexHistory(deps.store, identity, attributed);
       return { ok: true as const, runs: runs.map(entry => entry.run), unattributed };
     }),
+    legacyLaunchHistory: (mission, recordingAt, recordedIds) => withIdentity(mission, identity =>
+      ({ ok: true as const, ...legacyLaunchHistory(deps.store, identity, recordingAt, recordedIds) })),
     show: (mission, ref, context) => withIdentity(mission, identity => {
       const found = indexHistory(deps.store, identity).runs.find(entry => entry.run.record.runId === ref.runId);
       return found ? showRun(found.scope, ref, context) : fail('missing', `no retained run ${ref.runId} in this Mission (it may have been retired)`);

@@ -17,13 +17,18 @@ import test, { describe } from 'node:test';
 import type { MissionStore } from '../../../../src/application/domain-ports.js';
 import type { BoardProjection } from '../../../../src/application/projections/board.js';
 import { buildBoardMetrics, buildBoardProjection } from '../../../../src/application/projections/board.js';
-import { type BoardLane, type MissionCard } from '../../../../src/application/projections/mission-board.js';
+import { projectReviewRecoveryCard, projectWorkflowCard } from '../../../../src/application/projections/workflow-board.js';
+import { projectMissionCard, type BoardLane, type MissionCard } from '../../../../src/application/projections/mission-board.js';
 import type { ExecutionActivity } from '../../../../src/application/recording/execution-activity-recorder.js';
 import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { Mission, MissionId, MissionStatus } from '../../../../src/domain/mission.js';
 import { missionId, missionLabels } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
+import { applyImplementerCommand, changeRevision, requestReviewIntervention, reviewFindingId } from '../../../../src/domain/review.js';
+import { automaticWorkflowRefusal, workflowEligible, workflowRecoveryRefusal } from '../../../../src/domain/workflow-command-policy.js';
+import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
+import { approvedReview, pendingReview, requestedChangesReview } from '../../../fixtures/mission-builders.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 
 // ── Orphaned active mission attention (was attention-orphaned-active-observable.test.ts) ──
@@ -157,7 +162,6 @@ test('attention active mission with live work stays quiet', async () => {
 
 test('a delivered Mission stays out of automatic attention and admits an explicit closeout retry (px-0095.07)', async () => {
   const delivered = mission('task-done', 'done');
-  const { workflowEligible } = await import('../../../../src/domain/workflow-command-policy.js');
   for (const closedAt of [null, '2026-12-02T10:00:00Z']) {
     const candidate = { ...delivered, status: 'done' as const, closedAt };
     assert.equal(workflowEligible('integrate:merge', candidate), false);
@@ -166,6 +170,45 @@ test('a delivered Mission stays out of automatic attention and admits an explici
   const { projection } = await board(storeFor([delivered]));
   const item = projection.attentionQueue.find((i) => i.missionId === missionId('task-done'));
   assert.equal(item, undefined, 'a done mission must never surface an orphaned-active item');
+});
+
+test('workflow recovery permits only the named lifecycle control (PX-0095.10)', () => {
+  const cases = [
+    { action: 'stop-and-confirm', allowed: null },
+    { action: 'refuse-unconfirmed', allowed: null },
+    { action: 'operator-decision', allowed: null },
+    { action: 'operator-decision', restartCommand: 'active:execute', allowed: 'active' },
+    { action: 'operator-decision', restartCommand: 'review:submit', allowed: 'review' },
+    { action: 'operator-decision', restartCommand: 'integrate:merge', allowed: 'integrate' },
+    { action: 'acknowledge-and-resume', allowed: 'review' },
+    { action: 'acknowledge-and-resume', restartCommand: 'active:execute', allowed: 'active' },
+  ] as const;
+  for (const { allowed, ...recovery } of cases) {
+    const guidance = `Recovery requires ${recovery.action}`;
+    for (const control of ['active', 'review', 'integrate'] as const) {
+      assert.equal(workflowRecoveryRefusal(control, { ...recovery, guidance }), control === allowed ? null : guidance,
+        `${JSON.stringify(recovery)} for ${control}`);
+    }
+  }
+});
+
+test('automatic execution and review honor durable operator stops (PX-0095.10)', () => {
+  const active = mission('task-operator-stop', 'active');
+  const review = requestReviewIntervention(pendingReview(active.id), {
+    requestedAt: '2026-10-23T10:00:00Z', requestedBy: 'workflow', reason: 'MAX_ATTEMPTS',
+  });
+  const intervention = { ...active, review };
+  for (const command of ['active:execute', 'review:submit'] as const) {
+    assert.equal(automaticWorkflowRefusal(command, active, false), null);
+    const stopped = automaticWorkflowRefusal(command, active, true);
+    assert.equal(stopped?.kind, 'workflow-stopped');
+    assert.match(stopped.message, /requires an explicit restart/);
+    const operatorDecision = automaticWorkflowRefusal(command, intervention, false);
+    assert.equal(operatorDecision?.kind, 'review-intervention');
+    assert.match(operatorDecision.message, /Review stopped for the operator \(MAX_ATTEMPTS\)/);
+    assert.deepEqual(automaticWorkflowRefusal(command, intervention, true), operatorDecision);
+  }
+  assert.equal(automaticWorkflowRefusal('integrate:merge', intervention, true), null, 'integration has separate eligibility');
 });
 
 test('planned active checkpoint awaiting operator decision is manual attention (TASK-2799)', async () => {
@@ -191,7 +234,6 @@ test('planned active checkpoint awaiting operator decision is manual attention (
     assert.match(item.reason.kind === 'none' ? '' : item.reason.detail, /Required design decision is unresolved/);
     assert.equal(item.card.checkpointEvidence[0]?.goalCheck.length, 0);
     assert.equal(item.card.commands.find(command => command.command === 'active')?.enabled, false);
-    const { workflowEligible } = await import('../../../../src/domain/workflow-command-policy.js');
     assert.equal(workflowEligible('active:execute', blocked, 'enter', true), true, 'explicit operator resume remains eligible');
     assert.equal(JSON.stringify(blocked), before, 'projection does not mutate durable Mission evidence');
   } finally {
@@ -343,6 +385,29 @@ describe("Attention queue ranking and sources —", () => {
       ?.commands.every(command => !command.enabled));
   });
 
+  test('settled workflow history leaves the next verification action dispatchable (TASK-2883.03)', () => {
+    const card = makeCard('task-settled-review', 'review');
+    const operation: WorkflowOperation = {
+      id: 'review-workflow', repositoryId: card.repositoryId, missionId: card.id, requestKey: 'review',
+      command: 'review:submit', generation: 1, phase: 'executing', providerStarted: true,
+      agent: 'codex', reviewer: 'custom', originalStatus: 'review', previousAssignee: null,
+      owner: { pid: 123, identity: 'review-owner' }, createdAt: '2026-10-23T10:00:00Z',
+      updatedAt: '2026-10-23T10:01:00Z', reason: null,
+    };
+    for (const phase of ['accepted', 'executing', 'stopping'] as const) {
+      const current = project([{ ...card, workflowOperation: { ...operation, phase } }]);
+      assert.equal(current.attentionQueue[0]?.action, null, phase);
+    }
+    for (const phase of ['completed', 'blocked', 'interrupted', 'stopped'] as const) {
+      const settled = project([{ ...card, workflowOperation: { ...operation, phase, owner: null } }]);
+      assert.deepEqual(settled.attentionQueue[0]?.action, { kind: 'review:submit', display: 'px review task-settled-review' }, phase);
+    }
+    const settled = { ...card, workflowOperation: { ...operation, phase: 'completed' as const, owner: null } };
+    assert.deepEqual(project([{ ...settled, commands: [] }]).attentionQueue, []);
+    const liveSession: MissionCard['liveSession'] = { missionId: card.id, family: agentFamily('codex') };
+    assert.deepEqual(project([{ ...settled, liveSession }]).attentionQueue, []);
+  });
+
   test('retains failed idle review recovery when active is disabled (TASK-2814)', () => {
     const projection = project([makeCard('task-review-failed', 'review', {
       blockingReason: 'Workflow exited with status 1',
@@ -353,6 +418,143 @@ describe("Attention queue ranking and sources —", () => {
     })]);
     assert.equal(projection.attentionQueue.length, 1);
     assert.equal(projection.attentionQueue[0]?.action?.kind, 'review:submit');
+  });
+
+  test('ownerless review preparation in active selects review instead of starting execute (PX-0095.10)', async () => {
+    const card = { ...makeCard('task-settled-review', 'active', {
+      blockingReason: 'Review preparation must submit the current round before reviewer setup',
+      commands: [{ command: 'active', enabled: true, reason: null }, { command: 'review', enabled: true, reason: null }],
+    }), reviewPhase: 'reviewing' as const, reviewPreparationPending: true };
+    const observed = await projectReviewRecoveryCard(card, async () => ({
+      workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+    }));
+    assert.deepEqual(project([observed]).attentionQueue[0]?.action,
+      { kind: 'review:submit', display: 'px review task-settled-review' });
+    assert.equal(observed.commands.find(command => command.command === 'active')?.enabled, false);
+  });
+
+  test('an exhausted approved review still offers an operator continuation once ownership settles (PX-0095.10)', async () => {
+    const card = { ...makeCard('task-approved-stop', 'review', {
+      commands: [{ command: 'review', enabled: true, reason: null }, { command: 'integrate', enabled: true, reason: null }],
+    }), reviewPhase: 'approved' as const, reviewApproved: true, reviewHumanStop: 'action limit 40 reached' };
+    const observed = await projectReviewRecoveryCard(card, async () => ({
+      workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+    }));
+    assert.deepEqual(project([observed]).attentionQueue[0]?.action,
+      { kind: 'review:submit', display: 'px review task-approved-stop', operatorOnly: true });
+    assert.match(observed.reviewRecovery?.guidance ?? '', /bounded headroom.*retains prior approval/);
+    assert.equal(observed.reviewApproved, true);
+    assert.equal(observed.commands.find(command => command.command === 'integrate')?.enabled, false);
+  });
+
+  test('an exhausted counter or outstanding verification requires direct operator review (PX-0095.10)', async () => {
+    const card = { ...makeCard('task-approved-recovery', 'review', {
+      commands: [{ command: 'review', enabled: true, reason: null }, { command: 'integrate', enabled: true, reason: null }],
+    }), reviewPhase: 'approved' as const, reviewApproved: true, reviewRound: 4 };
+    const cases = [
+      { facts: { reviewPhase: 'reviewing' as const, reviewApproved: false,
+        verificationFacts: { ...card.verificationFacts, reviewPhase: 'reviewing' as const },
+        reviewActions: { used: 40, limit: 40, limitHit: null } },
+        detail: 'The autonomous Review budget is exhausted (40 used, configured limit 40).' },
+      { facts: { reviewApproved: true, verificationFacts: { ...card.verificationFacts, reviewPhase: 'approved' as const, checkpointRepairPending: true } },
+        detail: 'Retained verification requires an operator decision on the approval.' },
+    ];
+    for (const { facts, detail } of cases) {
+      const observed = await projectReviewRecoveryCard({ ...card, ...facts }, async () => ({
+        workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+      }));
+      const [item] = project([observed]).attentionQueue;
+      assert.equal(item.action, null);
+      assert.deepEqual(item.reason, { kind: 'blocking', detail: `${detail} Run px review ${card.id} directly as the operator.` });
+      assert.equal(observed.reviewRecovery?.humanStop, null);
+      assert.equal(observed.reviewApproved, facts.reviewApproved);
+      assert.ok(observed.commands.every(command => !command.enabled));
+    }
+  });
+
+  test('a manual stop requires an explicit restart and an unconfirmed stop offers no launch (PX-0095.10)', async () => {
+    const card = makeCard('task-manual-stop', 'active');
+    const operation = { id: 'operator-stop', repositoryId: card.repositoryId, missionId: card.id,
+      command: 'active:execute' as const, requestKey: 'stop', generation: 2, phase: 'stopped' as const,
+      providerStarted: false, agent: null, reviewer: null, originalStatus: 'active' as const, previousAssignee: null,
+      owner: null, createdAt: '2026-10-23T10:00:00Z', updatedAt: '2026-10-23T10:01:00Z', reason: 'Stopped by operator' };
+    const stopped = await projectReviewRecoveryCard(projectWorkflowCard(card, operation), async () => ({
+      workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+    }));
+    assert.equal(project([stopped]).attentionQueue[0]?.action, null);
+    assert.match(stopped.reviewRecovery?.guidance ?? '', /explicitly restart with px active task-manual-stop/);
+    assert.equal(stopped.commands[0].enabled, true);
+
+    const pending = { ...operation, phase: 'stopping' as const, reason: 'Termination unconfirmed' };
+    const waiting = await projectReviewRecoveryCard(projectWorkflowCard(card, pending), async () => ({
+      workflow: pending, liveness: { workflow: null, coordinator: null, execution: null, reviewer: null },
+    }));
+    assert.equal(project([waiting]).attentionQueue[0]?.action, null);
+    assert.match(waiting.reviewRecovery?.guidance ?? '', /Stop is pending.*Termination unconfirmed/);
+    assert.ok(waiting.commands.every(command => !command.enabled));
+  });
+
+  test('a settled stop names an eligible operator restart after the lane changed (PX-0095.10)', async () => {
+    const slug = 'task-stopped-after-handoff';
+    const cases = [
+      { stopped: 'active:execute', lane: 'review', control: 'review', restart: 'review:submit' },
+      { stopped: 'rebase:run', lane: 'review', control: 'review', restart: 'review:submit' },
+      { stopped: 'review:submit', lane: 'integration', control: 'integrate', restart: 'integrate:merge' },
+    ] as const;
+    for (const row of cases) {
+      const aggregate = { ...mission(slug, row.lane), review: row.lane === 'review' ? pendingReview(slug) : approvedReview(slug) };
+      const card = projectMissionCard(aggregate, {
+        latestGate: 'passed', reviewApproval: null, currentWork: null, activityOperationId: 'review-dry-run', blockingReason: null, flags: [],
+      });
+      const stopped = await projectReviewRecoveryCard(projectWorkflowCard(card, {
+        id: 'stopped-workflow', missionId: card.id, repositoryId: card.repositoryId, command: row.stopped, phase: 'stopped',
+        requestKey: 'stop', generation: 2, originalStatus: 'active', providerStarted: true, agent: null, reviewer: null,
+        previousAssignee: null, owner: null, createdAt: '2026-10-23T10:00:00Z', updatedAt: '2026-10-23T10:01:00Z', reason: 'Stopped by operator',
+      }), async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }));
+      assert.equal(stopped.reviewRecovery?.restartCommand, row.restart, row.stopped);
+      assert.match(stopped.reviewRecovery?.guidance ?? '', new RegExp(`explicitly restart with px ${row.control} ${slug}`));
+      assert.equal(stopped.commands.find(command => command.command === row.control)?.enabled, true);
+      assert.deepEqual(stopped.commands.filter(command => command.enabled && command.command !== 'cancel').map(command => command.command), [row.control]);
+      assert.equal(project([stopped]).attentionQueue[0]?.action, null, 'the restart stays with the operator');
+    }
+  });
+
+  test('a settled workflow stop preserves the pending contract decision (PX-0095.10)', async () => {
+    const blockingReason = 'Authorized required checks changed during repair; operator decision required before review preparation.';
+    const card = { ...makeCard('task-stopped-contract', 'review', { blockingReason }), blockerRequiresOperator: true };
+    const stopped = await projectReviewRecoveryCard(projectWorkflowCard(card, {
+      id: 'stopped-workflow', missionId: card.id, repositoryId: card.repositoryId,
+      command: 'review:submit', phase: 'stopped', requestKey: 'stop', generation: 2,
+      originalStatus: 'review', providerStarted: false, agent: null, reviewer: null,
+      previousAssignee: null, owner: null, createdAt: '2026-10-23T10:00:00Z', updatedAt: '2026-10-23T10:01:00Z', reason: 'Stopped by operator',
+    }), async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }));
+    assert.equal(stopped.blockingReason, blockingReason);
+    assert.equal(stopped.stoppedWorkflow, 'review:submit');
+    assert.equal(stopped.reviewRecovery?.action, 'operator-decision');
+    assert.equal(stopped.reviewRecovery?.guidance, blockingReason);
+    assert.deepEqual(stopped.commands, [{ command: 'review', enabled: false, reason: blockingReason }]);
+    assert.equal(project([stopped]).attentionQueue[0]?.action, null);
+  });
+
+  test('a fixing round retains its active repair even when a prior response exists (PX-0095.10)', async () => {
+    const slug = 'task-findings-recovery';
+    const requested = requestedChangesReview(slug, { startedAt: '2026-10-23T10:00:00Z', decidedAt: '2026-10-23T10:01:00Z' });
+    const resolved = applyImplementerCommand(requested, { type: 'submit-resolution', respondedAt: '2026-10-23T10:02:00Z',
+      resolutions: [{ findingId: reviewFindingId('fixture-finding'), kind: 'fixed', evidence: 'previous response' }], resultingRevision: changeRevision('fixture-repair') });
+    const reopened: typeof resolved = { ...resolved, rounds: [{ ...resolved.rounds[0], phase: 'fixing' }] };
+    for (const review of [requested, reopened, resolved]) {
+      const card = projectMissionCard({ ...mission(slug, 'review'), review }, {
+        latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+      });
+      assert.equal(card.reviewPreparationPending, review !== requested, 'the retained response is a preparation fact in either phase');
+      const observed = await projectReviewRecoveryCard(card, async () => ({
+        workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+      }));
+      const repair = review !== resolved;
+      assert.equal(project([observed]).attentionQueue[0]?.action?.kind, repair ? 'active:execute' : 'review:submit');
+      assert.equal(observed.commands.find(command => command.command === 'active')?.enabled, repair);
+      assert.match(observed.reviewRecovery?.guidance ?? '', new RegExp(`px ${repair ? 'active' : 'review'} ${slug}`));
+    }
   });
 
   const diagnostics = [

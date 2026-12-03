@@ -1,5 +1,6 @@
 import type { AgentFamily } from './agents.js';
 import type { ChangeRevision, Review, ReviewFinding } from './review.js';
+import { reviewerRequirementRevision } from './reviewer-policy.js';
 
 export type ReviewerResultDecision = 'approved' | 'changes-requested' | 'unknown';
 export type ReviewerResultOutcome = 'completed' | 'missing-output';
@@ -48,11 +49,9 @@ export function attributeReviewerRun(review: Review, roundNumber: number, family
   if (!runId.trim()) { throw new Error('Reviewer result run ID cannot be empty'); }
   const round = review.rounds.at(-1);
   if (!round || round.number !== roundNumber) { return review; }
+  const revision = reviewerRequirementRevision(round);
   const results = [...(round.reviewerResults ?? [])];
-  let index = -1;
-  for (let candidate = results.length - 1; candidate >= 0; candidate--) {
-    if (results[candidate]?.agentFamily === family && !results[candidate]?.runId) { index = candidate; break; }
-  }
+  const index = results.findLastIndex(result => result.agentFamily === family && result.revision === revision && !result.runId);
   if (index < 0) { return review; }
   results[index] = { ...results[index]!, runId };
   const [first, ...rest] = review.rounds;

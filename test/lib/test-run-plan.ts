@@ -16,6 +16,7 @@ import { pathToFileURL } from 'node:url';
 import { UNIT_TEST_BUDGET_MS, UNIT_TEST_HEADROOM_MS, onGitHubActions } from './unit-test-budget-reporter.mjs';
 import { readCpuBudgetPolicy, positiveCpuBudget } from './test-cpu-policy.mjs';
 import { selectTierFiles, suiteIdentity, type TierFileSelection } from './test-tier-selection.js';
+export { runCoveredEarlyCi } from './covered-early-ci.js';
 // Re-export so the test/lib surface stays the single authority entry point for
 // coverage and the regression test.
 export { selectTierFiles };
@@ -51,6 +52,7 @@ export interface TestRunPlanOptions {
   availableParallelism?: number;
   /** Reuse a single filesystem snapshot when comparing multiple suite plans. */
   tierFiles?: TierFileSelection;
+  coveredCiShardWorkers?: 4 | 5;
 }
 
 export interface TestRunPlan {
@@ -62,6 +64,8 @@ export interface TestRunPlan {
   runsIntegrationLocalSuite: boolean;
   unitTestCpuBudgetMs: number;
   unitTestHeadroomMs: number | null;
+  coveredEarlyCi: boolean;
+  executionRoot: string;
 }
 
 // TASK-2591 (ADR 0062): the coverage contract formerly enforced through c8.
@@ -308,7 +312,9 @@ export function buildTestRunPlan(options: TestRunPlanOptions): TestRunPlan {
   // Profiling may opt into a bounded worker-count matrix without changing the
   // repository defaults. Invalid values retain the lane's bounded default.
   const requestedIntegrationConcurrency = Number(process.env.PARALLIX_INTEGRATION_TEST_CONCURRENCY);
-  const integrationTestConcurrency = Number.isInteger(requestedIntegrationConcurrency)
+  const integrationTestConcurrency = options.coveredCiShardWorkers !== undefined
+    ? Math.min(options.coveredCiShardWorkers, availableParallelism)
+    : Number.isInteger(requestedIntegrationConcurrency)
     && requestedIntegrationConcurrency >= 1
     && requestedIntegrationConcurrency <= 8
     ? requestedIntegrationConcurrency
@@ -336,6 +342,8 @@ export function buildTestRunPlan(options: TestRunPlanOptions): TestRunPlan {
   ];
 
   return {
+    executionRoot,
+    coveredEarlyCi: options.coverage === true && requestedArgs.length === 1 && requestedArgs[0] === '--integration-ci',
     testNode,
     testFiles,
     runsIntegrationSuite,

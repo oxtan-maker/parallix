@@ -67,6 +67,8 @@ export interface OperationalHistoryRepository {
   findByTypes?(_types: readonly string[]): Promise<readonly OperationalHistoryEntry[]>;
   /** Selected analytical event families for an explicit Mission population. */
   findByTypesForMissions?(_types: readonly string[], _missionIds: readonly string[], _repositoryId: string): Promise<readonly OperationalHistoryEntry[]>;
+  /** Earliest timestamp in these event families, across repositories. */
+  earliestCreatedAtForTypes?(_types: readonly string[]): Promise<string | null>;
   /** Append-only revision for selected analytical families, without loading their payloads. */
   revisionForTypes?(_types: readonly string[]): Promise<string>;
   /** Minimal first observation for legacy Missions with no lane-transition history. */

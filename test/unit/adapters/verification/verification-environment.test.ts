@@ -3,7 +3,7 @@ import type { GitOptions } from '../../../../src/adapters/git/git.js';
 import test, { mock } from 'node:test';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import assert from 'node:assert/strict';
-import { verificationEnvironment } from '../../../../src/adapters/config/verification-environment.js';
+import { verificationEnvironment, verificationEnvironmentInputs } from '../../../../src/adapters/config/verification-environment.js';
 import { resolveConfiguration, workflowExecutionConfiguration } from '../../../../src/composition/config.js';
 import { inheritWorkflowAuthorization } from '../../../../src/composition/workflow-authorization.js';
 import { authorizedOperationId, configureMissionWriteAuthorization } from '../../../../src/application/ports/mission-write-authorization.js';
@@ -93,17 +93,31 @@ test('declared review preparation gates keep their command and checkout without 
   const command = 'npm test -- --integration owning-suite.test.ts';
   const configuration = resolveConfiguration(inherited);
   const calls: unknown[] = [];
+  mock.method(product, 'usesAdmittedVerification', () => false);
+  mock.method(git, 'git', () => ({ status: 1, stdout: '' }));
   mock.method(git, 'runToExit', (bin: string, args: string[], options: GitOptions) => {
     calls.push([bin, args, options.cwd]);
     assert.equal(options.stdio, undefined);
     assert.deepEqual(options.env, verificationEnvironment(configuration.forwardedEnvironment));
     return { status: 0, stdout: '', stderr: '' };
   });
-  // Application process port is backed by the injected runToExit double above.
-  const { run: runDeclaredGate } = createReviewPreparationPorts(configuration).process;
-  const result = await runDeclaredGate('bash', ['-c', command], { cwd: '/checkout' });
-  assert.equal(result.status, 0);
+  const result = await createReviewPreparationPorts(configuration).declaredGateExecution.run([command], '/checkout', () => {});
+  assert.equal(result.ok, true);
   assert.deepEqual(calls, [['bash', ['-c', command], '/checkout']]);
+});
+
+test('gate proof inputs omit workflow and capture attribution while the launch retains both (TASK-2883.01)', () => {
+  const input = resolveConfiguration({ ...inherited, PARALLIX_OPERATION_CAPTURE: 'capture-a' });
+  const first = buildGateEnv('handoff', 'task-parent', '/checkout', input.forwardedEnvironment);
+  const later = workflowExecutionConfiguration(resolveConfiguration({ ...inherited, PARALLIX_OPERATION_CAPTURE: 'capture-b' }), 'later', 4);
+  const second = buildGateEnv('integration', 'task-parent', '/checkout', later.forwardedEnvironment);
+  assert.equal(first.PARALLIX_VERIFICATION_WORKFLOW, '3:parent-workflow');
+  assert.equal(second.PARALLIX_VERIFICATION_WORKFLOW, '4:later');
+  assert.equal(second.PARALLIX_OPERATION_CAPTURE, 'capture-b');
+  assert.notDeepEqual(verificationEnvironmentInputs(first, false), verificationEnvironmentInputs(second, false));
+  assert.deepEqual(verificationEnvironmentInputs(first, true), verificationEnvironmentInputs(second, true));
+  assert.notDeepEqual(verificationEnvironmentInputs(first, true),
+    verificationEnvironmentInputs({ ...second, PATH: '/other-toolchain' }, true));
 });
 
 test('repository verification preserves command, toolchain and output mode (TASK-2750)', () => {

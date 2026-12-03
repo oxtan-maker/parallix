@@ -19,6 +19,7 @@ import { ReviewSubmissionService } from '../../src/application/review-submission
 /** Submit after the fixture has supplied its verified revision and checkpoint evidence. */
 export async function submitFixtureReview(input: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'> & {
   slug: string; worktree: string; revision: string; reviewer: AgentFamily; implementer: string; occurredAt: string; changeIdentity?: ChangeIdentityPort;
+  submittedPr?: { id: string; url: string | null };
 }): Promise<{ ok: boolean; error?: string }> {
   const { store, lifecycle, slug, worktree, revision, reviewer, implementer, occurredAt } = input;
   const recorder = makeRecorder();
@@ -28,7 +29,7 @@ export async function submitFixtureReview(input: Pick<ReviewPreparationMissionSe
   }));
   return await service.submit(slug, {
     rootDir: worktree, branch: `mission/${slug}`, missionDirPath: worktree, forgejoUser: implementer,
-    reviewer, submittedPr: null, checkpoint: null, occurredAt,
+    reviewer, submittedPr: input.submittedPr ?? null, checkpoint: null, occurredAt,
     missionServicesFn: async () => ({ store, lifecycle,
       checkpoints: { record: async () => { throw new Error('fixture has recorded evidence'); } },
       nel: { recordNel: async () => { throw new Error('fixture submission does not measure NEL'); } } }),
@@ -184,8 +185,8 @@ export function makePorts(recorder: Recorder, overrides: ReviewPreparationOverri
       eligibleAgentsForStep: () => ['claude', 'codex'],
       selectAgent: () => 'codex',
     },
-    process: {
-      run: async (_cmd: string, args: string[]) => { recorder.spawned.push(args[1]); return { status: 0, stdout: '', stderr: '' }; },
+    declaredGateExecution: {
+      run: async commands => { recorder.spawned.push(...commands); return { ok: true }; },
     },
     missionServices: async () => ({
       checkpoints: { record: async () => ({ durableEvidence: [],  status: 'completed' as const }) },
@@ -211,7 +212,7 @@ export function makePorts(recorder: Recorder, overrides: ReviewPreparationOverri
     productConfig: mergeFixturePort(base.productConfig, overrides.productConfig),
     agents: mergeFixturePort(base.agents, overrides.agents),
     agentSelection: mergeFixturePort(base.agentSelection, overrides.agentSelection),
-    process: mergeFixturePort(base.process, overrides.process),
+    declaredGateExecution: mergeFixturePort(base.declaredGateExecution, overrides.declaredGateExecution),
     missionServices: 'missionServices' in overrides ? overrides.missionServices : base.missionServices,
   };
 }

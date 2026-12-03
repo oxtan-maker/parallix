@@ -276,7 +276,7 @@ test('a refused prepared launch settles its reservation without invoking a provi
   let launches = 0; let releases = 0;
   const prepared: Parameters<typeof launchPrepared>[0] = {
     launcher: () => { launches++; return { result: { status: 0 } }; },
-    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null,
+    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null, sessionRouteKey: undefined,
     actualPrompt: 'fixture', model: null, watchdogConfig: null, effectiveProfile: null, nativeSandbox: false,
     customReservation: { bindChild: () => {}, release: () => { releases++; } },
     runner: null,
@@ -572,7 +572,7 @@ test('operator cancellation finalizes observed run metadata before re-raising th
       });
       return { invocation: { command: 'pi', args: [], options: { cwd: worktree } }, resultPromise };
     },
-    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null,
+    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null, sessionRouteKey: undefined,
     actualPrompt: 'review the branch', model: 'configured-model', watchdogConfig: null,
     customReservation: null, effectiveProfile: null, nativeSandbox: false, runner: 'pi',
   };

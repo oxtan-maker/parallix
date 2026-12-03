@@ -1,6 +1,6 @@
 import * as fmt from '../../application/presentation/cli-format.js';
 import type { Capability } from '../../application/contracts.js';
-import type { BoardCommandDispatcher } from '../../application/controller/board-command.js';
+import type { BoardCommandDispatcher, BoardCommandRequest } from '../../application/controller/board-command.js';
 import type { MissionCancelResult } from '../../application/mission-cancel-service.js';
 
 export interface CancelCliRequest {
@@ -34,7 +34,7 @@ export function createCancelCommand(
   logFn: (_message: string) => void = fmt.log.plain,
   exitFn: (_code: number) => void = (code) => { process.exitCode = code; },
 ) {
-  return async (args: string[]) => {
+  return async (args: string[], actor: BoardCommandRequest['actor'] = 'automation') => {
     const request = parseCancelCliRequest(args);
     if (!request.confirmed) {
       logFn(fmt.status('FAIL', `Refusing to cancel ${fmt.slug(request.slug)} without confirmation.`));
@@ -48,6 +48,7 @@ export function createCancelCommand(
       operationId: `cancel-${Date.now()}`,
       kind: 'mission:cancel',
       missionId: request.slug,
+      actor,
       capabilities: new Set(['mission:cancel' as Capability] as const),
     });
     if (outcome.status !== 'completed' || outcome.value === undefined) {

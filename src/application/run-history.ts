@@ -100,15 +100,23 @@ export function observeRunExecution(record: RunRecord, state: RunState, scope: P
   return 'stopped';
 }
 
-function readRecord(scope: RunHistoryScope, runId: string): RunLookup {
+export function readRunRecord(scope: Pick<RunHistoryScope, 'runsDir' | 'fs'>, runId: string):
+  { readonly ok: true; readonly record: RunRecord } | { readonly ok: false; readonly error: RunHistoryErrorKind; readonly detail: string } {
   if (!isRunHistoryId(runId)) { return { ok: false, error: 'access-denied', detail: `not a run id of this Mission: ${runId}` }; }
   const raw = scope.fs.readText(join(scope.runsDir, runId, RUN_RECORD_FILE));
   if (raw === null) { return { ok: false, error: 'missing', detail: `no retained run ${runId} in this Mission (it may have been retired)` }; }
   let record: RunRecord;
   try { record = JSON.parse(raw) as RunRecord; } catch { return { ok: false, error: 'malformed', detail: `run record ${runId} is not valid JSON` }; }
-  if (record.runId !== runId) { return { ok: false, error: 'malformed', detail: `run record ${runId} names another run` }; }
+  if (record?.runId !== runId) { return { ok: false, error: 'malformed', detail: `run record ${runId} names another run` }; }
   try { record = retainedRunRecord(record); }
   catch { return { ok: false, error: 'malformed', detail: `run record ${runId} has an invalid agent family` }; }
+  return { ok: true, record };
+}
+
+function readRecord(scope: RunHistoryScope, runId: string): RunLookup {
+  const found = readRunRecord(scope, runId);
+  if (!found.ok) { return found; }
+  const { record } = found;
   if (scope.acceptRecord && !scope.acceptRecord(record)) { return { ok: false, error: 'malformed', detail: `run record ${runId} is not attributed to this scope` }; }
   const state = effectiveRunState(record, scope.isAlive);
   let executionProbeUnavailable = false;

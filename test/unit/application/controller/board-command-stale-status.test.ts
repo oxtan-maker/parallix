@@ -16,6 +16,7 @@ test('authoritative status change rejects confirmation before the effect is call
   const { ports, calls } = makeExecutePorts();
   const controller = new BoardCommandController(ports, undefined, {}, undefined, authoritativeMission);
   const request: BoardCommandRequest = {
+    actor: 'board',
     operationId: 'task-2425-race',
     kind: 'active:execute',
     missionId: 'task-2425',
@@ -39,6 +40,7 @@ test('CLI dispatch without a board status snapshot accepts the authoritative mis
   const controller = new BoardCommandController(ports, undefined, {}, undefined, authoritativeMission);
 
   const result = await controller.dispatch({
+    actor: 'board',
     operationId: 'task-2425-cli',
     kind: 'active:execute',
     missionId: 'task-2425',

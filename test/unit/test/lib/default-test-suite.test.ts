@@ -1,6 +1,7 @@
 import { INTEGRATION_CI_TESTS, AGENT_E2E_TESTS } from '../../../lib/test-categories.js';
 import { INTEGRATION_LOCAL_TESTS } from '../../../lib/test-categories.js';
 import { buildTestRunPlan } from '../../../lib/test-run-plan.js';
+import * as runnerPlan from '../../../lib/test-run-plan.js';
 import { readCpuBudgetPolicy, suiteCpuBudget } from '../../../lib/test-cpu-policy.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -11,9 +12,117 @@ import { UNIT_TEST_HEADROOM_MS } from '../../../lib/unit-test-budget-reporter.mj
 import { withCoverageReporters } from '../../../lib/test-run-plan.js';
 import { discoverSuites, EARLY_CI_CPU_CUTOFF_MS, selectTierFiles, type LaneRegistry } from '../../../lib/test-tier-selection.js';
 import { unitProcessPartition } from '../../../lib/unit-process-partition.js';
+import { validateShardManifest } from '../../../lib/covered-shard-result.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..', '..', '..', '..');
+
+test('configured covered early CI dispatches assigned suites to kub2 (px-0096.02)', async () => {
+  const plan = buildTestRunPlan({
+    executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage: true,
+    probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+  });
+  const remote: string[][] = [];
+  const local: string[][] = [];
+  type Operations = {
+    enabled: boolean;
+    hosted: boolean;
+    admitRemote: () => Promise<{ run: (suites: string[]) => Promise<void>; close: () => Promise<void> }>;
+    runLocal: (suites: string[]) => Promise<void>;
+    publish: () => Promise<void>;
+  };
+  const runLocal = async (suites: string[]) => { local.push(suites); };
+  // The parent has only the whole-population local route. Keep its behavior
+  // as the baseline so the regression fails on the empty remote assignment.
+  const { runCoveredEarlyCi = async () => { await runLocal(plan.testFiles); } } = runnerPlan as typeof runnerPlan & {
+    runCoveredEarlyCi?: (candidate: typeof plan, operations: Operations) => Promise<boolean | void>;
+  };
+  await runCoveredEarlyCi(plan, {
+    enabled: true, hosted: false,
+    admitRemote: async () => ({ run: async suites => { remote.push(suites); }, close: async () => {} }),
+    runLocal,
+    publish: async () => {},
+  });
+  assert.ok(remote[0]?.length, 'covered early CI must send a nonempty suite assignment to kub2');
+  assert.equal(remote.length, 1);
+  assert.equal(local.length, 1);
+  assert.deepEqual([...local[0], ...remote[0]].sort(), plan.testFiles.toSorted());
+});
+
+test('only configured workstation covered early CI probes for remote admission', async () => {
+  for (const [requestedArgs, coverage, enabled, hosted, probes] of [
+    [['--integration-ci'], true, false, false, 0],
+    [['--integration-ci'], true, true, true, 0],
+    [['--integration-ci-all'], true, true, false, 0],
+    [['--integration-ci'], false, true, false, 0],
+    [['--integration-ci'], true, true, false, 1],
+  ] as const) {
+    const plan = buildTestRunPlan({
+      executionRoot: REPO_ROOT, requestedArgs: [...requestedArgs], coverage,
+      probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+    });
+    const admitRemote = test.mock.fn(async () => null);
+    const handled = await runnerPlan.runCoveredEarlyCi(plan, {
+      enabled, hosted, admitRemote,
+      runLocal: async () => { assert.fail('the caller owns ordinary local fallback'); },
+      publish: async () => { assert.fail('a split did not run'); },
+    });
+    assert.equal(handled, false);
+    assert.equal(admitRemote.mock.callCount(), probes);
+  }
+});
+
+test('covered early CI waits for both launched shards after remote failure and never retries locally', async () => {
+  const plan = buildTestRunPlan({
+    executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage: true,
+    probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+  });
+  const local = Promise.withResolvers<void>();
+  const remoteFailed = Promise.withResolvers<void>();
+  const close = test.mock.fn(async () => {});
+  const runLocal = test.mock.fn(async () => local.promise);
+  const run = runnerPlan.runCoveredEarlyCi(plan, {
+    enabled: true, hosted: false,
+    admitRemote: async () => ({
+      close,
+      run: async () => { remoteFailed.resolve(); throw new Error('kub2 connection interrupted'); },
+    }),
+    runLocal,
+    publish: async () => { assert.fail('failed shards must never publish'); },
+  });
+  const failed = assert.rejects(run, (error: AggregateError) => {
+    assert.match(error.errors[0].message, /kub2 connection interrupted/);
+    return true;
+  });
+  await remoteFailed.promise;
+  assert.equal(close.mock.callCount(), 0);
+  local.resolve();
+  await failed;
+  assert.equal(runLocal.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
+});
+
+test('covered shard validation requires fresh identity, exact suite completion and checkout-relative coverage', () => {
+  const identity = { revision: 'revision', dependencies: 'dependency-inputs', testNode: 'v26.10.0' };
+  const suite = 'test/integration/verification/example.test.ts';
+  const source = 'src/domain/mission.ts';
+  const expected = { invocation: 'current', identity, suites: [suite], sources: new Set([source]) };
+  const valid = {
+    invocation: 'current', identity, host: 'kub2', startedAt: 1, settledAt: 2,
+    suites: [suite], coveredSuites: [suite], lcov: `SF:${source}\nDA:1,1\nLF:1\nLH:1\nend_of_record\n`,
+  };
+  assert.equal(validateShardManifest(valid, expected), valid);
+  for (const invalid of [
+    { invocation: 'previous' }, { identity: { ...identity, revision: 'different' } },
+    { identity: { ...identity, dependencies: 'different' } },
+    { suites: [suite, suite] }, { coveredSuites: [] }, { lcov: undefined },
+    { lcov: valid.lcov.replace('SF:src/', 'SF:/checkout/src/') },
+    { lcov: valid.lcov.replace('end_of_record\n', '') },
+    { lcov: valid.lcov + valid.lcov },
+  ]) {
+    assert.throws(() => validateShardManifest({ ...valid, ...invalid }, expected));
+  }
+});
 
 test('unit workers load ESM TypeScript while boundary fixtures retain the full loader (TASK-2770)', () => {
   for (const coverage of [false, true]) {

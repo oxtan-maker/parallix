@@ -85,6 +85,7 @@ describe("Command dispatch convergence", () => {
       const controller = new BoardCommandController(ports);
 
       const result = await controller.dispatch({
+        actor: 'board',
         kind: 'active:execute',
         missionId: 'task-test',
         operationId: 'active:task-test',
@@ -109,6 +110,7 @@ describe("Command dispatch convergence", () => {
       const controller = new BoardCommandController(ports);
 
       const result = await controller.dispatch({
+        actor: 'board',
         kind: 'active:execute',
         missionId: 'task-test',
         missionStatusAtRequest: 'active',
@@ -135,6 +137,7 @@ describe("Command dispatch convergence", () => {
 
       // CLI dispatch
       await controller.dispatch({
+        actor: 'board',
         kind: 'active:execute',
         missionId: 'task-test',
         missionStatusAtRequest: 'active',
@@ -144,6 +147,7 @@ describe("Command dispatch convergence", () => {
 
       // TUI dispatch
       await controller.dispatch({
+        actor: 'board',
         kind: 'active:execute',
         missionId: 'task-test',
         missionStatusAtRequest: 'active',

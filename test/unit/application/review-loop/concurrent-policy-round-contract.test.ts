@@ -383,7 +383,7 @@ test(`pending-approval recovery keeps its override on the stopped round when pre
     preReview: { head: () => head },
     reviewPreparation: { reviewPreparation: async () => {
       order.push('preparation');
-      head = 'prepared-head';
+      head = currentReviewRound(recoveredReview).subject.revision;
       stopped.advanceRound();
       await fake.ports.state.persist(stopped);
       mission = fixtureMission(slug, { status: 'review', assignee: agentFamily('codex'), review: recoveredReview });
@@ -575,7 +575,9 @@ test('changed-patch selected repair prepares the successor and asks POMDP in the
 
 test('dual automated failure withdraws human and releases exactly one joint repair route (TASK-2867.08)', async () => {
   const order: string[] = [];
-  let head = 'head-1';
+  const mission = reviewing();
+  const round = currentReviewRound(mission.review!);
+  let head: string = round.subject.revision;
   let selections = 0;
   const actions = concurrentActions({
     select: async () => {
@@ -584,18 +586,17 @@ test('dual automated failure withdraws human and releases exactly one joint repa
     },
     runConcurrentTests: async preparedRevision => {
       order.push('tests-failed');
-      assert.equal(preparedRevision, 'head-1');
+      assert.equal(preparedRevision, round.subject.revision);
       return { kind: 'completed', verdict: 'failed', repairBrief: 'Integration tests failed: gate finding' };
     },
     withdrawHuman: async () => { order.push('human-withdrawn'); return true; },
   });
   const actionHistory = recordedActions(SLUG);
-  const mission = reviewing();
-  const round = currentReviewRound(mission.review!);
   const fake = fakeReviewLoopPorts({
     slug: SLUG, missionStore: storeFor(mission),
     state: new ReviewState(SLUG, { reviewer: round.reviewer, implementer: round.implementer,
       round: round.number, startedAt: round.startedAt }),
+    preReview: { head: () => head },
     policyActions: actions,
     actionHistory: actionHistory.history,
     reviewStarts: { observe: async facts => { order.push(`${facts.actualAction}-start`); } },
@@ -611,7 +612,6 @@ test('dual automated failure withdraws human and releases exactly one joint repa
       return { consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES', reviewFindings: [{ id: 'A1', summary: 'agent finding' }] };
     } },
   });
-  Object.assign(fake.ports.preReview, { head: () => head });
   await runReviewLoop({ slug: SLUG, implementer: 'codex', reviewer: 'claude', actionLimit: 5, skipReviewPreparation: true }, fake.ports);
   assert.deepEqual(order.filter(item => item === 'human-withdrawn'), ['human-withdrawn']);
   assert.ok(order.lastIndexOf('policy selection') > order.indexOf('agent-failed'), 'the next decision waits for both verdicts');

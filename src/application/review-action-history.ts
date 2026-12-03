@@ -24,18 +24,18 @@ export function reviewActionKey(input: Pick<ReviewActionStarted,
 
 export function reviewActionStarted(input: ReviewActionStartedInput,
   actionSequence: number, recordedAt = new Date().toISOString()): ReviewActionStarted {
-  if (!Number.isSafeInteger(input.configuredLimit) || input.configuredLimit < 1) {
+  const limit = input.configuredLimit;
+  if (!Number.isSafeInteger(limit) || limit < 1) {
     throw new Error('configuredLimit must be a positive safe integer');
   }
   required(input.correlation, 'correlation');
-  const limitReached = actionSequence >= input.configuredLimit;
   return {
     ...input,
     schemaVersion: 1,
     actionSequence,
     configuredLimit: input.configuredLimit,
-    failureReason: limitReached
-      ? failureReason('review-action-limit', 'lifecycle', { count: actionSequence, limit: input.configuredLimit })
+    failureReason: !input.operatorApproval && actionSequence >= limit
+      ? failureReason('review-action-limit', 'lifecycle', { count: actionSequence, limit })
       : null,
     idempotencyKey: reviewActionKey({ repositoryId: input.repositoryId, missionId: input.missionId, actionSequence }),
     recordedAt,

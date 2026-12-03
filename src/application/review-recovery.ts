@@ -4,6 +4,10 @@ import type { MissionLoadResult } from './domain-ports.js';
 import type { MissionVersion } from './domain-ports.js';
 import type { ReviewLivenessFacts, ReviewWorkflowFact } from './projections/review-liveness.js';
 import type { ReviewLivenessReader } from './projections/review-liveness.js';
+import type { WorkflowCommand } from '../domain/workflow-operation.js';
+import type { ReviewRecoveryAction } from '../domain/workflow-command-policy.js';
+import type { ApprovalRecoveryRequirement } from './approval-coverage.js';
+import { isActionLimitDetail } from './review-loop/action-limit.js';
 
 /**
  * Recovery for an orphaned or human-stopped Review: one decision that CLI
@@ -13,7 +17,11 @@ import type { ReviewLivenessReader } from './projections/review-liveness.js';
  * different steps. A settled stop needs no second stop; only the human
  * acknowledgment remains, and it is never granted while owned work may live.
  */
-export type ReviewRecoveryAction = 'stop-and-confirm' | 'acknowledge-and-resume' | 'refuse-unconfirmed';
+export type ReviewRecoveryReason = ApprovalRecoveryRequirement
+  | { readonly kind: 'contract-stop'; readonly detail: string }
+  | { readonly kind: 'workflow-stopped'; readonly command: WorkflowCommand; readonly restart?: WorkflowCommand }
+  | { readonly kind: 'autonomous-budget'; readonly used: number; readonly limit: number }
+  | { readonly kind: 'review-preparation' | 'implementation-repair' };
 
 export interface ReviewRecoveryFacts {
   readonly phase: string | null | undefined;
@@ -23,6 +31,7 @@ export interface ReviewRecoveryFacts {
   readonly workflow?: ReviewWorkflowFact | null;
   /** Owner and execution probes; absent when they were not observed. */
   readonly liveness?: ReviewLivenessFacts;
+  readonly reason?: ReviewRecoveryReason | null;
 }
 
 export interface ReviewRecovery {
@@ -30,6 +39,7 @@ export interface ReviewRecovery {
   readonly humanStop: string | null;
   readonly evidence: readonly string[];
   readonly guidance: string;
+  readonly restartCommand?: WorkflowCommand;
 }
 
 /** A settled admission observation, bound to the exact Mission revision it authorized. */
@@ -68,8 +78,9 @@ function pendingStopRecovery(
   stopFact: readonly string[],
 ): ReviewRecovery | null {
   if (workflow?.phase !== 'stopping' || !workflow.reason) { return null; }
-  return refuse(humanStop, [...stopFact, `workflow operation ${workflow.id} stop is pending: ${workflow.reason}`],
-    `Stop is pending for workflow operation ${workflow.id}; owned work is not confirmed settled, so the Review must not be acknowledged or resumed. ${workflow.reason}`);
+  const detail = workflow.reason;
+  return refuse(humanStop, [...stopFact, `workflow operation ${workflow.id} stop is pending: ${detail}`],
+    `Stop is pending for workflow operation ${workflow.id}. Wait for confirmation that owned work has settled before resuming. ${detail}`);
 }
 
 function ownedWorkRecovery(
@@ -96,7 +107,11 @@ function isVisiblyLiveRound(live: readonly string[], humanStop: string | null, w
  */
 export function decideReviewRecovery(slug: string, facts: ReviewRecoveryFacts): ReviewRecovery | null {
   const humanStop = facts.humanStop?.trim() || null;
-  if (!reviewRecoveryApplies(facts.phase, humanStop)) { return null; }
+  if (!reviewRecoveryApplies(facts.phase, humanStop) && !facts.reason && facts.workflow?.phase !== 'stopping') { return null; }
+  return assessReviewOwnership(slug, facts, humanStop);
+}
+
+function assessReviewOwnership(slug: string, facts: ReviewRecoveryFacts, humanStop: string | null): ReviewRecovery | null {
   const workflow = facts.workflow ?? null;
   const probes = facts.liveness;
   const live = probes ? PROBES.filter(probe => probes[probe] === true) : [];
@@ -112,9 +127,50 @@ export function decideReviewRecovery(slug: string, facts: ReviewRecoveryFacts): 
     return refuse(humanStop, evidence, `Absence of owned work is unconfirmed (${unknown.join(', ')} liveness unknown); do not acknowledge or resume the Review yet. Inspect px history ${slug} list and rerun px status ${slug} once every probe confirms absence.`);
   }
   const evidence = [...stopFact, 'no open workflow operation', 'no live workflow, coordinator, execution or reviewer'];
+  return settledReviewRecovery(slug, facts, humanStop, evidence);
+}
+
+function settledReviewRecovery(slug: string, facts: ReviewRecoveryFacts, humanStop: string | null, evidence: readonly string[]): ReviewRecovery {
+  const reason = facts.reason;
+  const guidance = reason && operatorGuidance(slug, reason, humanStop);
+  if (guidance) {
+    return { action: 'operator-decision', humanStop, evidence, guidance,
+      ...(reason?.kind === 'workflow-stopped' && reason.restart ? { restartCommand: reason.restart } : {}) };
+  }
+  if (!humanStop && reason?.kind === 'implementation-repair') {
+    return { action: 'acknowledge-and-resume', humanStop, evidence, restartCommand: 'active:execute',
+      guidance: `Implementation repair can continue now that owned work has settled. Run px active ${slug}.` };
+  }
+  if (humanStop && isActionLimitDetail(humanStop)) {
+    return { action: 'acknowledge-and-resume', humanStop, evidence,
+      guidance: `The autonomous Review stopped at its budget (${humanStop}). The operator can resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains prior approval and the lifetime action count.` };
+  }
   return { action: 'acknowledge-and-resume', humanStop, evidence, guidance: humanStop
     ? `Review stopped for human review (${humanStop}) and owned work has settled, so no further stop is required. Acknowledge the stop and resume with px review ${slug} or the board's Resume review action.`
-    : `Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review ${slug} or the board's Resume review action.` };
+    : reason?.kind === 'review-preparation'
+      ? `Review preparation can continue now that owned work has settled. Run px review ${slug} or use the Board's Resume review action.`
+      : `Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review ${slug} or the board's Resume review action.` };
+}
+
+function operatorGuidance(slug: string, reason: ReviewRecoveryReason, humanStop: string | null): string | null {
+  switch (reason.kind) {
+    case 'contract-stop': return reason.detail;
+    case 'workflow-stopped': return `The operator stopped ${reason.command} for ${slug}. ${reason.restart
+      ? `When ready, explicitly restart with px ${reason.restart.split(':')[0]} ${slug}.` : 'The operator must choose when to restart work.'}`;
+    case 'approval-evidence': return `Restore the revision evidence for approved round ${reason.round}: ${reason.reason}. Then rerun px review ${slug}.`;
+    default: return humanStop ? null : directOperatorGuidance(slug, reason);
+  }
+}
+
+function directOperatorGuidance(slug: string, reason: Exclude<ReviewRecoveryReason, { kind: 'contract-stop' | 'workflow-stopped' | 'approval-evidence' }>): string | null {
+  const suffix = `Run px review ${slug} directly as the operator.`;
+  switch (reason.kind) {
+    case 'stale-approval': return `The approval for round ${reason.round} no longer covers the current candidate. ${suffix}`;
+    case 'retained-verification': return `Retained verification requires an operator decision on the approval. ${suffix}`;
+    case 'autonomous-budget': return `The autonomous Review budget is exhausted (${reason.used} used, configured limit ${reason.limit}). ${suffix}`;
+    case 'review-preparation':
+    case 'implementation-repair': return null;
+  }
 }
 
 /**

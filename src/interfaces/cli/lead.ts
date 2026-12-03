@@ -9,7 +9,6 @@ import {
   type SupervisorPort,
   type SupervisionOutcome,
 } from '../../application/recovery-supervisor.js';
-import type { AttentionAction } from '../../application/projections/board.js';
 
 /** The verdict tag shown beside each supervision result, keyed by outcome. */
 const SUPERVISION_LABELS: Record<SupervisionOutcome, string> = {
@@ -23,20 +22,6 @@ const SUPERVISION_LABELS: Record<SupervisionOutcome, string> = {
 export function formatSupervision(result: MissionSupervision): string {
   const label = SUPERVISION_LABELS[result.outcome];
   return fmt.status(label, `${result.outcome.padEnd(9)} ${fmt.slug(result.missionId)}  ${result.summary}`);
-}
-
-/**
- * The px invocation behind each board action the supervisor may press.
- *
- * A bare `px review <slug>` infers the review workflow from durable state.
- * `integrate:merge` has no entry: landing is the human's decision.
- */
-export function leadInvocation(kind: AttentionAction['kind'], mission: string): { command: string; args: string[] } | null {
-  switch (kind) {
-    case 'active:execute': return { command: 'active', args: [mission] };
-    case 'review:submit': return { command: 'review', args: [mission] };
-    default: return null;
-  }
 }
 
 /** The evidence behind an escalation, indented under its mission. */
@@ -87,13 +72,26 @@ async function runDryRun(
   const queue = (await port.attention())
     .filter((item) => isLeadLane(item.lane) && (missions.length === 0 || missions.includes(item.missionId)));
   if (queue.length === 0) {
-    logFn(fmt.status('INFO', 'The board asks for attention on nothing: no missions to supervise.'));
-    return;
+    return reportEmptyQueue(port, missions, logFn);
   }
   for (const item of queue) {
+    const offer = item.action?.operatorOnly ? `${item.action.display} (operator action)`
+      : item.action?.display ?? (item.owned || item.working || item.waiting ? 'waiting for settlement' : 'operator attention');
     logFn(fmt.status('INFO', `${fmt.slug(item.missionId)} — lane ${item.lane}; `
-      + `${attentionDetail(item.reason)}; board offers ${item.action?.display ?? 'operator attention'}`));
+      + `${attentionDetail(item.reason)}; board offers ${offer}`));
   }
+}
+
+async function reportEmptyQueue(port: SupervisorPort, missions: readonly string[], logFn: (_message: string) => void): Promise<void> {
+  let waiting = false;
+  for (const mission of missions) {
+    const liveness = await port.liveness(mission)
+      .catch(() => ({ working: false, waiting: true, detail: 'the current work could not be confirmed' }));
+    if (!liveness.working && !liveness.waiting) { continue; }
+    waiting = true;
+    logFn(fmt.status('INFO', `${fmt.slug(mission)} is waiting on owned work. ${liveness.detail ?? 'Wait for it to settle.'}`));
+  }
+  if (!waiting) { logFn(fmt.status('INFO', 'The board asks for attention on nothing: no missions to supervise.')); }
 }
 
 /**
@@ -147,7 +145,9 @@ export function createLeadCommand(
           if (signature === lastReported) { return; }
           lastReported = signature;
           logFn(fmt.status('INFO', `pass ${pass}: ${board.length} mission(s) on the attention queue`));
-          for (const result of board) { logFn(formatSupervision(result)); }
+          if (!once) {
+            for (const result of board) { logFn(formatSupervision(result)); }
+          }
         },
         onBoardReadFailure: (error) => logFn(fmt.status('FAIL', error.message)),
       });
@@ -156,20 +156,24 @@ export function createLeadCommand(
         return 130;
       }
       if (results.length === 0) {
-        logFn(fmt.status('INFO', 'The board asks for attention on nothing: no missions to supervise.'));
+        await reportEmptyQueue(port, missions, logFn);
         return 0;
       }
 
-      let escalated = 0;
-      for (const result of results) {
-        // Only an escalation needs its evidence printed: the human needs
-        // the observations supporting the escalation.
-        if (result.outcome !== 'escalated') { continue; }
-        escalated += 1;
-        logFn(formatSupervision(result));
-        for (const line of formatSteps(result)) { logFn(line); }
-      }
-      return escalated > 0 ? 1 : 0;
+      return reportLeadResults(results, once, logFn);
     } finally { process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
   };
+}
+
+function reportLeadResults(results: Awaited<ReturnType<typeof superviseFleet>>, once: boolean, logFn: (_message: string) => void): number {
+  let escalated = false;
+  for (const result of results) {
+    if (once || result.outcome === 'escalated') { logFn(formatSupervision(result)); }
+    if (result.outcome === 'escalated') { escalated = true; }
+    // A one-pass run has no later opportunity to report a pending or failed step.
+    if (result.outcome === 'escalated' || once && result.outcome === 'open') {
+      for (const line of formatSteps(result)) { logFn(line); }
+    }
+  }
+  return escalated ? 1 : 0;
 }

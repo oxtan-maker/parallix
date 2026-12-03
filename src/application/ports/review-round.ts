@@ -447,7 +447,7 @@ export interface ReviewLoopPorts {
   readonly preReview: PreReviewPort;
   /** Absent only when policy services cannot be composed. */
   readonly reviewStarts?: ReviewStartObservationPort;
-  /** Policy choices and independent tests evidence for the review loop's fixed-sequence fallback. */
+  /** Policy choices and the mechanisms that execute them in the review loop. */
   readonly policyActions?: PolicyActionPort;
   /** Durable lifetime counter, independent of verification-policy evaluation. */
   readonly actionHistory: ReviewActionHistoryPort;

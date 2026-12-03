@@ -3,7 +3,7 @@ import { agentFamily } from '../../domain/agents.js';
 import { missionId } from '../../domain/mission.js';
 import { repositoryId } from '../../domain/repository.js';
 import type { RepositoryId } from '../../domain/repository.js';
-import { sessionRole } from '../../domain/session.js';
+import { sessionRole, sessionRouteKey } from '../../domain/session.js';
 import type { SessionRole } from '../../domain/session.js';
 import type { SessionMarkerEntry, SessionMarkerRepository, SessionMarkerWrite } from '../../application/ports/mission-store.js';
 
@@ -14,6 +14,7 @@ type SessionMarkerRow = {
   agent: unknown;
   last_launched: unknown;
   session_id: unknown;
+  route_key: unknown;
   updated_at: unknown;
 };
 
@@ -45,6 +46,7 @@ function decodeSessionMarkerRow(row: SessionMarkerRow): SessionMarkerEntry {
     throw new Error('Invalid persisted session_id: expected text or null');
   }
 
+  const routeKey = row.route_key === null ? undefined : sessionRouteKey(decodeString(row.route_key, 'route_key'));
   return {
     repositoryId: repositoryId(decodeString(row.repository_id, 'repository_id')),
     missionId: missionId(decodeString(row.mission_id, 'mission_id')),
@@ -55,6 +57,7 @@ function decodeSessionMarkerRow(row: SessionMarkerRow): SessionMarkerEntry {
       ? null
       : decodeString(persistedSessionId, 'session_id'),
     updatedAt: decodeTimestamp(row.updated_at, 'updated_at'),
+    ...(routeKey ? { routeKey } : {}),
   };
 }
 
@@ -66,6 +69,7 @@ function validateWrite(entry: SessionMarkerWrite): void {
   if (entry.sessionId !== null && typeof entry.sessionId !== 'string') {
     throw new Error('Invalid session_id: expected text or null');
   }
+  if (entry.routeKey !== undefined) { sessionRouteKey(entry.routeKey); }
 }
 
 /**
@@ -94,7 +98,7 @@ export class SqliteSessionMarkerRepository implements SessionMarkerRepository {
     missionId(requestedMissionId);
     decodeSessionRole(role);
     const rows = await this.db.query<SessionMarkerRow>(
-      `SELECT repository_id, mission_id, role, agent, last_launched, session_id, updated_at
+      `SELECT repository_id, mission_id, role, agent, last_launched, session_id, updated_at, route_key
        FROM session_markers
        WHERE repository_id = ? AND mission_id = ? AND role = ?;`,
       [this.repositoryId, requestedMissionId, role],
@@ -111,12 +115,13 @@ export class SqliteSessionMarkerRepository implements SessionMarkerRepository {
     validateWrite(entry);
     await this.db.execute(
       `INSERT INTO session_markers
-         (repository_id, mission_id, role, agent, last_launched, session_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         (repository_id, mission_id, role, agent, last_launched, session_id, route_key, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
        ON CONFLICT(repository_id, mission_id, role) DO UPDATE SET
          agent = excluded.agent,
          last_launched = excluded.last_launched,
          session_id = excluded.session_id,
+         route_key = excluded.route_key,
          updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now');`,
       [
         this.repositoryId,
@@ -125,6 +130,7 @@ export class SqliteSessionMarkerRepository implements SessionMarkerRepository {
         entry.agent,
         entry.lastLaunched,
         entry.sessionId ?? null,
+        entry.routeKey ?? null,
       ],
     );
   }
@@ -144,7 +150,7 @@ export class SqliteSessionMarkerRepository implements SessionMarkerRepository {
 
   async findAll(): Promise<readonly SessionMarkerEntry[]> {
     const rows = await this.db.query<SessionMarkerRow>(
-      `SELECT repository_id, mission_id, role, agent, last_launched, session_id, updated_at
+      `SELECT repository_id, mission_id, role, agent, last_launched, session_id, updated_at, route_key
        FROM session_markers
        WHERE repository_id = ?
        ORDER BY mission_id ASC, role ASC`,

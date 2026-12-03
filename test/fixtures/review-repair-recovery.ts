@@ -1,5 +1,10 @@
 // Composed retained-repair contracts. Cases own independent Git/SQLite roots,
 // launch seams and cleanup; acknowledgment and verification have separate owners.
+import { randomUUID } from 'node:crypto';
+import { WorkflowOperationService } from '../../src/application/workflow-operation-service.js';
+import { SqliteWorkflowOperationStore } from '../../src/adapters/sqlite/workflow-operation-store.js';
+import { runWorkflowWorker } from '../../src/composition/workflow-operations.js';
+import { createReviewLivenessReader } from '../../src/composition/review-liveness.js';
 import { it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -78,12 +83,36 @@ type ReviewEntry = 'cli' | 'board';
 export async function enterReviewVia(entry: ReviewEntry, fixture: RepairFixture, store: SqliteMissionStore, messages: string[], invoke: (_args: string[]) => Promise<number>, reviewArgs: readonly string[] = []): Promise<number> {
   if (entry === 'cli') { return await invoke(['review', fixture.slug, ...reviewArgs]); }
   const repos = emptyBoardRepositories();
-  const capabilities = composeProductionCapabilities(fixture.worktree, (await fixture.load()).repositoryId,
+  const mission = await fixture.load();
+  const configuration = resolveConfiguration(process.env);
+  const capabilities = composeProductionCapabilities(fixture.worktree, mission.repositoryId,
     { agentBlocklist: repos.blocklistRepo, operationalHistory: repos.historyRepo, boardLaneEvents: repos.laneEventRepo, usage: repos.usageRepo },
     makeExecutePorts().ports, store, NO_EXECUTION_ACTIVITY, undefined, fixture.database,
-    { configuration: resolveConfiguration(process.env) });
-  const result = await capabilities.commandController.dispatch({ operationId: `board-${fixture.slug}-${Date.now()}`, kind: 'review:submit', missionId: fixture.slug,
-    missionStatusAtRequest: (await fixture.load()).status, agent: agentFamily('custom'), capabilities: new Set(['review:submit']), cancellation: { requested: false } });
+    { configuration });
+  const request = { operationId: randomUUID(), actor: 'board' as const, kind: 'review:submit' as const, missionId: fixture.slug,
+    missionStatusAtRequest: mission.status, agent: agentFamily('custom'), capabilities: new Set(['review:submit'] as const) };
+  // Only process launch is held in the fixture. The real worker consumes the
+  // admitted intent in-process so the provider doubles remain installed.
+  if (mission.review?.intervention) {
+    const reader = createReviewLivenessReader({ operatorState: { db: fixture.database }, mission }, fixture.worktree, configuration);
+    const operations = new SqliteWorkflowOperationStore(fixture.database, mission.repositoryId);
+    const admission = new WorkflowOperationService(operations, store, capabilities.commandController,
+      { identity: () => { throw new Error('Fixture executes through the workflow worker'); },
+        launch: async () => {}, alive: async () => null, stop: async () => false },
+      mission.repositoryId, async () => 'custom', async () => {}, undefined, undefined, undefined, undefined, undefined, reader);
+    const admitted = await admission.admit(request);
+    if (admitted.status === 'accepted') {
+      assert.deepEqual(admitted.operation.invocation, { command: 'review', args: [fixture.slug] });
+      assert.equal(admitted.operation.actor, 'operator');
+      const code = await runWorkflowWorker(admitted.operation.id, fixture.worktree, configuration, true);
+      const settled = await operations.get(admitted.operation.id);
+      if (code !== 0) { messages.push(settled?.reason ?? 'Workflow did not complete'); }
+      return code;
+    }
+    messages.push(admitted.error?.message ?? admitted.status);
+    return 1;
+  }
+  const result = await capabilities.commandController.dispatch(request);
   if (result.status !== 'completed') { messages.push(result.error?.message ?? result.status); }
   return result.status === 'completed' ? 0 : 1;
 }

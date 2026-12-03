@@ -261,7 +261,7 @@ test('startClaudeAgent forwards configured confinement to the spawn seam (TASK-2
 
 test('startClaudeAgent retries without --resume when spawn returns "Session not found"', async () => {
   const deletion: { value: Parameters<SessionMarkerPort['delete']> | null } = { value: null };
-  const mockSessionPort: SessionMarkerPort = { shouldResume: async () => false, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
+  const mockSessionPort: SessionMarkerPort = { findResumable: async () => null, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
   let spawnCount = 0;
   const mockSpawn: NonNullable<Parameters<typeof claude.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
     spawnCount++;
@@ -296,7 +296,7 @@ test('startClaudeAgent retries without --resume when spawn returns "Session not 
 // regression test after the fix.
 test('startClaudeAgent retries without --resume when spawn reports No conversation found with session ID', async () => {
   const deletion: { value: Parameters<SessionMarkerPort['delete']> | null } = { value: null };
-  const mockSessionPort: SessionMarkerPort = { shouldResume: async () => false, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
+  const mockSessionPort: SessionMarkerPort = { findResumable: async () => null, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
   let spawnCount = 0;
   const mockSpawn: NonNullable<Parameters<typeof claude.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
     spawnCount++;
@@ -325,7 +325,7 @@ test('startClaudeAgent retries without --resume when spawn reports No conversati
 
 test('startClaudeAgent recognizes No conversation found on stdout too', async () => {
   const deletion: { value: Parameters<SessionMarkerPort['delete']> | null } = { value: null };
-  const mockSessionPort: SessionMarkerPort = { shouldResume: async () => false, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
+  const mockSessionPort: SessionMarkerPort = { findResumable: async () => null, find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, delete: async (...args) => { deletion.value = args; } };
   let spawnCount = 0;
   const mockSpawn: NonNullable<Parameters<typeof claude.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
     spawnCount++;
@@ -425,7 +425,7 @@ test('startClaudeAgent asks the terminal host for readable presentation unless r
 test('oversized stdin survives every Claude session policy and stale fallback (TASK-2761)', async () => {
   const prompt = 'café contract 🌍\n'.repeat(12000);
   const calls: string[][] = [];
-  const port: SessionMarkerPort = { find: async () => null, save: async () => {}, shouldResume: async () => false, async delete() {} };
+  const port: SessionMarkerPort = { find: async () => null, save: async () => {}, findResumable: async () => null, async delete() {} };
   claude.__setSpawnAndTeeForTest(async (command, args, options) => {
     assert.ok(options);
     assert.equal(options.input, prompt);

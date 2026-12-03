@@ -1,5 +1,5 @@
 import { findBoardMission, type BoardProjection } from '../../application/projections/board.js';
-import type { BoardCommandRequest } from '../../application/controller/board-command.js';
+import { boardCommandRequest, type BoardCommandRequest } from '../../application/controller/board-command.js';
 import type { WebCommandRequest, WebBoardSnapshot, WebCommandResult } from './transport.js';
 import { toWebBoardSnapshot } from './transport.js';
 import type { SharedProjectionRead, ProjectionFreshness } from './shared-build.js';
@@ -93,6 +93,7 @@ export async function dispatchCreateMission(reply: FastifyReply, dispatcher: Boa
       operationId: crypto.randomUUID(),
       kind: 'mission:create',
       missionId: '',
+      actor: 'board',
       capabilities: new Set<Capability>(['mission:intake']),
       payload: { kind: 'mission:create', ...fields },
     });
@@ -121,7 +122,7 @@ export async function dispatchEditMission(reply: FastifyReply, dispatcher: Board
     const payload = request.kind === 'mission:edit-read' ? { kind: request.kind } as const
       : { ...request, expectedVersion: missionVersion(request.expectedVersion) };
     const outcome = await dispatcher.dispatch({ operationId: crypto.randomUUID(), kind: request.kind,
-      missionId: request.missionId, capabilities: new Set<Capability>(['mission:context']), payload });
+      missionId: request.missionId, actor: 'board', capabilities: new Set<Capability>(['mission:context']), payload });
     if (request.kind === 'mission:edit') { await afterDispatch(); }
     sendCommandResult(reply, 200, outcome);
   } catch (error) { sendCommandResult(reply, 500, failure('execution', errorMessage(error))); }
@@ -158,15 +159,13 @@ export async function dispatchProjectedCommand(reply: FastifyReply, dispatcher: 
       `action ${command.kind} is not enabled for mission ${command.missionId}${detail}`));
   }
   // Identity is host-owned (fresh operation ID, single-kind capability set).
-  const boardRequest: BoardCommandRequest = {
-    operationId: crypto.randomUUID(),
+  const boardRequest = boardCommandRequest({
+    actor: 'board',
     kind: command.kind,
     missionId: command.missionId,
     missionStatusAtRequest: command.missionStatusAtRequest,
     ...selectedFamilyFields(command.agent),
-    capabilities: new Set([command.kind as Capability] as const),
-
-  };
+  });
   let outcome: ApplicationOutcome<unknown>;
   try {
     outcome = await dispatcher.dispatch(boardRequest);

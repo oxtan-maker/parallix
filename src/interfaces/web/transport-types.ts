@@ -185,7 +185,7 @@ export interface WebMissionCard {
   /** Added in transport v4; omitted cached snapshots mean the turn was not projected. */
   readonly humanReviewDue?: import('../../application/verification-policy/fixed-next-action.js').HumanReviewDue | null;
   /** The application-owned recovery decision; null when recovery is not applicable. */
-  readonly reviewRecovery: import('../../application/review-recovery.js').ReviewRecovery | null;
+  readonly reviewRecovery: Pick<import('../../application/review-recovery.js').ReviewRecovery, 'action' | 'humanStop' | 'evidence' | 'guidance'> | null;
   readonly reviewDisposition: string | null;
   readonly reviewHistory: readonly WebReviewRoundSummary[];
   /** Added in transport v5: lifetime review actions used against the configured limit; null when unknown. */
@@ -233,6 +233,7 @@ export interface WebAgentAvailability {
   readonly available: boolean;
   readonly blockedFor: WebDurationMs;
   readonly reason: string | null;
+  readonly blockRoute?: { readonly provider: string; readonly model: string };
   readonly runtimeBlocked?: true;
   /** Confirmed provider invocations for the family; `0` means none were confirmed. Omitted before an execution reader ran. */
   readonly runningSessions?: number;

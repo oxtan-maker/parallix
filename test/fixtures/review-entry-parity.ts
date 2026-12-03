@@ -40,7 +40,7 @@ export interface ConcurrentPolicyOutcome extends ParityOutcome {
   readonly jointRepairPrompt: string | null;
 }
 
-async function approveThroughDecisionOwner(fixture: RepairFixture, store: SqliteMissionStore,
+export async function approveThroughDecisionOwner(fixture: RepairFixture, store: SqliteMissionStore,
   reviewer: string, revision: string): Promise<void> {
   const approved = await recordApproval(fixture.slug, {
     comment: 'fixture verdict', decidedAt: new Date().toISOString(),

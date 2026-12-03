@@ -17,7 +17,7 @@ import {
   type RecoveryRequest,
   type SupervisorPort,
 } from '../../../src/application/recovery-supervisor.js';
-import { createLeadCommand, leadInvocation } from '../../../src/interfaces/cli/lead.js';
+import { createLeadCommand } from '../../../src/interfaces/cli/lead.js';
 import { pollingPause } from '../../../src/adapters/process/polling-pause.js';
 import { AGENT_WORK_STAGE_BY_ACTIVITY } from '../../../src/domain/usage.js';
 import { attentionAction, type AttentionItem, type AttentionReason } from '../../../src/application/projections/board.js';
@@ -138,7 +138,6 @@ test('manual blockers reach admitted recovery or evidence-backed escalation with
     assert.match(fleet.recoveries[0]!.instruction, /specific decision.*evidence.*options.*recommended next step/);
     assert.ok(resultFor(results).steps.some(step => step.includes('claude ran in /tmp/worktree')));
   }
-  assert.equal(leadInvocation('manual', MISSION), null);
   assert.equal(HUMAN_ONLY_ACTIONS.has('manual'), false);
 });
 
@@ -538,12 +537,6 @@ test('px lead --once reports a single pass without treating pending recovery as 
   assert.match(lines.join('\n'), /pass 1/);
 });
 
-test('px lead presses commands that do work, never a status print or integrate', () => {
-  assert.deepEqual(leadInvocation('active:execute', 'task-a'), { command: 'active', args: ['task-a'] });
-  assert.deepEqual(leadInvocation('review:submit', 'task-a'), { command: 'review', args: ['task-a'] });
-  assert.equal(leadInvocation('integrate:merge', 'task-a'), null);
-});
-
 test('px lead rejects an unusable budget, an unusable poll, and unknown options', async () => {
   const fleet = board([[item()]]);
   await assert.rejects(createLeadCommand(fleet.port, () => {})(['--budget', '-1']), /non-negative whole number/);
@@ -656,30 +649,12 @@ test('a recovery launch is attributed, so mission usage does not under-report it
     'a consumed recovery attempt cannot fail invisibly');
 });
 
-test('lead starts long forward workflows without blocking fleet supervision', () => {
+test('lead settles admitted forwards before closing its command scope', () => {
+  // The composition unit suite exercises dispatch and progress through the
+  // borrowed workflow owner. Here the CLI must await those forwards on exit.
   const composition = fs.readFileSync('src/composition/cli-command-registry.ts', 'utf8');
-  const supervisor = fs.readFileSync('src/composition/lead-supervisor.ts', 'utf8');
-  const runAction = supervisor.slice(supervisor.indexOf('runAction: async'));
-  assert.match(
-    runAction,
-    /openWorkflowServices\(missionWorktree\)[\s\S]*?startForward\(action, \(\) => runBorrowedActive\(targetServices, active, missionWorktree, invocation\.args, signal\)\)/,
-    'lead active recovery must use a controller rooted in the mission worktree',
-  );
-  assert.match(
-    supervisor,
-    /const forward: Promise<unknown> = work\(\)[\s\S]*?activityActor: 'lead'/,
-    'the background workflow marks the admitted durable operation as lead-owned',
-  );
-  assert.match(
-    runAction,
-    /startForward\(action, async \(\) => \{[\s\S]*?await run\(\[invocation\.command, \.\.\.invocation\.args\],\s*\{ baseCwd: missionWorktree,/,
-    'review work is also started without awaiting its autonomous loop, targeted at the mission worktree',
-  );
-  assert.match(
-    composition,
-    /supervisor = createLeadSupervisorPort\(services, forwards, \{ rootDir, scope, active, registry, runPublicCli: run, launchRecovery, configuration \}\);\s*let result: number;\s*try \{ result = await createLeadCommand\(supervisor\)\(args\); \}\s*finally \{ await Promise\.allSettled\(forwards\); \}/,
-    'lead settles the forwards it started only after its fleet loop returns, before its graph closes',
-  );
+  assert.match(composition,
+    /createLeadSupervisorPort\(services, forwards,[^\n]+\);\s*let result: number;\s*try \{ result = await createLeadCommand\(supervisor\)\(args\); \}\s*finally \{ await Promise\.allSettled\(forwards\); \}/);
 });
 
 test('a pending agent does not stop the queue from being read for new missions', async () => {

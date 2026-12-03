@@ -8,25 +8,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fakeLauncher } from '../../../lib/agent-mock.js';
 import { eligibleAgentsForStep, startAgent } from '../../../../src/adapters/agents/agents.js';
+import { fingerprintSessionRoute } from '../../../../src/adapters/agents/agent-launch-authority.js';
 import { setBubblewrapProbeForTest } from '../../../../src/adapters/process/bubblewrap.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
-import { agentFamily } from '../../../../src/domain/agents.js';
+import { AgentPoolExhaustedError, agentFamily } from '../../../../src/domain/agents.js';
+import { shouldResume, type SessionMarker } from '../../../../src/domain/session.js';
 import type { SessionMarkerPort } from '../../../../src/application/domain-ports.js';
 import type { AgentLauncherInput } from '../../../../src/adapters/agents/agent-process-types.js';
 import type { StartAgentOptions } from '../../../../src/adapters/agents/agent-launch-context.js';
 import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
 import { missionRunsDir } from '../../../../src/adapters/filesystem/run-history-store.js';
+import type { OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
+import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, recordedLaunches } from '../../../../src/application/run-launch-history.js';
 
 // Regression provenance: TASK-1036.
 
 test('fresh conflict launches preserve the normal session on success and failure (px-0021)', async () => {
   const worktree = registeredMkdtemp('fresh-conflict-session-');
-  const calls = { resume: 0, find: 0, save: 0, delete: 0 };
+  const calls = { checked: 0, find: 0, save: 0, delete: 0 };
   const marker = { missionId: 'px-0021', role: 'implementer', agent: agentFamily('claude'),
     lastLaunched: '2026-10-01T00:00:00Z', sessionId: 'original-implementation-session' };
   const sessionMarkerPort: SessionMarkerPort = {
-    shouldResume: async () => (++calls.resume, true),
-    find: async (id, role) => (++calls.find, { ...marker, missionId: id, role }),
+    findResumable: async (id, role) => (++calls.checked, { ...marker, missionId: id, role }),
+    find: async () => (++calls.find, null),
     save: async () => { calls.save++; },
     delete: async () => { calls.delete++; },
   };
@@ -46,7 +50,7 @@ test('fresh conflict launches preserve the normal session on success and failure
   try {
     for (status of [0, 1, 0]) {
       await startAgent('conflict-resolution', { ...common, sessionPolicy: 'fresh-ephemeral' });
-      assert.deepEqual(calls, { resume: 0, find: 0, save: 0, delete: 0 });
+      assert.deepEqual(calls, { checked: 0, find: 0, save: 0, delete: 0 });
     }
     for (const launch of launches) {
       assert.equal(launch.resume, false);
@@ -56,12 +60,68 @@ test('fresh conflict launches preserve the normal session on success and failure
     await startAgent('execute', common);
     assert.equal(launches[3].resume, true);
     assert.equal(launches[3].sessionId, marker.sessionId);
-    assert.deepEqual(calls, { resume: 1, find: 1, save: 1, delete: 0 });
+    assert.deepEqual(calls, { checked: 1, find: 0, save: 1, delete: 0 });
   } finally {
     setBubblewrapProbeForTest(null);
     fs.rmSync(worktree, { recursive: true, force: true });
   }
 });
+
+for (const [label, runner, model, priorId, expectedId] of [
+  ['same route', 'opencode', 'provider-a/model-a', 'prior-session', 'prior-session'],
+  ['changed model', 'opencode', 'provider-a/model-b', 'prior-session', null],
+  ['changed provider', 'opencode', 'provider-b/model-a', 'prior-session', null],
+  ['changed runner', 'pi', 'provider-a/model-a', 'prior-session', null],
+  ['missing session ID', 'opencode', 'provider-a/model-a', null, null],
+] as const) {
+  test(`implementation and repair use the checked marker for ${label} (px-0097.02)`, async t => {
+    const worktree = registeredMkdtemp('session-route-');
+    t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+    setBubblewrapProbeForTest(() => true);
+    t.after(() => setBubblewrapProbeForTest(null));
+    const configure = (custom: string, modelName: string) => {
+      fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
+        adapters: { agents: { runners: { custom }, models: { custom: modelName } } },
+      }));
+    };
+    const stored: { marker: SessionMarker | null } = { marker: null };
+    let checked = 0;
+    const sessionMarkerPort: SessionMarkerPort = {
+      find: async () => { throw new Error('Unexpected unchecked marker lookup'); },
+      findResumable: async (id, role, agent, routeKey) => {
+        checked++;
+        return shouldResume(stored.marker, id, role, agent, routeKey) ? stored.marker : null;
+      },
+      save: async latest => { stored.marker = latest; },
+      delete: async () => { throw new Error('Unexpected marker deletion'); },
+    };
+    const launches: AgentLauncherInput[] = [];
+    const options: StartAgentOptions = {
+      configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, slug: 'px-0097.02',
+      role: 'implementer', agent: 'custom', pinnedAgent: true, prompt: 'continue in this worktree',
+      sessionMarkerPort, isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {},
+      runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['custom'], tried, new Set()),
+      detectLimitHitFn: () => null, log: () => {},
+      launchAgentFn: input => {
+        launches.push(input);
+        return { result: { status: 0, stdout: '', stderr: '', sessionId: launches.length === 1 ? priorId : 'repair-session' } };
+      },
+    };
+
+    configure('opencode', 'provider-a/model-a');
+    await startAgent('active', options);
+    assert.equal(stored.marker?.routeKey, fingerprintSessionRoute('opencode', 'provider-a/model-a', 'provider-a'));
+
+    configure(runner, model);
+    await startAgent('act-on-review', options);
+    assert.deepEqual(launches.map(input => [input.resume, input.sessionId, input.model]), [
+      [false, null, 'provider-a/model-a'],
+      [expectedId !== null, expectedId, model],
+    ]);
+    assert.equal(checked, 2);
+    assert.equal(stored.marker?.routeKey, fingerprintSessionRoute(runner, model, model.split('/')[0]));
+  });
+}
 
 // ---------- TASK-1036: review/act-on-review fallback pool tracks current launchers ----------
 
@@ -366,6 +426,13 @@ import { clearCustomAdmissionStateCache } from '../../../../src/adapters/sqlite/
 import { admitCustomCapacity } from '../../../../src/adapters/agents/agent-launch-preparation.js';
 import type { StartAgentLoopDeps } from '../../../../src/adapters/agents/agent-launch-context.js';
 import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
+import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
+
+const customCapacity = mockModule<typeof import('../../../../src/adapters/agents/custom-capacity.js')>(
+  '../../../../src/adapters/agents/custom-capacity.js', import.meta.url);
+const launchPreparation = mockModule<typeof import('../../../../src/adapters/agents/agent-launch-preparation.js')>(
+  '../../../../src/adapters/agents/agent-launch-preparation.js', import.meta.url);
+await installModuleMocks();
 
 type CapacityFixture = {
   options: StartAgentOptions; launched: string[]; logs: string[]; configuration: ReturnType<typeof resolveConfiguration>;
@@ -448,7 +515,8 @@ for (const [label, step, order, eligible, exclude] of [
   test(`saturated custom still waits when ${label} (px-0051)`, async (t) => {
     const pinned = label.startsWith('pinned');
     const f = await capacityFixture(t, [...order], [...eligible], { held: true, exclude: [...exclude], pinned, agent: pinned ? 'custom' : undefined });
-    const state = { chosen: 'custom', tried: new Set<string>(exclude), launched: new Set<string>(), agentErrors: new Map(), iteration: 1 };
+    const state = { chosen: 'custom', tried: new Set<string>(exclude), launched: new Set<string>(),
+      blocked: new Set<string>(), agentErrors: new Map(), iteration: 1 };
     const deps = { configuration: f.configuration, step, opts: f.options, pinnedAgent: pinned, worktree: f.options.worktree,
       log: f.options.log!, selectAgentFn: f.options.selectAgentFn!, isAgentBlockedFn: f.options.isAgentBlockedFn!,
       assertAgentSupportedFn: f.options.assertAgentSupportedFn!, runtimeBlockContext: f.options.runtimeBlockContextFn! };
@@ -463,13 +531,49 @@ test('saturated custom review waits when every independent alternative is usage 
   const f = await capacityFixture(t, ['custom', 'claude', 'codex'], ['custom', 'claude', 'codex'], {
     held: true, exclude: ['codex'], blocked: ['claude'],
   });
-  const state = { chosen: 'custom', tried: new Set<string>(['codex']), launched: new Set<string>(), agentErrors: new Map(), iteration: 1 };
+  const state = { chosen: 'custom', tried: new Set<string>(['codex']), launched: new Set<string>(),
+    blocked: new Set<string>(), agentErrors: new Map(), iteration: 1 };
   const deps = { configuration: f.configuration, step: 'review', opts: f.options, pinnedAgent: false, worktree: f.options.worktree,
     log: f.options.log!, selectAgentFn: f.options.selectAgentFn!, isAgentBlockedFn: f.options.isAgentBlockedFn!, exclude: ['codex'],
     assertAgentSupportedFn: f.options.assertAgentSupportedFn!, runtimeBlockContext: f.options.runtimeBlockContextFn! };
   assert.deepEqual(await admitCustomCapacity(state, deps as unknown as StartAgentLoopDeps), { kind: 'wait' });
   assert.equal(state.chosen, 'custom');
   assert.ok(!f.logs.some(line => /switching step/.test(line)));
+});
+
+test('saturated custom skips blocked configured routes and waits when none are eligible (px-0097.03)', async t => {
+  const worktree = registeredMkdtemp('capacity-route-block-');
+  const configuration = resolveConfiguration({ CODEX_HOME: path.join(worktree, 'codex-home') });
+  const eligible = ['custom', 'codex', 'claude'];
+  t.mock.method(customCapacity, 'tryAcquireCustomCapacity', async () => null);
+  let claudeBlocked = true;
+  const deps: Pick<StartAgentLoopDeps, 'configuration' | 'step' | 'pinnedAgent' | 'worktree' | 'exclude' | 'log'
+    | 'selectAgentFn' | 'refuseFallbackWhenPinned' | 'assertAgentSupportedFn' | 'runtimeBlockContext'
+    | 'resolveAgentModelFn' | 'isAgentBlockedFn'> = {
+    configuration, step: 'review', pinnedAgent: false, worktree, exclude: [],
+    log: () => {},
+    selectAgentFn: (step, options) => {
+      const excluded = new Set(options?.exclude);
+      const candidate = eligible.find(agent => !excluded.has(agent));
+      if (!candidate) { throw new AgentPoolExhaustedError(step, 'No alternative'); }
+      return candidate;
+    },
+    refuseFallbackWhenPinned: () => {},
+    assertAgentSupportedFn: () => {},
+    runtimeBlockContext: async (_step, tried) => resolveBlockContext(eligible, tried, new Set()),
+    resolveAgentModelFn: agent => agent === 'codex' ? 'model-a' : null,
+    isAgentBlockedFn: (agent, route) =>
+      (agent === 'codex' && route?.model === 'model-a' && route.provider === 'openai') || (agent === 'claude' && claudeBlocked),
+  };
+  const state = { chosen: 'custom', tried: new Set<string>(), launched: new Set<string>(),
+    blocked: new Set<string>(), agentErrors: new Map(), iteration: 1 };
+  const admit = () => launchPreparation.admitCustomCapacity(state, deps as StartAgentLoopDeps);
+  assert.deepEqual(await admit(), { kind: 'wait' });
+  assert.equal(state.chosen, 'custom');
+  assert.deepEqual([...state.tried], []);
+  claudeBlocked = false;
+  assert.deepEqual(await admit(), { kind: 'switched' });
+  assert.equal(state.chosen, 'claude');
 });
 
 test('saturated custom returns to waiting when every alternative fails instead of exhausting the pool (px-0051)', async (t) => {
@@ -503,6 +607,57 @@ test('every agent launch carries the agent-launch marker with or without a workf
     assert.equal(seen[0]!.PARALLIX_WORKFLOW_OPERATION, undefined, 'no operation is invented for an unfenced launch');
     assert.equal(seen[1]!.PARALLIX_AGENT_LAUNCH, '1');
     assert.equal(seen[1]!.PARALLIX_WORKFLOW_OPERATION, 'op-1');
+  } finally {
+    setBubblewrapProbeForTest(null);
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+test('launch records identity before the provider, enriches its model once, and records an append gap (px-0068.05)', async () => {
+  const worktree = registeredMkdtemp('flow-launch-observation-');
+  setBubblewrapProbeForTest(() => true);
+  try {
+    for (const failedEvent of [null, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_MODEL_EVENT]) {
+      const events: OperationalHistoryEntry[] = [];
+      const logs: string[] = [];
+      const { result } = await startAgent('execute', {
+        configuration: resolveConfiguration({ PARALLIX_WORKFLOW_OPERATION: 'op-1', PARALLIX_WORKFLOW_GENERATION: '2' }),
+        worktree, slug: 'task-9', prompt: 'work', agent: 'claude', pinnedAgent: true,
+        isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
+        detectLimitHitFn: () => null, log: line => logs.push(line),
+        launchHistory: { async append(event) {
+          if (event.eventType === failedEvent) { throw new Error('injected append failure'); }
+          events.push(event);
+        } },
+        launchAgentFn: () => {
+          assert.deepEqual(events.map(event => event.eventType), [failedEvent === FLOW_LAUNCH_EVENT ? FLOW_LAUNCH_GAP_EVENT : FLOW_LAUNCH_EVENT]);
+          return { invocation: { command: 'claude', args: [] }, result: { status: 0, stdout: '', stderr: '', model: 'observed' } };
+        },
+      });
+      const { repositoryId } = JSON.parse(events[0]!.eventData);
+      const history = recordedLaunches(events, repositoryId).get('task-9');
+      if (failedEvent) { assert.match(logs.join('\n'), /injected append failure/); }
+      if (failedEvent === FLOW_LAUNCH_EVENT) {
+        assert.deepEqual(history, { launches: [], incomplete: true });
+      } else {
+        const modelLost = failedEvent === FLOW_LAUNCH_MODEL_EVENT;
+        assert.deepEqual(events.map(event => event.eventType), [FLOW_LAUNCH_EVENT, modelLost ? FLOW_LAUNCH_GAP_EVENT : FLOW_LAUNCH_MODEL_EVENT]);
+        assert.equal(history?.incomplete, modelLost);
+        assert.equal(history?.launches.length, 1);
+        const launch = history?.launches[0];
+        assert.deepEqual([launch?.sourceId, launch?.operationId, launch?.operationGeneration, launch?.model],
+          [result.runId, 'op-1', 2, modelLost ? null : 'observed']);
+      }
+    }
+    let invoked = false;
+    await assert.rejects(startAgent('execute', {
+      configuration: resolveConfiguration({}), worktree, slug: 'task-9', prompt: 'work', agent: 'claude', pinnedAgent: true,
+      isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
+      detectLimitHitFn: () => null, log: () => {},
+      launchHistory: { async append() { throw new Error('injected outage'); } },
+      launchAgentFn: () => { invoked = true; throw new Error('unexpected launch'); },
+    }), /or its coverage gap in operational history/);
+    assert.equal(invoked, false);
   } finally {
     setBubblewrapProbeForTest(null);
     fs.rmSync(worktree, { recursive: true, force: true });

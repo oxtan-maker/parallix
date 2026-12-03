@@ -2,8 +2,8 @@ import { authorizeMissionWrite } from '../../application/ports/mission-write-aut
 import type { AgentFamily } from '../../domain/agents.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { RepositoryId } from '../../domain/repository.js';
-import type { SessionMarker, SessionRole } from '../../domain/session.js';
-import { shouldResume as domainShouldResume } from '../../domain/session.js';
+import type { SessionMarker, SessionRole, SessionRouteKey } from '../../domain/session.js';
+import { shouldResume } from '../../domain/session.js';
 import type { SessionMarkerPort } from '../../application/domain-ports.js';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 import { SqliteSessionMarkerRepository } from './session-marker-repository.js';
@@ -35,18 +35,13 @@ export class SqliteSessionMarkerAdapter implements SessionMarkerPort {
       agent: entry.agent,
       lastLaunched: entry.lastLaunched,
       sessionId: entry.sessionId,
+      ...(entry.routeKey ? { routeKey: entry.routeKey } : {}),
     };
   }
 
   async save(marker: SessionMarker): Promise<void> {
     await authorizeMissionWrite(marker.missionId);
-    await this.repo.save({
-      missionId: marker.missionId,
-      role: marker.role,
-      agent: marker.agent,
-      lastLaunched: marker.lastLaunched,
-      sessionId: marker.sessionId,
-    });
+    await this.repo.save(marker);
   }
 
   async delete(missionId: MissionId, role: SessionRole): Promise<void> {
@@ -54,8 +49,8 @@ export class SqliteSessionMarkerAdapter implements SessionMarkerPort {
     await this.repo.deleteByMissionAndRole(missionId, role);
   }
 
-  async shouldResume(missionId: MissionId, role: SessionRole, agent: AgentFamily): Promise<boolean> {
+  async findResumable(missionId: MissionId, role: SessionRole, agent: AgentFamily, routeKey?: SessionRouteKey): Promise<SessionMarker | null> {
     const marker = await this.find(missionId, role);
-    return domainShouldResume(marker, missionId, role, agent);
+    return shouldResume(marker, missionId, role, agent, routeKey) ? marker : null;
   }
 }

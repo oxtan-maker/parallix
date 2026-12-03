@@ -60,6 +60,8 @@ export class SqliteMissionStore implements MissionStore {
   private aggregateQueue: Promise<unknown> = Promise.resolve();
   /** Hydrated aggregates by repository and the `version` they were read at. */
   private readonly missionsByRepository = new Map<string, Map<string, { readonly version: number; readonly mission: Mission }>>();
+  /** Versions stay attached to the observed snapshot across cache refreshes. */
+  private readonly observedVersions = new WeakMap<Mission, MissionVersion>();
 
   constructor(private readonly db: SqliteDatabaseAdapter) {
     this.eventRepo = new SqliteBoardLaneEventRepository(db);
@@ -105,7 +107,9 @@ export class SqliteMissionStore implements MissionStore {
         const marks = chunk.map(() => '?').join(', ');
         const loaded = await readMissionAggregates(this.db, { missions: `id IN (${marks})`, children: `mission_id IN (${marks})`, params: chunk });
         for (const result of loaded) {
-          if (result.kind === 'found') { cache.set(result.mission.id, { version: result.version, mission: result.mission }); }
+          if (result.kind !== 'found') { continue; }
+          this.observedVersions.set(result.mission, result.version);
+          cache.set(result.mission.id, { version: result.version, mission: result.mission });
         }
       }
       return current.flatMap(({ id }) => {
@@ -113,6 +117,10 @@ export class SqliteMissionStore implements MissionStore {
         return entry === undefined ? [] : [entry.mission];
       });
     });
+  }
+
+  versionOf(mission: Mission): MissionVersion | undefined {
+    return this.observedVersions.get(mission);
   }
 
   private repositoryCache(repositoryId: RepositoryId): Map<string, { readonly version: number; readonly mission: Mission }> {
@@ -178,6 +186,7 @@ export class SqliteMissionStore implements MissionStore {
 
   private async loadAggregate(id: MissionId): Promise<MissionLoadResult> {
     const [loaded] = await readMissionAggregates(this.db, { missions: 'id = ?', children: 'mission_id = ?', params: [id] });
+    if (loaded?.kind === 'found') { this.observedVersions.set(loaded.mission, loaded.version); }
     return loaded ?? { kind: 'missing' };
   }
 

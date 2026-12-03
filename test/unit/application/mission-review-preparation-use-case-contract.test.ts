@@ -30,8 +30,8 @@ import type { ReviewPreparationWorkflowPorts } from '../../../src/application/po
 test("review preparation use case completes the full workflow over mocked ports", async () => {
   const recorder = makeRecorder();
   const ports = makePorts(recorder);
-  const recordGateCommand = ports.process.run;
-  ports.process.run = async (...args) => {
+  const recordGateCommand = ports.declaredGateExecution.run;
+  ports.declaredGateExecution.run = async (...args) => {
     assert.ok(recorder.log.some(line => line.includes(`Running mission-declared gates for ${SLUG}.`)),
       'mission gate context is visible before its command executes');
     return recordGateCommand(...args);
@@ -697,7 +697,6 @@ test('a typed-verb Mission whose recorded evidence cites nothing verifiable is s
   assert.deepEqual(recorder.transitions, []);
 });
 
-// --- TASK-2668.01: the compiler checks the use case against its ports ---
 test("review preparation fails closed when no mission services are configured (TASK-2668.01)", async () => {
   const recorder = makeRecorder();
   const ports = makePorts(recorder, { missionServices: undefined });
@@ -712,9 +711,10 @@ test('a failing declared gate returns its process evidence and blocks review (TA
   const store = inMemoryTransitionStore(RECORDED_MISSION_LOAD.mission);
   const ports = makePorts(recorder, {
     missionServices: stubMissionServices({ store, lifecycle: new MissionLifecycleService(store) }),
-    process: { run: async () => ({ status: 2, stdout: ' gate stdout ', stderr: ' gate stderr ' }) },
+    declaredGateExecution: { run: async () => ({ ok: false, gate: 'npm run typecheck', exitCode: 2,
+      stdout: 'gate stdout', stderr: 'gate stderr', failureReason: { version: 1, code: 'gate-failed' } }) },
   });
-  const run = t.mock.method(ports.process, 'run');
+  const run = t.mock.method(ports.declaredGateExecution, 'run');
   const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'gate-failed');
@@ -724,7 +724,7 @@ test('a failing declared gate returns its process evidence and blocks review (TA
     area: 'declared gate', command: 'npm run typecheck', cwd: ROOT, exitCode: 2,
     stdout: 'gate stdout', stderr: 'gate stderr',
   });
-  assert.deepEqual(run.mock.calls.map(call => call.arguments[1][1]), ['npm run typecheck']);
+  assert.deepEqual(run.mock.calls.flatMap(call => call.arguments[0]), ['npm run typecheck']);
   assert.deepEqual(store.mission(), { ...RECORDED_MISSION_LOAD.mission, reviewPreparationPending: true }, 'the Mission stays active with preparation pending and no Review');
   assert.deepEqual(recorder.transitions, []);
 });
@@ -842,7 +842,7 @@ test("review preparation rejects a repair that leaves a completed criterion with
   assert.deepEqual(recorder.transitions, []);
 });
 
-test("review preparation final and declared gates consume one successful matching proof (TASK-2715)", async () => {
+test("review preparation final verification consumes one successful matching proof (TASK-2715)", async () => {
   const recorder = makeRecorder();
   const base = makePorts(recorder);
   let passed = false;
@@ -861,7 +861,6 @@ test("review preparation final and declared gates consume one successful matchin
     assert.equal(result.ok, true, recorder.errors.join('\n'));
   }
   assert.equal(executions, 1, 'final verification runs successfully once');
-  assert.deepEqual(recorder.spawned, [], 'matching declared gate consumes the successful proof');
 });
 
 test("review preparation consumes integration evidence through its proof port with zero verifier calls (TASK-2740)", async () => {

@@ -3,6 +3,7 @@ import { reviewStatistics, type ReviewStatistics } from '../services/review-stat
 import type { FlowMissionFacts } from './flow-statistics.js';
 import type { VerificationMeasurement } from '../ports/verification-observation.js';
 import type { RunRecord } from '../run-history-types.js';
+import type { RunLaunchHistory } from '../run-launch-history.js';
 import { agentRunModel, MAX_RUNS_PER_MISSION, runCaptureKind } from '../run-history-types.js';
 import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
 import { compareCodeUnits } from '../../domain/comparators.js';
@@ -142,7 +143,7 @@ export function flowMissionFact(input: {
 /** Extract per-mission diagram, launch, disqualifier and ownership facts before review evidence is joined. */
 export function observedFlowMissions(input: { readonly repositoryId: string;
   readonly lifecycle: readonly LifecycleHistoryEntry[]; readonly operations: readonly WorkflowOperation[];
-  readonly runs?: readonly RunRecord[]; readonly flowRuns?: readonly RunRecord[]; readonly returnProvenanceCutover?: string;
+  readonly runs?: readonly RunRecord[]; readonly flowLaunchHistory?: ReadonlyMap<string, RunLaunchHistory>; readonly returnProvenanceCutover?: string;
   readonly reboundRepairs?: readonly ReboundRepairHistoryEntry[] },
 ownership: FlowElapsedOwnership | null, attempts: readonly VerificationMeasurement[],
 rebases: readonly RebaseMeasurement[], firstRebaseObservedAt = firstRebaseObservations(rebases),
@@ -165,10 +166,10 @@ verificationPolicy: FlowConfiguredPolicy | null = null): ObservedFlowMission[] {
  * retained run, attempt, rebase, diagnostic, lane transition and ownership segment per Mission into one pass.
  */
 function flowMissionScope(input: { readonly lifecycle: readonly LifecycleHistoryEntry[];
-  readonly operations: readonly WorkflowOperation[]; readonly runs?: readonly RunRecord[]; readonly flowRuns?: readonly RunRecord[] },
+  readonly operations: readonly WorkflowOperation[]; readonly runs?: readonly RunRecord[]; readonly flowLaunchHistory?: ReadonlyMap<string, RunLaunchHistory> },
 ownership: FlowElapsedOwnership | null, attempts: readonly VerificationMeasurement[], rebases: readonly RebaseMeasurement[],
 diagnostics: readonly ObservationDiagnostic[]) {
-  const runs = input.flowRuns ?? input.runs;
+  const runs = input.flowLaunchHistory ? undefined : input.runs;
   return {
     runs: runs === undefined ? null : groupByKey(runs, run => run.missionId),
     attempts: groupByKey(attempts, attempt => attempt.missionId),
@@ -198,7 +199,7 @@ export function firstReturnProvenanceObservation(lifecycle: readonly LifecycleHi
 
 function observedFlowMission(input: { readonly repositoryId: string;
   readonly lifecycle: readonly LifecycleHistoryEntry[]; readonly operations: readonly WorkflowOperation[];
-  readonly runs?: readonly RunRecord[]; readonly flowRuns?: readonly RunRecord[]; readonly returnProvenanceCutover?: string },
+  readonly runs?: readonly RunRecord[]; readonly flowLaunchHistory?: ReadonlyMap<string, RunLaunchHistory>; readonly returnProvenanceCutover?: string },
 scope: ReturnType<typeof flowMissionScope>,
 firstRebaseObservedAt: RebaseObservationCutovers, missionId: string): ObservedFlowMission {
   const missionOwnership = ownershipFacts(scope.segments.get(missionId) ?? [], scope.windows.get(missionId) ?? null);
@@ -206,12 +207,11 @@ firstRebaseObservedAt: RebaseObservationCutovers, missionId: string): ObservedFl
   // this Mission still measured zero launches.
   const retainedRuns = scope.runs === null ? undefined
     : (scope.runs.get(missionId) ?? []).filter(run => run.repositoryId === input.repositoryId);
-  const agentRuns = retainedRuns?.filter(run => runCaptureKind(run) === 'agent');
   const scopedAttempts = scope.attempts.get(missionId) ?? [];
   const scopedRebases = scope.rebases.get(missionId) ?? [];
   const operations = scope.operations.get(missionId) ?? [];
   const retainedRebaseRuns = rebaseRuns(scopedRebases, operations);
-  const launches = launchFacts(agentRuns, retainedRuns);
+  const launches = launchFacts(input.flowLaunchHistory?.get(missionId), retainedRuns);
   const scopedDiagnostics = [
     ...(scope.diagnostics.get(missionId) ?? []).filter(diagnostic => diagnostic.repositoryId === input.repositoryId),
     ...laneReturnDiagnostics(input.repositoryId, scope.lifecycle.get(missionId) ?? [], missionId),
@@ -224,8 +224,7 @@ firstRebaseObservedAt: RebaseObservationCutovers, missionId: string): ObservedFl
       retainedRebaseRuns, firstRebaseObservedAt, scopedDiagnostics),
     lead: leadEpisodes(missionOwnership.segments), actualAgentLaunches: launches.count,
     agentLaunchesLowerBound: launches.lowerBound,
-    agentLaunches: (agentRuns ?? []).map(run => ({ runId: run.runId, startedAt: run.startedAt,
-      family: run.family, model: agentRunModel(run) })),
+    agentLaunches: launches.observations,
     returnProvenanceCutover: input.returnProvenanceCutover ?? null,
     observedDisqualifiers: missionOwnership.segments.length > 0 && input.runs !== undefined ? [
       ...scopedAttempts.filter(attempt => attempt.result === 'failed').map(attempt => `gate:${attempt.id}`),
@@ -256,12 +255,14 @@ function ownershipFacts(segments: readonly FlowOwnershipSegment[],
     edgeIds: [...new Set(segments.slice(1).map((segment, index) => `${segments[index]!.id}->${segment.id}`))] };
 }
 
-function launchFacts(agentRuns: readonly RunRecord[] | undefined,
-  retainedRuns: readonly RunRecord[] | undefined): { readonly count: number | null; readonly lowerBound: boolean } {
-  if (!agentRuns || !retainedRuns) { return { count: null, lowerBound: false }; }
-  const lowerBound = retainedRuns.length >= MAX_RUNS_PER_MISSION;
-  const count = new Set(agentRuns.map(run => run.runId)).size;
-  return { count: lowerBound && count === 0 ? null : count, lowerBound };
+function launchFacts(history: RunLaunchHistory | undefined, retained: readonly RunRecord[] | undefined) {
+  const agentRuns = retained?.filter(run => runCaptureKind(run) === 'agent');
+  const observations: ObservedFlowMission['agentLaunches'] = history
+    ? history.launches.map(({ runId, startedAt, family, model }) => ({ runId, startedAt, family, model }))
+    : (agentRuns ?? []).map(run => ({ runId: run.runId, startedAt: run.startedAt, family: run.family, model: agentRunModel(run) }));
+  const lowerBound = history?.incomplete ?? ((retained?.length ?? 0) >= MAX_RUNS_PER_MISSION);
+  const known = new Set(observations.map(run => run.runId)).size;
+  return { observations, lowerBound, count: (!history && !retained) || (lowerBound && known === 0) ? null : known };
 }
 
 export function firstRebaseObservations(rebases: readonly RebaseMeasurement[]): RebaseObservationCutovers {

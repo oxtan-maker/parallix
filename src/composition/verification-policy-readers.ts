@@ -18,7 +18,6 @@ import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operat
 import { VerificationGateEvidenceReader } from '../adapters/verification/gate-evidence-reader.js';
 import { readCheckoutCurrency } from '../adapters/verification/verification-proof-inputs.js';
 import { VerificationReadSnapshot } from '../adapters/verification/verification-read-snapshot.js';
-import type { IntegrationGateEvidence } from '../application/ports/gate-evidence.js';
 
 /** Existing authorities required by every verification-policy observation reader. */
 export interface VerificationPolicyReaderServices {
@@ -37,7 +36,6 @@ export function createVerificationPolicyReaders(
   missionCheckout?: { readonly slug: string; readonly branch: string; readonly targetBranch: string },
 ): Pick<ReviewStartPolicyPorts, 'configuration' | 'loadPolicy' | 'identity'> & {
   readonly readHistoryFor: (_slug: string, _signal?: AbortSignal) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
-  readonly readIntegrationGatesFor: (_slug: string) => Promise<IntegrationGateEvidence>;
 } {
   const policy = loadEffectiveConfig(rootDir).verificationPolicy;
   const identity = createGitChangeIdentity(rootDir, undefined, { snapshotBranchHeads: true });
@@ -68,9 +66,5 @@ export function createVerificationPolicyReaders(
     loadPolicy: createPolicyArtifactLoader(rootDir, policy),
     identity,
     readHistoryFor,
-    readIntegrationGatesFor: slug => {
-      const { gates, scope } = gateReadFor(slug);
-      return gates.readIntegrationGates(scope, null);
-    },
   };
 }

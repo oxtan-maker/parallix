@@ -2,6 +2,7 @@ import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { attentionAction, attentionReason } from '../../../../src/application/projections/board.js';
 import { projectActivityLog } from '../../../../src/application/projections/activity.js';
 import { projectAgentAvailability } from '../../../../src/application/projections/agent-status.js';
 import { cumulativeFlow, medianCycleTimeSeries } from '../../../../src/application/projections/analytics.js';
@@ -69,6 +70,16 @@ test('integration retains human integration action without a redundant review bu
   const active = availableBoardCommands({ ...integration, status: 'active', closedAt: null }, { reviewApproval: null });
   assert.equal(active.find(action => action.command === 'review')?.enabled, true);
   assert.doesNotMatch(actions.find(action => action.command === 'review')?.reason ?? '', /checkpoint evidence/);
+});
+
+test('integration offers review for missing, stale or failed gate evidence (PX-0095.10)', () => {
+  const integration = fixtureMission('task-integration-gate', { status: 'integration' });
+  for (const latestGate of ['failed', 'stale', 'not-run', 'passed', 'unavailable', 'running', 'unconfigured'] as const) {
+    const card = projectMissionCard(integration, { latestGate, reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
+    const needsReview = ['failed', 'stale', 'not-run'].includes(latestGate);
+    assert.equal(card.commands.find(action => action.command === 'review')?.enabled, needsReview, latestGate);
+    assert.equal(attentionAction(card, attentionReason(card))?.kind, needsReview ? 'review:submit' : 'integrate:merge', latestGate);
+  }
 });
 
 test('mission card contains the board decision inputs without changing lifecycle state', () => {

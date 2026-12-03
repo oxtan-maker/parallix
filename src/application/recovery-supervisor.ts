@@ -7,27 +7,12 @@ import type { OperatorJudgmentResult } from './operator-judgment.js';
  * a mission that has stopped progressing *between* commands, with no agent
  * working it and no command left running to bounce it.
  *
- * What the supervisor reacts to is exactly what the board already puts in front
- * of a human: the "needs your attention" queue
- * (`projections/board.ts`). That queue already knows a working mission needs
- * nobody, already carries the reason a mission is on it, and already resolves
- * the typed command the operator would press. The supervisor presses it, and
- * when pressing it does not clear the item, it sends a fresh agent to work out
- * why. Nothing invents a second notion of "stuck".
- *
- * One supervisor run is deterministic orchestration. It watches the board, not
- * a mission handed to it, and holds no second mission state machine: every
- * lifecycle move is the existing application workflow.
- *
- * The run is a loop. Each pass re-reads the queue and takes at most one step per
- * mission, so a mission waiting on a recovery agent never holds up the rest of
- * the fleet and an item that appears mid-run is picked up. Callers may keep
- * watching after the queue has no work they can act on.
+ * Each pass reads the Board's attention queue and takes at most one step per
+ * mission. Lifecycle moves go through their existing admission owner.
  *
  * Per attention item, per pass:
  *
- *  1. an item the human owns — anything that resolves to `px integrate` — is
- *     left for landing;
+ *  1. human-owned work is left for its operator;
  *  2. the action the item advertises is run, once per distinct state;
  *  3. when that does not clear the item, a fresh recovery agent runs in the
  *     mission worktree, under a budget counted per failure;
@@ -52,10 +37,8 @@ type PassResult = 'settled' | 'watching' | 'acted';
 interface MissionRun {
   readonly missionId: string;
   readonly steps: string[];
-  /** Board actions already pressed against exactly those facts, so none repeats. */
-  readonly pressed: Set<string>;
-  /** Failed board-command attempts against one state, bounded before recovery. */
-  readonly actionAttempts: Map<string, number>;
+  /** An action's dispatch result against one Board observation. */
+  readonly actions: Map<string, { kind: 'pressed' } | { kind: 'refused'; summary: string } | { kind: 'retry'; attempts: number }>;
   /** Recovery agents spent per failure fingerprint — the budget is per failure. */
   readonly attempts: Map<string, number>;
   lastAction: string;
@@ -69,8 +52,7 @@ function newRun(mission: string): MissionRun {
   return {
     missionId: mission,
     steps: [],
-    pressed: new Set<string>(),
-    actionAttempts: new Map<string, number>(),
+    actions: new Map(),
     attempts: new Map<string, number>(),
     lastAction: 'none — the board offered no action for this item',
     outcome: null,
@@ -91,23 +73,28 @@ function report(run: MissionRun): MissionSupervision {
     missionId: run.missionId,
     outcome: run.outcome ?? 'open',
     steps: run.steps,
-    summary: run.outcome ? run.summary : `${run.missionId} is still on the board's attention queue.`,
+    summary: run.summary || `${run.missionId} is still on the board's attention queue.`,
   };
 }
 
-function settleHumanAction(run: MissionRun, action: NonNullable<AttentionObservation['action']>): PassResult {
-  return settle(
-    run,
-    'human',
-    `${run.missionId} is waiting for you: ${action.display}. The supervisor never integrates.`,
-  );
+function humanAction(action: AttentionObservation['action']): boolean {
+  return Boolean(action && (action.operatorOnly || HUMAN_ONLY_ACTIONS.has(action.kind)));
+}
+
+function humanActionSummary(observed: AttentionObservation, action: NonNullable<AttentionObservation['action']>): string {
+  return action.operatorOnly
+    ? `${observed.missionId} is waiting for the operator to run ${action.display}. ${attentionDetail(observed.reason)}`
+    : `${observed.missionId} is waiting for you to run ${action.display}. The supervisor never integrates.`;
+}
+
+function actionKey(observed: AttentionObservation): string {
+  return `${observed.action?.kind}@${observed.progress}@${failureFingerprint(observed)}`;
 }
 /**
  * One pass over one attention item: press its action, or recover the mission.
  *
- * Nothing here decides whether a mission needs attention — the board decided
- * that, and a mission with a live agent never reaches this function because the
- * queue leaves it out.
+ * The Board owns attention. An item retained while work settles never
+ * reaches the dispatch path.
  */
 async function superviseItem(
   port: SupervisorPort,
@@ -117,36 +104,32 @@ async function superviseItem(
   signal?: AbortSignal,
 ): Promise<PassResult> {
   const action = observed.action;
-  if (!action && (observed.owned || observed.working)) {
-    run.steps.push('waiting for current execution ownership or work to clear before reconsidering its action');
+  if (!action && (observed.owned || observed.working || observed.waiting)) {
+    run.summary = `${run.missionId} is waiting: ${attentionDetail(observed.reason)}`;
     return 'watching';
   }
   if (!action) { return settle(run, 'human', `${run.missionId} requires operator attention: ${attentionDetail(observed.reason)}`); }
+  run.summary = '';
   run.steps.push(`${attentionDetail(observed.reason)} — board offers ${action.display}`);
 
-  // 1. The board is asking the human to land this. Lead never dispatches the
-  // advertised landing action.
-  if (HUMAN_ONLY_ACTIONS.has(action.kind)) {
-    return settleHumanAction(run, action);
+  if (humanAction(action)) {
+    return settle(run, 'human', humanActionSummary(observed, action));
   }
 
-  // 2. Press what the board advertises — the same command the operator would,
-  //    through its existing use case. Pressed once per distinct state, so a
-  //    command that does not clear the item is not pressed forever.
-  //
-  //    Liveness is rechecked first, and not only before a recovery launch: the
-  //    queue ranks a blocking reason or a failed gate above liveness, so a
-  //    mission with a live agent *can* be on it, and dispatching a command onto
-  //    a running agent is the one thing the supervisor must never do.
-  const key = `${action.kind}@${observed.progress}@${failureFingerprint(observed)}`;
+  const key = actionKey(observed);
+  const state = run.actions.get(key);
+  if (state?.kind === 'refused') { return settle(run, 'human', state.summary); }
   // Manual attention has no lifecycle command to press; it goes straight to recovery.
-  if (action.kind !== 'manual' && !run.pressed.has(key)) {
+  if (action.kind !== 'manual' && state?.kind !== 'pressed') {
     return pressAdvertisedAction(port, run, observed, action, key, signal);
   }
 
-  // 3. The board's own action did not clear the item. No failure classification
-  //    is required to go further: the supervisor answers "this mission is still
-  //    stuck", not "this known failure needs this known repair".
+  return tryRecoveryAgent(port, run, observed, budget, signal);
+}
+
+async function tryRecoveryAgent(
+  port: SupervisorPort, run: MissionRun, observed: AttentionObservation, budget: number, signal?: AbortSignal,
+): Promise<PassResult> {
   const failure = failureFingerprint(observed);
   const spentOnFailure = run.attempts.get(failure) ?? 0;
   if (spentOnFailure >= budget) {
@@ -168,8 +151,8 @@ async function superviseItem(
     // queue and launching is exactly where an agent would appear.
     const beforeLaunch = await port.liveness(run.missionId);
     assertSupervisionRunning(signal);
-    if (beforeLaunch.working) {
-      run.steps.push(`work started before the recovery agent could: ${beforeLaunch.detail ?? 'current work is live'}`);
+    if (beforeLaunch.working || beforeLaunch.waiting) {
+      run.steps.push(`recovery is waiting: ${beforeLaunch.detail ?? 'current work is live'}`);
       return 'watching';
     }
     const judgment = await judgeRecoveryStep(port, run, observed, failure);
@@ -200,21 +183,33 @@ async function pressAdvertisedAction(
 ): Promise<PassResult> {
   const beforeDispatch = await port.liveness(run.missionId);
   assertSupervisionRunning(signal);
-  if (beforeDispatch.working) {
-    run.steps.push(`not dispatching ${action.display}: ${beforeDispatch.detail ?? 'an agent is working this mission'}`);
+  const fresh = beforeDispatch.action;
+  const changed = fresh !== undefined && (fresh?.kind !== action.kind || fresh.operatorOnly);
+  if (beforeDispatch.working || beforeDispatch.waiting || changed) {
+    const detail = beforeDispatch.detail ?? 'the available Board action changed';
+    run.summary = `${run.missionId} is waiting: ${detail}`;
+    run.steps.push(`not dispatching ${action.display}: ${detail}`);
     return 'watching';
   }
   run.lastAction = action.display;
   try {
-    await port.runAction(run.missionId, action, observed, signal);
-    run.pressed.add(key);
+    const refusal = await port.runAction(run.missionId, action, observed, signal);
+    if (refusal) {
+      const summary = `${action.display} was refused: ${refusal.detail}`;
+      run.actions.set(key, { kind: 'refused', summary });
+      return settle(run, 'human', summary);
+    }
+    run.actions.set(key, { kind: 'pressed' });
     run.steps.push(`ran ${run.lastAction}`);
   } catch (error) {
     run.steps.push(`${run.lastAction} failed: ${errorText(error)}`);
-    const attempts = (run.actionAttempts.get(key) ?? 0) + 1;
-    run.actionAttempts.set(key, attempts);
-    if (attempts < ACTION_ATTEMPTS) { return 'watching'; }
-    run.pressed.add(key);
+    const previous = run.actions.get(key);
+    const attempts = (previous?.kind === 'retry' ? previous.attempts : 0) + 1;
+    if (attempts < ACTION_ATTEMPTS) {
+      run.actions.set(key, { kind: 'retry', attempts });
+      return 'watching';
+    }
+    run.actions.set(key, { kind: 'pressed' });
     run.steps.push(`${run.lastAction} failed ${attempts}/${ACTION_ATTEMPTS} times; recovery may now diagnose it`);
   }
   return 'acted';
@@ -236,7 +231,7 @@ async function judgeRecoveryStep(port: SupervisorPort, run: MissionRun, observed
     return settle(run, 'escalated', judgmentEscalation(observed, decision, [...run.attempts.values()].reduce((sum, n) => sum + n, 0)));
   }
   const afterJudgment = await port.liveness(run.missionId);
-  if (afterJudgment.working) {
+  if (afterJudgment.working || afterJudgment.waiting) {
     run.steps.push('work started during judgment; no recovery launched');
     return 'watching';
   }
@@ -400,7 +395,7 @@ async function clearIdleMissions(
     if (run.outcome === null && !onQueue.has(run.missionId) && !inFlight.has(run.missionId)) {
       try {
         const liveness = await port.liveness(run.missionId);
-        if (liveness.working) {
+        if (liveness.working || liveness.waiting) {
           watching = true;
           continue;
         }
@@ -436,10 +431,10 @@ function processAttentionQueue(
     // A mission that cleared and came back is stuck again. So is an escalated
     // mission whose board reason changed: attempts are per failure, not per
     // mission. A resolved human stop is reconsidered without resetting budgets.
-    const reconsiderHuman = run.outcome === 'human' && (observed.owned || observed.working
-      || observed.action && !HUMAN_ONLY_ACTIONS.has(observed.action.kind));
+    const reconsiderHuman = run.outcome === 'human' && reconsiderOperatorHandoff(run, observed);
     if (run.outcome === 'cleared' || reconsiderHuman || (run.outcome === 'escalated' && run.settledFailure !== failureFingerprint(observed))) {
       run.outcome = null;
+      run.summary = '';
       run.settledFailure = null;
       run.steps.push('back on the attention queue after clearing or with a different failure');
     }
@@ -449,6 +444,12 @@ function processAttentionQueue(
   }
   return open;
 }
+
+function reconsiderOperatorHandoff(run: MissionRun, observed: AttentionObservation): boolean {
+  if (observed.owned || observed.working || observed.waiting) { return true; }
+  return Boolean(observed.action && !humanAction(observed.action) && run.actions.get(actionKey(observed))?.kind !== 'refused');
+}
+
 /**
  * The loop stops when the operator asked for one pass, or when nothing is open,
  * nothing is in flight, and no mission is still working. The four facts are

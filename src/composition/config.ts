@@ -42,6 +42,12 @@ function optOut(value: string | undefined): boolean {
   return Boolean(trimmed) && trimmed !== '0';
 }
 
+function hasVerificationShellStartup(source: Source): boolean {
+  const shellOptions = ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS'];
+  return shellOptions.some(key => Boolean(source[key]))
+    || Object.keys(source).some(key => key.startsWith('BASH_FUNC_'));
+}
+
 /**
  * The only place that interprets host environment variables. Callers supply
  * the source so production and tests share one contract without touching
@@ -107,6 +113,7 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
       workflowOperation, workflowGeneration: positiveInteger(workflowGeneration),
       agentLaunch: e('PARALLIX_AGENT_LAUNCH') === '1',
       resourceBoundary: e('PARALLIX_RESOURCE_BOUNDARY'),
+      verificationShellStartup: hasVerificationShellStartup(source),
       gitIdentity: resolveGitIdentity(source),
       ci: Boolean(e('CI')), noTui: e('PARALLIX_NO_TUI') === '1', debug: Boolean(e('DEBUG')),
       noColor: e('NO_COLOR'), forceColor: e('FORCE_COLOR'), term: e('TERM'),

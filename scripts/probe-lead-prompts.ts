@@ -47,7 +47,7 @@ async function capture(stage: keyof typeof prompts, initial: Family, fresh: bool
     lastLaunched: new Date().toISOString(), sessionId: 'c0ffee00-0000-4000-8000-000000000001' };
   const markerWrites: Array<{ action: string; agent?: string }> = [];
   const normalMarkers: SessionMarkerPort = { find: async () => marker,
-    shouldResume: async (id, role, family) => shouldResume(marker, id, role, family),
+    findResumable: async (id, role, family, route) => shouldResume(marker, id, role, family, route) ? marker : null,
     save: async value => { markerWrites.push({ action: 'save', agent: value.agent }); },
     delete: async () => { markerWrites.push({ action: 'delete' }); } };
   const captures: Array<Record<string, unknown>> = [];
@@ -110,5 +110,5 @@ console.log(JSON.stringify({ prompts, launches,
   cleaned: !fs.existsSync(temporary),
   operatorJudgment: operatorDecisionRequest({ missionId: slug, version: 1, operationId: null, progress: 'fixture-head/active', lane: 'active', working: false, observedAt: 0, allowedActions: ['wait', 'request-evidence', 'continue', 'escalate'], evidence: [{ ref: 'mission:task-audit@1', summary: 'fixture attention' }] }), freshSession: {
   marker: await FRESH_SESSION_MARKER_PORT.find(missionId(slug), 'execute'),
-  resumes: await FRESH_SESSION_MARKER_PORT.shouldResume(missionId(slug), 'execute', agentFamily('codex')),
+  resumes: (await FRESH_SESSION_MARKER_PORT.findResumable(missionId(slug), 'execute', agentFamily('codex'))) !== null,
 } }, null, 2));

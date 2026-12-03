@@ -161,17 +161,16 @@ test('resolveCustomRunner defaults to opencode for invalid runner value', () => 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-// ---------- resolveCustomLauncher ----------
-
-test('resolveCustomLauncher returns a matching runner and launcher from the same selection (PX-0068.04)', () => {
-  const { resolveCustomLauncher } = launcherSelection;
+test('resolveConfiguredAgentRoute returns a matching custom runner and launcher from the same selection (PX-0068.04)', () => {
+  const { resolveConfiguredAgentRoute, LAUNCHERS } = launcherSelection;
   const checkout = registeredMkdtemp('custom-launcher-');
-  assert.equal(resolveCustomLauncher(checkout).runner, 'opencode');
-  assert.equal(resolveCustomLauncher(checkout).launcher.name, 'startOpencodeAgent');
+  const opencode = resolveConfiguredAgentRoute('custom', checkout);
+  assert.equal(opencode.runner, 'opencode');
+  assert.equal(opencode.launcher.name, 'startOpencodeAgent');
   fs.writeFileSync(path.join(checkout, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { runners: { custom: 'pi' } } } }));
-  const { runner, launcher } = resolveCustomLauncher(checkout);
+  const { runner, launcher } = resolveConfiguredAgentRoute('custom', checkout);
   assert.equal(runner, 'pi');
-  assert.equal(launcher, launcherSelection.LAUNCHERS.pi);
+  assert.equal(launcher, LAUNCHERS.pi);
 });
 
 // ---------- WORKFLOW_AGENT_NAMES ----------

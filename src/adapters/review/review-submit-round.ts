@@ -47,6 +47,8 @@ type SubmitReviewOptions = {
   getTaskStatusFn?: typeof getTaskStatus;
   /** Current tested head posted to a configured provider. */
   revision?: string;
+  /** Revisions already covered by verification that the provider may approve. */
+  expectedProviderRevisions?: readonly string[];
   /** Revision already judged by the persisted decision and replayed locally. */
   reviewedRevision?: string;
   readTokenFn?: typeof readToken;
@@ -286,6 +288,7 @@ async function submitProviderReview(slug: string, outcome: string, message: stri
   const result = await postWorkflowReview(slug, outcome, message, {
     executionContext: options.executionContext,
     revision: options.revision ?? headRevision(worktree),
+    expectedRevisions: options.expectedProviderRevisions,
     reviewIdentity: reviewIdentity || undefined,
     readTokenFn: options.readTokenFn,
     postReviewFn: options.postReviewFn,

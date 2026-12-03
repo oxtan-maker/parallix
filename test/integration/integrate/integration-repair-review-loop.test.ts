@@ -21,8 +21,10 @@ import '../../../src/composition/cli-brief-writes.js';
 import '../../../src/application/rebase-workflow.js';
 import '../../../src/adapters/rebase/rebase-workflow-adapter.js';
 import '../../../src/composition/production-capabilities.js';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -77,6 +79,27 @@ function changeReviewedFeature(worktree: string) {
   return changeRevision(seedGit(worktree, [
     ['commit', '-qam', 'change the reviewed patch'], ['rev-parse', 'HEAD'],
   ]));
+}
+
+function reuseFixtureGitPaths(t: TestContext, worktree: string): void {
+  const spawn = childProcess.spawnSync;
+  const paths = new Map<string, ReturnType<typeof spawn>>();
+  const mock = t.mock.method(childProcess, 'spawnSync', (...call: Parameters<typeof spawn>) => {
+    const [command, args, options] = call;
+    if (command !== 'git' || !Array.isArray(args) || options?.encoding !== 'utf8'
+      || args[0] !== '-C' || args[1] !== worktree || args[2] !== 'rev-parse') { return spawn(...call); }
+    // These paths stay fixed for this checkout, while HEAD and proof contents change.
+    const query = args.slice(3).join('\0');
+    if (query !== '--absolute-git-dir' && query !== '--git-dir'
+      && query !== '--git-path\0integration-verification-proof.json') { return spawn(...call); }
+    const cached = paths.get(query);
+    if (cached) { return cached; }
+    const result = spawn(...call);
+    if (result.status === 0) { paths.set(query, result); }
+    return result;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
 }
 
 /** Run the real gates for the original receipt consumed by the landing and rebase cases. */
@@ -156,6 +179,7 @@ test('a red concurrent gate leads to one repair and re-review before human appro
   const fixture = await openRepairFixture({ slug: 'px-2621', state: 'approved-review', recordBaseline: true,
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
+  reuseFixtureGitPaths(t, fixture.worktree);
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
   // This contract asserts durable state and selected status output below; rendering
   // the workflow's otherwise-unobserved progress only consumes its finite CPU budget.
@@ -350,6 +374,7 @@ test('review-owned gate repair withdraws the prior approval and continues on the
     configuredVerification: false, verificationPolicy: fixturePolicyBinding(),
     gateCommand: 'echo run >> ../gate-runs; test -f repaired.txt || { echo "AssertionError: missing repair" >&2; exit 1; }' });
   t.after(() => fixture.close());
+  reuseFixtureGitPaths(t, fixture.worktree);
   const output: string[] = [];
   const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
   const logger = setLogger({ log: capture, error: capture });
@@ -440,7 +465,8 @@ test('persisted declared check resumes but cannot substitute for missing test re
   // The gate records each run outside the worktree, so the count proves who started it without dirtying the checkout.
   const gateRuns = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'px-gate-runs-')), 'runs.log');
   t.after(() => fs.rmSync(path.dirname(gateRuns), { recursive: true, force: true }));
-  const fixture = await openRepairFixture({ slug: 'task-2819', gateCommand: `echo run >> '${gateRuns}'`,
+  // Use a DB-owned mission so review submission leaves the tested HEAD in place.
+  const fixture = await openRepairFixture({ slug: 'px-2819', gateCommand: `echo run >> '${gateRuns}'`,
     verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
@@ -449,6 +475,13 @@ test('persisted declared check resumes but cannot substitute for missing test re
   fs.writeFileSync(path.join(fixture.worktree, 'repaired.txt'), 'restart repair\n');
   seedGit(fixture.worktree, [['add', 'repaired.txt'], ['commit', '-m', 'repair before restart']]);
   const repairedRevision = fixture.git(fixture.worktree, ['rev-parse', 'HEAD']);
+  // The declared check and the integration failure are independent evidence.
+  // Policy may select repair for this candidate's failed run, whose case output is missing.
+  const gate = loadPhaseGates(fixture.worktree, 'preIntegration')[0];
+  const failedRun = await createIntegrationVerificationEvidencePort(resolveConfiguration(process.env))
+    .start(fixture.worktree, [gate], { missionId: original.id, operatorInvocation: false });
+  assert.ok(failedRun);
+  await failedRun.complete([{ key: gate.key, command: gate.command, exitCode: 1 }], 'failed');
   const retainedFailure = captureRecoveryEvidence({ missionId: fixture.slug, command: ':', cwd: fixture.worktree,
     capturedRevision: fixture.approvedRevision, exitCode: 1, signal: null, stdout: '', stderr: 'historical retained gate failure' });
   assert.ok(retainedFailure.ok && retainedFailure.ref, `retained failure evidence: ${retainedFailure.error}`);
@@ -509,9 +542,9 @@ test('persisted declared check resumes but cannot substitute for missing test re
   assert.equal(reviews, 0);
   assert.equal(restarted.checkpoints.find(checkpoint => checkpoint.name === 'CP-2')?.repair?.verified, true);
   assert.equal(restarted.status, 'review');
-  assert.equal(reviewStatus(restarted.review!), 'human-intervention');
+  assert.equal(reviewStatus(restarted.review!), 'human-intervention', output.join('\n'));
   assert.equal(currentReviewRound(restarted.review!).decision, null);
-  fixture.git(fixture.worktree, ['merge-base', '--is-ancestor', repairedRevision, currentReviewRound(restarted.review!).subject.revision]);
+  assert.equal(currentReviewRound(restarted.review!).subject.revision, repairedRevision, 'the failed run belongs to the submitted candidate');
   assert.equal(fs.existsSync(gateRuns), false, 'the selected repair starts no integration gate');
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseHead, 'restart never lands the repair');
   assert.equal(fixture.git(fixture.worktree, ['status', '--porcelain']), '');
@@ -652,7 +685,7 @@ test('public integrate lands with the original tests after a clean rebase and ve
   assert.deepEqual(lock, { version: '1.0.1', packages: { '': { version: '1.0.1' } } });
 });
 
-test('public integrate rechecks the receipt after approval commits the Backlog mirror', async t => {
+test('public integrate retains the tested receipt through approval and Backlog closeout', async t => {
   const fixture = await openRepairFixture({ slug: 'task-97777', state: 'approved-review',
     gateCommand: 'test -f feature.txt && echo unit >> ../gate-runs', verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
@@ -680,11 +713,13 @@ test('public integrate rechecks the receipt after approval commits the Backlog m
   assert.equal(code, 0, output.join('\n'));
   const landed = await fixture.load();
   assert.equal(landed.status, 'done');
-  assert.equal(reviewStatus(landed.review!), 'approved');
+  assert.deepEqual(landed.review, before.review, 'operator approval preserves the recorded agent decision');
   assert.equal(launches, 0);
   assert.deepEqual((await fixture.laneEvents()).map(event => [event.from_status, event.to_status]),
     [['review', 'integration'], ['integration', 'done']]);
-  assert.match(output.join('\n'), /transitioned to approved and committed/);
+  const passes = await services.operationalHistory!.loadAllByTypeForMission(HUMAN_REVIEW_PASS_EVENT, before.id);
+  assert.deepEqual(passes.map(pass => JSON.parse(pass.eventData).revision), [approvedRevision]);
+  assert.match(output.join('\n'), /Promoted Backlog status from review to approved/);
   assert.ok(output.join('\n').includes(`passed in recorded run ${tests.evidence.gateRunId}`));
   assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'unit\n');
   assert.equal(git(repo, ['show', 'main:feature.txt']), 'approved feature');

@@ -105,7 +105,7 @@ describe("review store bindings", { concurrency: false }, () => {
 
   test('loop reviewer reader blocks a locally accepted outcome until provider publication completes (PX-0054.02)', async () => {
     const store = fakeStore();
-    const identity = { slug: 'task-9001', round: 3, actor: 'claude', revision: 'reviewed-revision', eventType: 'reviewer_outcome' as const, target: 'review' as const };
+    const identity = { slug: 'task-9001', round: 3, actor: 'claude', revision: 'fixture-revision', eventType: 'reviewer_outcome' as const, target: 'review' as const };
     store.setReviewEvents([{ eventType: 'reviewer_outcome', roundNumber: 3, actor: 'claude', verdict: 'request-changes', content: 'pending',
       followUpReference: reviewPublicationReference(identity), createdAt: '2026-08-04T10:00:01.000Z' }]);
     const bindings = reviewLoopBindings(store);
@@ -114,11 +114,24 @@ describe("review store bindings", { concurrency: false }, () => {
       executionContext: missionExecutionContext({ missionId: 'task-9001', missionWorktree: '/tmp/worktree' }),
     })).consumed, false);
 
-    store.setReviewEvents([{ eventType: 'reviewer_outcome', roundNumber: 3, actor: 'claude', verdict: 'request-changes', content: 'complete',
-      followUpReference: reviewPublicationReference(identity, 'completed'), createdAt: '2026-08-04T10:00:01.000Z' }]);
-    assert.equal((await bindings.consumeReviewerArtifacts('task-9001', 'claude', {
+    const stale = { eventType: 'reviewer_outcome' as const, roundNumber: 3, actor: 'claude', verdict: 'approve', content: 'old approval',
+      followUpReference: reviewPublicationReference({ ...identity, revision: 'older-revision' }, 'completed'), createdAt: '2026-08-04T10:00:02.000Z' };
+    const read = () => bindings.consumeReviewerArtifacts('task-9001', 'claude', {
       executionContext: missionExecutionContext({ missionId: 'task-9001', missionWorktree: '/tmp/worktree' }),
-    })).consumed, true);
+    });
+    store.setReviewEvents([stale]);
+    assert.equal((await read()).consumed, false, 'a completed outcome at another revision stays historical');
+
+    store.setReviewEvents([{ ...stale, verdict: 'request-changes', content: 'complete',
+      followUpReference: reviewPublicationReference(identity, 'completed'), createdAt: '2026-08-04T10:00:01.000Z' }, stale,
+      { ...stale, eventType: 'reviewer_findings', verdict: null, content: '## F2: Current finding',
+        followUpReference: reviewPublicationReference({ ...identity, eventType: 'reviewer_findings', target: 'comment' }, 'completed') },
+      { ...stale, eventType: 'reviewer_findings', verdict: null, content: '## F1: Earlier finding',
+        followUpReference: reviewPublicationReference({ ...identity, revision: 'older-revision', eventType: 'reviewer_findings', target: 'comment' }, 'completed') }]);
+    const result = await read();
+    assert.ok('reviewState' in result);
+    assert.equal(result.reviewState, 'REQUEST_CHANGES');
+    assert.deepEqual(result.reviewFindings, [{ id: 'F2', summary: 'Current finding' }]);
   });
 
   test('loop reviewer reader ignores an outcome from before a reset', async () => {

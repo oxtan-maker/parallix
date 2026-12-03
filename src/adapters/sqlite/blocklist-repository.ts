@@ -1,82 +1,92 @@
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 import type { AgentBlockEntry, AgentBlocklistRepository } from '../../application/ports/agent-blocklist.js';
+import type { AgentBlockRoute } from '../../domain/agents.js';
 
-/**
- * SQLite-backed agent blocklist repository.
- *
- * Implements `AgentBlocklistRepository` using parameterized SQL and
- * explicit transactions for multi-statement writes.
- *
- * Authority mapping: each stored field is owned by operator-local authority.
- * Maps to architecture migration domain entity: `AgentBlock` in `src/domain/agents.ts`.
- */
+type BlockRow = {
+  agent: string;
+  model: string;
+  provider: string;
+  blocked: number;
+  until: string | null;
+  reason: string | null;
+};
+
+function blockEntry(row: BlockRow): AgentBlockEntry {
+  return {
+    agent: row.agent,
+    blocked: Boolean(row.blocked),
+    until: row.until || undefined,
+    reason: row.reason || undefined,
+    ...(row.model ? { route: { model: row.model, provider: row.provider } } : {}),
+  };
+}
+
+function blockScope(agent: string, route?: AgentBlockRoute) {
+  if (!route) { return { sql: "agent = ? COLLATE NOCASE AND model = ''", params: [agent] }; }
+  return { sql: 'route_family = ? COLLATE NOCASE AND model = ? AND provider = ?', params: [agent, ...routeColumns(route)] };
+}
+
+function routeColumns(route: AgentBlockRoute): readonly [string, string] {
+  if (!route.model.trim() || !route.provider.trim()) { throw new Error('An exact AgentBlock requires a model and provider'); }
+  return [route.model, route.provider];
+}
+
+function blockValues(entry: AgentBlockEntry) {
+  return [entry.blocked ? 1 : 0, entry.until ?? null, entry.reason ?? null];
+}
+
+const blockColumns = 'COALESCE(route_family, agent) AS agent, model, provider, blocked, until, reason';
+const updateBlock = 'DO UPDATE SET blocked = excluded.blocked, until = excluded.until, reason = excluded.reason, updated_at = excluded.updated_at';
+
+/** Operator-local AgentBlock persistence in the existing SQLite blocklist. */
 export class SqliteBlocklistRepository implements AgentBlocklistRepository {
-  private db: SqliteDatabaseAdapter;
-
-  constructor(db: SqliteDatabaseAdapter) {
-    this.db = db;
-  }
+  constructor(private readonly db: Pick<SqliteDatabaseAdapter, 'query' | 'execute'>) {}
 
   async findAll(): Promise<readonly AgentBlockEntry[]> {
-    const rows = await this.db.query<{
-      agent: unknown;
-      blocked: unknown;
-      until: unknown;
-      reason: unknown;
-    }>('SELECT agent, blocked, until, reason FROM agent_blocklist ORDER BY agent ASC');
-
-    return rows.map((row) => ({
-      agent: String(row.agent),
-      blocked: Boolean(row.blocked),
-      until: row.until ? String(row.until) : undefined,
-      reason: row.reason ? String(row.reason) : undefined,
-    }));
+    const rows = await this.db.query<BlockRow>(
+      `SELECT ${blockColumns} FROM agent_blocklist ORDER BY agent, model, provider`);
+    return rows.map(blockEntry);
   }
 
-  async findByAgent(agent: string): Promise<AgentBlockEntry | undefined> {
-    const rows = await this.db.query<{
-      agent: unknown;
-      blocked: unknown;
-      until: unknown;
-      reason: unknown;
-    }>(
-      'SELECT agent, blocked, until, reason FROM agent_blocklist WHERE agent = ?;',
-      [agent],
+  async findByAgent(agent: string, route?: AgentBlockRoute): Promise<AgentBlockEntry | undefined> {
+    const scope = blockScope(agent, route);
+    const [row] = await this.db.query<BlockRow>(
+      `SELECT ${blockColumns} FROM agent_blocklist WHERE ${scope.sql} ORDER BY agent DESC LIMIT 1;`,
+      scope.params,
     );
-
-    if (rows.length === 0) {
-      return undefined;
-    }
-
-    const row = rows[0];
-    return {
-      agent: String(row.agent),
-      blocked: Boolean(row.blocked),
-      until: row.until ? String(row.until) : undefined,
-      reason: row.reason ? String(row.reason) : undefined,
-    };
+    return row && blockEntry(row);
   }
 
   async save(entry: AgentBlockEntry): Promise<void> {
+    if (!entry.route) { return this.writeFamily(entry, true); }
+    // Keep family names in the original primary key. Exact rows use an
+    // opaque key there, while their unique index governs lookup and upsert.
     await this.db.execute(
-      `INSERT INTO agent_blocklist (agent, blocked, until, reason, updated_at)
-       VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-       ON CONFLICT(agent) DO UPDATE SET
-         blocked = excluded.blocked,
-         until = excluded.until,
-         reason = excluded.reason,
-         updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now');`,
-      [entry.agent, entry.blocked ? 1 : 0, entry.until ?? null, entry.reason ?? null],
+      `INSERT INTO agent_blocklist (agent, route_family, model, provider, blocked, until, reason)
+       VALUES ('route:' || lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(route_family COLLATE NOCASE, model, provider) WHERE route_family IS NOT NULL ${updateBlock};`,
+      [entry.agent, ...routeColumns(entry.route), ...blockValues(entry)],
     );
   }
 
-  async deleteByAgent(agent: string): Promise<void> {
-    await this.db.execute(
-      // Legacy imports may preserve mixed-case keys. Delete the same family
-      // the Board reads, including any duplicate spellings of that family.
-      'DELETE FROM agent_blocklist WHERE agent = ? COLLATE NOCASE;',
-      [agent],
+  /** Strict legacy import must fail if a checked row won a concurrent write. */
+  async insertFamily(entry: AgentBlockEntry): Promise<void> {
+    await this.writeFamily(entry, false);
+  }
+
+  private async writeFamily(entry: AgentBlockEntry, upsert: boolean): Promise<void> {
+    const conflict = upsert ? `ON CONFLICT ${updateBlock} WHERE agent_blocklist.model = ''` : '';
+    const changed = await this.db.execute(
+      `INSERT INTO agent_blocklist (agent, blocked, until, reason) VALUES (?, ?, ?, ?) ${conflict};`,
+      [entry.agent, ...blockValues(entry)],
     );
+    if (upsert && changed !== 1) { throw new Error('Agent family key conflicts with an exact block key'); }
+  }
+
+  async deleteByAgent(agent: string, route?: AgentBlockRoute): Promise<void> {
+    // Legacy imports may preserve mixed-case keys. Clear the same scope the Board reads.
+    const scope = blockScope(agent, route);
+    await this.db.execute(`DELETE FROM agent_blocklist WHERE ${scope.sql};`, scope.params);
   }
 
   async clear(): Promise<void> {

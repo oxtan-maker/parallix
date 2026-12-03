@@ -1,6 +1,8 @@
 import { fixedVerificationFacts, fixedVerificationNextAction, humanReviewDue, type FixedVerificationNextActionFacts, type HumanReviewDue } from '../verification-policy/fixed-next-action.js';
 import { invalidContractRecoveryCommands } from '../checkpoint-recovery-commands.js';
-import { workflowEligible } from '../../domain/workflow-command-policy.js';
+import { workflowEligible, type WorkflowRecoveryControl } from '../../domain/workflow-command-policy.js';
+import { isOpenWorkflow } from '../../domain/workflow-operation.js';
+import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
 import type { GateState } from './gate-observation.js';
 import type { ProviderExecutionFacts } from './provider-execution.js';
 import { projectReviewHistory, type ReviewRoundSummary } from './review-history.js';
@@ -30,7 +32,7 @@ import {
 } from '../../domain/review.js';
 /** A board lane is the recorded Mission lifecycle status. */
 export type BoardLane = MissionStatus;
-export type BoardCommand = 'active' | 'review' | 'integrate' | 'draft' | 'cancel';
+export type BoardCommand = WorkflowRecoveryControl;
 /**
  * How much the board can trust a current-work fact.
  *
@@ -92,6 +94,7 @@ export interface MissionOperationalFacts {
   readonly flags: readonly string[];
   /** Whether the effective approval still covers the branch (TASK-2555); absent when not observed. */
   readonly approvalCoverage?: ApprovalCoverage | null;
+  readonly approvalRepairReady?: boolean;
   readonly ownedAction?: boolean;
   /** Review actions used against the limit; absent when the recorded history was not read. */
   readonly reviewActions?: ReviewActionFacts | null;
@@ -113,8 +116,10 @@ export interface CommandAvailability {
 }
 
 export interface MissionCard {
+  readonly missionVersion?: import('../domain-ports.js').MissionVersion;
   readonly execution?: ProviderExecutionFacts;
   readonly workflowOperation?: import('../../domain/workflow-operation.js').WorkflowOperation;
+  readonly stoppedWorkflow?: import('../../domain/workflow-operation.js').WorkflowCommand;
   readonly id: MissionId;
   readonly repositoryId: RepositoryId;
   readonly title: string;
@@ -146,6 +151,7 @@ export interface MissionCard {
   readonly reviewPhase: ReviewPhase | null;
   /** The Review's recorded human-only stop reason (e.g. MAX_ATTEMPTS), null when none applies. */
   readonly reviewHumanStop?: string | null;
+  readonly reviewPreparationPending?: boolean;
   /** Observed owner and execution liveness of an unsettled round; absent when not observed. */
   readonly reviewLiveness?: import('./review-liveness.js').ReviewLiveness | null;
   /** The one recovery decision for an orphaned or human-stopped Review; absent when not observed. */
@@ -166,6 +172,7 @@ export interface MissionCard {
    * null when there is no effective approval or it was not observed.
    */
   readonly approvalCoverage?: ApprovalCoverage | null;
+  readonly approvalRepairReady?: boolean;
   /**
    * Every round so far, oldest first.
    *
@@ -248,7 +255,10 @@ export function availableBoardCommands(
   mission: Mission,
   facts: Pick<MissionOperationalFacts, 'reviewApproval'> & Partial<Pick<MissionOperationalFacts, 'currentWork' | 'latestGate'>>,
 ): CommandAvailability[] {
-  const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) => workflowEligible(command, mission, 'status', false, facts.reviewApproval?.subject ?? null);
+  const integrationReview = integrationNeedsReview(mission, facts.latestGate);
+  const reviewMode = mission.status !== 'integration' || integrationReview ? 'enter' : 'status';
+  const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) =>
+    workflowEligible(command, mission, reviewMode, false, facts.reviewApproval?.subject ?? null);
   const resumesFindings = mission.status === 'review' && mission.review?.rounds.at(-1)?.phase === 'fixing';
   const activeLabel = resumesFindings ? 'findings ↩' : facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
   return [
@@ -260,16 +270,40 @@ export function availableBoardCommands(
   ];
 }
 
+function integrationNeedsReview(mission: Mission, gate: GateState | undefined): boolean {
+  return mission.status === 'integration' && (gateNeedsRun(gate) || Boolean(currentReviewIntervention(mission.review)));
+}
+
+function gateNeedsRun(gate: GateState | null | undefined): boolean {
+  return gate === 'failed' || gate === 'not-run' || gate === 'stale';
+}
+
+function cardVerificationFacts(mission: Mission, facts: MissionOperationalFacts) {
+  const integrationGate = mission.status === 'integration' ? facts.latestGate : null;
+  return fixedVerificationFacts({
+    mission, ownedAction: facts.ownedAction,
+    agentReviewCurrent: facts.approvalCoverage?.kind === 'stale' ? false : null,
+    testsConfigured: integrationGate === null ? null : !['unavailable', 'unconfigured'].includes(integrationGate),
+    testsCurrent: integrationGate === 'passed' ? true : gateNeedsRun(integrationGate) ? false : null,
+  });
+}
+
+function cardContractStop(mission: Mission, blockingReason: string | null) {
+  const checkpoint = mission.checkpoints.find(cp => cp.repair?.blocker);
+  const blocker = checkpoint?.repair?.blocker;
+  if (!checkpoint || !blocker) { return { blockingReason }; }
+  const commands = invalidContractRecoveryCommands(checkpoint.name).slice(1).join(' OR ');
+  return { blockingReason: blocker.diagnostic, blocker,
+    nextActionText: `Operator: ${blocker.authorityReason}. Proposed correction: ${blocker.proposedCorrection}. Complete manual implementation and evidence work in active. For a false or resolved stop, existing operator options are ${commands}. Required checks remain. Then px review ${mission.id}.` };
+}
+
 export function projectMissionCard(mission: Mission, facts: MissionOperationalFacts): MissionCard {
   // A planned checkpoint without evidence is not progress.
   const checkpoint = latestEvidencedCheckpoint(mission.checkpoints);
-  const blockedCheckpoint = mission.checkpoints.find(cp => cp.repair?.blocker);
-  const reviewedSubject = mission.review
-    ? currentReviewRound(mission.review).subject
-    : null;
-  const reviewedChange = reviewedSubject?.change ?? null;
   const currentRound = mission.review ? currentReviewRound(mission.review) : null;
-  const verificationFacts = fixedVerificationFacts({ mission, ownedAction: facts.ownedAction });
+  const reviewedSubject = currentRound?.subject ?? null;
+  const reviewedChange = reviewedSubject?.change ?? null;
+  const verificationFacts = cardVerificationFacts(mission, facts);
   return projectMissionClosure({
     id: mission.id,
     repositoryId: mission.repositoryId,
@@ -281,14 +315,12 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
     closed: isClosedMission(mission),
     agent: mission.assignee,
     ...cardCheckpoint(mission, checkpoint),
-    ...(blockedCheckpoint ? { nextActionText: `Operator: ${blockedCheckpoint.repair!.blocker!.authorityReason}. Proposed correction: ${blockedCheckpoint.repair!.blocker!.proposedCorrection}. Complete manual implementation and evidence work in active. For a false or resolved stop, existing operator options are ${invalidContractRecoveryCommands(blockedCheckpoint.name).slice(1).join(' OR ')}. Required checks remain. Then px review ${mission.id}.` } : {}),
     gate: facts.latestGate,
     ...cardReview(mission, facts, reviewedSubject, reviewedChange, currentRound),
     currentWork: facts.currentWork,
     activityOperationId: facts.activityOperationId,
     liveSession: facts.liveSession,
-    blockingReason: blockedCheckpoint?.repair?.blocker?.diagnostic ?? facts.blockingReason,
-    blocker: blockedCheckpoint?.repair?.blocker,
+    ...cardContractStop(mission, facts.blockingReason),
     blockerRequiresOperator: facts.blockerRequiresOperator,
     // The board renders flags on the card, so a stale approval is visible there
     // before anyone reaches the integration gate.
@@ -318,8 +350,9 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
  */
 export function agentIsWorking(card: MissionCard): boolean {
   if (card.closed) { return false; }
+  if (card.reviewLiveness === 'live') { return true; }
   if (card.currentWork) { return card.currentWork.freshness !== 'stale'; }
-  if (card.workflowOperation) { return false; }
+  if (isOpenWorkflow(card.workflowOperation)) { return false; }
   return (card.liveSession ?? null) !== null;
 }
 
@@ -392,6 +425,7 @@ function cardReviewRound(mission: Mission, currentRound: ReturnType<typeof curre
     reviewRound: currentRound?.number ?? null,
     reviewPhase: currentRound?.phase ?? null,
     reviewHumanStop: currentReviewIntervention(mission.review)?.reason ?? null,
+    reviewPreparationPending: reviewPreparationNeeded(mission),
     reviewDisposition: currentRound?.disposition ?? null,
     sameAgentReview: currentRound ? currentRound.reviewer === currentRound.implementer : false,
     awaitingApprovals: projectedAwaitingApprovals(mission, currentRound),
@@ -406,6 +440,7 @@ function cardReview(mission: Mission, facts: MissionOperationalFacts, reviewedSu
     ...cardReviewRound(mission, currentRound),
     approvalOwed: reviewApprovalOwed(mission.review),
     approvalCoverage: facts.approvalCoverage ?? null,
+    approvalRepairReady: facts.approvalRepairReady,
     reviewProgress: projectReviewProgress(mission, reviewActive, facts.blockingReason),
     reviewHistory: projectReviewHistory(mission.review),
     reviewActions: facts.reviewActions ?? null,

@@ -155,10 +155,10 @@ export const CONSUMER_DOMAIN_REQUIREMENTS: readonly ConsumerRequirement[] = [
     id: 'launch-session-resume',
     family: 'launch',
     fileLocation: 'src/adapters/agents/agent-launch-preparation.ts',
-    anchor: 'await launchSessionMarkerPort.shouldResume(',
+    anchor: 'await launchSessionMarkerPort.findResumable(',
     reads: ['SessionMarker', 'Mission'],
     requirement:
-      'Whether the previous launch for this (mission, role) used the same agent family, so the family-specific resume flag may be passed.',
+      'The previous marker authorizes resume and supplies the provider session ID for the same mission, role, family and selected route.',
     perLaunchIdentity: 'none',
   },
   {
@@ -168,7 +168,7 @@ export const CONSUMER_DOMAIN_REQUIREMENTS: readonly ConsumerRequirement[] = [
     anchor: 'launchSessionMarkerPort.save({',
     reads: ['SessionMarker'],
     requirement:
-      'One current marker per (mission, role) recording the family that last ran and its provider session id; a new launch replaces it rather than appending history.',
+      'One current marker per (mission, role) recording the launch route and its provider session ID.',
     perLaunchIdentity: 'none',
   },
 
@@ -216,17 +216,7 @@ export const CONSUMER_DOMAIN_REQUIREMENTS: readonly ConsumerRequirement[] = [
     anchor: 'deps.updateAgentBlockFn(chosen, limitHit.until',
     reads: ['AgentBlock'],
     requirement:
-      'The reset estimate and reason for a provider usage limit, written as a time-bounded block so later selections skip the family until it expires.',
-    perLaunchIdentity: 'none',
-  },
-  {
-    id: 'failover-transient-failure-block',
-    family: 'failover',
-    fileLocation: 'src/adapters/agents/agent-launch-outcome.ts',
-    anchor: 'await updateAgentBlockFn(agent, blockUntil',
-    reads: ['AgentBlock'],
-    requirement:
-      'Defence-in-depth second block-persistence site (task-2536): a bounded block is written instead of poisoning the family permanently, gated on a positive availability/quota classification. Under default wiring this site is unreachable because the site-1 limit-hit branch (same detectLimitHit classifier) persists the positive classification first; retained only for callers that inject a non-default detectLimitHitFn.',
+      'The reset estimate and reason for a recognized limit hit that warrants a time-bounded block. The prepared route scopes a provider quota or overload block when its model and provider are known.',
     perLaunchIdentity: 'none',
   },
   {

@@ -1,5 +1,3 @@
-import { gateFailureReasonFromProcess } from '../domain/failure-classification.js';
-import { observeVerificationCommand } from './recording/verification-command.js';
 /**
  * Declared gate validation and execution: reject prose, unbalanced, or
  * missing-file gate commands, then run recorded or document gates.
@@ -318,66 +316,13 @@ export class DeclaredGateRunner {
       return validationResult;
     }
 
-    const admitted = this.ports.declaredGateExecution?.run(cleanCommands, rootDir, log);
-    if (admitted) {
-      const result = await admitted;
-      return admittedGateResult(result, cleanCommands);
-    }
-
-    return await this.executeUnadmittedGateCommands(cleanCommands, rootDir, log);
+    const result = await this.ports.declaredGateExecution.run(cleanCommands, rootDir, log);
+    return declaredGateResult(result, cleanCommands);
   }
-
-  private async executeUnadmittedGateCommands(
-    cleanCommands: string[],
-    rootDir: string,
-    log: ReviewPreparationLog,
-  ): Promise<DeclaredGatesResult> {
-    const { verification, process: processPort } = this.ports;
-    const batchId = globalThis.crypto.randomUUID();
-    // Execute each gate command
-    for (const cmd of cleanCommands) {
-      const reusableProof = verification.readReusableVerificationProof(cmd, rootDir);
-      if (reusableProof.ok) {
-        await observeVerificationCommand({ root: rootDir, mission: '', batchId, gate: cmd, command: cmd,
-          phase: 'handoff', after: null }, () => ({ status: 0, reused: true }));
-        if (reusableProof.diagnostic) { log(reusableProof.diagnostic); }
-        log(`  Gate already verified: ${cmd}`);
-        continue;
-      }
-      log(`  Gate: ${cmd}`);
-      const result = await observeVerificationCommand({ root: rootDir, mission: '', batchId, gate: cmd, command: cmd,
-        phase: 'handoff', after: null }, () => processPort.run('bash', ['-c', cmd], { cwd: rootDir }));
-
-      if (result.status !== 0) {
-        const stdout = (result.stdout || '').trim();
-        const stderr = (result.stderr || '').trim();
-        return {
-          ok: false,
-          gate: cmd,
-          reason: 'gate-failed',
-          error: stderr || `Gate exited with status ${result.status}`,
-          stdout,
-          stderr,
-          exitCode: result.status,
-          signal: result.signal ?? null,
-          failureReason: gateFailureReasonFromProcess(result),
-        };
-      }
-      const proofResult = verification.writeReusableVerificationProof(cmd, rootDir);
-      if (proofResult.ok) {
-        log(`  Gate passed: ${cmd}`);
-      } else {
-        log(`  Gate executed; proof unavailable (${proofResult.error}): ${cmd}`);
-      }
-    }
-
-    return { ok: true, skipped: false, count: cleanCommands.length, reason: 'all-gates-passed' };
-  }
-
 }
 
-type AdmittedGateOutcome = NonNullable<Awaited<ReturnType<NonNullable<ReviewPreparationWorkflowPorts['declaredGateExecution']>['run']>>>;
-function admittedGateResult(result: AdmittedGateOutcome, cleanCommands: string[]): DeclaredGatesResult {
+type GateOutcome = Awaited<ReturnType<ReviewPreparationWorkflowPorts['declaredGateExecution']['run']>>;
+function declaredGateResult(result: GateOutcome, cleanCommands: string[]): DeclaredGatesResult {
   return result.ok
     ? { ok: true, skipped: false, count: cleanCommands.length, reason: 'all-gates-passed' }
     : { ok: false, reason: 'gate-failed', gate: result.gate ?? cleanCommands[0],

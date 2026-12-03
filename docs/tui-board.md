@@ -393,8 +393,11 @@ cannot reconstruct that lifecycle from a branch or an old task mirror.
 
 After your provider resets your Codex quota, select **Clear…** on the blocked
 Codex indicator in the web **Board** header. Confirm in the browser dialog to
-remove Parallix’s local runtime block and refresh the Board. Choose **Cancel**
-or press Escape to keep the block.
+remove Parallix’s family-wide Codex runtime block and refresh the Board. An
+active block for a specific model and provider route continues to apply.
+The header displays that route, and you can override it through
+[`agents.local.json`](config.md#agents). Choose **Cancel** or press
+Escape to keep the family block.
 
 ## Creating a mission (web board)
 

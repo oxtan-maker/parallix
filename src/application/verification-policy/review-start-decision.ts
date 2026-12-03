@@ -136,8 +136,13 @@ function loadPolicy(ports: ReviewStartPolicyPorts, expectedHash?: string): Polic
   }
 }
 
+/** Selection and observation elect a missing pin; a preview never stores one. */
+type PinSource = ReviewStartPolicyPorts['writer']['resolveReviewEntryPin'];
+
+const electPin = (ports: ReviewStartPolicyPorts): PinSource => input => ports.writer.resolveReviewEntryPin(input);
+
 async function resolvePin(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
-  changeIdentity: string | null): Promise<{ readonly pin: ReviewEntryPin | null;
+  changeIdentity: string | null, pinSource: PinSource): Promise<{ readonly pin: ReviewEntryPin | null;
     readonly initialLoad?: PolicyLoadOutcome; readonly failure?: ReviewStartFailure }> {
   let initialLoad: PolicyLoadOutcome | undefined;
   let artifactSha256: string | null = null;
@@ -151,7 +156,7 @@ async function resolvePin(facts: PolicyEvaluationFacts, ports: ReviewStartPolicy
     artifactSha256, failureReason,
   };
   try {
-    return { pin: await ports.writer.resolveReviewEntryPin(candidate), ...(initialLoad ? { initialLoad } : {}) };
+    return { pin: await pinSource(candidate), ...(initialLoad ? { initialLoad } : {}) };
   } catch (error) {
     return { pin: null, ...(initialLoad ? { initialLoad } : {}), failure: {
       kind: 'writer-failure', message: error instanceof Error ? error.message : String(error),
@@ -180,7 +185,8 @@ function evaluateHistory(context: EvaluationContext, loaded: ActivePolicy,
   if (!belief.ok) { return fallback(context, observationFailure('belief', belief.failure), loaded.hash); }
   let recommendation: ReturnType<typeof recommend>;
   try {
-    recommendation = recommend(loaded.artifact, belief.belief, history.record);
+    // Settled runs inform the belief even when a fresh failure is required to start repair.
+    recommendation = recommend(loaded.artifact, belief.belief, history.record, history.tests === 'failed');
   } catch (error) { return fallback(context, policyException(error), loaded.hash); }
   if (recommendation.kind === 'invalid-belief') {
     return fallback(context, { kind: 'belief-invalid', message: `policy belief is ${recommendation.reason}` }, loaded.hash);
@@ -210,13 +216,13 @@ async function evaluateWithPolicy(context: EvaluationContext, resolved: Awaited<
   return evaluateHistory(context, loaded, history);
 }
 
-/** The one policy evaluator used by both selection and durable observation. */
+/** The one policy evaluator used by selection, preview and durable observation. */
 async function evaluatePolicy(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
-  signal: AbortSignal): Promise<PolicyEvaluation | null> {
+  signal: AbortSignal, pinSource: PinSource = electPin(ports)): Promise<PolicyEvaluation | null> {
   if (signal.aborted) { return null; }
   const changeIdentity = ports.identity.changeIdentity(facts.revision, ports.targetBranch);
   const context = { facts, ports, changeIdentity };
-  const resolved = await resolvePin(facts, ports, changeIdentity);
+  const resolved = await resolvePin(facts, ports, changeIdentity, pinSource);
   if (signal.aborted) { return null; }
   return pinEvaluation(context, resolved) ?? await evaluateWithPolicy(context, resolved, signal);
 }
@@ -243,12 +249,8 @@ function unusable(ports: ReviewStartPolicyPorts, failure: ReviewStartFailure): P
   return { action: null, failure };
 }
 
-/**
- * The policy's sole scheduling choice for the current change. A null action starts
- * no work. Return its reason so the caller can report what stopped scheduling.
- */
-export async function selectPolicyAction(facts: PolicyEvaluationFacts,
-  ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
+async function selectAction(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
+  pinSource: PinSource): Promise<PolicySelection> {
   const controller = new AbortController();
   const lost = { kind: 'observation-timeout' as const, message: `policy selection exceeded ${REVIEW_START_OBSERVATION_DEADLINE_MS} ms` };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -257,12 +259,32 @@ export async function selectPolicyAction(facts: PolicyEvaluationFacts,
     timer.unref?.();
   });
   try {
-    const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal), timeout]);
+    const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal, pinSource), timeout]);
     if (concluded === null) { return unusable(ports, lost); }
     if ('action' in concluded) { return concluded; }
     return { action: concluded.recommendedAction, failure: concluded.failureReason };
   } catch (error) { return unusable(ports, policyException(error)); }
   finally { if (timer !== undefined) { clearTimeout(timer); } }
+}
+
+/**
+ * The policy's sole scheduling choice for the current change. A null action starts
+ * no work. Return its reason so the caller can report what stopped scheduling.
+ */
+export async function selectPolicyAction(facts: PolicyEvaluationFacts,
+  ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
+  return await selectAction(facts, ports, electPin(ports));
+}
+
+/**
+ * What selectPolicyAction would conclude now, without pinning or recording anything.
+ * A missing pin is evaluated as the one selection would elect, so the artifact is
+ * loaded by the same hash; it is never stored.
+ */
+export async function previewPolicyAction(facts: PolicyEvaluationFacts,
+  ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
+  return await selectAction(facts, ports,
+    async input => await ports.writer.readReviewEntryPin(input) ?? reviewEntryPin(input));
 }
 
 /** Select the concurrent tree through the same mission pin, artifact identity and timeout boundary as action choice. */

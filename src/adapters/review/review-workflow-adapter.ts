@@ -55,6 +55,7 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     getPrStatusFn?: typeof getPrStatus; isReviewProviderEnabledFn?: typeof isProviderEnabled;
     operatorResume?: import('../../application/ports/review-round.js').ReviewOperatorResumePort;
     readReviewLiveness?: import('../../application/projections/review-liveness.js').ReviewLivenessReader;
+    readReviewRecovery?: NonNullable<Parameters<typeof showReviewStatus>[1]>['readReviewRecovery'];
     missionServicesFn?: NonNullable<Parameters<typeof submitForReview>[2]>['missionServicesFn'];
     writeReviewStateFn?: typeof import('./review-state.js').writeReviewState;
     resetReviewStateFn?: typeof import('./review-state.js').resetReviewState;

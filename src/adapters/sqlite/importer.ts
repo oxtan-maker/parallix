@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
 import type { ImportRecord } from './ports.js';
+import { SqliteBlocklistRepository } from './blocklist-repository.js';
 
 export interface LegacyBlockImportConflict {
   readonly agent: string;
@@ -43,9 +44,11 @@ export type ImportDatabase = Pick<SqliteDatabaseAdapter, 'query' | 'execute' | '
 
 export class SqliteImporter {
   private db: ImportDatabase;
+  private readonly blocklist: SqliteBlocklistRepository;
 
   constructor(db: ImportDatabase) {
     this.db = db;
+    this.blocklist = new SqliteBlocklistRepository(db);
   }
 
   /**
@@ -81,15 +84,8 @@ export class SqliteImporter {
     const { absPath, digest, blocklist } = this.readLegacyBlocklist(sourcePath);
     const { parsed, invalid } = this.parseLegacyBlocklist(blocklist);
 
-    const canonical = await this.db.query<{
-      agent: unknown; blocked: unknown; until: unknown; reason: unknown;
-    }>('SELECT agent, blocked, until, reason FROM agent_blocklist;');
-    const canonicalByAgent = new Map(canonical.map((row) => [String(row.agent), {
-      agent: String(row.agent),
-      blocked: Boolean(row.blocked),
-      until: row.until ? String(row.until) : undefined,
-      reason: row.reason ? String(row.reason) : undefined,
-    } satisfies AgentBlockEntry]));
+    const canonical = (await this.blocklist.findAll()).filter(entry => !entry.route);
+    const canonicalByAgent = new Map(canonical.map(entry => [entry.agent, entry]));
 
     const imported: string[] = [];
     const unchanged: string[] = [];
@@ -121,11 +117,7 @@ export class SqliteImporter {
     await this.db.beginTransaction();
     try {
       for (const entry of parsed.filter((entry) => imported.includes(entry.agent))) {
-        await this.db.execute(
-          `INSERT INTO agent_blocklist (agent, blocked, until, reason, updated_at)
-           VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));`,
-          [entry.agent, entry.blocked ? 1 : 0, entry.until ?? null, entry.reason ?? null],
-        );
+        await this.blocklist.insertFamily(entry);
       }
       await this.recordImport({
         sourcePath: absPath,
@@ -228,21 +220,7 @@ export class SqliteImporter {
     await this.db.beginTransaction();
     try {
       for (const entry of parsed) {
-        await this.db.execute(
-          `INSERT INTO agent_blocklist (agent, blocked, until, reason, updated_at)
-           VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-           ON CONFLICT(agent) DO UPDATE SET
-             blocked = excluded.blocked,
-             until = excluded.until,
-             reason = excluded.reason,
-             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now');`,
-          [
-            entry.agent,
-            entry.blocked ? 1 : 0,
-            entry.until ?? null,
-            entry.reason ?? null,
-          ],
-        );
+        await this.blocklist.save(entry);
       }
       await this.db.commitTransaction();
     } catch {

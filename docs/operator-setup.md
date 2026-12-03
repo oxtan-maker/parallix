@@ -534,11 +534,15 @@ introduce a waiting-for-human lifecycle state.
 
 Complete an explicit human turn with `px verdict`. An approval records the
 human pass on the current round and returns that round to POMDP. When POMDP
-selects tests, the review workflow uses a passing receipt for the exact
-revision or runs the configured tests on that revision. If a workflow still
-owns the mission, the command records the verdict and identifies the workflow
-to wait for. A request for changes after an approval records the revocation
-before the human-attributed findings.
+selects tests, review reuses a complete passing receipt that still covers the
+candidate and runs the configured tests when fresh evidence is required.
+See [verification](config.md#verification) for the coverage rules. If a workflow
+still owns the mission, the command records the verdict and identifies the
+workflow to wait for. After a manual workflow stop, the command records the
+verdict and reports the next operator decision or explicit restart. A request
+for changes after an approval records the revocation before the human-attributed
+findings.
+
 A direct `px review` can stand down a standing approval to start a fresh round.
 Landing stays an explicit operator handoff.
 
@@ -551,11 +555,13 @@ and the current integration test status.
 already has both an agent approval and a complete passing integration-test
 action. The command records one human approval and moves the mission to
 integration before continuing the normal landing workflow. With Forgejo review
-enabled, Parallix first posts one approval for the exact tested revision through
-the existing review submission path; a missing pull request or token, a stale
-agent or test revision, or a failed provider write stops integration without
-creating local approval authority. With the review provider disabled, the same
-path records one local approval. The refusal names the missing or stale fact;
+enabled, Parallix publishes the operator's approval when the PR head matches
+the reviewed revision or the verified landing candidate. This supports a
+local rebase that preserves review and test coverage. The command records the
+human pass for the verified candidate after provider publication and then
+moves the mission to integration. A missing pull request or token, stale
+evidence, or a failed provider write leaves the mission in review.
+With the review provider disabled, approval is recorded locally. The refusal names the missing or stale fact;
 use `px review <slug>` to refresh agent review and record current integration
 tests, then retry; `px integrate <slug> --dry-run` only reports readiness and
 records no evidence. The shortcut requires
@@ -563,12 +569,13 @@ at least one configured `preIntegration` gate; when none is configured, the
 refusal names that configuration requirement instead of claiming a dry run can
 produce evidence.
 
-If integration records a stop after approval, it reports the cause. Once
-owned work has settled, use `px review <slug>` to acknowledge the stop and
-resume verification. If action history was unavailable, retry integration
-after it recovers and review resumes. If the lifetime action limit was
-reached, wait for passing tests on the current revision, then run
-`px review <slug> --submit-review approve` before retrying integration.
+The review action limit pauses automated verification. With current agent
+approval and passing integration tests, the operator can still approve and
+land with `px integrate <slug>`. If verification remains outstanding, the
+command reports the missing evidence and the stop. Use `px review <slug>`
+to acknowledge the stop and resume verification once owned work has settled.
+If action history was unavailable, retry integration after it recovers and
+review resumes.
 
 When a rebase pauses on shared conflicts, the implementer starts a fresh
 ephemeral session with the authoritative Mission goal, why, scope, out-of-scope
@@ -676,8 +683,11 @@ If POMDP selects `repair-tests`, review reads the retained failure for the
 current revision and gives the implementer one checkpoint per failed gate, with
 the retained case output. The implementer can address the test failure alongside
 outstanding agent and human findings in one pass. The same dispatch applies when
-`px review` resumes an approved round. Missing or stale failure evidence stops
-the repair action before any gate or implementer starts.
+`px review` resumes an approved round. When a historical failure no longer
+covers the current revision and gate plan, it can inform the policy while
+tests run again to establish a current verdict. If the selected repair loses
+its evidence or the failed case output is unavailable, review stops the repair
+before an implementer starts.
 
 The implementer records fix evidence for each gate and commits the repair before
 handing back the candidate. After a successful handoff, review withdraws approval
@@ -689,10 +699,14 @@ After an interrupted handoff, record any missing checkpoint evidence and resume
 in the same worktree. Review can recognize the committed repair after a recorded
 rebase. If the approved revision is unchanged and the retained failed gates
 have fresh evidence from that round, a `repair-tests` selection rechecks the
-candidate through the integration tests action. A passing receipt settles its
-matching checkpoint and preserves the approval. On restart, Parallix can reuse a
-recorded pass that still satisfies these requirements. Landing still requires
-current passing verification evidence.
+candidate through the integration tests action. Parallix reuses eligible passes
+from that retained failed run when the candidate inputs, gate plan, and toolchain
+still match. It reruns failed and uncovered gates with their configured dependencies.
+The new receipt identifies the run and revision that supplied each reused pass.
+A complete passing receipt settles the matching repair checkpoint when the
+repaired gate passed after its fix evidence was recorded. On restart, Parallix
+can reuse a recorded pass that still satisfies these requirements. Landing still
+requires current passing verification evidence.
 
 On reopening with `px review <slug>`, the pinned policy replays the failed
 integration run and its completed repair before eligible passing validation.
@@ -702,14 +716,10 @@ requires that certification to count the tests as complete. Declared checks
 have their own repair evidence. If a recorded integration receipt leaves a
 gate repair outstanding, review names that checkpoint.
 
-If policy evaluation fails for an eligible approved candidate with configured
-tests, review can use the fixed sequence once it can verify the checkout,
-approval and test receipt status. A policy writer failure or observation
-timeout stops review. The fixed sequence reuses a covering pass or runs the
-tests before handing off to the operator to land. The action records the
-fallback reason. If the tests fail, `px review` exits with status 1 and reports
-the policy failure that led to the run. An interrupted run also leaves landing
-pending.
+When the pinned policy cannot select a verification action, `px review` stops
+before starting tests, a reviewer, a human review request, or integration
+admission. It reports `POMDP could not select verification` with the available
+failure reason and exits with status 1.
 
 `px review <slug> --submit-review approve` records the human pass on the current
 round and revision and returns to POMDP. `px integrate <slug>` can record the same
@@ -717,7 +727,9 @@ human pass and lands when both approvals and the recorded tests cover the final
 candidate. Git supplies the revision evidence for rebases and version-only
 hooks. If verification evidence is missing or failed, return to `px review`
 for the next verification action. `px integrate --dry-run` reports readiness
-from recorded evidence without writing the human decision.
+from recorded evidence without writing the human decision. It names the action
+the policy would select without pinning the policy artifact, and it does not show
+the Mission as working on the board.
 
 Every agent launch is marked as an agent launch, whether or not a workflow
 operation started it. An agent's child CLI can record its assigned evidence and
@@ -750,13 +762,23 @@ failures still return to the implementer and rerun the failing prerequisite
 before independent review resumes.
 
 If the review loop escalates to a human, run `px review` from the mission
-worktree to resume its persisted review after resolving the stated stop and
-confirming that owned work has settled. `px review --status` reports the stop
-even when the reviewer has already approved the round. The resume preserves
-that approval and the durable lifetime action count. Repair budgets and
-mandatory gates still apply. An interrupted repair resumes the implementer
-even with unfinished checkpoints. Checkpoint evidence is required before
+worktree or choose **Resume review** when the Board offers it. Resolve the
+stated stop and confirm that owned work has settled before resuming.
+`px status` and `px review --status` report the same recovery guidance even
+when the reviewer has already approved the round. At the autonomous action
+limit, an explicit operator continuation has bounded headroom and retains
+the prior approval and the durable lifetime action count. Repair budgets and
+mandatory gates still apply. `px lead` rechecks the Board action and ownership
+before dispatch. It waits for confirmation when ownership is uncertain.
+After a manual stop, use the restart command named for the Mission's current
+lane. If the payload has already landed, Board and automated execution direct
+you to `px integrate <slug> --recover-landed` to finish closeout. When the round
+is fixing, `px active <slug>` can resume the implementer with unfinished
+checkpoints. Checkpoint evidence is required before
 leaving active work for reviewer review preparation.
+In `px status --json`, `workflowNextAction` is the available next command
+when recovery guidance is absent. Recovery appears in `review.recovery`
+with a review round, or in `workflowRecovery` when there is no round.
 Review resumes repair against the current recorded round and revision. If the
 candidate moves during selection, run `px review` again to continue on the
 current candidate. A recorded repair response is reused on continuation.
@@ -834,10 +856,13 @@ does not spend another agent-repair attempt.
 
 From the mission worktree, run `px review` to enter review. It prepares a known
 Mission or resumes its recorded round, intervention or unfinished repair. After
-an implementer response, the running loop and a resumed command both prepare the
-next round. Clearing a blocked or parked round or reopening a withdrawn approval
-also runs review preparation before the reviewer starts. Web review actions
-select the mission worktree automatically. Review preparation still requires
+an implementer records resolutions for the current round, the running loop and a
+resumed command both submit the resolved candidate before the reviewer starts,
+including when the pull request is already open. Resume from the commit recorded
+with the resolutions or an equivalent rebased checkout. Clearing a blocked or
+parked round or reopening a withdrawn approval also runs review preparation
+before the reviewer starts. Web review actions select the mission worktree
+automatically. Review preparation still requires
 completed success criteria and checkpoint evidence. Use `--status` to inspect the
 recorded Review and enabled provider PR status without running the workflow. `--start`, `--continue` and the stop-only `--resume`
 are no longer accepted. Append review-thread records with `px review-event`;

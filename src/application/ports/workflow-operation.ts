@@ -3,14 +3,22 @@ import type { ReviewOperatorResumePermit } from '../review-recovery.js';
 import type { ExecutionActivityActor } from '../../domain/execution-activity.js';
 
 export interface WorkflowInvocation { readonly command: 'draft' | 'review' | 'rebase' | 'integrate'; readonly args: readonly string[]; }
+export const WORKFLOW_ACTORS = ['operator', 'board', 'automation'] as const;
+export type WorkflowActor = typeof WORKFLOW_ACTORS[number];
 /** Transport details remain application state, outside the domain operation. */
 export interface WorkflowOperationRecord extends WorkflowOperation {
   readonly activityActor?: ExecutionActivityActor;
+  readonly actor?: WorkflowActor;
+  /** Operator authority on records written before `actor` was persisted. */
   readonly operatorInvocation?: boolean;
   readonly requestedAgent?: string | null;
   readonly pinnedAgent?: boolean;
   readonly invocation?: WorkflowInvocation;
   readonly reviewOperatorResume?: ReviewOperatorResumePermit;
+}
+
+export function workflowOperationActor(operation: WorkflowOperationRecord): WorkflowActor {
+  return operation.actor ?? (operation.operatorInvocation ? 'operator' : 'automation');
 }
 
 /** All methods run on the same connection as the supplied Mission authority. */

@@ -4,7 +4,7 @@ import type { ReviewStatistics } from '../services/review-statistics.js';
 
 import type { MissionActivity } from '../projections/mission-activity.js';
 import type { ReviewRoundSummary } from '../projections/mission-board.js';
-import type { AgentBlock } from '../../domain/agents.js';
+import type { AgentBlock, AgentBlockRoute } from '../../domain/agents.js';
 
 // ---------------------------------------------------------------------------
 // Status workflow port
@@ -40,8 +40,9 @@ export interface StatusStaleWorktree {
 export interface StatusAgentEntry {
   /** Agent family name, as configured. */
   readonly agent: string;
-  /** The family's block in the operator database; `none` when it may run. */
+  /** Effective block for the configured launch. */
   readonly block: AgentBlock;
+  readonly blockRoute?: AgentBlockRoute;
 }
 
 /** Mission-specific data returned by status projection. */
@@ -67,6 +68,7 @@ export interface StatusMissionData {
   readonly reviewLiveness?: import('../projections/review-liveness.js').ReviewLiveness | null;
   /** Application-owned recovery decision rendered consistently by status surfaces. */
   readonly reviewRecovery?: import('../review-recovery.js').ReviewRecovery | null;
+  readonly workflowNextAction?: string;
   /** Current review disposition. */
   readonly reviewDisposition?: string | null;
   /** Provider publications that are not durably complete. */

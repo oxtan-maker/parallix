@@ -15,5 +15,11 @@ export function acceptsMigrationChecksum(id: string, actual: string, expected: s
     return actual === '674db493a344c3d3ffd5c0d9e4eca5f51672d442e9c591380a0ba0888ca9ed3c'
       && expected === 'd59c6e91e82e9cdd93fb2735209a396cfd9d68c73dbee18b55b4db68b00d44f1';
   }
+  // The reviewed 0049 was applied by some worktrees. Both versions supply
+  // model/provider columns, and 0050 brings existing exact rows forward.
+  if (id === '0049-agent-block-routes') {
+    return actual === '20763e6b1fdb0f1db30bb1c8663f05827c1d29436ba8c663ebcc08fbca00e1a7'
+      && expected === 'c76df6c94023e26761dd8a7495a955213d6b7ce4fb896584f17ab27a4bd8ee59';
+  }
   return actual !== expected && LEGACY_CHECKSUMS[id]?.includes(actual) === true;
 }

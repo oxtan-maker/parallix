@@ -1,5 +1,6 @@
 import { reviewOperation } from '../domain/review-command-policy.js';
 import { isOpenWorkflow, isWorkflowCommand } from '../domain/workflow-operation.js';
+import { missionId } from '../domain/mission.js';
 import { workflowFailureSummary, type WorkflowFailureFacts } from '../application/presentation/workflow-failure.js';
 import { stripTerminalControl } from '../application/run-history.js';
 import { parseReviewCliRequest } from '../interfaces/cli/review.js';
@@ -7,6 +8,7 @@ import { parseIntegrateCliRequest } from '../interfaces/cli/integrate.js';
 import { randomUUID } from 'node:crypto';
 import type { Command } from '../interfaces/cli/runtime.js';
 import type { ProductionApplicationServices } from './application-services.js';
+import type { ProductionCapabilities } from './production-capabilities.js';
 import { assertWorkflowControl, hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { inferSlug } from '../adapters/filesystem/mission-utils.js';
 import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from '../application/controller/board-command.js';
@@ -53,7 +55,7 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
     let graph: ProductionApplicationServices | undefined;
     try {
       graph = await open();
-      const result = await graph.presentationCapabilities?.commandController.dispatch({ operationId: randomUUID(), missionId: slug, kind: 'workflow:stop', capabilities: new Set(['workflow:stop']) });
+      const result = await graph.presentationCapabilities?.commandController.dispatch({ operationId: randomUUID(), missionId: slug, kind: 'workflow:stop', actor: operatorInvocation ? 'operator' : 'automation', capabilities: new Set(['workflow:stop']) });
       if (result?.status !== 'completed') { throw new Error(`Stop ${slug}: ${result?.error?.message ?? 'Stop failed'}`); }
       console.log(`Stop ${slug}: owned-work shutdown confirmed; mission and history retained.`);
     } finally {
@@ -65,8 +67,8 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
 
 async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integrate', args: string[], slug: string, graph: ProductionApplicationServices,
   cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorInvocation: boolean, policyContinuation: boolean): Promise<void> {
-  const controller = graph.presentationCapabilities?.commandController;
-  if (!controller) { throw new Error('Workflow admission is unavailable'); }
+  const presentation = graph.presentationCapabilities;
+  if (!presentation) { throw new Error('Workflow admission is unavailable'); }
   // The opened graph binds inherited authority; an agent launch must not start
   // review preparation or integration through the controller either.
   const controlsWorkflow = command === 'review' || command === 'integrate';
@@ -74,21 +76,25 @@ async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integr
   const kind = workflowKind(command);
   const request: BoardCommandRequest = { operationId: randomUUID(), missionId: slug, kind,
     capabilities: new Set([kind]), cancellation,
-    operatorInvocation: operatorInvocation && !policyContinuation && controlsWorkflow,
+    actor: operatorInvocation && !policyContinuation && controlsWorkflow ? 'operator' : 'automation',
     invocation: { command, args } };
-  const result = await controller.dispatch(request);
+  const result = await presentation.commandController.dispatch(request);
   if (cancellation.requested) { throw new Error(result.error?.message ?? 'Workflow interrupted'); }
-  await settleOwnedCliDispatch(controller, slug, result, command === 'review' && operatorInvocation && policyContinuation);
+  await settleOwnedCliDispatch(presentation, slug, result, command === 'review' && operatorInvocation && policyContinuation);
 }
 
-async function settleOwnedCliDispatch(controller: BoardCommandDispatcher, slug: string, result: BoardCommandResult,
+async function settleOwnedCliDispatch(presentation: ProductionCapabilities, slug: string, result: BoardCommandResult,
   verdictContinuation: boolean): Promise<void> {
   // A direct verdict has already recorded its decision before requesting a policy continuation.
-  // Admission still fences competing work. Report the live owner instead of asking the operator to stop it.
   if (verdictContinuation && result.error?.kind === 'conflict') {
-    const owner = await controller.current?.(slug);
+    const owner = await presentation.commandController.current?.(slug);
     if (owner && isOpenWorkflow(owner)) {
       console.log(`Waiting for workflow ${owner.id} (${owner.phase}) to release ${slug}. Inspect px status ${slug} for the next action.`);
+      return;
+    }
+    if (result.error.failureReason?.code === 'workflow-stopped') {
+      const card = await presentation.boardProjection.buildMissionCard(missionId(slug)).catch(() => null);
+      console.log(card?.reviewRecovery?.guidance ?? `${result.error.message}. Inspect px status ${slug} for the next action.`);
       return;
     }
   }
@@ -270,6 +276,7 @@ export function workflowFailureController(
   return {
     canExecute: kind => controller.canExecute(kind),
     ...(controller.admit ? { admit: (request: BoardCommandRequest) => controller.admit!(request) } : {}),
+    ...(controller.waitForWorkflow ? { waitForWorkflow: controller.waitForWorkflow.bind(controller) } : {}),
     ...(controller.operation ? { operation: (id: string) => controller.operation!(id) } : {}),
     ...(controller.current ? { current: (mission: string) => controller.current!(mission) } : {}),
     async dispatch<T>(request: BoardCommandRequest) {
@@ -286,7 +293,8 @@ export function workflowFailureController(
       const message = workflowFailureSummary({ mission: request.missionId,
         stage: operation ? `${operation.command} / ${operation.phase}` : `${request.kind} / admission`,
         command: operation?.invocation ? `px ${operation.invocation.command} ${operation.invocation.args.join(' ')}` : `px ${request.kind.split(':')[0]} ${request.missionId}`,
-        output: [], ...recorded, diagnostics: [result.error.message, ...(recorded.diagnostics ?? [])] });
+        output: [], ...recorded, diagnostics: [result.error.message, ...(recorded.diagnostics ?? [])],
+        cause: recorded.cause ?? (operation === null && result.error.kind !== 'execution' ? result.error.kind : null) });
       return { ...result, error: { ...result.error, message } };
     },
   };

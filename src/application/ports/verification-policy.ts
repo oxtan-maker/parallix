@@ -3,15 +3,14 @@ import type { RepositoryId } from '../../domain/repository.js';
 import type { ChangeIdentityPort } from '../approval-coverage.js';
 import type { BeliefFailureKind } from '../verification-policy/belief.js';
 import type { PolicyHistory } from '../verification-policy/history-adapter.js';
-import type { IntegrationGateEvidence } from './gate-evidence.js';
-import type { PerAction, PolicyAction, PolicyActionName, PolicyArtifact, PolicyRejection } from '../verification-policy/policy-artifact.js';
+import type { PerAction, PolicyAction, PolicyActionName, PolicyArtifact } from '../verification-policy/policy-artifact.js';
 
 export interface VerificationPolicyConfiguration {
   readonly artifact?: string;
 }
 export type PolicyLoadResult =
   | { readonly kind: 'artifact'; readonly hash: string; readonly artifact: PolicyArtifact }
-  | { readonly kind: 'fixed'; readonly reason: 'missing' | 'invalid' | 'unreadable' | 'hash-mismatch'; readonly rejection?: PolicyRejection };
+  | { readonly kind: 'fixed'; readonly reason: 'missing' | 'invalid' | 'unreadable' | 'hash-mismatch' };
 /** One loader per mission entry; callers retain its canonical pin across observations. */
 export type PolicyArtifactLoader = (expectedHash?: string) => PolicyLoadResult;
 
@@ -169,7 +168,7 @@ export interface VerificationActionStartFactsBase<Action extends PolicyAction> {
   readonly verdictCorrelation: string;
   readonly agentRunId: string | null;
   readonly operatorInvocation: boolean;
-  /** The reason selection fell back; the start record carries it instead of re-deriving a different one. */
+  /** A known selection failure to preserve when recording an action start. */
   readonly selectionFailure?: ReviewStartFailure | null;
 }
 
@@ -201,6 +200,8 @@ export interface ReviewStartPolicyPorts {
   readonly writer: {
     recordReviewStartDecision(_input: ReviewStartDecisionInput): Promise<boolean>;
     resolveReviewEntryPin(_input: ReviewEntryPinInput): Promise<ReviewEntryPin | null>;
+    /** The Mission's stored pin, or null; a preview reads it and never elects one. */
+    readReviewEntryPin(_input: Pick<ReviewEntryPinInput, 'missionId' | 'repositoryId'>): Promise<ReviewEntryPin | null>;
     /** Append the outcome of every settled start of the Mission not yet recorded; returns how many rows were new. */
     settleReviewStartOutcomes(_missionId: MissionId,
       _build: (_start: ReviewStartDecision, _later: readonly ReviewStartDecision[], _all: readonly ReviewStartDecision[]) => ReviewStartOutcomeInput | null): Promise<number>;
@@ -257,15 +258,15 @@ export interface PolicyActionPort {
   /** The policy's next action for the current change. */
   select(_facts: { readonly missionId: MissionId; readonly revision: string;
   }): Promise<PolicySelection>;
-  /** Read checkout and complete receipt currency independently of policy evaluation. */
-  readIntegrationGates?(): Promise<IntegrationGateEvidence>;
   /** Static concurrent delivery tree carried by the pinned artifact; null starts no round. */
   selectRound?(_facts: { readonly missionId: MissionId; readonly revision: string }): Promise<{
     readonly plan: import('../verification-policy/policy-artifact.js').PolicyRoundPlan | null;
     readonly failure: ReviewStartFailure | null;
   }>;
   /** Run the integration tests through the integrate workflow's own claim, rebase and gate owners. */
-  runTests(_stillSelected: (_revision: string) => Promise<boolean>, _selectionFailure?: ReviewStartFailure): Promise<PolicyTestsOutcome>;
+  runTests(_stillSelected: (_revision: string) => Promise<boolean>, _options?: {
+    readonly retainedFailedRunId?: string;
+  }): Promise<PolicyTestsOutcome>;
   /** Read the failed run for the selected candidate without executing its commands. */
   retainedTestsFailure?(_revision: string): RetainedTestsFailure;
   openTestsRepair?(_failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, _revision: string): Promise<readonly { name: string; gateKey: string }[]>;

@@ -20,10 +20,9 @@ import type { GateStepRequest, IntegrationTestsVerdict } from './gates.js';
 import { IntegrationStopsForHuman } from './review-before-integration.js';
 import { abortWith } from './support.js';
 import type { IntegrateOptions } from '../integrate-workflow.js';
-import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
+import { passingIntegrationReceiptApplies, sameIntegrationGatePlan } from '../../domain/integration-validation-policy.js';
 import { isUnpaidPolicyTestsRepair } from '../../domain/repair-coverage.js';
 import { staleApprovalRecovery } from '../approval-coverage.js';
-import type { ReviewStartFailure } from '../ports/verification-policy.js';
 import { reconcileTestRepairCheckpoints } from './test-repair-checkpoints.js';
 
 export interface TestsActionRequest {
@@ -32,6 +31,8 @@ export interface TestsActionRequest {
   readonly stillSelected?: (_revision: string) => Promise<boolean>;
   /** A prepared concurrent review revision already completed the review rebase; do not mutate its checkout. */
   readonly preparedRevision?: string;
+  /** Approved repair recheck may use passes only from this retained failure. */
+  readonly retainedFailedRunId?: string;
   readonly executionContext: MissionExecutionContext;
   readonly missionServicesFn: IntegrationMissionServicesFactory;
   readonly configuration?: ParallixConfiguration;
@@ -51,7 +52,7 @@ export type TestsActionHandoffReason =
 export type TestsActionOutcome =
   | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled'; readonly evidence: TestsActionEvidence;
-    /** True when a complete passing run already covered this exact head, so nothing ran or was written again. */
+    /** True when a complete passing run already covered the candidate, so nothing ran or was written again. */
     readonly recorded: boolean }
   | { readonly kind: 'human-handoff'; readonly reason: TestsActionHandoffReason; readonly detail: string };
 
@@ -78,13 +79,9 @@ function freshRun(run: RecordedGateResult | null, head: string | null, previous:
 }
 
 /**
- * Only a complete, current passing run of the configured plan on this exact
- * head can stand in for a rerun. It must carry the gate owner's receipt over
- * persisted fields (one green outcome per configured gate and nothing else; the
- * single writer settles executed and outcomes together, so this is the receipt
- * completeIntegrationGateRunReceipt accepts) and the adapter's input-identity
- * currency, the rule the existing consumers of the same record apply. Failed,
- * cancelled, partial, other-plan, unidentified or non-current records rerun.
+ * The gate owner's receipt must both cover the candidate and prove one passing
+ * outcome per configured gate. Equivalent mode accepts adapter-proven inputs or
+ * recorded completed-rebase lineage as coverage.
  */
 export function completeCurrentTestsPass(run: IntegrationGateRunRecord | null, head: string | null,
   configured: readonly { key: string; command: string }[],
@@ -160,8 +157,7 @@ export function readRetainedTestsFailure(gates: Pick<IntegrateWorkflowPorts['gat
     const run = gates.readGateResult?.(checkout);
     if (run?.status === 'failed') {
       const configured = gates.loadPhaseGates(checkout, 'preIntegration');
-      if (run.revision !== revision || configured.length !== run.outcomes.length
-        || !configured.every(gate => run.outcomes.filter(outcome => outcome.key === gate.key && outcome.command === gate.command).length === 1)) {
+      if (run.revision !== revision || !sameIntegrationGatePlan(run.outcomes, configured)) {
         return { kind: 'stale', detail: `Retained integration failure ${run.gateRunId ?? '(unidentified)'} does not match ${revision} and its gate plan.` };
       }
       const failure = retainedFailureBrief(run, true);
@@ -314,7 +310,7 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     const { services, resolved: { context }, checkout } = prepared;
     const candidate = { checkout, revision: tested, target: context.baseBranch };
     const previous = readGateRun(ports, checkout);
-    if (completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'))) {
+    if (currentPassForOrdinaryTests(request, previous, tested, checkout)) {
       const needsFreshRun = await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, previous);
       if (!needsFreshRun) {
         return await unpaidTestsRepair(services, slug, checkout)
@@ -324,7 +320,7 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
     try {
       const verdict = await dependencies.runRequiredLocalGates({ slug, context, missionServices: services,
         realAgent: request.realAgent ?? null, realAgentModel: request.realAgentModel ?? null,
-        configuration: request.configuration });
+        configuration: request.configuration, retainedFailedRunId: request.retainedFailedRunId });
       const record = readGateResult(ports, checkout);
       const outcome = settle(slug, verdict, record, tested, previous);
       if (outcome.kind !== 'completed') { return outcome; }
@@ -337,6 +333,12 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
       if (!stoppedByGateStep(ports, error)) { throw error; }
       return handoff('gate-evidence-refused', messageOf(error));
     }
+  }
+
+  function currentPassForOrdinaryTests(request: TestsActionRequest, previous: IntegrationGateRunRecord | null,
+    tested: string | null, checkout: string): previous is IntegrationGateRunRecord {
+    return !request.retainedFailedRunId
+      && completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'), 'equivalent');
   }
 
   /** Run one policy-selected tests action under the mission's exclusive integration claim. */
@@ -352,9 +354,9 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
 }
 
 export type PolicyTestsActionOptions = Pick<IntegrateOptions, 'configuration' | 'verificationActionPolicy' | 'operatorInvocation'> & {
-  readonly selectionFailure?: ReviewStartFailure;
   readonly stillSelected?: TestsActionRequest['stillSelected'];
   readonly preparedRevision?: TestsActionRequest['preparedRevision'];
+  readonly retainedFailedRunId?: TestsActionRequest['retainedFailedRunId'];
   /** An enclosing `px integrate` already holds the mission's integration claim for this nested review. */
   readonly integrationClaimHeld?: boolean;
   readonly executionContext: MissionExecutionContext;
@@ -366,5 +368,6 @@ export async function runPolicyTestsAction(ports: IntegrateWorkflowPorts, depend
   slug: string, options: PolicyTestsActionOptions): Promise<TestsActionOutcome> {
   return await createTestsActionExecutor(ports, dependencies).runTestsAction({ slug,
     executionContext: options.executionContext, missionServicesFn: options.missionServicesFn,
-    configuration: options.configuration, stillSelected: options.stillSelected, preparedRevision: options.preparedRevision });
+    configuration: options.configuration, stillSelected: options.stillSelected, preparedRevision: options.preparedRevision,
+    retainedFailedRunId: options.retainedFailedRunId });
 }

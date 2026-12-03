@@ -21,6 +21,7 @@ import { getRun, listRuns, searchRuns, showRun, stripTerminalControl } from '../
 import { MAX_RUN_SEARCH_HITS, MAX_RUN_SHOW_BYTES, MAX_RUNS_PER_MISSION, parseRunHistoryRef } from '../../../src/application/run-history-types.js';
 import { scrubCredentials } from '../../../src/application/recovery-evidence.js';
 import { createMissionTerminalService } from '../../../src/application/mission-terminal.js';
+import { launchIdentityCases } from './run-history-launch-identity.cases.js';
 import type { MissionHistoryError, MissionTerminalHostPort, MissionTerminalSessionsResult } from '../../../src/application/ports/mission-terminal.js';
 
 let clock = 1_790_000_000_000;
@@ -141,7 +142,7 @@ test('retention keeps at most the TASK-2642 record budget per Mission, oldest re
     fs.utimesSync(dir, when, when);
   }
   open(worktree).finish({ exitCode: 0, signal: null });
-  const remaining = fs.readdirSync(runsDir);
+  const remaining = runHistoryFileSystem.listDirs(runsDir);
   assert.equal(remaining.length, MAX_RUNS_PER_MISSION);
   assert.equal(remaining.includes('execute-codex-a1-old0'), false, 'the oldest run is retired');
 });
@@ -172,6 +173,8 @@ function ok<T>(value: T): Exclude<T, MissionHistoryError> {
   assert.notEqual((value as { ok?: unknown }).ok, false, (value as { detail?: string }).detail ?? 'history operation failed');
   return value as Exclude<T, MissionHistoryError>;
 }
+
+launchIdentityCases({ open, service });
 
 /** A run exactly as a pre-TASK-2749 release wrote it: token-named directory and record. */
 function legacyRun(checkout: string, token: string, text: string, repositoryKey = 'abc123'): string {

@@ -29,6 +29,10 @@ const DRAFT_NEL_GUIDANCE =
   '- You own sizing and splitting for each mission before execution. Keep NEL out of execution scope constraints, success criteria, checkpoints and review requirements; implementers and reviewers do not enforce NEL. Never defer decomposition to either role or ask them to compress code to fit an estimate.';
 const EXECUTE_NEL_GUIDANCE =
   '- NEL sizing and mission splitting are the drafter\'s responsibility. Do not enforce NEL caps, stop over NEL, add NEL checkpoint evidence, or compress code to meet an estimate. Deliver the mission\'s behavior with readable code; a copied NEL constraint is not an execution requirement.';
+const EXECUTE_SMALLEST_CHANGE =
+  '- Make the smallest safe change that satisfies the success criteria. Do not refactor, add abstractions or fix nearby code they do not require.';
+const ACT_SMALLEST_CHANGE =
+  '- Fix each finding with the smallest safe change. Do not refactor, add abstractions or fix nearby code the finding does not require.';
 const REVIEW_NEL_GUIDANCE =
   '- NEL sizing and mission splitting belong to the drafter. Do not assess NEL, enforce copied NEL constraints, or request changes or block review over NEL. Judge readability and maintainability directly without a line budget.';
 
@@ -93,7 +97,9 @@ function expectedSourcePrompt(stage: string): string {
       `- predict the size of the change as a net engineering lines (NEL) bucket — Small (0–80), Medium (81–235) or Large (235+)\n${DRAFT_NEL_GUIDANCE}`,
     );
   } else if (stage === 'execute') {
-    parent = parent.replace('Execution requirements:', `Execution requirements:\n${EXECUTE_NEL_GUIDANCE}`);
+    parent = parent.replace('Execution requirements:', `Execution requirements:\n${EXECUTE_SMALLEST_CHANGE}\n${EXECUTE_NEL_GUIDANCE}`);
+  } else if (stage === 'act-on-review') {
+    parent = parent.replace(/^- For each finding:.*$/m, line => `${line}\n${ACT_SMALLEST_CHANGE}`);
   } else if (stage === 'review') {
     parent = parent.replace(
       '- Review as an independent senior engineer. Approve only if the mission is satisfied, verification is credible for the risk level, and the diff is safe to integrate.',
@@ -148,7 +154,8 @@ for (const [i, stage] of STAGES.entries()) {
     // core lines newer than the frozen split baseline.
     const extra = nonBlank(core).filter(l => !nonBlank(parentPrompt(stage)).includes(l));
     const amendments = stage === 'draft' ? [DRAFT_NEL_GUIDANCE]
-      : stage === 'execute' ? [EXECUTE_NEL_GUIDANCE]
+      : stage === 'execute' ? [EXECUTE_SMALLEST_CHANGE, EXECUTE_NEL_GUIDANCE]
+        : stage === 'act-on-review' ? [ACT_SMALLEST_CHANGE]
         : stage === 'review' ? [REVIEW_NEL_GUIDANCE] : [];
     assert.deepEqual(extra, [heading, ...amendments],
       `${stage}: only the heading and authorized mandatory amendment may be new`);

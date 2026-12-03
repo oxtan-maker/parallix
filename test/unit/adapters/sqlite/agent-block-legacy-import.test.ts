@@ -58,17 +58,20 @@ test('legacy AgentBlock import dry run reports rows without persistence or sourc
 });
 
 test('legacy AgentBlock import is atomic and idempotent for a valid unchanged replay', async () => {
-  const { dir, file } = legacyFile({ blocklist: { codex: { blocked: true, until: '2030-01-01 00', reason: 'limit' } } });
+  const { dir, file } = legacyFile({ blocklist: { codex: { blocked: true, until: '2030-01-01 00', reason: 'limit' }, claude: true } });
   try {
     const firstDb = new MockDatabase();
     const first = await new SqliteImporter(firstDb).importLegacyBlocklist(file);
-    assert.deepEqual(first.imported, ['codex']);
+    assert.deepEqual(first.imported, ['codex', 'claude']);
     assert.equal(firstDb.beginCount, 1);
     assert.equal(firstDb.commitCount, 1);
 
-    const replayDb = new MockDatabase([{ agent: 'codex', blocked: 1, until: '2030-01-01 00', reason: 'limit' }]);
+    const replayDb = new MockDatabase([
+      { agent: 'codex', blocked: 1, until: '2030-01-01 00', reason: 'limit' },
+      { agent: 'claude', blocked: 1, until: '', reason: '' },
+    ]);
     const replay = await new SqliteImporter(replayDb).importLegacyBlocklist(file);
-    assert.deepEqual(replay.unchanged, ['codex']);
+    assert.deepEqual(replay.unchanged, ['codex', 'claude']);
     assert.equal(replayDb.executed.some(({ sql }) => sql.includes('agent_blocklist')), false);
   } finally { remove(dir); }
 });

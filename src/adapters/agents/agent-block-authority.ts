@@ -1,9 +1,9 @@
 import { agentBlockState, type AgentBlockState } from '../../application/services/agent-block-service.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
+import type { AgentBlockRoute } from '../../domain/agents.js';
 import { parseBlockUntil, type AgentConfig } from './agent-config.js';
 
-function localOverride(agent: string, config: AgentConfig | null | undefined, nowMs: number): AgentBlockState | null {
-  const entry = config?.blocklist?.[agent];
+function localOverride(agent: string, entry: unknown, nowMs: number): AgentBlockState | null {
   if (entry === undefined) { return null; }
   const block = entry && typeof entry === 'object' ? entry as { blocked?: unknown; until?: unknown; reason?: string | null } : null;
   const unblocked = entry === false || block?.blocked === false;
@@ -29,18 +29,29 @@ function timedOverride(agent: string, block: { until?: unknown; reason?: string 
 }
 
 /**
- * The single authority for an agent family's block decision. SQLite supplies
- * the runtime state; an explicit effective local-config entry overrides it.
- * In particular, `{ "blocked": false }` clears a runtime SQLite block.
+ * A local override replaces persistence at its own scope. An effective
+ * family block covers every route even when a route has a local unblock.
  */
 function resolveAgentBlockAuthority(
   agent: string,
   runtimeState: AgentBlockState,
   config: AgentConfig | null | undefined,
   nowMs = Date.now(),
+  routeState?: AgentBlockState,
+  route?: AgentBlockRoute,
 ): AgentBlockState & { readonly runtimeBlocked?: true } {
-  const override = localOverride(agent, config, nowMs);
-  return override ?? (runtimeState.blocked ? { ...runtimeState, runtimeBlocked: true } : runtimeState);
+  const family = localOverride(agent, config?.blocklist?.[agent], nowMs)
+    ?? (runtimeState.blocked ? { ...runtimeState, runtimeBlocked: true } as const : runtimeState);
+  if (family.blocked || !route) { return family; }
+  const override = localOverride(agent, findRouteOverride(config, agent, route), nowMs);
+  if (override) { return override.blocked ? { ...override, route } : family; }
+  return routeState?.blocked ? routeState : family;
+}
+
+function findRouteOverride(config: AgentConfig | null | undefined, agent: string, route: AgentBlockRoute) {
+  if (!Array.isArray(config?.routeBlocklist)) { return undefined; }
+  return config.routeBlocklist.find(entry => entry?.agent === agent
+    && entry.model === route.model && entry.provider === route.provider);
 }
 
 /**

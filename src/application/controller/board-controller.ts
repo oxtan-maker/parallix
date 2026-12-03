@@ -292,7 +292,7 @@ export class BoardCommandController implements BoardCommandDispatcher {
     }
     this.emit(request.operationId, 1, 'integrate', `integrating ${request.missionId}`);
     try {
-      await this.missionServices.integrate.executeForSlug(request.missionId);
+      await this.missionServices.integrate.executeForSlug(request.missionId, request.actor !== 'automation');
       return completed({ slug: request.missionId });
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'integration workflow failed';
@@ -324,7 +324,7 @@ export class BoardCommandController implements BoardCommandDispatcher {
   private async dispatchActive(request: BoardCommandRequest): Promise<BoardCommandResult<ExecuteMissionResult>> {
     const executeRequest: ExecuteMissionRequest = {
       operationId: request.operationId,
-      operatorInvocation: request.operatorInvocation,
+      operatorInvocation: request.actor === 'operator',
       // Backlog card IDs retain their frontmatter casing; execute slugs are
       // canonical lowercase so a card such as TASK-2375SHUT can launch.
       slug: request.missionId.toLowerCase(),

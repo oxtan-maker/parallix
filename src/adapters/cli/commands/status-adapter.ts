@@ -237,6 +237,7 @@ export function createStatusAgentAdapter(options: {
 }): StatusAgentPort {
   const agents = options.blocklistRepo && new ConcreteAgentReadAdapter({
     rootDir: options.rootDir,
+    configuration: options.configuration,
     readAgentConfig: () => readAgentConfig(undefined, { configuration: options.configuration }),
     blocklistRepo: options.blocklistRepo,
     // The effective agent config (the working-tree copy, else the bundled
@@ -247,7 +248,7 @@ export function createStatusAgentAdapter(options: {
     async getAgents(): Promise<readonly StatusAgentEntry[] | null> {
       if (!agents) { return null; }
       const availability = await agents.loadAgentAvailability();
-      return availability.map(({ family, block }) => ({ agent: family, block }));
+      return availability.map(({ family, block, blockRoute }) => ({ agent: family, block, ...(blockRoute ? { blockRoute } : {}) }));
     },
 
     getAgentOverride(): string | undefined {

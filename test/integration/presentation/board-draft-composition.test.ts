@@ -98,6 +98,7 @@ test('wired production controller dispatches mission intake and factory agrees',
       undefined, undefined, { configuration: resolveConfiguration({}) },
     );
     const result = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2426-intake',
       kind: 'mission:intake',
       missionId: missionId('task-2426-fixture'),
@@ -177,6 +178,7 @@ test('wired production controller drafts through the injected workflow port', as
     );
     // Draft requires the pre-draft state: materialize a backlog mission first.
     const intake = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2427-intake',
       kind: 'mission:intake',
       missionId: slug,
@@ -186,6 +188,7 @@ test('wired production controller drafts through the injected workflow port', as
     assert.equal(intake.status, 'completed');
 
     const result = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2427-draft',
       kind: 'draft:create',
       missionId: slug,
@@ -249,6 +252,7 @@ test('production draft adapter maps worktree creation abort to typed failure wit
       },
     );
     const intake = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2427-worktree-abort-intake', kind: 'mission:intake', missionId: slug,
       capabilities: new Set(['mission:intake']),
       payload: { kind: 'mission:intake', repositoryId: repositoryId('fixture-repository'), title: 'Worktree abort fixture' },
@@ -256,6 +260,7 @@ test('production draft adapter maps worktree creation abort to typed failure wit
     assert.equal(intake.status, 'completed');
 
     const result = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2427-worktree-abort', kind: 'draft:create', missionId: slug,
       missionStatusAtRequest: 'backlog', capabilities: new Set(['mission:intake']),
     });
@@ -281,6 +286,7 @@ test('read-only production controller does not advertise Mission commands', asyn
     }
     assert.equal(controller.canExecute('draft:create'), false, 'read-only graph has no draft service');
     const result = await controller.dispatch({
+      actor: 'board',
       operationId: 'task-2426-read-only', kind: 'mission:intake', missionId: 'task-2426-fixture', capabilities: new Set(),
       payload: { kind: 'mission:intake', repositoryId: repositoryId('fixture-repository'), title: 'Read-only check' },
     });
@@ -288,6 +294,7 @@ test('read-only production controller does not advertise Mission commands', asyn
     // Draft on a read-only graph is the typed unavailable capability result:
     // no database or git handle is opened by the dispatch.
     const draftResult = await controller.dispatch({
+      actor: 'board',
       operationId: 'task-2427-read-only-draft', kind: 'draft:create', missionId: 'task-2427-draft-fixture', capabilities: new Set(),
     });
     assert.equal(draftResult.status, 'rejected');
@@ -311,12 +318,14 @@ test('production application services wire Mission commands through their shared
     }
     const id = missionId('task-2426-production-fixture');
     const intake = await controller.dispatch({
+      actor: 'board',
       operationId: 'task-2426-production-intake', kind: 'mission:intake', missionId: id,
       capabilities: new Set(['mission:intake']),
       payload: { kind: 'mission:intake', repositoryId: services.mission!.repositoryId, title: 'Production composition proof', rawStatus: 'active' },
     });
     assert.equal(intake.status, 'completed');
     const checkpoint = await controller.dispatch({
+      actor: 'board',
       operationId: 'task-2426-production-checkpoint', kind: 'checkpoint:record', missionId: id,
       capabilities: new Set(['checkpoint:record']),
       payload: {

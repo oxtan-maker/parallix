@@ -27,6 +27,11 @@ export function isActionLimitDetail(reason: string): boolean {
   return /^action limit [1-9]\d* reached$/.test(reason);
 }
 
+/** Whether the lifetime count has reached the supplied invocation ceiling. */
+export function reviewActionLimitReached(count: number, limit: number | null): boolean {
+  return limit !== null && count >= limit;
+}
+
 /** The configured ceiling, or the larger ceiling fixed for this operator invocation. */
 export function effectiveReviewActionLimit(context: LoopContext): number {
   return context.effectiveActionLimit ?? context.actionLimit;
@@ -58,7 +63,7 @@ export async function loadReviewActionCount(context: LoopContext): Promise<boole
       ? Math.max(context.actionLimit, context.actionCount + OPERATOR_RUNNABLE_ACTIONS + 1)
       : context.actionLimit;
   }
-  if (context.actionCount < effectiveReviewActionLimit(context)) { return true; }
+  if (!reviewActionLimitReached(context.actionCount, effectiveReviewActionLimit(context))) { return true; }
   await stopAtLimit(context, context.actionCount);
   return false;
 }
@@ -72,7 +77,7 @@ export async function startReviewAction(context: LoopContext, action: ReviewStep
   correlation: string, changeIdentity = context.ports.preReview.head() ?? 'unknown'): Promise<boolean> {
   if (context.dryRun) { return true; }
   const limit = effectiveReviewActionLimit(context);
-  if (context.actionCount >= limit) {
+  if (reviewActionLimitReached(context.actionCount, limit)) {
     await stopAtLimit(context, context.actionCount);
     return false;
   }
@@ -85,7 +90,7 @@ export async function startReviewAction(context: LoopContext, action: ReviewStep
     await context.escalateToHumanReview(`ACTION_HISTORY_UNAVAILABLE: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
-  if (context.actionCount < limit) { return true; }
+  if (!reviewActionLimitReached(context.actionCount, limit)) { return true; }
   await stopAtLimit(context, context.actionCount);
   return false;
 }

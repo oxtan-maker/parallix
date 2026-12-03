@@ -88,6 +88,7 @@ export function AgentStrip({ agentAvailability, missionActivity }: AgentStripPro
           <Box key={agent.family} marginRight={3}>
             <Text color={dotColor}>{'●'}</Text>
             <Text color="gray">{` ${agent.family}`}</Text>
+            {agent.blockRoute && <Text dimColor>{` ${agent.blockRoute.provider}/${agent.blockRoute.model}`}</Text>}
             {countdown && <Text dimColor color="yellow">{` ${countdown} ·`}</Text>}
             {executing !== null && <Text dimColor>{` ${executing}`}</Text>}
             {reason && <Text dimColor color="red">{` ${reason}`}</Text>}

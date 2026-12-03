@@ -28,6 +28,7 @@ test('task-2428: approve:review cannot reach authority or fabricate approval fro
   });
 
   const result = await controller.dispatch({
+    actor: 'board',
     operationId: 'forged-approval', kind: 'approve:review', missionId: 'task-2428',
     capabilities: new Set(),
     payload: { kind: 'checkpoint:record', checkpoint: {} as never },
@@ -43,6 +44,7 @@ test("review continuation requires the configured evidence-owning review prepara
   assert.equal(isIntegratedCapability('review:submit'), true);
   assert.equal(controller.canExecute('review:submit'), false);
   const result = await controller.dispatch({
+    actor: 'board',
     operationId: 'continue', kind: 'review:submit', missionId: 'task-2428',
     capabilities: new Set(['review:submit']),
   });

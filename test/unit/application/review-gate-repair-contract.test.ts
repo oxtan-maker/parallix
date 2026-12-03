@@ -557,8 +557,8 @@ describe("rebounce review submit repro", { concurrency: false }, () => {
         readReusableVerificationProof: () => ({ ok: false as const }),
         writeReusableVerificationProof: () => ({ ok: true as const }),
       },
-      process: {
-        run: async () => { shellRuns++; return { status: 2, stdout: '', stderr: 'syntax error' }; },
+      declaredGateExecution: {
+        run: async () => { shellRuns++; return { ok: false, exitCode: 2, stderr: 'syntax error' }; },
       },
     });
 

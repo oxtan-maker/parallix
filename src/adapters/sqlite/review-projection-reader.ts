@@ -1,7 +1,7 @@
 import { REVIEW_ROUND_COLUMNS } from './review-round-columns.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { ReviewProjectionFact } from '../../application/projections/board-readers.js';
-import { hydrateReviewProjection, type MissionReviewEventRecord, type MissionReviewFindingRecord, type MissionReviewResolutionRecord, type MissionReviewRoundRecord } from './mission-serialization.js';
+import { hydrateReviewProjection, type MissionReviewEventRecord, type MissionReviewFindingRecord, type MissionReviewRecord, type MissionReviewResolutionRecord, type MissionReviewRoundRecord } from './mission-serialization.js';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 
 type ReviewDatabase = Pick<SqliteDatabaseAdapter, 'query'>;
@@ -35,10 +35,11 @@ export class SqliteReviewProjectionReader {
     }
     const placeholders = ids.map(() => '?').join(', ');
     const [reviewRounds, findings, resolutions, reviewEvents] = await Promise.all([
-      this.db.query<MissionReviewRoundRecord>(
-        `SELECT ${REVIEW_ROUND_COLUMNS}
-         FROM mission_review_rounds WHERE mission_id IN (${placeholders})
-         ORDER BY mission_id, position`, ids),
+      this.db.query<MissionReviewRoundRecord & MissionReviewRecord>(
+        `SELECT rounds.*, reviews.intervention_requested_at, reviews.intervention_requested_by, reviews.intervention_reason
+         FROM (SELECT ${REVIEW_ROUND_COLUMNS} FROM mission_review_rounds WHERE mission_id IN (${placeholders})) AS rounds
+         LEFT JOIN mission_reviews AS reviews ON reviews.mission_id = rounds.mission_id
+         ORDER BY rounds.mission_id, rounds.position`, ids),
       this.db.query<MissionReviewFindingRecord>(
         `SELECT mission_id, round_position, position, finding_id, summary, location
          FROM mission_review_findings WHERE mission_id IN (${placeholders})
@@ -62,8 +63,11 @@ export class SqliteReviewProjectionReader {
     return new Map(ids.map((id): [MissionId, ReviewProjectionFact] => {
       let review: ReturnType<typeof hydrateReviewProjection>;
       try {
+        const rounds = roundsByMission.get(id) ?? [];
         review = hydrateReviewProjection({
-          reviewRounds: roundsByMission.get(id) ?? [],
+          // The mission_reviews primary key makes its intervention columns identical on every joined round.
+          review: rounds[0] ?? null,
+          reviewRounds: rounds,
           findings: findingsByMission.get(id) ?? [],
           resolutions: resolutionsByMission.get(id) ?? [],
           reviewEvents: eventsByMission.get(id) ?? [],

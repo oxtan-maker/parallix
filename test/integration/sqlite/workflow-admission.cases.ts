@@ -22,7 +22,7 @@ function bind(database: SqliteDatabaseAdapter) {
     () => 'revision-fixture');
   return { service, operations };
 }
-const request = (id: string) => ({ operationId: id, requestKey: id, missionId: 'task-atomic-owner', kind: 'active:execute' as const, capabilities: new Set(['active:execute'] as const) });
+const request = (id: string) => ({ actor: 'board' as const, operationId: id, requestKey: id, missionId: 'task-atomic-owner', kind: 'active:execute' as const, capabilities: new Set(['active:execute'] as const) });
 
 export function workflowAdmissionPersistenceCases(): void {
   test('workflow admission rolls activation, lane and initial activity back together on authoritative insert failure (TASK-2750)', async () => {

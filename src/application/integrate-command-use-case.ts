@@ -28,10 +28,15 @@ export class IntegrateCommandUseCase {
       summary: `px integrate ${slug}`,
       agent: null,
     };
-    await bestEffort(() => this._currentWork.running(publication));
+    // A dry run is a preview: it publishes no current work (TASK-2887.02).
+    // --recover-landed closes out even with --dry-run, so it stays published.
+    // The workflow owns flag rejection, so this only reads the two flags.
+    const preview = args.includes('--dry-run') && !args.includes('--recover-landed');
+    const currentWork = preview ? NO_EXECUTION_ACTIVITY : this._currentWork;
+    await bestEffort(() => currentWork.running(publication));
     // The repair agent and the re-review run inside this operation; they
     // publish under it so the board keeps showing live work (TASK-2620).
-    const nestedWork = nestedWorkPublisher(this._currentWork, publication);
+    const nestedWork = nestedWorkPublisher(currentWork, publication);
     const exits = observeCommandExits(options);
     let result: unknown;
     try {
@@ -39,29 +44,29 @@ export class IntegrateCommandUseCase {
     } catch (error) {
       if (exits.terminatedWith(error)) {
         const failed = exits.failure();
-        if (failed === null) { await bestEffort(() => this._currentWork.ended(publication)); }
-        else { await bestEffort(() => this._currentWork.blocked(publication, exitedMessage(publication.summary, failed, exits.reason()))); }
+        if (failed === null) { await bestEffort(() => currentWork.ended(publication)); }
+        else { await bestEffort(() => currentWork.blocked(publication, exitedMessage(publication.summary, failed, exits.reason()))); }
         throw error;
       }
       // A stop reason appears only when automation genuinely cannot continue.
       const reason = error instanceof Error ? error.message : 'integration cannot continue autonomously';
-      await bestEffort(() => this._currentWork.blocked(publication, reason));
+      await bestEffort(() => currentWork.blocked(publication, reason));
       throw error;
     }
     // Returning exit observers must not turn an unsuccessful workflow into success.
     const failed = exits.failure();
     if (failed !== null) {
       const error = new Error(exitedMessage(publication.summary, failed, exits.reason()));
-      await bestEffort(() => this._currentWork.blocked(publication, error.message));
+      await bestEffort(() => currentWork.blocked(publication, error.message));
       throw error;
     }
-    await bestEffort(() => this._currentWork.ended(publication));
+    await bestEffort(() => currentWork.ended(publication));
     return result;
   }
 
-  /** Board entry point: the mission identity is the complete trusted input. */
-  executeForSlug(slug: string): Promise<unknown> {
-    return this.execute([slug], {});
+  /** Board entry point uses the admitted actor from the controller. */
+  executeForSlug(slug: string, operatorInvocation = false): Promise<unknown> {
+    return this.execute([slug], { operatorInvocation });
   }
 }
 

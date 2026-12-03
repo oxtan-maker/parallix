@@ -175,6 +175,26 @@ test('a newer durable gate snapshot is visible before its outcome write catches 
   assert.deepEqual(testsVerdicts(await fixture.readHistory()), [testVerdict(false), testVerdict(false)]);
 });
 
+test('a stale gate failure on the same change requires a fresh tests run before repair', async () => {
+  const fixture = retryHistory();
+  fixture.addRun(1, false);
+  fixture.addRun(2, false);
+  fixture.observeSnapshot(2, 'fail');
+  assert.equal((await fixture.select()).action, 'repair-tests');
+
+  const failed = gate('fail', fixture.revision, fixture.revision, at(16), 'run-2');
+  fixture.setSnapshot({ ...failed, receipt: null });
+  assert.deepEqual(testsVerdicts(await fixture.readHistory()), [testVerdict(false), testVerdict(false)]);
+  assert.equal((await fixture.select()).action, 'tests');
+
+  fixture.addRun(3, false);
+  fixture.observeSnapshot(3, 'fail');
+  assert.equal((await fixture.select()).action, 'repair-tests');
+  fixture.addRun(4, true);
+  fixture.observeSnapshot(4, 'pass');
+  assert.equal((await fixture.select()).action, 'human');
+});
+
 test('a recorded tests failure shares the revocation evidence and keeps repair before the green result (TASK-2877.02)', () => {
   const revision = rev('a');
   const time = (hour: number) => Date.parse(at(hour));
@@ -614,7 +634,7 @@ test('current approval survives a clean rebase and drops on an identity-changing
   assert.deepEqual(entries(mapped(switched, null, [], [], { identity })), entries(mapped(approved, null, [], [], { identity })));
 });
 
-test('policy keeps all three passes after a clean integration rebase followed by a version hook', () => {
+test('policy replays each original pass once after equivalent movement (TASK-2883.02)', () => {
   const reviewed = rev('a');
   const rebased = rev('b');
   const bumped = rev('c');
@@ -626,15 +646,32 @@ test('policy keeps all three passes after a clean integration rebase followed by
       revision === rebased || (revision === bumped && options?.ignoreTrailingBookkeeping) ? reviewed : revision,
     sameReviewedChange: (from: string, to: string) => from === reviewed && to === bumped,
   };
+  const tests = gate('pass', reviewed, bumped, at(13), 'original-run');
   const facts = {
-    identity,
+    scope: runScope, identity,
     humanPasses: [{ eventType: HUMAN_REVIEW_PASS_EVENT, createdAt: at(11),
-      eventData: JSON.stringify({ round: 1, revision: reviewed }) }],
+      eventData: JSON.stringify({ ...runScope, round: 1, revision: reviewed }) }],
+    testsRuns: [{ id: 'original-run', changeIdentity: reviewed, startedAt: Date.parse(at(12)),
+      settledAt: Date.parse(at(13)), passed: true }],
   };
-  const current = mapped(review, gate('pass', reviewed, bumped), [], [], facts);
+  const originalSources = structuredClone({ review, tests, humanPasses: facts.humanPasses, testsRuns: facts.testsRuns });
+  const replay = () => mapped(review, tests, [], [], facts);
+  const current = replay();
   assert.ok(current.ok);
   assert.equal(current.tests, 'passed');
   assert.deepEqual(current.record, { passed: ['tests', 'agent', 'human'], failed: [] });
+  assert.deepEqual(current.entries, [
+    { kind: 'verdict', check: 'agent', passed: true },
+    { kind: 'verdict', check: 'human', passed: true },
+    testVerdict(true),
+  ]);
+  assert.deepEqual(replay(), current);
+  assert.deepEqual({ review, tests, humanPasses: facts.humanPasses, testsRuns: facts.testsRuns }, originalSources);
+
+  const retry = mapped(review, gate('fail', bumped, bumped, at(15), 'newer-run'), [], [], facts);
+  assert.ok(retry.ok);
+  assert.equal(retry.tests, 'failed');
+  assert.deepEqual(retry.record, { passed: ['agent', 'human'], failed: ['tests'] });
 
   const changed = mapped(review, gate('stale', reviewed, edited), [], [], facts);
   assert.ok(changed.ok);

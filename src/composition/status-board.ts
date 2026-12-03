@@ -27,28 +27,35 @@ export async function createStatusReadBoard(
   const { repositories, db } = services.operatorState;
   const mission = services.mission;
   if (!repositories || !db || !mission) { return createStatusBoardFor(services); }
-  const [{ composeBoardProjection }, { resolveKnownAgentFamilies }, { SqliteSessionMarkerRepository }] = await Promise.all([
-    import('./board-projection.js'), import('../adapters/agents/known-agent-families.js'),
-    import('../adapters/sqlite/session-marker-repository.js'),
-  ]);
-  const reviewExecution = createReviewLivenessReader(services, rootDir, configuration);
-  const { builder } = composeBoardProjection({
-    configuration, rootDir, missionStore: mission.store, database: db, repositoryId: mission.repositoryId,
-    blocklistRepo: repositories.agentBlocklist, historyRepo: repositories.operationalHistory,
-    laneEventRepo: repositories.boardLaneEvents, usageRepo: repositories.usage,
-    knownAgentFamilies: resolveKnownAgentFamilies(rootDir), sessionMarkers: new SqliteSessionMarkerRepository(db, mission.repositoryId), reviewExecution,
-  });
+  const builder = await createStatusCardReader(services, rootDir, configuration);
+  if (!builder) { return createStatusBoardFor(services); }
   const policyReaders = createVerificationPolicyReaders(rootDir, configuration, {
     db, store: mission.store, history: mission.operationalHistory,
     lifecycle: repositories.boardLaneEvents, repositoryId: mission.repositoryId,
   });
   const verificationHistoryFn = async (slug: string): Promise<StatusMissionData['verificationHistory']> => {
-    const artifact = policyReaders.loadPolicy();
-    if (artifact.kind === 'fixed') { return { fallback: artifact.reason }; }
     const result = await policyReaders.readHistoryFor(slug);
     return result.ok ? { entries: result.entries, tests: result.tests } : { fallback: `${result.failure.kind}: ${result.failure.message}` };
   };
   return createStatusBoardFor({ mission, presentationCapabilities: { boardProjection: builder } }, verificationHistoryFn);
+}
+
+/** Both status commands use the same focused read with current Board recovery facts. */
+export async function createStatusCardReader(services: ProductionApplicationServices, rootDir: string, configuration: ParallixConfiguration) {
+  const { repositories, db } = services.operatorState;
+  const mission = services.mission;
+  if (!repositories || !db || !mission) { return services.presentationCapabilities?.boardProjection; }
+  const [{ composeBoardProjection }, { resolveKnownAgentFamilies }, { SqliteSessionMarkerRepository }] = await Promise.all([
+    import('./board-projection.js'), import('../adapters/agents/known-agent-families.js'),
+    import('../adapters/sqlite/session-marker-repository.js'),
+  ]);
+  return composeBoardProjection({
+    configuration, rootDir, missionStore: mission.store, database: db, repositoryId: mission.repositoryId,
+    blocklistRepo: repositories.agentBlocklist, historyRepo: repositories.operationalHistory,
+    laneEventRepo: repositories.boardLaneEvents, usageRepo: repositories.usage,
+    knownAgentFamilies: resolveKnownAgentFamilies(rootDir), sessionMarkers: new SqliteSessionMarkerRepository(db, mission.repositoryId),
+    reviewExecution: createReviewLivenessReader(services, rootDir, configuration),
+  }).builder;
 }
 
 /** Build the StatusBoardPort `px status` reads a Mission through. */

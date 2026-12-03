@@ -77,6 +77,19 @@ export function suiteIdentity(testRoot: string, file: string): string {
  */
 export const EARLY_CI_CPU_CUTOFF_MS = 3500;
 
+/** Preserve the measured cohorts while letting the early tier own membership. */
+export function splitEarlyCiSuites(executionRoot: string, suites: readonly string[]) {
+  const remoteDirectories = new Set(['integrate', 'review', 'sqlite', 'verification']);
+  const local: string[] = [];
+  const remote: string[] = [];
+  for (const suite of suites) {
+    const identity = suiteIdentity(path.join(executionRoot, 'test'), suite);
+    const cohort = remoteDirectories.has(identity.split('/')[1]) ? remote : local;
+    cohort.push(suite);
+  }
+  return { local, remote };
+}
+
 /** Largest existing declared CPU limit for a test-root-relative suite. */
 export function declaredSuiteCpuLimitMs(
   policy: ReturnType<typeof readCpuBudgetProfiles>, suite: string,

@@ -9,6 +9,7 @@ import os from 'node:os';
 
 import { ConcreteReviewReadAdapter } from '../../../../src/adapters/backlog/concrete-review-read-adapter.js';
 import { ConcreteAgentReadAdapter } from '../../../../src/adapters/backlog/concrete-agent-read-adapter.js';
+import { readAgentConfig } from '../../../../src/adapters/agents/agent-config.js';
 import { BOARD_OPERATION_LOG_LIMIT, ConcreteOperationLogReadAdapter } from '../../../../src/adapters/backlog/concrete-operation-log-read-adapter.js';
 import { ConcreteGitReadAdapter } from '../../../../src/adapters/backlog/concrete-git-read-adapter.js';
 import { SqliteDatabaseAdapter } from '../../../../src/adapters/sqlite/database-adapter.js';
@@ -19,22 +20,28 @@ import { repositoryId } from '../../../../src/domain/repository.js';
 import type { AgentBlocklistRepository } from '../../../../src/application/ports/agent-blocklist.js';
 import type { OperationalHistoryRepository } from '../../../../src/application/ports/operation-history.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
+import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
+import type { AgentBlockEntry } from '../../../../src/application/ports/agent-blocklist.js';
 
 // ---------------------------------------------------------------------------
 // Mock repositories
 // ---------------------------------------------------------------------------
 
 class MockBlocklistRepo implements AgentBlocklistRepository {
-  private entries: Array<{ agent: string; blocked: boolean; until?: string; reason?: string }> = [];
+  private entries: AgentBlockEntry[] = [];
 
-  async findAll() { return this.entries as ReadonlyArray<{ agent: string; blocked: boolean; until?: string; reason?: string }>; }
-  async findByAgent(_agent: string) { return this.entries.find(e => e.agent === _agent); }
-  async save(entry: { agent: string; blocked: boolean; until?: string; reason?: string }) {
-    const idx = this.entries.findIndex(e => e.agent === entry.agent);
+  async findAll(): Promise<readonly AgentBlockEntry[]> { return this.entries; }
+  async findByAgent(agent: string, route?: AgentBlockRoute) { return this.entries.find(e => this.matches(e, agent, route)); }
+  async save(entry: AgentBlockEntry) {
+    const idx = this.entries.findIndex(e => this.matches(e, entry.agent, entry.route));
     if (idx >= 0) this.entries[idx] = entry; else this.entries.push(entry);
   }
-  async deleteByAgent(agent: string) { this.entries = this.entries.filter(e => e.agent !== agent); }
+  async deleteByAgent(agent: string, route?: AgentBlockRoute) { this.entries = this.entries.filter(e => !this.matches(e, agent, route)); }
   async clear() { this.entries = []; }
+
+  private matches(entry: AgentBlockEntry, agent: string, route?: AgentBlockRoute) {
+    return entry.agent === agent && entry.route?.model === route?.model && entry.route?.provider === route?.provider;
+  }
 }
 
 class MockHistoryRepo implements OperationalHistoryRepository {
@@ -150,6 +157,48 @@ test('AgentReadAdapter loadAgentAvailability handles timed blocks', async () => 
   assert.equal(availability.length, 1);
   assert.equal(availability[0].block.kind, 'until');
   assert.ok(availability[0].block.untilMs > Date.now());
+});
+
+test('AgentReadAdapter reports the effective scope for the configured route and family overrides (px-0097.03)', async t => {
+  const rootDir = registeredMkdtemp('px-exact-availability-');
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const blocklist = new MockBlocklistRepo();
+  const route = { provider: 'console', model: 'deepseek' };
+  await blocklist.save({ agent: 'custom', blocked: true, reason: 'overload', route });
+  await blocklist.save({ agent: 'custom', blocked: true, reason: 'maintenance' });
+  const configure = (provider: string) => fs.writeFileSync(path.join(rootDir, 'workflow.config.json'),
+    JSON.stringify({ adapters: { agents: { models: { custom: `${provider}/deepseek` } } } }));
+  configure('console');
+  const localFile = path.join(rootDir, 'agents.local.json');
+  const localOverride = (config: object) => fs.writeFileSync(localFile, JSON.stringify(config));
+  localOverride({});
+  const adapter = new ConcreteAgentReadAdapter({
+    rootDir, blocklistRepo: blocklist, knownAgentFamilies: [agentFamily('custom')],
+    readAgentConfig: () => readAgentConfig(undefined, { targetPath: localFile }),
+  });
+  const availability = async () => (await adapter.loadAgentAvailability())[0];
+
+  assert.deepEqual((await availability()).block, { kind: 'indefinite', reason: 'maintenance' });
+  assert.equal((await availability()).runtimeBlocked, true);
+  assert.equal((await availability()).blockRoute, undefined);
+  const unblockFamily = { blocklist: { custom: { blocked: false } } };
+  localOverride(unblockFamily);
+  assert.deepEqual((await availability()).block, { kind: 'indefinite', reason: 'overload' });
+  assert.deepEqual((await availability()).blockRoute, route);
+  assert.equal((await availability()).runtimeBlocked, undefined);
+  localOverride({ ...unblockFamily, routeBlocklist: [{ agent: 'custom', ...route, blocked: false }] });
+  assert.deepEqual((await availability()).block, { kind: 'none' });
+  assert.equal((await blocklist.findByAgent('custom', route))?.blocked, true);
+
+  localOverride(unblockFamily);
+  configure('sibling');
+  assert.deepEqual((await availability()).block, { kind: 'none' });
+  localOverride({ ...unblockFamily, routeBlocklist: [{ agent: 'custom', provider: 'sibling', model: 'deepseek', blocked: true }] });
+  assert.deepEqual((await availability()).blockRoute, { provider: 'sibling', model: 'deepseek' });
+  localOverride({ routeBlocklist: [{ agent: 'custom', provider: 'sibling', model: 'deepseek', blocked: false }],
+    blocklist: { custom: true } });
+  assert.deepEqual((await availability()).block, { kind: 'indefinite', reason: null });
+  assert.equal((await availability()).blockRoute, undefined);
 });
 
 test('AgentReadAdapter loadAssignedAgent returns agent from task file', async () => {

@@ -27,6 +27,9 @@ export interface FieldAuthority {
  */
 export const AGENT_BLOCKLIST_AUTHORITY = {
   agent: { owner: 'operator-local' } as const,
+  route_family: { owner: 'operator-local' } as const,
+  model: { owner: 'operator-local' } as const,
+  provider: { owner: 'operator-local' } as const,
   blocked: { owner: 'operator-local' } as const,
   until: { owner: 'operator-local' } as const,
   reason: { owner: 'operator-local' } as const,
@@ -133,6 +136,7 @@ export const SESSION_MARKERS_AUTHORITY = {
   agent: { owner: 'operator-local' } as const,
   last_launched: { owner: 'operator-local' } as const,
   session_id: { owner: 'operator-local' } as const,
+  route_key: { owner: 'operator-local' } as const,
   updated_at: { owner: 'operator-local' } as const,
 } as const satisfies Readonly<Record<string, FieldAuthority>>;
 

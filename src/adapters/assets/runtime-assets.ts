@@ -88,6 +88,7 @@ function readOverride(stage: PromptStage, overridePath: string): string {
 export const RUNTIME_ASSET_KEYS = [
   'config/agents.json',
   'config/state-map.json',
+  'config/verification-policy/time-policy.json',
   'prompts/act-on-review-core.md',
   'prompts/act-on-review.md',
   'prompts/draft-core.md',

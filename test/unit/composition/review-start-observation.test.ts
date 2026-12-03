@@ -9,7 +9,7 @@ import { mkdtemp } from '../../helpers/temp-dir.js';
 import { createPolicyActionPort } from '../../../src/composition/review-policy-actions.js';
 import { missionId } from '../../../src/domain/mission.js';
 
-test('absent or legacy-off verification policy composes a typed no-work review-start boundary (TASK-2872.04)', () => {
+test('absent or legacy-off verification policy uses the shipped time policy (TASK-2887.01, TASK-2872.04)', () => {
   for (const configured of [false, true]) {
     const worktree = mkdtemp('review-start-off-');
     if (configured) {
@@ -18,19 +18,18 @@ test('absent or legacy-off verification policy composes a typed no-work review-s
     const services = { db: {}, store: {}, history: {}, lifecycle: {}, repositoryId: 'repository-1' } as unknown as ReviewStartObservationServices;
     const review = createReviewStartPolicyPorts({ missionWorktree: worktree, baseBranch: 'release' },
       'task-2859.09', DEFAULT_CONFIGURATION, services);
-    assert.deepEqual(review.loadPolicy(), { kind: 'fixed', reason: 'missing' });
+    const policy = review.loadPolicy();
+    assert.ok(policy.kind === 'artifact');
+    assert.equal(policy.artifact.objective, 'time');
     const tests = createTestsActionPolicyFactory(DEFAULT_CONFIGURATION, services)({
       rootDir: worktree, targetBranch: 'release', slug: 'task-2859.10',
     });
-    assert.deepEqual(tests.loadPolicy(), { kind: 'fixed', reason: 'missing' });
+    assert.deepEqual(tests.loadPolicy(), policy);
   }
 });
 
 test('tests-action policy uses the integration receiving branch and existing writer (TASK-2859.10)', () => {
   const worktree = mkdtemp('tests-action-target-');
-  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
-    verificationPolicy: { artifact: 'missing-policy.json' },
-  }));
   const history = {};
   const services = {
     db: {}, store: {}, history, lifecycle: {}, repositoryId: 'repository-1',
@@ -44,9 +43,6 @@ test('tests-action policy uses the integration receiving branch and existing wri
 
 test('review-start change identity uses the execution context base branch (TASK-2859.09 review 4202)', () => {
   const worktree = mkdtemp('review-start-target-');
-  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
-    verificationPolicy: { artifact: 'missing-policy.json' },
-  }));
   const services = {
     db: {}, store: {}, history: {}, lifecycle: {}, repositoryId: 'repository-1',
   } as unknown as ReviewStartObservationServices;
@@ -55,16 +51,14 @@ test('review-start change identity uses the execution context base branch (TASK-
   assert.equal(ports?.targetBranch, 'release/next');
 });
 
-test('active policy actions bind checkout evidence and rebase state to the review loop (TASK-2859.19, TASK-2859.20, TASK-2874)', async () => {
+test('active policy actions bind selection and rebase state to the review loop (TASK-2859.19, TASK-2859.20, TASK-2874)', async () => {
   const worktree = mkdtemp('policy-actions-');
-  const gateEvidence = { checkout: { kind: 'absent' as const }, configured: [], gates: [], running: null, receipt: null };
   const policy = () => ({
     configuration: { artifact: 'policy.json' }, repositoryId: 'repository-1' as never, targetBranch: 'main', operationId: null,
     loadPolicy: () => ({ kind: 'fixed' as const, reason: 'missing' as const }),
     readHistory: async () => ({ ok: true as const, entries: [], record: { passed: [], failed: [] }, tests: 'unobserved' as const }),
-    readIntegrationGates: async () => gateEvidence,
     identity: { branchHead: () => null, changeIdentity: () => 'patch-1', onlyBookkeepingSince: () => false },
-    writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async () => null, settleReviewStartOutcomes: async () => 0 },
+    writer: { recordReviewStartDecision: async () => true, readReviewEntryPin: async () => null, resolveReviewEntryPin: async () => null, settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
   });
   const input = () => ({ slug: 'task-2859.19', executionContext: { missionWorktree: worktree } as never,
@@ -72,16 +66,12 @@ test('active policy actions bind checkout evidence and rebase state to the revie
   const port = createPolicyActionPort(input());
   assert.ok(port);
   assert.equal(port.rebaseInProgress(), false);
-  assert.equal(await port.readIntegrationGates?.(), gateEvidence);
   assert.equal((await port.select({ missionId: missionId('task-2859.19'), revision: 'abc' })).action, null,
     'an unusable artifact supplies no policy action');
 });
 
 test('outcome facts read the stored review and fail loudly when either source is unreadable (TASK-2867.06)', async () => {
   const worktree = mkdtemp('review-outcome-facts-');
-  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
-    verificationPolicy: { artifact: 'missing-policy.json' },
-  }));
   const review = { rounds: [], intervention: null, stageLaunches: [], reviewEvents: [] };
   const portsFor = (loaded: unknown) => createReviewStartPolicyPorts({ missionWorktree: worktree, baseBranch: 'main' },
     'task-2867.06', DEFAULT_CONFIGURATION, { db: {}, store: { load: async () => loaded }, history: {}, lifecycle: {},
@@ -111,5 +101,5 @@ test('cli review resume and mission-execute resume bind the one policy schedulin
     assert.match(fs.readFileSync(path.join(root, entry), 'utf8'), /createPersistentReviewLoopPorts/,
       `${entry} enters review through the shared ports owner`);
   }
-  assert.deepEqual(sourcesComposing(root, 'fixedTestsAction'), [], 'the review loop owns fallback scheduling');
+  assert.deepEqual(sourcesComposing(root, 'fixedTestsAction'), [], 'composition supplies no separate tests scheduler');
 });

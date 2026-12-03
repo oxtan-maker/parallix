@@ -5,18 +5,24 @@ import test from 'node:test';
 import { AgentBlockService, agentBlockOf } from '../../../../src/application/services/agent-block-service.js';
 import { detectLimitHit } from '../../../../src/application/services/agent-limit.js';
 import { failureReason } from '../../../../src/domain/failure-reason.js';
+import type { AgentBlockEntry } from '../../../../src/application/ports/agent-blocklist.js';
+import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
+
+function entryKey(agent: string, route?: AgentBlockRoute): string {
+  return JSON.stringify([agent, route?.model, route?.provider]);
+}
 
 class MemoryBlockRepository {
-  private readonly entries = new Map<string, { agent: string; blocked: boolean; until?: string; reason?: string }>();
+  private readonly entries = new Map<string, AgentBlockEntry>();
   fail = false;
 
   async findAll() { if (this.fail) throw new Error('database unavailable'); return [...this.entries.values()]; }
-  async findByAgent(agent: string) { if (this.fail) throw new Error('database unavailable'); return this.entries.get(agent); }
-  async save(entry: { agent: string; blocked: boolean; until?: string; reason?: string }) {
+  async findByAgent(agent: string, route?: AgentBlockRoute) { if (this.fail) throw new Error('database unavailable'); return this.entries.get(entryKey(agent, route)); }
+  async save(entry: AgentBlockEntry) {
     if (this.fail) throw new Error('database unavailable');
-    this.entries.set(entry.agent, { ...entry });
+    this.entries.set(entryKey(entry.agent, entry.route), { ...entry });
   }
-  async deleteByAgent(agent: string) { if (this.fail) throw new Error('database unavailable'); this.entries.delete(agent); }
+  async deleteByAgent(agent: string, route?: AgentBlockRoute) { if (this.fail) throw new Error('database unavailable'); this.entries.delete(entryKey(agent, route)); }
   async clear() { this.entries.clear(); }
 }
 
@@ -54,6 +60,36 @@ test('AgentBlock service reads the same checked block after restart', async () =
   const afterRestart = await new AgentBlockService(repo).query('codex', Date.parse('2029-01-01T00:00:00'));
   assert.equal(afterRestart.reason, 'quota');
   assert.equal(afterRestart.eligible, false);
+});
+
+test('AgentBlock service preserves, expires and clears exact routes independently of family rows (px-0097.03)', async () => {
+  const repo = new MemoryBlockRepository();
+  const writer = new AgentBlockService(repo);
+  const primary = { provider: 'console', model: 'deepseek' };
+  const sibling = { provider: 'deepinfra', model: 'deepseek' };
+  const until = '2099-01-01T10:05:00.250Z';
+  const expiry = Date.parse(until);
+  await Promise.all([
+    writer.block('custom', until, 'typed: provider-unavailable', primary),
+    writer.block('custom', '2099-02-01 10', 'typed: agent-quota', sibling),
+  ]);
+  const afterRestart = new AgentBlockService(repo);
+  assert.equal((await afterRestart.queryAll(['custom'], expiry - 1))[0].eligible, true);
+  const state = await afterRestart.query('custom', expiry - 1, primary);
+  assert.equal(state.until, until);
+  assert.deepEqual(state.route, primary);
+  assert.deepEqual(agentBlockOf(state), { kind: 'until', untilMs: expiry, reason: 'typed: provider-unavailable' });
+  assert.equal((await afterRestart.query('custom', expiry, primary)).eligible, true);
+  assert.equal((await afterRestart.query('custom', expiry, { ...sibling, model: 'another-model' })).eligible, true);
+
+  await afterRestart.block('custom', '2099-02-01 10', 'maintenance');
+  await afterRestart.unblock('custom', primary);
+  assert.equal(await repo.findByAgent('custom', primary), undefined);
+  assert.equal((await afterRestart.query('custom', expiry, sibling)).reason, 'typed: agent-quota');
+  assert.equal((await afterRestart.query('custom', expiry)).reason, 'maintenance');
+  await afterRestart.unblock('custom');
+  assert.equal((await afterRestart.query('custom', expiry)).eligible, true);
+  assert.equal((await afterRestart.query('custom', expiry, sibling)).blocked, true);
 });
 
 test('AgentBlock service exposes repository failures without file fallback', async () => {

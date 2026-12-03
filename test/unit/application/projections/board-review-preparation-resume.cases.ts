@@ -38,7 +38,6 @@ import {
   ConfiguredReviewerEligibility,
   currentReviewRound,
   requestReviewIntervention,
-  resumeReview,
   reviewFindingId,
   reviewStatus,
   startReview,
@@ -151,8 +150,7 @@ function activeMissionUnderReview(): Mission {
 }
 
 /** Compose only what the handoff workflow needs; every other port stays unused. */
-function composeWithRecordedLoop(store: FakeMissionStore,
-  reviewInterventionClearer?: NonNullable<Parameters<typeof composeProductionCapabilities>[8]>['reviewInterventionClearer']) {
+function composeWithRecordedLoop(store: FakeMissionStore) {
   const launches: { slug: string; options: Record<string, unknown> }[] = [];
   const repos = emptyBoardRepositories();
   const capabilities = composeProductionCapabilities(
@@ -170,7 +168,6 @@ function composeWithRecordedLoop(store: FakeMissionStore,
       reviewPreparationReviewLoop: (async (request, mechanisms) => {
         launches.push({ slug: request.slug, options: { ...request, worktree: mechanisms.worktree } as Record<string, unknown> });
       }),
-      reviewInterventionClearer,
     },
   );
   return { capabilities, launches };
@@ -182,6 +179,7 @@ function composeWithRecordedLoop(store: FakeMissionStore,
  */
 function resumeVia(capabilities: ReturnType<typeof composeWithRecordedLoop>['capabilities'], status: string) {
   return capabilities.commandController.dispatch({
+    actor: 'board',
     operationId: `op-${status}`,
     kind: 'review:submit',
     missionId: SLUG,
@@ -223,23 +221,18 @@ test("board review preparation resume launches the loop again without inventing 
   assert.equal(launches.length, 2, 'each resume hands the loop the mission');
 });
 
-test('board review preparation clears a human-intervention stop before entering the loop (TASK-2859.12)', async () => {
+test('board review preparation without operator admission preserves a human-intervention stop (PX-0095.10)', async () => {
   const mission = activeMissionUnderReview();
   const store = new FakeMissionStore({ ...mission, review: requestReviewIntervention(mission.review!, {
     requestedAt: '2026-08-31T12:00:00.000Z', requestedBy: 'implementer', reason: 'operator decision required',
   }) }, 3);
-  let clears = 0;
-  const { capabilities, launches } = composeWithRecordedLoop(store, async () => {
-    clears++;
-    await store.save({ ...store.mission!, review: resumeReview(store.mission!.review!) }, store.version);
-    return true;
-  });
+  const { capabilities, launches } = composeWithRecordedLoop(store);
 
   const result = await resumeVia(capabilities, 'active');
-  assert.equal(result.status, 'completed');
-  assert.equal(clears, 1, 'the browser entry uses the shared intervention clearer once');
-  assert.notEqual(reviewStatus(store.mission!.review!), 'human-intervention');
-  assert.equal(launches.length, 1, 'the loop starts only after intervention clearance');
+  assert.equal(result.status, 'failed');
+  assert.match(result.error?.message ?? '', /operator decision required/);
+  assert.equal(reviewStatus(store.mission!.review!), 'human-intervention');
+  assert.equal(launches.length, 0);
 });
 
 test('board dispatch without a recovery permit reports the approved-round stop and review command (PX-0082.09)', async () => {
@@ -247,11 +240,11 @@ test('board dispatch without a recovery permit reports the approved-round stop a
     requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'action limit 40 reached',
   });
   const store = new FakeMissionStore({ ...activeMissionUnderReview(), status: 'review', closedAt: null, review }, 3);
-  const { capabilities, launches } = composeWithRecordedLoop(store, async () => assert.fail('a bare dispatch cannot clear an approved stop'));
+  const { capabilities, launches } = composeWithRecordedLoop(store);
 
   const result = await resumeVia(capabilities, 'review');
 
-  assert.match(result.error?.message ?? '', new RegExp(`action limit 40 reached.*px review ${SLUG}`));
+  assert.match(result.error?.message ?? '', new RegExp(`action limit 40 reached.*px status ${SLUG}`));
   assert.equal(launches.length, 0);
   assert.deepEqual(store.mission?.review, review);
 });

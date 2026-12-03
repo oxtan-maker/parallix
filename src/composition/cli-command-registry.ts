@@ -52,7 +52,6 @@ import { createVerifyCommand } from '../interfaces/cli/verify.js';
 import { deriveAliases, type Command, type MainOptions } from '../interfaces/cli/runtime.js';
 
 
-import { run } from './create-cli.js';
 
 /** Keep the bounded output tail as evidence for a later operator escalation. */
 function retainedRecoveryReport(launched: Awaited<ReturnType<typeof agents.startAgent>>): string {
@@ -200,7 +199,7 @@ function createCommandRegistry(rootDir: string, configuration: ParallixConfigura
         if (published) { await currentWork.ended(publication!); }
       }
     };
-    supervisor = createLeadSupervisorPort(services, forwards, { rootDir, scope, active, registry, runPublicCli: run, launchRecovery, configuration });
+    supervisor = createLeadSupervisorPort(services, forwards, { rootDir, scope, launchRecovery, configuration });
     let result: number;
     try { result = await createLeadCommand(supervisor)(args); }
     finally { await Promise.allSettled(forwards); }

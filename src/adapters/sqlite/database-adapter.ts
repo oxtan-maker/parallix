@@ -2,6 +2,7 @@ import { findLatestBackup, pruneOlderBackups } from './database-backups.js';
 export { MAX_RETAINED_BACKUPS } from './database-backups.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
+import { createHash } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -136,6 +137,9 @@ export class SqliteDatabaseAdapter {
     }
 
     this.db = new DatabaseSync(config.path);
+    // Let migrations replace persisted inputs with their digest in one transaction.
+    this.db.function('sha256', { deterministic: true, directOnly: true },
+      value => typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null);
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
     if (enableWal) {

@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { buildTestRunPlan, withCoverageReporters } from '../../test/lib/test-run-plan.js';
 import { checkoutTestTmpdir } from '../../test/lib/test-tmpdir.js';
 import { mergeLcov } from '../../src/adapters/verification/coverage-gate.js';
-import { removeNonExecutableCoverage, removeTypeOnlyCoverage } from '../../src/adapters/verification/type-only-coverage.js';
+import { normalizeTypeScriptCoverage } from '../../src/adapters/verification/type-only-coverage.js';
 
 const args = process.argv.slice(2);
 const option = (name: string) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
@@ -43,7 +43,7 @@ function collect(checkout: string, files: readonly string[]): string {
       if (result.status !== 0 || !fs.existsSync(lcov)) { throw new Error(`${file} did not pass with coverage`); }
       return fs.readFileSync(lcov, 'utf8');
     });
-    return removeNonExecutableCoverage(removeTypeOnlyCoverage(mergeLcov(fragments), checkout), checkout);
+    return normalizeTypeScriptCoverage(mergeLcov(fragments), checkout);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

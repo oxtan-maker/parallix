@@ -60,9 +60,16 @@ export async function runRepairCheckpointFlow(mode: 'repair' | 'blocker' | 'forc
         lifecycle: { transition: async () => ({ durableEvidence: [],  status: 'completed' as const, value: reviewPreparationTransitionValue(missionVersion(10)) }) },
         nel: { recordNel: async () => ({ durableEvidence: [],  status: 'completed' as const }) },
       }),
-      process: { run: async (cmd: string, args: string[], options: object) => {
-        gateRuns++;
-        return spawnSync(cmd, args, { ...options, cwd: root, encoding: 'utf8', timeout: 2000 });
+      declaredGateExecution: { run: async (commands, checkout) => {
+        assert.equal(checkout, root);
+        for (const gate of commands) {
+          gateRuns++;
+          const result = spawnSync('bash', ['-c', gate], { cwd: checkout, encoding: 'utf8', timeout: 2000 });
+          if (result.status !== 0) {
+            return { ok: false, gate, exitCode: result.status, stdout: result.stdout, stderr: result.stderr, signal: result.signal };
+          }
+        }
+        return { ok: true };
       } },
       agents: { startAgent: async (_step: string, options: { prompt: (_agent: string) => string }) => {
         launches++;

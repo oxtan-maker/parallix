@@ -620,22 +620,13 @@ function reviewFrom(records: MissionReviewRecords): Review | null {
   };
 }
 
-/** Hydrate the board's review read model from the four relations it consumes. */
+/** Hydrate the Board review from its four bounded reads, including the recorded intervention. */
 export function hydrateReviewProjection(records: Pick<
   MissionAggregateRecords,
-  'reviewRounds' | 'findings' | 'resolutions' | 'reviewEvents'
+  'review' | 'reviewRounds' | 'findings' | 'resolutions' | 'reviewEvents'
 >): Review | null {
   if (records.reviewRounds.length === 0) { return null; }
-  return reviewFrom({
-    ...records,
-    review: {
-      mission_id: records.reviewRounds[0].mission_id,
-      intervention_requested_at: null,
-      intervention_requested_by: null,
-      intervention_reason: null,
-    },
-    stageLaunches: [],
-  });
+  return reviewFrom({ ...records, stageLaunches: [] });
 }
 
 /**

@@ -162,8 +162,8 @@ function publicPx(fixture: RepairFixture, ...args: string[]) {
   });
 }
 
-async function pinTestPolicy(fixture: RepairFixture, revision: string) {
-  const loaded = createPolicyArtifactLoader(fixture.worktree, verificationPolicy)();
+async function pinTestPolicy(fixture: RepairFixture, revision: string, policy = verificationPolicy) {
+  const loaded = createPolicyArtifactLoader(fixture.worktree, policy)();
   assert.equal(loaded.kind, 'artifact');
   const mission = await fixture.load();
   const changeIdentity = createGitChangeIdentity(fixture.worktree).changeIdentity(revision, 'main');
@@ -292,28 +292,51 @@ test('manual px review: reopened pin records tests after integration repair (TAS
     receipt: run.gateRunId, handoff: human.verdictCorrelation, reviewExit: result.status }));
 });
 
-test('manual px review: approved fallback records tests before landing handoff (TASK-2874)', { timeout: 60_000 }, async t => {
-  const fixture = await openRepairFixture({ slug: 'px-9827', state: 'approved-review', verificationPolicy, gateCommand: reviewGateCommand });
-  t.after(() => fixture.close());
-  const { slug, approvedRevision } = fixture;
-  const { repo, scope, hash } = await pinTestPolicy(fixture, approvedRevision);
-  await repo.append({ eventType: REBOUND_REPAIR_EVENT, createdAt: new Date().toISOString(),
-    eventData: JSON.stringify({ ...scope, reasonKind: 'gate-failure', outcome: 'pass' }) });
-  assert.equal(readReviewRun(fixture), null);
+for (const reason of ['history-invalid', 'artifact-hash-mismatch'] as const) {
+  test(`manual built px review: ${reason} stops an approved candidate (TASK-2887.03)`, { timeout: 10_000 }, async t => {
+    // Both checkouts resolve the artifact outside Git, so replacing it leaves approval current.
+    const policy = { ...verificationPolicy, artifact: '../verification-policy.json' };
+    const fixture = await openRepairFixture({ slug: 'px-9827', state: 'approved-review', verificationPolicy: policy, gateCommand: reviewGateCommand });
+    t.after(() => fixture.close());
+    const { slug, approvedRevision, worktree } = fixture;
+    const { repo, scope, hash } = await pinTestPolicy(fixture, approvedRevision, policy);
+    if (reason === 'artifact-hash-mismatch') {
+      fs.writeFileSync(path.resolve(worktree, policy.artifact), fixturePolicyBinding('agent-repair').content);
+      assert.equal(createPolicyArtifactLoader(worktree, policy)(hash).kind, 'fixed');
+      assert.equal(fixture.git(worktree, ['status', '--porcelain']), '');
+    } else {
+      await repo.append({ eventType: REBOUND_REPAIR_EVENT, createdAt: new Date().toISOString(),
+        eventData: JSON.stringify({ ...scope, reasonKind: 'gate-failure', outcome: 'pass' }) });
+    }
+    assert.equal(readReviewRun(fixture), null);
 
-  const result = publicPx(fixture, 'review', slug, '--reviewer', 'codex');
-  const reviewOutput = `${result.stdout}\n${result.stderr}`;
-  assert.equal(result.status, 0, reviewOutput);
-  assert.match(reviewOutput, /history-invalid/);
-  const { start, starts, run } = await assertOneReviewRun(fixture, approvedRevision, hash, scope.changeIdentity);
-  assert.equal(start.recommendedAction, null);
-  assert.equal(start.failureReason?.kind, 'history-invalid');
-  assert.deepEqual(starts.map(action => action.actualAction), ['tests', 'human']);
-  const handoff = starts[1];
-  assert.equal(handoff.verdictCorrelation, 'review:1:human-verdict');
-  assert.equal(handoff.failureReason?.kind, 'history-invalid');
-  assert.ok(Date.parse(handoff.recordedAt) >= Date.parse(run.finishedAt!));
-  assert.equal(currentReviewRound((await fixture.load()).review!).decision?.revision, approvedRevision);
-  t.diagnostic(JSON.stringify({ invocation: `px review ${slug} --reviewer codex`, revision: approvedRevision,
-    testsActions: 1, reason: start.failureReason, receipt: run.gateRunId, handoff: handoff.verdictCorrelation, reviewExit: result.status }));
-});
+    const bin = path.join(fixture.root, '.fixture-bin');
+    const agentTrace = path.join(bin, 'agent-started');
+    const stub = '#!/bin/sh\ncase "$1" in --help|--version) exit 0;; esac\ntouch "$(dirname "$0")/agent-started"\nexit 99\n';
+    for (const agent of ['codex', 'claude', 'opencode', 'qwen', 'vibe', 'pi']) {
+      fs.writeFileSync(path.join(bin, agent), stub, { mode: 0o755 });
+    }
+    const entry = fileURLToPath(new URL('../../build/px.mjs', import.meta.url));
+    const mainBefore = fixture.git(fixture.repo, ['rev-parse', 'main']);
+    const laneEventsBefore = await fixture.laneEvents();
+    const result = spawnSync(process.execPath, [entry, 'review', slug, '--reviewer', 'codex'], {
+      cwd: worktree, encoding: 'utf8', timeout: 8_000,
+      env: { ...publicPxEnvironment(fixture), PATH: `${bin}:/usr/bin:/bin` },
+    });
+    const reviewOutput = `${result.stdout}\n${result.stderr}`;
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, reviewOutput);
+    const diagnostic = reviewOutput.split('\n').find(line => line.includes(`POMDP could not select verification for ${slug} (${reason})`));
+    assert.ok(diagnostic, reviewOutput);
+    assert.equal(fs.existsSync(path.join(worktree, '.workflow/task-2874-gate-runs')), false);
+    assert.equal(fs.existsSync(agentTrace), false);
+    assert.equal(readReviewRun(fixture), null);
+    assert.deepEqual(await readReviewEvidence(fixture, REVIEW_START_DECISION_EVENT), []);
+    assert.deepEqual(await fixture.laneEvents(), laneEventsBefore);
+    const after = await fixture.load();
+    assert.equal(after.status, 'review');
+    assert.equal(currentReviewRound(after.review!).decision?.revision, approvedRevision);
+    assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), mainBefore);
+    t.diagnostic(`${diagnostic.trim()}. Exit ${result.status}. No gate, agent, human review or merge admission started.`);
+  });
+}

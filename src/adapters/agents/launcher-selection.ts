@@ -2,6 +2,7 @@ import type { AgentLauncher } from './agent-process-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import fs from 'node:fs';
+import path from 'node:path';
 import { KNOWN_AGENT_NAMES, WORKFLOW_AGENT_NAMES } from './agent-family-names.js';
 import { commandInPath, probeLauncherHealth, setCommandPathProbe, setLauncherHealthProbe } from './launcher-probes.js';
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -12,10 +13,11 @@ import { startOpencodeAgent, resolveOpencodeCommand } from './opencode.js';
 import { startPiAgent, resolvePiCommand } from './pi.js';
 import { startQwenAgent, resolveQwenCommand } from './qwen.js';
 import { CONFIG_PATH, readAgentConfig, isAgentBlocked, type AgentConfig, type ReadAgentConfigOptions } from './agent-config.js';
-import { resolveCustomRunner } from '../config/product-config.js';
+import { resolveAgentModel, resolveCustomRunner } from '../config/product-config.js';
+import { originatingCodexStateRoot } from '../config/state-homes.js';
 import { isPersistedAgentBlocked } from './agent-block-authority.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
-import { agentPolicyStep, agentFamily, selectAgent as selectFromSnapshot, selectionPolicy, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentSelectionSnapshot } from '../../domain/agents.js';
+import { agentPolicyStep, agentFamily, selectAgent as selectFromSnapshot, selectionPolicy, splitProviderModel, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentBlockRoute, type AgentSelectionSnapshot } from '../../domain/agents.js';
 
 interface LauncherStatus {
   agent: string;
@@ -54,10 +56,43 @@ const RESOLVERS: {[key: string]: (_configuration?: ParallixConfiguration) => str
   qwen: resolveQwenCommand
 };
 
-// Runtime dispatch for custom agent family based on configured runner
-function resolveCustomLauncher(worktree?: string) {
-  const runner = resolveCustomRunner(worktree);
-  return { runner, launcher: LAUNCHERS[runner] };
+export function resolveConfiguredAgentRoute(
+  agent: string,
+  worktree = process.cwd(),
+  configuration = DEFAULT_CONFIGURATION,
+  resolveModel = resolveAgentModel,
+) {
+  const runner = agent === 'custom' ? resolveCustomRunner(worktree) : agent;
+  const model = resolveModel(agent, worktree);
+  const qualifiedModel = runner === 'opencode' || runner === 'pi' ? splitProviderModel(model) : undefined;
+  const blockRoute = resolveAgentBlockRoute(runner, model, qualifiedModel, worktree, configuration);
+  return { runner, launcher: LAUNCHERS[runner], model, provider: qualifiedModel?.provider ?? null, blockRoute };
+}
+
+/** Only use route identities established before the provider starts. */
+function resolveAgentBlockRoute(
+  runner: string,
+  model: string | null,
+  qualifiedModel: AgentBlockRoute | undefined,
+  worktree: string,
+  configuration: ParallixConfiguration,
+): AgentBlockRoute | undefined {
+  if (!model?.trim()) { return undefined; }
+  if (runner === 'opencode' || runner === 'pi') {
+    return qualifiedModel?.model.trim() && qualifiedModel.provider.trim() ? qualifiedModel : undefined;
+  }
+  if (runner === 'codex' && usesDefaultCodexProvider(worktree, configuration)) {
+    return { model, provider: 'openai' };
+  }
+  return undefined;
+}
+
+function usesDefaultCodexProvider(worktree: string, configuration: ParallixConfiguration): boolean {
+  if (fs.existsSync(path.join(originatingCodexStateRoot(configuration), 'config.toml'))) { return false; }
+  for (let dir = path.resolve(worktree); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.codex', 'config.toml'))) { return false; }
+    if (path.dirname(dir) === dir) { return true; }
+  }
 }
 
 const RESUME_CAPABLE = new Set(['claude', 'codex', 'custom', 'qwen']);
@@ -282,6 +317,5 @@ export {
   eligibleAgentsForStep,
   selectAgent,
   assertAgentSupported,
-  resolveNoOutputWatchdogConfig,
-  resolveCustomLauncher
+  resolveNoOutputWatchdogConfig
 };

@@ -29,7 +29,7 @@ export function createLeadOperatorJudgment(services: ProductionApplicationServic
         operationId: operation ? `${operation.id}@${operation.generation}` : null,
         progress: observation?.progress ?? 'attention-cleared',
         lane: observation ? loaded.mission.status : 'cleared',
-        working: live.working || operation !== null,
+        working: live.working || live.waiting === true || operation !== null,
         evidence: [{ ref: `mission:${slug}@${loaded.version}`, summary: missionEvidenceSummary(loaded.mission, observation) },
           { ref: `progress:${observation?.progress ?? 'cleared'}`, summary: observation?.workingDetail ?? live.detail ?? 'No credible current worker reported.' }],
       };

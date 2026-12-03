@@ -25,6 +25,7 @@ export interface MissionRecoveryOptions {
   missionServices: IntegrationMissionServices;
   missionLoad?: MissionLoadResult;
   submitForReviewFn?: IntegrateReviewPort['submitForReview'];
+  operatorApprovalAt?: string;
 }
 
 /** Whether a run still owes the delayed Backlog promotion at closeout: the lane was `review`, or an admission already retained the promotion it deferred. */
@@ -233,7 +234,8 @@ class MissionRecovery {
 
   async recoverMissionForIntegration(
     context: IntegrationRecoveryContext,
-    { missionServices, missionLoad: suppliedLoad, submitForReviewFn = this.dependencies.ports.review.submitForReview }: MissionRecoveryOptions,
+    { missionServices, missionLoad: suppliedLoad, submitForReviewFn = this.dependencies.ports.review.submitForReview,
+      operatorApprovalAt }: MissionRecoveryOptions,
   ) {
     const slugId = missionId(context.slug);
     let missionLoad = suppliedLoad ?? await missionServices.store.load(slugId);
@@ -266,6 +268,7 @@ class MissionRecovery {
     }
 
     const approved = await this.approvedRecoveryRound(context, missionServices, missionLoad, overrideApprovedAt);
+    const occurredAt = operatorApprovalAt ?? approved.approvedAt;
     missionLoad = approved.missionLoad;
     const reviewRound = approved.reviewRound;
     const approval = await missionServices.lifecycle.transition({
@@ -274,15 +277,15 @@ class MissionRecovery {
       expectedVersion: missionLoad.version,
       capabilities: new Set(['mission:transition']),
       command: { type: 'approve', review: missionLoad.mission.review! },
-      actor: missionLoad.mission.assignee ?? 'custom',
-      occurredAt: approved.approvedAt,
+      actor: operatorApprovalAt ? reviewRound.reviewer : missionLoad.mission.assignee ?? 'custom',
+      occurredAt,
       idempotencyKey: `approve:${context.slug}:round-${reviewRound.number}`,
     });
     if (approval.status !== 'completed') {
       throw abortWith(this.dependencies.landing, `Mission approval failed before integration: ${approval.error?.message || 'unknown'}.`);
     }
     context.missionStatus = 'integration';
-    return { recovered: true, status: 'integration', occurredAt: approved.approvedAt };
+    return { recovered: true, status: 'integration', occurredAt };
   }
 
   private needsTaskPromotion(context: IntegrationContext, taskStatusCheck: { ok: boolean }) {

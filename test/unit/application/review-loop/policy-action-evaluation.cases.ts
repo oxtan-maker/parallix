@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
-import { observePolicyReviewStart, observePolicyTestsStart, reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
+import { readVerificationHistory } from '../../../../src/application/verification-policy/history-reader.js';
+import { observePolicyReviewStart, reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import type { PolicyActionPort, ReviewStartDecisionInput, ReviewStartPolicyPorts } from '../../../../src/application/ports/verification-policy.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
-import { missionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { applyReviewerCommand, currentReviewRound } from '../../../../src/domain/review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
@@ -13,6 +14,7 @@ import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../..
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
+import { gate } from '../verification-policy/history-adapter.fixture.js';
 
 const SLUG = 'task-policy-action';
 const reviewing = () => fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: repeatReview() });
@@ -31,7 +33,7 @@ function realPolicyPorts(overrides: Partial<ReviewStartPolicyPorts> = {}) {
     readHistory: async () => ({ ok: true, entries: [], record: { passed: [], failed: [] }, tests: 'unobserved' }),
     identity: { branchHead: () => 'head-1', changeIdentity: () => 'patch-1', onlyBookkeepingSince: () => false },
     writer: { recordReviewStartDecision: async input => { records.push(input); return true; },
-      resolveReviewEntryPin: async input => reviewEntryPin(input),
+      readReviewEntryPin: async () => null, resolveReviewEntryPin: async input => reviewEntryPin(input),
       settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
     diagnostic: () => {}, ...overrides,
@@ -54,7 +56,7 @@ async function runWithRealPolicy(policy: ReturnType<typeof realPolicyPorts>, ope
 
 test('an unusable artifact or history starts no work instead of a fixed fallback (PX-0077)', async () => {
   const cases: Array<[string, Partial<ReviewStartPolicyPorts>]> = [
-    ['writer-failure', { writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async () => { throw new Error('pin unavailable'); }, settleReviewStartOutcomes: async () => 0 } }],
+    ['writer-failure', { writer: { recordReviewStartDecision: async () => true, readReviewEntryPin: async () => null, resolveReviewEntryPin: async () => { throw new Error('pin unavailable'); }, settleReviewStartOutcomes: async () => 0 } }],
     ['artifact-missing', { loadPolicy: () => ({ kind: 'fixed', reason: 'missing' }) }],
     ['history-unavailable', { readHistory: async () => ({ ok: false, failure: { kind: 'unavailable', message: 'gone' } }) }],
   ];
@@ -68,60 +70,50 @@ test('an unusable artifact or history starts no work instead of a fixed fallback
   }
 });
 
-for (const scenario of ['passes', 'reuses', 'fails', 'interrupted', 'unreadable', 'no-tests', 'unevaluated', 'post-rebase-unknown'] as const) {
-  test(`approved fallback ${scenario} with independently checked receipt currency (TASK-2874)`, async () => {
+for (const scenario of [
+  { label: 'a failed policy selection stops an approved candidate with a missing test receipt', receipt: 'absent', evaluated: true },
+  { label: 'a failed policy selection stops an approved candidate with a covering test receipt', receipt: 'pass', evaluated: true },
+  { label: 'a null policy selection without a failure reason stops an approved candidate', receipt: 'absent', evaluated: false },
+] as const) {
+  test(`${scenario.label} (TASK-2887.03)`, async () => {
     const pending = pendingReview(SLUG);
     const revision = currentReviewRound(pending).subject.revision;
     const review = applyReviewerCommand(pending, { type: 'approve', revision, decidedAt: '2026-08-04T10:30:00Z',
       comment: null, source: { kind: 'local' } });
-    const mission = fixtureMission(SLUG, { status: scenario === 'reuses' ? 'integration' : 'review', assignee: agentFamily('codex'), review });
-    const failure = { kind: 'unmodelled-history' as const, message: 'retained history cannot be replayed' };
-    const policy = realPolicyPorts({ readHistory: async () => ({ ok: false, failure }) });
-    const order: string[] = [];
-    let currentReceipt = scenario === 'reuses';
-    let evidenceUnreadable = scenario === 'unreadable';
-    const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: inMemoryTransitionStore(mission) as never,
+    const mission = fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review });
+    const store = inMemoryTransitionStore(mission);
+    const scope = { repositoryId: mission.repositoryId, missionId: mission.id };
+    const evidence = gate(scenario.receipt, revision, revision);
+    const policy = realPolicyPorts({ readHistory: () => readVerificationHistory({
+      store, gates: { readIntegrationGates: async () => evidence },
+      history: { loadAllByTypeForMission: async () => { throw new Error('history unavailable'); } },
+      lifecycle: { findByMissionId: async () => [] }, operations: { all: async () => [] },
+      identity: { branchHead: () => revision, changeIdentity: () => 'patch-1' },
+    }, scope) });
+    const lifecycle = new MissionLifecycleService(store as never);
+    const started: string[] = [];
+    let mergeAdmissions = 0;
+    const fake = fakeReviewLoopPorts({ slug: SLUG, missionStore: store as never,
       state: new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', phase: 'approved', round: 1 }),
       preReview: { head: () => revision },
-      reviewStarts: { observe: async facts => { order.push('human'); await observePolicyReviewStart(facts, policy.ports); } },
+      lifecycle: { transition: request => { mergeAdmissions += 1; return lifecycle.transition(request); } },
+      reviewStarts: { observe: async facts => { started.push(facts.actualAction); } },
       policyActions: {
-        select: async facts => scenario === 'unevaluated'
-          ? { action: null, failure: null }
-          : await selectPolicyAction(facts, policy.ports),
+        select: async facts => scenario.evaluated ? await selectPolicyAction(facts, policy.ports) : { action: null, failure: null },
         rebaseInProgress: () => false,
-        readIntegrationGates: async () => {
-          if (evidenceUnreadable) { throw new Error('receipt unavailable'); }
-          return { checkout: { kind: 'present', revision, clean: true }, configured: scenario === 'no-tests' ? [] : ['unit'],
-            gates: [], running: null, receipt: currentReceipt ? { id: 'green', revision: 'covered-revision',
-              observedAt: '2026-08-04T11:00:00Z', passed: true } : null };
-        },
-        runTests: async (stillSelected, selectionFailure) => {
-          evidenceUnreadable = scenario === 'post-rebase-unknown';
-          if (!await stillSelected(revision)) { return { kind: 'not-selected' }; }
-          order.push('tests');
-          assert.deepEqual(selectionFailure, { kind: 'history-unmodelled-history', message: failure.message });
-          await observePolicyTestsStart({ missionId: missionId(SLUG), revision, actualAction: 'tests',
-            agentRunId: null, gateRunId: 'green', verdictCorrelation: 'green', operatorInvocation: false, selectionFailure }, policy.ports);
-          if (scenario === 'fails') { return { kind: 'completed', verdict: 'failed' }; }
-          if (scenario === 'interrupted') { return { kind: 'human-handoff', reason: 'interrupted', detail: 'stopped midway' }; }
-          currentReceipt = true;
-          return { kind: 'completed', verdict: 'passed', evidence: { revision } };
-        },
-      } });
+        runTests: async () => { started.push('tests'); return { kind: 'not-selected' }; },
+      },
+    });
+
     await runReviewLoop({ slug: SLUG, isContinue: true, operatorInvocation: true }, fake.ports);
 
-    const expected = scenario === 'passes' ? ['tests', 'human'] : scenario === 'reuses' ? ['human']
-      : scenario === 'fails' || scenario === 'interrupted' ? ['tests'] : [];
-    assert.deepEqual(order, expected, fake.errors.join('\n'));
-    assert.deepEqual(policy.records.map(record => [record.actualAction, record.recommendedAction, record.failureReason?.kind]),
-      expected.map(action => [action, null, 'history-unmodelled-history']));
-    assert.deepEqual(fake.launches, []);
-    assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), expected.includes('human') ? ['approved'] : []);
-    if (scenario === 'fails') {
-      assert.deepEqual(fake.exits, [1]);
-      assert.match(fake.errors.join('\n'), /fallback integration tests failed.*history-unmodelled-history.*retained history cannot be replayed/i);
-    }
-    if (scenario === 'interrupted') { assert.equal(fake.current()?.metadata.humanEscalationReason, 'TESTS_ACTION_INTERRUPTED'); }
+    assert.deepEqual(started, [], 'no tests or human turn started');
+    assert.deepEqual(fake.launches, [], 'no reviewer launched');
+    assert.equal(mergeAdmissions, 0, 'no integration admission requested');
+    assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), [], 'no approval mirroring occurred');
+    const diagnostic = `POMDP could not select verification for ${SLUG}`;
+    assert.deepEqual(fake.errors, [scenario.evaluated ? `${diagnostic} (history-unavailable). verification history could not be read` : `${diagnostic}.`]);
+    assert.deepEqual(fake.exits, [1]);
   });
 }
 

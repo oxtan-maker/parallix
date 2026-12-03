@@ -70,7 +70,7 @@ test('production web composition preserves bound durable admission and polling t
       assert.equal(typeof controller.admit, 'function');
       assert.equal(typeof controller.operation, 'function');
       assert.equal(typeof controller.current, 'function');
-      assert.equal(await controller.admit!({ missionId: 'mission', kind: 'review:submit', operationId: 'request', capabilities: new Set() }), accepted);
+      assert.equal(await controller.admit!({ actor: 'automation', missionId: 'mission', kind: 'review:submit', operationId: 'request', capabilities: new Set() }), accepted);
       assert.equal(await controller.operation!('durable-operation'), operation);
       assert.equal(await controller.current!('mission'), operation);
     } finally { await source.close(); }

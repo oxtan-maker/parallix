@@ -63,6 +63,7 @@ export type GitBlockerReason = 'dirty' | 'behind' | 'other';
 /** Classification accepts machine facts only. Diagnostic text is retained by callers. */
 const REASON_CLASSES: Readonly<Record<string, FailureClassType>> = {
   'state-machine': FailureClass.StateMachineViolation,
+  'workflow-stopped': FailureClass.StateMachineViolation,
   'agent-quota': FailureClass.AgentCapacity,
   'provider-rate-limit': FailureClass.AgentCapacity,
   'mission-contract-incomplete': FailureClass.IncompleteEvidence,

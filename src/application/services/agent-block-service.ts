@@ -1,5 +1,5 @@
 import type { AgentBlockEntry, AgentBlocklistRepository } from '../ports/agent-blocklist.js';
-import type { AgentBlock } from '../../domain/agents.js';
+import type { AgentBlock, AgentBlockRoute } from '../../domain/agents.js';
 
 export interface AgentBlockState {
   readonly agent: string;
@@ -9,6 +9,7 @@ export interface AgentBlockState {
   readonly reason: string | null;
   /** The quota/limit diagnostic, represented by the persisted block reason. */
   readonly limit: string | null;
+  readonly route?: AgentBlockRoute;
 }
 
 const HOURLY_UNTIL = /^\d{4}-\d{2}-\d{2} \d{2}$/;
@@ -32,15 +33,18 @@ function parseAgentBlockUntil(until: string): number {
  */
 export function agentBlockState(agent: string, entry: AgentBlockEntry | undefined, nowMs: number): AgentBlockState {
   const untilMs = entry?.until ? parseAgentBlockUntil(entry.until) : NaN;
-  const expired = Number.isFinite(untilMs) && untilMs <= nowMs;
-  const blocked = Boolean(entry?.blocked) && !expired;
+  if (!entry?.blocked || untilMs <= nowMs) {
+    return { agent, eligible: true, blocked: false, until: null, reason: null, limit: null };
+  }
+  const reason = entry.reason ?? null;
   return {
     agent,
-    eligible: !blocked,
-    blocked,
-    until: blocked ? entry?.until ?? null : null,
-    reason: blocked ? entry?.reason ?? null : null,
-    limit: blocked ? entry?.reason ?? null : null,
+    eligible: false,
+    blocked: true,
+    until: entry.until ?? null,
+    reason,
+    limit: reason,
+    ...(entry.route ? { route: entry.route } : {}),
   };
 }
 
@@ -64,23 +68,28 @@ export class AgentBlockService {
     this.repository = repository;
   }
 
-  async query(agent: string, nowMs = Date.now()): Promise<AgentBlockState> {
-    return agentBlockState(agent, await this.repository.findByAgent(agent), nowMs);
+  async query(agent: string, nowMs = Date.now(), route?: AgentBlockRoute): Promise<AgentBlockState> {
+    return agentBlockState(agent, await this.repository.findByAgent(agent, route), nowMs);
   }
 
-  async queryAll(agents: readonly string[], nowMs = Date.now()): Promise<readonly AgentBlockState[]> {
+  async queryAll(agents: readonly string[], nowMs = Date.now(), options?: { includeExact: true }): Promise<readonly AgentBlockState[]> {
     const entries = await this.repository.findAll();
-    const byAgent = new Map(entries.map((entry) => [entry.agent.toLowerCase(), entry]));
-    return agents.map((agent) => agentBlockState(agent, byAgent.get(agent.toLowerCase()), nowMs));
+    const byAgent = new Map(entries.filter((entry) => !entry.route).map((entry) => [entry.agent.toLowerCase(), entry]));
+    const families = agents.map((agent) => agentBlockState(agent, byAgent.get(agent.toLowerCase()), nowMs));
+    if (!options?.includeExact) { return families; }
+    const requested = new Set(agents.map(agent => agent.toLowerCase()));
+    const exact = entries.filter(entry => entry.route && requested.has(entry.agent.toLowerCase()))
+      .map(entry => agentBlockState(entry.agent.toLowerCase(), entry, nowMs));
+    return families.concat(exact.filter(state => state.blocked));
   }
 
-  async block(agent: string, until: string, reason: string | null = null): Promise<AgentBlockState> {
-    await this.repository.save({ agent, blocked: true, until, reason: reason ?? undefined });
-    return this.query(agent);
+  async block(agent: string, until: string, reason: string | null = null, route?: AgentBlockRoute): Promise<AgentBlockState> {
+    await this.repository.save({ agent, blocked: true, until, reason: reason ?? undefined, ...(route ? { route } : {}) });
+    return this.query(agent, Date.now(), route);
   }
 
-  async unblock(agent: string): Promise<AgentBlockState> {
-    await this.repository.deleteByAgent(agent);
-    return this.query(agent);
+  async unblock(agent: string, route?: AgentBlockRoute): Promise<AgentBlockState> {
+    await this.repository.deleteByAgent(agent, route);
+    return this.query(agent, Date.now(), route);
   }
 }

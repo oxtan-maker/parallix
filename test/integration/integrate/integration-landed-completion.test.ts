@@ -133,6 +133,7 @@ async function runIntegrate(scenario: Scenario) {
   const root = registeredMkdtemp('parallix-task-2369-');
   const baseRoot = scenario.graphify ? path.join(root, 'feature-base') : root;
   const missionRoot = path.join(root, 'mission');
+  fs.mkdirSync(missionRoot);
   const graphCalls: Array<{ command: string; args: string[]; cwd?: string }> = [];
   if (scenario.graphify) {
     for (const worktree of [root, baseRoot, missionRoot]) {
@@ -164,7 +165,7 @@ async function runIntegrate(scenario: Scenario) {
   mock.method(missionUtils, 'conventionalWorktreePath', () => path.join(root, '..', SLUG));
   mock.method(executionContext, 'resolveMissionExecutionContext', (id: string) => ({
     ok: true as const,
-    context: missionExecutionContext({ missionId: id, missionWorktree: scenario.graphify ? missionRoot : path.join(root, '..', SLUG),
+    context: missionExecutionContext({ missionId: id, missionWorktree: missionRoot,
       baseWorktree: baseRoot, baseBranch: scenario.graphify ? 'feature/base' : 'main' }),
   }));
   mock.method(missionUtils, 'resolveMainRepo', () => root);
@@ -215,7 +216,10 @@ async function runIntegrate(scenario: Scenario) {
     if (args.includes('diff') && args.includes('--quiet')) { return { signal: null,  status: 1, stdout: '', stderr: '' }; }
     if (args.includes('diff') && args.includes('--cached')) { return ok('fixture.ts\n'); }
     if (args.includes('commit')) {
-      if (scenario.commitFails) { return { signal: null,  status: 1, stdout: '', stderr: 'fatal: could not write the index' }; }
+      if (scenario.commitFails) {
+        order.push('commit-failed');
+        return { signal: null, status: 1, stdout: '', stderr: 'fatal: could not write the index' };
+      }
       order.push('landed');
       return ok('');
     }
@@ -291,7 +295,7 @@ async function runIntegrate(scenario: Scenario) {
 test('R1: backlog promotion cannot complete the Mission when landing fails', async () => {
   const result = await runIntegrate({ taskStatus: 'review', missionStatus: 'review', commitFails: true });
 
-  assert.ok(result.order.includes('promoted'), 'the production promotion path must actually run');
+  assert.deepEqual(result.order, ['promoted', 'commit-failed'], 'the squash commit fails after Backlog promotion');
   assert.equal(result.mission.status, 'integration', 'approval moves the authoritative Mission into integration before landing');
   assert.deepEqual(
     result.store.events.filter(event => String(event.trigger) !== 'close').map(event => [event.from, event.to, event.trigger]),

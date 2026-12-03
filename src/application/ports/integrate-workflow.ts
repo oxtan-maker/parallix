@@ -162,7 +162,9 @@ export interface IntegrateProductConfigPort {
 export interface IntegrateReviewPort {
   readReviewState(_slug: string, _rootDir: string, _missionStore?: MissionStore | null): Promise<IntegrationReviewSnapshot | null> | IntegrationReviewSnapshot | null;
   submitForReview(_slug: string, _skipGate: boolean, _options: IntegrationReviewSubmissionOptions): Promise<unknown>;
-  submitApproval(_slug: string, _message: string, _options: IntegrationApprovalSubmissionOptions): Promise<{ ok: boolean; diagnostic?: string }>;
+  submitApproval(_slug: string, _message: string, _options: IntegrationApprovalSubmissionOptions & {
+    readonly recordHumanPass: (_revision: string, _message: string) => Promise<void>;
+  }): Promise<{ ok: boolean; diagnostic?: string }>;
   requestHumanIntervention(_slug: string, _reason: string,
     _options: IntegrationApprovalSubmissionOptions): Promise<{ ok: boolean; diagnostic?: string }>;
   resolveForgejoUser(_reviewer: string): string | null;
@@ -240,7 +242,7 @@ export interface IntegrateGatesPort {
 
   loadPhaseGates(_rootDir: string, _phase: 'preIntegration'): IntegrationGateDefinition[];
   loadRequirePreIntegration(_rootDir: string): boolean;
-  runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null }): Promise<IntegrationGateRunResult>;
+  runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null; retainedFailedRunId?: string }): Promise<IntegrationGateRunResult>;
   captureFinalIntegrationTree(_rootDir: string): { ok: boolean; error?: string; rootDir?: string; commit?: string; tree?: string };
   resolveIntegrationVerificationWorktree(_slug: string, _options: { baseWorktree: string }): string;
   isIntendedPayloadAtHead(_rootDir: string, _paths: Iterable<string>, _options: { gitRunner: IntegrateGitRunner }): boolean;

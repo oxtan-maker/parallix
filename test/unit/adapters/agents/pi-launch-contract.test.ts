@@ -25,19 +25,12 @@ describe("Pi e2e opt-in guard ,", () => {
   test('task-2236 repro: npm test forwards the requested pi e2e smoke file', () => {
     // TASK-2328 moved suite selection and argv assembly into
     // test/lib/test-run-plan.ts; the runner delegates to it.
-    const runnerSource = fs.readFileSync(
-      path.join(import.meta.dirname, '..', '..', '..', 'run-default-tests.ts'),
-      'utf8'
-    ) + fs.readFileSync(
-      path.join(import.meta.dirname, '..', '..', '..', 'lib', 'test-run-plan.ts'),
-      'utf8'
-    );
-
-    assert.match(
-      runnerSource,
-      /requestedArgs: process\.argv\.slice\(2\)/,
-      'npm test positional arguments must be read by the default test runner'
-    );
+    const runnerSource = fs.readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'run-default-tests.ts'), 'utf8');
+    assert.match(runnerSource, /const incomingArgs = process\.argv\.slice\(2\)/);
+    assert.match(runnerSource, /const requestedArgs = .* : incomingArgs;/,
+      'the ordinary runner must keep the original CLI arguments');
+    assert.match(runnerSource, /buildTestRunPlan\(\{\s*executionRoot,\s*requestedArgs\b/,
+      'the ordinary runner must forward the CLI arguments to its planner');
     // TASK-2500.04 added the --integration-ci / --integration-local tier
     // selectors, so assert the normalization behaviourally rather than pinning the
     // filter's source text: every control flag must be stripped, and the requested
@@ -220,7 +213,7 @@ describe("Pi progress streaming", () => {
     } }));
     const result = await pi.startPiAgent({ ...f.options, resume: true, sessionId: 'missing',
       slug: missionId('task-2583'), role: sessionRole('execute'),
-      sessionMarkerPort: { find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, shouldResume: () => { throw new Error('Unexpected resume check'); }, delete: async (...args) => { deleted.push(args); } },
+      sessionMarkerPort: { find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, findResumable: () => { throw new Error('Unexpected resume check'); }, delete: async (...args) => { deleted.push(args); } },
     }).resultPromise;
     assert.equal(result.status, 0);
     assert.deepEqual(deleted, [['task-2583', 'execute']]);

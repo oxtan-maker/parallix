@@ -34,12 +34,14 @@ import { openRepairFixture } from '../../lib/integration-repair-fixture.js';
 import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
 import { bookkeepingCommitMessage } from '../../../src/domain/approval-coverage.js';
 import { verificationEquivalentRevision } from '../../../src/adapters/git/revision-equivalence.js';
-import { approveEligibleIntegrationShortcut } from '../../../src/application/integrate/approval.js';
+import { createMissionRecovery } from '../../../src/application/integrate/recovery.js';
+import { checkIntegrationVerification } from '../../../src/application/integrate/policy-admission.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../../src/application/ports/verification-policy.js';
+import { publishIntegrationApproval } from '../../../src/application/integrate/approval.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
-import { recordApproval } from '../../../src/adapters/review/review-round.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { changeRevision, type Review } from '../../../src/domain/review.js';
-import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { seedGit } from '../../fixtures/git-repository.js';
 import { VerificationReadSnapshot } from '../../../src/adapters/verification/verification-read-snapshot.js';
@@ -295,15 +297,20 @@ test('a complete green policy tests receipt survives agent and human approval an
         readGateRun: readRun,
       },
       landing: { createAbort: () => Object.assign(new Error(diagnostics.join('\n')), { name: 'IntegrationAbort' }) },
-      review: { submitApproval: async (slug, _message, options) => {
-        const result = await recordApproval(slug, { comment: 'Integrated by human', revision: options.reviewedRevision,
-          decidedAt: '2026-11-22T10:00:00Z', source: { kind: 'local' } },
-        { missionStore: options.missionServices.store, lifecycleService: options.missionServices.lifecycle });
-        return result.outcome === 'failed' ? { ok: false, diagnostic: result.diagnostic } : { ok: true };
+      review: { submitApproval: async (_slug, _message, options) => {
+        assert.equal(options.revision, validated);
+        return { ok: true };
       } },
     });
-    await approveEligibleIntegrationShortcut(approvalContext, await approvalStore.load(approvalMission.id),
-      approvalServices, approvalPorts);
+    let pass: HumanReviewPass | undefined;
+    const history = { recordIntegrationValidation: async () => {},
+      loadAllByTypeForMission: async () => pass ? [{ eventType: HUMAN_REVIEW_PASS_EVENT, eventData: JSON.stringify(pass),
+        createdAt: new Date().toISOString() }] : [], recordHumanReviewPass: async (value: HumanReviewPass) => { pass = value; } };
+    const verification = await checkIntegrationVerification(approvalContext, await approvalStore.load(approvalMission.id),
+      approvalPorts, history, undefined, { dryRun: false, record: true });
+    assert.ok(verification?.approval);
+    const operatorApprovalAt = await publishIntegrationApproval(approvalContext, approvalMission, approvalServices, approvalPorts, verification.approval);
+    await createMissionRecovery(approvalPorts).recoverMissionForIntegration(approvalContext, { missionServices: approvalServices, operatorApprovalAt });
     assert.equal((await approvalStore.load(approvalMission.id)).mission.status, 'integration');
     assert.equal(runState.receipt?.gateRunId, originalRunId, 'approval preserves the original gate receipt');
 
@@ -338,14 +345,15 @@ const REBOUND_GATES = [
 
 // ── TASK-2872.02: integrate reads the recorded receipt over real git movement ──
 
-/** Landing ports over a real checkout: the production reader decides whether the receipt is current or carried. */
-function landingPorts(repo: ReturnType<typeof openGitRepo>) {
+/** Admission ports over a real checkout and its production receipt reader. */
+function landingPorts(repo: ReturnType<typeof openGitRepo>, snapshot?: VerificationReadSnapshot) {
   return stubIntegrateWorkflowPorts({
+    process: { cwd: () => repo.root, claimIntegration: async () => async () => {} },
     gates: {
       resolveIntegrationVerificationWorktree: () => repo.root,
-      captureFinalIntegrationTree: root => captureFinalIntegrationTree(root),
+      captureFinalIntegrationTree: root => captureFinalIntegrationTree(root, { gitRunner: snapshot?.git }),
       loadPhaseGates: () => REBOUND_GATES, loadRequirePreIntegration: () => true,
-      readGateRun: checkout => readIntegrationGateRun(checkout, undefined, new VerificationReadSnapshot()),
+      readGateRun: checkout => readIntegrationGateRun(checkout, undefined, snapshot),
     },
     landing: { createAbort: message => Object.assign(new Error(message), { name: 'IntegrationAbort' }) },
   });
@@ -355,8 +363,45 @@ function landingPorts(repo: ReturnType<typeof openGitRepo>) {
 async function recordGreenTests(repo: ReturnType<typeof openGitRepo>) {
   const run = await createIntegrationVerificationEvidencePort().start(repo.root, REBOUND_GATES, { missionId: missionId(SLUG), operatorInvocation: false });
   assert.ok(run, 'the receipt adapter starts the run');
-  run.complete(REBOUND_GATES.map(({ key, command }) => ({ key, command, exitCode: 0 })), 'passed');
+  await run.complete(REBOUND_GATES.map(({ key, command }) => ({ key, command, exitCode: 0 })), 'passed');
 }
+
+test('the restarted tests action reuses the original receipt after a same-tree rebase (TASK-2883.02)', async () => {
+  const repo = openGitRepo();
+  try {
+    const tested = repo.commit({ 'src/a.ts': 'export const a = 2;\n' }, 'fix');
+    await recordGreenTests(repo);
+    const receiptPath = path.join(repo.root, '.git', 'integration-verification-proof.json');
+    const stored = fs.readFileSync(receiptPath, 'utf8');
+    const original = readIntegrationGateResult(repo.root);
+    assert.ok(original?.gateRunId);
+    const testedTree = repo.batch([['rev-parse', tested + '^{tree}'],
+      ['checkout', '-q', 'main'], ['commit', '-q', '--allow-empty', '-m', 'advance base'],
+      // Exercise Git tree equivalence independently of the completed-rebase recorder.
+      ['-c', 'core.hooksPath=/dev/null', 'rebase', '-q', 'main', 'mission']]);
+    const snapshot = new VerificationReadSnapshot();
+    const ports = landingPorts(repo, snapshot);
+    const candidate = ports.gates.captureFinalIntegrationTree(repo.root);
+    assert.ok(candidate.ok);
+    assert.notEqual(candidate.commit, tested);
+    assert.match(requireCurrentIntegrationTests(ports, SLUG, repo.root), new RegExp(original.gateRunId));
+    assert.equal(candidate.tree, testedTree);
+    assert.equal(ports.gates.readGateRun?.(repo.root)?.carried, null);
+    let launches = 0;
+    const outcome = await createTestsActionExecutor(ports, {
+      buildIntegrationContext: async (slug, options) => integrationContext({ slug, executionContext: options.executionContext,
+        baseWorktree: repo.root, missionWorktree: repo.root }),
+      runIntegrationRebase: async () => {},
+      runRequiredLocalGates: async () => { launches++; return 'passed'; },
+    }).runTestsAction({ slug: SLUG, preparedRevision: candidate.commit,
+      missionServicesFn: async () => integrationServices(),
+      executionContext: { missionId: SLUG, missionWorktree: repo.root, missionBranch: 'mission', baseWorktree: repo.root, baseBranch: 'main' } });
+    assert.equal(launches, 0, 'an equivalent passing receipt should prevent a gate launch');
+    assert.deepEqual(outcome, { kind: 'completed', verdict: 'passed', recorded: true,
+      evidence: { gateRunId: original.gateRunId, revision: tested, outcomes: original.outcomes } });
+    assert.equal(fs.readFileSync(receiptPath, 'utf8'), stored);
+  } finally { repo.close(); }
+});
 
 test('a completed rebase recorded by the gate-run writer carries the recorded tests past upstream source (PX-0048, TASK-2872.02)', async () => {
   const previous = setLogger({ log: () => {}, error: () => {} });

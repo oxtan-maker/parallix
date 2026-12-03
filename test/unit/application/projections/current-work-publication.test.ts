@@ -425,13 +425,37 @@ test('px integrate without a slug publishes for the adapter-inferred mission', a
     { execute: async () => { ran += 1; return null; } },
     new ActivityRecorderFixture(repo, { processId: 11 }),
     () => 'task-2370',
-  ).execute(['--dry-run']);
+  ).execute([]);
 
   assert.equal(ran, 1);
   assert.deepEqual(published(appended).map((fact) => [fact.missionId, fact.phase, fact.state]), [
     ['task-2370', 'integrate', 'running'],
     ['task-2370', 'integrate', 'ended'],
   ]);
+});
+
+test('px integrate --dry-run publishes no current work, on success or refusal (TASK-2887.02)', async () => {
+  const { repo, appended } = inMemoryOperationalHistory();
+  const recorder = new ActivityRecorderFixture(repo);
+  assert.equal(await new IntegrateCommandUseCase({ execute: async () => 'ready' }, recorder)
+    .execute(['task-2370', '--dry-run']), 'ready');
+  await assert.rejects(new IntegrateCommandUseCase({ execute: async () => { throw new Error('Next action is tests'); } }, recorder)
+    .execute(['task-2370', '--dry-run']), /Next action is tests/);
+  assert.deepEqual(appended, []);
+});
+
+test('px integrate publishes when --dry-run still closes out, and leaves flag rejection to the workflow (TASK-2887.02)', async () => {
+  const { repo, appended } = inMemoryOperationalHistory();
+  const recorder = new ActivityRecorderFixture(repo);
+  await new IntegrateCommandUseCase({ execute: async () => 0 }, recorder)
+    .execute(['task-2370', '--recover-landed', '--dry-run']);
+  assert.deepEqual(published(appended).map(fact => fact.state), ['running', 'ended']);
+  const codes: number[] = [];
+  await assert.rejects(new IntegrateCommandUseCase({ execute: async (_args, options) => {
+    (options!.exitFn as (code: number) => void)(1);
+  } }, recorder).execute(['task-2370', '--unknown'], { exitFn: (code: number) => codes.push(code) }), /exited with status 1/);
+  assert.deepEqual(codes, [1]);
+  assert.equal(published(appended).at(-1)?.state, 'blocked');
 });
 
 // ── Workflow current work follows launches — TASK-2373 (was task-2373-current-work-workflow.test.ts) ──
@@ -710,6 +734,7 @@ describe("Board-launched current work —", () => {
 
   function boardRequest(overrides: Record<string, unknown> = {}): BoardCommandRequest {
     return {
+      actor: 'board',
       operationId: 'active:task-2387',
       kind: 'active:execute',
       missionId: completeMissionId('task-2387'),

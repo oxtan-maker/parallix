@@ -1,14 +1,11 @@
 import type { MissionId } from '../../domain/mission.js';
 import type { CohortComparison } from './cohorts.js';
 import type { RepositoryId } from '../../domain/repository.js';
-import type { AgentFamily } from '../../domain/agents.js';
+import type { AgentBlockRoute, AgentFamily } from '../../domain/agents.js';
 import type { SourceFact } from '../contracts.js';
 import type { BoardCommandKind } from '../controller/board-command.js';
-import type {
-  BoardLane,
-  CommandAvailability,
-  MissionCard,
-} from './mission-board.js';
+import { isOpenWorkflow } from '../../domain/workflow-operation.js';
+import type { BoardLane, CommandAvailability, MissionCard } from './mission-board.js';
 import { fixedVerificationNextAction, type FixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
 
 // ---------------------------------------------------------------------------
@@ -56,6 +53,7 @@ export interface AttentionAction {
   readonly kind: BoardCommandKind | 'manual';
   /** Exactly what the operator is shown, e.g. `px review task-0001`. */
   readonly display: string;
+  readonly operatorOnly?: true;
 }
 
 export type AttentionReason =
@@ -158,6 +156,7 @@ export interface AgentAvailabilityMetric {
   readonly available: boolean;
   readonly blockedForMs: number;
   readonly reason?: string | null;
+  readonly blockRoute?: AgentBlockRoute;
   readonly runtimeBlocked?: true;
   /** Confirmed provider invocations for this family; zero means none were confirmed. Absent only before an execution reader ran. */
   readonly runningSessions?: number;
@@ -285,6 +284,10 @@ export interface MetricsProvenance {
 /** Derive AttentionReason from a MissionCard's operational facts. */
 export function attentionReason(card: MissionCard): AttentionReason {
   if (card.closed) { return { kind: 'none' }; }
+  const recovery = card.reviewRecovery;
+  if (recovery && (recovery.action !== 'acknowledge-and-resume' || recovery.humanStop)) {
+    return { kind: 'blocking', detail: recovery.guidance };
+  }
   if (card.blockingReason) { return { kind: 'blocking', detail: card.blocker && card.nextActionText ? `${card.blockingReason}\n${card.nextActionText}` : card.blockingReason }; }
   if (card.gate === 'failed' && (card.status === 'active' || card.status === 'review' || card.status === 'integration')) {
     return { kind: 'gate-failed', detail: `Gate ${card.gate}` };
@@ -318,41 +321,35 @@ function manualAttentionReason(card: MissionCard, reason: AttentionReason): stri
     : card.verificationFacts.humanOnlyReason;
 }
 function commandForAttention(card: MissionCard, next: FixedVerificationNextAction): 'active' | 'integrate' | 'review' | null {
+  if (next.reason === 'review-recovery') { return 'review'; }
   if (next.kind === 'integration-handoff') { return 'integrate'; }
   if (next.kind === 'repair') { return card.commands.some(action => action.command === 'active' && action.enabled) ? 'active'
     : card.commands.some(action => action.command === 'review' && action.enabled) ? 'review' : null; }
-  return card.lane === 'review' ? 'review' : 'active';
+  return card.lane === 'review' || card.lane === 'integration' ? 'review' : 'active';
 }
 
 /** Resolve one typed command so displayed `px review` cannot dispatch `active:execute`. */
 export function attentionAction(card: MissionCard, reason: AttentionReason): AttentionAction | null {
-  if (card.closed) { return null; }
+  if (card.closed || isOpenWorkflow(card.workflowOperation) || agentIsWorking(card)) { return null; }
+  const recovery = card.reviewRecovery;
   if (reason.kind === 'human-review') { return null; }
   const next = fixedVerificationNextAction({
     ...card.verificationFacts,
-    humanIntervention: card.verificationFacts.humanIntervention
-      && card.reviewRecovery?.action !== 'acknowledge-and-resume',
-    ownedAction: Boolean(card.workflowOperation) || agentIsWorking(card),
     humanOnlyReason: manualAttentionReason(card, reason),
+    reviewRecovery: recovery ?? undefined,
   });
   if (next.kind === 'wait') { return null; }
   if (next.kind === 'human-handoff') {
-    return { kind: 'manual', display: `px lead ${card.id} --once` };
+    return recovery ? null : { kind: 'manual', display: `px lead ${card.id} --once` };
   }
   const command = commandForAttention(card, next);
   if (!command) { return { kind: 'manual', display: `px lead ${card.id} --once` }; }
   if (!card.commands.some(action => action.command === command && action.enabled)) { return null; }
   const kind = command === 'integrate' ? 'integrate:merge' : command === 'review' ? 'review:submit' : 'active:execute';
-  return { kind, display: `px ${command} ${card.id}` };
+  return { kind, display: `px ${command} ${card.id}`, ...(recovery?.humanStop ? { operatorOnly: true } : {}) };
 }
 
-/**
- * Which source facts an attention item's conclusion rests on.
- *
- * `current-work` and `gate` are named even when the projection carries no
- * source fact for them: the map is about what the conclusion depends on, not
- * about what happened to be reported this build.
- */
+// Name required source facts even when a refresh could not read them (ADR 0053).
 export function attentionSources(reason: AttentionReason): readonly string[] {
   switch (reason.kind) {
     case 'blocking':
@@ -365,12 +362,7 @@ export function attentionSources(reason: AttentionReason): readonly string[] {
     case 'review-lane':
     case 'integrate-lane':
       return ['task-markdown'];
-    // The stranded verdict rests on the DB-backed Mission lane (ADR 0053): if
-    // the mission-store authority were stale or unavailable the lane could not
-    // be trusted, so the item must flag exactly that source rather than the
-    // task file it must never reconstruct its lane from.
-    case 'orphaned-active':
-      return ['mission-store'];
+    case 'orphaned-active': return ['mission-store']; // The recorded lane owns this verdict (ADR 0053).
     default:
       return [];
   }
@@ -443,6 +435,7 @@ export function buildBoardMetrics(input: BoardMetricsInput): BoardMetrics {
 }
 
 /** Assemble the full BoardProjection from mission cards and operational data. */
+// The attention queue uses the same reason and action as each card.
 export function buildBoardProjection(
   repositoryId: RepositoryId,
   cards: readonly MissionCard[],
@@ -459,7 +452,7 @@ export function buildBoardProjection(
     const reason = attentionReason(card);
     if (reason.kind === 'none') { return []; }
     const action = attentionAction(card, reason);
-    if (action === null && !card.workflowOperation && reason.kind !== 'human-review') { return []; }
+    if (action === null && !isOpenWorkflow(card.workflowOperation) && !card.reviewRecovery && reason.kind !== 'human-review') { return []; }
     return [{
       missionId: card.id,
       rank: attentionRank(card),

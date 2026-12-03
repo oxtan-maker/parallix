@@ -209,6 +209,7 @@ function captureRunSession(input: RunSessionInput, worktree: string, identity: A
     capture = openRunCapture({
       worktree, identity: { ...identity, runner: selectedRunner(input) },
       runId,
+      startedAt: new Date(identity.startedAtMs).toISOString(),
       cpuMeasurement: openCpuMeasurement(runId, configuration),
       operationGeneration: authorizedOperationGeneration() ?? configuration.runtime.workflowGeneration ?? null,
       revision: git(['-C', worktree, 'rev-parse', 'HEAD']).stdout.trim() || null,

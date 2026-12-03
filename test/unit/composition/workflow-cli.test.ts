@@ -9,6 +9,7 @@ import { continueVerdictThroughActionOwner } from '../../../src/composition/cli-
 import type { CliCommandContext } from '../../../src/composition/cli-service-scope.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { missionId } from '../../../src/domain/mission.js';
+import { failureReason } from '../../../src/domain/failure-reason.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
@@ -270,7 +271,7 @@ test('production failure decoration retains durable workflow surface and binding
     async dispatch<T>() { assert.equal(this.binding, binding); return completed(operation) as import('../../../src/application/contracts.js').ApplicationOutcome<T>; },
   };
   const controller = workflowFailureController(production, id => production.operation!(id));
-  const request = { kind: 'active:execute', operationId: 'owned', missionId: 'task-test', capabilities: new Set(['active:execute']) } as BoardCommandRequest;
+  const request = { actor: 'board', kind: 'active:execute', operationId: 'owned', missionId: 'task-test', capabilities: new Set(['active:execute']) } as BoardCommandRequest;
 
   assert.equal(controller.canExecute(request.kind), true);
   assert.equal(typeof controller.admit, 'function');
@@ -291,7 +292,7 @@ test('owned CLI failure footer follows verbose trailing output and preserves out
       output.push('early diagnostic', ...Array.from({ length: 200 }, (_, i) => `trailing report ${i}`));
       return original as import('../../../src/application/contracts.js').ApplicationOutcome<T>;
     } }, async () => null);
-    const result = await controller.dispatch({ kind, operationId: 'owned', missionId: 'task-test', capabilities: new Set([kind]) });
+    const result = await controller.dispatch({ actor: 'board', kind, operationId: 'owned', missionId: 'task-test', capabilities: new Set([kind]) });
     output.push(result.error!.message);
     assert.equal(result.status, original.status);
     assert.equal(result.error?.kind, original.error?.kind);
@@ -345,7 +346,7 @@ test('retained diagnostics survive long trailing replay before command, signal a
       return failure<T>('execution', 'Workflow exited with status 1');
     } }, async () => operation, async op => workflowFailureEvidence(op, [record], [], scenario === 'exhaustion'
       ? [{ operationId: 'owned', missionId: 'task-test', outcome: 'exhausted', attempts: 2, diagnostic: 'early verifier diagnostic' }] : []));
-    const result = await controller.dispatch({ kind: 'review:submit', operationId: 'owned', missionId: 'task-test', capabilities: new Set(['review:submit']) });
+    const result = await controller.dispatch({ actor: 'board', kind: 'review:submit', operationId: 'owned', missionId: 'task-test', capabilities: new Set(['review:submit']) });
     output += result.error!.message;
     assert.ok(output.indexOf('coverage row 499') < output.indexOf('Workflow failure summary'));
     assert.match(result.error!.message, /review:submit \/ blocked/);
@@ -463,9 +464,9 @@ test('owned integration preserves approval authority only for a direct operator 
     ownWorkflowCli(registry, async () => graph, operatorInvocation);
     await registry.integrate(['task-test']);
   }
-  assert.deepEqual(requests.map(({ kind, operatorInvocation }) => ({ kind, operatorInvocation })), [
-    { kind: 'integrate:merge', operatorInvocation: true },
-    { kind: 'integrate:merge', operatorInvocation: false },
+  assert.deepEqual(requests.map(({ kind, actor }) => ({ kind, actor })), [
+    { kind: 'integrate:merge', actor: 'operator' },
+    { kind: 'integrate:merge', actor: 'automation' },
   ]);
 });
 
@@ -485,9 +486,9 @@ test('operator verdict continuation reaches owned review without a fresh-round o
   await continueVerdictThroughActionOwner(context, 'task-test');
   await registry.review(['task-test']);
 
-  assert.deepEqual(requests.map(({ invocation, operatorInvocation }) => ({ invocation, operatorInvocation })), [
-    { invocation: { command: 'review', args: ['task-test'] }, operatorInvocation: false },
-    { invocation: { command: 'review', args: ['task-test'] }, operatorInvocation: true },
+  assert.deepEqual(requests.map(({ invocation, actor }) => ({ invocation, actor })), [
+    { invocation: { command: 'review', args: ['task-test'] }, actor: 'automation' },
+    { invocation: { command: 'review', args: ['task-test'] }, actor: 'operator' },
   ]);
 });
 
@@ -524,6 +525,37 @@ test('operator verdict continuation waits when the concurrent review still owns 
   owner = null;
   await continueVerdictThroughActionOwner(context, 'task-test');
   assert.equal(starts, 1);
+});
+
+test('operator verdict continuation reports an explicit restart after a settled stop (PX-0095.10)', async t => {
+  const messages: string[] = [];
+  t.mock.method(console, 'log', (message: string) => { messages.push(message); });
+  const registry: Record<string, Command> = { active: async () => {}, review: async () => {} };
+  const stopReason = 'Workflow was stopped by the operator and requires an explicit restart';
+  let stopped = true;
+  const graph = { presentationCapabilities: {
+    boardProjection: { buildMissionCard: async (slug: string) => ({
+      reviewRecovery: { guidance: `The operator must explicitly restart with px review ${slug}.` },
+    }) },
+    commandController: {
+      current: async () => null,
+      dispatch: async (request: BoardCommandRequest) => {
+        assert.equal(request.actor, 'automation');
+        return stopped ? failure('conflict', stopReason, [], failureReason('workflow-stopped', 'lifecycle'))
+          : failure('conflict', 'Mission facts changed before admission');
+      },
+    },
+  }, operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
+  ownWorkflowCli(registry, async () => graph, true);
+  const context = {
+    rootDir: '/fixture', packageDir: '/fixture', configuration: resolveConfiguration({}),
+    scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
+  } satisfies CliCommandContext;
+
+  await continueVerdictThroughActionOwner(context, 'task-test');
+  assert.deepEqual(messages, ['The operator must explicitly restart with px review task-test.']);
+  stopped = false;
+  await assert.rejects(continueVerdictThroughActionOwner(context, 'task-test'), /Mission facts changed before admission/);
 });
 
 test('an agent-marked launch cannot start review preparation or integration through the workflow owner (TASK-2860)', async t => {

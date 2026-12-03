@@ -1,55 +1,42 @@
 import { createLeadOperatorJudgment } from './lead-operator-judgment.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import fs from 'node:fs';
-import type { createActiveCommand } from '../interfaces/cli/active.js';
 
 import * as fmt from '../application/presentation/cli-format.js';
 
 import { findTaskFile } from '../adapters/backlog/backlog.js';
 
-import { leadInvocation } from '../interfaces/cli/lead.js';
-import type { AttentionAction } from '../application/projections/board.js';
-
-import { observationFromAttention } from '../application/recovery-supervisor.js';
-import type { AttentionObservation, SupervisorPort } from '../application/recovery-supervisor.js';
+import { attentionAction, attentionReason, type AttentionAction } from '../application/projections/board.js';
+import { agentIsWorking } from '../application/projections/mission-board.js';
+import { attentionDetail, observationFromAttention, type AttentionObservation, type SupervisorPort } from '../application/recovery-supervisor.js';
+import type { ApplicationOutcome } from '../application/contracts.js';
+import { boardCommandRequest, type BoardCommandDispatcher, type BoardCommandRequest } from '../application/controller/board-command.js';
 import { claimRecoveryLock } from '../adapters/filesystem/recovery-claim.js';
 import { pollingPause } from '../adapters/process/polling-pause.js';
 import { missionId } from '../domain/mission.js';
 import { conventionalWorktreePath, resolveWorktree } from '../adapters/git/worktree.js';
 import { git } from '../adapters/git/git.js';
 
-import { type Command } from '../interfaces/cli/runtime.js';
 import { createProductionApplicationServices } from './application-services.js';
-import { statusMissionTitle } from './status-board.js';
 
 import type { CliServiceScope } from './cli-service-scope.js';
 
+type LeadServices = Awaited<ReturnType<typeof createProductionApplicationServices>>;
+type BoardReader = NonNullable<NonNullable<LeadServices['presentationCapabilities']>['boardProjection']>;
+
 export function createLeadSupervisorPort(
-  services: Awaited<ReturnType<typeof createProductionApplicationServices>>,
+  services: LeadServices,
   forwards: Set<Promise<unknown>>,
   context: LeadCompositionContext,
 ): SupervisorPort {
-  const { rootDir, active, registry, runPublicCli: run } = context;
-  const { openWorkflowServices } = context.scope;
+  const { rootDir } = context;
   const builder = services.presentationCapabilities?.boardProjection;
   if (!builder) { throw new Error('board projection is unavailable for px lead'); }
   // The board's own "needs your attention" queue, rebuilt from the
   // authorities every time it is asked for: the supervisor acts on what is
   // true now, never on a snapshot it kept (ADR 0053).
-  const queue = async (headFor?: string): Promise<AttentionObservation[]> => (await builder.build()).attentionQueue
-    .map(item => {
-      const mission = String(item.missionId);
-      return observationFromAttention(item, !headFor || mission === headFor ? leadHeadSha(mission) : null);
-    });
-  // The admitted command owns current-work publication. Lead only keeps its
-  // forwarding promise so it cannot invent a second operation identity.
-  const startForward = (action: AttentionAction, work: () => Promise<unknown>) => {
-    fmt.log.info(`[lead] Started ${action.display}; continuing to supervise the fleet.`);
-    const forward: Promise<unknown> = work()
-      .catch((error) => fmt.log.fail(`[lead] ${action.display} stopped: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => { forwards.delete(forward); });
-    forwards.add(forward);
-  };
+  const queue = async (): Promise<AttentionObservation[]> => (await builder.build()).attentionQueue
+    .map(item => observationFromAttention(item, leadHeadSha(item.missionId)));
   const port: SupervisorPort = {
     attention: queue,
     // The operator database holds every sibling worktree's missions; this
@@ -68,37 +55,20 @@ export function createLeadSupervisorPort(
       const card = await builder.buildMissionCard(missionId(mission));
       if (!card) { throw new Error(`Mission ${mission} is unavailable for execution observation`); }
       const work = card.currentWork;
+      const recovery = card.reviewRecovery;
+      const waiting = recovery?.action === 'refuse-unconfirmed' || recovery?.action === 'stop-and-confirm';
+      const reason = attentionReason(card);
+      const action = attentionAction(card, reason);
       return {
-        working: work !== null && work.freshness !== 'stale',
-        detail: work ? `${work.phase} — ${work.summary} (${work.freshness}, ${work.updatedAt})` : null,
+        working: Boolean(card.workflowOperation) || agentIsWorking(card),
+        waiting,
+        action,
+        detail: waiting ? recovery.guidance : work ? `${work.phase} — ${work.summary} (${work.freshness}, ${work.updatedAt})`
+          : card.workflowOperation ? `workflow ${card.workflowOperation.id} is ${card.workflowOperation.phase}`
+            : action ? `Current Board action: ${action.display}` : attentionDetail(reason),
       };
     },
-    runAction: async (mission, action, observation, signal) => {
-      if (observation) {
-        const detail = observation.reason.kind === 'none' ? 'none' : observation.reason.detail;
-        fmt.log.info(`[lead] Found stuck mission ${fmt.slug(mission)} in state ${observation.lane}; fixing by ${action.display} (${observation.reason.kind}: ${detail})`);
-      }
-      const invocation = leadInvocation(action.kind, mission);
-      if (!invocation) { throw new Error(`px lead does not run ${action.kind}`); }
-      const missionWorktree = resolveWorktree(mission, {});
-      if (!missionWorktree) { throw new Error(`No worktree resolved for ${mission}`); }
-      // Borrow the target's workflow owner, including admission and cancellation.
-      if (invocation.command === 'active') {
-        const targetServices = await openWorkflowServices(missionWorktree);
-        startForward(action, () => runBorrowedActive(targetServices, active, missionWorktree, invocation.args, signal));
-        return;
-      }
-      if (!registry[invocation.command]) { throw new Error(`No runnable px command for ${action.kind}`); }
-      // Run a forwarded command through the public CLI entry point so its
-      // target is explicit. Calling the cached registry directly inherits
-      // the process directory of `px lead`; that is wrong when lead is
-      // supervising a sibling worktree and forces callers to mutate cwd.
-      startForward(action, async () => {
-        if (signal?.aborted) { return; }
-        await run([invocation.command, ...invocation.args],
-          { baseCwd: missionWorktree, log: fmt.log.plain, error: fmt.log.plainError, operatorInvocation: false });
-      });
-    },
+    runAction: createLeadActionRunner(builder, context.scope, forwards),
     claimRecovery: async (mission) => claimRecoveryLock(mission),
     wait: pollingPause,
     // A fresh agent context in the existing mission worktree. It is not the
@@ -109,22 +79,82 @@ export function createLeadSupervisorPort(
   };
   return { ...port, ...createLeadOperatorJudgment(services, port, context.configuration) };
 }
-/** Finish only this borrowed scope; shared SQLite shutdown remains process-owned. */
-async function runBorrowedActive(services: Awaited<ReturnType<typeof createProductionApplicationServices>>,
-  active: LeadCompositionContext['active'], root: string, args: string[], signal?: AbortSignal): Promise<void> {
-  try {
-    if (signal?.aborted) { return; }
-    const controller = services.presentationCapabilities?.commandController;
-    if (!controller) { throw new Error(`No active controller available for ${args[0]}`); }
-    await active(args, {
-      controller, rootDir: root, activityActor: 'lead',
-      missionTitleFn: (slug: string) => statusMissionTitle(services, slug, root),
-      exitFn: (code: number): never => { throw new Error(`command exited with status ${code}`); },
-    });
-  } finally { await services.operatorState.close(); }
+async function refusedLeadAdmission(builder: BoardReader, mission: string, refused: AttentionAction, result: ApplicationOutcome<unknown>) {
+  const detail = result.error?.message ?? result.status;
+  if (result.error?.kind === 'execution' || result.error?.kind === 'unavailable') { throw new Error(detail); }
+  const card = await builder.buildMissionCard(missionId(mission)).catch(() => null);
+  if (!card) { return { detail }; }
+  const reason = attentionReason(card);
+  const action = attentionAction(card, reason);
+  if (action?.kind === refused.kind && !action.operatorOnly) { return { detail }; }
+  return { detail: `${detail}. ${action ? `Current action: ${action.display}` : attentionDetail(reason)}` };
 }
 
-interface LeadCompositionContext { configuration: ParallixConfiguration; rootDir: string; active: ReturnType<typeof createActiveCommand>; registry: Record<string, Command>; runPublicCli: typeof import('./create-cli.js').run; scope: CliServiceScope; launchRecovery: SupervisorPort['launchRecovery'] }
+function leadController(controller: BoardCommandDispatcher | undefined, mission: string) {
+  if (!controller?.admit || !controller.waitForWorkflow) { throw new Error(`Workflow admission unavailable for ${mission}`); }
+  return { admit: controller.admit.bind(controller), wait: controller.waitForWorkflow.bind(controller) };
+}
+
+async function settleLeadForward(
+  wait: NonNullable<BoardCommandDispatcher['waitForWorkflow']>, id: string, request: BoardCommandRequest, close: () => Promise<void>,
+): Promise<void> {
+  try {
+    const settled = await wait(id, request);
+    if (settled.status !== 'completed') { throw new Error(settled.error?.message ?? settled.status); }
+  } finally { await close(); }
+}
+
+function leadMayForward(action: AttentionAction): action is AttentionAction & { kind: 'active:execute' | 'review:submit' } {
+  return !action.operatorOnly && (action.kind === 'active:execute' || action.kind === 'review:submit');
+}
+
+function createLeadActionRunner(
+  builder: BoardReader, scope: CliServiceScope, forwards: Set<Promise<unknown>>,
+): SupervisorPort['runAction'] {
+  // The admitted command owns current-work publication. Lead only keeps its
+  // forwarding promise so it cannot invent a second operation identity.
+  const startForward = (action: AttentionAction, work: () => Promise<unknown>) => {
+    fmt.log.info(`[lead] Started ${action.display}; continuing to supervise the fleet.`);
+    const forward: Promise<unknown> = work()
+      .catch((error) => fmt.log.fail(`[lead] ${action.display} stopped: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => { forwards.delete(forward); });
+    forwards.add(forward);
+  };
+  return async (mission, action, observation, signal) => {
+    if (!leadMayForward(action)) {
+      return { detail: `${action.display} requires the operator` };
+    }
+    const { kind } = action;
+    const missionWorktree = resolveWorktree(mission, {});
+    if (!missionWorktree) { return { detail: `Restore the Mission worktree for ${mission} before restarting work` }; }
+    const target = await scope.openWorkflowServices(missionWorktree);
+    let forwarding = false;
+    try {
+      const controller = leadController(target.presentationCapabilities?.commandController, mission);
+      if (observation?.missionVersion === undefined) { return { detail: `Mission version unavailable for ${mission}` }; }
+      if (signal?.aborted) { return; }
+      const request = boardCommandRequest({ missionId: mission, kind,
+        missionStatusAtRequest: observation.lane, missionVersionAtRequest: observation.missionVersion,
+        actor: 'automation', activityActor: 'lead',
+        ...(kind === 'review:submit' ? { invocation: { command: 'review', args: [mission] } } : {}),
+        cancellation: { get requested() { return signal?.aborted === true; }, stopOwnedWorkflow: kind === 'active:execute' },
+      });
+      const result = await controller.admit(request);
+      if (result.status !== 'accepted') { return await refusedLeadAdmission(builder, mission, action, result); }
+      forwarding = true;
+      startForward(action, () => settleLeadForward(controller.wait, result.operation.id, request, () => target.operatorState.close()));
+    } finally {
+      if (!forwarding) { await target.operatorState.close(); }
+    }
+  };
+}
+
+interface LeadCompositionContext {
+  configuration: ParallixConfiguration;
+  rootDir: string;
+  scope: CliServiceScope;
+  launchRecovery: SupervisorPort['launchRecovery'];
+}
 
 function leadHeadSha(mission: string): string | null {
   const worktree = resolveWorktree(mission, {});

@@ -2,7 +2,7 @@
 export const FAILURE_REASON_VERSION = 1;
 export const FAILURE_REASON_CODES = [
   'gate-failed', 'cpu-budget-exceeded', 'process-terminated', 'agent-quota',
-  'infrastructure', 'state-machine',
+  'infrastructure', 'state-machine', 'workflow-stopped',
   'mission-contract-incomplete', 'classification-missing', 'incomplete-evidence', 'incomplete-success-criteria', 'missing-artifacts',
   'unverifiable-claims', 'malformed-gates', 'git-hook-failed', 'git-conflict', 'git-no-merge', 'git-remote-missing', 'git-dirty', 'git-behind', 'git-failed',
   'provider-session-missing', 'provider-config', 'provider-auth', 'provider-unavailable', 'provider-entitlement', 'provider-rate-limit',

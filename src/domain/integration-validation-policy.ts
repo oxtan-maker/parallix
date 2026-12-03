@@ -88,10 +88,10 @@ export interface PassingIntegrationGateReceipt {
 
 /**
  * Whether one executor-owned receipt proves the complete configured plan for
- * the candidate. Exact policy-action restart reuse requires the recorded SHA;
- * landing also accepts adapter-proven equivalent inputs or completed-rebase
- * lineage. Missing identity, incomplete plans and every non-passing verdict
- * fail closed to execution.
+ * the candidate. Exact mode requires the recorded SHA. The tests action and
+ * landing use equivalent mode, which accepts adapter-proven equivalent inputs
+ * or completed-rebase lineage. Missing identity, incomplete plans and
+ * non-passing verdicts fail closed.
  */
 export function passingIntegrationReceiptApplies(
   receipt: PassingIntegrationGateReceipt | null | undefined,

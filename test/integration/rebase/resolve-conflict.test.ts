@@ -278,25 +278,26 @@ test('buildConflictResolutionPrompt includes agent-assisted resolve-conflict ent
 
 test('resolveConflictsForMission includes worktreePath in every return shape', () => {
   mock.method(fs, 'existsSync', (p: Parameters<(typeof fs)["existsSync"]>[0]) => p === TEST_WORKTREE);
+  const workspace = { worktreePathOverride: TEST_WORKTREE, rootDir: TEST_WORKTREE, baseBranch: PRIMARY };
 
   try {
     // No-conflicts path
-    const r1 = resolveConflictsForMission('task-108', 'docs', { worktreePathOverride: TEST_WORKTREE, getConflictFilesFn: () => [] });
-    assert.ok(r1.worktreePath, 'worktreePath present on no-conflict result');
+    const r1 = resolveConflictsForMission('task-108', 'docs', { ...workspace, getConflictFilesFn: () => [] });
+    assert.equal(r1.worktreePath, TEST_WORKTREE, 'worktreePath present on no-conflict result');
 
     // Mission-specific conflicts path
     const r2 = resolveConflictsForMission('task-108', 'docs', {
-      worktreePathOverride: TEST_WORKTREE,
+      ...workspace,
       getConflictFilesFn: () => ['docs/missions/2026/task-108/CP-1.md']
     });
-    assert.ok(r2.worktreePath, 'worktreePath present on mission-specific result');
+    assert.equal(r2.worktreePath, TEST_WORKTREE, 'worktreePath present on mission-specific result');
 
     // Shared-file conflicts path
     const r3 = resolveConflictsForMission('task-108', 'docs', {
-      worktreePathOverride: TEST_WORKTREE,
+      ...workspace,
       getConflictFilesFn: () => ['workflow/lib/commands/integrate.js']
     });
-    assert.ok(r3.worktreePath, 'worktreePath present on shared-conflict result');
+    assert.equal(r3.worktreePath, TEST_WORKTREE, 'worktreePath present on shared-conflict result');
   } finally {
     mock.restoreAll();
     mock.method(missionUtils, 'getPrimaryBranch', () => 'main');

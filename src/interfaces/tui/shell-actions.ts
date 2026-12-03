@@ -1,10 +1,10 @@
+import { boardCommandRequest } from '../../application/controller/board-command.js';
 import type { BoardShellProps } from './shell.js';
 import React from 'react';
 
 import type { BoardProjection } from '../../application/projections/board.js';
 
 import type { MissionCard } from '../../application/projections/mission-board.js';
-import type { Capability } from '../../application/contracts.js';
 import type { BoardCommandKind, BoardCommandResult, BoardProgressEvent } from '../../application/controller/board-command.js';
 import { cancelledOutcome, unavailableCapability, unavailableReason } from '../../application/controller/board-command.js';
 
@@ -64,15 +64,14 @@ export function useBoardShellActions(projection: BoardProjection, selectedMissio
     const pendingConfirmation = confirmationRef.current;
     if (!pendingConfirmation || !controller) { return; }
     const kind = pendingConfirmation.kind;
-    const request = {
-      operationId: `board-${Date.now()}`,
+    const request = boardCommandRequest({
+      actor: 'board', operationId: `board-${Date.now()}`,
       kind,
       missionId: pendingConfirmation.mission.id,
       missionStatusAtRequest: pendingConfirmation.mission.status,
       agent: pendingConfirmation.mission.agent,
-      capabilities: new Set([kind as Capability] as const),
       cancellation: { requested: false },
-    } as const;
+    });
     confirmationRef.current = null;
     setConfirmation(null);
     const result = await controller.dispatch(request);

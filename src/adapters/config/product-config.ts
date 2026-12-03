@@ -122,7 +122,6 @@ export function loadWorkflowConfig(rootDir: string = process.cwd()): LoadedConfi
   }
 }
 
-const reportedPolicyConfigs = new Set<string>();
 const reportedReviewActionLimits = new Set<string>();
 
 function configuredReviewActionLimit(value: unknown, report: (message: string) => void): number {
@@ -137,13 +136,10 @@ export function loadEffectiveConfig(rootDir: string = process.cwd()): typeof DEF
   if (!loaded.found || loaded.parseError || !isPlainObject(loaded.config)) {
     return defaultConfig();
   }
+  const verificationPolicy = verificationPolicyConfig(rootDir, loaded.config.verificationPolicy);
   if (validateWorkflowConfig(loaded.config).length > 0) {
     return defaultConfig();
   }
-  const verificationPolicy = verificationPolicyConfig(loaded.config.verificationPolicy, message => {
-    const key = path.resolve(rootDir);
-    if (!reportedPolicyConfigs.has(key)) { reportedPolicyConfigs.add(key); console.error(message); }
-  });
   const reviewActionLimit = configuredReviewActionLimit(loaded.config.reviewActionLimit, message => {
     const key = path.resolve(rootDir);
     if (!reportedReviewActionLimits.has(key)) { reportedReviewActionLimits.add(key); console.error(message); }
@@ -864,11 +860,11 @@ export function resolveAgentModel(agentFamily: string, rootDir: string = process
 }
 
 export function resolveCustomRunner(rootDir: string = process.cwd()): string {
-  const agents = loadEffectiveConfig(rootDir).adapters.agents as PlainObject | undefined;
-  if (!isPlainObject(agents)) {return 'opencode';}
-  const runners = agents.runners as PlainObject | undefined;
-  if (!isPlainObject(runners)) {return 'opencode';}
-  const customRunner = runners.custom;
+  // Launcher discovery checks the runner without loading a verification artifact.
+  const { config } = loadWorkflowConfig(rootDir);
+  if (!isPlainObject(config) || validateWorkflowConfig(config).length > 0) {return 'opencode';}
+  const adapters = config.adapters as { agents?: { runners?: PlainObject } } | undefined;
+  const customRunner = adapters?.agents?.runners?.custom;
   return typeof customRunner === 'string' && ['opencode', 'pi'].includes(customRunner) ? customRunner : 'opencode';
 }
 

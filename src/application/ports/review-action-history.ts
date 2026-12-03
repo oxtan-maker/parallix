@@ -16,13 +16,15 @@ export interface ReviewActionStarted {
   readonly correlation: string;
   readonly actionSequence: number;
   readonly configuredLimit: number;
+  /** A direct operator approval is recorded even after automated review stops. */
+  readonly operatorApproval?: true;
   readonly failureReason: FailureReason | null;
   readonly idempotencyKey: string;
   readonly recordedAt: string;
 }
 
 export type ReviewActionStartedInput = Pick<ReviewActionStarted,
-  'repositoryId' | 'missionId' | 'changeIdentity' | 'action' | 'correlation' | 'configuredLimit'>;
+  'repositoryId' | 'missionId' | 'changeIdentity' | 'action' | 'correlation' | 'configuredLimit' | 'operatorApproval'>;
 
 /** Application-facing lifetime action counter; storage and idempotency stay behind this port. */
 export interface ReviewActionHistoryPort {

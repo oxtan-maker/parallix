@@ -142,12 +142,26 @@ test(`early preparation preserves the decided round and submits the repaired nex
 
   const recorder = makeRecorder();
   let head = scenario.resolution;
+  const rebased = 'a'.repeat(40);
+  let provedRebase = false;
   const ports = makePorts(recorder, { missionServices: async () => services,
-    git: { git: () => ({ status: 0, stdout: head, stderr: '' }) },
-    rebase: { rebaseBeforeReviewRound: async () => { head = 'a'.repeat(40); return { ok: true }; } },
+    git: {
+      git: () => ({ status: 0, stdout: head, stderr: '' }),
+      changeIdentity: () => ({
+        branchHead: () => head,
+        changeIdentity: revision => revision,
+        sameReviewedChange: (from, to, target, source) => {
+          const equivalent = from === scenario.resolution && to === rebased && target === 'main' && source === BRANCH;
+          provedRebase ||= equivalent;
+          return equivalent;
+        },
+      }),
+    },
+    rebase: { rebaseBeforeReviewRound: async () => { head = rebased; return { ok: true }; } },
   });
   const outcome = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
   assert.equal(outcome.ok, true, outcome.error ?? '');
+  if (scenario.lane === 'review') { assert.equal(provedRebase, true, 'the submitted successor requires evidence of an equivalent rebase'); }
   const review = services.store.mission().review!;
   assert.deepEqual(review.rounds[0], resolved.rounds[0]);
   assert.equal(currentReviewRound(review).number, 2);

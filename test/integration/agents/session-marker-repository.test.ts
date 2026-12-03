@@ -24,6 +24,7 @@ import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { startAgent } from '../../../src/adapters/agents/agents.js';
+import { fingerprintSessionRoute } from '../../../src/adapters/agents/agent-launch-authority.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
 
 // ---------------------------------------------------------------------------
@@ -96,7 +97,7 @@ function makeEntry(
 // ---------------------------------------------------------------------------
 
 describe('resume — same family matches, different family rejects', () => {
-  it('shouldResume returns true when mission, role, and agent all match', async () => {
+  it('findResumable returns the marker when mission, role, and agent all match', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
@@ -108,15 +109,15 @@ describe('resume — same family matches, different family rejects', () => {
         sessionId: 'sess-abc',
       });
 
-      const resume = await adapter.shouldResume(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('claude'));
-      assert.equal(resume, true, 'shouldResume should return true for matching family');
+      const resume = await adapter.findResumable(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('claude'));
+      assert.equal(resume?.sessionId, 'sess-abc');
     } finally {
       await db.close();
       cleanupTempDir(dir);
     }
   });
 
-  it('shouldResume returns false when agent family differs', async () => {
+  it('findResumable returns null when agent family differs', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
@@ -128,27 +129,27 @@ describe('resume — same family matches, different family rejects', () => {
         sessionId: 'sess-abc',
       });
 
-      const resume = await adapter.shouldResume(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('pi'));
-      assert.equal(resume, false, 'shouldResume should return false for different family');
+      const resume = await adapter.findResumable(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('pi'));
+      assert.equal(resume, null, 'different family');
     } finally {
       await db.close();
       cleanupTempDir(dir);
     }
   });
 
-  it('shouldResume returns false when no marker exists', async () => {
+  it('findResumable returns null when no marker exists', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
-      const resume = await adapter.shouldResume(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('claude'));
-      assert.equal(resume, false, 'shouldResume should return false when no marker exists');
+      const resume = await adapter.findResumable(fixtureMissionId('task-0001'), 'execute', fixtureAgentFamily('claude'));
+      assert.equal(resume, null, 'no marker exists');
     } finally {
       await db.close();
       cleanupTempDir(dir);
     }
   });
 
-  it('shouldResume returns false when role differs', async () => {
+  it('findResumable returns null when role differs', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
@@ -160,8 +161,8 @@ describe('resume — same family matches, different family rejects', () => {
         sessionId: null,
       });
 
-      const resume = await adapter.shouldResume(fixtureMissionId('task-0001'), 'review', fixtureAgentFamily('claude'));
-      assert.equal(resume, false, 'shouldResume should return false for different role');
+      const resume = await adapter.findResumable(fixtureMissionId('task-0001'), 'review', fixtureAgentFamily('claude'));
+      assert.equal(resume, null, 'different role');
     } finally {
       await db.close();
       cleanupTempDir(dir);
@@ -476,24 +477,64 @@ describe('session identity round-trips without data loss', () => {
     try {
       const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
 
-      await adapter.save({
+      const marker = {
         missionId: fixtureMissionId('task-2322.09'),
-        role: 'execute',
-        agent: fixtureAgentFamily('claude'),
+        role: 'execute' as const,
+        agent: fixtureAgentFamily('custom'),
         lastLaunched: '2026-07-29T14:30:00Z',
         sessionId: 'sess-roundtrip-abc-123',
-      });
+      };
+      const routeKey = fingerprintSessionRoute('opencode', 'provider-a/model-a', 'provider-a');
+      const { missionId, role, agent } = marker;
+      await adapter.save({ ...marker, routeKey });
+      assert.deepEqual(await adapter.find(missionId, role), { ...marker, routeKey });
+      assert.deepEqual(await adapter.findResumable(missionId, role, agent, routeKey), { ...marker, routeKey });
+      assert.equal(await adapter.findResumable(missionId, role, agent,
+        fingerprintSessionRoute('opencode', 'provider-a/model-a', 'provider-b')), null);
+      assert.equal(await adapter.findResumable(missionId, role, agent), null, 'removing the explicit route starts fresh');
 
-      const found = await adapter.find(fixtureMissionId('task-2322.09'), 'execute');
-      assert.ok(found !== null, 'marker should exist');
-      assert.equal(found!.missionId, 'task-2322.09', 'missionId should match');
-      assert.equal(found!.role, 'execute', 'role should match');
-      assert.equal(found!.agent, 'claude', 'agent should match');
-      assert.equal(found!.lastLaunched, '2026-07-29T14:30:00Z', 'lastLaunched should match');
-      assert.equal(found!.sessionId, 'sess-roundtrip-abc-123', 'sessionId should match');
+      await adapter.save({ ...marker, routeKey, sessionId: null });
+      assert.equal(await adapter.findResumable(missionId, role, agent, routeKey), null);
+
+      await adapter.save(marker);
+      assert.deepEqual(await adapter.find(missionId, role), marker, 'replacing the marker clears its old route');
+      assert.equal(await adapter.findResumable(missionId, role, agent, routeKey), null, 'legacy identity cannot authorize an explicit route');
     } finally {
       await db.close();
       cleanupTempDir(dir);
+    }
+  });
+
+  it('consolidates applied route columns and retains the matching session (px-0097.02)', async () => {
+    const db = new SqliteDatabaseAdapter();
+    try {
+      await db.open({ path: ':memory:' });
+      const migrations = loadDefaultMigrations();
+      const runner = new SqliteMigrationRunner(db);
+      const oldSchema = migrations.filter(migration => migration.id !== '0050-session-marker-route-key');
+      await runner.applyPending(oldSchema);
+      const marker = makeEntry('task-0001', 'execute', 'custom', '2026-07-29T00:00:00Z', 'prior-session');
+      const { missionId, role, agent, lastLaunched, sessionId } = marker;
+      const routeRunner = 'pi';
+      const model = 'provider-a/model,"é"';
+      const provider = 'provider-a';
+      await db.execute(
+        `INSERT INTO session_markers
+           (repository_id, mission_id, role, agent, last_launched, session_id, updated_at, route_runner, route_model, route_provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [TEST_REPOSITORY_ID, missionId, role, agent, lastLaunched, sessionId, lastLaunched, routeRunner, model, provider],
+      );
+
+      await runner.applyPending(migrations);
+
+      const columns = await db.query<{ name: string }>("SELECT name FROM pragma_table_info('session_markers') WHERE name LIKE 'route_%'");
+      assert.deepEqual(columns.map(column => column.name), ['route_key']);
+      const adapter = new SqliteSessionMarkerAdapter(db, TEST_REPOSITORY_ID);
+      const routeKey = fingerprintSessionRoute(routeRunner, model, provider);
+      assert.deepEqual(await adapter.findResumable(missionId, role, agent, routeKey), { ...marker, routeKey });
+      assert.equal(await adapter.findResumable(missionId, role, agent), null);
+    } finally {
+      await db.close();
     }
   });
 
@@ -708,6 +749,10 @@ describe('migration 0005 — repository-scoped session markers', () => {
         'execute',
       );
       assert.equal(preserved?.sessionId, 'legacy-session');
+      assert.equal(preserved?.routeKey, undefined);
+      const adapter = new SqliteSessionMarkerAdapter(db, repositoryId('legacy-unscoped'));
+      assert.equal(await adapter.findResumable(missionId('task-2322.09'), 'execute', agentFamily('claude'),
+        fingerprintSessionRoute('claude', 'new-model', null)), null);
       // The highest-id applied migration, which advances as the schema grows.
       assert.equal(
         await runner.getCurrentVersion(),

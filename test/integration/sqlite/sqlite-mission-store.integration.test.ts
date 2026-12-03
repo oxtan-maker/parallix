@@ -456,15 +456,15 @@ describe('SQLite Mission aggregate integration', () => {
       for (const mission of listed) {
         const loaded = await store.load(mission.id);
         assert.equal(loaded.kind, 'found');
-        assert.deepEqual(mission, loaded.mission);
+        assert.deepEqual([mission, store.versionOf(mission), store.versionOf(loaded.mission)], [loaded.mission, loaded.version, loaded.version]);
       }
 
       const version = await store.save({ ...second, title: 'Renamed after the first list' }, missionVersion(1));
-      assert.ok(version > 1);
       const refreshed = await store.loadByRepository(testRepositoryId);
-      assert.equal(refreshed.find((mission) => mission.id === second.id)?.title, 'Renamed after the first list');
+      const current = refreshed.find((mission) => mission.id === second.id)!;
+      assert.deepEqual([current.title, store.versionOf(current), store.versionOf(listed.find(mission => mission.id === second.id)!)],
+        ['Renamed after the first list', missionVersion(2), missionVersion(1)]);
 
-      // A write from another connection (another px process) is seen as well.
       const otherDatabase = await openDatabase(databasePath);
       try {
         await new SqliteMissionStore(otherDatabase).save({ ...second, title: 'Renamed elsewhere' }, version);

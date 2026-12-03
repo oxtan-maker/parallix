@@ -31,6 +31,7 @@ import { createIntegrateCommand } from '../interfaces/cli/integrate.js';
 import { createCancelCommand } from '../interfaces/cli/cancel.js';
 
 import { missionId, type Mission } from '../domain/mission.js';
+import { currentReviewIntervention } from '../domain/review.js';
 import { createReviewCommand } from '../interfaces/cli/review.js';
 
 import { postComment } from '../adapters/review/review-adapter.js';
@@ -44,8 +45,8 @@ import { createRebaseCommand } from '../interfaces/cli/rebase.js';
 import { createReviewWorkflowAdapter } from '../adapters/review/review-commands.js';
 
 import { type Command } from '../interfaces/cli/runtime.js';
-import { createProductionApplicationServices } from './application-services.js';
-import { statusMissionTitle } from './status-board.js';
+import { createProductionApplicationServices, type MissionApplicationServices } from './application-services.js';
+import { createStatusCardReader, statusMissionTitle } from './status-board.js';
 import { createReviewLivenessReader } from './review-liveness.js';
 import { bindReviewPersistence, createPersistentReviewLoopPorts } from './review-persistence.js';
 import { SqliteSessionMarkerAdapter } from '../adapters/sqlite/session-marker-adapter.js';
@@ -78,16 +79,9 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       const adapter = createReviewWorkflowAdapter({
         ...options,
         operatorInvocation,
-        prepareHumanApproval: operatorInvocation && !inheritedMissionWrite() ? async slug => {
-          await authorizeMissionWrite(slug);
-          const history = mission.operationalHistory;
-          if (!history) { throw new Error(`Human approval for ${slug} requires available verification history.`); }
-          const record = await prepareHumanReviewPass(mission.store, slug, pass => history.recordHumanReviewPass(pass));
-          return async (revision, comment) => {
-            await record(revision, comment);
-            await runReview([slug], { operatorInvocation: false }, services);
-          };
-        } : undefined,
+        prepareHumanApproval: operatorInvocation && !inheritedMissionWrite()
+          ? slug => prepareOperatorApproval(mission, slug, () => runReview([slug], { operatorInvocation: false }, services))
+          : undefined,
         configuration,
         rootDir,
         operatorResume: bindReviewOperatorResume(services.mission.store, context.operatorReview ?? false, options ?? {}, reviewLiveness, ownedOperation?.reviewOperatorResume),
@@ -96,7 +90,8 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
         missionServicesFn,
         requireReviewAggregate: true,
         readReviewStateFn: persistence.readReviewState,
-        readReviewLiveness: reviewLiveness,
+        readReviewRecovery: async slug => (await (await createStatusCardReader(services, rootDir, configuration))
+          ?.buildMissionCard(missionId(slug)))?.reviewRecovery ?? null,
         writeReviewStateFn: persistence.writeReviewState,
         resetReviewStateFn: persistence.resetReviewState,
         createEventFn: persistence.createEvent,
@@ -157,12 +152,29 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
     cancel: (args) => withGraph(services => {
       const controller = services.presentationCapabilities?.commandController;
       if (!controller) { throw new Error('cancel requires BoardCommandController from presentation capabilities'); }
-      return createCancelCommand(controller)(args);
+      return createCancelCommand(controller)(args, context.operatorInvocation ? 'operator' : 'automation');
     }),
     rebase: createRebaseCommand((args, options) => withMissionFactories(missionServicesFn => rebase(args, {
       ...options, rootDir, configuration, missionServicesFn,
     }))),
     review: runReview
+  };
+}
+
+async function prepareOperatorApproval(mission: MissionApplicationServices, slug: string, continueReview: () => Promise<unknown>) {
+  await authorizeMissionWrite(slug);
+  const history = mission.operationalHistory;
+  if (!history) { throw new Error(`Human approval for ${slug} requires available verification history.`); }
+  const record = await prepareHumanReviewPass(mission.store, slug, pass => history.recordHumanReviewPass(pass));
+  return async (revision: string, comment: string) => {
+    await record(revision, comment);
+    const loaded = await mission.store.load(missionId(slug));
+    const intervention = loaded.kind === 'found' ? currentReviewIntervention(loaded.mission.review) : null;
+    if (intervention) {
+      fmt.log.info(`Human approval recorded for ${slug}. Review is stopped: ${intervention.reason}. Run px review ${slug} if verification still needs work.`);
+      return;
+    }
+    await continueReview();
   };
 }
 

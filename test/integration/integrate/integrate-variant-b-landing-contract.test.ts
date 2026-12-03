@@ -2,6 +2,7 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { changeRevision } from '../../../src/domain/review.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../../src/application/ports/verification-policy.js';
 import { reviewActionStarted } from '../../../src/application/review-action-history.js';
 import type { ReviewActionStartedInput } from '../../../src/application/ports/review-action-history.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
@@ -101,7 +102,7 @@ describe("Variant B landing", () => {
   }
 
   function setupMocks(options: { missionStatus?: Mission['status']; providerDisabled?: boolean;
-    transitions?: string[] } = {}) {
+    transitions?: string[]; operatorApproval?: boolean } = {}) {
     statsCalls = [];
     mock.method(backlog, 'getTaskClassification', () => 'ai_sdlc');
     mock.method(missionUtils, 'getPrimaryBranch', () => 'main');
@@ -114,7 +115,7 @@ describe("Variant B landing", () => {
     // fixtures keep the mission checkout and receiving base on the fake root.
     mock.method(executionContext, 'resolveMissionExecutionContext', (slug: string) => ({
       ok: true as const,
-      context: missionExecutionContext({ missionId: slug, missionWorktree: path.join(FAKE_ROOT, '..', TEST_SLUG), baseWorktree: FAKE_ROOT, baseBranch: 'main' }),
+      context: missionExecutionContext({ missionId: slug, missionWorktree: FAKE_ROOT, baseWorktree: FAKE_ROOT, baseBranch: 'main' }),
     }));
     mock.method(missionUtils, 'resolveMainRepo', () => FAKE_ROOT);
     mock.method(missionUtils, 'missionTitle', () => 'Test Mission');
@@ -181,6 +182,7 @@ describe("Variant B landing", () => {
       },
     });
     let reviewActionCount = 0;
+    let humanPass: HumanReviewPass | undefined;
     mock.method(composition, 'createMissionApplicationServices', async () => ({
       store: {
         _repoId: 'default',
@@ -204,6 +206,12 @@ describe("Variant B landing", () => {
           return { durableEvidence: [],  status: 'completed' as const };
         },
       },
+      operationalHistory: options.operatorApproval ? {
+        recordIntegrationValidation: async () => {},
+        loadAllByTypeForMission: async () => humanPass ? [{ eventType: HUMAN_REVIEW_PASS_EVENT,
+          eventData: JSON.stringify(humanPass), createdAt: '2026-05-15T11:30:00Z' }] : [],
+        recordHumanReviewPass: async (pass: HumanReviewPass) => { humanPass = pass; },
+      } : undefined,
       reviewActions: {
         countReviewActions: async () => reviewActionCount,
         recordReviewAction: async (input: ReviewActionStartedInput) => reviewActionStarted(input, ++reviewActionCount),
@@ -317,8 +325,10 @@ describe("Variant B landing", () => {
   // moves the lane out of `review` itself. The closeout must still promote the Backlog mirror that
   // the dry run predicted, so the call site keeps the retained promotion instead of re-deriving it
   // from the lane it just moved.
-  test('integrate lands an operator-shortcut Mission and still promotes its Backlog mirror at closeout (px-0074.04 review F2)', async () => {
-    setupMocks();
+  test('provider-enabled integrate consumes rebased evidence and promotes the Backlog mirror at closeout (px-0074.04 review F2)', async () => {
+    setupMocks({ operatorApproval: true });
+    const reviewedRevision = 'deadbeef';
+    const rebasedRevision = 'deadfa11';
     const taskFile = path.join(FAKE_ROOT, 'backlog/tasks/task.md');
     fs.mkdirSync(path.dirname(taskFile), { recursive: true });
     fs.writeFileSync(taskFile, '---\nstatus: review\n---\n', 'utf8');
@@ -345,27 +355,27 @@ describe("Variant B landing", () => {
         gates: { preIntegration: [{ key: 'unit', command: 'npm test -- --unit' }] },
       },
     }), 'utf8');
-    // The gate owner's complete current passing run for the head commit the agent approved.
+    // The original run covers the local candidate after the clean rebase.
     mock.method(gateProof, 'readIntegrationGateRun', () => ({
-      gateRunId: 'gate-run-1', revision: 'deadbeef', status: 'passed' as const, current: true, carried: null,
+      gateRunId: 'gate-run-1', revision: reviewedRevision, status: 'passed' as const, current: false,
+      carried: [{ from: reviewedRevision, to: rebasedRevision }],
       gates: [{ key: 'unit', command: 'npm test -- --unit' }],
       outcomes: [{ key: 'unit', command: 'npm test -- --unit', exitCode: 0 }],
     }));
     // The shortcut records the human approval through the existing review-submission owner; the
     // provider round itself is outside this landing regression.
-    mock.method(reviewCommands, 'submitReviewRound', async (_slug: string, _outcome: string, _message: string,
-      options: { missionStore: NonNullable<Parameters<typeof reviewCommands.submitReviewRound>[3]['missionStore']>, lifecycleService: NonNullable<Parameters<typeof reviewCommands.submitReviewRound>[3]['lifecycleService']> }) => {
+    const services = await composition.createMissionApplicationServices(FAKE_ROOT);
+    mock.method(reviewCommands, 'submitReviewRound', async (_slug: string, _outcome: string, message: string,
+      options: Parameters<typeof reviewCommands.submitReviewRound>[3]) => {
       events.push('approve');
-      const loaded = await options.missionStore.load(missionId(TEST_SLUG));
-      await options.lifecycleService.transition({
-        operationId: 'shortcut-approval', missionId: missionId(TEST_SLUG), expectedVersion: missionVersion(1),
-        capabilities: new Set(['mission:transition']), actor: 'custom', occurredAt: '2026-05-15T11:30:00Z',
-        idempotencyKey: 'approve:shortcut',
-        command: { type: 'approve', review: loaded.kind === 'found' ? loaded.mission.review! : null! },
-      });
+      assert.equal(options.revision, rebasedRevision);
+      assert.deepEqual(options.expectedProviderRevisions, [reviewedRevision, rebasedRevision]);
+      assert.deepEqual(await services.operationalHistory!.loadAllByTypeForMission!(HUMAN_REVIEW_PASS_EVENT, missionId(TEST_SLUG)), []);
+      assert.ok(options.recordHumanPass);
+      await options.recordHumanPass(options.revision, message);
     });
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult('deadbeef'); }
+      if (args.includes('--format=%H%n%T')) { return finalRevisionGitResult(rebasedRevision); }
       if (args.includes('branch') && args.includes('--list')) return { signal: null,  status: 0, stdout: 'main\n', stderr: '' };
       if (args.includes('branch') && args.includes('--show-current')) return { signal: null,  status: 0, stdout: 'main', stderr: '' };
       if (args.includes('status')) return { signal: null,  status: 0, stdout: '', stderr: '' };
@@ -382,17 +392,19 @@ describe("Variant B landing", () => {
         return { signal: null,  status: 0, stdout: '', stderr: '' };
       }
       if (args.includes('merge')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-      if (args.includes('rev-parse') || args.includes('merge-base')) return { signal: null,  status: 0, stdout: 'deadbeef', stderr: '' };
+      if (args.includes('rev-parse') || args.includes('merge-base')) return { signal: null,  status: 0, stdout: rebasedRevision, stderr: '' };
       if (args.includes('show')) return { signal: null,  status: 0, stdout: '2026-05-15T12:00:00+02:00\n', stderr: '' };
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     });
 
     try {
-      await loadIntegrate()([TEST_SLUG], { configuration: resolveConfiguration(process.env), missionServicesFn: composition.createMissionApplicationServices });
+      await loadIntegrate()([TEST_SLUG], { operatorInvocation: true, configuration: resolveConfiguration(process.env), missionServicesFn: composition.createMissionApplicationServices });
     } catch { /* expected */ }
 
     assert.deepEqual(events, ['approve', 'abort', 'squash', 'promote', 'complete', 'commit'],
       'the shortcut approves once and the landed closeout still promotes the Backlog mirror');
+    const passes = await services.operationalHistory!.loadAllByTypeForMission!(HUMAN_REVIEW_PASS_EVENT, missionId(TEST_SLUG));
+    assert.deepEqual(passes.map(pass => JSON.parse(pass.eventData).revision), [rebasedRevision]);
     cleanup();
   });
 

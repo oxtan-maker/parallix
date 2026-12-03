@@ -30,11 +30,26 @@ export type AgentBlock =
   | { readonly kind: 'indefinite'; readonly reason: string | null }
   | { readonly kind: 'until'; readonly untilMs: number; readonly reason: string | null };
 
+export interface AgentBlockRoute {
+  readonly model: string;
+  readonly provider: string;
+}
+
+/** Split at the first slash so model IDs can themselves contain slashes. */
+export function splitProviderModel(model: string | null): AgentBlockRoute | undefined {
+  if (model === null) { return undefined; }
+  const separator = model.indexOf('/');
+  if (separator <= 0) { return undefined; }
+  return { provider: model.slice(0, separator), model: model.slice(separator + 1) };
+}
+
 export interface AgentAvailability {
   readonly family: AgentFamily;
   readonly launcherAvailable: boolean;
   readonly block: AgentBlock;
-  /** The effective block came from persisted runtime state. */
+  /** The effective block applies only to this route when present. */
+  readonly blockRoute?: AgentBlockRoute;
+  /** The effective block is a persisted family-wide runtime block. */
   readonly runtimeBlocked?: true;
   /**
    * Why the launcher is unavailable (`launcher missing`, `launcher

@@ -14,8 +14,10 @@ import { fixtureMission, inMemoryTransitionStore } from '../../../fixtures/missi
 import { MissionStaleVersion, missionVersion } from '../../../../src/application/domain-ports.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { recordApproval, recordRequestedChanges } from '../../../../src/adapters/review/review-round.js';
-import { reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
-import { ConfiguredReviewerEligibility, changeRevision, currentReviewRound, reviewFindingId, reviewStatus, resumeReview, startReview, type Review } from '../../../../src/domain/review.js';
+import { reviewLoopBindings } from '../../../../src/composition/review-persistence.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import { persistReviewerRunAttribution, reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
+import { ConfiguredReviewerEligibility, bindPreparedReviewRevision, changeRevision, currentReviewRound, reviewFindingId, reviewStatus, resumeReview, startReview, type Review } from '../../../../src/domain/review.js';
 import { planReviewerPolicy, replaceUnavailableReviewer } from '../../../../src/domain/reviewer-policy.js';
 import { runReviewerPhase } from '../../../../src/application/review-loop/reviewer-phase.js';
 import { establishReviewerPolicy } from '../../../../src/application/review-loop/reviewer-policy.js';
@@ -816,6 +818,90 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     assert.deepEqual(round.reviewerResults?.map(result => [result.publicationId, result.revision]), [
       ['legacy-old-approval', 'head-old'], ['claude-native-1', 'head-1'], ['vibe-native-1', 'head-1'],
     ]);
+  });
+
+  async function sameRoundRebase(verdictOnRetry?: string) {
+    const { slug, store, fake, reviewers, run } = serializedRun({
+      eligible: ['codex', 'claude', 'custom'], outputLimited: ['custom'], verdictOnRetry,
+    });
+    const loaded = await store.load();
+    const original = loaded.mission.review!;
+    const opening = currentReviewRound(original);
+    const previous = {
+      publicationId: 'old-custom', reviewerId: 'custom', agentFamily: agentFamily('custom'),
+      revision: changeRevision('head-old'), decision: 'approved' as const,
+      findings: [{ id: reviewFindingId('F1'), summary: 'Earlier finding', location: null }],
+      outcome: 'completed' as const, status: 0,
+      publishedAt: '2026-11-09T10:01:00.000Z',
+    };
+    const reviewEvents = (['reviewer_findings', 'reviewer_outcome'] as const).map((eventType, index) => ({
+      position: index + 1, eventType, roundNumber: opening.number, phase: 'reviewing', actor: 'custom',
+      verdict: index === 1 ? 'approve' : null, content: index === 1 ? 'Old approval' : '## F1: Earlier finding',
+      disposition: null, itemDispositions: null, blockedReason: null, createdAt: previous.publishedAt, followUpReference: null,
+    }));
+    const review = recordReviewerResult({ ...original, reviewEvents, rounds: [{ ...opening,
+      subject: { ...opening.subject, revision: previous.revision } }] }, previous);
+    await store.save({ ...loaded.mission, review }, loaded.version);
+
+    let head = 'head-old';
+    fake.ports.preReview.head = () => head;
+    fake.ports.preReview.rebase = async () => {
+      head = 'head-1';
+      const rebasing = await store.load();
+      await store.save({ ...rebasing.mission,
+        review: bindPreparedReviewRevision(rebasing.mission.review!, changeRevision(head)),
+      }, rebasing.version);
+      return { ok: true };
+    };
+    await fake.ports.preReview.rebase();
+    const state = await fake.ports.state.read();
+    assert.ok(state);
+    await fake.ports.state.recordReviewerPolicy(state, planReviewerPolicy({
+      revision: changeRevision(head), implementer, primary: agentFamily('claude'),
+      probe: probe(['codex', 'claude', 'custom'], new Set()),
+    }));
+    await recordApproval(slug, { comment: null, decidedAt: '2026-11-09T10:02:00.000Z', revision: head,
+      result: reviewerResultAttribution('claude', { status: 0, sessionId: 'current-claude' }),
+    }, { missionStore: store, lifecycleService: new MissionLifecycleService(store) });
+    const launch = fake.ports.agents.launch;
+    fake.ports.agents.launch = async options => {
+      const result = await launch(options);
+      if (options.agent !== 'custom') { return result; }
+      const runId = `review-custom-a${reviewers.length}`;
+      await persistReviewerRunAttribution(slug, 'custom', opening.number, runId, store);
+      return { agent: 'custom', result: { status: 0, runId } };
+    };
+    const reader = reviewLoopBindings(store);
+    fake.ports.artifacts.consumeReviewer = (reviewer) => reader.consumeReviewerArtifacts(slug, reviewer, {
+      executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/tmp/worktree' }),
+    });
+
+    await run(true);
+    return { fake, slug, reviewers, settled: store.mission().review!, opening, previous, reviewEvents };
+  }
+
+  test('a silent reviewer retries after a same-round rebase without inheriting the old verdict (TASK-2881)', async () => {
+    const { reviewers, settled, opening, previous, reviewEvents } = await sameRoundRebase('head-1');
+    const round = currentReviewRound(settled);
+    assert.deepEqual(reviewers, ['custom', 'custom']);
+    assert.equal(round.number, opening.number);
+    assert.equal(round.decision?.revision, 'head-1');
+    assert.equal(reviewStatus(settled), 'approved');
+    assert.equal(round.reviewerPolicy?.requiredApprovals, 2);
+    assert.deepEqual(round.reviewerResults?.find(result => result.publicationId === 'old-custom'), previous);
+    assert.deepEqual(settled.reviewEvents, reviewEvents);
+    assert.ok(round.reviewerResults?.some(result => result.publicationId === 'custom-native-2' && result.revision === 'head-1'));
+  });
+
+  test('a reviewer still silent after the same-round rebase exhausts the existing retry budget (TASK-2881)', async () => {
+    const { fake, slug, reviewers, settled, previous } = await sameRoundRebase();
+    const round = currentReviewRound(settled);
+    assert.deepEqual(reviewers, ['custom', 'custom', 'custom']);
+    assert.equal(round.decision, null);
+    assert.deepEqual(round.reviewerResults?.find(result => result.publicationId === 'old-custom'), previous);
+    assert.deepEqual(fake.stops, ['REVIEWER_ARTIFACT_RETRY_EXHAUSTED']);
+    assert.match(fake.errors.join('\n'), /reviewer custom exited without a recorded verdict/);
+    assert.ok(fake.errors.some(error => error.includes(`Retry with px review ${slug}.`)));
   });
 
   test('legacy in-flight results are adopted idempotently and one old publication is never counted twice (PX-0046.05)', async () => {

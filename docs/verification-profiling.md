@@ -76,13 +76,28 @@ Invalid values use the automatic default. Set
 Routine repository integration runs locally with the existing npm commands and
 requires no SSH setup.
 
+Set `PARALLIX_KUB2_EARLY_CI=1` in the operator-local environment to split
+covered early CI on a clean, built Linux checkout. Both the Parallix
+pre-integration gate and `PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci`
+use this opt-in. The `kub2` SSH alias needs batch authentication and a known
+host key, matching architecture, and a working user systemd memory boundary.
+The runner uses `tar` and `zstd` on both hosts to stage the checkout,
+installed dependencies, build and test runtime in a temporary directory on
+kub2.
+
+The workstation runs the complement of the kub2 assignment. A busy or
+unavailable kub2 leaves the full run local before dispatch. Once dispatched,
+any failed or missing shard result fails the gate. The runner publishes
+integration coverage after both shards report matching inputs, complete
+suite manifests and fresh coverage. Hosted CI and the other tiers run locally.
+
 At `b62c34194`, splitting covered early CI across five local and four remote
 workers saved 11–15 seconds in three paired runs. All three splits produced the
 same source-line coverage and matched two of the three full-local controls. The
 remaining control hit 31 extra lines while reading the live process table in a
 suite that also ran locally in the split. Qualification requires identical
 per-process source-line hit sets within each pair. The variable control left
-parity unresolved, so this route stays local.
+parity unresolved for routine rollout.
 
 Earlier experiments in `px-0086.02` and `px-0086.03` used revisions `51269c232`
 and `509ea6b26`. The three-worker and smaller remote-cohort covered splits lack

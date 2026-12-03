@@ -50,7 +50,7 @@ test('repository verification narrows only the FLOW retained-run producer (PX-00
   const reader = verificationStatisticsReader(async (missions, flowRunMissions) => {
     statisticsScope = missions;
     flowRunScope = flowRunMissions;
-    return { repositoryId: 'repo', history: [], operations: [], lifecycle: [], runs: [], flowRuns: [] };
+    return { repositoryId: 'repo', history: [], operations: [], lifecycle: [], runs: [] };
   });
   const flowMissions = new Set(['current-delivery']);
 

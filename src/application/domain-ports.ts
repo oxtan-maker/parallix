@@ -2,7 +2,7 @@ import type { AgentFamily } from '../domain/agents.js';
 import type { AgentSelectionSnapshot } from '../domain/agents.js';
 import type { LaneTransitionEvent } from '../domain/board-event.js';
 import type { Mission, MissionId } from '../domain/mission.js';
-import type { SessionMarker, SessionRole } from '../domain/session.js';
+import type { SessionMarker, SessionRole, SessionRouteKey } from '../domain/session.js';
 
 export type MissionVersion = number & { readonly __brand: 'MissionVersion' };
 
@@ -42,6 +42,8 @@ export interface MissionStore {
   reviewCheckpointState?(_id: MissionId, _round: number): Promise<import('../domain/checkpoint.js').ReviewCheckpointState | null | undefined>;
   /** Read the mission aggregates owned by one repository. */
   loadByRepository?(_repositoryId: import('../domain/repository.js').RepositoryId): Promise<readonly Mission[]>;
+  /** Version of the exact aggregate returned by a store read. */
+  versionOf?(_mission: Mission): MissionVersion | undefined;
   /**
    * Insert when expectedVersion is null, otherwise compare-and-swap the exact
    * aggregate revision returned by load().
@@ -176,8 +178,8 @@ export interface SessionMarkerPort {
   delete(_missionId: MissionId, _role: SessionRole): Promise<void>;
 
   /**
-   * Determine whether the given agent family should resume using the stored marker.
-   * Returns `true` only when mission, role, and agent family all match the recorded marker.
+   * Return the marker that authorizes resume. Explicit routes require both matching
+   * route identity and a session ID on that same marker.
    */
-  shouldResume(_missionId: MissionId, _role: SessionRole, _agent: AgentFamily): Promise<boolean>;
+  findResumable(_missionId: MissionId, _role: SessionRole, _agent: AgentFamily, _routeKey?: SessionRouteKey): Promise<SessionMarker | null>;
 }

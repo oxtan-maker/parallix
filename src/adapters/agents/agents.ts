@@ -9,9 +9,9 @@ import { detectLimitHit } from "../../application/services/agent-limit.js";
 import { resolveAgentModel } from "../config/product-config.js";
 import { selectAgent, assertAgentSupported } from "./launcher-selection.js";
 import { defaultBlockContext } from "./agent-block-selection.js";
-import type { StartAgentOptions, AgentFailureDetails, StartAgentLoopState, StartAgentLoopDeps } from './agent-launch-context.js';
+import type { AgentBlockWriter, StartAgentOptions, AgentFailureDetails, StartAgentLoopState, StartAgentLoopDeps } from './agent-launch-context.js';
 import { PinnedAgentUnavailableError } from './agent-launch-context.js';
-import { updateAgentBlockChecked, defaultIsAgentBlockedNow, recordSessionMarker } from './agent-launch-authority.js';
+import { updateAgentBlockChecked, defaultIsAgentBlockedNow, recordSessionMarker, defaultLaunchHistory } from './agent-launch-authority.js';
 import { selectAndGateAgent, prepareLaunch } from './agent-launch-preparation.js';
 import { launchPrepared } from './agent-launch-process.js';
 import { classifyLaunchOutcome } from './agent-launch-outcome.js';
@@ -32,10 +32,10 @@ function resolveLoopOptions(opts: StartAgentOptions) {
     agent: agentOverride,
     exclude = [],
     detectLimitHitFn = detectLimitHit,
-    updateAgentBlockFn = (agent: string, until: string, options: { reason?: string } = {}) => updateAgentBlockChecked(agent, until, { ...options, configuration: opts.configuration }),
+    updateAgentBlockFn = ((agent, until, options) => updateAgentBlockChecked(agent, until, { ...options, configuration: opts.configuration })) satisfies AgentBlockWriter,
     selectAgentFn = selectAgent,
     resolveAgentModelFn = resolveAgentModel,
-    isAgentBlockedFn = (agent: string) => defaultIsAgentBlockedNow(agent, opts.configuration),
+    isAgentBlockedFn = (agent, route) => defaultIsAgentBlockedNow(agent, opts.configuration, route),
     sessionMarkerPort,
     log = fmt.log.plain,
     pinnedAgent = false,
@@ -59,6 +59,12 @@ function launchRuntimeInputs(opts: StartAgentOptions): Pick<StartAgentLoopDeps, 
   };
 }
 
+function resolveLaunchHistory(opts: StartAgentOptions): StartAgentLoopDeps['launchHistory'] {
+  const { launchHistory, launchAgentFn, configuration } = opts;
+  if (launchHistory) { return () => Promise.resolve(launchHistory); }
+  return launchAgentFn ? undefined : () => defaultLaunchHistory(configuration ?? DEFAULT_CONFIGURATION);
+}
+
 async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }) {
   const { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, isAgentBlockedFn, sessionMarkerPort, log, pinnedAgent, runtimeBlockContextFn } = resolveLoopOptions(opts);
   // `exclude` seeds the tried-set so callers can reserve agents (e.g. exclude
@@ -70,6 +76,7 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
   const state: StartAgentLoopState = {
     tried: new Set(excludeIterable),
     launched: new Set(),
+    blocked: new Set(),
     agentErrors,
     chosen: agentOverride,
     iteration: 0,
@@ -102,6 +109,7 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     onLaunch: opts.onLaunch,
     authoritativeCompletion: opts.authoritativeCompletion,
     launchAdmission: opts.launchAdmission,
+    launchHistory: resolveLaunchHistory(opts),
     onLimitHit: opts.onLimitHit,
     sessionMarkerPort,
     refuseFallbackWhenPinned,
@@ -116,7 +124,7 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     const chosen = state.chosen || '';
     const { invocation, result } = await launchPrepared(prepared, deps, chosen, state.iteration);
     state.lastLaunchSignal = result.signal;
-    const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result);
+    const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result, prepared.blockRoute);
     if (verdict.kind === 'continue') { continue; }
     await recordSessionMarker(deps, prepared, chosen, verdict.result);
     return { agent: chosen, invocation: verdict.invocation, result: verdict.result };

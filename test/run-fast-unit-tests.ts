@@ -5,7 +5,7 @@ import { buildTestRunPlan, withCoverageReporters } from './lib/test-run-plan.js'
 import { unitProcessPartition } from './lib/unit-process-partition.js';
 import { unitGroupFailure } from './lib/unit-group-failure.js';
 import { mergeLcov } from '../src/adapters/verification/coverage-gate.js';
-import { removeNonExecutableCoverage, removeTypeOnlyCoverage } from '../src/adapters/verification/type-only-coverage.js';
+import { normalizeTypeScriptCoverage } from '../src/adapters/verification/type-only-coverage.js';
 
 const root = path.resolve(process.env.PARALLIX_EXECUTION_ROOT || process.cwd());
 const coverage = process.env.PARALLIX_TEST_COVERAGE === '1' || process.env.PARALLIX_TEST_COVERAGE === 'true';
@@ -86,7 +86,7 @@ try {
   });
   if (coverage) {
     const fragments = [sharedResult.fragment, isolatedResult.fragment].map(file => fs.readFileSync(file, 'utf8'));
-    const merged = removeNonExecutableCoverage(removeTypeOnlyCoverage(mergeLcov(fragments), root), root);
+    const merged = normalizeTypeScriptCoverage(mergeLcov(fragments), root);
     fs.writeFileSync(report, merged);
   }
   console.error(`[fast-unit] ${unit.length} files, ${sharedResult.tests + isolatedResult.tests} tests; shared=${safe.length}, isolated=${isolated.length}`);

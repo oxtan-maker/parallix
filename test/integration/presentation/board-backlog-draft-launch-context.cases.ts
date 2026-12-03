@@ -104,6 +104,7 @@ async function dispatchBoardDraft(launchedFrom: string, slug: string) {
     // No intake first: this is a plain backlog card straight off the board.
     assert.equal((await store.load(missionId(slug))).kind, 'missing', 'the card is pre-draft');
     const result = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: `task-2454-${slug}`,
       kind: 'draft:create',
       missionId: missionId(slug),
@@ -207,6 +208,7 @@ test('board Draft on a pre-draft backlog card completes and runs the whole draft
       undefined, undefined, { configuration: resolveConfiguration({}), draftWorkflow },
     );
     const result = await capabilities.commandController.dispatch({
+      actor: 'board',
       operationId: 'task-2454-outcome',
       kind: 'draft:create',
       missionId: slug,

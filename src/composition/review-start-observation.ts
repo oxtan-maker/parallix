@@ -1,7 +1,7 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
-import type { PolicyActionPort, ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
+import type { ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
 import { missionId as toMissionId } from '../domain/mission.js';
 import { missionBranchName } from '../adapters/filesystem/mission-paths.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
@@ -33,7 +33,7 @@ function createVerificationActionPolicyPorts(
   slug: string,
   configuration: ParallixConfiguration,
   services: ReviewStartObservationServices,
-): Omit<ReviewStartPolicyPorts, 'diagnostic'> & Required<Pick<PolicyActionPort, 'readIntegrationGates'>> {
+): Omit<ReviewStartPolicyPorts, 'diagnostic'> {
   const readers = createVerificationPolicyReaders(rootDir, configuration, services,
     { slug, branch: missionBranchName(slug, rootDir), targetBranch });
   return {
@@ -45,7 +45,6 @@ function createVerificationActionPolicyPorts(
     identity: readers.identity,
     writer: services.history,
     readHistory: signal => readers.readHistoryFor(slug, signal),
-    readIntegrationGates: () => readers.readIntegrationGatesFor(slug),
     readOutcomeFacts: createOutcomeReader(rootDir, slug, configuration, services.store),
   };
 }

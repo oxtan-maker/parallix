@@ -1776,6 +1776,37 @@ test('classifier publication uses its own identity and rejects a different PR re
   }
 });
 
+test('integration approval posts only on a covered PR head (px-0095.10)', () => {
+  const expectedRevisions = ['reviewed', 'tested-candidate'];
+  for (const [head, expectedPosts] of [
+    ['reviewed', [{ body: 'Operator approval', event: 'APPROVED', commit_id: 'reviewed' }]],
+    ['tested-candidate', [{ body: 'Operator approval', event: 'APPROVED', commit_id: 'tested-candidate' }]],
+    ['unrelated', []],
+  ] as const) {
+    const posts: unknown[] = [];
+    const result = postReview('mission/px-0095.10', 'fake-token', 'approve', 'Operator approval', {
+      configuration: resolveConfiguration(process.env), expectedRevisions, resolvePrNumber: () => 7,
+      apiCall: forgejoApiFixture((method, apiPath, _token, body) => {
+        if (method === 'GET') {
+          assert.equal(apiPath, '/pulls/7');
+          return { ok: true, data: { head: { sha: head } } };
+        }
+        assert.equal(method, 'POST');
+        assert.equal(apiPath, '/pulls/7/reviews');
+        posts.push(body);
+        return { ok: true };
+      }),
+    });
+    assert.deepEqual(posts, expectedPosts, head);
+    if (expectedPosts.length === 0) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error, 'revision-drift');
+    } else {
+      assert.equal(result.ok, true, head);
+    }
+  }
+});
+
 test('postComment resolves PR via default token fallback while posting as codex', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-default-token-fallback-comment-'));
   const previousHome = process.env.FORGEJO_HOME;

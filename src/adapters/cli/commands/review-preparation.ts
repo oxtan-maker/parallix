@@ -1,3 +1,4 @@
+import { gateFailureReasonFromProcess } from '../../../domain/failure-classification.js';
 import { StructuredFailure, failureReasonFromCause } from '../../../domain/failure-reason.js';
 import { resolveVerificationResource, usesAdmittedVerification } from '../../config/product-config.js';
 import { assertIndependentGateInvocation } from '../../../application/ports/gate-admission.js';
@@ -28,10 +29,12 @@ import * as forgejo from '../../forgejo/forgejo.js';
 import { resolveReviewIdentity } from '../../review/review-state.js';
 import * as setupReview from '../../review/setup-review.js';
 import * as gatekeeper from '../../verification/gatekeeper.js';
-import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea, resolveVerificationAdapter, runVerificationGate } from '../../verification/verification.js';
+import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea, resolveVerificationAdapter, runVerificationGate, readCleanTreeGateProof, writeCleanTreeGateProof } from '../../verification/verification.js';
 import { createActiveVerificationIdentity as createVerificationProofIdentity, readActiveVerificationProof as readReusableVerificationProof, writeActiveVerificationProof as writeReusableVerificationProof } from '../../verification/active-verification-proof.js';
 import { isForgejoReviewEnabled } from '../../config/product-config.js';
 import { loadPhaseGates, runPhaseGates, runGateCommand, type GateCommandRunner } from '../../config/repository-gates.js';
+import type { GateCommandResult } from '../../config/gate-command-runner.js';
+import { declaredGateContext } from '../../config/phase-gate-plan.js';
 import { rebaseBeforeReviewRound } from '../../review/rebase.js';
 import { computeNELRecord } from '../../git/net-engineering-lines.js';
 import { writeJson } from '../../storage/storage.js';
@@ -43,7 +46,7 @@ import {
   collectGoalCheckEvidenceRows,
   findUnverifiableGoalCheckRow as findUnverifiableGoalCheckRowWithPort,
 } from '../../review/review-static-evidence.js';
-import type { CaptureNelOptions, ReviewPreparationWorkflowPorts, PerformReviewPreparationOptions, ReviewPreparationMissionServicesPort } from "../../../application/ports/review-preparation-workflow.js";
+import type { CaptureNelOptions, ReviewPreparationLog, ReviewPreparationWorkflowPorts, PerformReviewPreparationOptions, ReviewPreparationMissionServicesPort } from "../../../application/ports/review-preparation-workflow.js";
 import type { LiveMissionExecutionContext } from '../../../application/ports/mission-execution-context.js';
 import { recordImplementerLaunch } from '../../../application/rebase-identity.js';
 import { observeVerificationCommand } from '../../../application/recording/verification-command.js';
@@ -65,46 +68,66 @@ function createReviewPreparationFileSystemPorts(): ReviewPreparationWorkflowPort
   };
 }
 
-/**
- * Bind the concrete infrastructure modules to the review preparation workflow ports.
- *
- * Every method reaches its module through the imported namespace *at call
- * time*, so a test that swaps a dependency module (see `test/lib/module-mock.ts`)
- * is still observed by the use case.
- */
-function declaredCommandRunner(root: string, log: (message: string) => void, configuration?: ParallixConfiguration): GateCommandRunner {
-  return async (command, args, options) => {
-    const reusable = readReusableVerificationProof(command, root, { configuration });
-    if (reusable.ok) {
-      log(`  Gate reused proof ${reusable.identity}: ${command}`);
-      return { status: 0, stdout: '', stderr: '', reused: true };
-    }
-    const before = 'identity' in reusable && reusable.identity
-      ? { ok: true, identity: reusable.identity }
-      : createVerificationProofIdentity(command, root, { configuration });
-    const result = await runGateCommand(command, args, options);
-    if (result.status === 0 && !result.interrupted && before.ok) {
-      const written = writeReusableVerificationProof(command, root, { configuration, expectedIdentity: before.identity });
-      if (written.ok) { log(`  Gate executed; stored proof ${written.identity}: ${command}`); }
-    }
-    return result;
-  };
+/** Both transports capture inputs before launching and record the same declared proof. */
+async function runDeclaredCommand(command: string, cwd: string, environment: NodeJS.ProcessEnv,
+  configuration: ParallixConfiguration | undefined, log: ReviewPreparationLog,
+  launch: () => GateCommandResult | Promise<GateCommandResult>): Promise<GateCommandResult> {
+  const context = declaredGateContext(command, { cwd, environment, configuration });
+  const cleanTree = context ? { context, configuration, declared: true } : undefined;
+  const before = cleanTree ? readCleanTreeGateProof(command, cwd, cleanTree)
+    : readReusableVerificationProof(command, cwd, { configuration });
+  if (before.ok) {
+    log(`  Gate already verified: ${command}`);
+    return { status: 0, stdout: '', stderr: '', reused: true };
+  }
+
+  log(`  Gate: ${command}`);
+  const result = await launch();
+  if (result.interrupted || result.signal) { return result; }
+  const expectedIdentity = 'identity' in before ? before.identity : undefined;
+  const proof = expectedIdentity && (cleanTree
+    ? writeCleanTreeGateProof(command, cwd, { ...cleanTree, expectedIdentity, failed: result.status !== 0 })
+    : result.status === 0 && writeReusableVerificationProof(command, cwd, { configuration, expectedIdentity }));
+  if (result.status === 0) {
+    log(proof && proof.ok ? `  Gate passed: ${command}`
+      : `  Gate executed; proof unavailable (${proof ? proof.error : 'verification inputs unavailable at launch'}): ${command}`);
+  }
+  return result;
 }
 
-function createDeclaredGateExecution(configuration?: ParallixConfiguration): NonNullable<ReviewPreparationWorkflowPorts['declaredGateExecution']> {
+async function runUnadmittedDeclaredGates(commands: string[], cwd: string, log: ReviewPreparationLog, configuration?: ParallixConfiguration) {
+  const env = verificationEnvironment(configuration?.forwardedEnvironment ?? { ...process.env });
+  const batchId = randomUUID();
+  for (const command of commands) {
+    const result = await observeVerificationCommand({ root: cwd, mission: '', batchId, gate: command, command, phase: 'handoff', after: null },
+      () => runDeclaredCommand(command, cwd, env, configuration, log, () => git.runToExit('bash', ['-c', command], { cwd, env })));
+    if (result.status === 0) { continue; }
+    const stdout = result.stdout.trim();
+    const stderr = result.stderr.trim();
+    return { ok: false, gate: command, stdout, stderr, exitCode: result.status,
+      error: stderr || `Gate exited with status ${result.status}`, signal: result.signal ?? null,
+      failureReason: gateFailureReasonFromProcess(result) };
+  }
+  return { ok: true };
+}
+
+function createDeclaredGateExecution(configuration?: ParallixConfiguration): ReviewPreparationWorkflowPorts['declaredGateExecution'] {
   return {
-    run(commands, root, log) {
+    async run(commands, root, log) {
       assertIndependentGateInvocation();
-      if (!usesAdmittedVerification(root)) { return null; }
+      if (!usesAdmittedVerification(root)) { return runUnadmittedDeclaredGates(commands, root, log, configuration); }
+
       const resource = resolveVerificationResource(root);
-      return runPhaseGates('handoff', { configuration, slug: '', checkoutPath: root, log,
-        maxParallel: 1, commandRunner: declaredCommandRunner(root, log, configuration), gates: commands.map((command, order) => ({ key: `declared-${order}`, command, order, resource })),
-      }).then(result => {
-        const outcome = result.failedGate ?? result.outcomes?.find(gate => gate.interrupted);
-        return { ok: result.ok, error: result.error ?? undefined, gate: outcome?.command ?? commands[0],
-          stdout: outcome?.stdout, stderr: outcome?.stderr, exitCode: outcome?.exitCode ?? null,
-          signal: outcome?.signal, failureReason: outcome?.failureReason };
+      const runner: GateCommandRunner = (command, args, options) =>
+        runDeclaredCommand(command, options.cwd, options.env, configuration, log, () => runGateCommand(command, args, options));
+      const result = await runPhaseGates('handoff', { configuration, slug: '', checkoutPath: root, log,
+        maxParallel: 1, commandRunner: runner,
+        gates: commands.map((command, order) => ({ key: `declared-${order}`, command, order, resource })),
       });
+      const outcome = result.failedGate ?? result.outcomes?.find(gate => gate.interrupted);
+      return { ok: result.ok, error: result.error ?? undefined, gate: outcome?.command ?? commands[0],
+        stdout: outcome?.stdout, stderr: outcome?.stderr, exitCode: outcome?.exitCode ?? null,
+        signal: outcome?.signal, failureReason: outcome?.failureReason };
     },
   };
 }
@@ -206,11 +229,6 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
     agentSelection: {
       eligibleAgentsForStep: (step, options) => eligibleAgentsForStep(step, { ...options, configuration }),
       selectAgent: (step, options) => selectAgent(step, { ...options, configuration }),
-    },
-    process: {
-      run: (command, args, options) => git.runToExit(command, args, { ...options,
-        env: verificationEnvironment(configuration?.forwardedEnvironment ?? { ...process.env }),
-      }),
     },
   };
 }

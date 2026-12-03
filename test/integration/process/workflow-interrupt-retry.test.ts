@@ -34,7 +34,7 @@ test('direct active Ctrl+C settles held children and ownership before immediate 
   assert.equal(await fixture.service.current(fixture.slugs[0]), null);
   assert.match(output, /owned work stopped/);
   assert.equal(await new WorkflowProcessAdapter(bundle.cli, fixture.root, fixture.configuration).alive(original.owner!), false);
-  const retry = await fixture.service.admit({ operationId: 'retry', missionId: fixture.slugs[0],
+  const retry = await fixture.service.admit({ actor: 'board', operationId: 'retry', missionId: fixture.slugs[0],
     kind: 'active:execute', missionStatusAtRequest: 'active', capabilities: new Set(['active:execute']) });
   assert.equal(retry.status, 'accepted');
   assert.notEqual(retry.operation.id, original.id);

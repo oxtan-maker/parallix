@@ -15,15 +15,17 @@ reports the specific issues, prints the built-in defaults it fell back to, and
 exits non-zero. The fallback is whole-file: a configuration with one rejected
 field contributes none of its overrides to the effective configuration, so fix
 the reported issue rather than relying on the rest of the file still applying.
-`verificationPolicy` and `reviewActionLimit` are exceptions: an invalid value
-for either falls back only that feature and reports once per checkout in the
-process; other overrides apply.
+An invalid `reviewActionLimit` uses its default and reports once per checkout
+in the process. Other overrides still apply. An invalid `verificationPolicy`
+fails configuration loading as described under [Verification policy](#verification-policy).
 
 ## Review action limit
 
 `reviewActionLimit` defaults to `40` per mission. Agent review, integration
 tests, human-review requests and repairs share one saved count. At the limit,
 Parallix records the attempted action and pauses for human attention.
+An operator can still approve and land with `px integrate` once agent review
+and passing integration tests cover the candidate.
 
 An operator who resumes review gets room for at least five actions in the
 first new round, even after recovering the stopped round. Automatic restarts
@@ -38,11 +40,16 @@ effect.
 
 ## Verification policy
 
-`verificationPolicy.artifact` selects the policy file and its optimization
-objective. `px config` shows the configured artifact's SHA-256 hash or why the
-artifact is unusable. Parallix pins that hash when a Mission enters review. If a
-Mission resumes with a different artifact configured, Parallix reports a hash
-mismatch and follows the fallback rules below.
+Parallix uses the shipped time policy when `verificationPolicy.artifact` is
+unset. Set `verificationPolicy.artifact` to select a different policy file
+and its optimization objective. Configuration loading fails if the
+`verificationPolicy` setting is invalid or the configured artifact is missing,
+unreadable, or invalid. `px config` identifies the shipped time policy when
+selected and shows the selected artifact's SHA-256 hash.
+
+Parallix pins that hash when a Mission enters review. If a Mission resumes
+with a different artifact configured, Parallix reports a hash mismatch and
+stops automatic verification.
 
 Schema version 2 uses the same concurrent round for both objectives. For each
 revision, the policy records the human request, starts agent review and
@@ -54,11 +61,9 @@ landing command.
 
 Operator commands override only the action or stopped round they authorize.
 After recovery or repair, review asks the pinned policy for the next action.
-If the policy cannot select an action, an eligible approved review can use the
-fixed sequence after confirming the current approval and configured tests
-evidence. `px status <mission>` shows the policy failure reason. Verification
-actions spend the Mission's review action limit. See the [operator guide](operator-setup.md)
-for post-repair review and fallback.
+If the policy cannot select an action, `px review` reports the failure and
+exits with status 1. Verification actions spend the Mission's review action
+limit. See the [operator guide](operator-setup.md) for post-repair review.
 
 History is revision-scoped. Current matching gate evidence is `passed` or
 `failed`; absent evidence is `unobserved`; stale or mismatched evidence is
@@ -256,13 +261,17 @@ manifest change is the expected patch-version increment; dependency, script,
 configuration or formatting changes remain substantive and require fresh
 verification.
 
-Parallix can carry eligible agent and human approvals and a complete passing
-integration receipt to a clean candidate after a completed rebase. Git must
-record the completed rebase in the same mission worktree and branch. The
-record can cover conflict resolutions made in Parallix or a terminal, and
-can link multiple rebases. Only verification-neutral bookkeeping may bridge
-gaps in that chain. An unfinished rebase, a substantive edit outside the
-chain or missing lineage prevents this reuse.
+After a restart, the tests action can reuse the complete passing integration
+receipt when Git proves the clean candidate has the same tree or differs only
+by recognized bookkeeping. It uses the same receipt coverage as integration
+admission and skips the gates when no repair requires fresh evidence.
+Eligible agent and human approvals can also carry forward. For a rebase that
+changes substantive inputs, reuse requires a completed rebase recorded by Git
+in the same mission worktree and branch. The record can cover conflict
+resolutions made in Parallix or a terminal and can link multiple rebases.
+Only verification-neutral bookkeeping may bridge gaps in that chain. An
+unfinished rebase, a substantive edit outside the chain or missing lineage
+prevents that carry-forward.
 
 Policy replay and landing use the original judged revisions, review round,
 and gate-run identity and times. A mechanical supersession remains in review
@@ -354,8 +363,31 @@ A runtime usage-limit block stops applying at its recorded expiry, whether that
 is a legacy local `YYYY-MM-DD HH` hour or an ISO timestamp with an offset; an
 active block with an unreadable expiry stays blocked. An explicit entry in the
 operator-local `agents.local.json` blocklist takes precedence over a runtime
-block, so `{ "blocked": false }` makes a runtime-blocked family selectable.
-The web board and agent picker show the active block reason and remaining time.
+family block. Setting `{ "blocked": false }` removes that family-wide restriction
+from eligibility. An active family block covers all of its routes.
+Usage and overload blocks apply to the resolved model and provider route. For
+example, a provider-qualified OpenCode model can be blocked while another
+model or provider for the same family remains eligible. Launches whose exact
+route cannot be resolved retain family-wide blocking. Review approval planning
+and custom capacity admission also check each candidate's configured route.
+
+`px status` and the Board header name the provider and model of an effective
+route block for the checkout they serve. To let that route launch before
+its block expires, add a matching entry to `routeBlocklist` in the
+operator-local `agents.local.json`. Use the family, provider, and model shown
+by the block. The following entry overrides only the specified route.
+
+```json
+{
+  "routeBlocklist": [
+    { "agent": "custom", "provider": "opencode", "model": "example-model", "blocked": false }
+  ]
+}
+```
+
+The override applies while the entry is present. Remove it after recovery to
+restore runtime cooldowns for that route.
+
 Recognized Claude 5-hour limits and Codex usage limits use the reported reset
 rounded up to the next hour. For Codex, Parallix chooses the latest reset from
 the exhausted primary and secondary structured windows. When a start-of-turn
@@ -365,7 +397,7 @@ exhausted-window reset, the one-hour fallback applies. A successful launcher
 presence check does not clear a usage block.
 
 A structured provider signal for server overload, such as HTTP 529 or another
-5xx failure, blocks the family until exactly five minutes after detection. The
+5xx failure, applies a block until exactly five minutes after detection. The
 block is recorded as an ISO timestamp, and a pinned launch refused during the
 block reports the provider as unavailable. Both usage and overload blocks
 require a structured provider signal.
@@ -385,6 +417,11 @@ defaults to `opencode`. `subagents.maxParallel` is an integer or `null`,
 defaulting to no limit; zero also means no limit. `runners` and `subagents` are
 closed objects: `custom` and `maxParallel` are their only permitted keys, and
 any other key is a configuration error.
+
+For launches with a configured model or the custom runner, Parallix resumes
+only when the prior session ID belongs to the same family, runner, model and
+provider route. A route change starts a fresh session in the existing mission
+worktree, where any on-disk changes are still available.
 
 ```json
 {
@@ -736,6 +773,28 @@ A non-zero exit from any configured gate blocks that phase's state transition
 or merge; a successful gate permits the normal transition. Gates are language
 and toolchain neutral: the command may be `cmake --build` and `ctest` for a
 C++ repository, `npm run build` for a Node one, or any other shell command.
+
+A gate runs by default. Set `"reuse": "clean-tree"` only for deterministic,
+side-effect-free checks whose inputs are covered by the committed tree and
+toolchain. Parallix can reuse a pass on the same checkout and branch when the
+gate plan and execution inputs still match. A completed same-tree rebase and
+verification-neutral bookkeeping, such as a Backlog task update, can preserve
+the pass. A new workflow operation or terminal capture can reuse it too. The
+proof keeps the revision that actually ran the command.
+
+A matching declared gate can also cover an opted-in `preIntegration` gate
+when the command isolates itself from the lifecycle environment. For example,
+`/usr/bin/env -i /bin/sh ./scripts/check.sh` clears the
+inherited phase and mission values before the check. Use literal arguments and
+a shell without an inherited startup hook or custom options, so the shell
+cannot consume those values before clearing them. Commands using the phase or
+mission environment keep those values in their reuse scope.
+
+The gate runs when its checkout, branch, plan, inputs or toolchain change
+outside those rules. A dirty checkout, unfinished rebase, missing or
+unverifiable proof, or newer applicable failure also requires execution.
+Gates that declare dependencies or provide a dependency for another gate
+run to preserve their execution and artifact requirements.
 
 `preHandoff` gates run during review preparation, before a verified Review is
 submitted. The Mission has already entered review. This operator-owned key and

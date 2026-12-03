@@ -8,7 +8,20 @@ import { getMainWorktreePath } from '../git/agent-worktree.js';
 import { runtimeAssetStore } from '../assets/runtime-assets.js';
 
 export type AgentStepConfig = { eligible?: string[]; selection?: string; weights?: Record<string, number> };
-type AgentConfig = { blocklist?: Record<string, unknown>; steps?: Record<string, AgentStepConfig> };
+interface AgentRouteOverride {
+  readonly agent: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly blocked?: boolean;
+  readonly until?: string;
+  readonly reason?: string;
+}
+
+type AgentConfig = {
+  blocklist?: Record<string, unknown>;
+  routeBlocklist?: readonly AgentRouteOverride[];
+  steps?: Record<string, AgentStepConfig>;
+};
 type ConfigWarning = (message: string) => unknown;
 
 type ReadAgentConfigOptions = {
@@ -111,8 +124,11 @@ function mergeLocalAgentConfig(
   }
   if (!fs.existsSync(targetPath)) { return config; }
   const localConfig = parseAgentConfigFile(targetPath, 'local');
-  if (!localConfig?.blocklist) { return config; }
-  return { ...config, blocklist: Object.assign(config.blocklist || {}, localConfig.blocklist) };
+  return {
+    ...config,
+    ...(localConfig?.blocklist ? { blocklist: { ...config.blocklist, ...localConfig.blocklist } } : {}),
+    ...(Array.isArray(localConfig?.routeBlocklist) ? { routeBlocklist: localConfig.routeBlocklist } : {}),
+  };
 }
 
 function migrateLocalBlocklist(sourcePaths: string[], targetPath: string, warn: ConfigWarning): void {

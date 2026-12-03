@@ -24,7 +24,7 @@ import * as fmt from './presentation/cli-format.js';
 import { createIntegrationStrategy } from './services/integration-dispatch.js';
 import { backlogMirrorOwnership, missionId } from '../domain/mission.js';
 import { integrationRepairNeedsReview } from './integration-repair-review.js';
-import { admitIntegrationApproval, evaluateTaskStatusForIntegration, previewIntegrationShortcut, recoveryEstablishesApproval, resolveAuthoritativeApprovalAt } from './integrate/approval.js';
+import { publishIntegrationApproval, evaluateTaskStatusForIntegration, recoveryEstablishesApproval, resolveAuthoritativeApprovalAt } from './integrate/approval.js';
 import { createIntegrationContextBuilder } from './integrate/context.js';
 import { createIntegrationGateStep, type IntegrateSeams } from './integrate/gates.js';
 import { createGithubPrLanding } from './integrate/github-pr.js';
@@ -33,7 +33,7 @@ import { createIntegrationPreflight } from './integrate/preflight.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
-import { checkIntegrationVerification, recheckIntegrationAfterApproval } from './integrate/policy-admission.js';
+import { checkIntegrationVerification, recheckIntegrationAfterApproval, type VerifiedIntegrationCandidate } from './integrate/policy-admission.js';
 import { recordedLandedCommit, recoverLandedIntegration } from './integrate/landed-recovery.js';
 import type { IntegrateRunState } from './integrate/squash.js';
 import {
@@ -346,10 +346,12 @@ class IntegrateWorkflow {
   }
 
   private async completeLandingAdmission(context: IntegrationContext, missionServices: IntegrationMissionServices,
-    finalized: Extract<MissionLoadResult, { kind: 'found' }>): Promise<void> {
+    finalized: Extract<MissionLoadResult, { kind: 'found' }>, verified: VerifiedIntegrationCandidate): Promise<void> {
     context.promoteBacklogOnCloseout = retainsCloseoutBacklogPromotion(context);
-    await admitIntegrationApproval(context, finalized, missionServices, this.dependencies.ports);
-    const recovered = await this.dependencies.recoverMissionForIntegration(context, { missionServices });
+    const operatorApprovalAt = verified.approval
+      ? await publishIntegrationApproval(context, finalized.mission, missionServices, this.dependencies.ports, verified.approval)
+      : undefined;
+    const recovered = await this.dependencies.recoverMissionForIntegration(context, { missionServices, operatorApprovalAt });
     if (recovered.status !== 'integration' && recovered.status !== 'done') {
       throw abortWith(this.dependencies.landing, `Mission ${context.slug} is ${recovered.status} after the recorded-tests check; integration requires the integration lane.`);
     }
@@ -380,13 +382,11 @@ class IntegrateWorkflow {
     preflight('preview');
     const verify = (loaded: MissionLoadResult, record = false) => checkIntegrationVerification(context, loaded,
       this.dependencies.ports, missionServices.operationalHistory, options.verificationActionPolicy,
-      { record, dryRun, continueReview: options.continueVerification });
+      { record, dryRun, operatorInvocation: options.operatorInvocation, continueReview: options.continueVerification });
     if (!await verify(missionLoad, options.operatorInvocation === true)) { return 0; }
-    await admitIntegrationApproval(context, missionLoad, missionServices, this.dependencies.ports, { dryRun: true });
 
     preflight('landing');
 
-    previewIntegrationShortcut({ dryRun: true, context, missionLoad, ports: this.dependencies.ports });
     this.resolveMissionHead(slug, context);
 
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
@@ -419,7 +419,7 @@ class IntegrateWorkflow {
       fmt.log.pass('Dry run complete. Integration preflight passed.');
       return 0;
     }
-    await this.completeLandingAdmission(context, missionServices, finalized);
+    await this.completeLandingAdmission(context, missionServices, finalized, verified);
     verified = await recheckIntegrationAfterApproval(context, verified, this.dependencies.ports, missionServices);
     const requireVerifiedHead = () => {
       if (!verified?.revision) { return; }

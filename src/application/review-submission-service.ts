@@ -1,9 +1,9 @@
 import { failureReason, StructuredFailure } from '../domain/failure-reason.js';
-import type { MissionVersion } from './domain-ports.js';
+import type { MissionLoadResult, MissionVersion } from './domain-ports.js';
 import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { classifyReboundReason, type ReboundReason } from '../domain/rebound-policy.js';
 import { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
-import { pendingTestsRepairHandoff, repairHandoffCandidateError, transitionReviewRepair } from './review-repair-lifecycle.js';
+import { pendingTestsRepairHandoff, repairHandoffCandidateError, resolvedCandidateError, resolvedReviewSuccessor, transitionReviewRepair } from './review-repair-lifecycle.js';
 import type { ReviewPreparationMissionServices } from "./ports/review-preparation-workflow.js";
 /**
  * Review submission for review preparation: choose the reviewer, record legacy checkpoint
@@ -13,9 +13,9 @@ import type { ReviewPreparationMissionServices } from "./ports/review-preparatio
 
 import * as path from 'node:path';
 import * as fmt from './presentation/cli-format.js';
-import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview } from '../domain/review.js';
+import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview, sameReviewedRevision, type Review, type ReviewedRevision } from '../domain/review.js';
 import { agentFamily } from '../domain/agents.js';
-import { missionId } from '../domain/mission.js';
+import { missionId, type Mission } from '../domain/mission.js';
 import type { ReviewPreparationLog, ReviewPreparationMissionServicesPort, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
 import type { VerifiedCheckpointDocument } from "./review-preparation-contract.js";
 import type { WorkflowReturnStage } from '../domain/board-event.js';
@@ -100,8 +100,10 @@ export class ReviewSubmissionService {
   async beginPreparation(slug: string, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>,
     worktree: string, operatorInvocation?: boolean): Promise<ReviewPreparationPublicationCheck | undefined> {
     const loaded = await services.store.load(missionId(slug));
-    const check = operatorInvocation ? undefined : handoffCheck(this.ports, slug, loaded, worktree);
-    const drift = check?.();
+    const priorReview = priorReviewPreparationReview(loaded);
+    const check = handoffCheck(this.ports, slug, loaded, worktree, operatorInvocation);
+    const unresolved = loaded.kind === 'found' && loaded.mission.status === 'review' ? unresolvedFindings(slug, priorReview) : null;
+    const drift = unresolved ?? check?.();
     if (drift) { throw new StructuredFailure(drift, failureReason('state-machine', 'lifecycle')); }
     await beginLoadedPreparation(slug, services.lifecycle, loaded);
     return check;
@@ -124,13 +126,7 @@ export class ReviewSubmissionService {
     // The review subject records where the branch is headed. A repository without
     // a detectable primary branch still hands off; the target is nominal here.
     const targetBranch = reviewPreparationTargetBranch(ports, rootDir);
-    const { reviewer, implementer, reviewerEligibility } = this.resolveReviewPreparationReviewAssignment(forgejoUser, {
-      worktree: rootDir,
-      reviewer: context.reviewer,
-      eligibleAgentsForStepFn,
-      selectAgentFn,
-      log,
-    });
+    const existing = await missionServices.store.load(missionId(slug));
     // AC11: capture the commit hash the branch is headed to. A review subject
     // is a git commit hash, never a placeholder, so an approval of A covers A
     // (plus whitelisted bookkeeping) and a moved branch is provably stale.
@@ -146,23 +142,21 @@ export class ReviewSubmissionService {
     // review preparation ("A new review round must advance the same pull request or local
     // branch"); the change identity (pull request or branch) is preserved by
     // advancing the existing aggregate instead.
-    const existing = await missionServices.store.load(missionId(slug));
-    const drift = context.operatorInvocation ? null : handoffCheck(ports, slug, existing, rootDir)?.(reviewHeadSha);
+    const priorReview = priorReviewPreparationReview(existing);
+    const drift = submissionRefusal(ports, slug, context, existing, priorReview, reviewHeadSha);
     if (drift) {
       error(drift);
       return { ok: false, error: drift, failureReason: failureReason('state-machine', 'lifecycle') };
     }
-    const priorReview = priorReviewPreparationReview(existing);
-    // AC11: the review subject records the git commit hash the branch is headed
-    // to, never a placeholder. Capture it once here so a fresh review round and
-    // any later correction bind to the same commit identity.
-    const reviewForReviewPreparation = priorReview;
-    if (reviewForReviewPreparation && reviewStatus(reviewForReviewPreparation) === 'awaiting-implementation') {
-      const msg = `Review findings for ${slug} are awaiting an implementer resolution; record the actual finding dispositions before starting the next round.`;
-      error(msg);
-      return { ok: false, error: msg, failureReason: failureReason('state-machine', 'lifecycle') };
-    }
-    let review = reviewSubmissionRound(reviewForReviewPreparation, { reviewer, implementer, reviewerEligibility }, context, targetBranch, reviewHeadSha);
+    if (alreadySubmitted(existing, priorReview)) { return null; }
+    const { reviewer, implementer, reviewerEligibility } = this.resolveReviewPreparationReviewAssignment(forgejoUser, {
+      worktree: rootDir,
+      reviewer: context.reviewer,
+      eligibleAgentsForStepFn,
+      selectAgentFn,
+      log,
+    });
+    let review = reviewSubmissionRound(priorReview, { reviewer, implementer, reviewerEligibility }, context, targetBranch, reviewHeadSha);
     // Repair invalidation has already opened an undecided round. Bind it to
     // the committed repair only when review preparation's gates have passed, retaining
     // the revoked decision and its original subject in the preceding round.
@@ -186,6 +180,7 @@ export class ReviewSubmissionService {
       idempotencyKey: priorReview ? `review-preparation-${slug}:round-${currentReviewRound(review).number}` : `review-preparation-${slug}`,
     });
     if (transitionResult.status !== 'completed') {
+      if (transitionResult.error?.kind === 'conflict' && await matchingSubmission(missionServices.store, slug, review)) { return null; }
       const msg = `Mission state transition failed: ${transitionResult.error?.message || 'unknown'}.`;
       error(msg);
       const reason = transitionResult.error?.failureReason ?? failureReason('state-machine', 'lifecycle', { operation: 'submit-for-review' });
@@ -266,12 +261,66 @@ function readPreparationHead(ports: ReviewPreparationWorkflowPorts, worktree: st
 }
 
 function handoffCheck(ports: ReviewPreparationWorkflowPorts, slug: string,
-  loaded: Awaited<ReturnType<MissionServices['store']['load']>>, worktree: string) {
-  if (loaded.kind !== 'found' || !loaded.mission.reviewPreparationPending) { return undefined; }
+  loaded: MissionLoadResult, worktree: string, operatorInvocation?: boolean) {
+  if (loaded.kind !== 'found') { return undefined; }
+  const { mission } = loaded;
+  const subject = resolutionCandidate(mission);
+  if (!subject && (operatorInvocation || !mission.reviewPreparationPending)) { return undefined; }
   const compare = ports.git.changeIdentity?.(worktree).sameReviewedChange;
-  const pending = pendingTestsRepairHandoff(loaded.mission, worktree, compare);
+  if (subject) { return (revision = readPreparationHead(ports, worktree)) => resolvedCandidateError(slug, subject, revision, compare); }
+  const pending = pendingTestsRepairHandoff(mission, worktree, compare);
   return pending ? (revision = readPreparationHead(ports, worktree)) =>
     repairHandoffCandidateError(slug, pending, revision, compare) : undefined;
+}
+
+function resolutionCandidate(mission: Mission): ReviewedRevision | null {
+  // Active repair handoff can still commit remaining repair edits. Its early
+  // transition to review retains the pending marker until submission succeeds.
+  if (mission.status !== 'review' || mission.reviewPreparationPending) { return null; }
+  const { review } = mission;
+  if (!review?.rounds?.length) { return null; }
+  const round = currentReviewRound(review);
+  if (reviewStatus(review) === 'ready-for-next-round' && round.response) {
+    return { ...round.subject, revision: round.response.resultingRevision };
+  }
+  return !reviewPreparationNeeded(mission) ? resolvedReviewSuccessor(review)?.subject ?? null : null;
+}
+
+function submissionRefusal(ports: ReviewPreparationWorkflowPorts, slug: string, context: SubmissionContext,
+  existing: MissionLoadResult, priorReview: Review | null, revision: string): string | null | undefined {
+  const { rootDir, operatorInvocation } = context;
+  return unresolvedFindings(slug, priorReview)
+    ?? (priorReview ? submittedPullRequestMismatch(priorReview, context) : null)
+    ?? handoffCheck(ports, slug, existing, rootDir, operatorInvocation)?.(revision);
+}
+
+function alreadySubmitted(existing: MissionLoadResult, review: Review | null): boolean {
+  if (existing.kind !== 'found' || existing.mission.status !== 'review' || !review
+    || existing.mission.reviewPreparationPending || reviewPreparationNeeded(existing.mission)) { return false; }
+  const status = reviewStatus(review);
+  return status === 'approved' || status === 'awaiting-review';
+}
+
+function unresolvedFindings(slug: string, review: Review | null): string | null {
+  return review && reviewStatus(review) === 'awaiting-implementation'
+    ? `Review findings for ${slug} are awaiting an implementer resolution; record the actual finding dispositions before starting the next round.`
+    : null;
+}
+
+function submittedPullRequestMismatch(review: Review, { branch, submittedPr }: SubmissionContext): string | null {
+  const { change } = currentReviewRound(review).subject;
+  if (change.kind !== 'pull-request' || !submittedPr) { return null; }
+  return change.id === submittedPr.id && change.sourceBranch === branch ? null
+    : `Review preparation expected pull request #${change.id} for ${change.sourceBranch}, but published #${submittedPr.id} for ${branch}.`;
+}
+
+async function matchingSubmission(store: MissionServices['store'], slug: string, attempted: Review): Promise<boolean> {
+  const loaded = await store.load(missionId(slug));
+  if (loaded.kind !== 'found' || loaded.mission.status !== 'review' || loaded.mission.reviewPreparationPending
+    || !loaded.mission.review?.rounds?.length || reviewStatus(loaded.mission.review) !== 'awaiting-review') { return false; }
+  const recorded = currentReviewRound(loaded.mission.review);
+  const submitted = currentReviewRound(attempted);
+  return recorded.number === submitted.number && sameReviewedRevision(recorded.subject, submitted.subject);
 }
 
 async function recordLegacyReviewPreparationCheckpoint(slug: string, checkpoint: VerifiedCheckpointDocument | null, missionServices: MissionServices, error: ReviewPreparationLog): Promise<ReviewPreparationResult | null> {

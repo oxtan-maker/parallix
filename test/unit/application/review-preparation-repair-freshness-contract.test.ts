@@ -469,8 +469,11 @@ test("legacy corrected criteria require explicit reconciliation, current proof a
   const recorder = makeRecorder();
   const commands: string[] = [];
   let gateExit = 1;
-  const ports = makePorts(recorder, { ...contractServices(() => store.load()), process: {
-    run: async (_cmd, args) => { commands.push(args.join(' ')); return { status: gateExit, stdout: '', stderr: 'original gate diagnostic' }; },
+  const ports = makePorts(recorder, { ...contractServices(() => store.load()), declaredGateExecution: {
+    run: async gates => {
+      commands.push(...gates);
+      return { ok: gateExit === 0, gate: gates[0], exitCode: gateExit, stderr: 'original gate diagnostic' };
+    },
   } });
   const service = new MissionCheckpointService(store, { fileSystem: ports.fileSystem, rootFor: () => ROOT });
   const repair = new RepairCheckpointService(store);

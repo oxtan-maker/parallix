@@ -1,5 +1,5 @@
 import type { VerificationMeasurement } from '../../application/ports/verification-observation.js';
-import type { IntegrationGateEvidenceOutcome } from '../../application/ports/integration-verification-evidence.js';
+import type { IntegrationGateEvidenceOutcome, RetainedIntegrationGatePass } from '../../application/ports/integration-verification-evidence.js';
 import { failureReason, failureReasonFromCause } from '../../domain/failure-reason.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
 import type { GateLog, GatePhase } from './repository-gates.js';
@@ -8,6 +8,7 @@ import type { GateLog, GatePhase } from './repository-gates.js';
 export interface GateRunOutcome {
   cpu?: VerificationMeasurement['cpu'];
   reused?: boolean;
+  reusedFrom?: IntegrationGateEvidenceOutcome['reusedFrom'];
   interrupted?: boolean;
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
   signal?: string | null;
@@ -17,6 +18,11 @@ export interface GateRunOutcome {
   stdout: string;
   stderr: string;
   durationMs?: number;
+}
+
+export function retainedGateOutcome({ key, command, reusedFrom }: RetainedIntegrationGatePass): GateRunOutcome {
+  return { key, command, exitCode: 0, stdout: `reused pass from run ${reusedFrom.gateRunId} on ${reusedFrom.revision}`,
+    stderr: '', durationMs: 0, reused: true, reusedFrom };
 }
 
 export function gateLaunchFailure(gate: Pick<RepositoryGate, 'key' | 'command'>, cause: unknown,
@@ -103,7 +109,7 @@ export function evidenceOutcomes(gates: readonly RepositoryGate[], outcomes: rea
     if (!ran) { return cancelledKeys.has(gate.key) ? [{ key: gate.key, command: gate.command, exitCode: null, result: 'cancelled' }] : []; }
     const base = { key: ran.key, command: ran.command, exitCode: ran.exitCode };
     if (cancelledKeys.has(ran.key)) { return [{ ...base, result: 'cancelled', signal: ran.signal ?? null }]; }
-    if (ran.exitCode === 0) { return [{ ...base, result: 'passed' }]; }
+    if (ran.exitCode === 0) { return [{ ...base, result: 'passed', ...(ran.reusedFrom ? { reusedFrom: ran.reusedFrom } : {}) }]; }
     const diagnostics = [ran.stdout, ran.stderr].filter(text => text?.trim()).join('\n').trim().slice(-DIAGNOSTIC_TAIL);
     return [{ ...base, result: 'failed', signal: ran.signal ?? null, diagnostics,
       ...(ran.failureReason ? { failureReason: ran.failureReason } : {}) }];

@@ -1,8 +1,8 @@
 ---
 id: TASK-2881
 title: Retry review when a stale verdict masks a missing verdict
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-01 14:53'
 labels:
   - bug

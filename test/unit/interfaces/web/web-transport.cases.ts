@@ -1,6 +1,7 @@
 import { webProjection } from '../../../fixtures/web-projection.js';
 import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { projectMissionCard } from '../../../../src/application/projections/mission-board.js';
+import { projectReviewRecoveryCard, projectWorkflowCard } from '../../../../src/application/projections/workflow-board.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -368,6 +369,27 @@ test('settled human stop relabels the existing review action as resume (TASK-283
   assert.equal(snapshot.attentionQueue[0].action?.kind, 'review:submit');
   assert.doesNotMatch(JSON.stringify({ wire, attention: snapshot.attentionQueue[0] }), /px stop/);
   assert.equal(validateWebBoardSnapshot(JSON.parse(JSON.stringify(snapshot))).ok, true);
+});
+
+test('a settled workflow stop keeps its restart control in a valid Board snapshot (PX-0095.10)', async () => {
+  const active = makeCard({ commands: [{ command: 'active', enabled: true, reason: null }] });
+  const stopped = projectWorkflowCard(active, {
+    id: 'operator-stop', repositoryId: active.repositoryId, missionId: active.id,
+    command: 'active:execute', requestKey: 'stop', generation: 2, phase: 'stopped',
+    providerStarted: false, agent: null, reviewer: null, originalStatus: 'active', previousAssignee: null,
+    owner: null, createdAt: '2026-10-23T10:00:00Z', updatedAt: '2026-10-23T10:01:00Z', reason: 'Stopped by operator',
+  });
+  const card = await projectReviewRecoveryCard(stopped, async () => ({
+    workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+  }));
+  assert.equal(card.reviewRecovery?.restartCommand, 'active:execute');
+  const snapshot = roundTrip(webProjection.snapshot(makeProjection({ active: [card] })));
+  const result = validateWebBoardSnapshot(snapshot);
+  assert.ok(result.ok, JSON.stringify(result));
+  const wire = snapshot.stages.find(stage => stage.lane === 'active')!.cards[0];
+  assert.equal(wire.reviewRecovery?.action, 'operator-decision');
+  assert.match(wire.reviewRecovery.guidance, /explicitly restart with px active task-9999/);
+  assert.equal(wire.actions.find(action => action.kind === 'active:execute')?.state, 'enabled');
 });
 
 // ---------------------------------------------------------------------------

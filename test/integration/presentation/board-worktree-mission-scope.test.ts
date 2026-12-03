@@ -15,6 +15,7 @@ import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { changeRevision } from '../../../src/domain/review.js';
 import { approvedReview } from '../../fixtures/mission-builders.js';
+import { syntheticPolicyArtifactV2, v2State } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../../../src/application/ports/verification-observation.js';
 
 const repository = repositoryId('task-2438-repository');
@@ -62,6 +63,9 @@ const store: MissionStore = {
 const gitDouble: NonNullable<NonNullable<Parameters<typeof composeBoardProjection>[0]>["gitFn"]> = () => ({ status: 0, stdout: '', stderr: '' });
 
 function board(rootDir: string, overrides: Partial<Pick<Parameters<typeof composeBoardProjection>[0], 'missionStore' | 'gitFn'>> = {}) {
+  // Keep the real policy loading path with a small artifact for the repository-scope cases.
+  fs.writeFileSync(path.join(rootDir, 'policy.json'), JSON.stringify(syntheticPolicyArtifactV2([v2State(7)])));
+  fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), JSON.stringify({ verificationPolicy: { artifact: 'policy.json' } }));
   return composeBoardProjection({
     rootDir,
     missionStore: store,

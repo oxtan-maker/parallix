@@ -27,6 +27,7 @@ export interface GateStepRequest {
   missionServices: IntegrationMissionServices;
   realAgent: string | null;
   realAgentModel: string | null;
+  retainedFailedRunId?: string;
 }
 
 export type IntegrationTestsVerdict = 'passed' | 'failed' | 'cancelled' | 'unconfigured';
@@ -42,7 +43,7 @@ class IntegrationGateStep {
    * Returns the Verification evidence the readiness view reports: exactly what
    * ran, never "passed" without a gate result behind it.
    */
-  private async executeGatePlan({ slug, context, realAgent, realAgentModel, configuration }: GateStepRequest) {
+  private async executeGatePlan({ slug, context, realAgent, realAgentModel, configuration, retainedFailedRunId }: GateStepRequest) {
     // The integration checkout is the mission's own worktree. Verify the
     // exact resulting tree is finalized before any gate runs, then run the
     // repository's configured pre-integration gates from that checkout.
@@ -74,6 +75,7 @@ class IntegrationGateStep {
       dryRun: false,
       realAgent,
       realAgentModel,
+      retainedFailedRunId,
     });
 
     return { configured, requirePreIntegration, result, finalTree };

@@ -2,13 +2,15 @@ import { VerificationReadSnapshot } from './verification-read-snapshot.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { IntegrationGateEvidenceOutcome, IntegrationTestsActionObservationPort,
-  IntegrationVerificationEvidencePort } from '../../application/ports/integration-verification-evidence.js';
+  IntegrationVerificationEvidencePort, RetainedIntegrationGatePass } from '../../application/ports/integration-verification-evidence.js';
 import type { IntegrationRunOwner } from '../../application/ports/integration-verification-evidence.js';
-import type { GateRunReport, GateRunReportGate, GateRunReportPublisher, GateRunReportState } from '../../application/ports/gate-run-report.js';
+import type { GateRunReport, GateRunReportPublisher } from '../../application/ports/gate-run-report.js';
 import type { MissionId } from '../../domain/mission.js';
 import { loadAdapterConfig } from '../config/product-config.js';
+import { normalizeGates } from '../config/repository-gate-schema.js';
 import { git } from '../git/git.js';
 import { completedRebaseLineage, ensureRebaseCompletionRecorder } from '../git/rebase-completion-recorder.js';
 import { sameIntegrationGatePlan, type CompletedRebaseLineage } from '../../domain/integration-validation-policy.js';
@@ -16,12 +18,14 @@ import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
 import { createActiveVerificationIdentity } from './active-verification-identity.js';
 import { verificationDigest } from './verification-proof-inputs.js';
+import { gateRunReport, publishReport } from './integration-gate-run-report.js';
 
 type Gate = { key: string; command: string };
 type Outcome = IntegrationGateEvidenceOutcome;
 type Identity = Extract<ReturnType<typeof createActiveVerificationIdentity>, { ok: true }>;
 interface Coverage { command: string; checks: Record<string, string[]> }
-type RunStatus = 'running' | 'passed' | 'failed' | 'cancelled';
+type RunDisposition = 'passed' | 'failed' | 'cancelled';
+type RunStatus = 'running' | RunDisposition;
 /** The executor's own record of one integration gate phase attempt. */
 interface RunMeta { gateRunId: string; attempt: string | null; owner: IntegrationRunOwner | null; startedAt: string; finishedAt: string | null; inputIdentity: string | null; toolchain?: string | null; scope?: string | null }
 interface Evidence {
@@ -35,7 +39,7 @@ interface Evidence {
   status: 'passed';
   plan: string;
   checks: Record<string, string[]>;
-  outcomes: { key: string; command: string; exitCode: number | null }[];
+  outcomes: Outcome[];
   run: RunMeta;
 }
 /** A settled or in-flight run that is not reusable success evidence. */
@@ -52,6 +56,7 @@ interface RunRecord {
 interface Pending {
   root: string; file: string; coverage: Coverage | null; configured: readonly Gate[]; gates: readonly Gate[];
   identity: Identity | null; plan: string | null; revision: string; run: RunMeta;
+  retainedPasses: readonly RetainedIntegrationGatePass[];
 }
 
 const REVISION = /^[a-f0-9]{40,64}$/;
@@ -108,13 +113,11 @@ function reusablePlan(coverage: Coverage | null, configured: readonly Gate[] | n
 function successfulOutcomes(pending: Pending, outcomes: readonly Outcome[]): boolean {
   return sameIntegrationGatePlan(pending.gates, pending.configured) && outcomes.length === pending.gates.length
     && pending.gates.every(gate => outcomes.some(outcome => outcome.key === gate.key
-      && outcome.command === gate.command && outcome.exitCode === 0));
+      && outcome.command === gate.command && outcome.exitCode === 0 && (outcome.result ?? 'passed') === 'passed'));
 }
 
 /** The run's own identity, captured before its first gate. */
-function startedRun(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration,
-  owner: IntegrationRunOwner | null = null, snapshot?: VerificationReadSnapshot): RunMeta {
-  const inputs = runIdentity(root, gates, configuration, snapshot);
+function startedRun(inputs: Identity | null, configuration: ParallixConfiguration | undefined, owner: IntegrationRunOwner | null): RunMeta {
   return { gateRunId: randomUUID(), attempt: attemptOf(configuration), owner,
     startedAt: new Date().toISOString(), finishedAt: null,
     inputIdentity: inputs?.identity ?? null, toolchain: inputs?.toolchain ?? null, scope: inputs?.scope ?? null };
@@ -123,10 +126,48 @@ function startedRun(root: string, gates: readonly Gate[], configuration?: Parall
 function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration) {
   const coverage = coverageFor(root);
   const configured = configuredPlan(root);
-  const snapshot = reusablePlan(coverage, configured, gates) ? new VerificationReadSnapshot() : undefined;
-  const identity = snapshot && coverage ? createActiveVerificationIdentity(coverage.command, root, { configuration }, snapshot) : null;
+  const snapshot = new VerificationReadSnapshot();
+  const identity = coverage && reusablePlan(coverage, configured, gates)
+    ? createActiveVerificationIdentity(coverage.command, root, { configuration }, snapshot) : null;
   return { coverage, configured: configured ?? gates, identity: identity?.ok ? identity : null,
     plan: coverage && configured ? planDigest(configured, coverage) : null, snapshot };
+}
+
+type RetainedFailure = StoredRun & { revision: string; outcomes: Outcome[] };
+
+function isRetainedFailure(prior: StoredRun | null, id: string): prior is RetainedFailure {
+  return prior?.policy === 'integration-verification-v1' && prior.status === 'failed' && storedGateRunId(prior) === id
+    && typeof prior.revision === 'string' && REVISION.test(prior.revision) && Array.isArray(prior.outcomes);
+}
+
+function retainedFailureCoversCandidate(root: string, prior: RetainedFailure, current: Identity): boolean {
+  const stored = prior?.run;
+  if (!stored?.finishedAt || !Number.isFinite(Date.parse(stored.finishedAt)) || stored.toolchain !== current.toolchain
+    || stored.scope !== current.scope || typeof stored.inputIdentity !== 'string' || !/^[a-f0-9]{64}$/.test(stored.inputIdentity)) { return false; }
+  return prior.revision === current.commit ? stored.inputIdentity === current.identity
+    : verificationEquivalentRevision(root, prior.revision, current.commit);
+}
+
+/** Use only the named failure still occupying the run slot before this retry replaces it. */
+function retainedIntegrationPasses(root: string, file: string, id: string | undefined, current: Identity | null,
+  gates: readonly Gate[], configured: readonly Gate[]): RetainedIntegrationGatePass[] {
+  if (!id || !current) { return []; }
+  const prior = readJson<StoredRun>(file).data;
+  if (!isRetainedFailure(prior, id) || !retainedFailureCoversCandidate(root, prior, current)) { return []; }
+  const plan = normalizeGates(gates);
+  if (!sameIntegrationGatePlan(gates, configured) || ![configured, prior.gates, prior.configured].every(candidate =>
+    candidate?.length === gates.length && isDeepStrictEqual(plan, normalizeGates(candidate)))) { return []; }
+  const outcomes = runOutcomes(prior);
+  const rawOutcomes = prior.outcomes;
+  const revision = prior.revision;
+  return gates.flatMap(({ key, command }) => {
+    const pass = outcomes.find(outcome => outcome.key === key);
+    if (rawOutcomes.filter(outcome => outcome?.key === key).length !== 1 || !pass || pass.command !== command || pass.result !== 'passed' || pass.exitCode !== 0
+      || pass.signal || pass.blockedBy?.length || pass.failureReason) { return []; }
+    const origin = pass.reusedFrom ?? { gateRunId: id, revision, result: 'passed' as const };
+    return typeof origin.gateRunId === 'string' && origin.gateRunId && REVISION.test(origin.revision) && origin.result === 'passed'
+      ? [{ key, command, exitCode: 0, result: 'passed', reusedFrom: origin }] : [];
+  });
 }
 
 /**
@@ -136,8 +177,8 @@ function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: 
  * Inputs for proof reuse are captured before the first gate, so a changed
  * checkout cannot be certified.
  */
-function beginIntegrationRun(root: string, gates: readonly Gate[], configuration?: ParallixConfiguration,
-  owner: IntegrationRunOwner | null = null): Pending | null {
+function beginIntegrationRun(root: string, gates: readonly Gate[], configuration: ParallixConfiguration | undefined,
+  owner: IntegrationRunOwner | null, retainedFailedRunId?: string): Pending | null {
   if (gates.length === 0) { return null; }
   const result = git(['-C', root, 'rev-parse', '--git-path', RUN_FILE, 'HEAD']);
   const output = result.stdout.trim();
@@ -149,13 +190,13 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
   try { ensureRebaseCompletionRecorder(root, { writeJson }); } catch { /* unusual layouts keep ordinary reruns */ }
   try {
     const { snapshot, ...inputs } = prepareRunInputs(root, gates, configuration);
+    const current = runIdentity(root, gates, configuration, snapshot);
     const pending: Pending = {
-      root, file, gates, ...inputs,
-      revision, run: startedRun(root, gates, configuration, owner, snapshot),
+      root, file, gates, ...inputs, revision, run: startedRun(current, configuration, owner),
+      retainedPasses: current?.commit === revision ? retainedIntegrationPasses(root, file, retainedFailedRunId, current, gates, inputs.configured) : [],
     };
     writeJson(file, { policy: 'integration-verification-v1', status: 'running', run: pending.run, revision,
-      gates: gates.map(({ key, command }) => ({ key, command })),
-      configured: pending.configured.map(({ key, command }) => ({ key, command })),
+      gates: [...gates], configured: [...pending.configured],
       outcomes: [] } satisfies RunRecord, { mode: 0o600 });
     return pending;
   } catch {
@@ -175,13 +216,16 @@ function reusableEvidence(pending: Pending, outcomes: readonly Outcome[], finish
     inputFingerprint: current.inputFingerprint, toolchain: current.toolchain,
     verifiedCommit: current.commit, coveredCommit: current.commit, verifiedAt: finishedAt,
     status: 'passed', plan, checks: coverage.checks,
-    outcomes: outcomes.map(({ key, command, exitCode }) => ({ key, command, exitCode })),
+    outcomes: outcomes.map(({ key, command, exitCode, reusedFrom }) =>
+      ({ key, command, exitCode, ...(reusedFrom ? { result: 'passed' as const, reusedFrom } : {}) })),
     run: { ...pending.run, finishedAt } };
 }
 
-function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], disposition: 'passed' | 'failed' | 'cancelled',
-  finishedAt: string, configuration?: ParallixConfiguration): boolean | null {
+function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], disposition: RunDisposition,
+  finishedAt: string, sameInputs: boolean, configuration?: ParallixConfiguration): boolean | null {
   try {
+    const active = readJson<StoredRun>(pending.file).data;
+    if (active?.status !== 'running' || storedGateRunId(active) !== pending.run.gateRunId) { return null; }
     const evidence = disposition === 'passed' ? reusableEvidence(pending, outcomes, finishedAt, configuration) : null;
     if (evidence) {
       writeJson(pending.file, evidence, { mode: 0o600 });
@@ -190,10 +234,10 @@ function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], di
     // A run that is not reusable success evidence still settles: its per-gate
     // outcomes are what the board reports, and an unsettled record is what it
     // reports as running.
+    const run = { ...pending.run, finishedAt, inputIdentity: sameInputs ? pending.run.inputIdentity : null };
     writeJson(pending.file, { policy: 'integration-verification-v1',
-      status: disposition, run: { ...pending.run, finishedAt }, revision: pending.revision,
-      gates: pending.gates.map(({ key, command }) => ({ key, command })),
-      configured: pending.configured.map(({ key, command }) => ({ key, command })),
+      status: disposition, run, revision: pending.revision,
+      gates: [...pending.gates], configured: [...pending.configured],
       outcomes: [...outcomes] } satisfies RunRecord, { mode: 0o600 });
     return false;
   } catch { return null; }
@@ -234,7 +278,7 @@ function runOutcomes(data: StoredRun): Outcome[] {
 function runGates(data: StoredRun, outcomes: Outcome[]): Gate[] {
   const gates = (Array.isArray(data.gates) ? data.gates : []).filter((gate): gate is Gate =>
     !!gate && typeof gate.key === 'string' && typeof gate.command === 'string');
-  return gates.length ? gates : outcomes.map(({ key, command }) => ({ key, command }));
+  return (gates.length ? gates : outcomes).map(({ key, command }) => ({ key, command }));
 }
 
 /**
@@ -245,7 +289,7 @@ function runGates(data: StoredRun, outcomes: Outcome[]): Gate[] {
 function runConfiguredPlan(data: StoredRun, observed: Gate[]): Gate[] {
   const configured = (Array.isArray(data.configured) ? data.configured : []).filter((gate): gate is Gate =>
     !!gate && typeof gate.key === 'string' && typeof gate.command === 'string');
-  return configured.length ? configured : observed;
+  return configured.length ? configured.map(({ key, command }) => ({ key, command })) : observed;
 }
 function runTimes(data: StoredRun, status: RunStatus) {
   const stored = data.run;
@@ -388,40 +432,6 @@ export function readIntegrationVerificationProof(command: string, root: string, 
   } catch { return miss; }
 }
 
-/** The run facts a report is built from: a pending or settled record, or a prior run found unsettled. */
-interface ReportableRun {
-  readonly gateRunId: string | null; readonly revision: string; readonly startedAt?: string; readonly finishedAt: string | null;
-  readonly gates: readonly Gate[]; readonly outcomes: readonly Outcome[];
-}
-
-function reportedGate(gate: Gate, outcomes: readonly Outcome[], state: GateRunReportState): GateRunReportGate {
-  const observed = outcomes.find(outcome => outcome.key === gate.key);
-  if (!observed) { return { key: gate.key, outcome: state === 'running' ? 'pending' : 'not-run', exitCode: null, blockedBy: [], diagnostics: null }; }
-  const outcome = observed.result ?? (observed.exitCode === 0 ? 'passed' : 'failed');
-  return { key: gate.key, outcome, exitCode: observed.exitCode, blockedBy: observed.blockedBy ?? [], diagnostics: observed.diagnostics ?? null };
-}
-
-/**
- * The one provider-neutral report of a gate run: every configured gate with its
- * own outcome, identified by run id and bound to the tested revision. Configured
- * gates this run did not execute were validated by earlier evidence and stay
- * listed as such. A run without an identity cannot be ordered, so it has no report.
- */
-export function gateRunReport(missionId: MissionId, run: ReportableRun, state: GateRunReportState,
-  plan: readonly Gate[] = run.gates): GateRunReport | null {
-  if (!run.gateRunId || !run.startedAt) { return null; }
-  const executed = new Set(run.gates.map(gate => gate.key));
-  const listed = [...plan, ...run.gates.filter(gate => !plan.some(planned => planned.key === gate.key))];
-  const gates = listed.map((gate): GateRunReportGate => executed.has(gate.key) ? reportedGate(gate, run.outcomes, state)
-    : { key: gate.key, outcome: 'validated', exitCode: null, blockedBy: [], diagnostics: null });
-  return { missionId, gateRunId: run.gateRunId, revision: run.revision, startedAt: run.startedAt, finishedAt: run.finishedAt, state, gates };
-}
-
-/** Publication is best effort: a lost report is a missing display, never a wrong verdict. */
-function publishReport(publisher: GateRunReportPublisher | undefined, root: string, report: GateRunReport | null): Promise<void> {
-  return publisher && report ? publisher.publish(root, report).catch(() => undefined) : Promise.resolve();
-}
-
 /** A run record still marked running when a new run replaces it never settled: it was interrupted. */
 function interruptedPriorRun(root: string, missionId: MissionId): GateRunReport | null {
   try {
@@ -431,6 +441,22 @@ function interruptedPriorRun(root: string, missionId: MissionId): GateRunReport 
   } catch { return null; }
 }
 
+function runInputsStillMatch(pending: Pending, configuration?: ParallixConfiguration): boolean {
+  try { return runIdentity(pending.root, pending.gates, configuration)?.identity === pending.run.inputIdentity; }
+  catch { return false; }
+}
+
+function checkSettlement(pending: Pending, outcomes: readonly Outcome[], disposition: RunDisposition, configuration?: ParallixConfiguration) {
+  const carried = outcomes.filter(outcome => outcome.reusedFrom);
+  const sameInputs = (disposition !== 'failed' && carried.length === 0) || runInputsStillMatch(pending, configuration);
+  const carriesValid = carried.length === 0 || (sameInputs
+    && carried.every(outcome => pending.retainedPasses.some(pass => isDeepStrictEqual(pass, outcome))));
+  const settledOutcomes = carriesValid ? outcomes : outcomes.filter(outcome => !outcome.reusedFrom);
+  const settled = disposition === 'passed' && pending.retainedPasses.length > 0
+    && (!carriesValid || !successfulOutcomes(pending, outcomes)) ? 'cancelled' : disposition;
+  return { settled, settledOutcomes, sameInputs };
+}
+
 /** Bound by CLI composition; the generic gate executor imports only the port. */
 export function createIntegrationVerificationEvidencePort(configuration?: ParallixConfiguration,
   owner: IntegrationRunOwner | null = null,
@@ -438,7 +464,7 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
   reports?: GateRunReportPublisher): IntegrationVerificationEvidencePort {
   return { start: async (root, gates, context) => {
     const interrupted = reports ? interruptedPriorRun(root, context.missionId) : null;
-    const pending = beginIntegrationRun(root, gates, configuration, owner);
+    const pending = beginIntegrationRun(root, gates, configuration, owner, context.retainedFailedRunId);
     await publishReport(reports, root, interrupted);
     if (pending) {
       await publishReport(reports, root, gateRunReport(context.missionId,
@@ -450,18 +476,22 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
         operatorInvocation: context.operatorInvocation }).catch(() => undefined);
     }
     if (!pending) { return null; }
-    return { complete: async (outcomes, disposition) => {
+    return { retainedPasses: pending.retainedPasses, complete: async (outcomes, disposition) => {
       const finishedAt = new Date().toISOString();
-      const reusable = finishIntegrationRun(pending, outcomes, disposition, finishedAt, configuration);
+      const { settled, settledOutcomes, sameInputs } = checkSettlement(pending, outcomes, disposition, configuration);
+      const reusable = finishIntegrationRun(pending, settledOutcomes, settled, finishedAt, sameInputs, configuration);
       // Await the bounded observer so the next selection can use this run's durable verdict.
-      if (testsAction && reusable !== null && (disposition === 'failed'
-        || (disposition === 'passed' && successfulOutcomes(pending, outcomes)))) {
+      if (testsAction && reusable !== null && (settled === 'failed'
+        || (settled === 'passed' && successfulOutcomes(pending, settledOutcomes)))) {
         await testsAction.settle({ missionId: context.missionId, gateRunId: pending.run.gateRunId,
-          passed: disposition === 'passed', finishedAt }).catch(() => undefined);
+          passed: settled === 'passed', finishedAt }).catch(() => undefined);
       }
-      if (reports) {
+      if (reports && reusable !== null) {
         await publishReport(reports, root, gateRunReport(context.missionId,
-          { ...pending.run, finishedAt, revision: pending.revision, gates: pending.gates, outcomes }, disposition, pending.configured));
+          { ...pending.run, finishedAt, revision: pending.revision, gates: pending.gates, outcomes: settledOutcomes }, settled, pending.configured));
+      }
+      if (disposition === 'passed' && pending.retainedPasses.length > 0 && (settled !== 'passed' || reusable === null)) {
+        throw new Error('Retained integration recheck did not settle a complete current receipt.');
       }
       return reusable ?? false;
     } };

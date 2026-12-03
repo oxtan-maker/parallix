@@ -10,6 +10,7 @@ import type { BoardCommandRequest, OperationEvent } from '../../../../src/applic
 function makeRequest(overrides: Partial<BoardCommandRequest> = {}): BoardCommandRequest {
   return {
     operationId: 'op-1',
+    actor: 'board',
     kind: 'active:execute' as const,
     missionId: 'task-0001',
     missionStatusAtRequest: 'refined',

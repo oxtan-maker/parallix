@@ -33,7 +33,7 @@ import { MissionCreationService } from '../application/mission-creation-service.
 import { allocateAdhocIdentity } from '../adapters/sqlite/adhoc-counter.js';
 import { createRepositoryMissionCatalog } from './board-projection.js';
 import { missionId } from '../domain/mission.js';
-import { currentReviewIntervention, reviewStatus } from '../domain/review.js';
+import { currentReviewIntervention } from '../domain/review.js';
 import { MissionLifecycleService } from '../application/mission-lifecycle-service.js';
 import { DraftCommandUseCase } from '../application/draft-command-use-case.js';
 import { MissionCancelService } from '../application/mission-cancel-service.js';
@@ -49,7 +49,6 @@ import { conventionalWorktreePath, resolveWorktree } from '../adapters/git/workt
 import { performReviewPreparation } from "../adapters/cli/commands/review-preparation.js";
 import { runReviewLoop } from '../application/review-loop/review-loop.js';
 import { ReviewRoundUseCase } from '../application/review-round-use-case.js';
-import { continueReviewClearsIntervention } from '../adapters/review/review-commands.js';
 import type { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { composeTuiCapabilities } from './board-projection.js';
 import { createPersistentReviewLoopPorts } from './review-persistence.js';
@@ -97,7 +96,6 @@ export interface ProductionCompositionOverrides {
    * resume branch can be driven without spawning agents.
    */
   readonly reviewPreparationReviewLoop?: typeof runReviewLoop;
-  readonly reviewInterventionClearer?: typeof continueReviewClearsIntervention;
 }
 
 /**
@@ -191,7 +189,6 @@ function createBoardReviewPreparationWorkflow(
   },
   reviewLoop: typeof runReviewLoop = runReviewLoop,
   resolveContext: typeof resolveMissionExecutionContext = resolveMissionExecutionContext,
-  clearIntervention: typeof continueReviewClearsIntervention = continueReviewClearsIntervention,
 ) {
   const { database, repositoryId } = persistence;
   const lifecycle = new MissionLifecycleService(store);
@@ -213,18 +210,13 @@ function createBoardReviewPreparationWorkflow(
       const worktree = live.context.missionWorktree;
       // The browser host must never be exited by the loop; a stop is a failed dispatch.
       const exit = (code: number): never => { throw new Error(`review workflow stopped (exit ${code})`); };
-      const clearHumanIntervention = async () => {
-        const loaded = await store.load(missionId(slug));
-        const review = loaded.kind === 'found' ? loaded.mission.review : null;
-        const intervention = currentReviewIntervention(review);
-        if (!review || !intervention) { return; }
-        // Browser operations admitted with a recovery permit enter through the CLI.
-        if (reviewStatus(review) === 'approved') {
-          throw new Error(`Review stopped for human review (${intervention.reason}). Run px review ${slug} to acknowledge the stop and resume verification.`);
-        }
-        await clearIntervention(slug, [], { executionContext: live.context, missionStore: store, exit });
-      };
-      await clearHumanIntervention();
+      const loaded = await store.load(missionId(slug));
+      // Admission routes permitted browser recovery through the operator Review CLI.
+      // Raw preparation must preserve the intervention when it has no permit.
+      const intervention = currentReviewIntervention(loaded.kind === 'found' ? loaded.mission.review : null);
+      if (intervention) {
+        throw new Error(`Review stopped for the operator (${intervention.reason}). Inspect px status ${slug} for recovery.`);
+      }
       await new ReviewRoundUseCase({
         loadRound: async () => {
           const existing = await store.load(missionId(slug));
@@ -235,7 +227,7 @@ function createBoardReviewPreparationWorkflow(
           const loaded = await store.load(missionId(slug));
           return loaded.kind === 'found' ? { kind: 'found' as const } : loaded;
         },
-        clearHumanIntervention,
+        clearHumanIntervention: async () => undefined,
         invalidateResolvedBlocker: async () => undefined,
         missingReviewAggregate: () => { throw new Error(`Mission ${slug} is unknown or has no valid Review aggregate.`); },
         missionUnavailable: (_mission, reason) => { throw new Error(`Mission authority is unavailable for ${slug}: ${reason}`); },
@@ -285,7 +277,7 @@ export function composeProductionCapabilities(
       checkpoints: new MissionCheckpointService(missionStore, checkpointEvidenceReferences()),
       reviewPreparationWorkflow: createBoardReviewPreparationWorkflow(rootDir, missionStore, overrides.configuration, {
         repositoryId: owningRepositoryId, laneEvents: repositories.boardLaneEvents, database: database ?? null,
-      }, overrides.reviewPreparationReviewLoop, overrides.resolveMissionContext, overrides.reviewInterventionClearer),
+      }, overrides.reviewPreparationReviewLoop, overrides.resolveMissionContext),
       // Only with Mission authority: a null store means no draft service, so
       // draft:create reports a typed unavailable result and the read-only
       // graph opens no database or git handle.

@@ -1,3 +1,4 @@
+import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { webProjection } from '../../../fixtures/web-projection.js';
 // Checkpoint disclosure and progress interactions share the presentation suite owner.
 import test from 'node:test';
@@ -50,13 +51,12 @@ test('checkpoint track never blinks through activity transitions and retains dis
 test('execution advances to the next checkpoint after recorded completion (TASK-2776)', async () => {
   const { projectMissionCard } = await import('../../../../src/application/projections/mission-board.js');
   const base = makeCard();
-  const projected = projectMissionCard({ ...base, assignee: null, closedAt: null, review: null,
-    netEngineeringLines: null, checkpoints: [1, 2, 3].map(number => ({
+  const projected = projectMissionCard(fixtureMission(base.id, { repositoryId: base.repositoryId, checkpoints: [1, 2, 3].map(number => ({
       missionId: base.id, name: `CP-${number}`, firstLine: 'Step',
       goalCheck: number === 1 ? [{ criterion: 'done', evidence: 'npm test' }] : [],
       nextActionText: number === 1 ? 'Resume CP-2' : '',
     })),
-  }, { latestGate: 'unavailable', reviewApproval: null, flags: [], blockingReason: null,
+  }), { latestGate: 'unavailable', reviewApproval: null, flags: [], blockingReason: null,
     currentWork: { operationId: 'execute', phase: 'execute', summary: 'Implementing', agent: null, updatedAt: 'now', freshness: 'live' },
   });
   const page = await renderBoard({ board: snapshot([projected]) });
@@ -74,8 +74,8 @@ test('execution advances to the next checkpoint after recorded completion (TASK-
 test('canonically settled repair renders full progress and a completed historical row (px-0072)', async () => {
   const { projectMissionCard } = await import('../../../../src/application/projections/mission-board.js');
   const base = makeCard();
-  const project = (checkpoints: ReturnType<typeof coveredRepairCheckpoints>) => projectMissionCard({ ...base, assignee: null,
-    closedAt: null, review: null, netEngineeringLines: null, checkpoints }, { latestGate: 'failed', reviewApproval: null,
+  const project = (checkpoints: ReturnType<typeof coveredRepairCheckpoints>) => projectMissionCard(
+    fixtureMission(base.id, { repositoryId: base.repositoryId, checkpoints }), { latestGate: 'failed', reviewApproval: null,
     flags: [], blockingReason: null, currentWork: null });
   const settled = project(coveredRepairCheckpoints(base.id));
   const page = await renderBoard({ board: snapshot([settled]) });

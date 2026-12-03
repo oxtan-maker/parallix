@@ -4,8 +4,12 @@
 // `adapters.gates`. `repository-gates.ts` remains the public adapter facade;
 // this internal read-side module keeps that execution owner below the source
 // file cap while giving execution and observation one fail-closed plan read.
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { normalizeGates, type RepositoryGate, type RepositoryGates } from './repository-gate-schema.js';
 import { loadWorkflowConfig, validateWorkflowConfig } from './product-config.js';
+import { verificationEnvironmentInputs } from './verification-environment.js';
+import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 
 /** Configuration phase that names one declared gate list. */
 export type GatePlanPhase = 'preHandoff' | 'preReview' | 'preIntegration';
@@ -77,4 +81,39 @@ export function loadPhaseGateParallelism(rootDir: string, phase: GatePlanPhase):
   const parallel = loadGateConfiguration(rootDir)?.parallel?.[phase];
   if (parallel === 'unlimited') { return Infinity; }
   return Number.isInteger(parallel) && (parallel as number) >= 2 ? parallel as number : 1;
+}
+
+/**
+ * An absolute env invocation with literal arguments can erase the lifecycle
+ * environment before running the verifier. Shell substitutions, pipelines,
+ * redirections, and startup hooks could observe that environment first.
+ */
+function isolatesGateEnvironment(command: string, configuration?: ParallixConfiguration): boolean {
+  return configuration?.runtime.verificationShellStartup === false
+    && /^\/usr\/bin\/env -i(?: [\w./:@%+=,-]+)+$/.test(command);
+}
+
+interface GateExecutionInputs {
+  readonly cwd: string;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly configuration?: ParallixConfiguration;
+}
+
+export function cleanTreeGateContext(phase: GatePlanPhase, gate: RepositoryGate, gates: readonly RepositoryGate[], execution: GateExecutionInputs): string | undefined {
+  if (gate.reuse !== 'clean-tree' || gate.after?.length || gates.some(item => item.after?.includes(gate.key))) { return; }
+  const plan = gates.map(({ key, command, order, after, resource, reuse }) =>
+    [key, command, order, after ?? [], resource ?? null, reuse ?? 'never']);
+  const clearsLabels = isolatesGateEnvironment(gate.command, execution.configuration);
+  const inputs = verificationEnvironmentInputs(execution.environment, clearsLabels);
+  return createHash('sha256').update(JSON.stringify([path.resolve(execution.cwd), phase, gate.key, plan, inputs])).digest('hex');
+}
+
+/** Match only gates whose declared execution demonstrably uses the same inputs. */
+export function declaredGateContext(command: string, execution: GateExecutionInputs): string | undefined {
+  if (!isolatesGateEnvironment(command, execution.configuration)) { return; }
+  try {
+    const gates = loadPhaseGates(execution.cwd, 'preIntegration');
+    const matching = gates.filter(gate => gate.command === command);
+    if (matching.length === 1) { return cleanTreeGateContext('preIntegration', matching[0], gates, execution); }
+  } catch { /* Without a readable configured plan, the declared gate proves only itself. */ }
 }

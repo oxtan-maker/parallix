@@ -83,9 +83,10 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
       loadRequirePreIntegration: () => true,
       readGateResult: () => savedRun,
       readGateRun: () => savedRun,
-      runPhaseGates: async (_phase, { gates: commands, checkoutPath }) => {
+      runPhaseGates: async (_phase, { gates: commands, checkoutPath, retainedFailedRunId }) => {
         assert.equal(checkoutPath, worktree);
         assert.deepEqual(commands, gates);
+        if (retainedFailedRunId) { order.push(`recheck:${retainedFailedRunId}`); }
         const outcomes = gates.map(gate => {
           commandTrace.push(gate.command);
           const failed = failedKeys.includes(gate.key);
@@ -165,8 +166,8 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
           order.push(`select:${selection.action}:${facts.revision}`);
           return selection;
         },
-        runTests: stillSelected => executor.runTestsAction({
-          slug, executionContext: context.executionContext, missionServicesFn: async () => services, stillSelected,
+        runTests: (stillSelected, { retainedFailedRunId } = {}) => executor.runTestsAction({
+          slug, executionContext: context.executionContext, missionServicesFn: async () => services, stillSelected, retainedFailedRunId,
         }),
         retainedTestsFailure: revision => readRetainedTestsFailure(integration.gates, worktree, revision),
         openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, worktree, revision, failure),
@@ -229,7 +230,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
           savedRun.revision!, head, savedRun.finishedAt!, savedRun.gateRunId!);
         return adaptVerificationHistory(mission.review, evidence, [], mission.checkpoints, { scope, worktree, identity, testsRuns });
       },
-      writer: { resolveReviewEntryPin: async input => reviewEntryPin(input), recordReviewStartDecision: async () => true,
+      writer: { readReviewEntryPin: async () => null, resolveReviewEntryPin: async input => reviewEntryPin(input), recordReviewStartDecision: async () => true,
         settleReviewStartOutcomes: async () => 0 },
       readOutcomeFacts: async () => ({ review: null, runs: [] }), diagnostic: () => {},
     }));
@@ -485,6 +486,7 @@ test('shipped policy resumes an unchanged approved tests repair with one exact r
   const resumeAt = fixture.order.length;
   const resumed = await fixture.runWithShippedPolicy();
   assert.equal(fixture.order[resumeAt], `select:repair-tests:${failedHead}`);
+  assert.ok(fixture.order.slice(resumeAt).includes('recheck:run-2'));
   assert.deepEqual(resumed.launches, [], [...fixture.order, ...resumed.errors].join('\n'));
   assert.deepEqual(resumed.exits, [], resumed.errors.join('\n'));
   assert.deepEqual(fixture.commandTrace, [command, command, command]);

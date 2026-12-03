@@ -29,6 +29,19 @@ test('Codex clear is offered only for the effective active persisted block (px-0
   } finally { await page.close(); }
 });
 
+test('Board availability names the effective route while Codex clear remains family-scoped (px-0097.03)', async () => {
+  const route = { provider: 'openai', model: 'fixture-codex' };
+  const blocked = withAgents([{ ...withoutBlock, block: codexBlock.block, blockRoute: route }]);
+  assert.deepEqual(blocked.agentAvailability[0].blockRoute, route);
+  const page = await renderBoard({ board: blocked });
+  try {
+    assert.match(page.mount.querySelector('[title="Codex quota"]')?.textContent ?? '', /openai\/fixture-codex/);
+    assert.equal(codexButton(page.mount), null);
+    const expired = withAgents([{ ...withoutBlock, block: codexBlock.block, blockRoute: route }], 2000);
+    assert.equal(expired.agentAvailability[0].blockRoute, undefined);
+  } finally { await page.close(); }
+});
+
 test('Codex clear requires confirmation and refreshes authoritative availability after persistence (px-0080)', async () => {
   let refreshed = 0;
   const page = await renderBoard({ board: withAgents([codexBlock, claudeBlock]), refresh: async () => { refreshed++; } });

@@ -14,14 +14,14 @@ import { createReviewStartFailureDiagnostics } from '../adapters/review/review-s
 import { hasUnfinishedRebase } from '../adapters/git/git.js';
 
 /**
- * Bind policy evaluation and independent gate evidence to one review loop.
+ * Bind policy evaluation and execution to one review loop.
  * Tests run through the integrate workflow's claim, rebase and gate owners.
  */
 export function createPolicyActionPort(input: {
   readonly slug: string;
   readonly executionContext: LiveMissionExecutionContext;
   readonly configuration: ParallixConfiguration;
-  readonly policy: Omit<ReviewStartPolicyPorts, 'diagnostic'> & Required<Pick<PolicyActionPort, 'readIntegrationGates'>>;
+  readonly policy: Omit<ReviewStartPolicyPorts, 'diagnostic'>;
   readonly policyFactory: VerificationActionPolicyFactory;
   readonly missionServices: IntegrationMissionServices;
   /** The enclosing `px integrate` holds the integration claim, so the tests action runs under it. */
@@ -34,13 +34,13 @@ export function createPolicyActionPort(input: {
   const repairs = new RepairCheckpointService(missionServices.store);
   return {
     select: facts => selectPolicyAction(facts, { ...input.policy, diagnostic }),
-    readIntegrationGates: input.policy.readIntegrationGates,
     selectRound: facts => selectPolicyRound(facts, { ...input.policy, diagnostic }),
-    runTests: (stillSelected, selectionFailure) => runPolicyTestsAction(input.slug, {
+    runTests: (stillSelected, { retainedFailedRunId } = {}) => runPolicyTestsAction(input.slug, {
       stillSelected,
+      retainedFailedRunId,
       executionContext: input.executionContext, configuration: input.configuration,
       missionServicesFn: async () => input.missionServices, verificationActionPolicy: input.policyFactory,
-      operatorInvocation: false, integrationClaimHeld: input.integrationClaimHeld, selectionFailure,
+      operatorInvocation: false, integrationClaimHeld: input.integrationClaimHeld,
     }),
     runConcurrentTests: async preparedRevision => {
       const result = await runPolicyTestsAction(input.slug, {

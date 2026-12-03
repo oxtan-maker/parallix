@@ -160,11 +160,21 @@ const detached = (body: string) => `(${body}) >/dev/null 2>&1 3>&- 4>&- 5>&- &`;
 
 test('same-phase test gates run one command tree at a time at capacity one (TASK-2840)', async t => {
   const { root, run } = await resourceFixture(t, { resources: { test: 1, other: 1 } });
-  const testActive = 'for i in $(seq 100); do test -f worker-1 && test -f worker-2 '
-    + '&& { touch independent-overlap; exit 0; }; sleep 0.01; done; exit 1';
-  const parallelWorkers = 'worker() { touch "worker-$1"; for i in $(seq 100); do test -f independent-overlap '
-    + '&& return 0; sleep 0.01; done; return 1; }; '
-    + 'worker 1 & first=$!; worker 2 & second=$!; wait "$first" && wait "$second" && echo "end unit" >> events';
+  const pipes = spawnSync('mkfifo', ['workers-ready', 'workers-release'], { cwd: root, encoding: 'utf8' });
+  assert.equal(pipes.status, 0, pipes.error?.message ?? pipes.stderr);
+  // Open both ends so a missing peer fails at the read deadline rather than blocking on open.
+  const openPipes = 'exec 7<>workers-ready 8<>workers-release || exit 1';
+  const testActive = String.raw`
+    ${openPipes}
+    read -r -t 2 -u 7 && read -r -t 2 -u 7 && printf '\n\n' >&8
+  `.trim();
+  const parallelWorkers = String.raw`
+    ${openPipes}
+    worker() { printf '\n' >&7 && read -r -t 2 -u 8; }
+    worker & first=$!
+    worker & second=$!
+    wait "$first" && wait "$second" && echo "end unit" >> events
+  `.trim();
   const result = await run([
     { key: 'unit', command: `echo "start unit" >> events; ${detached(parallelWorkers)}`, order: 0, resource: 'test' },
     { key: 'integration-ci', command: recorded('integration-ci', 'sleep 0.02'), order: 1, resource: 'test' },

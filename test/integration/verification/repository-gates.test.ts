@@ -1,12 +1,6 @@
-//
-// Proves the two invariants the mission is built on:
-//   1. An unconfigured fixture repository invokes no lifecycle gate.
-//   2. A configured pre-handoff gate that exits non-zero blocks handoff.
-//
-// Red on the parent commit (the gate surface does not exist yet); green once
-// the implementation lands. Hermetic: the command runner is injected, so no
-// real process, Git, or worktree boundary is crossed.
-import test from 'node:test';
+// Configured gate scheduling and proof reuse with injected gate runners.
+// Proof cases use real Git in a disposable checkout.
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,6 +20,9 @@ import { loadEffectiveConfig, resolveGateResources, resolveMaxConcurrentGates, r
 import { unitGroupFailure } from '../../lib/unit-group-failure.js';
 import { elideBounceOutput } from '../../../src/application/output-elision.js';
 import { configureVerificationObservation } from '../../../src/application/ports/verification-observation.js';
+import { resolveConfiguration, workflowExecutionConfiguration } from '../../../src/composition/config.js';
+import { registerFixtureCleanup } from '../../helpers/fixture-cleanup.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 
 test('parallel unit gate retains failed assertions after a passing group for repair prompts (TASK-2637.03)', () => {
   const assertion = 'AssertionError: checkpointValidation is missing from the execute fixture';
@@ -45,46 +42,142 @@ function makeCheckout(): string {
   return dir;
 }
 
-function makeCommittedCheckout(): string {
+function makeProofCheckout(t: TestContext) {
   const checkout = makeCheckout();
-  const git = (args: string[]) => {
-    const result = spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-  };
-  git(['init']); git(['checkout', '-b', 'main']);
-  git(['config', 'user.name', 'Test User']); git(['config', 'user.email', 'test@example.com']);
-  git(['add', 'README.md']); git(['commit', '-m', 'init']);
-  return checkout;
-}
-
-test('clean-tree gates reuse only an exact successful proof and never cache failures', { concurrency: false }, async () => {
-  const checkout = makeCommittedCheckout();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'px-proof-home-'));
-  const previousHome = process.env.PARALLIX_HOME;
-  process.env.PARALLIX_HOME = home;
-  try {
-    let runs = 0;
-    const gate = [{ key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' as const }];
-    const runner: GateCommandRunner = () => ({ status: ++runs === 2 ? 1 : 0, interrupted: runs === 3, stdout: '', stderr: '' });
-    assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
-    assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).executed, 1, 'an exact proof skips the runner but remains a completed gate');
-    assert.equal(runs, 1, 'the second exact invocation reuses the pass');
-    fs.writeFileSync(path.join(checkout, 'next.txt'), 'next\n');
-    assert.equal(spawnSync('git', ['-C', checkout, 'add', 'next.txt']).status, 0);
-    assert.equal(spawnSync('git', ['-C', checkout, 'commit', '-m', 'next']).status, 0);
-    assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, false, 'a failed clean-tree gate must not create a reusable proof');
-    const cancelled = await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} });
-    assert.deepEqual([cancelled.ok, cancelled.cancelled], [false, true], 'a cancelled child reporting zero cannot create a reusable proof (px-0095.05)');
-    assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
-    assert.equal(runs, 4, 'the failed and cancelled runs were not cached and the next invocation executes');
-    fs.writeFileSync(path.join(checkout, 'README.md'), 'dirty\n');
-    assert.equal((await runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout, gates: gate, commandRunner: runner, log: () => {}, error: () => {} })).ok, true);
-    assert.equal(runs, 5, 'dirty input executes and cannot reuse');
-  } finally {
-    if (previousHome === undefined) { delete process.env.PARALLIX_HOME; } else { process.env.PARALLIX_HOME = previousHome; }
+  registerFixtureCleanup(t, () => {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(checkout, { recursive: true, force: true });
-  }
+  });
+  const git = (args: string[]) => checkoutGit(checkout, args);
+  seedGit(checkout, [
+    ['init', '--template='], ['checkout', '-b', 'main'],
+    ['config', 'user.name', 'Test User'], ['config', 'user.email', 'test@example.com'],
+    ['add', 'README.md'], ['commit', '-m', 'init'],
+  ]);
+  return { checkout, home, git };
+}
+
+function checkoutGit(checkout: string, args: string[]): string {
+  const result = spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return result.stdout.trim();
+}
+
+test('a completed same-tree rebase reuses the gate pass at its judged revision (TASK-2883.01)', async t => {
+  const { checkout, home, git } = makeProofCheckout(t);
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: home });
+  git(['checkout', '-b', 'mission/task-2883.01']);
+  fs.writeFileSync(path.join(checkout, 'README.md'), '# mission change\n');
+  git(['commit', '-am', 'mission change']);
+  const judged = git(['rev-parse', 'HEAD']);
+  const tree = git(['rev-parse', 'HEAD^{tree}']);
+  let launches = 0;
+  const run = (operation: string, generation: number) => runPhaseGates('integration', {
+    slug: 'task-2883.01', checkoutPath: checkout,
+    configuration: workflowExecutionConfiguration(configuration, operation, generation), log: () => {}, error: () => {},
+    gates: [{ key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' }],
+    commandRunner: (_command, _args, launch) => {
+      launches++;
+      assert.equal(launch.env.PARALLIX_VERIFICATION_WORKFLOW, `${generation}:${operation}`);
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal((await run('before-rebase', 1)).ok, true);
+  seedGit(checkout, [
+    ['checkout', 'main'], ['commit', '--allow-empty', '-m', 'advance base'],
+    ['checkout', 'mission/task-2883.01'], ['rebase', 'main'],
+  ]);
+  assert.notEqual(git(['rev-parse', 'HEAD']), judged);
+  assert.equal(git(['rev-parse', 'HEAD^{tree}']), tree);
+  const reused = await run('after-rebase', 2);
+  assert.equal(reused.ok, true);
+  assert.equal(launches, 1, 'a completed same-tree rebase must skip the second child');
+  assert.equal(reused.outcomes?.[0].reused, true);
+  assert.match(reused.outcomes?.[0].stdout ?? '', new RegExp(judged));
+  const proofDir = path.join(home, 'active-verification-proofs');
+  const proofs = fs.readdirSync(proofDir).map(file => JSON.parse(fs.readFileSync(path.join(proofDir, file), 'utf8')));
+  assert.deepEqual(proofs.map(proof => proof.verifiedCommit), [judged]);
+});
+
+test('clean-tree gates reuse bookkeeping with a readable proof and a finished Git operation (TASK-2883.01)', async t => {
+  const { checkout, home, git } = makeProofCheckout(t);
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: home });
+  const gate = { key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' as const };
+  const run = async () => {
+    const result = await runPhaseGates('integration', {
+      slug: 'task-2883.01', checkoutPath: checkout, configuration, gates: [gate], log: () => {}, error: () => {},
+      commandRunner: () => ({ status: 0, stdout: '', stderr: '' }),
+    });
+    assert.equal(result.ok, true);
+    return result.outcomes?.[0].reused ?? false;
+  };
+  assert.equal(await run(), false, 'missing proof runs');
+  const notes = path.join(checkout, 'backlog', 'tasks');
+  fs.mkdirSync(notes, { recursive: true });
+  fs.writeFileSync(path.join(notes, 'task.md'), 'bookkeeping\n');
+  git(['add', '.']);
+  git(['commit', '-m', 'bookkeeping']);
+  assert.equal(await run(), true, 'verification-neutral commit keeps the pass');
+  const proofDir = path.join(home, 'active-verification-proofs');
+  const proof = path.join(proofDir, fs.readdirSync(proofDir)[0]);
+  fs.writeFileSync(proof, '{');
+  assert.equal(await run(), false, 'unreadable proof runs');
+  fs.mkdirSync(path.join(checkout, '.git', 'rebase-merge'));
+  assert.equal(await run(), false, 'a clean checkout inside an unfinished rebase runs');
+  fs.rmdirSync(path.join(checkout, '.git', 'rebase-merge'));
+  assert.equal(await run(), true);
+});
+
+test('clean-tree gates run after a plan, slug or toolchain change and for dependencies (TASK-2883.01)', async t => {
+  const { checkout, home } = makeProofCheckout(t);
+  const bin = path.join(checkout, '.git', 'bin');
+  fs.mkdirSync(bin);
+  const npm = path.join(bin, 'npm');
+  fs.writeFileSync(npm, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  const gate = { key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' as const };
+  const run = async (gates = [gate], slug = 'task-2883.01') => {
+    const result = await runPhaseGates('integration', {
+      slug, checkoutPath: checkout, configuration, gates, log: () => {}, error: () => {},
+      commandRunner: () => ({ status: 0, stdout: '', stderr: '' }),
+    });
+    assert.equal(result.ok, true);
+    return result.outcomes?.[0].reused ?? false;
+  };
+  assert.equal(await run(), false);
+  assert.equal(await run(), true);
+  assert.equal(await run([{ ...gate, order: 1 }]), false, 'different plan runs');
+  const dependent = { ...gate, key: 'dependent', order: 1, after: [gate.key] };
+  assert.equal(await run([gate, dependent]), false);
+  assert.equal(await run([gate, dependent]), false, 'a dependency producer must still run');
+  assert.equal(await run([gate], 'another-mission'), false, 'different forwarded slug runs');
+  fs.appendFileSync(npm, '# toolchain changed\n');
+  assert.equal(await run(), false, 'changed toolchain runs');
+});
+
+test('clean-tree gates reuse a successful proof and run after change, failure and cancellation', async t => {
+  const { checkout, home } = makeProofCheckout(t);
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: home });
+  let runs = 0;
+  const gate = [{ key: 'verify', command: 'true', order: 0, reuse: 'clean-tree' as const }];
+  const runner: GateCommandRunner = () => ({ status: ++runs === 2 ? 1 : 0, interrupted: runs === 3, stdout: '', stderr: '' });
+  const run = () => runPhaseGates('integration', { slug: 'task-1', checkoutPath: checkout,
+    configuration, gates: gate, commandRunner: runner, log: () => {}, error: () => {} });
+  assert.equal((await run()).ok, true);
+  assert.equal((await run()).executed, 1, 'an exact proof skips the runner but remains a completed gate');
+  assert.equal(runs, 1, 'the second exact invocation reuses the pass');
+  fs.writeFileSync(path.join(checkout, 'next.txt'), 'next\n');
+  assert.equal(spawnSync('git', ['-C', checkout, 'add', 'next.txt']).status, 0);
+  assert.equal(spawnSync('git', ['-C', checkout, 'commit', '-m', 'next']).status, 0);
+  assert.equal((await run()).ok, false, 'a failed clean-tree gate must not create a reusable proof');
+  const cancelled = await run();
+  assert.deepEqual([cancelled.ok, cancelled.cancelled], [false, true], 'a cancelled child reporting zero cannot create a reusable proof (px-0095.05)');
+  assert.equal((await run()).ok, true);
+  assert.equal(runs, 4, 'the failed and cancelled runs were not cached and the next invocation executes');
+  fs.writeFileSync(path.join(checkout, 'README.md'), 'dirty\n');
+  assert.equal((await run()).ok, true);
+  assert.equal(runs, 5, 'dirty input executes and cannot reuse');
 });
 
 test("unconfigured repository runs no gate for the review preparation phase", async () => {

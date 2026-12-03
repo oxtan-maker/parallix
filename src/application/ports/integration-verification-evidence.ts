@@ -13,7 +13,10 @@ export interface IntegrationVerificationEvidencePort {
   start(_root: string, _gates: readonly { key: string; command: string }[], _context: {
     readonly missionId: MissionId;
     readonly operatorInvocation: boolean;
+    readonly retainedFailedRunId?: string;
   }): Promise<{
+    /** Passing outcomes that the receipt writer verified against this run's inputs and plan. */
+    readonly retainedPasses?: readonly RetainedIntegrationGatePass[];
     /** Settles the run; resolves after any outward publication of the terminal result. */
     complete(_outcomes: readonly IntegrationGateEvidenceOutcome[],
       _disposition: 'passed' | 'failed' | 'cancelled'): boolean | Promise<boolean>;
@@ -36,10 +39,24 @@ export interface IntegrationGateEvidenceOutcome {
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
   /** Bounded tail of a failed gate's captured output. */
   diagnostics?: string;
+  reusedFrom?: { readonly gateRunId: string; readonly revision: string; readonly result: 'passed' };
 }
 
+export type RetainedIntegrationGatePass = IntegrationGateEvidenceOutcome & {
+  exitCode: 0; result: 'passed'; reusedFrom: NonNullable<IntegrationGateEvidenceOutcome['reusedFrom']>;
+};
+
 /** Clean-tree proof reuse requested by the repository gate executor. */
+export interface ReusableGateProofOptions {
+  context: string;
+  configuration?: ParallixConfiguration;
+}
+
 export interface ReusableVerificationProofPort {
-  readReusableVerificationProof(_command: string, _root: string, _options: { context: string; configuration?: ParallixConfiguration }): { ok: boolean; identity?: string; error?: string };
-  writeReusableVerificationProof(_command: string, _root: string, _options: { context: string; configuration?: ParallixConfiguration; expectedIdentity?: string }): { ok: boolean; identity?: string; error?: string };
+  readCleanTreeGateProof(_command: string, _root: string, _options: ReusableGateProofOptions): {
+    ok: boolean; identity?: string; error?: string; judgedRevision?: string;
+  };
+  writeCleanTreeGateProof(_command: string, _root: string, _options: ReusableGateProofOptions & {
+    expectedIdentity: string; failed: boolean;
+  }): { ok: boolean; error?: string };
 }

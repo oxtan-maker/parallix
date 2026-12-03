@@ -1,5 +1,6 @@
 import type { OperationalHistoryEntry, BoardLaneEventEntry, ReboundRepairHistoryEntry } from '../ports/operation-history.js';
 import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
+import type { RunLaunchHistory } from '../run-launch-history.js';
 import type { ReportingWindow } from '../../domain/decision-window.js';
 import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import { flowElapsedOwnership, type FlowElapsedOwnership } from './flow-elapsed-ownership.js';
@@ -39,7 +40,7 @@ export interface VerificationStatisticsInput {
   readonly operations: readonly WorkflowOperation[];
   readonly lifecycle: readonly BoardLaneEventEntry[];
   readonly runs?: readonly RunRecord[];
-  readonly flowRuns?: readonly RunRecord[]; // per-Mission FLOW runs; narrower than the repository-wide `runs`
+  readonly flowLaunchHistory?: ReadonlyMap<string, RunLaunchHistory>;
   /** Applied-at boundary of the durable workflow return-stage producer. */
   readonly returnProvenanceCutover?: string;
   readonly reboundRepairs?: readonly ReboundRepairHistoryEntry[]; // staged rows are return-stage producers

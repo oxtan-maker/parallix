@@ -17,6 +17,7 @@ import { makeExecutePorts } from '../../../fixtures/execute-mission-ports.js';
 function request(overrides: Partial<BoardCommandRequest> = {}): BoardCommandRequest {
   return {
     operationId: 'integrate-op',
+    actor: 'board',
     kind: 'integrate:merge' as const,
     missionId: 'task-2429',
     missionStatusAtRequest: 'integration',
@@ -25,7 +26,8 @@ function request(overrides: Partial<BoardCommandRequest> = {}): BoardCommandRequ
   };
 }
 
-function controllerFor(status: MissionStatus = 'integration', integrate = async (_slug: string): Promise<void> => {}) {
+function controllerFor(status: MissionStatus = 'integration',
+  integrate = async (_slug: string, _operatorInvocation?: boolean): Promise<void> => {}) {
   const effects: string[] = [];
   let writes = 0;
   const store = {
@@ -37,7 +39,9 @@ function controllerFor(status: MissionStatus = 'integration', integrate = async 
   };
   const controller = new BoardCommandController(makeExecutePorts().ports, undefined, {
     integrate: {
-      async executeForSlug(slug: string) { effects.push('integrate:' + slug); await integrate(slug); },
+      async executeForSlug(slug: string, operatorInvocation?: boolean) {
+        effects.push('integrate:' + slug); await integrate(slug, operatorInvocation);
+      },
     },
   }, undefined, store);
   return { controller, effects, writes: () => writes };
@@ -52,6 +56,15 @@ test('task-2429: integrate:merge reads current authority then invokes the integr
   assert.deepEqual(result.value, { slug: 'task-2429' });
   assert.deepEqual(effects, ['load', 'integrate:task-2429']);
   assert.equal(writes(), 0, 'completion remains the next authoritative projection, not a controller write');
+});
+
+test('only an operator or board request can supply human approval during integration (PX-0095.10)', async () => {
+  const approvals: (boolean | undefined)[] = [];
+  const { controller } = controllerFor('integration', async (_slug, operatorInvocation) => { approvals.push(operatorInvocation); });
+  for (const actor of ['board', 'operator', 'automation'] as const) {
+    assert.equal((await controller.dispatch(request({ actor }))).status, 'completed');
+  }
+  assert.deepEqual(approvals, [true, true, false]);
 });
 
 test('task-2429: a gate failure returns failure with no completed-state transition', async () => {

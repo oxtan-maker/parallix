@@ -174,6 +174,7 @@ test('stranded active mission dispatches active:execute through ExecuteMissionSe
   });
   const controller = new BoardCommandController(ports);
   const result = await controller.dispatch({
+    actor: 'board',
     operationId: 'op-2518',
     kind: 'active:execute',
     missionId: 'task-stranded',

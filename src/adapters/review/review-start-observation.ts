@@ -37,11 +37,11 @@ export function reviewStartObservationBinding(bindings: ReviewStartObservationBi
 
 /** Bind the same evaluator and bounded diagnostics to the integration evidence boundary. */
 export function testsActionObservationBinding(policy: Omit<ReviewStartPolicyPorts, 'diagnostic'> | undefined,
-  log: (_message: string) => void, selectionFailure?: ReviewStartFailure): IntegrationTestsActionObservationPort | undefined {
+  log: (_message: string) => void): IntegrationTestsActionObservationPort | undefined {
   if (!policy) { return undefined; }
   const diagnostic = createReviewStartFailureDiagnostics(log);
   return {
-    observe: async facts => { await observePolicyTestsStart({ ...facts, ...(selectionFailure && { selectionFailure }) }, { ...policy, diagnostic }); },
+    observe: async facts => { await observePolicyTestsStart(facts, { ...policy, diagnostic }); },
     settle: async facts => {
       await settleTestsStartOutcome(facts.missionId, facts.gateRunId, facts.passed, { ...policy, diagnostic },
         REVIEW_START_OBSERVATION_DEADLINE_MS, facts.finishedAt);

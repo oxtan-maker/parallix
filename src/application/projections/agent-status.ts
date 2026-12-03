@@ -25,6 +25,7 @@ export function projectAgentAvailability(
       available: agent.launcherAvailable && remaining === 0,
       blockedForMs: remaining,
       reason: unavailableReason(agent, remaining),
+      ...(remaining > 0 && agent.blockRoute ? { blockRoute: agent.blockRoute } : {}),
       ...(remaining > 0 && agent.runtimeBlocked ? { runtimeBlocked: true as const } : {}),
       expiresAtMs: remaining > 0 && agent.block.kind === 'until' ? agent.block.untilMs : null,
       limit: remaining > 0 && agent.block.kind !== 'none' ? agent.block.reason : null,

@@ -255,6 +255,7 @@ export async function postWorkflowReview(
     readReviewStateFn?: ReviewStateReader;
     executionContext: LiveMissionExecutionContext;
     revision?: string;
+    expectedRevisions?: readonly string[];
     reviewIdentity?: string;
     forgejoUser?: string;
     getPrAuthorFn?: typeof getPrAuthor;
@@ -320,7 +321,10 @@ async function postPreparedWorkflowReview(
   if (!prepared.ok || prepared.published) { return prepared.ok ? { ok: true } : prepared; }
   log(fmt.status('INFO', `Submitting review outcome "${outcome}" on ${branch} as ${reviewIdentity}...`));
   const posted = await runProviderPublication(slug, prepared.publication, missionStore,
-    () => postReviewFn(branch, token, outcome, prepared.body, { forgejoUser: reviewIdentity, reviewIdentity, rootDir: worktree, configuration: options.configuration }),
+    () => postReviewFn(branch, token, outcome, prepared.body, {
+      forgejoUser: reviewIdentity, reviewIdentity, rootDir: worktree, configuration: options.configuration,
+      expectedRevisions: options.expectedRevisions,
+    }),
     describeProviderFailure, prepared.claimToken);
   if (!posted.ok) { error(fmt.status('FAIL', `Could not submit review: ${posted.error}`)); return posted; }
   log(fmt.status('PASS', `Review outcome "${outcome}" posted on PR for ${branch}.`));

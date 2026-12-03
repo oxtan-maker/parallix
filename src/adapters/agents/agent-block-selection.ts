@@ -11,6 +11,7 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
  */
 import { AgentBlockService } from '../../application/services/agent-block-service.js';
 import { CONFIG_PATH, readAgentConfig } from './agent-config.js';
+import { resolveAgentBlockAuthority } from './agent-block-authority.js';
 import { WORKFLOW_AGENT_NAMES } from './agent-family-names.js';
 
 export interface BlockContext {
@@ -101,7 +102,8 @@ export async function defaultRuntimeBlockedFamilies(configuration?: ParallixConf
     const state = await initOperatorState({ configuration });
     const now = Date.now();
     const results = await new AgentBlockService(new SqliteBlocklistRepository(state.db)).queryAll(WORKFLOW_AGENT_NAMES, now);
-    return new Set(results.filter((result) => result.blocked).map((result) => result.agent));
+    const config = readAgentConfig(CONFIG_PATH, { configuration });
+    return new Set(results.filter((result) => resolveAgentBlockAuthority(result.agent, result, config, now).blocked).map((result) => result.agent));
   } catch (_err) {
     return new Set();
   }

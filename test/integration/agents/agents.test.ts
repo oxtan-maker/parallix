@@ -1,6 +1,5 @@
 import { spawnAndTee } from '../../../src/adapters/process/spawn-tee.js';
 import { missionId as fixtureMissionId } from '../../../src/domain/mission.js';
-import { agentFamily as fixtureAgentFamily } from '../../../src/domain/agents.js';
 import type { AgentLauncherInput, AgentProcessResult } from '../../../src/adapters/agents/agent-process-types.js';
 import type { SessionMarkerPort } from '../../../src/application/domain-ports.js';
 import { agentFamily } from '../../../src/domain/agents.js';
@@ -57,10 +56,10 @@ test('a recovery launch uses the fresh-session marker port', async () => {
 });
 
 test('startAgent sessionPolicy keeps the normal marker while fresh recovery bypasses it', async () => {
-  const markerCalls = { shouldResume: 0, find: 0, save: 0, delete: 0 };
+  const markerCalls = { findResumable: 0, find: 0, save: 0, delete: 0 };
   const sessionMarkerPort = {
-    shouldResume: async () => (markerCalls.shouldResume++, true),
-    find: async (id, role) => (markerCalls.find++, { missionId: id, role, agent: agentFamily('claude'), lastLaunched: '2026-08-01T00:00:00Z', sessionId: 'durable-normal-session' }),
+    find: async () => (++markerCalls.find, null),
+    findResumable: async (id, role) => (markerCalls.findResumable++, { missionId: id, role, agent: agentFamily('claude'), lastLaunched: '2026-08-01T00:00:00Z', sessionId: 'durable-normal-session' }),
     save: async () => { markerCalls.save++; },
     delete: async () => { markerCalls.delete++; },
   } satisfies SessionMarkerPort;
@@ -1777,7 +1776,7 @@ test('startAgent passes resume:false to claude on the first launch and writes a 
   try {
     let writes = 0;
     const sessionMarkerPort = {
-      shouldResume: async () => false,
+      findResumable: async () => null,
       find: async () => null,
       save: async (marker) => {
         writes += 1;
@@ -1821,7 +1820,7 @@ test('startAgent passes resume:false to claude on the first launch and writes a 
 
 test('startAgent rejects instead of reporting launch success when session persistence fails', async () => {
   const sessionMarkerPort = {
-    shouldResume: async () => false,
+    findResumable: async () => null,
     find: async () => null,
     save: () => { throw new Error('injected marker failure'); },
     delete: async () => {}
@@ -1850,11 +1849,11 @@ test('startAgent passes resume:true to claude when a matching marker exists', as
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'startagent-resume-hit-'));
   try {
     const sessionMarkerPort = {
-      shouldResume: async (missionId, role, agent) => {
+      findResumable: async (missionId, role, agent) => {
         assert.equal(missionId, 'task-1025');
         assert.equal(role, 'execute');
         assert.equal(agent, 'claude');
-        return true;
+        return { missionId, role, agent, lastLaunched: new Date().toISOString(), sessionId: null };
       },
       find: async () => null,
       save: async () => {},
@@ -1891,50 +1890,38 @@ test('startAgent passes resume:true to claude when a matching marker exists', as
   }
 });
 
-test('startAgent does not pass --continue to non-resume-capable launchers even with a marker', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'startagent-codex-noresume-'));
-  try {
-    // Even if shouldResume reported true, codex's launcher does not support
-    // a per-call resume flag; the resume option must be dropped silently.
-    const sessionMarkerPort = {
-      shouldResume: async () => true,
-      find: async () => ({
-        missionId: fixtureMissionId('task-1025'),
-        role: 'execute',
-        agent: fixtureAgentFamily('codex'),
-        lastLaunched: new Date().toISOString(),
-        sessionId: null
-      }),
-      save: async () => {},
-      delete: async () => {}
-    } satisfies SessionMarkerPort;
-
-    const result = await startAgent('act-on-review', { configuration: resolveConfiguration(process.env),
-      prompt: 'Address review.',
-      worktree: tmpRoot,
-      agent: 'codex',
-      isAgentBlockedFn: () => false,
-      slug: 'task-1025',
-      role: 'implementer',
-      sessionMarkerPort,
-      log: () => {}
-    });
-
-    // Codex args do not contain --continue.
-    assert.ok(result.invocation != null);
-    assert.equal(result.invocation.args.includes('--continue'), false);
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  }
+test('startAgent sends no resume request or session ID to a non-resume-capable launcher', async t => {
+  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'startagent-noresume-'));
+  t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  const sessionMarkerPort: SessionMarkerPort = {
+    findResumable: async () => { throw new Error('Unexpected resume check'); },
+    find: async () => { throw new Error('Unexpected marker lookup'); },
+    save: async () => {},
+    delete: async () => {},
+  };
+  await startAgent('active', { configuration: resolveConfiguration(process.env),
+    prompt: 'Execute the mission.',
+    worktree,
+    agent: 'vibe',
+    isAgentBlockedFn: () => false,
+    assertAgentSupportedFn: () => {},
+    resolveAgentModelFn: () => null,
+    slug: 'task-1025',
+    role: 'implementer',
+    sessionMarkerPort,
+    log: () => {},
+    launchAgentFn: input => {
+      assert.equal(input.resume, false);
+      assert.equal(input.sessionId, null);
+      return { result: { status: 0, stdout: '', stderr: '' } };
+    },
+  });
 });
 
 test('startAgent maps reviewer to review and forwards the checked port to the launcher', async () => {
   const sessionMarkerPort: SessionMarkerPort = {
-    shouldResume: async (_missionId, role) => {
-      assert.equal(role, 'review');
-      return false;
-    },
-    find: async (_missionId, role) => {
+    find: async () => null,
+    findResumable: async (_missionId, role) => {
       assert.equal(role, 'review');
       return null;
     },
@@ -1979,7 +1966,7 @@ test('startAgent rejects unsupported session marker roles before launching', asy
       slug: 'task-2322.09',
       role: 'reviewing',
       sessionMarkerPort: {
-        shouldResume: async () => false,
+        findResumable: async () => null,
         find: async () => null,
         save: async () => {},
         delete: async () => {}
@@ -2344,7 +2331,9 @@ test('startAgent launch failure with signal retries next agent', async () => {
       const result = await withPathLaunchers({
         opencode: 'if (process.argv.includes("--help")) process.exit(0); setTimeout(() => process.kill(process.pid, "SIGKILL"), 20);',
         vibe: 'if (process.argv.includes("--help")) process.exit(0); process.exit(0);'
-      }, () => startAgent('draft', { configuration: resolveConfiguration(process.env),
+      }, () => startAgent('draft', {
+        // SIGKILL can persist a family block. Keep it in this case's operator state.
+        configuration: resolveConfiguration({ ...process.env, PARALLIX_HOME: path.join(tmpRoot, 'operator') }),
         prompt: 'Execute.',
         worktree: tmpRoot,
         selectAgentFn: (step, opts) => {

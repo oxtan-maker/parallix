@@ -36,14 +36,14 @@ function availableActions(artifact: PolicyArtifact): ReadonlySet<PolicyActionNam
 }
 
 /** Constrain the POMDP to actions legal for the durable verdict record. */
-function permittedActions(artifact: PolicyArtifact, record: BeliefRecord): ReadonlySet<PolicyActionName> {
+function permittedActions(artifact: PolicyArtifact, record: BeliefRecord, testsFailureCurrent: boolean): ReadonlySet<PolicyActionName> {
   const available = availableActions(artifact);
   if (record.failed.length > 0) {
     return new Set(record.failed.flatMap(check => {
       const repair = `repair-${check}` as PolicyActionName;
       return [
         ...(available.has(check) ? [check] : []),
-        ...(available.has(repair) ? [repair] : []),
+        ...(available.has(repair) && (check !== 'tests' || testsFailureCurrent) ? [repair] : []),
       ];
     }));
   }
@@ -58,11 +58,12 @@ export function recommend(
   artifact: PolicyArtifact,
   belief: readonly number[],
   record: BeliefRecord,
+  testsFailureCurrent = true,
 ): PolicyRecommendation {
   const invalid = invalidBelief(belief, artifact.states.length);
   if (invalid) { return { kind: 'invalid-belief', reason: invalid }; }
   const probabilities = passProbabilities(artifact, belief);
-  const permitted = permittedActions(artifact, record);
+  const permitted = permittedActions(artifact, record, testsFailureCurrent);
   let best: { readonly action: PolicyActionName; readonly value: number } | undefined;
   for (const vector of artifact.vectors) {
     const action = POLICY_ACTION_NAMES.find(candidate => candidate === vector.action);

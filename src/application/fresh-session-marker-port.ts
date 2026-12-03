@@ -10,5 +10,5 @@ export const FRESH_SESSION_MARKER_PORT: SessionMarkerPort = {
   find: async () => null,
   save: async () => {},
   delete: async () => {},
-  shouldResume: async () => false,
+  findResumable: async () => null,
 };

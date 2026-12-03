@@ -13,7 +13,7 @@
     },
     "verificationPolicy": {
       "type": "object",
-      "description": "The verification policy is always active. An unusable or absent artifact records its reason and starts no automatic verification work.",
+      "description": "Omit artifact to use the shipped time policy. A missing, unreadable, or invalid configured artifact fails configuration loading.",
       "properties": {
         "artifact": { "type": "string", "pattern": "\\S" }
       }
@@ -157,7 +157,7 @@
                     "command": { "type": "string", "description": "Exact runnable shell command. No trailing prose or outcome language." },
                     "order": { "type": "number", "description": "Sort key; gates run in ascending order. Defaults to 0." },
                     "after": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Same-phase gate keys that must complete before this gate starts." },
-                    "reuse": { "type": "string", "enum": ["never", "clean-tree"], "description": "never (default) always executes. clean-tree may reuse only an exact passing clean committed-tree proof; use only for deterministic side-effect-free verification." },
+                    "reuse": { "type": "string", "enum": ["never", "clean-tree"], "description": "never (default) always executes. clean-tree may reuse a passing proof on Git-equivalent clean inputs and a matching gate plan, checkout, and toolchain. Use for deterministic side-effect-free verification." },
                     "resource": { "type": "string", "minLength": 1, "description": "Optional name of an adapters.gates.resources entry. The gate waits for that shared resource slot before launching and releases it after its process tree settles." }
                   }
                 }

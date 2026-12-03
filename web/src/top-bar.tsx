@@ -112,6 +112,9 @@ export function TopBar({ snapshot, analytics, onNavigate, onCreate, onClearCodex
             <span style={{ color: familyAccent(metric.family), fontWeight: 700, fontSize: TYPE.meta, letterSpacing: TRACK.normal }}>
               {metric.family}
             </span>
+            {metric.blockRoute && <span style={{ color: C.dim, fontSize: TYPE.meta }}>
+              {`${metric.blockRoute.provider}/${metric.blockRoute.model}`}
+            </span>}
             <span style={{ color: C.dim, fontSize: TYPE.meta }}>{sessionsText(metric)}</span>
             {clearable && <span style={{ color: C.cyan, fontSize: TYPE.meta }}>{clearingCodex ? 'Clearing…' : 'Clear…'}</span>}
           </Pill>;

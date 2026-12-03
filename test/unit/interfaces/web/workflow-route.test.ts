@@ -54,16 +54,18 @@ test('production-decorated admission stays durable, idempotent and queryable wit
 test("workflow admission carries review identity and its stale-status guard without a measurement payload (TASK-2822)", async () => {
   let received: BoardCommandRequest | undefined;
   let status = 0;
+  let refreshed = false;
   const reply = { code(value: number) { status = value; return this; }, type() { return this; }, send() {} } as unknown as FastifyReply;
   const dispatcher: BoardCommandDispatcher = { canExecute: () => true, dispatch: async () => failure('execution', 'unused'),
     admit: async request => { received = request; return failure('conflict', 'stale Mission version'); } };
   await admitWebWorkflow(reply, dispatcher, { kind: 'review:submit', missionId: 'task-test', missionStatusAtRequest: 'active',
-    requestKey: 'delivery' } as WebCommandRequest, () => {});
+    requestKey: 'delivery' } as WebCommandRequest, () => { refreshed = true; });
   assert.equal(status, 409);
+  assert.equal(refreshed, true, 'the refusal refreshes the projection before it is returned (PX-0095.10)');
   assert.equal(received?.payload, undefined);
   assert.equal(received?.missionStatusAtRequest, 'active');
   assert.equal(received?.requestKey, 'delivery');
-  assert.equal(received?.operatorInvocation, undefined, 'plain browser review cannot acknowledge a human-only stop');
+  assert.equal(received?.actor, 'board', 'plain browser review reaches admission with Board authority');
 });
 
 test('web Stop run answers only after settlement and preserves pending-stop guidance (TASK-2839)', async () => {
@@ -98,7 +100,7 @@ test('authenticated web review carries ordinary review capability and no minted 
     requestKey: 'resume-once' }, () => {});
   assert.equal(received?.kind, 'review:submit');
   assert.deepEqual([...received!.capabilities], ['review:submit']);
-  assert.equal(received?.operatorInvocation, undefined, 'the transport cannot mint generic operator authority');
+  assert.equal(received?.actor, 'board', 'the transport cannot mint generic operator authority');
   assert.equal(received?.invocation, undefined, 'the transport cannot supply CLI argv');
 });
 

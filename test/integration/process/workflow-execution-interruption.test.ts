@@ -27,7 +27,7 @@ test('direct active Ctrl+C settles execution before retry (TASK-2792)', async t 
   assert.ok(provider.identity);
   const original = (await fixture.service.current(fixture.slugs[0]))!;
   assert.ok(original.owner);
-  assert.notEqual((await fixture.service.admit({ operationId: 'conflicting-retry', missionId: fixture.slugs[0], kind: 'active:execute', capabilities: new Set(['active:execute']) })).status, 'accepted');
+  assert.notEqual((await fixture.service.admit({ actor: 'board', operationId: 'conflicting-retry', missionId: fixture.slugs[0], kind: 'active:execute', capabilities: new Set(['active:execute']) })).status, 'accepted');
   child.kill('SIGINT');
   const [code] = await exited;
   assert.notEqual(code, 0);
@@ -38,5 +38,5 @@ test('direct active Ctrl+C settles execution before retry (TASK-2792)', async t 
   const processes = new WorkflowProcessAdapter(bundle.cli, fixture.root, fixture.configuration);
   assert.equal(await processes.alive(original.owner!), false);
   assert.equal(await processes.alive(provider), false);
-  assert.equal((await fixture.service.admit({ operationId: 'active-retry', missionId: fixture.slugs[0], kind: 'active:execute', capabilities: new Set(['active:execute']) })).status, 'accepted');
+  assert.equal((await fixture.service.admit({ actor: 'board', operationId: 'active-retry', missionId: fixture.slugs[0], kind: 'active:execute', capabilities: new Set(['active:execute']) })).status, 'accepted');
 });

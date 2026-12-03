@@ -17,6 +17,9 @@ import { checkoutTestTmpdir, linkSharedTsxCache } from './lib/test-tmpdir.js';
 import { assertValidTestLayout } from './lib/test-layout-validation.js';
 import { MEMORY_BOUNDARY_ENV, MEMORY_LIMIT_ENV, classifyWorkload, formatBreachReport, MEMORY_SCOPE_ENV, resolveMemoryBoundaryPolicy } from '../src/adapters/process/test-memory-policy.js';
 import { assertRunnerHealth, RUNNER_HEALTH_EXIT_STATUS, defaultUserRuntimeDir, forgetScope, scopeCgroupDir, scopeResult, watchScope, wrapInScope } from '../src/adapters/process/test-memory-cgroup.js';
+import { tryCoveredEarlyCi } from './lib/covered-early-ci-runner.js';
+import { KUB2_OPT_IN } from './lib/covered-early-ci.js';
+import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_RESULT_DIR } from './lib/covered-shard-result.js';
 
 // A verifier may be launched from an operator checkout while it is validating
 // a mission worktree. Capture that selected root once and use it for every
@@ -47,14 +50,21 @@ if (fs.existsSync(path.join(testRoot, 'lib', 'test-categories.ts'))) {
 // include-all contract that replaced c8.
 const coverageEnabled = process.env.PARALLIX_TEST_COVERAGE === '1'
   || process.env.PARALLIX_TEST_COVERAGE === 'true';
-const plan = buildTestRunPlan({ executionRoot, requestedArgs: process.argv.slice(2), coverage: coverageEnabled });
+const incomingArgs = process.argv.slice(2);
+const shardFlag = incomingArgs[0];
+const shardWorkers = shardFlag === `${SHARD_ARG}=5` ? 5 : shardFlag === `${SHARD_ARG}=4` ? 4 : undefined;
+const shardDir = shardWorkers !== undefined ? process.env[SHARD_RESULT_DIR] : undefined;
+if (shardWorkers !== undefined && (!shardDir || !coverageEnabled || incomingArgs.length < 2)) {
+  throw new Error('Covered CI shard is missing coverage, result destination or suite assignment');
+}
+const requestedArgs = shardDir ? ['--integration-ci', ...incomingArgs.slice(1)] : incomingArgs;
+const plan = buildTestRunPlan({ executionRoot, requestedArgs, coverage: coverageEnabled, coveredCiShardWorkers: shardWorkers });
 const { testNode, nodeArgs, runsIntegrationSuite, runsIntegrationCiSuite, unitTestHeadroomMs } = plan;
 
-const requestedArgs = process.argv.slice(2);
 const memoryPolicy = resolveMemoryBoundaryPolicy({
   boundaryMode: process.env[MEMORY_BOUNDARY_ENV],
   limitMiB: process.env[MEMORY_LIMIT_ENV],
-  workload: classifyWorkload({ requestedArgs, integration: runsIntegrationSuite, local: plan.runsIntegrationLocalSuite, coverage: coverageEnabled }),
+  workload: classifyWorkload({ requestedArgs: shardDir ? ['--integration-ci'] : requestedArgs, integration: runsIntegrationSuite, local: plan.runsIntegrationLocalSuite, coverage: coverageEnabled }),
   hostedRunner: onGitHubActions(),
 });
 try {
@@ -70,9 +80,19 @@ try {
   process.exit(RUNNER_HEALTH_EXIT_STATUS);
 }
 
-const coverageDestination = runsIntegrationCiSuite
+const coverageDestination = shardDir ? path.join(shardDir, SHARD_NATIVE_LCOV) : runsIntegrationCiSuite
   ? path.join(executionRoot, 'coverage', '.lcov-integration-ci.info')
   : path.join(executionRoot, 'coverage', '.lcov-unit.info');
+try {
+  if (memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination)) {
+    process.exit(0);
+  }
+} catch (error) {
+  console.error(error);
+  process.exit(1);
+}
+const shardRawDir = shardDir ? path.join(shardDir, 'raw') : undefined;
+if (shardRawDir) { fs.mkdirSync(shardRawDir); }
 const nodeArgsWithCoverage = coverageEnabled
   ? withCoverageReporters(nodeArgs, coverageDestination)
   : nodeArgs;
@@ -83,8 +103,9 @@ if (coverageEnabled) {
 // unset the argv above is used unchanged.
 const fileTimingProfile = resolveFileTimingProfile({
   executionRoot,
-  requestedArgs: process.argv.slice(2),
+  requestedArgs,
   nodeArgs: nodeArgsWithCoverage,
+  ...(shardDir ? { env: { [PROFILE_ENV]: path.join(shardDir, SHARD_PROFILE) } } : {}),
 });
 const suiteNodeArgs = fileTimingProfile?.nodeArgs ?? nodeArgsWithCoverage;
 const fastUnit = process.env.PARALLIX_FAST_UNIT === '1';
@@ -208,11 +229,17 @@ if (runsIntegrationSuite && fs.existsSync(path.join(testRoot, 'fixtures', 'workf
   await bundleWorkflowChild();
 }
 runnerRoots.prepareChild();
+if (shardDir && launch.unit) {
+  fs.writeFileSync(path.join(shardDir, 'scope'), launch.unit + '\n', { flag: 'wx' });
+}
+const shardStartedAt = Date.now();
 const child = spawn(launch.command, launch.args, {
   stdio: ['inherit', 'pipe', 'pipe'],
   cwd: executionRoot,
   env: {
     ...process.env,
+    [KUB2_OPT_IN]: '',
+    ...(shardRawDir ? { NODE_V8_COVERAGE: shardRawDir, [SHARD_RESULT_DIR]: '' } : {}),
     ...(launch.unit !== null ? { [MEMORY_SCOPE_ENV]: launch.unit } : {}),
     // Coverage is a reporting profile for the pre-integration population.
     // Its instrumentation timing is not a hermetic per-test performance
@@ -385,5 +412,10 @@ child.on('close', (code, signal) => {
   // Clean up roots before propagating failure status.
   cleanupRunnerOwnedRoots();
 
-  process.exit((code ?? 0) || (suiteExceeded ? 1 : 0));
+  const status = (code ?? 0) || (suiteExceeded ? 1 : 0);
+  if (status === 0 && shardDir) {
+    try { finishCoveredShard({ root: executionRoot, dir: shardDir, suites: plan.testFiles, testNode, startedAt: shardStartedAt }); }
+    catch (error) { console.error(error); process.exit(1); }
+  }
+  process.exit(status);
 });

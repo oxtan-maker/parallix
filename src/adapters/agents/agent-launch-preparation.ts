@@ -2,17 +2,17 @@ import { reportAuthorizedActivity, authorizedOperationGeneration, authorizedOper
 import { git } from '../git/git.js';
 import * as fmt from "../../application/presentation/cli-format.js";
 import { resolveReviewArtifactDir } from "../config/product-config.js";
-import { RESUME_CAPABLE, LAUNCHERS, resolveNoOutputWatchdogConfig, resolveCustomLauncher } from "./launcher-selection.js";
+import { RESUME_CAPABLE, resolveNoOutputWatchdogConfig, resolveConfiguredAgentRoute } from "./launcher-selection.js";
 import { filterBlockedFallback } from "./agent-block-selection.js";
 import { resolveSandboxProfile } from "../process/bubblewrap.js";
 import { selectConfinement, supportsNativeSandbox, ConfinementBlockedError, isBubblewrapDisabled, isBubblewrapAvailable, BUBBLEWRAP_COMMAND } from "../process/confinement.js";
 import { tryAcquireCustomCapacity, waitForCustomCapacity, type CustomCapacityReservation } from "./custom-capacity.js";
 import { FRESH_SESSION_MARKER_PORT } from "../../application/fresh-session-marker-port.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
-import type { SessionRole } from "../../domain/session.js";
+import type { SessionRole, SessionRouteKey } from "../../domain/session.js";
 import type { StartAgentLoopState, StartAgentLoopDeps, PreparedLaunch } from './agent-launch-context.js';
 import { isAgentPoolExhaustionError, agentPoolExhaustedError } from './agent-launch-outcome.js';
-import { normalizeSessionRole, defaultSessionMarkerPort, sessionMissionId, sessionAgentFamily } from './agent-launch-authority.js';
+import { normalizeSessionRole, defaultSessionMarkerPort, sessionMissionId, sessionAgentFamily, fingerprintSessionRoute } from './agent-launch-authority.js';
 
 
 async function applyRecoveryPolicy(state: StartAgentLoopState, deps: StartAgentLoopDeps): Promise<void> {
@@ -27,6 +27,15 @@ async function applyRecoveryPolicy(state: StartAgentLoopState, deps: StartAgentL
 
 function recoveryFallback(candidates: string[], eligible: readonly string[], step: string): string[] {
   return step === 'act-on-review' ? candidates.filter(family => eligible.includes(family)) : candidates;
+}
+
+function refuseBlockedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, scope: string): void {
+  const chosen = state.chosen!;
+  deps.refuseFallbackWhenPinned(`${scope} currently blocked by the block authority`);
+  deps.log(fmt.status('WARN', `Agent "${fmt.agent(chosen)}" ${scope} is currently blocked; rerouting via selectAgent for step "${deps.step}".`));
+  state.blocked.add(chosen);
+  state.tried.add(chosen);
+  state.chosen = undefined;
 }
 
 /**
@@ -60,7 +69,7 @@ export async function selectAndGateAgent(state: StartAgentLoopState, deps: Start
       // Last-resort escape hatch: a runtime-blocked family is never a valid
       // fallback, so filter it out before picking one (SC 2/SC 3).
       const fallbackCandidates = recoveryFallback(filterBlockedFallback(excludeList, blockedPool.blocked), blockedPool.eligible, deps.step);
-      const fallbackAgent = fallbackCandidates.find((a: string) => !state.launched.has(a));
+      const fallbackAgent = fallbackCandidates.find((a: string) => !state.launched.has(a) && !state.blocked.has(a));
       if (fallbackAgent !== undefined) {
         state.chosen = fallbackAgent;
         return true;
@@ -77,15 +86,7 @@ export async function selectAndGateAgent(state: StartAgentLoopState, deps: Start
       throw agentPoolExhaustedError(deps.step, state);
     }
   } else if (await deps.isAgentBlockedFn(state.chosen)) {
-    deps.refuseFallbackWhenPinned('currently blocked by the block authority');
-    // Pre-launch blocklist gate. An explicit `agent:` override (e.g. a pinned
-    // reviewer/implementer carried over from the mission's Review) bypasses
-    // selectAgent's blocklist filter. Without this check, a known-blocked
-    // family is relaunched immediately and the harness wastes a retry hitting
-    // the same limit. Reroute through normal selection on the next iteration.
-    deps.log(fmt.status('WARN', `Pinned agent "${fmt.agent(state.chosen)}" is currently blocked; rerouting via selectAgent for step "${deps.step}".`));
-    state.tried.add(state.chosen);
-    state.chosen = undefined;
+    refuseBlockedLaunch(state, deps, 'family');
     return true;
   }
   try {
@@ -131,34 +132,39 @@ export async function admitCustomCapacity(state: StartAgentLoopState, deps: Star
     chosen: undefined,
     tried: new Set([...state.tried, "custom"]),
     launched: new Set(state.launched),
+    blocked: new Set(state.blocked),
     agentErrors: new Map(state.agentErrors),
   };
+  let alternative: string;
   try {
     const probeDeps = { ...deps, exclude: [] as string[] };
-    while (await selectAndGateAgent(probe, probeDeps)) {}
+    while (true) {
+      if (await selectAndGateAgent(probe, probeDeps)) { continue; }
+      const candidate = probe.chosen!;
+      if (candidate === 'custom') { return { kind: 'wait' }; }
+      const { blockRoute } = resolveConfiguredAgentRoute(candidate, deps.worktree, deps.configuration, deps.resolveAgentModelFn);
+      if (!await deps.isAgentBlockedFn(candidate, blockRoute)) {
+        alternative = candidate;
+        break;
+      }
+      refuseBlockedLaunch(probe, probeDeps, blockRoute ? `route ${blockRoute.provider}/${blockRoute.model}` : 'family');
+    }
   } catch (err) {
     if (!isAgentPoolExhaustionError(err)) {
       deps.log(fmt.status("WARN", `Custom-agent capacity alternative probe failed: ${(err as Error).message}`));
     }
     return { kind: "wait" };
   }
-  if (!probe.chosen || probe.chosen === "custom") { return { kind: "wait" }; }
-
-  deps.log(fmt.status("INFO", `Custom-agent capacity is saturated; switching step "${deps.step}" to ${fmt.agent(probe.chosen)} instead of waiting.`));
-  state.chosen = probe.chosen;
+  deps.log(fmt.status("INFO", `Custom-agent capacity is saturated; switching step "${deps.step}" to ${fmt.agent(alternative)} instead of waiting.`));
+  state.chosen = alternative;
   return { kind: "switched" };
 }
 
 
-/**
- * Resolve everything the launch needs: launcher (custom runners included),
- * session resume, prompt and model, and the custom-capacity reservation.
- * Waits for custom capacity before returning a launch reservation.
- */
-async function resolveLaunchSession(deps: StartAgentLoopDeps, chosen: string) {
+async function resolveLaunchSession(deps: StartAgentLoopDeps, chosen: string, routeKey: SessionRouteKey | undefined) {
   const { opts, worktree, slug, role, log } = deps;
-  let resume = false;
-  let sessionId: string | null = null;
+  const canResume = RESUME_CAPABLE.has(chosen);
+  let marker = null;
   let launchSessionMarkerPort: SessionMarkerPort | undefined;
   let sessionRole: SessionRole | null = null;
   if (worktree && slug && role) {
@@ -166,20 +172,22 @@ async function resolveLaunchSession(deps: StartAgentLoopDeps, chosen: string) {
     launchSessionMarkerPort = opts.sessionPolicy === 'fresh-ephemeral'
       ? FRESH_SESSION_MARKER_PORT
       : deps.sessionMarkerPort || await defaultSessionMarkerPort(worktree, deps.configuration);
-    resume = RESUME_CAPABLE.has(chosen) &&
-      await launchSessionMarkerPort.shouldResume(
+    if (canResume) {
+      marker = await launchSessionMarkerPort.findResumable(
         sessionMissionId(slug),
         sessionRole,
         sessionAgentFamily(chosen),
+        routeKey,
       );
-    const marker = await launchSessionMarkerPort.find(sessionMissionId(slug), sessionRole);
-    sessionId = marker?.sessionId ?? null;
+    }
   }
+  const resume = marker !== null;
+  const sessionId = marker?.sessionId ?? null;
   if (slug && role) {
     if (resume) {
       log(fmt.status('INFO', `Resuming ${fmt.agent(chosen)} session for ${fmt.slug(slug)} (${role}).${sessionId ? ` Session: ${sessionId}` : ''}`));
-    } else if (RESUME_CAPABLE.has(chosen)) {
-      log(fmt.status('INFO', `No prior ${fmt.agent(chosen)} session for ${fmt.slug(slug)} (${role}); launching fresh.`));
+    } else if (canResume) {
+      log(fmt.status('INFO', `No compatible ${fmt.agent(chosen)} session for ${fmt.slug(slug)} (${role}); launching fresh.`));
     }
   }
 
@@ -237,6 +245,19 @@ function launchConfinement(state: StartAgentLoopState, deps: StartAgentLoopDeps)
 
 export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps): Promise<PreparedLaunch | null> {
   const chosen = state.chosen || '';
+  const { worktree, configuration, launchAgentFn } = deps;
+  const { runner, launcher, model, provider, blockRoute } = resolveConfiguredAgentRoute(chosen, worktree, configuration, deps.resolveAgentModelFn);
+  if (blockRoute && await deps.isAgentBlockedFn(chosen, blockRoute)) {
+    refuseBlockedLaunch(state, deps, `route ${blockRoute.provider}/${blockRoute.model}`);
+    return null;
+  }
+  const launch = {
+    launcher: launchAgentFn ?? launcher,
+    runner: launchAgentFn ? null : runner,
+    model,
+    blockRoute,
+    sessionRouteKey: chosen === 'custom' || model !== null ? fingerprintSessionRoute(runner, model, provider) : undefined,
+  };
   let admitted: CustomCapacityReservation | null = null;
   if (chosen === 'custom') {
     const admission = await admitCustomCapacity(state, deps);
@@ -246,19 +267,17 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
   state.tried.add(chosen);
   state.launched.add(chosen);
   try {
-    return await assembleLaunch(state, deps, chosen, admitted);
+    return await assembleLaunch(state, deps, chosen, admitted, launch);
   } catch (err) {
     admitted?.release();
     throw err;
   }
 }
 
-async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null): Promise<PreparedLaunch> {
+async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null,
+  launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'blockRoute' | 'sessionRouteKey'>): Promise<PreparedLaunch> {
   const { step, log, opts, worktree } = deps;
-
-  const { launcher, runner } = deps.launchAgentFn ? { launcher: deps.launchAgentFn, runner: null }
-    : chosen === 'custom' ? resolveCustomLauncher(worktree)
-      : { launcher: LAUNCHERS[chosen], runner: chosen };
+  const { runner, model } = launch;
   const customRunner = chosen === 'custom' ? runner ?? undefined : undefined;
   log(fmt.status('INFO', `Selected agent for step "${step}": ${fmt.agent(chosen, chosen, customRunner)}${state.iteration > 1 ? ` (attempt ${state.iteration})` : ''}`));
 
@@ -270,12 +289,6 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
   // a caller-supplied env.FORGEJO_USER cannot override it.
   const agentEnv: NodeJS.ProcessEnv = { ...deps.env, NODE_V8_COVERAGE: undefined, FORGEJO_USER: chosen };
 
-  // Decide whether to resume the agent's prior session for this (slug, role).
-  // Only honored when the caller passed slug+role+worktree AND the previous
-  // marker matches the chosen agent family (a fallback to a different family
-  // invalidates the prior session).
-  const { resume, sessionId, launchSessionMarkerPort, sessionRole } = await resolveLaunchSession(deps, chosen);
-
   // Resolve the prompt string. If a function was provided, call it with the
   // currently chosen agent name (architecture migration). This ensures that if startAgent
   // falls back to a different family after a limit hit, the fallback agent
@@ -286,13 +299,10 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
     actualPrompt = actualPrompt.replace(/\bpx (?=[a-z-])/g, `${cli} `);
   }
 
-  // Resolve the per-family model override (adapters.agents.models[chosen]).
-  // null when the family is not configured, in which case the launcher omits
-  // the model flag entirely and the agent uses its own default.
-  const model = deps.resolveAgentModelFn(chosen, worktree || process.cwd());
   if (model) {
     log(fmt.status('INFO', `Using configured model for ${fmt.agent(chosen)}: ${model}`));
   }
+  const session = await resolveLaunchSession(deps, chosen, launch.sessionRouteKey);
 
   const watchdogConfig = resolveNoOutputWatchdogConfig(deps.noOutputWatchdog, step, deps.configuration);
 
@@ -320,5 +330,5 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
       log(fmt.status('INFO', 'Custom-agent capacity is saturated; waiting for an available slot.'));
     }, root => tryAcquireCustomCapacity(root, deps.configuration))
     : null;
-  return { launcher, runner, agentEnv, resume, sessionId, launchSessionMarkerPort, sessionRole, actualPrompt, model, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };
+  return { ...launch, agentEnv, ...session, actualPrompt, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };
 }

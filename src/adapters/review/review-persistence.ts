@@ -15,6 +15,10 @@ import {
 import { parseReviewFindings } from './review-round.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
 import { parseReviewPublication } from './review-publication.js';
+import { missionId } from '../../domain/mission.js';
+import { currentReviewRound, type ReviewEventRecord } from '../../domain/review.js';
+import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
+import { isEffectiveReviewerResult } from '../../domain/reviewer-result.js';
 
 function publicationComplete(reference: string | null | undefined): boolean {
   const publication = parseReviewPublication(reference);
@@ -94,23 +98,46 @@ export function reviewLoopBindings(store: MissionStore, lifecycleService?: Missi
   const reviewerOutput = async (
     slug: string,
     reviewer: string,
-    options: Parameters<typeof consumeReviewerArtifacts>[2],
+    _options: Parameters<typeof consumeReviewerArtifacts>[2],
   ) => {
-    const worktree = options.executionContext.missionWorktree;
-    const state = await persistence.readReviewState(slug, worktree);
-    if (!state) { return { consumed: false }; }
-    const events = await persistence.readAllEvents(slug, { rootDir: worktree });
-    const outcome = [...events].reverse().find((event) =>
-      event.event_type === 'reviewer_outcome' && event.round === state.round && event.actor === reviewer
-      && publicationComplete(event.followup_reference)
-      && Date.parse(event.timestamp) >= Date.parse(state.startedAt),
-    );
-    if (!outcome?.verdict) { return { consumed: false }; }
-    const findings = [...events].reverse().find((event) =>
-      event.event_type === 'reviewer_findings' && event.round === state.round && event.actor === reviewer
-      && Date.parse(event.timestamp) >= Date.parse(state.startedAt),
-    );
-    return reviewerConsumeOutcome(outcome.verdict, parseReviewFindings(findings?.content ?? ''), reviewer, false, false, () => {});
+    const loaded = await store.load(missionId(slug));
+    if (loaded.kind !== 'found' || !loaded.mission.review) { return { consumed: false }; }
+    const review = loaded.mission.review;
+    const round = currentReviewRound(review);
+    const revision = reviewerRequirementRevision(round);
+    const startedAt = Date.parse(round.startedAt);
+    const events = review.reviewEvents.filter(event => event.roundNumber === round.number
+      && event.actor === reviewer && Date.parse(event.createdAt) >= startedAt);
+    const readFindings = (matches: (_event: ReviewEventRecord) => boolean) =>
+      parseReviewFindings(events.findLast(event => event.eventType === 'reviewer_findings' && matches(event))?.content ?? '');
+    const localResult = (verdict: string, createdAt: string) => {
+      const decision = verdict === 'approve' ? 'approved' : verdict === 'request-changes' ? 'changes-requested' : undefined;
+      return round.reviewerResults?.findLast(candidate => candidate.agentFamily === reviewer
+        && candidate.decision === decision && isEffectiveReviewerResult(candidate)
+        && Date.parse(candidate.publishedAt) <= Date.parse(createdAt));
+    };
+
+    for (const outcome of events.toReversed()) {
+      const { verdict } = outcome;
+      if (outcome.eventType !== 'reviewer_outcome' || !verdict) { continue; }
+      const publication = parseReviewPublication(outcome.followUpReference);
+      if (publication) {
+        if (publication.revision !== revision || publication.state !== 'completed') { continue; }
+        const findings = readFindings(event => {
+          const reference = parseReviewPublication(event.followUpReference);
+          return reference?.revision === revision && reference.attempt === publication.attempt;
+        });
+        return reviewerConsumeOutcome(verdict, findings, reviewer, false, false, () => {});
+      }
+
+      // Local outcome events follow the durable result. Legacy events without a
+      // matching result only have the round's original revision as evidence.
+      const result = localResult(verdict, outcome.createdAt);
+      if ((result?.revision ?? round.subject.revision) !== revision) { continue; }
+      const findings = result?.findings ?? readFindings(event => !parseReviewPublication(event.followUpReference));
+      return reviewerConsumeOutcome(verdict, findings, reviewer, false, false, () => {});
+    }
+    return { consumed: false };
   };
   const implementerOutput = async (
     slug: string,

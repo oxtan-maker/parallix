@@ -3,6 +3,7 @@ export { FRESH_SESSION_MARKER_PORT } from './fresh-session-marker-port.js';
 import type { AttentionAction, AttentionItem, AttentionReason } from './projections/board.js';
 import type { BoardLane } from './projections/mission-board.js';
 import { agentIsWorking } from './projections/mission-board.js';
+import type { MissionCard } from './projections/mission-board.js';
 import { DEFAULT_REBOUND_ATTEMPTS } from './rebound-kernel.js';
 
 /**
@@ -39,12 +40,14 @@ export function isLeadLane(lane: BoardLane): boolean {
 export interface AttentionObservation {
   readonly missionId: string;
   readonly lane: BoardLane;
+  readonly missionVersion?: MissionCard['missionVersion'];
   /** Why the board is asking for attention. This is the failure evidence. */
   readonly reason: AttentionReason;
   /** The typed command the board advertises for this item, as an operator sees it. */
   readonly action: AttentionAction | null;
   /** Ownership may temporarily fence actions even when no agent is working. */
   readonly owned?: boolean;
+  readonly waiting?: boolean;
   /** True while current work is credible (`live` or `unverified`). */
   readonly working: boolean;
   /** What the current work says, for the operator-facing record. */
@@ -97,7 +100,7 @@ export interface SupervisorPort {
    */
   readonly liveness: (_missionId: string) => Promise<MissionLiveness>;
   /** Run the command the attention item advertises, through its existing use case. */
-  readonly runAction: (_missionId: string, _action: AttentionAction, _observation?: AttentionObservation, _signal?: AbortSignal) => Promise<void>;
+  readonly runAction: (_missionId: string, _action: AttentionAction, _observation?: AttentionObservation, _signal?: AbortSignal) => Promise<ActionRefusal | void>;
   /**
    * Claim the mission for exclusive supervised work across local lead runs.
    * Returns the release, or null when another run holds it.
@@ -120,8 +123,16 @@ export interface SupervisorPort {
 export interface MissionLiveness {
   /** True while current work is credible (`live` or `unverified`). */
   readonly working: boolean;
+  /** Existing work must settle or its absence must be confirmed. */
+  readonly waiting?: boolean;
+  /** Current Board action, when the liveness reader also projects the card. */
+  readonly action?: AttentionAction | null;
   /** What the current work says, for the operator-facing record. */
   readonly detail: string | null;
+}
+
+export interface ActionRefusal {
+  readonly detail: string;
 }
 
 /** A pause in progress. `cancel` is idempotent and safe after `elapsed`. */
@@ -236,15 +247,23 @@ export function observationFromAttention(item: AttentionItem, headSha: string | 
   return {
     missionId: String(item.missionId),
     lane: card.lane,
+    missionVersion: card.missionVersion,
     reason: item.reason,
     action: item.action,
     owned: Boolean(card.workflowOperation),
+    waiting: card.reviewRecovery?.action === 'refuse-unconfirmed' || card.reviewRecovery?.action === 'stop-and-confirm',
     working: agentIsWorking(card),
     workingDetail: card.currentWork
       ? `${card.currentWork.phase} — ${card.currentWork.summary} (${card.currentWork.freshness}, ${card.currentWork.updatedAt})`
       : null,
-    progress: [
+    progress: attentionProgress(card, item.action, headSha),
+  };
+}
+
+function attentionProgress(card: MissionCard, action: AttentionAction | null, headSha: string | null): string {
+  return [
       card.lane,
+      card.missionVersion ?? '-',
       card.gate,
       card.reviewRound ?? '-',
       card.reviewPhase ?? '-',
@@ -254,8 +273,7 @@ export function observationFromAttention(item: AttentionItem, headSha: string | 
       card.workflowOperation?.id ?? '-',
       card.workflowOperation?.generation ?? '-',
       card.workflowOperation?.phase ?? '-',
-      item.action?.kind ?? '-',
-    ].join('|'),
-  };
+      action?.kind ?? '-',
+    ].join('|');
 }
 

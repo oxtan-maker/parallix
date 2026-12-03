@@ -90,7 +90,7 @@ test('the tests action records the gate run and integrate refuses it without sta
   const slug = 'task-2003';
   // This case owns the integration verdict. The feature case exercises reusable repository verification.
   await withLifecycleFixture({ slug, title: 'Recorded Gate Failure Refusal', reusableVerification: false }, async fixture => {
-    const { tmpRoot, repoRoot, cli, postIntegrateHookLines } = fixture;
+    const { tmpRoot, repoRoot, stateHome, cli, postIntegrateHookLines } = fixture;
     const worktree = fixture.worktreePath(slug);
     const markers = path.join(tmpRoot, 'gate-markers');
     const independentMarkers = ['failing', 'passing', 'second'];
@@ -118,7 +118,7 @@ test('the tests action records the gate run and integrate refuses it without sta
       assert.equal(recorded.revision, testedRevision, 'the failed receipt identifies the revision seen by the gate');
     });
 
-    await t.test('integrate routes a red run through review and preserves its evidence (TASK-2872.02, TASK-2877.01)', async () => {
+    await t.test('integrate gives a stopped red run back to operator review and preserves its evidence (TASK-2872.02, TASK-2877.01)', async () => {
       const recorded = readIntegrationGateResult(worktree);
       assert.equal(recorded?.status, 'failed');
       const gateCalls = independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8'));
@@ -126,7 +126,14 @@ test('the tests action records the gate run and integrate refuses it without sta
       const candidateBefore = runGit(worktree, ['rev-parse', 'HEAD']);
       const integrate = await cli(['integrate', slug], { cwd: worktree, allowFailure: true, invokeFromTarget: true });
       const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;
-      assert.match(integrateOutput, /POMDP selected repair-tests .* continuing through review/);
+      assert.match(integrateOutput, /Review stopped for task-2003: IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED\. Run .* review task-2003 to resume verification/);
+      const authority = new DatabaseSync(path.join(stateHome, 'parallix.db'), { readOnly: true });
+      try {
+        const stop = authority.prepare('SELECT intervention_reason FROM mission_reviews WHERE mission_id = ?').get(slug);
+        assert.equal(stop?.intervention_reason, 'IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED');
+      } finally {
+        authority.close();
+      }
       assert.doesNotMatch(integrateOutput, /Repository gate \(integration\): /, 'px integrate must not start an integration gate');
       assert.deepEqual(fs.readdirSync(markers).sort(), independentMarkers, 'px integrate started no additional gate');
       assert.deepEqual(independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8')), gateCalls,

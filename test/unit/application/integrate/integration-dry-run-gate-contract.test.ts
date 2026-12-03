@@ -11,6 +11,8 @@ import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../../../src/application/verification-policy/belief.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
+import type { OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
+import { OperationalHistoryService } from '../../../../src/application/services/operational-history-service.js';
 import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 import { MissionCheckpointService } from '../../../../src/application/mission-checkpoint-service.js';
@@ -19,7 +21,7 @@ import { verifiedPolicyTestsReceipt } from '../../../../src/domain/repair-covera
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
-import { changeRevision, currentReviewRound, replaceCurrentRound } from '../../../../src/domain/review.js';
+import { changeRevision, currentReviewRound, replaceCurrentRound, requestReviewIntervention } from '../../../../src/domain/review.js';
 import { integrationContext } from '../../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
@@ -115,7 +117,7 @@ test('integration asks POMDP only while evidence is missing, including after Git
       return { ok: true, entries, record: verificationHistoryRecord(entries), tests: failed ? 'failed' : 'unobserved' };
     },
     identity: { branchHead: () => revision, changeIdentity: () => revision, onlyBookkeepingSince: () => false },
-    writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async input => reviewEntryPin(input),
+    writer: { recordReviewStartDecision: async () => true, readReviewEntryPin: async () => null, resolveReviewEntryPin: async input => reviewEntryPin(input),
       settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
     diagnostic: failure => { throw new Error(failure.message); },
@@ -131,7 +133,8 @@ test('integration asks POMDP only while evidence is missing, including after Git
     landing: { createAbort: reason => new Error(reason) },
   });
   const select = (options: Parameters<typeof checkIntegrationVerification>[5]) => quiet(() => checkIntegrationVerification(
-    integrationContext({ slug }), { kind: 'found', mission, version: missionVersion(1) }, ports, history, factory, options));
+    integrationContext({ slug, approval: { ok: true, operatorApproved: true } }),
+    { kind: 'found', mission, version: missionVersion(1) }, ports, history, factory, options));
   assert.equal(await select({ record: true, dryRun: false, continueReview: async next => {
     assert.equal(next, slug);
     calls.push('review');
@@ -150,6 +153,101 @@ test('integration asks POMDP only while evidence is missing, including after Git
   assert.match((await select({ dryRun: false }))?.tests ?? '', /recorded run green/,
     'Git-backed evidence admits landing even without a merge vector');
   assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select', 'select']);
+});
+
+test('integration identifies a dirty candidate before writing approval or starting verification', async () => {
+  const slug = 'task-dirty-candidate';
+  const detail = 'selected execution root is not finalized (dirty tree): /fixture/mission';
+  const loaded = { kind: 'found' as const, version: missionVersion(1), mission: fixtureMission(slug, { status: 'review' }) };
+  const ports = stubIntegrateWorkflowPorts({
+    gates: { captureFinalIntegrationTree: () => ({ ok: false, error: detail }) },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const history = {
+    recordIntegrationValidation: async () => assert.fail('dirty candidate recorded validation'),
+    loadAllByTypeForMission: async () => assert.fail('dirty candidate looked up approval'),
+    recordHumanReviewPass: async () => assert.fail('dirty candidate recorded approval'),
+  };
+  await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }), loaded, ports, history,
+    () => assert.fail('dirty candidate invoked policy'), { record: true, dryRun: false })),
+  { message: `Cannot read the integration candidate for ${slug}: ${detail}` });
+});
+
+test('operator integration consumes a stopped review without dispatching more automated work (PX-0095.10)', async () => {
+  const slug = 'task-stopped-integration';
+  const revision = '9'.repeat(40);
+  const review = requestReviewIntervention(approvedReview(slug), {
+    requestedBy: 'workflow', requestedAt: '2026-12-03T10:00:00Z', reason: 'action limit 40 reached',
+  });
+  const mission = fixtureMission(slug, { status: 'review', review });
+  const rows: OperationalHistoryEntry[] = [];
+  const history = {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => rows,
+    recordHumanReviewPass: async (pass: HumanReviewPass) => {
+      rows.push({ eventType: HUMAN_REVIEW_PASS_EVENT, eventData: JSON.stringify(pass), createdAt: '2026-12-03T10:01:00Z' });
+    },
+  };
+  let passed = false;
+  const ports = stubIntegrateWorkflowPorts({
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: revision }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(revision) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => passed ? { current: true, carried: null, revision, status: 'passed',
+        gateRunId: 'stopped-review-green', gates, outcomes: passedGateOutcomes } : null,
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const integrate = () => checkIntegrationVerification(integrationContext({ slug }), {
+    kind: 'found', version: missionVersion(1), mission,
+  }, ports, history, () => assert.fail('stopped automation invoked policy scheduling'), {
+    record: true, dryRun: false, continueReview: async () => assert.fail('stopped automation entered review'),
+  });
+  await assert.rejects(integrate, /needs current passing tests.*action limit 40 reached/);
+  assert.equal(rows.length, 0, 'missing tests prevent approval publication');
+  passed = true;
+  assert.match((await integrate())?.tests ?? '', /recorded run stopped-review-green/);
+  assert.equal(rows.length, 0, 'admission leaves the pass to the approval publication owner');
+});
+
+test('a dry run on an unpinned Mission appends no review-entry assignment (TASK-2887.02)', async () => {
+  const slug = 'task-preview-unpinned';
+  const revision = '9'.repeat(40);
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const mission = fixtureMission(slug, { status: 'review', review: approvedReview(slug) });
+  const rows: OperationalHistoryEntry[] = [];
+  const history = new OperationalHistoryService({
+    findAll: async () => rows,
+    findByType: async type => rows.filter(row => row.eventType === type),
+    findByTypeForMission: async type => rows.filter(row => row.eventType === type),
+    append: async row => { rows.push(row); },
+    appendIdempotent: async row => { rows.push(row); return true; },
+    clear: async () => { rows.length = 0; },
+  });
+  const factory = (): ReviewStartPolicyPorts => ({
+    configuration: { artifact: 'synthetic.json' }, repositoryId: mission.repositoryId, targetBranch: 'main', operationId: null,
+    loadPolicy: () => ({ kind: 'artifact', hash: 'synthetic-hash', artifact: parsed.artifact }),
+    readHistory: async () => ({ ok: true, entries: [], record: verificationHistoryRecord([]), tests: 'unobserved' }),
+    identity: { branchHead: () => revision, changeIdentity: () => revision, onlyBookkeepingSince: () => false },
+    writer: history,
+    readOutcomeFacts: async () => ({ review: null, runs: [] }),
+    diagnostic: failure => { throw new Error(failure.message); },
+  });
+  const ports = stubIntegrateWorkflowPorts({
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: revision }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(revision) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => null,
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }),
+    { kind: 'found', mission, version: missionVersion(1) }, ports, history, factory, { dryRun: true })),
+  /needs current .*passing tests.*Next action is tests/);
+  assert.deepEqual(rows, [], 'the preview read history and elected no pin');
 });
 
 test('operator admission with durable history respects the repository gate opt-in (TASK-2457)', async () => {
@@ -382,6 +480,14 @@ test('tests certify matching checkpoints independently and recover a recorded pa
   assert.equal(store.mission().checkpoints[2].repair?.verified, false);
 
   const startedAt = new Date(Date.now() + 2000).toISOString();
+  const recorded = { ...passedRun('recorded-green'), startedAt, finishedAt: startedAt };
+  const carried = await testsAction({ store, previous: { ...recorded, outcomes: recorded.outcomes.map((outcome, index) =>
+    index === 1 ? { ...outcome, reusedFrom: { gateRunId: 'earlier-run', revision: HEAD, result: 'passed' } } : outcome) },
+    result: receipt({ ok: false, error: 'still failing', failedGate: bad, outcomes: [passedGateOutcomes[0], bad] }) });
+  const fresh = await carried.run();
+  assert.ok(fresh.kind === 'completed' && fresh.verdict === 'failed', 'a reused pass cannot certify another outstanding repair (TASK-2883.03)');
+  assert.deepEqual(carried.calls, ['rebase', 'gates', 'release']);
+  assert.equal(store.mission().checkpoints[2].repair?.verified, false);
   const restarted = await testsAction({ store, previous: { ...passedRun('recorded-green'), startedAt, finishedAt: startedAt } });
   const green = await restarted.run();
   assert.ok(green.kind === 'completed' && green.verdict === 'passed' && green.recorded);
@@ -483,7 +589,7 @@ test('the tests executor consults policy before a gate run and returns the settl
       return { ok: true, entries, record: verificationHistoryRecord(entries), tests: evaluations > 1 ? 'failed' : 'unobserved' };
     },
     identity: { branchHead: () => HEAD, changeIdentity: () => HEAD, onlyBookkeepingSince: () => false },
-    writer: { recordReviewStartDecision: async () => true, resolveReviewEntryPin: async input => reviewEntryPin(input),
+    writer: { recordReviewStartDecision: async () => true, readReviewEntryPin: async () => null, resolveReviewEntryPin: async input => reviewEntryPin(input),
       settleReviewStartOutcomes: async () => 0 },
     readOutcomeFacts: async () => ({ review: null, runs: [] }),
     diagnostic: failure => { throw new Error(failure.message); },
@@ -578,19 +684,23 @@ test('the review tests executor settles a whole red run before repair (TASK-2877
 for (const [name, previous] of [
   ['failed', { ...passedRun('run-1'), status: 'failed' as const, outcomes: [{ ...plan[0], exitCode: 7 }] }],
   ['cancelled', { ...passedRun('run-1'), status: 'cancelled' as const, outcomes: [{ ...plan[0], exitCode: null }] }],
+  ['running', { ...passedRun('run-1'), status: 'running' as const, outcomes: [] }],
   ['partial-plan', passedRun('run-1', HEAD, [plan[0]])],
   ['other-plan', passedRun('run-1', HEAD, plan.map(gate => ({ ...gate, command: `${gate.command} --changed` })))],
   ['unidentified', passedRun(null)],
   ['non-current', { ...passedRun('run-1'), current: false }],
   ['duplicated-outcome', { ...passedRun('run-1'), outcomes: [...passedRun('run-1').outcomes, passedRun('run-1').outcomes[0]!] }],
 ] as const) {
-  test(`a ${name} exact-head record never stands in for the tests action; the selected tests action runs once and returns the red result (TASK-2859.14)`, async () => {
+  test(`a ${name} receipt forces fresh tests on the same or equivalent candidate (TASK-2859.14, TASK-2883.02)`, async () => {
     const failedGate = { ...gates[0], exitCode: 7, stdout: '', stderr: 'unit defect' };
-    const fixture = await testsAction({ previous, result: receipt({ ok: false, executed: 1, failedGate, outcomes: [failedGate], error: 'red gate' }) });
-    const outcome = await fixture.run();
-    assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'the selected gate run returns to the policy');
-    assert.equal(outcome.kind === 'completed' && outcome.verdict, 'failed');
-    assert.equal(outcome.kind === 'completed' && outcome.recorded, false);
+    for (const prior of [previous, { ...previous, revision: 'e'.repeat(40) }]) {
+      const fixture = await testsAction({ previous: prior,
+        result: receipt({ ok: false, executed: 1, failedGate, outcomes: [failedGate], error: 'red gate' }) });
+      const outcome = await fixture.run();
+      assert.deepEqual(fixture.calls, ['rebase', 'gates', 'release'], 'the selected gate run returns to the policy');
+      assert.equal(outcome.kind === 'completed' && outcome.verdict, 'failed');
+      assert.equal(outcome.kind === 'completed' && outcome.recorded, false);
+    }
   });
 }
 

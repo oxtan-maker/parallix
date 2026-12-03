@@ -929,7 +929,12 @@ function reviewPayload(body: string, event: string, commit_id: string | null) { 
 
 function mutationFailure(error: string): PrMutationResult { return { ok: false, data: null, status: null, statusCode: null, stderr: null, error }; }
 
-function postReview(branch: string, token: string, outcome: string, summary: string, options: ForgejoOptions = {}): PrMutationResult {
+function reviewHeadMatches(head: string | null, expected: string | undefined, covered: readonly string[] | undefined): boolean {
+  return (!expected || head === expected) && (!covered || (head !== null && covered.includes(head)));
+}
+
+function postReview(branch: string, token: string, outcome: string, summary: string,
+  options: ForgejoOptions & { expectedRevisions?: readonly string[] } = {}): PrMutationResult {
   /** @type {{apiCall?: Function, resolvePrNumber?: Function, forgejoUser?: string}} */
   const {
     apiCall = forgejoApi,
@@ -948,7 +953,7 @@ function postReview(branch: string, token: string, outcome: string, summary: str
   if (!prNumber) {return { ok: false, data: null, status: null, statusCode: null, stderr: null, error: 'pr-not-found' };}
 
   const commit_id = reviewHead(scopedApi, prNumber, token);
-  if (options.expectedRevision && commit_id !== options.expectedRevision) { return mutationFailure('revision-drift'); }
+  if (!reviewHeadMatches(commit_id, options.expectedRevision, options.expectedRevisions)) { return mutationFailure('revision-drift'); }
 
   const event = /** @type {'APPROVED'|'REQUEST_CHANGES'|'COMMENT'|undefined} */ (REVIEW_OUTCOME_MAP[outcome as keyof typeof REVIEW_OUTCOME_MAP]);
   if (!event) {return { ok: false, data: null, status: null, statusCode: null, stderr: null, error: `unsupported-outcome: ${outcome}` };}

@@ -10,7 +10,7 @@ import type { Mission } from '../../domain/mission.js';
 import { missionId } from '../../domain/mission.js';
 import { currentReviewRound, reviewStatus } from '../../domain/review.js';
 import { isUnpaidPolicyTestsRepair, retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
-import { recordedApprovalCoverage } from '../approval-coverage.js';
+import { approvalRecoveryRequirement, recordedApprovalCoverage } from '../approval-coverage.js';
 import { durableHumanHandoff } from '../review-recovery.js';
 import type { ApprovalCoverage } from '../../domain/approval-coverage.js';
 import { isFreshOperatorRevocationRound } from './round.js';
@@ -28,6 +28,17 @@ type Output = Pick<LoopContext, 'emit' | 'exit'>;
 
 export function entryHasHumanEscalation(persisted: ReviewLoopState | null): persisted is ReviewLoopState {
   return Boolean(persisted?.metadata.humanEscalationReason);
+}
+
+/** Keep an operator's request on the round they entered when preparation opens a successor. */
+export function reviewRequestAfterPreparation(request: ReviewLoopRequest, route: Exclude<ReviewEntryRoute, 'stop'>,
+  enteredRound: number | undefined, prepared: ReviewLoopState | null): ReviewLoopRequest {
+  if (route === 'recovered') { return { ...request, operatorOverrideRound: null }; }
+  if (request.operatorInvocation && request.operatorOverrideRound === undefined
+    && enteredRound !== undefined && prepared && prepared.round > enteredRound) {
+    return { ...request, operatorOverrideRound: enteredRound };
+  }
+  return request;
 }
 
 function isOperatorRevocationRecovery(request: ReviewLoopRequest,
@@ -90,9 +101,10 @@ async function reconcileApprovedEntry(request: ReviewLoopRequest, start: Start, 
 
 function backgroundApprovalEntry(slug: string, round: number, coverage: ApprovalCoverage | null,
   retainedRepair: boolean, ports: ReviewLoopPorts, out: Output): ReviewEntryRoute {
-  if (coverage?.kind === 'unverifiable') { return stopUnknownCoverage(slug, coverage, ports, out); }
-  if (!retainedRepair && coverage?.kind !== 'stale') { return 'continue'; }
-  const blocker = retainedRepair ? 'Retained verification' : 'Stale approval recovery';
+  const requirement = approvalRecoveryRequirement(coverage, retainedRepair);
+  if (!requirement) { return 'continue'; }
+  if (requirement.kind === 'approval-evidence') { return stopUnknownCoverage(slug, requirement, ports, out); }
+  const blocker = requirement.kind === 'retained-verification' ? 'Retained verification' : 'Stale approval recovery';
   ports.output.error(`${blocker} for ${slug} is waiting for a direct operator review of approved round ${round}. Run px review ${slug}.`);
   out.exit(1);
   return 'stop';
@@ -104,7 +116,7 @@ function stopEntry(slug: string, diagnostic: string, ports: ReviewLoopPorts, out
   return 'stop';
 }
 
-function stopUnknownCoverage(slug: string, coverage: Extract<ApprovalCoverage, { kind: 'unverifiable' }>, ports: ReviewLoopPorts, out: Output): 'stop' {
+function stopUnknownCoverage(slug: string, coverage: { readonly round: number; readonly reason: string }, ports: ReviewLoopPorts, out: Output): 'stop' {
   return stopEntry(slug, `cannot verify approval coverage for round ${coverage.round}: ${coverage.reason}. Restore the revision evidence and retry px review ${slug}`, ports, out);
 }
 

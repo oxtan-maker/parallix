@@ -95,7 +95,7 @@ async function runActive(args: string[], options: ActiveOptions, cancellation: {
 
 async function executeActiveCommand({ cancellation, operatorInvocation, activityActor, controller, controllerFactory, service, serviceFactory, rootDir, renderProgress, operationId, slug, agent, reviewer }: ActiveExecution) {
   const dispatcher = controller || (typeof controllerFactory === 'function' ? await controllerFactory(rootDir, renderProgress) : null);
-  if (dispatcher) { return dispatcher.dispatch({ kind: 'active:execute', missionId: slug, operationId, agent, reviewer, activityActor, capabilities: new Set(['active:execute']), detached: false, operatorInvocation, cancellation }); }
+  if (dispatcher) { return dispatcher.dispatch({ kind: 'active:execute', missionId: slug, operationId, agent, reviewer, activityActor, capabilities: new Set(['active:execute']), detached: false, actor: operatorInvocation ? 'operator' : 'automation', cancellation }); }
   const executeService = service || (typeof serviceFactory === 'function' ? await serviceFactory(rootDir, renderProgress) : null);
   if (!executeService) { throw new Error('active command requires an injected execute-mission service'); }
   return executeService.execute({ cancellation, operatorInvocation, operationId, slug, agent, reviewer: reviewer ?? undefined, capabilities: new Set(['active:execute']) });

@@ -15,6 +15,7 @@ import type { AgentRunIdentity } from '../../domain/agent-run.js';
 
 import type { RunHistoryErrorKind, RunHistoryFileSystem, RunHistoryRef, RunRecord, RunStreamName } from '../run-history-types.js';
 import type { RunShowResult, RunSummary } from '../run-history.js';
+import type { RunLaunchHistory } from '../run-launch-history.js';
 
 /** Repository and Mission scope, using the existing domain identities. */
 export type MissionTerminalScope = Pick<AgentRunIdentity, 'repositoryId' | 'missionId'>;
@@ -195,6 +196,8 @@ export interface MissionTerminalCapability {
   page(_mission: string, _request: MissionHistoryPageRequest): ({ readonly ok: true } & MissionHistoryPage) | MissionHistoryError;
   /** Attributed retained runs, newest first, with what could not be attributed. */
   history(_mission: string): { readonly ok: true; readonly runs: readonly RunSummary[]; readonly unattributed: readonly string[] } | MissionHistoryError;
+  /** Verified legacy launches and unresolved coverage in retained transcripts. */
+  legacyLaunchHistory(_mission: string, _recordingAt: number, _recordedIds: ReadonlySet<string>): ({ readonly ok: true } & RunLaunchHistory) | MissionHistoryError;
   search(_mission: string, _query: MissionHistorySearchQuery): ({ readonly ok: true } & MissionHistorySearchResult) | MissionHistoryError;
   /** The bytes one citable reference names, bounded. */
   show(_mission: string, _ref: RunHistoryRef, _context: number): RunShowResult | MissionHistoryError;

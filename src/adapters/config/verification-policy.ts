@@ -2,17 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parsePolicyArtifact } from '../../application/verification-policy/policy-artifact.js';
-import type { PolicyArtifactLoader, PolicyLoadResult, VerificationPolicyConfiguration } from '../../application/ports/verification-policy.js';
+import type { PolicyLoadResult, VerificationPolicyConfiguration } from '../../application/ports/verification-policy.js';
+import { runtimeAssetStore } from '../assets/runtime-assets.js';
 
-export function verificationPolicyConfig(value: unknown, report: (message: string) => void): VerificationPolicyConfiguration {
+export function verificationPolicyConfig(rootDir: string, value: unknown): VerificationPolicyConfiguration {
   if (value === undefined) { return {}; }
   const config = value as { readonly artifact?: unknown } | null;
-  if (config && typeof config === 'object' && !Array.isArray(config)
-    && (config.artifact === undefined || (typeof config.artifact === 'string' && config.artifact.trim().length > 0))) {
-    return config.artifact ? { artifact: config.artifact } : {};
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('verificationPolicy must be an object');
   }
-  report('verificationPolicy is invalid. Check verificationPolicy.artifact in workflow.config.json.');
-  return {};
+  if (config.artifact === undefined) { return {}; }
+  if (typeof config.artifact !== 'string' || !config.artifact.trim()) {
+    throw new Error('verificationPolicy.artifact must be a non-blank path');
+  }
+  const selected = { artifact: config.artifact };
+  createPolicyArtifactLoader(rootDir, selected)();
+  return selected;
 }
 
 /** Canonical JSON: recursively sorted object keys, array order preserved, UTF-8 without whitespace. */
@@ -26,24 +31,39 @@ function canonical(value: unknown): string {
 }
 
 export function createPolicyArtifactLoader(rootDir: string, config: VerificationPolicyConfiguration,
-  read: (file: string) => string = file => fs.readFileSync(file, 'utf8')): PolicyArtifactLoader {
+  read: (file: string) => string = file => fs.readFileSync(file, 'utf8')) {
   let pinned: Extract<PolicyLoadResult, { kind: 'artifact' }> | undefined;
-  return expectedHash => {
+  function load(): NonNullable<typeof pinned>;
+  function load(expectedHash: string | undefined): NonNullable<typeof pinned> | { readonly kind: 'fixed'; readonly reason: 'hash-mismatch' };
+  function load(expectedHash?: string): PolicyLoadResult {
     if (!pinned) {
-      if (!config.artifact) { return { kind: 'fixed', reason: 'missing' }; }
+      const source = config.artifact
+        ? `verificationPolicy.artifact (${config.artifact})`
+        : 'shipped verification policy (config/verification-policy/time-policy.json)';
       let input: string;
-      try { input = read(path.resolve(rootDir, config.artifact)); }
-      catch (error) { return { kind: 'fixed', reason: (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
+      try {
+        input = config.artifact
+          ? read(path.resolve(rootDir, config.artifact))
+          : runtimeAssetStore.readText('config/verification-policy/time-policy.json');
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        const reason = code === 'ENOENT' ? 'missing' : 'unreadable';
+        throw new Error(`${source} is ${reason}${code ? ` (${code})` : ''}`, { cause: error });
+      }
       const parsed = parsePolicyArtifact(input);
-      if (!parsed.ok) { return { kind: 'fixed', reason: 'invalid', rejection: parsed.rejection }; }
+      if (!parsed.ok) {
+        throw new Error(`${source} is invalid: ${parsed.rejection.message} (${parsed.rejection.code})`);
+      }
       let hash: string;
       try { hash = createHash('sha256').update(canonical(JSON.parse(input))).digest('hex'); }
-      catch { // the identity covers the whole document, so an unbounded ignored field must degrade to a typed result, not a crash
-        return { kind: 'fixed', reason: 'invalid', rejection: { code: 'unreadable', path: 'artifact', message: 'artifact identity could not be computed' } };
+      catch (error) {
+        // The identity covers the whole document, including deeply nested fields ignored by the parser.
+        throw new Error(`${source} is invalid: artifact identity could not be computed`, { cause: error });
       }
       if (expectedHash !== undefined && hash !== expectedHash) { return { kind: 'fixed', reason: 'hash-mismatch' }; }
       pinned = { kind: 'artifact', hash, artifact: parsed.artifact };
     }
     return expectedHash !== undefined && pinned.hash !== expectedHash ? { kind: 'fixed', reason: 'hash-mismatch' } : pinned;
-  };
+  }
+  return load;
 }

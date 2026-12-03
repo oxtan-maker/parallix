@@ -15,6 +15,7 @@ import { hostWorkflowExecutor } from './mission-terminal.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { BoardCommandRequest, BoardCommandDispatcher } from '../application/controller/board-command.js';
 import { WorkflowOperationService } from '../application/workflow-operation-service.js';
+import { workflowOperationActor } from '../application/ports/workflow-operation.js';
 import { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operational-history-repository.js';
@@ -85,7 +86,8 @@ export async function composeWorkflowOperations(root: string, configuration: Par
     }, observe, undefined, undefined, operations.activity), undefined, eligible, () => {
       const head = git(['-C', root, 'rev-parse', 'HEAD']);
       return head.status === 0 ? head.stdout.trim() : null;
-    }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository } }, root, configuration));
+    }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository } }, root, configuration),
+    mission => findLandedSquashOnBaseBranch(root, mission));
   const failureEvidence = async (operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => {
     const history = (await loadTerminal()).history(operation.missionId);
     let gates: ReturnType<typeof listRecoveryEvidence> = [];
@@ -178,7 +180,7 @@ function executionCheckout(operation: import('../application/ports/workflow-oper
   if (!resolved.ok) { return resolved; }
   const missionWorktree = resolved.missionWorktree;
   if (!missionWorktree) {
-    if (operation.command === 'integrate:merge' && operation.operatorInvocation) { return { ok: true, root }; }
+    if (operation.command === 'integrate:merge' && workflowOperationActor(operation) === 'operator') { return { ok: true, root }; }
     return { ok: false, reason: `Mission ${operation.missionId}: its landing is proven on ${resolved.baseBranch}, but no mission checkout remains. Run px integrate ${operation.missionId} --recover-landed to finish closeout.` };
   }
   return { ok: true, root: missionWorktree };
@@ -210,7 +212,7 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
     } });
     if (operation.invocation) {
       const { run } = await import('./create-cli.js');
-      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, environment: configuration.forwardedEnvironment, operatorInvocation: operation.operatorInvocation === true });
+      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, environment: configuration.forwardedEnvironment, operatorInvocation: request.actor === 'operator' });
       return status === 0 ? completed({ operationId: id }) : failure('execution', `Workflow exited with status ${status}`, [],
         failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: status }));
     }

@@ -107,6 +107,22 @@ export function recordedApprovalCoverage(review: Review | null): ApprovalCoverag
   return coverage?.kind === 'stale' ? coverage : null;
 }
 
+export type ApprovalRecoveryRequirement =
+  | { readonly kind: 'approval-evidence'; readonly round: number; readonly reason: string }
+  | { readonly kind: 'stale-approval'; readonly round: number }
+  | { readonly kind: 'retained-verification' };
+
+/** Automatic entry may stand down stale approval only with completed repair evidence. */
+export function approvalRecoveryRequirement(coverage: ApprovalCoverage | null | undefined,
+  retainedRepair: boolean, completedRepair = false): ApprovalRecoveryRequirement | null {
+  if (coverage?.kind === 'unverifiable') {
+    return { kind: 'approval-evidence', round: coverage.round, reason: coverage.reason };
+  }
+  if (retainedRepair) { return { kind: 'retained-verification' }; }
+  if (coverage?.kind === 'stale' && !completedRepair) { return { kind: 'stale-approval', round: coverage.round }; }
+  return null;
+}
+
 /** Whether the current approved agent review covers this exact candidate revision. */
 export function agentReviewCoversRevision(review: Review | null, revision: string | null,
   observed: ApprovalCoverage | null): boolean {

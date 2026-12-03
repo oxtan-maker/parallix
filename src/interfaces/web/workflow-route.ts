@@ -1,9 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { BoardCommandDispatcher, BoardCommandRequest } from '../../application/controller/board-command.js';
-import { isWorkflowCommand } from '../../application/workflow-operation-service.js';
+import { boardCommandRequest, type BoardCommandDispatcher } from '../../application/controller/board-command.js';
+import { isWorkflowCommand, type WorkflowAdmission } from '../../application/workflow-operation-service.js';
 import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
-import { completed, failure, type Capability } from '../../application/contracts.js';
+import { completed, failure } from '../../application/contracts.js';
 import type { WebCommandRequest } from './transport-types.js';
 import { WEB_TRANSPORT_VERSION } from './transport-types.js';
 import { sendCommandResult, selectedFamilyFields } from './host-support.js';
@@ -21,32 +20,38 @@ export async function admitWebWorkflow(reply: FastifyReply, dispatcher: BoardCom
   afterDispatch: () => void | Promise<void>): Promise<boolean> {
   if (!isWorkflowCommand(command.kind) && command.kind !== 'workflow:stop') { return false; }
   if (command.kind !== 'workflow:stop' && !dispatcher.admit) { return false; }
-  const request: BoardCommandRequest = {
-    operationId: randomUUID(), requestKey: command.requestKey, kind: command.kind, missionId: command.missionId,
+  const request = boardCommandRequest({
+    actor: 'board', requestKey: command.requestKey, kind: command.kind, missionId: command.missionId,
     missionStatusAtRequest: command.missionStatusAtRequest,
-    ...selectedFamilyFields(command.agent), capabilities: new Set([command.kind as Capability]),
-  };
+    ...selectedFamilyFields(command.agent),
+  });
   try {
     if (command.kind === 'workflow:stop') {
       const result = await dispatcher.dispatch(request);
       await afterDispatch(); sendCommandResult(reply, result.error?.kind === 'conflict' ? 409 : 200, result); return true;
     }
-    const outcome = await dispatcher.admit!(request);
-    if (outcome.status !== 'accepted') {
-      sendCommandResult(reply, ADMISSION_ERROR_STATUSES[outcome.error?.kind ?? 'unavailable'] ?? 503, outcome);
-      return true;
-    }
-    await afterDispatch();
-    if (!isOpenWorkflow(outcome.operation)) {
-      sendCommandResult(reply, 200, settledWorkflowOutcome(outcome.operation));
-      return true;
-    }
-    reply.code(202).type('application/json; charset=utf-8').send({
-      kind: 'command-result', transportVersion: WEB_TRANSPORT_VERSION, status: 'accepted', error: null, durableEvidence: [],
-      value: { operationId: outcome.operation.id, phase: outcome.operation.phase, statusUrl: `/api/operations/${encodeURIComponent(outcome.operation.id)}` },
-    });
+    await sendWorkflowAdmission(reply, await dispatcher.admit!(request), afterDispatch);
   } catch (error) { sendCommandResult(reply, 503, failure('unavailable', error instanceof Error ? error.message : String(error))); }
   return true;
+}
+
+async function sendWorkflowAdmission(reply: FastifyReply, outcome: WorkflowAdmission, afterDispatch: () => void | Promise<void>) {
+  if (outcome.status !== 'accepted') {
+    const errorKind = outcome.error?.kind ?? 'unavailable';
+    if (errorKind === 'conflict' || errorKind === 'validation') { await afterDispatch(); }
+    sendCommandResult(reply, ADMISSION_ERROR_STATUSES[errorKind] ?? 503, outcome);
+    return;
+  }
+  await afterDispatch();
+  const operation = outcome.operation;
+  if (!isOpenWorkflow(operation)) {
+    sendCommandResult(reply, 200, settledWorkflowOutcome(operation));
+    return;
+  }
+  reply.code(202).type('application/json; charset=utf-8').send({
+    kind: 'command-result', transportVersion: WEB_TRANSPORT_VERSION, status: 'accepted', error: null, durableEvidence: [],
+    value: { operationId: operation.id, phase: operation.phase, statusUrl: `/api/operations/${encodeURIComponent(operation.id)}` },
+  });
 }
 
 export function registerWorkflowReads(app: FastifyInstance, dispatcher: () => BoardCommandDispatcher | null): void {

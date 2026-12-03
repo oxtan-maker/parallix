@@ -122,7 +122,7 @@ test('a checkout whose status cannot be read is unavailable, never an absent pro
 test('gate evidence reader scopes integration execution to its owning attempt (TASK-2775)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-run-evidence-'));
   try {
-    initCommittedRepository(root, { 'workflow.config.json': JSON.stringify({ adapters: { gates: { preIntegration: [
+    const repo = initCommittedRepository(root, { 'workflow.config.json': JSON.stringify({ adapters: { gates: { preIntegration: [
       { key: 'unit', command: 'true', order: 0 }, { key: 'docs', command: 'true', order: 1 },
     ] } } }) });
     const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: path.join(root, '.git', 'home') });
@@ -146,9 +146,27 @@ test('gate evidence reader scopes integration execution to its owning attempt (T
     assert.equal(settled.running, null, 'a settled run is never running');
     assert.deepEqual(settled.gates.map(gate => ({ key: gate.key, proof: gate.proof.state, exit: gate.failure?.exitCode ?? null })),
       [{ key: 'unit', proof: 'current', exit: null }, { key: 'docs', proof: 'absent', exit: 1 }], 'per-gate outcomes are observed');
+    const tested = repo.git('rev-parse', 'HEAD').trim();
+    assert.equal(settled.receipt?.passed, false, 'a failure on the tested revision has a receipt (TASK-2882)');
+    assert.equal(settled.receipt?.revision, tested);
     marker = { sha: settled.checkout.kind === 'present' ? settled.checkout.revision : '', hooks: ['unit', 'docs'], createdAt: new Date(Date.now() + 1).toISOString() };
     const repaired = await runReader.readIntegrationGates(scope, null);
     assert.deepEqual(repaired.gates.map(gate => gate.proof.state), ['current', 'current'], 'later validated hook coverage supersedes failed execution');
+
+    fs.mkdirSync(path.join(root, 'backlog/tasks'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'backlog/tasks/task.md'), 'status: review\n');
+    repo.git('add', 'backlog/tasks/task.md');
+    repo.git('commit', '-m', 'record task');
+    const moved = repo.git('rev-parse', 'HEAD').trim();
+    assert.notEqual(moved, tested);
+    const retained = readIntegrationGateRun(root, runConfiguration);
+    assert.equal(retained?.revision, tested);
+    assert.equal(retained?.status, 'failed');
+    assert.equal(retained?.current, true, 'the Backlog-only change keeps equivalent run coverage');
+    const equivalent = await runReader.readIntegrationGates(scope, null);
+    assert.deepEqual(equivalent.checkout, { kind: 'present', clean: true, revision: moved });
+    assert.equal(equivalent.receipt, null, 'an equivalent revision cannot reuse a failure receipt (TASK-2882)');
+
     fs.writeFileSync(path.join(root, '.git', 'integration-verification-proof.json'), '{malformed');
     await assert.rejects(runReader.readIntegrationGates(scope, null), /evidence is unreadable/);
 

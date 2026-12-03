@@ -6,31 +6,14 @@ import { isSpuriousCodexExit } from "./codex.js";
 import { isSpuriousVibeExit } from "./vibe.js";
 import { isSpuriousOpencodeExit } from "./opencode.js";
 import { isSpuriousQwenExit } from "./qwen.js";
-import { detectLimitHit, formatBlockUntil, DEFAULT_FALLBACK_HOURS, PROVIDER_UNAVAILABLE_BLOCK_MINUTES, type DetectedLimitHit } from "../../application/services/agent-limit.js";
-import { AgentPoolExhaustedError } from "../../domain/agents.js";
-import type { LaunchResultLike, AgentBlockWriter, AgentLog, StartAgentLoopState, StartAgentLoopDeps, LaunchVerdict } from './agent-launch-context.js';
+import { detectLimitHit, type DetectedLimitHit } from "../../application/services/agent-limit.js";
+import { AgentPoolExhaustedError, type AgentBlockRoute } from "../../domain/agents.js";
+import type { LaunchResultLike, AgentLog, StartAgentLoopState, StartAgentLoopDeps, LaunchVerdict } from './agent-launch-context.js';
 
-
-/** The detected persistent block for a failed launch, or null when it is not positively classified. */
-function launchFailureBlockHit(agent: string, result: LaunchResultLike | null | undefined) {
-  if (!result || agent === 'custom') {return null;}
-  const hit = detectLimitHit({
-    agent,
-    failureReason: result.failureReason,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    // detectLimitHit's `status` is number|undefined; normalise the null that a
-    // spawned-but-closed child emits (spawn-tee close event) to undefined so the
-    // classifier's `typeof status === 'number'` gate behaves as intended.
-    status: result.status ?? undefined,
-    signal: result.signal,
-    error: result.error ?? null
-  });
-  return hit && !hit.reroute ? hit : null;
-}
 
 export function shouldPersistLaunchFailureBlock(agent: string, result: LaunchResultLike | null | undefined) {
-  return launchFailureBlockHit(agent, result) !== null;
+  const hit = result && detectLimitHit({ ...result, agent });
+  return Boolean(hit && !hit.reroute);
 }
 
 
@@ -60,52 +43,6 @@ export function agentPoolExhaustedError(step: string, { launched, agentErrors, l
 export function launchErrorCode(error: unknown): string | undefined { return (error as { code?: string } | null | undefined)?.code; }
 
 
-/** How a launch failure reads in the blocklist entry. */
-export function launchFailureBlockReason(result: AgentProcessResult | null | undefined): string {
-  if (result?.signal) { return `signal ${result.signal}`; }
-  const errorCode = launchErrorCode(result?.error);
-  if (errorCode) { return errorCode; }
-  if (result?.status !== null && result?.status !== 0) {
-    return result?.stderr ? `exit ${result.status}: ${result.stderr.trim().split('\n')[0]}` : `exit ${result?.status}`;
-  }
-  return 'transient crash';
-}
-
-
-/**
- * Block retry candidates only on a positive availability/quota classification
- * (task-2536). Deterministic setup/config errors and every ambiguous non-zero
- * exit fall through to the next family without poisoning agents.local.json.
- * This is the second of two block-persistence sites; both agree on one bar via
- * shouldPersistLaunchFailureBlock.
- *
- * NOTE (task-2536 round-1 F2): under default wiring this is unreachable —
- * startAgent's limit-hit check uses the same detectLimitHit classifier, so a
- * positive classification is caught and persisted there first. It is retained
- * as defence-in-depth for callers that inject a non-default detectLimitHitFn;
- * do not read it as a live production block path.
- */
-export async function persistLaunchFailureBlock(agent: string, result: AgentProcessResult | null | undefined, updateAgentBlockFn: AgentBlockWriter, log: AgentLog): Promise<void> {
-  const hit = launchFailureBlockHit(agent, result);
-  if (!hit) {
-    log(fmt.status('INFO', `Skipping blocklist write for ${fmt.agent(agent)}; failure not positively classified as a provider availability/quota block.`));
-    return;
-  }
-  // Provider unavailability keeps the one shared detector's expiry and canonical reason.
-  const unavailable = hit.reason === 'typed: provider-unavailable';
-  const blockReason = unavailable ? hit.reason : launchFailureBlockReason(result);
-  const blockUntil = unavailable ? hit.until : formatBlockUntil(new Date(Date.now() + DEFAULT_FALLBACK_HOURS * 60 * 60 * 1000));
-  const duration = unavailable ? `${PROVIDER_UNAVAILABLE_BLOCK_MINUTES}m` : `${DEFAULT_FALLBACK_HOURS}h`;
-  try {
-    const blockResult = await updateAgentBlockFn(agent, blockUntil, { reason: blockReason });
-    log(fmt.status('INFO', `Wrote checked AgentBlock for ${fmt.agent(agent)} (${duration} block, ${blockResult.reason || blockReason})`));
-  } catch (err) {
-    log(fmt.status('WARN', `Could not persist blocklist entry for ${fmt.agent(agent)}: ${(err as Error & { code?: string }).message}`));
-  }
-}
-
-
-
 /** Recognized agent-pool exhaustion signals (real selectAgent and test mocks). */
 export function isAgentPoolExhaustionError(err: unknown): boolean {
   return err instanceof AgentPoolExhaustedError;
@@ -124,9 +61,10 @@ function reportSpawnFailure(chosen: string, result: AgentProcessResult, log: Age
  * spawn failures, and launch failures (reroute, or return for the caller to
  * report when pinned). Returns kind 'return' when the loop ends.
  */
-export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult): Promise<LaunchVerdict> {
+export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult, route?: AgentBlockRoute): Promise<LaunchVerdict> {
   const { log } = deps;
-  if (result && launchErrorCode(result.error) === 'NO_OUTPUT_TIMEOUT') {
+  const errorCode = launchErrorCode(result.error);
+  if (errorCode === 'NO_OUTPUT_TIMEOUT') {
     deps.refuseFallbackWhenPinned('reviewer produced no output before configured liveness deadline');
     log(fmt.status('WARN', `No output from ${fmt.agent(chosen)} before the configured liveness deadline; rerouting without block.`));
     state.agentErrors.set(chosen, { exitInfo: 'stalled', stderr: result.stderr, stdout: result.stdout });
@@ -135,27 +73,24 @@ export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: St
     state.chosen = undefined;
     return { kind: 'continue' };
   }
-  // Pass exit metadata so detectLimitHit only treats matching transcript text
-  // as a real limit hit when the launcher actually failed. A successful run
-  // (status === 0) that happens to contain limit-hit phrases — for example,
-  // an agent reviewing code or logs that quote those phrases — must not block
-  // the healthy agent.
-  const limitHit = deps.detectLimitHitFn({
-    failureReason: failureReasonOf(result),
+  // The detector uses exit metadata so a successful run quoting a quota
+  // error cannot block its own route.
+  const input = {
     agent: chosen,
-    stdout: result?.stdout,
-    stderr: result?.stderr,
-    status: result && result.status,
-    signal: result && result.signal,
-    error: result && result.error
-  });
-
-  if (limitHit) { return handleLimitHit(state, deps, chosen, limitHit); }
+    failureReason: result.failureReason,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    status: result.status,
+    signal: result.signal,
+    error: result.error,
+  };
+  const limitHit = deps.detectLimitHitFn(input);
+  if (limitHit) { return handleLimitHit(state, deps, chosen, limitHit, route); }
 
   // Reroute if the launcher binary could not be started (ENOENT = not found, EACCES = not executable).
-  if (result && result.error && (launchErrorCode(result.error) === 'ENOENT' || launchErrorCode(result.error) === 'EACCES')) {
-    deps.refuseFallbackWhenPinned(`launcher could not be started (${launchErrorCode(result.error)})`);
-    log(fmt.status('WARN', `Launcher for "${chosen}" could not be started (${launchErrorCode(result.error)}); rerouting.`));
+  if (errorCode === 'ENOENT' || errorCode === 'EACCES') {
+    deps.refuseFallbackWhenPinned(`launcher could not be started (${errorCode})`);
+    log(fmt.status('WARN', `Launcher for "${chosen}" could not be started (${errorCode}); rerouting.`));
     state.tried.add(chosen);
     state.chosen = undefined;
     return { kind: 'continue' };
@@ -178,11 +113,22 @@ export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: St
   reportSpawnFailure(chosen, result, log);
 
   const launchFailed = failedProcess(result) && !completedDespiteExit(chosen, result);
-  if (launchFailed) { return handleFailedLaunch(state, deps, chosen, invocation, result); }
+  if (launchFailed) {
+    // When an injected detector declines a failed launch, give the canonical
+    // classifier a chance to recognize the same provider or signal facts.
+    const canonicalHit = deps.detectLimitHitFn !== detectLimitHit ? detectLimitHit(input) : null;
+    if (canonicalHit && !canonicalHit.reroute) { return handleLimitHit(state, deps, chosen, canonicalHit, route); }
+    return handleFailedLaunch(state, deps, chosen, invocation, result);
+  }
   return { kind: 'return', invocation, result };
 }
 
-async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, limitHit: DetectedLimitHit): Promise<LaunchVerdict> {
+function blockWriteOptions(hit: DetectedLimitHit, route: AgentBlockRoute | undefined) {
+  const isProviderBlock = hit.reason === 'typed: agent-quota' || hit.reason === 'typed: provider-unavailable';
+  return route && isProviderBlock ? { reason: hit.reason, route } : { reason: hit.reason };
+}
+
+async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, limitHit: DetectedLimitHit, route?: AgentBlockRoute): Promise<LaunchVerdict> {
   const { log } = deps;
     // Reroute signal: transient limit (e.g. qwen rate-limit) — exclude from
     // current retry cycle without persisting a long block to blocklist.
@@ -199,7 +145,7 @@ async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDe
 
     log(fmt.status('WARN', `Limit hit detected for ${fmt.agent(chosen)}; reset estimate "${limitHit.until}" (${limitHit.source}). Blocking and retrying.`));
     try {
-      const blockResult = await deps.updateAgentBlockFn(chosen, limitHit.until, { reason: limitHit.reason });
+      const blockResult = await deps.updateAgentBlockFn(chosen, limitHit.until, blockWriteOptions(limitHit, route));
       log(fmt.status('INFO', `Wrote checked AgentBlock for ${fmt.agent(chosen)} (${blockResult.reason || 'limit'})`));
     } catch (err) {
       log(fmt.status('WARN', `Could not persist blocklist entry for ${fmt.agent(chosen)}: ${(err as Error & { code?: string }).message}`));
@@ -215,6 +161,9 @@ async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDe
         { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: limitHit.until } }, state.lastLaunchSignal);
     }
     // A pinned agent fails loudly above; everything else reselects next round.
+    // The failed route is this family's configured route for the current run.
+    // Selection may still see the family as available, so exclude this attempt
+    // locally even when the checked write did not create a family-wide entry.
     state.chosen = undefined;
     return { kind: 'continue' };
 }
@@ -229,7 +178,7 @@ function completedDespiteExit(chosen: string, result: AgentProcessResult): boole
   }
 }
 
-async function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult): Promise<LaunchVerdict> {
+function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult): LaunchVerdict {
   const { log } = deps;
     const exitInfo = result.signal
       ? `signal ${result.signal}`
@@ -256,20 +205,6 @@ async function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLo
     });
     state.tried.add(chosen);
     state.launched.add(chosen);
-    // Block retry candidates only on a positive availability/quota
-    // classification (task-2536). Deterministic setup/config errors and every
-    // ambiguous non-zero exit fall through to the next family without
-    // poisoning agents.local.json. This is the second of two block-persistence
-    // sites; both now agree on one bar via shouldPersistLaunchFailureBlock.
-    //
-    // NOTE (task-2536 round-1 F2): under default wiring this branch is
-    // unreachable — startAgent's site-1 limit-hit check (L653) uses the same
-    // detectLimitHit classifier this helper calls, so a positive availability/
-    // quota classification is caught and persisted at site 1 first, and this
-    // helper only runs after a falsy site-1 result. It is retained solely as
-    // defence-in-depth for callers that inject a non-default detectLimitHitFn;
-    // do not read it as a live production block path.
-    await persistLaunchFailureBlock(chosen, result, deps.updateAgentBlockFn, log);
     state.chosen = undefined;
     return { kind: 'continue' };
 }
@@ -277,5 +212,3 @@ async function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLo
 function failedProcess(result: AgentProcessResult): boolean {
   return (result.status !== null && result.status !== 0) || Boolean(result.signal && !result.error);
 }
-
-function failureReasonOf(result: AgentProcessResult | null | undefined): unknown { return result?.failureReason; }

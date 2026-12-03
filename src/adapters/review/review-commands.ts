@@ -198,6 +198,7 @@ export async function showReviewStatus(
     readReviewStateFn?: ReviewStateReader;
     resolveWorktreeFn?: typeof resolveWorktree;
     readReviewLiveness?: import('../../application/projections/review-liveness.js').ReviewLivenessReader;
+    readReviewRecovery?: (_slug: string) => Promise<import('../../application/review-recovery.js').ReviewRecovery | null>;
   } = {}
 ): Promise<void> {
   const log = options.log || fmt.log.plain;
@@ -206,11 +207,14 @@ export async function showReviewStatus(
 
   const worktree = resolveWorktreeFn(slug) || process.cwd();
   const state = await Promise.resolve(readReviewStateFn(slug, worktree));
+  const recovery = options.readReviewRecovery ? await options.readReviewRecovery(slug)
+    : state ? decideReviewRecovery(slug, { phase: state.phase, humanStop: statusHumanStop(state), ...await options.readReviewLiveness?.(slug) }) : null;
 
   log(fmt.status('INFO', `Review status for mission: ${fmt.slug(slug)}`));
 
   if (!state) {
     log(fmt.status('INFO', 'No persisted review state found.'));
+    if (recovery) { log(describeReviewRecovery(recovery)); }
     return;
   }
 
@@ -219,11 +223,6 @@ export async function showReviewStatus(
   log(`  Reviewer:    ${fmt.agent(state.reviewer ?? '')}`);
   log(`  Implementer: ${fmt.agent(state.implementer ?? '')}`);
   log(`  Started at:  ${state.startedAt}`);
-  const observation = await options.readReviewLiveness?.(slug);
-  const humanStop = statusHumanStop(state);
-  const recovery = decideReviewRecovery(slug, {
-    phase: state.phase, humanStop, workflow: observation?.workflow, liveness: observation?.liveness,
-  });
   if (recovery) { log(describeReviewRecovery(recovery)); }
   if (state.disposition) {
     log(`  Disposition: ${state.disposition}`);

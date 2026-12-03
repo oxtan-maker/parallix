@@ -118,7 +118,10 @@ function integrationReceipt(run: IntegrationGateRun | null, configured: Integrat
   checkout: Extract<GateCheckout, { kind: 'present' }>): IntegrationGateEvidence['receipt'] {
   if (!checkout.clean || !run?.gateRunId || !run.finishedAt || (!run.current && !run.carried?.length)) { return null; }
   const failed = run.status === 'failed';
-  if (!failed && !passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent')) { return null; }
+  const applies = failed
+    ? run.current && run.revision === checkout.revision
+    : passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent');
+  if (!applies) { return null; }
   return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed,
     startedAt: run.startedAt, gates: run.gates };
 }

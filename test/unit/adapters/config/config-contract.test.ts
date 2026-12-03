@@ -94,41 +94,57 @@ test('repository pins the recalculated time-objective contract-v2 artifact (TASK
   ]);
 });
 
-test('policy loader failures return typed fixed-policy reasons (TASK-2859.06)', () => {
-  assert.deepEqual(createPolicyArtifactLoader('/repo', {}, () => { throw Error('unexpected read'); })(), { kind: 'fixed', reason: 'missing' });
-  for (const [code, reason] of [['ENOENT', 'missing'], ['EACCES', 'unreadable']]) {
-    assert.deepEqual(createPolicyArtifactLoader('/repo', { artifact: 'policy.json' }, () => { throw { code }; })(),
-      { kind: 'fixed', reason });
-  }
-  const invalid = createPolicyArtifactLoader('/repo', { artifact: 'policy.json' }, () => '{}')();
-  assert.ok(invalid.kind === 'fixed' && invalid.reason === 'invalid' && invalid.rejection?.code === 'missing-field');
-  const v1 = createPolicyArtifactLoader('/repo', { artifact: 'policy.json' },
-    () => JSON.stringify({ ...fixture(), schemaVersion: 1 }))();
-  assert.ok(v1.kind === 'fixed' && v1.reason === 'invalid' && v1.rejection?.code === 'schema-version');
+test('effective config rejects missing, unreadable and invalid configured artifacts (TASK-2887.01, TASK-2859.06)', () => {
+  withConfig({ verificationPolicy: { artifact: 'policy.json' } }, root => {
+    const artifact = path.join(root, 'policy.json');
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is missing \(ENOENT\)/);
+    fs.mkdirSync(artifact);
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is unreadable \(EISDIR\)/);
+    fs.rmdirSync(artifact);
+    fs.writeFileSync(artifact, '{');
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*invalid-json/);
+    fs.writeFileSync(artifact, '{}');
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*missing-field/);
+    fs.writeFileSync(artifact, JSON.stringify({ ...fixture(), schemaVersion: 1 }));
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*schema-version/);
+  });
 });
 
-test('policy loader returns a typed fixed result when an ignored field is too deeply nested to hash (TASK-2867.01)', () => {
+test('a configured replacement of the shipped policy must match its pinned hash (TASK-2887.01)', () => {
+  const shipped = createPolicyArtifactLoader('/repo', {})();
+  const configured = createPolicyArtifactLoader('/repo', { artifact: 'policy.json' }, () => JSON.stringify(fixture()));
+  assert.deepEqual(configured(shipped.hash), { kind: 'fixed', reason: 'hash-mismatch' });
+});
+
+test('effective config rejects an artifact with an ignored field too deeply nested to hash (TASK-2867.01)', () => {
   const body = JSON.stringify(fixture());
   const input = `${body.slice(0, -1)},"extra":${'['.repeat(20_000)}${']'.repeat(20_000)}}`;
   assert.ok(parsePolicyArtifact(input).ok, 'the parser ignores unknown fields');
-  const result = createPolicyArtifactLoader('/repo', { artifact: 'policy.json' }, () => input)();
-  assert.ok(result.kind === 'fixed' && result.reason === 'invalid' && result.rejection?.code === 'unreadable');
+  withConfig({ verificationPolicy: { artifact: 'policy.json' } }, root => {
+    fs.writeFileSync(path.join(root, 'policy.json'), input);
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: artifact identity could not be computed/);
+  });
 });
 
-test('verificationPolicy invalid block falls back only itself and reports once (TASK-2859.06)', () => {
-  for (const block of [null, [], 'shadow', { artifact: 4 }, { artifact: ' ' }]) {
+test('effective config rejects an invalid verificationPolicy block or artifact path (TASK-2887.01)', () => {
+  for (const [block, error] of [
+    [null, /verificationPolicy must be an object/],
+    [[], /verificationPolicy must be an object/],
+    ['shadow', /verificationPolicy must be an object/],
+    [{ artifact: 4 }, /verificationPolicy\.artifact must be a non-blank path/],
+    [{ artifact: ' ' }, /verificationPolicy\.artifact must be a non-blank path/],
+  ] as const) {
     withConfig({ product: { name: 'Kept' }, verificationPolicy: block }, root => {
-      const report = mock.method(console, 'error', () => {});
-      try {
-        assert.deepEqual(validateWorkflowConfig({ verificationPolicy: block }), []);
-        assert.equal(loadEffectiveConfig(root).product.name, 'Kept');
-        assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, {});
-        assert.equal(report.mock.callCount(), 1);
-      } finally { report.mock.restore(); }
+      assert.deepEqual(validateWorkflowConfig({ verificationPolicy: block }), []);
+      assert.throws(() => loadEffectiveConfig(root), error);
     });
   }
+});
+
+test('effective config ignores legacy policy modes (TASK-2859.06)', () => {
   for (const mode of ['off', 'shadow', 'pilot', 'retired-value']) {
     withConfig({ verificationPolicy: { mode, artifact: 'policy.json' } }, root => {
+      fs.writeFileSync(path.join(root, 'policy.json'), JSON.stringify(fixture()));
       assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, { artifact: 'policy.json' });
     });
   }
@@ -138,6 +154,7 @@ test('verificationPolicy invalid block falls back only itself and reports once (
 test('absent policy config and a legacy off key keep unconditional evaluation active (TASK-2872.04)', () => {
   withConfig(null, root => assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, {}));
   withConfig({ verificationPolicy: { mode: 'off', artifact: 'policy.json' } }, root => {
+    fs.writeFileSync(path.join(root, 'policy.json'), JSON.stringify(fixture()));
     assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, { artifact: 'policy.json' });
   });
   const policyProperties = JSON.parse(fs.readFileSync(schemaPath, 'utf8')).properties.verificationPolicy.properties;

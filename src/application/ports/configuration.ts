@@ -89,6 +89,8 @@ export interface RuntimeConfiguration {
   readonly agentLaunch?: boolean;
   /** Enclosing supervised process-tree boundary, resolved once by composition. */
   readonly resourceBoundary?: string;
+  /** A non-interactive shell may read the execution environment before the gate starts. */
+  readonly verificationShellStartup?: boolean;
   readonly gitIdentity: { readonly authorName: string; readonly authorEmail: string; readonly committerName: string; readonly committerEmail: string };
   readonly ci: boolean;
   readonly noTui: boolean;

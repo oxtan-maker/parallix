@@ -325,7 +325,7 @@ async function openPinnedReviewLane(t: TestContext) {
   await operations.insert({ id: 'fixture-review', repositoryId: repositoryId('repo'), missionId: missionId(slug),
     requestKey: 'fixture-review', command: 'review:submit', generation: 1, phase: 'executing', providerStarted: false,
     agent: null, reviewer: 'codex', originalStatus: 'review', previousAssignee: 'custom',
-    operatorInvocation: true, invocation: { command: 'review', args: [slug] },
+    actor: 'operator', invocation: { command: 'review', args: [slug] },
     owner: { pid: process.pid, identity: 'fixture-executor' }, createdAt: HANDOFF_AT, updatedAt: HANDOFF_AT, reason: null });
   const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_WORKFLOW_OPERATION: 'fixture-review', PARALLIX_WORKFLOW_GENERATION: '1', PARALLIX_HOME: stateHome, PRIMARY_WORKTREE: repo, PARALLIX_NO_BUBBLEWRAP: '1', TASK_2582_SLUG: slug, TASK_2582_TRACE: trace };
   // Bundled child commands cannot attribute coverage to src/; keep only the covered parent payload.

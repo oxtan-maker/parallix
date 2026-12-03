@@ -25,7 +25,8 @@ export async function fixtureProvider(root: string, slug: string, configuration:
   const prepared: PreparedLaunch = {
     launcher: options => ({ invocation: { command: process.execPath, args: ['-e', script, path.join(root, `${slug}.provider-${attempt}`)] },
       resultPromise: spawnAndTee(process.execPath, ['-e', script, path.join(root, `${slug}.provider-${attempt}`)], { ...options.teeOptions, configuration, cwd: root }) }),
-    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: 'execute', actualPrompt: 'fixture', model: null, runner: family,
+    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: 'execute',
+    sessionRouteKey: undefined, actualPrompt: 'fixture', model: null, runner: family,
     watchdogConfig: null, customReservation: null, effectiveProfile: null, nativeSandbox: false,
   };
   // All effects consumed by launchPrepared are real; unused loop/selection dependencies are absent.

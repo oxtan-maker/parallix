@@ -234,7 +234,7 @@ test('resetReviewState clears loop bookkeeping but keeps the review conversation
     }, root, { missionStore: store });
 
     assert.deepEqual(await resetReviewState(slug, missionExecutionContext({ missionId: slug, missionWorktree: root }), store, {
-      find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, shouldResume: async () => false,
+      find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, findResumable: async () => null,
       delete: async (mission, role) => { deleted.push([mission, role]); },
     }), { outcome: 'committed' });
 
@@ -253,7 +253,7 @@ test('review loop reset clears the reviewer session marker', async () => {
   await withMissionDatabase('task-rs-session', async ({ root, slug, store }) => {
     const deleted: (import("../../../src/domain/mission.js").MissionId | import("../../../src/domain/session.js").SessionRole)[][] = [];
     const bindings = reviewLoopBindings(store, null, {
-      find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, shouldResume: async () => false,
+      find: async () => null, save: async () => { throw new Error('Unexpected marker save'); }, findResumable: async () => null,
       delete: async (mission, role) => { deleted.push([mission, role]); },
     });
 

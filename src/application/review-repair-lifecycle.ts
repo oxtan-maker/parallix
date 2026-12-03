@@ -5,7 +5,7 @@ import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause 
 import { agentFamily } from '../domain/agents.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 import { missionId, type Mission } from '../domain/mission.js';
-import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, type ReviewRound, type ConfiguredReviewerEligibility } from '../domain/review.js';
+import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, type Review, type ReviewRound, type ReviewedRevision, type ConfiguredReviewerEligibility } from '../domain/review.js';
 import { planReviewRepairPhases, type ReviewPhase } from '../domain/review-phase-policy.js';
 
 import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
@@ -36,6 +36,18 @@ export async function persistReviewRepairPhases(state: ReviewLoopState, persiste
 export function testsRepairSuccessor(mission: Mission | null): ReviewRound | null {
   const successor = pendingApprovalSuccessor(mission?.review);
   return successor?.revocation.cause?.kind === 'completed-tests-repair' ? successor.round : null;
+}
+
+/** An undecided round opened by submitting the previous implementer response. */
+export function resolvedReviewSuccessor(review: Review | null | undefined): ReviewRound | null {
+  const round = review?.rounds?.at(-1);
+  return round && !round.decision && review?.rounds.at(-2)?.response ? round : null;
+}
+
+export function resolvedCandidateError(slug: string, subject: ReviewedRevision, candidate: string | null,
+  compare: ChangeIdentityPort['sameReviewedChange']): string | null {
+  if (candidate && reviewedChangeCovers(compare, subject, candidate)) { return null; }
+  return `Review preparation for ${slug} expected resolved candidate ${subject.revision}, but the checkout is now ${candidate ?? 'unreadable'}.`;
 }
 
 export function pendingTestsRepairHandoff(mission: Mission, worktree: string,

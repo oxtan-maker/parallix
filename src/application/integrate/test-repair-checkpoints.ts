@@ -131,14 +131,15 @@ export async function reconcileTestRepairCheckpoints(store: MissionStore, slug: 
   const checks: { name: string; proof: PolicyTestsRepairProof }[] = [];
   let needsFreshRun = false;
   for (const cp of pending) {
-    const gate = configured.find(item => item.key === cp.repair?.gateKey && item.command === cp.repair?.command);
-    if (!gate || !gatePassed(run, gate)) { continue; }
+    const outcome = passingRepairOutcome(run, cp, configured);
+    if (!outcome) { continue; }
     if (!testRunMatchesRepair(ports.git, candidate, cp, run.revision)) { continue; }
     const snapshot = await service.prepareVerification(slug, cp.name, { worktree: candidate.checkout, executionRevision: run.revision });
     if (!snapshot || snapshot.checkpointEvidenceRevision !== cp.recording?.missionRevision) { continue; }
-    if (!policyTestsEvidencePredatesExecution(cp, run.startedAt)) { needsFreshRun = true; continue; }
-    checks.push({ name: cp.name, proof: { snapshot, command: gate.command, revisionAfter: run.revision, execution: {
-      id: run.gateRunId, producer: 'policy-tests-gate-run', gateKey: gate.key, startedAt: run.startedAt,
+    // A carried pass covers the plan but did not execute after this repair's evidence was recorded.
+    if (outcome.reusedFrom || !policyTestsEvidencePredatesExecution(cp, run.startedAt)) { needsFreshRun = true; continue; }
+    checks.push({ name: cp.name, proof: { snapshot, command: outcome.command, revisionAfter: run.revision, execution: {
+      id: run.gateRunId, producer: 'policy-tests-gate-run', gateKey: outcome.key, startedAt: run.startedAt,
       completedAt: run.finishedAt, exitCode: 0,
     } } });
   }
@@ -156,10 +157,12 @@ function isSettledRun(run: Run | null | undefined): run is SettledRun {
   return Boolean(run?.gateRunId && run.startedAt && run.finishedAt && (run.status === 'failed' || run.status === 'passed'));
 }
 
-function gatePassed(run: SettledRun, gate: { key: string; command: string }): boolean {
+function passingRepairOutcome(run: SettledRun, checkpoint: CheckpointData, configured: IntegrationGateRunRecord['gates']) {
+  const gate = configured.find(item => item.key === checkpoint.repair?.gateKey && item.command === checkpoint.repair?.command);
+  if (!gate) { return null; }
   const matching = run.outcomes.filter(outcome => outcome.key === gate.key);
   return matching.length === 1 && matching[0].command === gate.command && matching[0].exitCode === 0
-    && (!matching[0].result || matching[0].result === 'passed');
+    && (!matching[0].result || matching[0].result === 'passed') ? matching[0] : null;
 }
 
 function testRunMatchesRepair(git: IntegrateWorkflowPorts['git'], { checkout, revision, target }: Candidate, cp: CheckpointData, tested: string): boolean {

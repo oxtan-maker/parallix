@@ -26,5 +26,5 @@ export type OperatorBlocklistOverlay = Readonly<Record<string, StoredBlockEntry>
 export function materializeBlocklistSnapshot(
   entries: readonly StoredBlockEntry[],
 ): OperatorBlocklistOverlay {
-  return Object.fromEntries(entries.map((entry) => [entry.agent.toLowerCase(), { ...entry }]));
+  return Object.fromEntries(entries.filter((entry) => !entry.route).map((entry) => [entry.agent.toLowerCase(), { ...entry }]));
 }

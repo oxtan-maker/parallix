@@ -17,11 +17,38 @@ import {
 import { selectReviewer } from '../../../../src/application/review-loop/reviewer-selection.js';
 import type { ReviewerRoutingPort } from '../../../../src/application/ports/review-round.js';
 import { resolveReviewPreparationReviewAssignment } from '../../../../src/adapters/cli/commands/review-preparation.js';
-import { AgentPoolExhaustedError } from '../../../../src/domain/agents.js';
+import { AgentPoolExhaustedError, agentFamily } from '../../../../src/domain/agents.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { createReviewLoopPorts } from '../../../../src/adapters/review/review-loop.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
+import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
+import { routingProbe } from '../../../../src/application/review-loop/reviewer-policy.js';
+
+const agentRoutes = mockModule<typeof import('../../../../src/adapters/agents/agents.js')>(
+  '../../../../src/adapters/agents/agents.js', import.meta.url);
+const reviewerRoutes = mockModule<typeof import('../../../../src/adapters/review/reviewer-routing.js')>(
+  '../../../../src/adapters/review/reviewer-routing.js', import.meta.url);
+await installModuleMocks();
+
+test('approval planning excludes a reviewer with a blocked configured route (px-0097.03)', async t => {
+  const worktree = registeredMkdtemp('reviewer-route-block-');
+  const configuration = resolveConfiguration({ PARALLIX_HOME: worktree });
+  const configure = (model: string) => fs.writeFileSync(path.join(worktree, 'workflow.config.json'),
+    JSON.stringify({ adapters: { agents: { models: { custom: model } } } }));
+  configure('console/vendor/model');
+  t.mock.method(agentRoutes, 'eligibleAgentsForStep', () => ['custom']);
+  t.mock.method(agentRoutes, 'workflowLauncherStatus', () => ({ supported: true, detail: 'opencode' }));
+  const isBlocked: typeof agentRoutes.defaultIsAgentBlockedNow = async (agent, config, route) => {
+    assert.equal(config, configuration);
+    return agent === 'custom' && route?.provider === 'console' && route.model === 'vendor/model';
+  };
+  t.mock.method(agentRoutes, 'defaultIsAgentBlockedNow', isBlocked);
+  const routing = reviewerRoutes.reviewerRoutingPort(worktree, configuration);
+  assert.equal((await routingProbe(routing)).runnable(agentFamily('custom')).supported, false);
+  configure('other/vendor/model');
+  assert.equal((await routingProbe(routing)).runnable(agentFamily('custom')).supported, true);
+});
 
 test('an implementer response never completes the launched reviewer assignment (PX-0046.03)', async t => {
   const root = registeredMkdtemp('review-completion-');

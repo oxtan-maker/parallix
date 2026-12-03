@@ -393,6 +393,9 @@ describe("review projection queries", { concurrency: false }, () => {
           implementer_response_content: null,
           item_dispositions: null,
           blocked_reason: null,
+          intervention_requested_at: null,
+          intervention_requested_by: null,
+          intervention_reason: null,
         })) as T[];
       },
     };
@@ -447,7 +450,7 @@ describe("review projection queries", { concurrency: false }, () => {
         ];
         await store.save(fixtureMission(id, {
           status: 'review', review: { ...review, rounds,
-            intervention: { requestedAt: '2026-08-04T10:55:00Z', requestedBy: 'workflow', reason: 'fixture intervention' },
+            intervention: { requestedAt: '2026-08-04T10:55:00Z', requestedBy: 'workflow', reason: 'action limit 40 reached' },
             stageLaunches: [{ stageKey: 'reviewer', fingerprints: ['fixture-launch'] }],
           },
         }), null);
@@ -464,7 +467,7 @@ describe("review projection queries", { concurrency: false }, () => {
         assert.deepEqual(fact?.review?.rounds[0].subject, subject);
         assert.deepEqual(fact?.approval?.subject, subject);
         assert.deepEqual(fact?.review?.rounds, full.mission.review?.rounds);
-        assert.equal(fact?.review?.intervention, null);
+        assert.deepEqual(fact?.review?.intervention, full.mission.review?.intervention, 'the batch retains the stop alongside the approval (PX-0095.10)');
         assert.deepEqual(fact?.review?.stageLaunches, []);
         assert.equal(Object.hasOwn(fact!.review!.rounds[0].subject, 'baseline'), !!baseline);
       }

@@ -37,12 +37,12 @@ test('startAgent tries excluded agents after non-excluded pool exhausts (TASK-23
     // Excluded agent 'claude' (the implementer) should be tried as last resort.
     const launched: AgentLauncherInput[] = [];
     let callCount = 0;
-    const markerCalls = { find: 0, save: 0, delete: 0, shouldResume: 0 };
+    const markerCalls = { find: 0, save: 0, delete: 0, findResumable: 0 };
     const markerPort: SessionMarkerPort = {
       find: async () => { markerCalls.find++; return { missionId: missionId('px-0046-fallback'), role: 'review', agent: agentFamily('claude'), lastLaunched: '2026-11-01T00:00:00Z', sessionId: 'implementation-session' }; },
       save: async () => { markerCalls.save++; },
       delete: async () => { markerCalls.delete++; },
-      shouldResume: async () => { markerCalls.shouldResume++; return true; },
+      findResumable: async () => { markerCalls.findResumable++; return null; },
     };
 
     const selectAgentFn: NonNullable<NonNullable<Parameters<typeof startAgent>[1]>["selectAgentFn"]> = (step, opts = {}) => {
@@ -93,7 +93,7 @@ test('startAgent tries excluded agents after non-excluded pool exhausts (TASK-23
 
     assert.equal(result.agent, 'claude', 'excluded agent (implementer) should be tried as last resort');
     assert.equal(launched.length, 3, 'should have launched 3 agents: codex, qwen, then claude');
-    assert.deepEqual(markerCalls, { find: 0, save: 0, delete: 0, shouldResume: 0 }, 'fresh review attempts never read, replace, or delete the implementer marker');
+    assert.deepEqual(markerCalls, { find: 0, save: 0, delete: 0, findResumable: 0 }, 'fresh review attempts never read, replace, or delete the implementer marker');
     for (const input of launched) {
       assert.equal(input.resume, false);
       assert.equal(input.sessionId, null);

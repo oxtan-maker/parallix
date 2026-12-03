@@ -28,7 +28,7 @@ function checkReviewRecovery(object: unknown, path: string, problems: string[]):
   if (object === null) { return; }
   if (!isPlainObject(object)) { problems.push(`${path} must be an object or null`); return; }
   checkKeys(object, ['action', 'humanStop', 'evidence', 'guidance'], ['action', 'humanStop', 'evidence', 'guidance'], path, problems);
-  checkEnum(object, 'action', ['stop-and-confirm', 'acknowledge-and-resume', 'refuse-unconfirmed'], path, problems);
+  checkEnum(object, 'action', ['stop-and-confirm', 'acknowledge-and-resume', 'refuse-unconfirmed', 'operator-decision'], path, problems);
   checkNullableString(object, 'humanStop', path, problems);
   checkStringArray(object, 'evidence', path, problems);
   checkString(object, 'guidance', path, problems);
@@ -294,7 +294,7 @@ export function checkLogEntry(object: unknown, path: string, problems: string[])
 
 export function checkAgentAvailability(object: unknown, path: string, problems: string[]): void {
   if (!isPlainObject(object)) { problems.push(`${path} must be an object`); return; }
-  checkKeys(object, ['family', 'available', 'blockedFor', 'reason', 'runningSessions', 'runtimeBlocked'],
+  checkKeys(object, ['family', 'available', 'blockedFor', 'reason', 'runningSessions', 'runtimeBlocked', 'blockRoute'],
     ['family', 'available', 'blockedFor', 'reason'], path, problems);
   checkString(object, 'family', path, problems);
   checkBoolean(object, 'available', path, problems);
@@ -306,6 +306,14 @@ export function checkAgentAvailability(object: unknown, path: string, problems: 
       && typeof object.blockedFor.ms === 'number' && object.blockedFor.ms <= 0))) {
     problems.push(`${path}.runtimeBlocked requires an active block`);
   }
+  if (object.blockRoute !== undefined) { checkBlockRoute(object.blockRoute, `${path}.blockRoute`, problems); }
+}
+
+function checkBlockRoute(route: unknown, path: string, problems: string[]): void {
+  if (!isPlainObject(route)) { problems.push(`${path} must be an object`); return; }
+  checkKeys(route, ['model', 'provider'], ['model', 'provider'], path, problems);
+  checkString(route, 'model', path, problems);
+  checkString(route, 'provider', path, problems);
 }
 
 export function checkSourceFact(object: unknown, path: string, problems: string[]): void {

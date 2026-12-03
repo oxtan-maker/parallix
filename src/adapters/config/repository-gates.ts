@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { verificationObservation } from '../../application/ports/verification-observation.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
 export { validateRepositoryGates, type RepositoryGate, type RepositoryGates } from './repository-gate-schema.js';
-import { loadPhaseGateParallelism, loadPhaseGates, type GatePlanPhase } from './phase-gate-plan.js';
+import { cleanTreeGateContext, loadPhaseGateParallelism, loadPhaseGates, type GatePlanPhase } from './phase-gate-plan.js';
 export { loadPhaseGateParallelism, loadPhaseGates, loadRepositoryGates, loadRequirePreIntegration } from './phase-gate-plan.js';
 import { verificationEnvironment } from './verification-environment.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
@@ -24,10 +24,10 @@ import path from 'node:path';
 import { assertIndependentGateInvocation, gateAdmission, type GateAdmissionPort, type GateAdmissionRun } from '../../application/ports/gate-admission.js';
 import { runGateCommand, type GateCommandOptions, type GateCommandResult } from './gate-command-runner.js';
 export { runGateCommand } from './gate-command-runner.js';
-import type { IntegrationVerificationEvidencePort, ReusableVerificationProofPort } from '../../application/ports/integration-verification-evidence.js';
+import type { IntegrationVerificationEvidencePort, RetainedIntegrationGatePass, ReusableGateProofOptions, ReusableVerificationProofPort } from '../../application/ports/integration-verification-evidence.js';
 import { missionId } from '../../domain/mission.js';
 import { GateDashboard } from './gate-dashboard.js';
-import { blockDependents, evidenceOutcomes, gateLaunchFailure, gateOutcomeMeasurement,
+import { blockDependents, evidenceOutcomes, gateLaunchFailure, gateOutcomeMeasurement, retainedGateOutcome,
   phaseSummary, renderGateOutput, type BlockedGate, type GateRunOutcome, type PhaseGateRunResult } from './phase-gate-outcomes.js';
 import { PhaseGateResources } from './phase-gate-resources.js';
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -53,6 +53,11 @@ export type GateCommandRunner = (
   _args: string[],
   _options: GateCommandOptions,
 ) => GateCommandResult | Promise<GateCommandResult>;
+
+interface GateProofAccess {
+  port: ReusableVerificationProofPort;
+  options: ReusableGateProofOptions;
+}
 
 /**
  * Build the fixed environment every configured gate receives. The three
@@ -110,6 +115,7 @@ export interface PhaseGateOptions {
   verificationEvidence?: IntegrationVerificationEvidencePort;
   /** Whether a human directly invoked this integration action. */
   operatorInvocation?: boolean;
+  retainedFailedRunId?: string;
   /** Receiving branch used only by an active verification-policy observer. */
   targetBranch?: string;
   slug: string;
@@ -142,7 +148,7 @@ export async function runPhaseGates(phase: GatePhase, opts: PhaseGateOptions): P
     assertIndependentGateInvocation();
     opts.admission?.assertIndependent();
     const limited = { ...opts, resourceLimits: resolveGateResourceLimits(checkoutPath, gates) };
-    if (!Number.isFinite(resolveCanonicalMaxConcurrentGates(checkoutPath))) { return execute(limited); }
+    if (!Number.isFinite(resolveCanonicalMaxConcurrentGates(checkoutPath))) { return await execute(limited); }
     return await (opts.admission ?? gateAdmission()).run(checkoutPath,
       admissionRun => execute({ ...limited, admissionRun, signal: admissionRun.signal }), opts.signal);
   } catch (cause) {
@@ -228,18 +234,18 @@ class PhaseGateExecution {
       () => opts.admission ?? gateAdmission(), this.state.controller.signal);
   }
 
-  async startPending(): Promise<void> {
+  startPending(): void {
     while ((!this.state.failFast || this.state.failure.failedGate === null) && !this.state.controller.signal.aborted) {
       const index = this.state.pending.findIndex(gate => this.resources.launchable(gate)
         && (gate.after || []).every(dependency => this.state.completed.has(dependency)));
       if (index < 0) { break; }
       const gate = this.state.pending.splice(index, 1)[0];
-      this.resources.launch(gate);
-      // A resource gate has no child until admission; it reports its start there.
-      if (gate.resource) { this.logProgress(gate, `waiting for resource "${gate.resource}"`); }
-      const verification = gate.reuse === 'clean-tree'
-        ? await import('../verification/' + 'verification.js') as ReusableVerificationProofPort : null;
-      this.state.running.add(this.launchGate(gate, verification));
+      const retained = this.state.coverage?.retainedPasses?.find(pass => pass.key === gate.key && pass.command === gate.command);
+      if (!retained) {
+        this.resources.launch(gate);
+        if (gate.resource) { this.logProgress(gate, `waiting for resource "${gate.resource}"`); }
+      }
+      this.state.running.add(this.launchGate(gate, retained));
     }
   }
 
@@ -266,22 +272,34 @@ class PhaseGateExecution {
     });
   }
 
-  async launchGate(gate: RepositoryGate, verification: ReusableVerificationProofPort | null): Promise<GateRunOutcome> {
-    const identity = { key: gate.key, command: gate.command };
+  async launchGate(gate: RepositoryGate, retained?: RetainedIntegrationGatePass): Promise<GateRunOutcome> {
     const observation = await verificationObservation()?.begin({ root: this.state.checkoutPath, mission: this.state.slug,
       batchId: this.batchId, gate: gate.key, command: gate.command, phase: this.state.phase,
       after: gate.after ?? [], plan: this.state.gates.map(gate => gate.key) }).catch(() => null);
+    const outcome = retained ? retainedGateOutcome(retained)
+      : await this.runUncoveredGate(gate, async () => { await observation?.started().catch(() => undefined); });
+    await observation?.complete(gateOutcomeMeasurement(outcome)).catch(() => undefined);
+    return outcome;
+  }
+
+  private async runUncoveredGate(gate: RepositoryGate, startedObservation: () => Promise<void>): Promise<GateRunOutcome> {
+    const identity = { key: gate.key, command: gate.command };
     // Delay proof loading until a clean-tree gate actually runs. This keeps
     // bootstrap-only gate planning independent of Git verification modules.
-    const proofContext = JSON.stringify({ phase: this.state.phase, slug: this.state.slug, checkoutPath: path.resolve(this.state.checkoutPath), gate: gate.key });
-    const reusable: { ok: boolean; identity?: string; error?: string } = gate.reuse === 'clean-tree'
-      ? verification!.readReusableVerificationProof(gate.command, this.state.checkoutPath, { context: proofContext, configuration: this.state.opts.configuration }) : { ok: false, identity: undefined, error: 'reuse disabled' };
-    if (reusable.ok) {
-      await observation?.complete({ result: 'reused', exitCode: 0, failureReason: null, wallMs: null, cpu: null }).catch(() => undefined);
-      return { key: gate.key, command: gate.command, exitCode: 0, stdout: 'reused exact clean-tree proof', stderr: '', durationMs: 0 };
+    const context = cleanTreeGateContext(toConfigPhase(this.state.phase), gate, this.state.gates, {
+      cwd: this.state.checkoutPath, environment: this.state.env, configuration: this.state.opts.configuration,
+    });
+    const verification = context ? {
+      port: await import('../verification/' + 'verification.js') as ReusableVerificationProofPort,
+      options: { context, configuration: this.state.opts.configuration },
+    } : undefined;
+    const reusable = verification?.port.readCleanTreeGateProof(gate.command, this.state.checkoutPath, verification.options);
+    // The retained recheck only credits passes selected by its receipt writer.
+    if (reusable?.ok && !this.state.opts.retainedFailedRunId) {
+      const diagnostic = `reused clean-tree proof judged at ${reusable.judgedRevision}`;
+      this.logProgress(gate, diagnostic);
+      return { ...identity, exitCode: 0, stdout: diagnostic, stderr: '', durationMs: 0, reused: true };
     }
-    // Reuse the freshly checked identity snapshot returned even on a cache miss.
-    const beforeProof = { ok: Boolean(reusable.identity), identity: reusable.identity, error: reusable.error };
     let signal = this.state.controller.signal;
     let started: number | undefined;
     let outcome: GateRunOutcome;
@@ -290,7 +308,7 @@ class PhaseGateExecution {
         if (slot) { signal = AbortSignal.any([signal, slot.signal]); }
         signal.throwIfAborted();
         this.reportStart(gate);
-        await observation?.started().catch(() => undefined);
+        await startedObservation();
         started = Date.now();
         const result = await this.invoke(gate, signal, slot);
         const exitCode = typeof result.status === 'number' ? result.status : null;
@@ -300,24 +318,27 @@ class PhaseGateExecution {
           cpu: result.cpu, reused: result.reused, signal: result.signal ?? null,
           failureReason: interrupted ? failureReason('process-terminated', 'process') : result.failureReason ?? gateFailureReasonFromProcess(result) };
       });
-      if (!outcome.interrupted && outcome.exitCode === 0 && gate.reuse === 'clean-tree') {
-        const persisted = beforeProof.ok
-          ? verification!.writeReusableVerificationProof(gate.command, this.state.checkoutPath, { context: proofContext, configuration: this.state.opts.configuration, expectedIdentity: beforeProof.identity })
-          : beforeProof;
-        if (!persisted.ok) { outcome.stderr += `\nproof unavailable: ${persisted.error}`; }
-      }
+      if (verification && reusable) { this.recordGateProof(outcome, verification, reusable); }
     } catch (cause) {
       outcome = gateLaunchFailure(identity, cause, signal, started);
     }
-    await observation?.complete(gateOutcomeMeasurement(outcome)).catch(() => undefined);
     return outcome;
+  }
+
+  private recordGateProof(outcome: GateRunOutcome, verification: GateProofAccess, before: { identity?: string; error?: string }): void {
+    if (outcome.interrupted || outcome.signal || outcome.reused) { return; }
+    const persisted = before.identity
+      ? verification.port.writeCleanTreeGateProof(outcome.command, this.state.checkoutPath,
+        { ...verification.options, expectedIdentity: before.identity, failed: outcome.exitCode !== 0 })
+      : { ok: false, error: before.error };
+    if (!persisted.ok) { outcome.stderr += `\nproof unavailable: ${persisted.error}`; }
   }
 
   settleOutcome(run: Promise<GateRunOutcome>, outcome: GateRunOutcome): void {
     this.state.running.delete(run);
     if (outcome.durationMs !== undefined) { this.state.executed++; }
     this.state.outcomes.push(outcome);
-    this.resources.complete(this.state.gates.find(gate => gate.key === outcome.key)!);
+    if (!outcome.reusedFrom) { this.resources.complete(this.state.gates.find(gate => gate.key === outcome.key)!); }
     this.state.dashboard?.finishGate(outcome.key, outcome.exitCode, [outcome.stdout, outcome.stderr].filter(Boolean).join('\n'), outcome.durationMs ?? 0, outcome.interrupted);
     if (outcome.interrupted) {
       if (!this.state.controller.signal.aborted) { this.state.cancelByOperator(); }
@@ -327,7 +348,7 @@ class PhaseGateExecution {
     }
     if (outcome.exitCode === 0) {
       this.state.completed.add(outcome.key);
-      if (!this.state.dashboard) { this.state.log(`Repository gate (${this.state.phase}): ${outcome.key} passed.`); }
+      this.logProgress(outcome, outcome.reusedFrom ? outcome.stdout : 'passed');
       return;
     }
     if (!this.state.dashboard && (!this.state.liveSerial || outcome.exitCode === null)) {
@@ -359,6 +380,7 @@ class PhaseGateExecution {
     const outcome = this.state.outcomes.find(item => item.key === gate.key);
     const blockedBy = this.state.failure.blocked.find(item => item.key === gate.key)?.blockedBy;
     if (!outcome) { return blockedBy ? `  ⊘ ${gate.key} blocked by ${blockedBy.join(', ')}` : `  · ${gate.key} not run`; }
+    if (outcome.reusedFrom) { return `  ✓ ${gate.key} ${outcome.stdout}`; }
     const duration = outcome.durationMs === undefined ? '' : ` ${(outcome.durationMs / 1000).toFixed(1)}s`;
     return `  ${outcome.interrupted ? '×' : outcome.exitCode === 0 ? '✓' : '✗'} ${gate.key}${duration}`;
   }
@@ -423,10 +445,11 @@ class PhaseGateExecution {
     if (this.state.phase === 'integration' && this.state.opts.verificationEvidence) {
       this.state.coverage = await this.state.opts.verificationEvidence.start(this.state.checkoutPath, this.state.gates, {
         missionId: missionId(this.state.slug), operatorInvocation: this.state.opts.operatorInvocation === true,
+        ...(this.state.opts.retainedFailedRunId ? { retainedFailedRunId: this.state.opts.retainedFailedRunId } : {}),
       }).catch(() => null);
     }
     while (this.state.pending.length > 0 || this.state.running.size > 0) {
-      await this.startPending();
+      this.startPending();
       if (this.state.running.size === 0) {
         this.recordUnresolvedDependencies();
         break;
@@ -434,11 +457,11 @@ class PhaseGateExecution {
       const { run, outcome } = await Promise.race([...this.state.running].map(run => run.then(outcome => ({ run, outcome }))));
       this.settleOutcome(run, outcome);
     }
-    this.reportDashboard();
     const { all: failures, blocked } = this.state.failure;
     const cancelledKeys = this.cancelledKeys();
-    this.summarizeAggregate(cancelledKeys);
     const proofReusable = await this.completeCoverage(cancelledKeys);
+    this.reportDashboard();
+    this.summarizeAggregate(cancelledKeys);
     return {
       ok: failures.length === 0 && !this.state.controller.signal.aborted,
       phase: this.state.phase,

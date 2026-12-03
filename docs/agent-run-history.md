@@ -243,6 +243,18 @@ with the omitted middle reported as a gap. Credential redaction runs only when
 bytes and is reported as an interrupted run. Retention eventually removes old
 runs; copy stable references into mission evidence before that happens.
 
+FLOW records new agent launch identity and available model attribution in
+operational history, so they survive transcript expiration and rotation. For
+launches predating the first recorded launch or coverage gap across repositories
+in the operator database, FLOW can still attribute verified retained transcripts.
+Incomplete history yields a lower bound when verified launches remain and
+unavailable attribution when none can be verified. If saving a reported model
+fails, Parallix logs the failure and tries to record a coverage gap. A model
+remains unknown if the provider never reports it or the process stops before
+attribution is saved. At launch,
+Parallix stops before starting the provider if both the launch and its gap
+fail to record.
+
 ## Boundaries and cleanup
 
 Parallix reconciles a dead host or harness before a mission relaunch, stopping

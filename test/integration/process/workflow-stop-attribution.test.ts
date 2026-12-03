@@ -78,7 +78,7 @@ test('CLI stop settles its tree, detached run and reparented test worker before 
   assert.notEqual(processParentPid(workerPid), launcher.pid);
   assert.equal(probeProcessLiveness(workerPid, workerIdentity), true);
   for (const [index, slug] of fixture.slugs.entries()) {
-    assert.equal((await fixture.service.admit({ operationId: operations[index], kind: 'active:execute', missionId: slug, capabilities: new Set(['active:execute']) })).status, 'accepted');
+    assert.equal((await fixture.service.admit({ actor: 'board', operationId: operations[index], kind: 'active:execute', missionId: slug, capabilities: new Set(['active:execute']) })).status, 'accepted');
     const operation = (await fixture.service.operation(operations[index]))!;
     const child = index === 0 ? owner : unrelated;
     await fixture.operations.replace({ ...operation, phase: 'executing', generation: 1,
@@ -111,7 +111,7 @@ test('CLI stop settles its tree, detached run and reparented test worker before 
   assert.equal(loaded.kind === 'found' && loaded.mission.status, 'active');
   coordinator.finish({ exitCode: null, signal: 'SIGTERM' });
   capture.finish({ exitCode: detached.exitCode, signal: detached.signalCode });
-  const replacement = await fixture.service.admit({ operationId: 'replacement', kind: 'active:execute', missionId: fixture.slugs[0], capabilities: new Set(['active:execute']) });
+  const replacement = await fixture.service.admit({ actor: 'board', operationId: 'replacement', kind: 'active:execute', missionId: fixture.slugs[0], capabilities: new Set(['active:execute']) });
   assert.equal(replacement.status, 'accepted');
   assert.equal(replacement.operation.generation, 0);
   const replacementCapture = openRunCapture({ worktree: fixture.root, runId: `workflow-${randomUUID()}`, captureKind: 'coordinator', terminalHost: 'pipe',

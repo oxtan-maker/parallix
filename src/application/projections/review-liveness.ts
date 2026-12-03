@@ -20,7 +20,8 @@ export interface ReviewExecutionObservation {
   readonly workflow: ReviewWorkflowFact | null;
   readonly liveness: ReviewLivenessFacts;
 }
-export type ReviewLivenessReader = (_slug: string) => Promise<ReviewExecutionObservation>;
+/** A board refresh may share the process snapshot across its mission reads. */
+export type ReviewLivenessReader = (_slug: string, _refresh?: object) => Promise<ReviewExecutionObservation>;
 
 export function reviewRoundLiveness(phase: string | null | undefined, facts?: ReviewLivenessFacts): ReviewLiveness | null {
   if (phase !== 'reviewing' && phase !== 'fixing') { return null; }

@@ -1,4 +1,5 @@
 import { createHumanReviewEpisodeReader, createMissionCohortMetadataReader, createReboundRepairReader, createWorkflowReturnReader } from '../adapters/review/review-statistics-evidence.js';
+import { FLOW_LAUNCH_EVENT_TYPES } from '../application/run-launch-history.js';
 import { SqliteWorkflowOperationStore, workflowOperationCollectionDefects } from '../adapters/sqlite/workflow-operation-store.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import { retainedRepositoryRunRecords } from '../adapters/filesystem/run-history-store.js';
@@ -205,13 +206,13 @@ function indexOperationalHistory(
 function createMetricsReadSession(deps: BoardProjectionCompositionDeps) {
   const cachedHistoryTypes = new Set<string>(BOARD_ANALYTICS_HISTORY_TYPES);
   const revisionHistoryTypes = deps.historyRepo.revisionForTypes
-    ? [...BOARD_ANALYTICS_HISTORY_TYPES, REBOUND_REPAIR_HISTORY_TYPE] : BOARD_ANALYTICS_HISTORY_TYPES;
+    ? [...BOARD_ANALYTICS_HISTORY_TYPES, REBOUND_REPAIR_HISTORY_TYPE, ...FLOW_LAUNCH_EVENT_TYPES]
+    : BOARD_ANALYTICS_HISTORY_TYPES;
   let historyRows: Promise<readonly OperationalHistoryEntry[]> | null = null;
   let laneRows: Promise<readonly import('../application/ports/operation-history.js').BoardLaneEventEntry[]> | null = null;
   let usageRows: Promise<readonly import('../application/ports/mission-measurements.js').UsageRecord[]> | null = null;
   let historyByMission: Promise<ReadonlyMap<string, readonly OperationalHistoryEntry[]>> | null = null;
-  let scopedHistory: { readonly key: string;
-    readonly rows: Promise<readonly import('../application/ports/operation-history.js').OperationalHistoryEntry[]> } | null = null;
+  const scopedHistory = new Map<string, Promise<readonly OperationalHistoryEntry[]>>();
   const history = () => historyRows ??= deps.historyRepo.findByTypes?.([...cachedHistoryTypes]) ?? deps.historyRepo.findAll();
   const lanes = () => laneRows ??= deps.laneEventRepo.findByRepositoryId(deps.repositoryId);
   const usage = () => usageRows ??= deps.usageRepo.findWhere({ repo: deps.repositoryId });
@@ -219,23 +220,25 @@ function createMetricsReadSession(deps: BoardProjectionCompositionDeps) {
     const missionId = (JSON.parse(eventData) as { missionId?: unknown }).missionId;
     return typeof missionId === 'string' ? missionId : null;
   }));
-  const historyForMissions = (missions: ReadonlySet<string>) => {
-    const missionIds = [...missions].sort((left, right) => left.localeCompare(right));
-    const key = missionIds.join('\0');
-    if (scopedHistory?.key === key) { return scopedHistory.rows; }
-    const rows = deps.historyRepo.findByTypesForMissions
-      ? deps.historyRepo.findByTypesForMissions([...cachedHistoryTypes], missionIds, deps.repositoryId)
-      : history().then(values => values.filter(value => {
+  const historyForTypesAndMissions = (types: readonly string[], missionIds: readonly string[], repositoryId: string) => {
+    const compare = (left: string, right: string) => left.localeCompare(right);
+    const key = JSON.stringify([repositoryId, [...types].sort(compare), [...missionIds].sort(compare)]);
+    const cached = scopedHistory.get(key);
+    if (cached) { return cached; }
+    const rows = deps.historyRepo.findByTypesForMissions?.(types, missionIds, repositoryId)
+      ?? (deps.historyRepo.findByTypes?.(types) ?? deps.historyRepo.findAll()).then(values => values.filter(value => {
         try {
           const data = JSON.parse(value.eventData) as { missionId?: unknown; repositoryId?: unknown };
-          return missions.has(String(data.missionId ?? ''))
-            && (data.repositoryId === undefined || data.repositoryId === deps.repositoryId);
+          return types.includes(value.eventType) && missionIds.includes(String(data.missionId ?? ''))
+            && (data.repositoryId === undefined || data.repositoryId === repositoryId);
         }
         catch { return false; }
       }));
-    scopedHistory = { key, rows };
+    scopedHistory.set(key, rows);
     return rows;
   };
+  const historyForMissions = (missions: ReadonlySet<string>) =>
+    historyForTypesAndMissions([...cachedHistoryTypes], [...missions], deps.repositoryId);
   const missionScopedHistory = (type: string, missionId: string): Promise<readonly OperationalHistoryEntry[]> =>
     deps.historyRepo.findByTypeForMission?.(type, missionId)
       ?? deps.historyRepo.findByType(type).then(rows => rows.filter(row => {
@@ -261,15 +264,8 @@ function createMetricsReadSession(deps: BoardProjectionCompositionDeps) {
   const historyRepo: OperationalHistoryRepository = {
     findAll: history,
     findByTypes: types => deps.historyRepo.findByTypes?.(types) ?? deps.historyRepo.findAll().then(rows => rows.filter(row => types.includes(row.eventType))),
-    findByTypesForMissions: (types, missionIds, repositoryId) => deps.historyRepo.findByTypesForMissions?.(types, missionIds, repositoryId)
-      ?? deps.historyRepo.findByTypes?.(types).then(rows => rows.filter(row => {
-        try {
-          const data = JSON.parse(row.eventData) as { missionId?: unknown; repositoryId?: unknown };
-          return missionIds.includes(String(data.missionId ?? ''))
-            && (data.repositoryId === undefined || data.repositoryId === repositoryId);
-        }
-        catch { return false; }
-      })) ?? Promise.resolve([]),
+    findByTypesForMissions: historyForTypesAndMissions,
+    earliestCreatedAtForTypes: deps.historyRepo.earliestCreatedAtForTypes?.bind(deps.historyRepo),
     revisionForTypes: types => deps.historyRepo.revisionForTypes?.(types)
       ?? (deps.historyRepo.findByTypes?.(types) ?? deps.historyRepo.findAll().then(rows => rows.filter(row => types.includes(row.eventType))))
         .then(rows => JSON.stringify(rows.map(row => [row.id, row.eventType, row.createdAt, row.eventData]))),
@@ -293,7 +289,7 @@ function createMetricsReadSession(deps: BoardProjectionCompositionDeps) {
         : deps.usageRepo.findWhere({ ...filter, repo: deps.repositoryId }),
   };
   return { historyRepo, laneEventRepo, usageRepo, revisionHistoryTypes, historyForMissions, scopedHistoryReader,
-    reset: () => { historyRows = null; laneRows = null; usageRows = null; historyByMission = null; scopedHistory = null; } };
+    reset: () => { historyRows = null; laneRows = null; usageRows = null; historyByMission = null; scopedHistory.clear(); } };
 }
 
 function createBoardGateEvidence(
@@ -338,7 +334,8 @@ async function boardVerificationInput(deps: {
   return { repositoryId: deps.repositoryId, history, operations, lifecycle, reboundRepairs,
     policyValues: policy.values, flowPolicy: policy.flow,
     runs: retainedRepositoryRunRecords(deps.rootDir),
-    flowRuns: retainedFlowRunRecords(deps.missionTerminal(), flowMissions),
+    flowLaunchHistory: await retainedFlowRunRecords(deps.missionTerminal(), flowMissions, deps.metricsSession.historyRepo,
+      deps.repositoryId, operations, lifecycle),
     repositoryDiagnostics: workflowOperationCollectionDefects(operationHistory.unreadableRowCount) };
 }
 
@@ -385,6 +382,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
     gates,
     new ConcreteAgentReadAdapter({
       rootDir: deps.rootDir,
+      configuration: deps.configuration,
       blocklistRepo: deps.blocklistRepo,
       knownAgentFamilies: deps.knownAgentFamilies,
       // Without a probe the board would report every configured family as
@@ -403,6 +401,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
     {
       workflowOperations,
       reviewExecution: deps.reviewExecution,
+      missionVersion: mission => deps.missionStore?.versionOf?.(mission),
       providerExecution: deps.providerExecution ?? { observe: (scope, currentOperationId) => {
         const result = missionTerminal().execution?.(scope.missionId, currentOperationId);
         return result && 'invocations' in result ? result : failedExecution();
@@ -427,6 +426,7 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
       isProcessAlive: processLivenessProbe,
       changeIdentity,
       changeIdentityForMission: id => changeIdentity.forRebaseCheckout(() => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null),
+      missionWorktree: id => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null,
       completedMissionRetentionDays,
       reviewActions: {
         get limit() { return resolveReviewActionLimit(deps.rootDir); },

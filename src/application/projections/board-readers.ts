@@ -2,7 +2,7 @@ import { repairContractFailure } from '../repair-checkpoint-service.js';
 import { projectReviewRecoveryBoard, projectReviewRecoveryCard, projectWorkflowBoard, projectWorkflowCard } from './workflow-board.js';
 import type { ReviewLivenessReader } from './review-liveness.js';
 import type { WorkflowOperationStore } from '../ports/workflow-operation.js';
-import type { WorkflowOperation } from '../../domain/workflow-operation.js';
+import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
 import type { GateState } from './gate-observation.js';
 import { projectProviderExecution, projectProviderExecutionCard, readProviderExecution, type ProviderExecutionReader } from './provider-execution.js';
 import { alignDoneCohort } from './done-cohort.js';
@@ -10,6 +10,7 @@ import { decisionRetentionBoundary, decisionWindowDay, localReportingTimeZone, w
 import type { AgentAvailability, AgentFamily } from '../../domain/agents.js';
 import { isClosedMission, type Mission, type MissionId } from '../../domain/mission.js';
 import { missionApprovalCoverage, recordedApprovalCoverage, type ChangeIdentityPort } from '../approval-coverage.js';
+import { completedApprovalRepair } from '../integrate/test-repair-checkpoints.js';
 import type { RepositoryId } from '../../domain/repository.js';
 import type { Review, ReviewedRevision } from '../../domain/review.js';
 import type { SourceFact } from '../contracts.js';
@@ -43,6 +44,11 @@ function missionRunningSession(
 ): RunningAgentSession | null | undefined {
   if (sessions === null) { return undefined; }
   return sessions.find(session => session.missionId === missionId) ?? null;
+}
+
+function actionInProgress(owner: WorkflowOperation | null, work: ObservedExecutionFacts, liveSession: RunningAgentSession | null | undefined): boolean {
+  if (isOpenWorkflow(owner)) { return true; }
+  return work.currentWork ? work.currentWork.freshness !== 'stale' : Boolean(liveSession);
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +126,8 @@ export interface BoardProjectionOptions {
   readonly workflowOperations?: Pick<WorkflowOperationStore, 'latestByMission' | 'latest'>;
   /** Workflow ownership and liveness probes behind the review recovery decision. */
   readonly reviewExecution?: ReviewLivenessReader;
+  readonly missionVersion?: (_mission: Mission) => import('../domain-ports.js').MissionVersion | undefined;
+  readonly missionWorktree?: (_id: MissionId) => string | null;
   /** Creates the ephemeral shared read snapshot immediately before each build. */
   prepareReads?: (_scope?: 'historical') => void;
   /** Time-based metrics. Prefer MetricsReadAdapter for production use. */
@@ -406,11 +414,7 @@ export class BoardProjectionBuilder {
     owner: WorkflowOperation | null,
     reviewActions: ReviewActionFacts | null,
   ): MissionCard {
-    const identity = !isClosedMission(mission)
-      ? this._options?.changeIdentityForMission?.(mission.id) ?? this._options?.changeIdentity : null;
-    const approvalCoverage = isClosedMission(mission) ? null
-      : identity ? missionApprovalCoverage(reviewFact.review, identity)
-        : recordedApprovalCoverage(reviewFact.review);
+    const projectedMission = { ...mission, review: reviewFact.review };
     const contractStop = isClosedMission(mission) ? null
       : repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
     const facts: MissionOperationalFacts = {
@@ -422,13 +426,23 @@ export class BoardProjectionBuilder {
       blockingReason: contractStop ?? work.blockingReason ?? reviewFact.unreadable ?? null,
       blockerRequiresOperator: contractStop !== null,
       flags: [],
-      approvalCoverage,
-      ownedAction: owner !== null || (work.currentWork !== null
-        ? work.currentWork.freshness !== 'stale'
-        : liveSession !== null && liveSession !== undefined),
+      ...this.approvalFacts(projectedMission),
+      ownedAction: actionInProgress(owner, work, liveSession),
       reviewActions,
     };
-    return projectMissionCard({ ...mission, review: reviewFact.review }, facts);
+    return { ...projectMissionCard(projectedMission, facts), missionVersion: this._options?.missionVersion?.(mission) };
+  }
+
+  private approvalFacts(mission: Mission): Pick<MissionOperationalFacts, 'approvalCoverage' | 'approvalRepairReady'> {
+    if (isClosedMission(mission)) { return { approvalCoverage: null, approvalRepairReady: false }; }
+    const identity = this._options?.changeIdentityForMission?.(mission.id) ?? this._options?.changeIdentity;
+    const approvalCoverage = identity ? missionApprovalCoverage(mission.review, identity) : recordedApprovalCoverage(mission.review);
+    if (approvalCoverage?.kind !== 'stale' || mission.status !== 'active') { return { approvalCoverage, approvalRepairReady: false }; }
+    const worktree = this._options?.missionWorktree?.(mission.id);
+    const approvalRepairReady = worktree
+      ? completedApprovalRepair(mission, worktree, approvalCoverage.landedRevision, identity?.sameReviewedChange?.bind(identity)) !== null
+      : false;
+    return { approvalCoverage, approvalRepairReady };
   }
 
   /** Derive available actions from mission cards' command availability. */

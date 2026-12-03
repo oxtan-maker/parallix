@@ -14,28 +14,59 @@ import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identit
 import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
-import type { ReboundRepairHistoryEntry } from '../application/ports/operation-history.js';
-import type { RunRecord } from '../application/run-history-types.js';
+import type { BoardLaneEventEntry, OperationalHistoryRepository, ReboundRepairHistoryEntry } from '../application/ports/operation-history.js';
+import type { WorkflowOperation } from '../domain/workflow-operation.js';
+import { FLOW_LAUNCH_BOUNDARY_TYPES, FLOW_LAUNCH_EVENT_TYPES, recordedLaunches, type RunLaunchHistory } from '../application/run-launch-history.js';
 import { REVIEW_ACTION_STARTED_EVENT } from '../application/ports/review-action-history.js';
 import { createMissionStore } from './mission-persistence.js';
 import type { FlowConfiguredPolicy } from '../application/projections/flow-verification-round.js';
 
-/**
- * The per-Mission retained runs behind the FLOW projection: the compatibility
- * resolver attributes each Mission's canonical, legacy-named and worktree-local
- * records, and one run id is counted once across the Mission population.
- * Both verification compositions share this owner; the repository-wide
- * observation population is the single-pass `retainedRepositoryRunRecords` read.
- */
-export function retainedFlowRunRecords(terminal: MissionTerminalCapability, missions: Iterable<string>): RunRecord[] {
-  const seen = new Set<string>();
-  return [...missions].flatMap(mission => {
-    const history = terminal.history(mission);
-    return history.ok ? history.runs.flatMap(run => seen.has(run.record.runId) ? [] : (seen.add(run.record.runId), [run.record])) : [];
-  });
+/** The earliest launch or gap establishes one recording boundary across all repositories. */
+async function flowLaunchRecordingAt(history: OperationalHistoryRepository): Promise<number | null> {
+  const first = await history.earliestCreatedAtForTypes?.(FLOW_LAUNCH_BOUNDARY_TYPES);
+  if (first === null) { return Number.POSITIVE_INFINITY; }
+  const timestamp = Date.parse(first ?? '');
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
-/** The configured policy artifact's saving inputs; unknown (null) when no artifact is configured or it cannot be read. */
+function launchHistoryForMission(terminal: MissionTerminalCapability, missionId: string, recordingAt: number | null,
+  predatesRecording: boolean, recorded: RunLaunchHistory | undefined): RunLaunchHistory {
+  const launches = recorded?.launches ?? [];
+  if (recordingAt === null) { return { launches, incomplete: true }; }
+  const legacy = terminal.legacyLaunchHistory(missionId, recordingAt, new Set(launches.map(run => run.runId)));
+  return { launches: [...launches, ...(legacy.ok ? legacy.launches : [])],
+    incomplete: predatesRecording || recorded?.incomplete === true || !legacy.ok || legacy.incomplete };
+}
+
+/** One scoped operational-history read and the legacy Mission terminal read serve CLI and board FLOW. */
+export async function retainedFlowRunRecords(terminal: MissionTerminalCapability, missions: ReadonlySet<string>,
+  history: OperationalHistoryRepository, repositoryId: string, operations: readonly WorkflowOperation[],
+  lifecycle: readonly BoardLaneEventEntry[]): Promise<ReadonlyMap<string, RunLaunchHistory>> {
+  const missionIds = new Set<string>();
+  for (const mission of missions) {
+    const scope = terminal.identify(mission);
+    if (scope.ok) { missionIds.add(scope.identity.missionId); }
+  }
+  if (missionIds.size === 0) { return new Map(); }
+  const events = await (history.findByTypesForMissions?.(FLOW_LAUNCH_EVENT_TYPES, [...missionIds], repositoryId)
+    ?? Promise.all(FLOW_LAUNCH_EVENT_TYPES.map(type => history.findByType(type))).then(rows => rows.flat()));
+  const recordingAt = await flowLaunchRecordingAt(history);
+  const beforeRecording = recordingAt === null ? new Set<string>() : missionsBeforeLaunchRecording(operations, lifecycle, repositoryId, recordingAt);
+  const recorded = recordedLaunches(events, repositoryId);
+  return new Map([...missionIds].map(mission =>
+    [mission, launchHistoryForMission(terminal, mission, recordingAt,
+      recordingAt === Number.POSITIVE_INFINITY || beforeRecording.has(mission), recorded.get(mission))]));
+}
+
+function missionsBeforeLaunchRecording(operations: readonly WorkflowOperation[], lifecycle: readonly BoardLaneEventEntry[],
+  repositoryId: string, recordingAt: number): ReadonlySet<string> {
+  return new Set([
+    ...operations.filter(row => row.repositoryId === repositoryId && Date.parse(row.createdAt) < recordingAt),
+    ...lifecycle.filter(row => row.repositoryId === repositoryId && Date.parse(row.occurredAt) < recordingAt),
+  ].map(row => row.missionId));
+}
+
+/** The selected policy artifact's saving inputs; unknown (null) when it cannot be loaded. */
 export function configuredVerificationProjectionPolicy(root: string): {
   readonly values: PolicyModelValues | null;
   readonly flow: FlowConfiguredPolicy;
@@ -43,10 +74,8 @@ export function configuredVerificationProjectionPolicy(root: string): {
   try {
     const configuration = loadEffectiveConfig(root).verificationPolicy;
     const loaded = createPolicyArtifactLoader(root, configuration)();
-    return loaded.kind === 'artifact'
-      ? { values: loaded.artifact.predicted,
-        flow: { kind: 'artifact', artifactSha256: loaded.hash, roundPlan: loaded.artifact.roundPlan, fallbackReason: null } }
-      : { values: null, flow: { kind: 'fixed', artifactSha256: null, roundPlan: null, fallbackReason: loaded.reason } };
+    return { values: loaded.artifact.predicted,
+      flow: { kind: 'artifact', artifactSha256: loaded.hash, roundPlan: loaded.artifact.roundPlan, fallbackReason: null } };
   } catch {
     return { values: null,
       flow: { kind: 'fixed', artifactSha256: null, roundPlan: null, fallbackReason: 'unavailable' } };
@@ -83,7 +112,8 @@ export function createVerificationStatisticsReader(root: string, configuration?:
     const policy = configuredVerificationProjectionPolicy(root);
     return { repositoryId, history, operations, lifecycle, reboundRepairs,
       runs: retainedRepositoryRunRecords(root), policyValues: policy.values, flowPolicy: policy.flow,
-      flowRuns: retainedFlowRunRecords(createMissionTerminalCapability(root, configuration ?? DEFAULT_CONFIGURATION, mission => topology.resolveWorktree(mission)), flowMissions),
+      flowLaunchHistory: await retainedFlowRunRecords(createMissionTerminalCapability(root, configuration ?? DEFAULT_CONFIGURATION,
+        mission => topology.resolveWorktree(mission)), flowMissions, historyRepo, repositoryId, operations, lifecycle),
       repositoryDiagnostics: workflowOperationCollectionDefects(operationHistory.unreadableRowCount) };
   });
 }

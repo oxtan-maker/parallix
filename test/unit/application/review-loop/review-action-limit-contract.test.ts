@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
-import { effectiveReviewActionLimit, loadReviewActionCount, reserveOperatorFreshRound, startReviewAction } from '../../../../src/application/review-loop/action-limit.js';
+import { effectiveReviewActionLimit, loadReviewActionCount, reserveOperatorFreshRound, reviewActionLimitReached, startReviewAction } from '../../../../src/application/review-loop/action-limit.js';
 import { reviewActionStarted } from '../../../../src/application/review-action-history.js';
 import { OperationalHistoryService } from '../../../../src/application/services/operational-history-service.js';
 import type { IdempotentOperationalHistoryRepository, OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
@@ -13,6 +13,14 @@ import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
+
+test('the configured ceiling and the operator allowance use the same boundary (PX-0095.10)', () => {
+  assert.equal(reviewActionLimitReached(39, 40), false);
+  assert.equal(reviewActionLimitReached(40, 40), true);
+  assert.equal(reviewActionLimitReached(40, 46), false);
+  assert.equal(reviewActionLimitReached(46, 46), true);
+  assert.equal(reviewActionLimitReached(46, null), false);
+});
 
 function actionHistory(slug: string, initial: number) {
   let count = initial;

@@ -119,23 +119,27 @@ function statusReviewJson(result: StatusResult) {
   const md = result.missionData;
   return {
     humanReviewDue: statusHumanReviewDue(md),
-    review: md?.reviewPhase
-      ? {
-        round: md.reviewRound ?? 1,
-        phase: md.reviewPhase,
-        liveness: md.reviewLiveness ?? null,
-        recovery: md.reviewRecovery ?? null,
-        disposition: md.reviewDisposition ?? null,
-        approvalOwed: md.approvalOwed ?? false,
-        sameAgentReview: md.sameAgentReview ?? false,
-        awaitingApprovals: md.awaitingApprovals ?? 0,
-        progress: md.reviewProgress ?? null,
-        approvalCoverage: md.approvalCoverage ?? null,
-        integrationRepair: md.integrationRepair ?? null,
-        publicationGaps: md.reviewPublicationGaps ?? [],
-        history: md.reviewHistory,
-      }
-      : null
+    ...(md?.workflowNextAction ? { workflowNextAction: md.workflowNextAction } : {}),
+    ...(md?.reviewRecovery && !md.reviewPhase ? { workflowRecovery: md.reviewRecovery } : {}),
+    review: md?.reviewPhase ? statusReviewRoundJson(md) : null,
+  };
+}
+
+function statusReviewRoundJson(md: StatusMissionData) {
+  return {
+    round: md.reviewRound ?? 1,
+    phase: md.reviewPhase,
+    liveness: md.reviewLiveness ?? null,
+    recovery: md.reviewRecovery ?? null,
+    disposition: md.reviewDisposition ?? null,
+    approvalOwed: md.approvalOwed ?? false,
+    sameAgentReview: md.sameAgentReview ?? false,
+    awaitingApprovals: md.awaitingApprovals ?? 0,
+    progress: md.reviewProgress ?? null,
+    approvalCoverage: md.approvalCoverage ?? null,
+    integrationRepair: md.integrationRepair ?? null,
+    publicationGaps: md.reviewPublicationGaps ?? [],
+    history: md.reviewHistory,
   };
 }
 function statusHumanReviewDue(data: StatusMissionData | null) { return data?.humanReviewDue ?? null; }
@@ -365,6 +369,7 @@ function logVerificationHistory(history: StatusMissionData['verificationHistory'
 
 function logReviewLiveness(_slug: string, data: StatusMissionData, log: (_msg: string) => void): void {
   if (data.reviewRecovery) { log(describeReviewRecovery(data.reviewRecovery)); }
+  else if (data.workflowNextAction) { log(`Workflow next action: ${data.workflowNextAction}`); }
 }
 
 function logCloseoutStatus(missionData: StatusMissionData, log: (_msg: string) => void): void {
@@ -422,7 +427,8 @@ function logAgents(result: StatusResult, log: (_msg: string) => void): void {
   }
   log('Agents:');
   for (const entry of result.agents) {
-    log(`  ${fmt.agent(entry.agent)}: ${describeBlock(entry.block)}`);
+    const route = entry.blockRoute ? ` (${entry.blockRoute.provider}/${entry.blockRoute.model})` : '';
+    log(`  ${fmt.agent(entry.agent)}${route}: ${describeBlock(entry.block)}`);
   }
   if (result.agentOverride) { log(`  (WORKFLOW_AGENT override: ${fmt.agent(result.agentOverride)})`); }
 }

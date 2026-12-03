@@ -7,6 +7,7 @@ import type { ExternalTaskRef } from '../../domain/external-task.js';
 import type { MissionLabel } from '../../domain/mission.js';
 import type { RepositoryId } from '../../domain/repository.js';
 import type { ExecutionActivityActor } from '../../domain/execution-activity.js';
+import type { WorkflowActor } from '../ports/workflow-operation.js';
 
 // ---------------------------------------------------------------------------
 // BoardCommandRequest — typed request for a board operation
@@ -76,6 +77,8 @@ export interface BoardCommandRequest {
   readonly missionId: string;
   /** Present for board actions, which capture a status before confirmation. */
   readonly missionStatusAtRequest?: string;
+  /** Latest version observed by an in-process automatic supervisor. */
+  readonly missionVersionAtRequest?: MissionVersion;
   readonly agent?: string | null;
   /** Internal forwarding actor retained on the admitted workflow operation. */
   readonly activityActor?: ExecutionActivityActor;
@@ -88,10 +91,16 @@ export interface BoardCommandRequest {
   readonly cancellation?: BoardCancellation;
   /** Keep CLI launches attached; board actions default to fire-and-forget. */
   readonly detached?: boolean;
-  /** Explicit operator CLI resume; automatic and board actions omit this. */
-  readonly operatorInvocation?: boolean;
+  /** Admission authority assigned by the trusted entry point. */
+  readonly actor: WorkflowActor;
   /** Required by the Mission commands; absent for `active:execute`. */
   readonly payload?: BoardCommandPayload;
+}
+
+/** HTTP, TUI and Lead use one request envelope for a selected action. */
+export function boardCommandRequest(input: Omit<BoardCommandRequest, 'operationId' | 'capabilities'>
+  & { readonly operationId?: string }): BoardCommandRequest {
+  return { ...input, operationId: input.operationId ?? globalThis.crypto.randomUUID(), capabilities: new Set([input.kind as Capability]) };
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +158,7 @@ export type BoardProgressSink = (_event: BoardProgressEvent) => void;
 export interface BoardCommandDispatcher {
   canExecute(_kind: BoardCommandKind): boolean;
   admit?(_request: BoardCommandRequest): Promise<import('../workflow-operation-service.js').WorkflowAdmission>;
+  waitForWorkflow?<T = unknown>(_id: string, _request: BoardCommandRequest): Promise<BoardCommandResult<T>>;
   operation?(_id: string): Promise<import('../../domain/workflow-operation.js').WorkflowOperation | null>;
   current?(_mission: string): Promise<import('../../domain/workflow-operation.js').WorkflowOperation | null>;
   dispatch<T = unknown>(_request: BoardCommandRequest): Promise<BoardCommandResult<T>>;

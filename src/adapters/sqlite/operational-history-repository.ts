@@ -70,6 +70,14 @@ export class SqliteOperationalHistoryRepository implements OperationalHistoryRep
     return `${Number(row?.row_count ?? 0)}:${Number(row?.newest_id ?? 0)}`;
   }
 
+  async earliestCreatedAtForTypes(types: readonly string[]): Promise<string | null> {
+    if (types.length === 0) { return null; }
+    const [row] = await this.db.query<{ created_at: string | null }>(
+      `SELECT MIN(created_at) AS created_at FROM operational_history
+       WHERE event_type IN (${types.map(() => '?').join(',')})`, types);
+    return row?.created_at ?? null;
+  }
+
   async findEarliestForMissions(missionIds: readonly string[], repositoryId: string): Promise<readonly OperationalHistoryEntry[]> {
     if (missionIds.length === 0) { return []; }
     const remaining = new Set(missionIds);

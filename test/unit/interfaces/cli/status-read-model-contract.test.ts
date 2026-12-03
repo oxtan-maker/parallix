@@ -135,7 +135,7 @@ test('settled MAX_ATTEMPTS review guides acknowledgment and never asks for anoth
   assert.doesNotMatch(JSON.stringify(json), /px stop/);
 
   const attention = (await builder.build()).attentionQueue.find(item => item.missionId === id);
-  assert.deepEqual(attention?.action, { kind: 'review:submit', display: 'px review task-2830' });
+  assert.deepEqual(attention?.action, { kind: 'review:submit', display: 'px review task-2830', operatorOnly: true });
   assert.doesNotMatch(JSON.stringify(attention?.reason), /px stop/);
 
   const { showReviewStatus } = await import('../../../../src/adapters/review/review-commands.js');

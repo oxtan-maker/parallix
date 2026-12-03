@@ -349,6 +349,12 @@ it('duplicate, failed and late reviewer publications remain attributable without
   assert.deepEqual(decided.decision?.kind === 'changes-requested' ? decided.decision.findings.map(finding => finding.summary) : [], ['retain this blocker']);
   assert.deepEqual(decided.reviewerResults?.map(result => result.publicationId).sort(),
     ['claude-run-1', 'codex-failed-run', 'codex-late-run', 'codex-run-1']);
+  const { mission, version } = await store.load();
+  await store.save({ ...mission, review: { ...mission.review!, rounds: [{
+    ...decided, reviewerPolicy: { ...decided.reviewerPolicy!, revision: changeRevision('rev-2') },
+  }] } }, version);
+  assert.equal(await persistReviewerRunAttribution(String(MISSION), reviewer, 1, 'review-codex-a2-silent', store), false);
+  assert.deepEqual(currentReviewRound(store.mission().review!).reviewerResults, decided.reviewerResults);
 });
 
 it('workflow-rejected verdicts expose cause and supported recovery without clearing stops (px-0017)', async () => {

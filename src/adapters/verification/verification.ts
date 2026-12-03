@@ -14,6 +14,7 @@ import { getPrimaryBranch } from '../filesystem/mission-utils.js';
 import { resolveParallixHome, readJson, writeJson } from '../storage/storage.js';
 import { captureFailedVerification } from './verification-failure-capture.js';
 import { createActiveVerificationIdentity, readActiveVerificationProof, writeActiveVerificationProof } from './active-verification-proof.js';
+export { readCleanTreeGateProof, writeCleanTreeGateProof } from './active-verification-proof.js';
 interface GitOptions {
   encoding?: BufferEncoding;
   stdio?: SpawnSyncOptions['stdio'];

@@ -34,7 +34,6 @@ const undecidedTestsRepair = process.argv.includes('--undecided-policy-tests-rep
 const undecidedReview = undecidedTestsRepair || resumeScenario;
 const aggregateMode = process.argv.includes('--aggregate-review') || process.argv.includes('--aggregate-execute');
 const aggregateExecute = process.argv.includes('--aggregate-execute');
-const reviewStartPolicy = process.argv.includes('--review-start-policy');
 const parallelReviewers = process.argv.includes('--parallel-reviewers');
 const policyTestsRepair = retainedPolicyRepair || undecidedTestsRepair;
 const reviewFamilies = parallelReviewers ? ['custom', 'claude'] : ['custom'];
@@ -83,8 +82,7 @@ try {
   fs.mkdirSync(path.join(repo, 'backlog', 'tasks'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'workflow.config.json'), JSON.stringify({ product: { name: 'manual-repair', targetUser: 'probe' },
     ...(policyTestsRepair ? { reviewActionLimit: 7 } : {}),
-    ...(policyTestsRepair || keyedResume ? { verificationPolicy: { artifact: 'policy.json' } }
-      : reviewStartPolicy ? { verificationPolicy: { artifact: 'missing-policy.json' } } : {}), adapters: {
+    ...(policyTestsRepair || keyedResume ? { verificationPolicy: { artifact: 'policy.json' } } : {}), adapters: {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
     agents: { models: { custom: 'stub/custom', claude: 'stub/claude' } },
     missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
@@ -135,7 +133,8 @@ ${exactCommand}
   process.chdir(worktree);
   await clearOperatorStateCache();
   const services = await createMissionApplicationServices(worktree);
-  configureMissionWriteAuthorization({ operationId: 'disposable-manual-review', ...(policyTestsRepair ? { generation: 1 } : {}),
+  const observesPolicy = policyTestsRepair || (!equivalent && !aggregateMode);
+  configureMissionWriteAuthorization({ operationId: 'disposable-manual-review', ...(observesPolicy ? { generation: 1 } : {}),
     async assert(id) { assert.equal(id, slug); } });
   const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: reviewFamilies.map(agentFamily), strategy: 'random' });
   // The policy rehearsal opens an undecided review turn on the current revision, so the policy owns the next action.
@@ -163,9 +162,8 @@ ${exactCommand}
   const seededMission = undecidedReview || retainedPolicyRepair ? approved : active;
   await services.store.save({ ...seededMission, status: undecidedReview || retainedPolicyRepair ? 'review' : equivalent || aggregateMode && !aggregateExecute ? 'review' : lane,
     ...(equivalent ? { reviewPreparationPending: true } : {}), closedAt: null }, null);
-  if (policyTestsRepair) {
-    // The policy joins every retained rebase observation to its admitted workflow operation; without one the
-    // history reader reports unmodelled history and the decision falls back to the fixed sequence.
+  if (observesPolicy) {
+    // The policy joins retained rebase observations to their admitted workflow operation.
     const { SqliteWorkflowOperationStore } = await import('../../src/adapters/sqlite/workflow-operation-store.js');
     const { db } = await initOperatorState({ homeDir: process.env.PARALLIX_HOME });
     await new SqliteWorkflowOperationStore(db, services.repositoryId).insert({ id: 'disposable-manual-review', repositoryId: services.repositoryId,
@@ -552,8 +550,16 @@ ${exactCommand}
         round: current.number, revision: current.subject.revision, lane: loaded.mission.status, goal: loaded.mission.brief?.goal }));
       const verdict = verdictTail.then(async () => {
         if (!parallelReviewers) { return await run(['verdict', 'approve', '--actor', reviewer], { baseCwd: worktree }); }
+        // Keep the stub verdict writes behind the real concurrent start observations.
+        const deadline = Date.now() + 5000;
+        while (true) {
+          const starts = await services.operationalHistory.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, missionId(slug));
+          if (starts.filter(entry => (JSON.parse(entry.eventData) as ReviewStartDecision).actualAction === 'agent').length === 2) { break; }
+          assert.ok(Date.now() < deadline, 'both reviewer starts were recorded before either verdict');
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
         const recorded = await recordApproval(slug, { comment: null, decidedAt: new Date().toISOString(),
-          revision: reviewedRevision, source: { kind: 'local' },
+          revision: reviewedRevision, source: { kind: 'local' }, promotion: 'verdict',
           result: reviewerResultAttribution(reviewer, { status: 0, runId: `manual-${reviewer}` }) },
         { missionStore: services.store, lifecycleService: services.lifecycle });
         assert.notEqual(recorded.outcome, 'failed', JSON.stringify(recorded));
@@ -576,28 +582,30 @@ ${exactCommand}
   assert.equal(current.decision?.revision, reviewedRevision);
   assert.equal(current.subject.revision, reviewedRevision);
   assert.match(git(worktree, 'diff', '--name-only', reviewedRevision, 'HEAD'), /^backlog\/tasks\//);
-  assert.equal(result.mission.status, 'integration');
+  assert.equal(result.mission.status, 'review', 'the shipped policy waits for the human verdict');
   assert.deepEqual(result.mission.checkpoints, checkpointsBefore);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), baseline, 'human integration never ran');
   const decisions = (await services.operationalHistory.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, missionId(slug)))
     .map(entry => JSON.parse(entry.eventData) as ReviewStartDecision).sort((left, right) => left.actionSequence - right.actionSequence);
-  assert.deepEqual(decisions.map(decision => decision.actualAction),
-    parallelReviewers ? ['tests', 'agent', 'agent', 'human'] : ['tests', 'agent', 'human'],
-    'the fixed sequence runs its integration check before the reviewer round');
-  assert.deepEqual(decisions.map(decision => decision.failureReason?.kind), decisions.map(() => 'artifact-missing'));
+  assert.deepEqual(decisions.map(decision => decision.actualAction).sort(),
+    parallelReviewers ? ['agent', 'agent', 'human', 'tests'] : ['agent', 'human', 'tests'],
+    'the shipped policy starts all three checks');
+  assert.ok(decisions.every(decision => decision.failureReason === null));
+  assert.deepEqual([...new Set(decisions.map(decision => decision.artifactSha256))],
+    ['1609517f1330bf2b7cb727f73faf7adc52d4316bde079df03b1899fdaece866d']);
   const testsRows = decisions.filter(decision => decision.actualAction === 'tests');
-  assert.equal(testsRows.length, 1, 'the fixed-sequence check runs once per review entry');
-  assert.ok(testsRows.every(tests => tests.gateRunId !== null && tests.recommendedAction === null),
-    'a fixed-fallback check row keeps its durable gate run and gets no recommendation');
+  assert.equal(testsRows.length, 1, 'the integration check runs once per review entry');
+  assert.ok(testsRows.every(tests => tests.gateRunId !== null && tests.recommendedAction !== null),
+    'the check row keeps its durable gate run and policy recommendation');
   assert.deepEqual(testsRows.map(tests => tests.verdictCorrelation), testsRows.map(tests => tests.gateRunId),
     'a check row is joined to its gate run, never to a verdict');
-  assert.deepEqual(decisions.filter(decision => decision.actualAction !== 'tests').map(decision => decision.verdictCorrelation), parallelReviewers
-    ? ['review:2:agent:custom-verdict', 'review:2:agent:claude-verdict', 'review:2:human-verdict']
+  assert.deepEqual(decisions.filter(decision => decision.actualAction !== 'tests').map(decision => decision.verdictCorrelation).sort(), parallelReviewers
+    ? ['review:2:agent:claude-verdict', 'review:2:agent:custom-verdict', 'review:2:human-verdict']
     : ['review:2:agent:custom-verdict', 'review:2:human-verdict']);
   assert.deepEqual(decisions.map(decision => decision.actionSequence), parallelReviewers ? [1, 2, 3, 4] : [1, 2, 3]);
   assert.ok(decisions.filter(decision => decision.actualAction === 'agent').every(decision => decision.agentRunId),
     'each agent review row retains its available run link');
-  assert.equal(decisions.at(-1)?.agentRunId, null);
+  assert.equal(decisions.find(decision => decision.actualAction === 'human')?.agentRunId, null);
   const keys = decisions.map(decision => decision.idempotencyKey);
   assert.equal(await run(['review', slug, '--reviewer', 'custom'], { baseCwd: worktree }), 0);
   const replay = (await services.operationalHistory.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, missionId(slug)))
@@ -606,7 +614,7 @@ ${exactCommand}
   assert.equal(reviewerLaunches, parallelReviewers ? 2 : 1, 'public restart must not relaunch an accepted reviewer');
   console.log(JSON.stringify({ observation: 'fresh decision persisted', approvedRevision, repairedRevision,
     decisionRevision: current.decision?.revision, round: current.number, lane: result.mission.status, reviewerLaunches,
-    policyArtifact: reviewStartPolicy ? 'configured-missing' : 'absent', reviewStartDecisions: decisions,
+    policyArtifact: 'shipped-time', reviewStartDecisions: decisions,
     boundaries: parallelReviewers
       ? 'canonical public px review CLI; real Git, SQLite, preparation, prompts and patch comparison; injected deterministic reviewer launches and approval writes only'
       : 'canonical public px review/verdict CLI; real Git, SQLite, preparation, prompts and patch comparison; injected deterministic reviewer launch only' }));

@@ -11,7 +11,7 @@ import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
  */
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
-import { currentReviewRound, decidedRevisionOf, type PullRequestReference } from '../../domain/review.js';
+import { currentReviewRound, decidedRevisionOf, reviewStatus, type PullRequestReference } from '../../domain/review.js';
 import { pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
@@ -21,10 +21,11 @@ import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
 import { reconciledHumanFeedback, runPolicyTestsAction, runSelectedTestsRepair, type PolicyTestsStep } from './policy-action.js';
 import { DEFAULT_REBOUNDS_PER_ROUND, operatorOverridesRound, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
-import { entryHasHumanEscalation, recoverApprovalAfterPreparation, routeVerificationAction, type Start } from './entry-route.js';
+import { entryHasHumanEscalation, recoverApprovalAfterPreparation, reviewRequestAfterPreparation, routeVerificationAction, type Start } from './entry-route.js';
 import { abortConcurrentPolicyRound, settleConcurrentPolicyRound, type ConcurrentAgentVerdict } from './concurrent-policy-round.js';
 import { effectiveReviewActionLimit, isReviewActionLimitReached, loadReviewActionCount, reserveOperatorFreshRound } from './action-limit.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../ports/review-action-history.js';
+import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 type RoundResult = 'stop' | 'next-round' | 'revoked' | 'replan' | 'approved' | 'repaired';
@@ -135,23 +136,19 @@ async function performStartReviewPreparation(start: Start, implementer: string, 
 }
 
 /**
- * Decide whether this start runs the review preparation. An open PR alone does not prove
- * the review preparation finished writing the Review; a continuation re-runs it only when
- * the Mission has a resolved round or unfinished review preparation.
+ * The recorded preparation obligation takes precedence over an existing PR.
  */
-async function prepareStart(start: Start, skipReviewPreparation: boolean, implementer: string, ports: ReviewLoopPorts, out: Output): Promise<{ reviewPreparationRan: boolean; pullRequest: PullRequestReference | null } | null> {
+async function prepareStart(start: Start, skipReviewPreparation: boolean, implementer: string, ports: ReviewLoopPorts, out: Output): Promise<{ pullRequest: PullRequestReference | null } | null> {
   const { dryRun, isContinue } = start;
-  let pullRequest: PullRequestReference | null = null;
   const providerStart = await prepareProviderStart(start, ports, out);
   if (providerStart === null) { return null; }
-  pullRequest = providerStart.pullRequest;
-  if (pullRequest) { skipReviewPreparation = true; }
-  skipReviewPreparation = await recordedReviewPreparationCanBeSkipped(start, skipReviewPreparation, ports);
-  const continueReviewPreparation = await continuesReviewPreparation(start, ports);
-  if (continueReviewPreparation) { skipReviewPreparation = false; }
-  if (dryRun || skipReviewPreparation || (isContinue && !continueReviewPreparation)) { return { reviewPreparationRan: false, pullRequest }; }
-  const handedOff = await performStartReviewPreparation(start, implementer, ports, out);
-  return handedOff && { reviewPreparationRan: true, pullRequest: handedOff.pullRequest ?? pullRequest };
+  const { pullRequest } = providerStart;
+  const required = await continuesReviewPreparation(start, ports, skipReviewPreparation);
+  if (dryRun || !required && (isContinue
+    || await recordedReviewPreparationCanBeSkipped(start, skipReviewPreparation || pullRequest !== null, ports))) {
+    return providerStart;
+  }
+  return await performStartReviewPreparation(start, implementer, ports, out);
 }
 
 /** The round state a start resumes or creates. */
@@ -279,6 +276,7 @@ async function judgedRevision(context: LoopContext): Promise<string | null> {
 /** One round: the reviewing half, then the implementer's answer to it. */
 async function runRound(context: LoopContext, attempt: number, selected: PolicyTestsStep): Promise<RoundResult> {
   if (await stopIfControllerSuperseded(context, `round ${attempt}`)) { return 'stop'; }
+  if (await stopOnSubmittedHandoffDrift(context, undefined, attempt)) { return 'stop'; }
   context.emit({ kind: 'round-started', attempt: attempt, actionLimit: effectiveReviewActionLimit(context) });
   if (attempt > context.state.round) { context.state.advanceRound(); }
   const round = new ReviewRound(attempt, context);
@@ -333,14 +331,12 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   if (await stopsOnMissingTaskFile(slug, ports, out)) { return; }
   const route = await routeVerificationAction(request, start, persisted, implementer, ports, out);
   if (route === 'stop') { return; }
-  // Gate recovery or approval revocation can open the candidate round before the operator enters.
-  if (route === 'recovered') { request = { ...request, operatorOverrideRound: null }; }
-  persisted = await ports.state.read();
+  const enteredRound = persisted?.round;
   const prepared = await prepareStart(start, request.skipReviewPreparation ?? false, implementer, ports, out);
   if (!prepared) { return; }
-  // A fresh review preparation created the authoritative Review with its reviewer and
-  // round; resume those instead of selecting a new reviewer.
-  if (prepared.reviewPreparationRan) { persisted = await ports.state.read(); }
+  // Preparation or a concurrent submit may have advanced the authoritative round.
+  persisted = await ports.state.read();
+  request = reviewRequestAfterPreparation(request, route, enteredRound, persisted);
   const selected = selectReviewer({
     preferredReviewer: request.reviewer, implementer, isContinue: start.isContinue, persisted,
     dryRun: start.dryRun, providerEnabled: Boolean(ports.provider), slug,
@@ -463,13 +459,19 @@ async function prepareProviderStart(start: Start, ports: ReviewLoopPorts, out: O
   return { pullRequest };
 }
 
-async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue'>, ports: ReviewLoopPorts): Promise<boolean> {
+async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue'>, ports: ReviewLoopPorts,
+  skipReviewPreparation = false): Promise<boolean> {
   const { slug, dryRun, isContinue } = start;
   const store = ports.missionStore;
   if (!store || dryRun) { return false; }
   const loaded = await store.load(missionId(slug));
-  return loaded.kind === 'found' && (isContinue || pendingTestsRepairHandoff(loaded.mission, ports.worktree, ports.preReview.sameReviewedChange) !== null)
-    && reviewPreparationNeeded(loaded.mission);
+  if (loaded.kind !== 'found') { return false; }
+  const { mission } = loaded;
+  const { review } = mission;
+  if (!review?.rounds?.length || !reviewPreparationNeeded(mission)) { return false; }
+  return isContinue || mission.status === 'review' && !skipReviewPreparation
+    || reviewStatus(review) === 'ready-for-next-round'
+    || pendingTestsRepairHandoff(mission, ports.worktree, ports.preReview.sameReviewedChange) !== null;
 }
 
 function reviewStart(request: ReviewLoopRequest): Start {

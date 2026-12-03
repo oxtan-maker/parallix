@@ -2,21 +2,29 @@ import type { MissionLoadResult } from '../domain-ports.js';
 import type { IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
 import type { IntegrationMissionServices } from '../ports/integration-records.js';
 import { missionId, type Mission } from '../../domain/mission.js';
+import { currentReviewIntervention, currentReviewRound } from '../../domain/review.js';
 import { HUMAN_REVIEW_PASS_EVENT, type VerificationActionPolicyFactory } from '../ports/verification-policy.js';
+import { agentReviewCoversRevision } from '../approval-coverage.js';
+import { isActionLimitDetail } from '../review-loop/action-limit.js';
+import { fixedVerificationFacts } from '../verification-policy/fixed-next-action.js';
 import { currentHumanReviewPass, recordHumanReviewPass } from '../verification-policy/human-review-pass.js';
-import { selectPolicyAction } from '../verification-policy/review-start-decision.js';
+import { previewPolicyAction, selectPolicyAction } from '../verification-policy/review-start-decision.js';
 import * as fmt from '../presentation/cli-format.js';
 import type { IntegrationContext } from './context.js';
+import { recordedHumanProviderApproval } from './approval.js';
 import { abortWith } from './support.js';
 import { readIntegrationTestsForCandidate } from './tests-action.js';
 
 type IntegrationHistory = IntegrationMissionServices['operationalHistory'];
-interface VerifiedIntegrationCandidate {
+type ObservedApproval = ReturnType<NonNullable<IntegrateWorkflowPorts['gates']['approvalCoverage']>>;
+export interface VerifiedIntegrationCandidate {
   readonly tests?: string;
   readonly revision?: string;
+  readonly approval?: { readonly revision: string; readonly reviewedRevision: string; readonly round: number };
 }
 interface IntegrationVerificationOptions {
   readonly record?: boolean;
+  readonly operatorInvocation?: boolean;
   readonly dryRun: boolean;
   readonly continueReview?: (_slug: string) => Promise<void>;
 }
@@ -26,30 +34,89 @@ export async function checkIntegrationVerification(context: IntegrationContext, 
   ports: IntegrateWorkflowPorts, history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
   options: IntegrationVerificationOptions)
   : Promise<VerifiedIntegrationCandidate | null> {
-  if ((!history?.loadAllByTypeForMission && !factory) || (loaded.kind === 'found' && loaded.mission.status === 'done')) { return {}; }
-  const checkout = context.missionWorktree;
-  const tree = ports.gates.captureFinalIntegrationTree(checkout);
-  if (loaded.kind !== 'found' || !tree.ok || !tree.commit) {
+  if (loaded.kind !== 'found') {
     throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}.`);
+  }
+  if ((!history?.loadAllByTypeForMission && !factory && (loaded.mission.status !== 'review' && loaded.mission.status !== 'active'))
+    || loaded.mission.status === 'done') { return {}; }
+  const tree = ports.gates.captureFinalIntegrationTree(context.missionWorktree);
+  if (!tree.ok || !tree.commit) {
+    const detail = tree.error ?? 'the checkout has no readable HEAD commit';
+    throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}: ${detail}`);
   }
   return await admitCandidate(context, loaded.mission, tree.commit, ports, history, factory, options);
 }
 
 async function admitCandidate(context: IntegrationContext, mission: Mission, revision: string,
   ports: IntegrateWorkflowPorts, history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
-  { record, dryRun, continueReview }: IntegrationVerificationOptions): Promise<VerifiedIntegrationCandidate | null> {
+  { record, dryRun, operatorInvocation = record, continueReview }: IntegrationVerificationOptions): Promise<VerifiedIntegrationCandidate | null> {
   const tests = readIntegrationTestsForCandidate(ports, context.slug, context.missionWorktree, revision);
-  if (tests.kind === 'not-required' && (!factory || !mission.review?.rounds.length)) {
-    // Legacy entry keeps the approval and lifecycle checks in the landing workflow.
+  const approval = readCandidateApproval(context, mission, revision, ports);
+  if (tests.kind === 'not-required' && admitsWithoutTests(context, mission, revision, ports, approval, factory)) {
     return { tests: tests.summary, revision };
   }
-  const humanPass = await hasCurrentHumanPass(context, mission, revision, history, ports, record && !dryRun);
-  const approval = ports.gates.approvalCoverage?.(context.missionWorktree, mission.review, revision);
-  const missing = [approval?.kind !== 'covers' && 'agent review', tests.kind === 'missing' && 'passing tests', !humanPass && 'human approval']
+  const stopReason = currentReviewIntervention(mission.review)?.reason;
+  if (approval.needsShortcut) {
+    requireShortcutVerification(context, mission, ports, stopReason);
+  }
+  const humanApprovalReady = await integrationHumanApprovalReady(context, mission, revision, history, ports,
+    approval.needsShortcut, { record, dryRun, operatorInvocation });
+  const missing = [!approval.agentCurrent && 'agent review', tests.kind === 'missing' && 'passing tests', !humanApprovalReady && 'human approval']
     .filter(Boolean);
-  if (missing.length === 0 && tests.kind !== 'missing') { return { tests: tests.summary, revision }; }
+  if (missing.length === 0 && tests.kind !== 'missing') {
+    if (!approval.needsShortcut) { return { tests: tests.summary, revision }; }
+    return { tests: tests.summary, revision,
+      approval: verifiedShortcutApproval(context, mission, revision, ports, approval.observed, operatorInvocation, stopReason) };
+  }
   const reason = `Integration of ${context.slug} needs current ${missing.join(', ')} for revision ${revision}.`;
+  if (stopReason !== undefined) {
+    throw abortWith(ports.landing, `${reason} Review stopped: ${stopReason}. Run px review ${context.slug} to resume verification.`);
+  }
   return await scheduleMissingVerification(context, mission, revision, reason, ports, factory, continueReview, dryRun);
+}
+
+function readCandidateApproval(context: IntegrationContext, mission: Mission, revision: string, ports: IntegrateWorkflowPorts) {
+  const providerApproval = recordedHumanProviderApproval(context.approval);
+  const observed = ports.gates.approvalCoverage?.(context.missionWorktree, mission.review, revision) ?? null;
+  return { providerApproval, observed, needsShortcut: mission.status === 'review' && !providerApproval,
+    agentCurrent: agentReviewCoversRevision(mission.review, revision, observed) };
+}
+
+function admitsWithoutTests(context: IntegrationContext, mission: Mission, revision: string, ports: IntegrateWorkflowPorts,
+  approval: ReturnType<typeof readCandidateApproval>, factory: VerificationActionPolicyFactory | undefined): boolean {
+  if (approval.needsShortcut) {
+    throw abortWith(ports.landing, `px integrate cannot count as the human approval for ${context.slug}: no preIntegration gates are configured. Run px review ${context.slug} after configuring integration tests.`);
+  }
+  if (factory && mission.review?.rounds.length) { return false; }
+  if (approval.providerApproval && !approval.agentCurrent && ['review', 'active'].includes(mission.status)) {
+    throw abortWith(ports.landing, `Integration of ${context.slug} needs the agent review to approve the current revision ${revision}; the human approval alone does not admit it. Run px review ${context.slug} for the current change, then retry.`);
+  }
+  return true;
+}
+
+function requireShortcutVerification(context: IntegrationContext, mission: Mission, ports: IntegrateWorkflowPorts,
+  stopReason: string | undefined): void {
+  if (stopReason !== undefined && !isActionLimitDetail(stopReason)) {
+    throw abortWith(ports.landing, `Review stopped for ${context.slug}: ${stopReason}. Run px review ${context.slug} to resume verification.`);
+  }
+  const facts = fixedVerificationFacts({ mission });
+  if (facts.humanOnlyReason || facts.checkpointRepairPending) {
+    throw abortWith(ports.landing, `Integration of ${context.slug} has an outstanding repair: ${facts.humanOnlyReason ?? 'checkpoint repair pending'}. Run px review ${context.slug} to continue.`);
+  }
+}
+
+function verifiedShortcutApproval(context: IntegrationContext, mission: Mission, revision: string, ports: IntegrateWorkflowPorts,
+  observed: ObservedApproval, operatorInvocation: boolean | undefined, stopReason: string | undefined): NonNullable<VerifiedIntegrationCandidate['approval']> {
+  if (stopReason !== undefined && !operatorInvocation) {
+    throw abortWith(ports.landing, `Review stopped for ${context.slug}: ${stopReason}. Run px integrate ${context.slug} as the operator to land the approved change.`);
+  }
+  const round = currentReviewRound(mission.review!);
+  const reviewedRevision = observed?.kind === 'covers' ? observed.approvedRevision
+    : round.decision?.kind === 'approved' ? round.decision.revision : null;
+  if (!reviewedRevision) {
+    throw abortWith(ports.landing, `Integration of ${context.slug} needs a readable approved revision. Run px review ${context.slug} for the current change.`);
+  }
+  return { revision, reviewedRevision, round: round.number };
 }
 
 async function recordOperatorPass(context: IntegrationContext, mission: Mission, revision: string,
@@ -60,10 +127,14 @@ async function recordOperatorPass(context: IntegrationContext, mission: Mission,
   await recordHumanReviewPass(mission, revision, 'Approved by the operator through px integrate.', history.recordHumanReviewPass.bind(history));
 }
 
-async function hasCurrentHumanPass(context: IntegrationContext, mission: Mission, revision: string,
-  history: IntegrationHistory, ports: IntegrateWorkflowPorts, record?: boolean): Promise<boolean> {
+async function integrationHumanApprovalReady(context: IntegrationContext, mission: Mission, revision: string,
+  history: IntegrationHistory, ports: IntegrateWorkflowPorts, needsShortcut: boolean,
+  { record, dryRun, operatorInvocation }: IntegrationVerificationOptions): Promise<boolean> {
+  // The shortcut publishes first. Eligibility to publish is sufficient for admission,
+  // while the publication callback alone records the durable pass.
+  if (needsShortcut && operatorInvocation) { return true; }
   if (await readCurrentHumanPass(context, mission, revision, history, ports)) { return true; }
-  if (!record) { return false; }
+  if (needsShortcut || !record || dryRun || !mission.review?.rounds.length) { return false; }
   await recordOperatorPass(context, mission, revision, history, ports);
   return await readCurrentHumanPass(context, mission, revision, history, ports);
 }
@@ -84,7 +155,8 @@ async function scheduleMissingVerification(context: IntegrationContext, mission:
   const review = `Run px review ${context.slug} to continue.`;
   if (!factory) { throw abortWith(ports.landing, `${reason} ${review}`); }
   const policy = factory({ rootDir: context.missionWorktree, targetBranch: context.baseBranch, slug: context.slug });
-  const selected = await selectPolicyAction({ missionId: mission.id, revision }, {
+  const select = dryRun ? previewPolicyAction : selectPolicyAction;
+  const selected = await select({ missionId: mission.id, revision }, {
     ...policy, diagnostic: failure => fmt.log.warn(`POMDP for ${context.slug}: ${failure.message}`),
   });
   const { action } = selected;

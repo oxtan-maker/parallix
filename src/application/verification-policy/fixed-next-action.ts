@@ -2,6 +2,7 @@ import type { Mission, MissionStatus } from '../../domain/mission.js';
 import { effectiveRepairObligations, isRetainedGateRepair, retainedGateRepairIsActionable } from '../../domain/repair-coverage.js';
 import { currentReviewIntervention, currentReviewRound } from '../../domain/review.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
+import type { ReviewRecovery } from '../review-recovery.js';
 
 /** Facts every production entry presents to the fixed-sequence owner. */
 export interface FixedVerificationNextActionFacts {
@@ -12,6 +13,7 @@ export interface FixedVerificationNextActionFacts {
   readonly humanIntervention: boolean;
   readonly ownedAction: boolean;
   readonly humanOnlyReason: string | null;
+  readonly reviewRecovery?: Pick<ReviewRecovery, 'action' | 'restartCommand'>;
   /** Exact-current evidence supplied by integrate; absent readers preserve unknown. */
   readonly agentReviewCurrent?: boolean | null;
   /** Exact-current complete integration-test evidence supplied by integrate. */
@@ -26,7 +28,7 @@ export interface FixedVerificationNextActionFacts {
 }
 
 export type FixedVerificationNextAction =
-  | { readonly kind: 'agent-review'; readonly reason: 'review-unfinished' }
+  | { readonly kind: 'agent-review'; readonly reason: 'review-unfinished' | 'review-recovery' }
   | { readonly kind: 'repair'; readonly reason: 'checkpoint-repair-pending' | 'findings-pending' }
   | { readonly kind: 'human-review'; readonly reason: 'agent-review-approved' | 'integrate-shortcut-eligible' }
   | { readonly kind: 'tests'; readonly reason: 'policy-selected' | 'tests-not-current' }
@@ -90,8 +92,21 @@ export function fixedVerificationFacts(input: FixedVerificationNextActionInput):
   };
 }
 
+function reviewRecoveryPriority(recovery: FixedVerificationNextActionFacts['reviewRecovery']): FixedVerificationNextAction | null {
+  switch (recovery?.action) {
+    case 'stop-and-confirm':
+    case 'refuse-unconfirmed': return { kind: 'wait', reason: 'action-owned' };
+    case 'operator-decision': return { kind: 'human-handoff', reason: 'recorded-blocker' };
+    case 'acknowledge-and-resume': return recovery.restartCommand === 'active:execute'
+      ? null : { kind: 'agent-review', reason: 'review-recovery' };
+    default: return null;
+  }
+}
+
 function fixedVerificationPriorityAction(facts: FixedVerificationNextActionFacts): FixedVerificationNextAction | null {
   if (facts.ownedAction) { return { kind: 'wait', reason: 'action-owned' }; }
+  const recovery = reviewRecoveryPriority(facts.reviewRecovery);
+  if (recovery) { return recovery; }
   if (facts.humanOnlyReason) { return { kind: 'human-handoff', reason: 'recorded-blocker' }; }
   if (facts.humanIntervention) { return { kind: 'human-handoff', reason: 'human-intervention' }; }
   if (facts.status === 'done') { return { kind: 'wait', reason: 'complete' }; }
@@ -144,6 +159,11 @@ export function fixedVerificationNextAction(input: FixedVerificationNextActionIn
   if (facts.status === 'integration') { return integrationNextAction(facts); }
   if (facts.reviewPhase === 'fixing') { return { kind: 'repair', reason: 'findings-pending' }; }
   return approvedCandidateAction(facts) ?? { kind: 'agent-review', reason: 'review-unfinished' };
+}
+
+/** A retained repair in the approved round requires the operator's authority. */
+export function approvedReviewRepairPending(facts: FixedVerificationNextActionFacts): boolean {
+  return facts.reviewPhase === 'approved' && facts.checkpointRepairPending;
 }
 
 /** Project a human turn only from the next-action owner's typed result. */

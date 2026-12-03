@@ -12,7 +12,6 @@ const environment: NodeJS.ProcessEnv = { ...process.env };
 // Behavior-owned suite (TASK-2622.09): `px integrate` preflight reporting and approval evidence —
 // printIntegrationPreflight outcomes (task-1039), local review-state approval fallback (task-1219),
 // base-worktree classification resolution (task-1431), and merged-PR rejection (task-2204).
-// Legacy case names unchanged; every external boundary is an injected double.
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -22,10 +21,7 @@ import os from 'node:os';
 import { mockModule, installModuleMocks } from '../../../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../../../helpers/temp-dir.js';
 
-// Declaration order is load-bearing: installModuleMocks relinks modules in this order, so a
-// module must be declared after the modules it depends on (merged from every section below).
 const integrateModule = mockModule<typeof import('../../../../../src/adapters/cli/commands/integrate.js')>('../../../../../src/adapters/cli/commands/integrate.js', import.meta.url);
-const productConfig = mockModule<typeof import('../../../../../src/adapters/config/product-config.js')>('../../../../../src/adapters/config/product-config.js', import.meta.url);
 const reviewCommands = mockModule<typeof import('../../../../../src/adapters/review/review-commands.js')>('../../../../../src/adapters/review/review-commands.js', import.meta.url);
 const reviewStateModule = mockModule<typeof import('../../../../../src/adapters/review/review-state.js')>('../../../../../src/adapters/review/review-state.js', import.meta.url);
 mockModule('../../../../../src/adapters/backlog/backlog.js', import.meta.url);
@@ -36,7 +32,7 @@ await installModuleMocks();
 const { checkReviewProvider } = await import('../../../../../src/application/integrate/preflight-review.js');
 const { createIntegratePorts, printIntegrationPreflight, buildIntegrationContext } = integrateModule;
 
-test('configured provider approval posts the tested head and replays its covered decision revision (TASK-2859.16 review)', async t => {
+test('configured provider accepts the reviewed head for a covered landing candidate (TASK-2859.16 review)', async t => {
   const slug = 'task-2859-covered-provider';
   const testedRevision = 'a'.repeat(40);
   const reviewedRevision = 'b'.repeat(40);
@@ -59,8 +55,9 @@ test('configured provider approval posts the tested head and replays its covered
   const lifecycle = new MissionLifecycleService(store);
   const worktree = registeredMkdtemp('covered-provider-');
   t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  let providerHead = 'c'.repeat(40);
   let providerPosts = 0;
-  t.mock.method(productConfig, 'isForgejoReviewEnabled', () => true);
+  const humanPasses: string[] = [];
   const submitReviewRound = reviewCommands.submitReviewRound;
   const submitReviewRoundWithProvider: typeof submitReviewRound = (submittedSlug, outcome, message, options) =>
     submitReviewRound(submittedSlug, outcome, message, {
@@ -72,7 +69,12 @@ test('configured provider approval posts the tested head and replays its covered
       readTokenFn: () => 'fixture-token',
       resolveReviewUserFn: user => user,
       getPrAuthorFn: () => 'someone-else',
-      postReviewFn: () => {
+      postReviewFn: (_branch, _token, outcome, _summary, options) => {
+        assert.equal(outcome, 'approve');
+        assert.deepEqual(options?.expectedRevisions, [reviewedRevision, testedRevision]);
+        if (!options?.expectedRevisions?.includes(providerHead)) {
+          return { data: null, status: null, statusCode: null, stderr: null, error: 'revision-drift', ok: false as const };
+        }
         providerPosts++;
         return { data: null, status: 200, statusCode: 200, stderr: null, error: null, ok: true as const };
       },
@@ -80,20 +82,25 @@ test('configured provider approval posts the tested head and replays its covered
     });
   t.mock.method(reviewCommands, 'submitReviewRound', submitReviewRoundWithProvider);
 
-  const result = await createIntegratePorts().review.submitApproval(slug, 'Approved through integrate', {
+  const submit = () => createIntegratePorts().review.submitApproval(slug, 'Approved through integrate', {
     executionContext: missionExecutionContext({ missionId: slug, missionWorktree: worktree }),
     missionServices: { store, lifecycle }, revision: testedRevision, reviewedRevision,
+    recordHumanPass: async revision => {
+      assert.equal(providerPosts, 1, 'provider approval precedes the retained human pass');
+      humanPasses.push(revision);
+    },
   });
 
-  assert.deepEqual(result, { ok: true });
+  assert.equal((await submit()).ok, false);
+  assert.equal(providerPosts, 0);
+  assert.deepEqual(humanPasses, []);
+  providerHead = reviewedRevision;
+  assert.deepEqual(await submit(), { ok: true });
   assert.equal(providerPosts, 1, 'the configured provider receives one approval for the current PR head');
-  assert.equal(store.mission().status, 'integration', 'local authority replays the already-reviewed revision');
-  assert.deepEqual(
-    store.mission().review?.rounds[0]?.reviewerResults?.map(result => result.revision),
-    [changeRevision(reviewedRevision), changeRevision(reviewedRevision)],
-    'provider posting must not rewrite the revision attributed to the persisted decision',
-  );
-  assert.equal(store.events.length, 1, 'the approval and lifecycle transition retain one writer');
+  assert.deepEqual(humanPasses, [testedRevision]);
+  assert.equal(store.mission().status, 'review', 'integration owns the subsequent lane transition');
+  assert.deepEqual(store.mission().review, review);
+  assert.equal(store.events.length, 0);
 });
 
 // ---- task-1039 preflight reporting (consolidated from test/task-1039-integrate-v3.test.ts, TASK-2622.09) ----

@@ -535,7 +535,7 @@ for (const surface of ['service', 'controller'] as const) {
       try {
         const execute = () => surface === 'controller'
           ? new BoardCommandController(ports, undefined, {}, activity).dispatch({ operationId: 'child', missionId: 'task-1',
-            kind: 'active:execute', agent: 'codex', capabilities: new Set(['active:execute']), operatorInvocation })
+            kind: 'active:execute', agent: 'codex', capabilities: new Set(['active:execute']), actor: operatorInvocation ? 'operator' : 'automation' })
           : new ExecuteMissionService(ports, undefined, activity).execute(request({ operatorInvocation }));
         await assert.rejects(execute, /parent workflow|inherited agent/i);
         assert.deepEqual(store.mission(), mission, 'neither activation nor operator acknowledgment may precede the authority guard');

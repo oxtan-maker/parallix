@@ -172,6 +172,7 @@ async function build(directory: string): Promise<Isolated> {
 // The board create payload the web board sends for a free-text mission.
 function createPayload(requestKey: string, title: string): BoardCommandRequest {
   return {
+    actor: 'board',
     operationId: `board-create-${requestKey}`,
     missionId: '',
     kind: 'mission:create' as const,
@@ -218,6 +219,7 @@ test('web create draft completes through isolated launches without Bubblewrap (T
     // DB-owned identity and proceeds to the contract-recording step, so the
     // draft must launch the agent (the last step the pre-fix draft never reached).
     const drafted = await controller.dispatch<{ slug: string }>({
+      actor: 'board',
       operationId: 'board-draft',
       kind: 'draft:create',
       missionId: missionId(createdId),
@@ -279,6 +281,7 @@ test('web create draft completes through isolated launches without Bubblewrap (T
     // controller wires `active:execute` to the execute service, so this proves
     // the production Start wiring rather than a direct lifecycle transition.
     const launchedResult = await controller.dispatch({
+      actor: 'board',
       operationId: 'board-start',
       kind: 'active:execute',
       missionId: missionId(createdId),

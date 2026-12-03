@@ -2,12 +2,14 @@ import type { VerificationReadSnapshot } from './verification-read-snapshot.js';
 import path from 'node:path';
 import { readIntegrationVerificationProof } from './integration-verification-proof.js';
 import fs from 'node:fs';
-import { activeVerificationScope, createActiveVerificationIdentity, type ActiveVerificationOptions as Options } from './active-verification-identity.js';
+import { activeVerificationScope, createActiveVerificationIdentity, type ActiveVerificationIdentity, type ActiveVerificationOptions as Options } from './active-verification-identity.js';
 export { createActiveVerificationIdentity } from './active-verification-identity.js';
 import { git, type GitReader } from '../git/git.js';
 import { completedRebaseLineage, ensureRebaseCompletionRecorder } from '../git/rebase-completion-recorder.js';
+import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, resolveParallixHome, writeJson } from '../storage/storage.js';
 import { readCheckoutCurrency, verificationToolchainIdentity, type VerificationInputs } from './verification-proof-inputs.js';
+import type { ReusableGateProofOptions } from '../../application/ports/integration-verification-evidence.js';
 
 interface ActiveProof {
   policy: 'active-review-v1';
@@ -16,8 +18,9 @@ interface ActiveProof {
   toolchain: string;
   coveredCommit: string;
   verifiedCommit: string;
-  status: 'passed';
+  status: 'passed' | 'failed';
   verifiedAt: string;
+  integrationContext?: string;
 }
 
 const revision = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value);
@@ -28,7 +31,7 @@ function proofPath(scope: string, options: Options): string {
 }
 
 function matchesProof(proof: ActiveProof | null, scope: string, toolchain: string): proof is ActiveProof {
-  return Boolean(proof && proof.policy === 'active-review-v1' && proof.status === 'passed'
+  return Boolean(proof && proof.policy === 'active-review-v1' && (proof.status === 'passed' || proof.status === 'failed')
     && proof.scope === scope && proof.toolchain === toolchain && revision(proof.coveredCommit)
     && revision(proof.verifiedCommit) && typeof proof.inputFingerprint === 'string');
 }
@@ -37,8 +40,7 @@ function completedRebaseCovers(root: string, branch: string, from: string, to: s
   return completedRebaseLineage(root, branch, from, to, gitRunner) !== null;
 }
 
-/** Active/review scheduling evidence only; configured integration gates and
- * downstream CI validate their own candidates independently. */
+/** Active/review scheduling evidence, with completed-rebase coverage. */
 export function readActiveVerificationProof(command: string, root: string, options: Options = {}) {
   const current = createActiveVerificationIdentity(command, root, options);
   if (current.ok === false) { return current; }
@@ -47,7 +49,7 @@ export function readActiveVerificationProof(command: string, root: string, optio
   const file = proofPath(current.scope, options);
   const cached = readJson<ActiveProof>(file);
   const proof = cached.data;
-  if (!cached.ok || !matchesProof(proof, current.scope, current.toolchain)) {
+  if (!cached.ok || !matchesProof(proof, current.scope, current.toolchain) || proof.status !== 'passed') {
     return { ok: false as const, identity: current.identity, error: 'No matching active verification proof' };
   }
   const rebased = proof.inputFingerprint !== current.inputFingerprint;
@@ -62,21 +64,79 @@ export function readActiveVerificationProof(command: string, root: string, optio
   return { ok: true as const, identity: current.identity, proof: updated, rebased, diagnostic: 'Active/review verification: reused successful proof.' };
 }
 
-export function writeActiveVerificationProof(command: string, root: string, options: Options = {}) {
+type ActiveProofWriteOptions = Options & {
+  gate?: { status: ActiveProof['status']; integrationContext?: string };
+};
+
+export function writeActiveVerificationProof(command: string, root: string, options: ActiveProofWriteOptions = {}) {
   const current = createActiveVerificationIdentity(command, root, options);
   if (current.ok === false) { return current; }
   if (options.expectedIdentity && options.expectedIdentity !== current.identity) {
     return { ok: false as const, error: 'Active verification inputs changed while the command ran' };
   }
   try {
-    ensureRebaseCompletionRecorder(root, { writeJson });
+    if (!options.context && options.gate?.status !== 'failed') { ensureRebaseCompletionRecorder(root, { writeJson }); }
     const proof: ActiveProof = { policy: 'active-review-v1', scope: current.scope,
       inputFingerprint: current.inputFingerprint, toolchain: current.toolchain,
       coveredCommit: current.commit, verifiedCommit: current.commit,
-      status: 'passed', verifiedAt: new Date().toISOString() };
+      status: options.gate?.status ?? 'passed', verifiedAt: new Date().toISOString(),
+      integrationContext: options.gate?.integrationContext };
     writeJson(proofPath(current.scope, options), proof, { mode: 0o600 });
     return { ok: true as const, identity: current.identity, proof };
   } catch { return { ok: false as const, error: 'Active verification proof or rebase recorder could not be written' }; }
+}
+
+function equivalentGateOutcome(root: string, scope: string, current: ActiveVerificationIdentity, options: Options,
+  integrationContext?: string): ActiveProof | null {
+  const { data } = readJson<ActiveProof>(proofPath(scope, options));
+  if (!matchesProof(data, scope, current.toolchain) || !Number.isFinite(Date.parse(data.verifiedAt))
+    || !/^[a-f0-9]{64}$/.test(data.inputFingerprint)
+    || data.integrationContext !== integrationContext
+    || !verificationEquivalentRevision(root, data.verifiedCommit, current.commit)) { return null; }
+  if (data.coveredCommit === current.commit && data.inputFingerprint !== current.inputFingerprint) { return null; }
+  return data;
+}
+
+/** Per-gate evidence accepts the Git equivalence rule, without the wider
+ * completed-rebase coverage used by active review and integration receipts. */
+export function readCleanTreeGateProof(command: string, root: string, options: ReusableGateProofOptions & {
+  declared?: boolean;
+}) {
+  try {
+    // Declared outcomes remain in the declared proof slot used by status.
+    const current = createActiveVerificationIdentity(command, root, {
+      ...options, context: options.declared ? undefined : options.context,
+    });
+    if (!current.ok) { return current; }
+    const declaredScope = activeVerificationScope(fs.realpathSync(root), current.branch, command, current.toolchain);
+    const declared = equivalentGateOutcome(root, declaredScope, current, options, options.context);
+    const outcome = options.declared ? declared
+      : latestGateOutcome(equivalentGateOutcome(root, current.scope, current, options), declared);
+    return outcome?.status === 'passed'
+      ? { ok: true as const, identity: current.identity, judgedRevision: outcome.verifiedCommit }
+      : { ok: false as const, identity: current.identity, error: 'No matching successful clean-tree gate proof' };
+  } catch {
+    return { ok: false as const, error: 'Clean-tree gate proof is unverifiable' };
+  }
+}
+
+function latestGateOutcome(configured: ActiveProof | null, declared: ActiveProof | null): ActiveProof | null {
+  if (!configured || !declared) { return configured ?? declared; }
+  const comparison = Date.parse(configured.verifiedAt) - Date.parse(declared.verifiedAt);
+  return comparison > 0 || (comparison === 0 && configured.status === 'failed') ? configured : declared;
+}
+
+export function writeCleanTreeGateProof(command: string, root: string, options: ReusableGateProofOptions & {
+  expectedIdentity: string; failed: boolean; declared?: boolean;
+}) {
+  try {
+    return writeActiveVerificationProof(command, root, {
+      ...options, context: options.declared ? undefined : options.context,
+      gate: { status: options.failed ? 'failed' : 'passed',
+        integrationContext: options.declared ? options.context : undefined },
+    });
+  }
+  catch { return { ok: false as const, error: 'Clean-tree gate proof could not be written' }; }
 }
 
 export type ActiveProofInspection =
@@ -125,6 +185,7 @@ function inspectProof(command: string, root: string, options: Options, readSnaps
   if (!cached.ok && cached.error === null) { return { state: 'absent' }; }
   const proof = cached.data;
   if (!matchesProof(proof, scope, toolchain)) { throw new Error('Active verification proof is malformed'); }
+  if (proof.status === 'failed') { return { state: 'absent' }; }
   const reusable = current.ok && (proof.inputFingerprint === current.inputFingerprint
     || completedRebaseCovers(root, current.branch, proof.coveredCommit, current.commit, readSnapshot?.git));
   return { state: reusable ? 'current' : 'stale', revision: proof.verifiedCommit, observedAt: proof.verifiedAt };

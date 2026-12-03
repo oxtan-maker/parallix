@@ -29,7 +29,7 @@ import type { ChangeIdentityPort } from '../approval-coverage.js';
  * | `ReviewPreparationProductConfigPort`  | `src/adapters/config/product-config.js` — `isForgejoReviewEnabled`                |
  * | `ReviewPreparationAgentLaunchPort`    | `src/adapters/agents/agents.js` — `startAgent`                                    |
  * | `ReviewPreparationAgentSelectionPort` | `src/adapters/agents/agents.js` — reviewer eligibility and selection              |
- * | `ReviewPreparationProcessPort`        | `node:child_process` — declared-gate command execution                            |
+ * | `ReviewPreparationDeclaredGatePort`   | Declared shell gates with verification proof and optional admission              |
  * | `ReviewPreparationMissionServicesPort`| mission service factory (checkpoints, lifecycle, store, NEL review preparation recording)    |
  */
 
@@ -265,9 +265,11 @@ export interface ReviewPreparationAgentSelectionPort {
   selectAgent(_step: string, _options?: { exclude?: Set<string>; worktree?: string }): string;
 }
 
-export interface ReviewPreparationProcessPort {
-  /** Run a declared gate command; resolves when the command itself exits. */
-  run(_command: string, _args: string[], _options: { cwd: string }): Promise<CommandResult>;
+export interface ReviewPreparationDeclaredGatePort {
+  run(_commands: string[], _root: string, _log: ReviewPreparationLog): Promise<{
+    ok: boolean; error?: string; gate?: string; stdout?: string; stderr?: string; exitCode?: number | null;
+    signal?: string | null; failureReason?: import('../../domain/failure-reason.js').FailureReason;
+  }>;
 }
 
 /** Options the workflow opens a mission service bundle with. */
@@ -302,12 +304,7 @@ export type ReviewPreparationMissionServicesPort = (
  * the workflow needs appears here; nothing else is reachable from the use case.
  */
 export interface ReviewPreparationWorkflowPorts {
-  readonly declaredGateExecution?: {
-    run(_commands: string[], _root: string, _log: ReviewPreparationLog): Promise<{
-      ok: boolean; error?: string; gate?: string; stdout?: string; stderr?: string; exitCode?: number | null;
-      signal?: string | null; failureReason?: import('../../domain/failure-reason.js').FailureReason;
-    }> | null;
-  };
+  readonly declaredGateExecution: ReviewPreparationDeclaredGatePort;
   readonly fileSystem: ReviewPreparationFileSystemPort;
   readonly git: ReviewPreparationGitPort;
   readonly missionUtils: ReviewPreparationMissionUtilsPort;
@@ -324,7 +321,6 @@ export interface ReviewPreparationWorkflowPorts {
   readonly productConfig: ReviewPreparationProductConfigPort;
   readonly agents: ReviewPreparationAgentLaunchPort;
   readonly agentSelection: ReviewPreparationAgentSelectionPort;
-  readonly process: ReviewPreparationProcessPort;
   readonly missionServices?: ReviewPreparationMissionServicesPort;
 }
 

@@ -8,11 +8,15 @@ import { bundleWorkflowChild } from '../../fixtures/workflow-bundle.js';
 import { workflowBoard, until } from '../../fixtures/workflow-board.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { missionId } from '../../../src/domain/mission.js';
 
 
 test('lead SIGINT settles borrowed active work and stops supervision (TASK-2792)', async t => {
   const bundle = await bundleWorkflowChild(); t.after(() => bundle.close());
   const fixture = await workflowBoard(1, { cli: bundle.cli }); t.after(() => fixture.close());
+  const loaded = await fixture.store.load(missionId(fixture.slugs[0]));
+  assert.equal(loaded.kind, 'found');
+  await fixture.store.save({ ...loaded.mission, status: 'active', rawStatus: 'active', closedAt: null }, loaded.version);
   const child = spawn(bundle.cli.command, [...bundle.cli.args, '--fixture-cli-lead', fixture.root, fixture.slugs[0]], {
     cwd: fixture.root, env: { ...fixture.configuration.forwardedEnvironment }, stdio: 'pipe',
   });

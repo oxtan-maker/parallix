@@ -26,6 +26,7 @@ function fixture(draftInput = false, wait?: { now(): number; timeoutMs: number }
   eligible?: (_agent: string) => Promise<boolean>;
   reviewExecution?: ConstructorParameters<typeof WorkflowOperationService>[12];
   revision?: () => string | null;
+  landedSquash?: (_mission: string) => string | null;
 } = {}) {
   const rows = new Map<string, WorkflowOperation>();
   let tail: Promise<unknown> = Promise.resolve();
@@ -74,16 +75,16 @@ function fixture(draftInput = false, wait?: { now(): number; timeoutMs: number }
   activity.publish = async (event, sourceId) => { publications.push({ ...event, sourceId }); await publish(event, sourceId); };
   const openService = () => new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
     repositoryId('parallix'), preparation.select ?? (async () => 'codex'), async () => {}, preparation.draft ?? (draftInput ? async () => ({ title: 'Backlog source', labels: [], status: 'backlog' }) : undefined), undefined, wait, preparation.eligible ?? (async () => true), preparation.revision,
-    preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })));
+    preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })), preparation.landedSquash);
   return { service: openService(), openService, store, operations, activity, missions, events, laneEvents, launches, publications, processes, isWriting: () => writing, setLaunchFailure: (value: boolean) => { failLaunch = value; }, setEffectsSettled: (value: boolean) => { effectsSettled = value; }, setLive: (value: boolean | null) => { live = value; }, setStopped: (value: boolean) => { stopped = value; } };
 }
 function request(id = 'request-one', mission = 'task-one'): BoardCommandRequest {
-  return { operationId: id, requestKey: id, kind: 'active:execute', missionId: mission, missionStatusAtRequest: 'refined', capabilities: new Set(['active:execute']) };
+  return { operationId: id, requestKey: id, actor: 'board', kind: 'active:execute', missionId: mission, missionStatusAtRequest: 'refined', capabilities: new Set(['active:execute']) };
 }
 
 test('direct rebase admission owns a durable generation without changing the mission lane (TASK-2835)', async () => {
   const f = fixture();
-  const admitted = await f.service.admit({ operationId: 'rebase-one', requestKey: 'rebase-one', kind: 'rebase:run',
+  const admitted = await f.service.admit({ actor: 'operator', operationId: 'rebase-one', requestKey: 'rebase-one', kind: 'rebase:run',
     missionId: 'task-one', missionStatusAtRequest: 'refined', capabilities: new Set(['rebase:run']),
     invocation: { command: 'rebase', args: ['task-one'] } });
   assert.equal(admitted.status, 'accepted');
@@ -438,7 +439,7 @@ test('browser review resumes a retained intervention through the same operator c
     const f = fixture();
     const pending = pendingReview('task-one');
     f.missions.set('task-one', fixtureMission('task-one', { status: 'review', review: pending }));
-    const first = { ...request(), kind: 'review:submit' as const, missionStatusAtRequest: 'review',
+    const first = { ...request(), actor: 'board' as const, kind: 'review:submit' as const, missionStatusAtRequest: 'review',
       capabilities: new Set(['review:submit' as const]) };
     assert.equal((await f.service.admit(first)).status, 'accepted');
     const review = requestReviewIntervention(pending, {
@@ -449,19 +450,20 @@ test('browser review resumes a retained intervention through the same operator c
       assert.equal((await f.service.stop('task-one')).status, 'completed');
       return completed({});
     });
-    // `px review task-one` from a direct operator, exactly as the owned CLI admits it.
     const cli: BoardCommandRequest = { operationId: shape, requestKey: shape, missionId: 'task-one', kind: 'review:submit',
-      capabilities: new Set(['review:submit']), operatorInvocation: true, invocation: { command: 'review', args: ['task-one'] } };
-    const browser: BoardCommandRequest = { operationId: shape, requestKey: shape, missionId: 'task-one', kind: 'review:submit',
+      capabilities: new Set(['review:submit']), actor: 'operator', invocation: { command: 'review', args: ['task-one'] } };
+    const browser: BoardCommandRequest = { operationId: shape, requestKey: shape, missionId: 'task-one', kind: 'review:submit', actor: 'board',
       missionStatusAtRequest: 'review', capabilities: new Set(['review:submit']) };
-    const stopped = await f.service.operation(first.operationId);
-    assert.equal(stopped?.phase, 'stopped');
-    assert.equal(stopped.generation, 2);
     const restarted = f.openService();
+    const stopped = await restarted.operation(first.operationId);
+    assert.deepEqual([stopped?.phase, stopped?.generation], ['stopped', 2]);
+    const automatic = await restarted.admit({ ...browser, actor: 'automation' });
+    assert.deepEqual(automatic, failure('conflict', 'Review stopped for the operator (MAX_ATTEMPTS). Inspect px status task-one for recovery.'));
+    assert.equal(await restarted.operation(shape), null);
     const result = await restarted.admit(shape === 'cli' ? cli : browser);
     assert.equal(result.status, 'accepted', `${shape}: ${JSON.stringify(result)}`);
     const operation = await restarted.operation(shape);
-    admitted.push({ command: operation?.command, operatorInvocation: operation?.operatorInvocation,
+    admitted.push({ command: operation?.command, actor: operation?.actor,
       permit: operation?.reviewOperatorResume?.recovery.action,
       invocation: { ...operation?.invocation } });
     await restarted.run(shape, async run => {
@@ -475,25 +477,9 @@ test('browser review resumes a retained intervention through the same operator c
     });
     assert.deepEqual(await restarted.operation(first.operationId), stopped);
   }
-  assert.deepEqual(admitted[1], admitted[0]);
-  assert.deepEqual(admitted[0], { command: 'review:submit', operatorInvocation: true, permit: 'acknowledge-and-resume',
-    invocation: { command: 'review', args: ['task-one'] } });
-  assert.deepEqual(executed.map(run => [run.kind, run.operatorInvocation]), [['review:submit', true], ['review:submit', true]]);
-});
-
-test('CLI recovery preserves explicit options (PX-0041.03)', async () => {
-  const f = fixture();
-  const review = requestReviewIntervention(pendingReview('task-one'), {
-    requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'MAX_ATTEMPTS',
-  });
-  f.missions.set('task-one', fixtureMission('task-one', { status: 'review', review }));
-  const invocation = { command: 'review' as const,
-    args: ['task-one', '--reviewer', 'configured-reviewer', '--actor', 'operator'] };
-  const admitted = await f.service.admit({ operationId: 'cli-options', missionId: 'task-one', kind: 'review:submit',
-    capabilities: new Set(['review:submit']), operatorInvocation: true, invocation });
-  assert.equal(admitted.status, 'accepted');
-  assert.deepEqual((await f.service.operation('cli-options'))?.invocation, invocation);
-  assert.equal((await f.service.operation('cli-options'))?.reviewOperatorResume?.recovery.action, 'acknowledge-and-resume');
+  const expected = { command: 'review:submit', actor: 'operator', permit: 'acknowledge-and-resume', invocation: { command: 'review', args: ['task-one'] } };
+  assert.deepEqual(admitted, [expected, expected]);
+  assert.deepEqual(executed.map(run => [run.kind, run.actor]), [['review:submit', 'operator'], ['review:submit', 'operator']]);
 });
 
 for (const shape of ['cli', 'browser'] as const) {
@@ -503,10 +489,12 @@ for (const shape of ['cli', 'browser'] as const) {
       requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'MAX_ATTEMPTS',
     });
     f.missions.set('task-one', fixtureMission('task-one', { status: 'active', review }));
+    const invocation = { command: 'review' as const, args: ['task-one', '--reviewer', 'configured-reviewer', '--actor', 'operator'] };
     const result = await f.service.admit({ operationId: shape, missionId: 'task-one', kind: 'review:submit',
       capabilities: new Set(['review:submit']), ...(shape === 'cli' ? {
-        operatorInvocation: true, invocation: { command: 'review' as const, args: ['task-one'] },
-      } : { missionStatusAtRequest: 'active' }) });
+        actor: 'operator', invocation,
+      } : { actor: 'board', missionStatusAtRequest: 'active' }) });
+    if (shape === 'cli') { assert.deepEqual((await f.service.operation(shape))?.invocation, invocation); }
     assert.equal(result.status, 'accepted', JSON.stringify(result));
     assert.equal(f.missions.get('task-one')?.status, 'review');
     let outcome: string | null = null;
@@ -526,7 +514,7 @@ test('browser review resumes only for an acknowledge-and-resume decision (TASK-2
   const review = requestReviewIntervention(pendingReview('task-one'), {
     requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'MAX_ATTEMPTS',
   });
-  const request: BoardCommandRequest = { operationId: 'resume', requestKey: 'resume', missionId: 'task-one', kind: 'review:submit',
+  const request: BoardCommandRequest = { operationId: 'resume', requestKey: 'resume', missionId: 'task-one', kind: 'review:submit', actor: 'board',
     missionStatusAtRequest: 'review', capabilities: new Set(['review:submit']) };
 
   const missingCapability = fixture();
@@ -555,7 +543,7 @@ test('browser review resumes only for an acknowledge-and-resume decision (TASK-2
     liveness: { workflow: true, coordinator: false, execution: false, reviewer: false } }) });
   directLive.missions.set('task-one', fixtureMission('task-one', { status: 'review', review }));
   const directRefusal = await directLive.service.admit({ ...request, missionStatusAtRequest: undefined,
-    operatorInvocation: true, invocation: { command: 'review', args: ['task-one'] } });
+    actor: 'operator', invocation: { command: 'review', args: ['task-one'] } });
   assert.equal(directRefusal.status, 'failed');
   assert.deepEqual(directLive.launches, [], 'pre-existing owned work is refused before direct CLI admission');
 });
@@ -630,17 +618,29 @@ test('duplicate requests join one identity, CLI/web races conflict, and duplicat
     f.service.run('request-one', async () => { executions++; return completed({}); })]);
   assert.equal(executions, 1);
 });
-
 test('invalid and stale admission preserves mission state (TASK-2750)', async () => {
   const f = fixture();
-  assert.equal((await f.service.admit({ ...request(), missionStatusAtRequest: 'active' })).status, 'failed');
+  for (const stale of [{ missionStatusAtRequest: 'active' }, { missionVersionAtRequest: missionVersion(2) }]) {
+    const refused = await f.service.admit({ ...request(), actor: 'automation', ...stale });
+    assert.equal(refused.status === 'accepted' ? null : refused.error?.kind, 'conflict');
+  }
   assert.equal((await f.service.admit({ ...request(), capabilities: new Set() })).status, 'rejected');
   f.missions.set('task-one', fixtureMission('task-one', { status: 'done' }));
   assert.equal((await f.service.admit({ ...request(), missionStatusAtRequest: 'done' })).status, 'rejected');
-  assert.equal(f.events.length, 0);
-  assert.equal((await f.operations.open()).length, 0);
+  assert.deepEqual([f.events, await f.operations.open()], [[], []]);
 });
-
+test('landed payload requires operator action regardless of activity attribution (PX-0095.10)', async () => {
+  const f = fixture(false, undefined, { landedSquash: () => 'landed-revision' });
+  const { actor: _actor, ...actorless } = request();
+  assert.equal((await f.service.admit(actorless as BoardCommandRequest)).status, 'rejected');
+  for (const actor of ['board', 'automation'] as const) {
+    const refused = await f.service.admit({ ...request(), actor });
+    assert.deepEqual(refused, failure('conflict', 'The payload already landed. Run px integrate task-one --recover-landed to finish closeout'));
+  }
+  assert.deepEqual([f.events, f.launches, await f.operations.open()], [[], [], []]);
+  const operator = await f.service.admit({ ...request(), actor: 'operator', activityActor: 'lead' });
+  assert.equal(operator.status, 'accepted');
+});
 test('recovery dispatches accepted intent and never replays a crashed external workflow (TASK-2750)', async () => {
   const f = fixture(); await f.service.admit(request());
   await f.service.recover(); assert.equal(f.launches.length, 2);
@@ -723,7 +723,7 @@ test('a supervisor startup reason is the board command outcome, naming the missi
 
 test('backlog draft intake and ownership are admitted together before preparation (TASK-2750)', async () => {
   const f = fixture(true);
-  const outcome = await f.service.admit({ operationId: 'draft-key', missionId: 'task-new', kind: 'draft:create', missionStatusAtRequest: 'backlog', capabilities: new Set(['draft:create' as never]) });
+  const outcome = await f.service.admit({ actor: 'board', operationId: 'draft-key', missionId: 'task-new', kind: 'draft:create', missionStatusAtRequest: 'backlog', capabilities: new Set(['draft:create' as never]) });
   assert.equal(outcome.status, 'accepted');
   assert.equal(f.missions.get('task-new')?.status, 'backlog');
   assert.equal((await f.service.current('task-new'))?.command, 'draft:create');

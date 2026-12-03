@@ -7,6 +7,102 @@ import test from 'node:test';
 import { MAX_GATE_OUTPUT_CHARS } from '../../../src/adapters/config/gate-dashboard.js';
 import { runGateCommand,runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { registerFixtureCleanup } from '../../helpers/fixture-cleanup.js';
+import { initCommittedRepository } from '../../fixtures/git-repository.js';
+import { createReviewPreparationPorts } from '../../../src/adapters/cli/commands/review-preparation.js';
+import { configureGateAdmission, type GateAdmissionPort } from '../../../src/application/ports/gate-admission.js';
+import { DeclaredGateRunner } from '../../../src/application/review-preparation-declared-gates.js';
+import { resolveConfiguration, workflowExecutionConfiguration } from '../../../src/composition/config.js';
+import verify from '../../../src/adapters/verification/verification.js';
+
+test('a declared gate consumes a matching repository verifier pass (TASK-2715)', async t => {
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'px-declared-proof-'));
+  registerFixtureCleanup(t, () => fs.rmSync(checkout, { recursive: true, force: true }));
+  const command = 'printf x >> .git/launches';
+  initCommittedRepository(checkout, {
+    'workflow.config.json': JSON.stringify({ adapters: { verification: { command } } }),
+  });
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: path.join(checkout, '.git', 'proof-home') });
+  const oldCwd = process.cwd();
+  try {
+    process.chdir(checkout);
+    assert.equal((await verify([], { configuration, log: () => {} })).status, 0);
+    const declared = createReviewPreparationPorts(configuration).declaredGateExecution;
+    assert.equal((await declared.run([command], checkout, () => {})).ok, true);
+    assert.equal(fs.readFileSync(path.join(checkout, '.git', 'launches'), 'utf8'), 'x');
+  } finally { process.chdir(oldCwd); }
+});
+
+for (const admitted of [false, true]) {
+  test(`configured gate uses the ${admitted ? 'admitted' : 'unadmitted'} declared proof with equivalent inputs (TASK-2883.01)`, async t => {
+    const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'px-gate-coverage-'));
+    registerFixtureCleanup(t, () => fs.rmSync(checkout, { recursive: true, force: true }));
+    const command = '/usr/bin/env -i /bin/sh ./gate.sh';
+    const gate = { key: 'verification', command, order: 0, reuse: 'clean-tree' as const };
+    const repo = initCommittedRepository(checkout, {
+      'workflow.config.json': JSON.stringify({ adapters: { gates: {
+        preIntegration: [gate], ...(admitted ? { maxConcurrent: 1 } : {}),
+      } } }),
+      'gate.sh': 'printf "%s\\n" "${PARALLIX_PHASE-unset}" >> .git/launches\n[ ! -f .git/fail ]\n',
+    });
+    const launchLog = path.join(checkout, '.git', 'launches');
+    const source = { ...process.env, PARALLIX_HOME: path.join(checkout, '.git', 'proof-home') };
+    const handoff = workflowExecutionConfiguration(resolveConfiguration({ ...source, PARALLIX_OPERATION_CAPTURE: 'capture-a' }), 'declared', 1);
+    const integration = workflowExecutionConfiguration(resolveConfiguration({ ...source, PARALLIX_OPERATION_CAPTURE: 'capture-b' }), 'configured', 2);
+    if (admitted) {
+      const run: GateAdmissionPort['run'] = (_root, action) =>
+        action({ environment: {}, signal: new AbortController().signal, bindProcessGroup() {} });
+      configureGateAdmission({ run, runOnResource: (root, _resource, action) => run(root, action), assertIndependent() {} });
+      t.after(() => configureGateAdmission(null));
+    }
+    const declared = new DeclaredGateRunner(createReviewPreparationPorts(handoff));
+    const log = () => {};
+    const options = { checkoutPath: checkout, slug: 'task-2883.01', configuration: integration, log, error: log };
+    const judged = repo.git('rev-parse', 'HEAD').trim();
+    assert.equal((await declared.executeGateCommands([command], checkout, { log })).ok, true);
+    const reused = await runPhaseGates('integration', options);
+    assert.equal(reused.outcomes?.[0].reused, true);
+    assert.match(reused.outcomes?.[0].stdout ?? '', new RegExp(judged));
+    assert.equal(fs.readFileSync(launchLog, 'utf8'), 'unset\n');
+
+    const runWithoutOptIn = await runPhaseGates('integration', { ...options, gates: [{ ...gate, reuse: 'never' }] });
+    assert.equal(runWithoutOptIn.outcomes?.[0].reused, undefined);
+    assert.equal(fs.readFileSync(launchLog, 'utf8'), 'unset\nunset\n');
+
+    const phaseCommand = '/bin/sh ./gate.sh';
+    const configPath = path.join(checkout, 'workflow.config.json');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    config.adapters.gates.preIntegration[0].command = phaseCommand;
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    repo.git('commit', '-am', 'use the phase environment');
+    assert.equal((await declared.executeGateCommands([phaseCommand], checkout, { log })).ok, true);
+    const phaseRun = await runPhaseGates('integration', options);
+    assert.equal(phaseRun.outcomes?.[0].reused, undefined);
+    assert.match(fs.readFileSync(launchLog, 'utf8'), /integration\n$/);
+  });
+}
+
+test('a newer applicable declared failure defeats an older configured proof (TASK-2883.01)', async t => {
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'px-gate-failure-proof-'));
+  registerFixtureCleanup(t, () => fs.rmSync(checkout, { recursive: true, force: true }));
+  const command = '/usr/bin/env -i /bin/sh ./gate.sh';
+  initCommittedRepository(checkout, {
+    'workflow.config.json': JSON.stringify({ adapters: { gates: {
+      preIntegration: [{ key: 'verification', command, order: 0, reuse: 'clean-tree' }],
+    } } }),
+    'gate.sh': '[ ! -f .git/fail ]\n',
+  });
+  const configuration = resolveConfiguration({ ...process.env, PARALLIX_HOME: path.join(checkout, '.git', 'proof-home') });
+  const declared = new DeclaredGateRunner(createReviewPreparationPorts(configuration));
+  const log = () => {};
+  const run = () => runPhaseGates('integration', { checkoutPath: checkout, slug: 'task-2883.01', configuration, log, error: log });
+  assert.equal((await run()).ok, true);
+  fs.writeFileSync(path.join(checkout, '.git', 'fail'), '');
+  assert.equal((await declared.executeGateCommands([command], checkout, { log })).ok, false);
+  const failed = await run();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.failedGate?.exitCode, 1);
+  assert.equal(failed.failedGate?.reused, undefined);
+});
 
 test('configured parallel integration gates run real commands through the phase boundary', async () => {
   const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'px-gates-integration-'));

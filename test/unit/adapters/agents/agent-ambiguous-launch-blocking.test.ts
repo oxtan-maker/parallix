@@ -7,11 +7,8 @@
 // injected (no real `px`, CLI, or SQLite launch):
 //
 //   - launchAgentFn           -> scripted ambiguous Codex exit, then a clean Claude run
-//   - detectLimitHitFn        -> site-1 (genuine-quota) branch seam; the narrowed
-//                                ambiguous branch (task-2536) does NOT consult the
-//                                injected function — it relies on the module-level
-//                                detectLimitHit, which returns null for a generic
-//                                crash. The seam is passed for site-1 parity only.
+//   - detectLimitHitFn        -> declines the failure so the canonical detector
+//                                makes the decision from the observed outcome
 //   - updateAgentBlockFn      -> records the families that get blocked
 //   - isAgentBlockedFn        -> reads the block record back as "family selectable"
 //   - selectAgentFn           -> codex first, then claude as the fallback
@@ -19,7 +16,7 @@
 // The mission Goal's "check whether the family still has live work before writing
 // any block" clause is not modelled here by design: the ambiguous case is
 // resolved by NOT persisting a block at all (so there is no block whose
-// live-work state could suppress), and the genuine-quota case (site 1) is
+// live-work state could suppress), and the genuine-quota case is
 // intentionally exempt — a provider-wide availability/quota outage is, by
 // definition, a condition under which the family cannot complete live work.
 // See /tmp/task-2536-round-resolution.md (F3).
@@ -34,6 +31,7 @@ import os from 'os';
 import path from 'path';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
+import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
 
 const agentsModule = mockModule<typeof import('../../../../src/adapters/agents/agents.js')>(
   '../../../../src/adapters/agents/agents.js',
@@ -41,6 +39,59 @@ const agentsModule = mockModule<typeof import('../../../../src/adapters/agents/a
 );
 await installModuleMocks();
 const { startAgent } = agentsModule;
+
+for (const injected of [false, true]) {
+test(`checked launches write and preflight the prepared route with ${injected ? 'a declining detector' : 'the default detector'} (px-0097.03)`, async t => {
+  const worktree = registeredMkdtemp('px-exact-launch-block-');
+  t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  const blocks: Array<{ until: string; reason?: string; route?: AgentBlockRoute }> = [];
+  let launches = 0;
+  const run = (model: string, code?: 'agent-quota' | 'provider-unavailable', plainFailure = false) => startAgent('conflict-resolution', {
+    prompt: 'resolve',
+    worktree,
+    agent: 'custom',
+    pinnedAgent: true,
+    ...(injected ? { detectLimitHitFn: () => null } : {}),
+    resolveAgentModelFn: () => model,
+    isAgentBlockedFn: (_agent, route) => route !== undefined && blocks.some(block =>
+      block.route?.provider === route.provider && block.route?.model === route.model),
+    updateAgentBlockFn: (agent, until, options) => {
+      assert.equal(agent, 'custom');
+      blocks.push({ until, ...options });
+      return { reason: options?.reason };
+    },
+    launchAgentFn: (input) => {
+      assert.equal(input.model, model);
+      launches += 1;
+      return {
+        invocation: { command: 'fake', args: [], options: { cwd: worktree, env: {} } },
+        resultPromise: Promise.resolve({
+          status: code || plainFailure ? 1 : 0, stdout: '', stderr: 'unavailable',
+          ...(code ? { failureReason: { version: 1 as const, code, source: 'provider', context: { resetAt: '2099-01-01T10:00:00Z' } } } : {}),
+          provider: 'reported-provider', model: 'reported-model',
+        }),
+      };
+    },
+    assertAgentSupportedFn: () => {},
+    log: () => {},
+  });
+
+  const before = Date.now();
+  await assert.rejects(run('console/vendor/model', 'provider-unavailable'), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  assert.deepEqual(blocks[0].route, { provider: 'console', model: 'vendor/model' });
+  assert.equal(blocks[0].reason, 'typed: provider-unavailable');
+  assert.ok(Date.parse(blocks[0].until) >= before + 300_000 && Date.parse(blocks[0].until) <= Date.now() + 300_000);
+  await assert.rejects(run('console/vendor/model'), /route console\/vendor\/model currently blocked/);
+  assert.equal(launches, 1);
+  assert.equal((await run('deepinfra/vendor/model')).result.status, 0);
+  assert.equal((await run('console/vendor/other', undefined, true)).result.status, 1);
+  assert.equal(blocks.length, 1);
+  await assert.rejects(run('deepinfra/vendor/model', 'agent-quota'), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  assert.deepEqual(blocks[1].route, { provider: 'deepinfra', model: 'vendor/model' });
+  assert.equal(blocks[1].reason, 'typed: agent-quota');
+  assert.match(blocks[1].until, /^2099-01-01 \d{2}$/);
+});
+}
 
 test('launch refusal and pool exhaustion carry the signal from the last launched child (px-0068.03 F12)', async t => {
   const worktree = registeredMkdtemp('px-launch-termination-');
@@ -108,9 +159,6 @@ test('ambiguous preferred reviewer failure falls back in-run without a global bl
       preferredAgent: true,
       exclude: ['custom'],
       isAgentBlockedFn: (agent: string) => blockCalls.includes(agent),
-      // Site-1 (genuine-quota) seam only: the narrowed ambiguous branch (task-2536)
-      // does not consult the injected function — it relies on the module-level
-      // detectLimitHit, which returns null for a generic crash.
       detectLimitHitFn: () => null,
       updateAgentBlockFn: (agent: string) => { blockCalls.push(agent); return { reason: 'block' as const }; },
       selectAgentFn,

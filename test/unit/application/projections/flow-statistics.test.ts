@@ -393,6 +393,23 @@ test('retained run cap makes otherwise complete FLOW attribution a lower bound (
     'Agent launch attribution is retention-bounded for repo/retained-run-cap; inspect retained run history; launch and model totals are lower bounds'));
 });
 
+test('supplied launch-history coverage owns the lower bound and compact launches count with retained runs (px-0068.05)', () => {
+  const mission = 'task-launch-coverage';
+  const lifecycle = [{ repositoryId: 'repo', missionId: mission, fromStatus: 'integration', toStatus: 'done',
+    occurredAt: '2026-11-03T12:00:00Z', trigger: 'land', agent: 'codex', idempotencyKey: 'done' }] as const;
+  const runs = Array.from({ length: MAX_RUNS_PER_MISSION }, (_, index) => runRecord(
+    `retained-coordinator-${index + 1}`, 'coordinator', 'parallix', null, index, mission));
+  const launch = { runId: 'retired-agent', sourceId: 'retired-agent', repositoryId: repositoryId('repo'), missionId: missionId(mission),
+    family: agentFamily('codex'), role: 'execute', attempt: 1, startedAt: '2026-11-03T11:00:00Z', endedAt: null,
+    operationId: null, operationGeneration: null, model: 'gpt-6.1-sol' };
+  const observe = (bounded: readonly string[]) => observedFlowMissions({ repositoryId: 'repo', lifecycle, operations: [], runs,
+    flowLaunchHistory: new Map([[mission, { launches: [launch], incomplete: bounded.includes(mission) }]]) }, null, [], [])[0]!;
+  assert.deepEqual([observe([]).actualAgentLaunches, observe([]).agentLaunchesLowerBound], [1, false],
+    'retained captures at the cap no longer bound a history whose launch identities were all kept');
+  assert.deepEqual([observe([mission]).actualAgentLaunches, observe([mission]).agentLaunchesLowerBound], [1, true]);
+  assert.deepEqual(observe([]).agentLaunches.map(launch => launch.model), ['gpt-6.1-sol']);
+});
+
 test('capped coordinator-only history keeps agent launch and model facts unavailable (PX-0055.04)', () => {
   const mission = 'coordinator-only-cap';
   const lifecycle = [{ repositoryId: 'repo', missionId: mission, fromStatus: 'integration', toStatus: 'done',

@@ -182,11 +182,11 @@ export function createBoardIntegrateService(mission: import('../application/port
     args => git(args), (baseWorktree, landedSlug) => findLandedSquashOnBaseBranch(baseWorktree, landedSlug)),
   verificationActionPolicy?: VerificationActionPolicyFactory): IntegrateCommandUseCase {
   return new IntegrateCommandUseCase({
-    async execute(args) {
+    async execute(args, options) {
       const observed = observeCheckout(args[0], rootDir, configuration ?? resolveProcessConfiguration());
       if (!observed.ok) { throw new Error(observed.reason); }
       await integrate(args, {
-        configuration, executionRoot: rootDir, operatorInvocation: false, verificationActionPolicy,
+        configuration, executionRoot: rootDir, operatorInvocation: options?.operatorInvocation === true, verificationActionPolicy,
         missionServicesFn: async () => mission,
         exitFn: (code) => { if (code !== 0) { throw new Error(`integration workflow exited with code ${code}`); } },
       });

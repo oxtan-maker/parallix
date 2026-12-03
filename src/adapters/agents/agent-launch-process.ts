@@ -1,10 +1,13 @@
-import { authorizeMissionWrite } from '../../application/ports/mission-write-authorization.js';
+import { authorizeMissionWrite, authorizedOperationGeneration, authorizedOperationId } from '../../application/ports/mission-write-authorization.js';
 import type { AgentProcessResult, AgentInvocation } from "./agent-process-types.js";
 import { monotonicNowMs } from "../../application/lifecycle-timing.js";
 import * as fmt from "../../application/presentation/cli-format.js";
 import { DEFAULT_NO_OUTPUT_INITIAL_DELAY_MS, DRAFT_NO_OUTPUT_INITIAL_DELAY_MS } from "./launcher-selection.js";
 import { withSandboxProfile } from "../process/bubblewrap.js";
 import { openRunSession } from "./run-session.js";
+import { createRunLaunch, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, launchEvent } from '../../application/run-launch-history.js';
+import type { OperationalHistoryEntry } from '../../application/ports/operation-history.js';
+import type { RunSession } from './run-session.js';
 import { providerResourceObservation } from '../../application/run-history-types.js';
 import type { SupervisedChild } from '../process/spawn-tee.js';
 import type { NoOutputWatchdog } from '../process/output-watchdog.js';
@@ -15,7 +18,7 @@ import { sessionMissionId } from './agent-launch-authority.js';
 // A watchdog tick is only news once the agent's output has been silent this long.
 export const QUIET_STREAM_REPORT_MS = 15_000;
 const AUTHORITATIVE_COMPLETION_POLL_MS = 100;
-type LaunchPreparedDeps = Pick<StartAgentLoopDeps, 'step' | 'log' | 'slug' | 'unrefChild' | 'stdinPolicy' | 'configuration' | 'worktree' | 'role' | 'onLaunch' | 'authoritativeCompletion' | 'launchAdmission'>;
+type LaunchPreparedDeps = Pick<StartAgentLoopDeps, 'step' | 'log' | 'slug' | 'unrefChild' | 'stdinPolicy' | 'configuration' | 'worktree' | 'role' | 'onLaunch' | 'authoritativeCompletion' | 'launchAdmission' | 'launchHistory'>;
 
 
 export function formatElapsed(elapsedMs: number) {
@@ -148,6 +151,59 @@ function openLaunchRunSession(prepared: PreparedLaunch, deps: LaunchPreparedDeps
   }, { configuration: deps.configuration });
 }
 
+async function recordRunLaunch(session: RunSession | null, model: string | null, deps: LaunchPreparedDeps) {
+  const loadHistory = deps.launchHistory;
+  if (!session || !loadHistory) { return null; }
+  const { repositoryId, missionId, role, family, attempt, startedAtMs } = session.identity;
+  const { runId } = session;
+  const { runtime } = deps.configuration;
+  const scope = { repositoryId, missionId };
+  const launch = createRunLaunch(scope, { runId, role, family, attempt, model,
+    startedAt: new Date(startedAtMs).toISOString(),
+    operationId: authorizedOperationId() ?? runtime.workflowOperation,
+    operationGeneration: authorizedOperationGeneration() ?? runtime.workflowGeneration });
+  if (!launch) { throw new Error(`Could not attribute launch ${runId}`); }
+  let history: Awaited<ReturnType<typeof loadHistory>> | undefined;
+  const append = async (entry: OperationalHistoryEntry) => {
+    history ??= await loadHistory();
+    await history.append(entry);
+  };
+  const write = (event: OperationalHistoryEntry) => appendLaunchEvent(append, event, deps.log);
+  const markGap = (at: string) => write(launchEvent(FLOW_LAUNCH_GAP_EVENT, { ...scope, runId }, at));
+  if (!await write(launchEvent(FLOW_LAUNCH_EVENT, launch, launch.startedAt))) {
+    if (!await markGap(launch.startedAt)) {
+      throw new Error(`Could not record launch ${runId} or its coverage gap in operational history`);
+    }
+    return null;
+  }
+  return async (result: AgentProcessResult | undefined) => {
+    const observedModel = result?.providerResources?.model ?? result?.model;
+    if (model !== null || !observedModel) { return; }
+    const at = new Date().toISOString();
+    if (!await write(launchEvent(FLOW_LAUNCH_MODEL_EVENT, { ...scope, runId, model: observedModel }, at))) { await markGap(at); }
+  };
+}
+
+async function appendLaunchEvent(append: (_entry: OperationalHistoryEntry) => Promise<void>, entry: OperationalHistoryEntry,
+  log: LaunchPreparedDeps['log']): Promise<boolean> {
+  try { await append(entry); return true; }
+  catch (error) {
+    log(fmt.status('WARN', `Could not record ${entry.eventType} in operational history: ${(error as Error).message}`));
+    return false;
+  }
+}
+
+function logAgentInvocation(invocation: AgentInvocation | null | undefined, { log, configuration }: LaunchPreparedDeps): void {
+  if (!invocation) { return; }
+  // Print a short prompt summary. The full command is available in debug output.
+  const args = invocation.args.map(arg => !configuration.runtime.debug && String(arg).includes('\n')
+    ? `<prompt: ${String(arg).length} chars>` : arg).join(' ');
+  log(fmt.status('INFO', `Launching: ${fmt.command(`${invocation.command} ${args}`)}`));
+  if (invocation.options?.cwd) {
+    log(fmt.status('INFO', `Agent working directory: ${fmt.path(invocation.options.cwd)}`));
+  }
+}
+
 /** Run the launcher, announce the invocation, and await the result. */
 export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string, attempt: number): Promise<{ invocation: AgentInvocation | null | undefined; result: AgentProcessResult }> {
   const { step, log, slug, unrefChild } = deps;
@@ -168,8 +224,10 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
   let startedAtMs = monotonicNowMs();
   // Durable run history and the optional tmux terminal host (TASK-2643).
   const runSession = openLaunchRunSession(prepared, deps, chosen, attempt);
+  let recordModel: Awaited<ReturnType<typeof recordRunLaunch>> = null;
   try {
     await authorizeLaunch(slug, deps.launchAdmission);
+    recordModel = await recordRunLaunch(runSession, model, deps);
     const launchResult = withSandboxProfile(effectiveProfile, () => launcher({
       configuration: deps.configuration,
       prompt: actualPrompt,
@@ -207,20 +265,7 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
     if (invocation && typeof launchedPid === 'number') {
       invocation.childPid = launchedPid;
     }
-    if (invocation) {
-      // The prompt is one of the args and runs to hundreds of lines. Echoing it
-      // buries the launch line (and the rest of the run) in harness text nobody
-      // reads, so summarize it by default and keep the verbatim command on DEBUG.
-      const echoedArgs = invocation.args
-        .map((arg: string) => (!deps.configuration.runtime.debug && String(arg).includes('\n') ? `<prompt: ${String(arg).length} chars>` : arg))
-        .join(' ');
-      log(fmt.status('INFO', `Launching: ${fmt.command(`${invocation.command} ${echoedArgs}`)}`));
-      if (invocation.options && invocation.options.cwd) {
-        // Keep this routine launch diagnostic distinct from the shell-init
-        // transition sentinel emitted by `px draft`.
-        log(fmt.status('INFO', `Agent working directory: ${fmt.path(invocation.options.cwd)}`));
-      }
-    }
+    logAgentInvocation(invocation, deps);
 
     if (deps.onLaunch) {
       try {
@@ -242,6 +287,7 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
   } finally {
     customReservation?.release();
     runSession?.finish(result);
+    await recordModel?.(result);
   }
   return { invocation, result: result! };
 }

@@ -67,7 +67,7 @@ export interface IntegrationGateEvidence {
   readonly configured: readonly string[];
   readonly gates: readonly IntegrationGateOutcome[];
   readonly running: RunningIntegrationGate | null;
-  /** Verdict of the executor receipt for this checkout and plan, independent of per-gate display markers. */
+  /** Executor verdict for this checkout and plan. A failure receipt requires the exact tested revision. */
   readonly receipt: { readonly id: string; readonly revision: string; readonly observedAt: string; readonly passed: boolean;
     readonly startedAt?: string; readonly gates?: readonly { readonly key: string; readonly command: string }[] } | null;
 }

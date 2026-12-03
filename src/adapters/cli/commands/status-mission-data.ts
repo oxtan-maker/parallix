@@ -1,6 +1,7 @@
 import type { StatusMissionData } from '../../../application/ports/cli-workflows.js';
 import type { Mission } from '../../../domain/mission.js';
 import type { MissionCard } from '../../../application/projections/mission-board.js';
+import { attentionAction, attentionReason } from '../../../application/projections/board.js';
 import { projectMissionActivity, type MissionActivitySource } from '../../../application/projections/mission-activity.js';
 import { recordedClassification } from '../../../domain/mission-authoring.js';
 import { latestEvidencedCheckpoint, type GoalCheckRow } from '../../../domain/checkpoint.js';
@@ -138,7 +139,9 @@ function legacyFields({ legacyTask, legacyMission, legacyReview }: StatusSources
 }
 
 function reviewFields({ recorded, card }: StatusSources) {
+  const action = card && !card.reviewRecovery ? attentionAction(card, attentionReason(card)) : null;
   return {
+    workflowNextAction: action?.display,
     ...reviewCardFields(card),
     reviewPublicationGaps: statusReviewPublicationGaps(recorded),
     integrationRepair: recorded ? latestIntegrationRepair(recorded.mission) : null,

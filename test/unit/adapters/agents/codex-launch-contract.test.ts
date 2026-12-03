@@ -243,7 +243,7 @@ describe("Codex launcher basics ,", () => {
 
   test('startCodexDraftAgent retries without exec resume when spawn returns "Session not found"', async () => {
     const deletion: { value: Parameters<SessionMarkerPort['delete']> | null } = { value: null };
-    const mockSessionPort: SessionMarkerPort = { find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, shouldResume: async () => false, delete: async (...args) => { deletion.value = args; } };
+    const mockSessionPort: SessionMarkerPort = { find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, findResumable: async () => null, delete: async (...args) => { deletion.value = args; } };
     let spawnCount = 0;
     const mockSpawn: NonNullable<Parameters<typeof codex.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
       spawnCount++;
@@ -286,7 +286,7 @@ describe("Codex launcher basics ,", () => {
 
   test('a codex 0.162 unknown-session error falls back to a fresh stdin launch with the same prompt (TASK-2760)', async () => {
     let deleted: { missionId: string; role: string } | null = null;
-    const mockSessionPort = { async find() { return null; }, async save() {}, async shouldResume() { return false; }, async delete(missionId, role) { deleted = { missionId, role }; } } satisfies SessionMarkerPort;
+    const mockSessionPort = { async find() { return null; }, async save() {}, async findResumable() { return null; }, async delete(missionId, role) { deleted = { missionId, role }; } } satisfies SessionMarkerPort;
     const spawns: { args: readonly string[]; input: unknown; configuration: unknown; capture: unknown }[] = [];
     codex.__setSpawnAndTeeForTest((cmd, args, opts) => {
       spawns.push({ args, input: opts?.input, configuration: opts?.configuration, capture: opts?.capture });

@@ -227,6 +227,7 @@ export function boardFingerprint(
           available: agent.available,
           countdown: agent.available || agent.blockedForMs <= 0 ? null : formatCountdown(agent.blockedForMs),
           reason: agent.reason ?? null,
+          blockRoute: agent.blockRoute,
           runtimeBlocked: agent.runtimeBlocked,
           runningSessions: agent.runningSessions,
         }))

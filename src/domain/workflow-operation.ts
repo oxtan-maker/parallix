@@ -30,8 +30,8 @@ export interface WorkflowOperation {
   readonly reason: string | null;
 }
 
-export const isOpenWorkflow = (operation: WorkflowOperation): boolean =>
-  ['accepted', 'executing', 'stopping'].includes(operation.phase);
+export const isOpenWorkflow = (operation: WorkflowOperation | null | undefined): boolean =>
+  Boolean(operation && ['accepted', 'executing', 'stopping'].includes(operation.phase));
 
 export function requireWorkflowOwner(operation: WorkflowOperation, generation: number): void {
   if (operation.generation !== generation || operation.phase !== 'executing' || !operation.owner) {

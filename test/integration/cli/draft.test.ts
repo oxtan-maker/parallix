@@ -1,5 +1,6 @@
 import { missionId, missionLabels } from '../../../src/domain/mission.js';
 import { draftMissionServicesFixture } from '../../helpers/draft-mission-services.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 
 import { repositoryId as fixtureRepositoryId } from '../../../src/domain/repository.js';
@@ -638,29 +639,28 @@ test('ensureMissionBranch creates the mission branch from the recorded feature b
 
 // ---------- stale base-branch correction on primary re-draft (task-2396) ----------
 
-// Build a real temp git checkout on a `main` branch so the production
-// getPrimaryBranch / resolveMissionBaseBranch git paths resolve `main` exactly
-// as they do in a live operator repo. Only the heavy external draft steps are
-// stubbed; the recorded base resolver runs for real.
+// The fixtures need a real main ref for branch discovery, with no tracked files
+// required. Batch setup so each Git command does not fork the test worker.
 function tempGitRepoOnMain() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-2396-repo-'));
-  const run = (args: readonly string[]) => spawnSync('git', args, { cwd: root, encoding: 'utf8', env: process.env });
-  run(['init', '-b', 'main']);
-  // Configure the isolated fixture without three extra Git processes. The
-  // covered integration case charges waited-child CPU to its 150 ms budget.
-  fs.appendFileSync(path.join(root, '.git', 'config'),
-    '\n[user]\n\temail = test@example.com\n\tname = Test\n[commit]\n\tgpgsign = false\n');
-  fs.writeFileSync(path.join(root, 'README.md'), '# repo\n');
-  run(['add', '.']);
-  run(['commit', '-m', 'init']);
-  return root;
+  try {
+    seedGit(root, [
+      ['init', '-q', '-b', 'main'],
+      ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false',
+        'commit', '--allow-empty', '-qm', 'init'],
+    ]);
+    return root;
+  } catch (error) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 // Regression for the task-2389 breakage: re-drafting an existing mission from
 // the primary branch must clear a stale feature Base-Branch so
 // resolveMissionBaseBranch falls back to the primary branch instead of a branch
-// that no longer exists. Runs the real draft-startup writer (ensureMissionBase-
-// BranchRecorded) through the draft adapter; only the heavy external steps are stubbed.
+// that no longer exists. Draft passes the launch base to branch setup, and the
+// fixture records that value through Git config for the real base resolver.
 test('runDraftCommand clears a stale feature Base-Branch when re-drafted from the primary branch', async () => {
   const root = tempGitRepoOnMain();
   const missionFile = path.join(missionDirForSlug(root, 'task-stale'), 'MISSION.md');
@@ -675,6 +675,7 @@ test('runDraftCommand clears a stale feature Base-Branch when re-drafted from th
       checkBacklogIntegrityFn: () => [],
       detectLaunchBaseBranchFn: () => null, // launch from the primary branch (main)
       ensureStandaloneMissionBaselineFn: () => ({ committed: false }),
+      ensureDraftRepoConfigCommittedFn: () => true,
       ensureMissionBranchFn: (_repo, branch, { baseBranch } = {}) => {
         const result = spawnSync('git', ['config', '--local', '--replace-all', `branch.${branch}.parallixBase`, baseBranch || 'main'], { cwd: root });
         assert.equal(result.status, 0);
@@ -682,8 +683,7 @@ test('runDraftCommand clears a stale feature Base-Branch when re-drafted from th
       ensureWorktreeFn: () => {},
       ensureGraphifyWorkspaceFn: () => {},
       ensureGraphifyIgnoreFn: () => true,
-      // Seed the stale base AFTER preflight (which resets the working tree) by
-      // writing it during the scaffold step, exactly where the writer reads it.
+      // Scaffold the historical document with a base that Git must override.
       ensureMissionFileFn: () => {
         fs.mkdirSync(path.dirname(missionFile), { recursive: true });
         fs.writeFileSync(missionFile, '# Mission: Stale (task-stale)\n\nBase-Branch: friday-08-21\n\n## Goal\nDo the thing.\n');
@@ -733,6 +733,7 @@ test('runDraftCommand records a non-primary launch branch over a previous base o
       checkBacklogIntegrityFn: () => [],
       detectLaunchBaseBranchFn: () => 'feature/two', // re-drafting from a feature branch
       ensureStandaloneMissionBaselineFn: () => ({ committed: false }),
+      ensureDraftRepoConfigCommittedFn: () => true,
       ensureMissionBranchFn: (_repo, branch, { baseBranch } = {}) => {
         const result = spawnSync('git', ['config', '--local', '--replace-all', `branch.${branch}.parallixBase`, baseBranch ?? 'main'], { cwd: root });
         assert.equal(result.status, 0);
@@ -740,8 +741,7 @@ test('runDraftCommand records a non-primary launch branch over a previous base o
       ensureWorktreeFn: () => {},
       ensureGraphifyWorkspaceFn: () => {},
       ensureGraphifyIgnoreFn: () => true,
-      // Seed the stale base AFTER preflight (which resets the working tree) by
-      // writing it during the scaffold step, exactly where the writer reads it.
+      // Scaffold the historical document with a base that Git must override.
       ensureMissionFileFn: () => {
         fs.mkdirSync(path.dirname(missionFile), { recursive: true });
         fs.writeFileSync(missionFile, '# Mission: Relaunch (task-relaunch)\n\nBase-Branch: friday-08-21\n\n## Goal\nDo the thing.\n');

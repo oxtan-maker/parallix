@@ -76,7 +76,7 @@ export interface LoopContext {
   policyDisabled?: boolean;
   /** What the policy chose before this round's setup; a declined tests choice is not re-asked after the rebase. */
   selectedAction?: import('../verification-policy/policy-artifact.js').PolicyActionName | null;
-  /** A transient policy-selection fallback the next observed action start records. */
+  /** The policy selection failure used by the stop diagnostic or observed action start. */
   selectionFailure?: ReviewStartFailure | null;
   /** Revision whose policy-selected tests already passed in this entry; a re-selection is not re-dispatched. */
   testsPassedRevision?: string | null;

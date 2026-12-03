@@ -43,16 +43,12 @@ test('config reports malformed JSON as fallback defaults and exits non-zero', as
   });
 });
 
-test('config keeps policy failures non-blocking and reports the artifact rejection (TASK-2859.06, TASK-2874)', async () => {
+test('config rejects a missing configured artifact (TASK-2887.01)', async () => {
   await withTempDir(async root => {
     fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
       product: { name: 'Preserved' }, verificationPolicy: { artifact: 'missing.json' },
     }));
-    const result = await runConfig(root);
-    assert.equal(result.exitCode, null);
-    assert.deepEqual(result.errors, []);
-    assert.ok(result.logs.includes('Verification policy artifact: unusable (missing)'));
-    assert.match(result.logs.join('\n'), /Preserved/);
+    await assert.rejects(runConfig(root), /verificationPolicy\.artifact \(missing\.json\) is missing/);
   });
 });
 
@@ -67,6 +63,15 @@ test('config reports a usable policy artifact with the pinned hash and no policy
     const output = result.logs.join('\n');
     assert.match(output, /Verification policy artifact: usable \([0-9a-f]{64}\)/);
     assert.doesNotMatch(output, /"verificationPolicy"\s*:\s*\{[^}]*"mode"/s);
+  });
+});
+
+test('config identifies the shipped time policy when no artifact is configured (TASK-2887.01)', async () => {
+  await withTempDir(async root => {
+    const result = await runConfig(root);
+    assert.equal(result.exitCode, null);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.logs.join('\n'), /Verification policy artifact: shipped time policy, usable \([0-9a-f]{64}\)/);
   });
 });
 

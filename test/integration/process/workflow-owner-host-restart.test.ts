@@ -56,7 +56,7 @@ test('accepted workflows survive HTTP host restart, capture sync workers and exc
   assert.equal(status.operation.phase, 'executing');
   assert.deepEqual(status.operation.owner, owner);
   assert.equal(status.operation.generation, executing.generation);
-  const retry = { missionId: fixture.slugs[0], kind: 'active:execute' as const, missionStatusAtRequest: 'refined',
+  const retry = { actor: 'board' as const, missionId: fixture.slugs[0], kind: 'active:execute' as const, missionStatusAtRequest: 'refined',
     capabilities: new Set(['active:execute' as const]) };
   const replay = await fixture.service.admit({ ...retry, operationId: 'replay', requestKey: 'delivery-one' });
   assert.equal(replay.status, 'accepted');

@@ -8,6 +8,7 @@ import os from 'node:os';
 import { SqliteDatabaseAdapter, type SqlParameter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteBlocklistRepository } from '../../../src/adapters/sqlite/blocklist-repository.js';
+import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
 import { SqliteUsageRepository } from '../../../src/adapters/sqlite/usage-repository.js';
 import { SqliteKnownRepositoriesRepository } from '../../../src/adapters/sqlite/repository-repository.js';
 import { SqliteUIPreferencesRepository } from '../../../src/adapters/sqlite/ui-preferences-repository.js';
@@ -15,6 +16,9 @@ import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite
 import { SqliteBoardLaneEventRepository } from '../../../src/adapters/sqlite/board-lane-event-repository.js';
 import { SqliteMigrationLedgerRepository } from '../../../src/adapters/sqlite/migration-ledger-repository.js';
 import { SqliteSessionMarkerRepository } from '../../../src/adapters/sqlite/session-marker-repository.js';
+import { FLOW_LAUNCH_BOUNDARY_TYPES, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, launchEvent, recordedLaunches } from '../../../src/application/run-launch-history.js';
+import { agentFamily } from '../../../src/domain/agents.js';
+import { missionId } from '../../../src/domain/mission.js';
 import { BOARD_ANALYTICS_HISTORY_TYPES } from '../../../src/composition/board-projection.js';
 import { SQLITE_ENTITY_AUTHORITY } from '../../../src/adapters/sqlite/authority-map.js';
 import { repositoryId } from '../../../src/domain/repository.js';
@@ -43,17 +47,19 @@ function cleanupTempDir(dir: string): void {
   }
 }
 
-async function createDbWithSchema(): Promise<{
+async function createDbWithSchema(options?: { migrations?: ReturnType<typeof loadDefaultMigrations>; fileBacked?: true }): Promise<{
   db: SqliteDatabaseAdapter;
   dir: string;
   dbPath: string;
 }> {
   const dir = createTempDir('db');
-  const dbPath = path.join(dir, 'test.db');
+  // Repository contracts use real SQLite. Use a file when the case needs
+  // to reopen it, attach a second connection, or exercise the upgrade path.
+  const dbPath = options?.fileBacked ? path.join(dir, 'test.db') : ':memory:';
   const db = new SqliteDatabaseAdapter();
   await db.open({ path: dbPath });
   const runner = new SqliteMigrationRunner(db);
-  await runner.applyPending(loadDefaultMigrations());
+  await runner.applyPending(options?.migrations ?? loadDefaultMigrations());
   return { db, dir, dbPath };
 }
 
@@ -127,11 +133,36 @@ describe("SQLite repository contract", () => {
   });
 
   it('blocklist: save and findByAgent round-trip', async () => {
-    const { db, dir } = await createDbWithSchema();
+    const migrations = loadDefaultMigrations();
+    const initial = migrations.find(migration => migration.id === '0001-initial-schema');
+    const routes = migrations.filter(migration => /^00(49|50|51)-agent-block-route/.test(migration.id));
+    assert.ok(initial);
+    assert.equal(routes.length, 3);
+    const { db, dir, dbPath } = await createDbWithSchema({ migrations: [initial], fileBacked: true });
     try {
+      const expiry = '2026-08-01T12:05:00.250Z';
+      await db.execute('CREATE INDEX legacy_block_reason ON agent_blocklist (reason)');
+      await db.execute('INSERT INTO agent_blocklist (agent, blocked, until, reason, updated_at) VALUES (?, 1, ?, ?, ?)',
+        ['Codex', expiry, 'legacy', '2026-08-01T12:00:00Z']);
+      const schemaPages = () => db.query("SELECT name, rootpage FROM sqlite_schema WHERE name IN ('agent_blocklist', 'legacy_block_reason') ORDER BY name");
+      const originalPages = await schemaPages();
+      await new SqliteMigrationRunner(db).applyPending([initial, ...routes]);
+      assert.deepEqual(await schemaPages(), originalPages, 'the existing table and its index are extended in place');
       const repo = new SqliteBlocklistRepository(db);
+      assert.deepEqual(await repo.findByAgent('codex'), { agent: 'Codex', blocked: true, until: expiry, reason: 'legacy' });
+      const [legacy] = await db.query('SELECT model, provider, route_family, updated_at FROM agent_blocklist WHERE agent = ?', ['Codex']);
+      assert.deepEqual({ ...legacy }, { model: '', provider: '', route_family: null, updated_at: '2026-08-01T12:00:00Z' });
+      await assert.rejects(db.execute("INSERT INTO agent_blocklist (agent, model) VALUES ('codex', 'half-route')"), /CHECK constraint failed/);
+
       await repo.save({ agent: 'claude', blocked: true, reason: 'maintenance' });
       await repo.save({ agent: 'codex', blocked: false, until: '2026-08-01 12' });
+      const route = { provider: 'openai', model: 'model-a' };
+      await repo.save({ agent: 'codex', blocked: true, route, until: expiry, reason: 'quota' });
+      await repo.save({ agent: 'Codex', blocked: true, route, until: expiry, reason: 'overload' });
+      await db.close();
+      await db.open({ path: dbPath });
+      assert.deepEqual(await repo.findByAgent('CODEX', route), { agent: 'codex', blocked: true, route, until: expiry, reason: 'overload' });
+      assert.equal((await repo.findAll()).filter(entry => entry.route).length, 1);
 
       const claude = await repo.findByAgent('claude');
       assert.ok(claude);
@@ -143,6 +174,52 @@ describe("SQLite repository contract", () => {
       assert.ok(codex);
       assert.equal(codex.blocked, false);
       assert.equal(codex.until, '2026-08-01 12');
+    } finally {
+      await db.close();
+      cleanupTempDir(dir);
+    }
+  });
+
+  it('blocklist: retains rows and ledger from the previously applied route schema (px-0097.03)', async () => {
+    const migrations = loadDefaultMigrations();
+    const initial = migrations.find(migration => migration.id === '0001-initial-schema');
+    const routeMigrations = migrations.filter(migration => migration.id === '0049-agent-block-routes' || migration.id === '0050-agent-block-route-families');
+    const identityMigration = migrations.find(migration => migration.id === '0051-agent-block-route-family-identity');
+    assert.ok(initial && identityMigration);
+    assert.equal(routeMigrations.length, 2);
+    const historicalChecksum = '20763e6b1fdb0f1db30bb1c8663f05827c1d29436ba8c663ebcc08fbca00e1a7';
+    const { db, dir } = await createDbWithSchema({ migrations: [initial] });
+    try {
+      // Reconstruct the previously applied table and ledger on a disposable DB.
+      await db.execute(`DROP TABLE agent_blocklist;
+        CREATE TABLE agent_blocklist (
+          agent TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
+          blocked INTEGER NOT NULL DEFAULT 0, until TEXT, reason TEXT,
+          updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+          PRIMARY KEY (agent, model, provider)
+        );`);
+      await db.execute('INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?, ?, ?)',
+        ['0049-agent-block-routes', historicalChecksum, '2026-08-01T12:00:00Z']);
+      const expiry = '2026-08-01T12:05:00.250Z';
+      const route = { provider: 'openai', model: 'model-a' };
+      await db.execute(`INSERT INTO agent_blocklist (agent, model, provider, blocked, until, reason)
+        VALUES ('codex', '', '', 1, ?, 'legacy family'), ('codex', ?, ?, 1, ?, 'exact quota');`,
+        [expiry, route.model, route.provider, expiry]);
+      const runner = new SqliteMigrationRunner(db);
+      await runner.applyPending([initial, ...routeMigrations]);
+      await db.execute(`INSERT INTO agent_blocklist (agent, route_family, model, provider, blocked, updated_at)
+        VALUES ('route:duplicate', 'Codex', ?, ?, 0, '2026-07-01T00:00:00Z');`, [route.model, route.provider]);
+      await runner.applyPending([initial, ...routeMigrations, identityMigration]);
+
+      const repo = new SqliteBlocklistRepository(db);
+      assert.deepEqual(await repo.findByAgent('codex', route), { agent: 'codex', blocked: true, reason: 'exact quota', until: expiry, route });
+      await repo.save({ agent: 'codex', blocked: true, route, reason: 'overload', until: expiry });
+      assert.equal((await repo.findByAgent('codex', route))?.reason, 'overload');
+      assert.equal((await repo.findByAgent('codex'))?.reason, 'legacy family');
+      assert.equal((await repo.findAll()).length, 2);
+      await repo.save({ agent: 'codex', blocked: false });
+      assert.equal((await repo.findByAgent('codex'))?.blocked, false);
+      assert.equal((await runner.getAppliedMigrations()).find(migration => migration.id === '0049-agent-block-routes')?.checksum, historicalChecksum);
     } finally {
       await db.close();
       cleanupTempDir(dir);
@@ -174,11 +251,30 @@ describe("SQLite repository contract", () => {
     try {
       const repo = new SqliteBlocklistRepository(db);
       await repo.save({ agent: 'claude', blocked: true });
+      const primary = { provider: 'openai', model: 'model-a' };
+      const siblingModel = { ...primary, model: 'model-b' };
+      const siblingProvider = { ...primary, provider: 'other' };
+      for (const route of [primary, siblingModel, siblingProvider]) {
+        await repo.save({ agent: 'codex', blocked: true, route });
+      }
+
+      const legacyFile = path.join(dir, 'agents.local.json');
+      fs.writeFileSync(legacyFile, JSON.stringify({ blocklist: { codex: true } }));
+      const importer = new SqliteImporter(db);
+      assert.deepEqual((await importer.importLegacyBlocklist(legacyFile)).imported, ['codex']);
+      assert.deepEqual((await importer.importLegacyBlocklist(legacyFile)).unchanged, ['codex']);
+      await importer.importBlocklist(legacyFile);
       await repo.save({ agent: 'Codex', blocked: true });
-      await repo.save({ agent: 'codex', blocked: true });
+
+      await repo.deleteByAgent('codex', primary);
+      assert.equal(await repo.findByAgent('codex', primary), undefined);
+      assert.equal((await repo.findByAgent('codex'))?.blocked, true);
       await repo.deleteByAgent('codex');
 
-      assert.deepEqual((await repo.findAll()).map(entry => entry.agent), ['claude']);
+      assert.equal(await repo.findByAgent('codex'), undefined);
+      assert.deepEqual((await repo.findAll()).map(entry => [entry.agent, entry.route]), [
+        ['claude', undefined], ['codex', siblingProvider], ['codex', siblingModel],
+      ]);
     } finally {
       await db.close();
       cleanupTempDir(dir);
@@ -534,7 +630,7 @@ describe("SQLite repository contract", () => {
   });
 
   it('operational-history: bounded summaries retain producer identity without carrying payloads (TASK-2719)', async () => {
-    const { db, dir, dbPath } = await createDbWithSchema();
+    const { db, dir, dbPath } = await createDbWithSchema({ fileBacked: true });
     const writerDb = new SqliteDatabaseAdapter();
     try {
       const repo = new SqliteOperationalHistoryRepository(db);
@@ -620,6 +716,30 @@ describe("SQLite repository contract", () => {
       const repo = new SqliteMigrationLedgerRepository(db);
       const entry = await repo.findById('9999-nonexistent');
       assert.equal(entry, undefined);
+    } finally {
+      await db.close();
+      cleanupTempDir(dir);
+    }
+  });
+
+  it('FLOW launch events share operational history and its scoped Mission query (px-0068.05)', async () => {
+    const { db, dir } = await createDbWithSchema();
+    try {
+      const history = new SqliteOperationalHistoryRepository(db);
+      assert.deepEqual(await history.findAll(), []);
+      assert.equal(await history.earliestCreatedAtForTypes(FLOW_LAUNCH_BOUNDARY_TYPES), null);
+      const runId = 'execute-codex-a1-same';
+      const launch = { repositoryId: repositoryId('repo'), missionId: missionId('task-9'), runId, sourceId: runId,
+        family: agentFamily('codex'), role: 'execute', attempt: 1, startedAt: '2026-11-30T12:00:00.000Z', operationId: 'original',
+        operationGeneration: 2, model: 'observed' };
+      await history.append(launchEvent(FLOW_LAUNCH_EVENT, launch, launch.startedAt));
+      await history.append(launchEvent(FLOW_LAUNCH_EVENT, { ...launch, repositoryId: repositoryId('other') }, launch.startedAt));
+      const rows = await history.findByTypesForMissions([FLOW_LAUNCH_EVENT], ['task-9'], 'repo');
+      assert.equal(rows.length, 1);
+      assert.deepEqual(recordedLaunches(rows, 'repo').get('task-9'), { launches: [launch], incomplete: false });
+      const gapAt = '2026-11-29T12:00:00.000Z';
+      await history.append(launchEvent(FLOW_LAUNCH_GAP_EVENT, { repositoryId: repositoryId('other'), missionId: launch.missionId }, gapAt));
+      assert.equal(await history.earliestCreatedAtForTypes(FLOW_LAUNCH_BOUNDARY_TYPES), gapAt);
     } finally {
       await db.close();
       cleanupTempDir(dir);

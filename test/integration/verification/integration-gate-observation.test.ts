@@ -4,15 +4,17 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { VerificationGateEvidenceReader } from '../../../src/adapters/verification/gate-evidence-reader.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { writeReusableVerificationProof } from '../../../src/adapters/verification/verification.js';
 import { completeCurrentTestsPass } from '../../../src/application/integrate/tests-action.js';
 import type { TestsActionStartFacts } from '../../../src/application/ports/verification-policy.js';
 import { processIdentity, processLivenessProbe } from '../../../src/adapters/process/process-liveness.js';
 import type { ParallixConfiguration } from '../../../src/application/ports/configuration.js';
+import type { GateAdmissionPort } from '../../../src/application/ports/gate-admission.js';
 import { VerificationGateObserver } from '../../../src/application/projections/gate-observation.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import type { Mission } from '../../../src/domain/mission.js';
@@ -102,6 +104,157 @@ test('a failing integration gate settles the board run instead of leaving it run
     assert.equal(result.ok, false);
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'failed');
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
+});
+
+test('a retained equivalent recheck launches only the uncovered gate (TASK-2883.03)', async t => {
+  const checkout = mkdtemp('px-retained-recheck-');
+  t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
+  const gates = [
+    { key: 'unit', order: 1, command: 'echo unit >> .git/gate-trace' },
+    { key: 'gate-1', order: 2, after: ['unit'], resource: 'capacity', reuse: 'clean-tree',
+      command: 'test "$GATE_SLOT" = admitted && echo gate-1 >> .git/gate-trace; test -f .git/fixed || { echo defect >&2; exit 7; }' },
+  ];
+  const repo = initCommittedRepository(checkout, {
+    'workflow.config.json': JSON.stringify({ adapters: { gates: { resources: { capacity: 1 }, preIntegration: gates },
+      verification: { command: ':', integrationCoverage: { command: ':', checks: { all: ['unit', 'gate-1'] } } } } }),
+  });
+  const admitted: string[] = [];
+  const admission: GateAdmissionPort = {
+    assertIndependent: () => {},
+    run: async () => assert.fail('the fixture declares only a named resource'),
+    runOnResource: async (_root, resource, action, signal) => {
+      admitted.push(resource.name);
+      assert.equal(resource.capacity, 1);
+      return action({ signal: signal!, environment: { GATE_SLOT: 'admitted' }, bindProcessGroup: () => {} });
+    },
+  };
+  const { configuration } = gateBoardObserver(checkout);
+  const run = (retainedFailedRunId?: string) => runPhaseGates('integration', {
+    slug: GATE_BOARD_MISSION.id, checkoutPath: checkout, admission, configuration, retainedFailedRunId,
+    log: () => {}, error: () => {}, verificationEvidence: createIntegrationVerificationEvidencePort(configuration),
+  });
+  assert.equal((await run()).ok, false);
+  const prior = readIntegrationGateRun(checkout, configuration);
+  assert.ok(prior?.gateRunId);
+  assert.deepEqual(prior.outcomes.map(outcome => outcome.result), ['passed', 'failed']);
+
+  fs.mkdirSync(path.join(checkout, 'backlog', 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(checkout, 'backlog', 'tasks', 'state.md'), 'bookkeeping only');
+  repo.git('add', 'backlog');
+  repo.git('commit', '-m', 'record bookkeeping');
+  const context = JSON.stringify({ phase: 'integration', slug: GATE_BOARD_MISSION.id, checkoutPath: checkout, gate: 'gate-1' });
+  assert.equal(writeReusableVerificationProof(gates[1].command, checkout, { configuration, context }).ok, true,
+    'an unrelated clean-tree proof is available for the failed gate');
+  fs.writeFileSync(path.join(checkout, '.git/fixed'), '');
+  assert.equal((await run(prior.gateRunId)).ok, true);
+  assert.deepEqual(fs.readFileSync(path.join(checkout, '.git/gate-trace'), 'utf8').trim().split('\n'),
+    ['unit', 'gate-1', 'gate-1']);
+  assert.deepEqual(admitted, ['capacity', 'capacity']);
+  const receipt = readIntegrationGateRun(checkout, configuration);
+  assert.ok(completeCurrentTestsPass(receipt, repo.git('rev-parse', 'HEAD').trim(), gates));
+  assert.notEqual(receipt.gateRunId, prior.gateRunId);
+  assert.notEqual(receipt.revision, prior.revision);
+  assert.deepEqual(receipt.outcomes.map(outcome => outcome.reusedFrom), [
+    { gateRunId: prior.gateRunId, revision: prior.revision, result: 'passed' }, undefined,
+  ]);
+});
+
+async function retainedRetryFixture(t: TestContext) {
+  const checkout = gateBoardCheckout(['true', 'false']);
+  t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
+  const { configuration } = gateBoardObserver(checkout);
+  const gates = [{ key: 'unit', command: 'true', order: 1 }, { key: 'gate-1', command: 'false', order: 2 }];
+  const file = path.join(checkout, '.git', 'integration-verification-proof.json');
+  const context = { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false };
+  const port = createIntegrationVerificationEvidencePort(configuration);
+  const initial = await port.start(checkout, gates, context);
+  await initial!.complete([{ ...gates[0], exitCode: 0, result: 'passed' }, { ...gates[1], exitCode: 1, result: 'failed' }], 'failed');
+  const prior = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const retry = { ...context, retainedFailedRunId: prior.run.gateRunId as string };
+  return { checkout, configuration, gates, file, context, port, prior, retry };
+}
+
+test('a retained recheck only takes attributable passes from the matching failure (TASK-2883.03)', async t => {
+  const { checkout, gates, file, port, prior, retry } = await retainedRetryFixture(t);
+  for (const [label, invalid] of [
+    ['superseded', { ...prior, run: { ...prior.run, gateRunId: 'newer' } }],
+    ['unverified inputs', { ...prior, run: { ...prior.run, inputIdentity: null } }],
+    ['changed toolchain', { ...prior, run: { ...prior.run, toolchain: 'other' } }],
+    ['changed dependencies', { ...prior, gates: [gates[0], { ...gates[1], after: ['unit'] }] }],
+    ['cancelled run', { ...prior, status: 'cancelled' }],
+    ['absent pass', { ...prior, outcomes: [prior.outcomes[1]] }],
+    ...(['blocked', 'cancelled', 'failed'] as const).map(result =>
+      [result, { ...prior, outcomes: [{ ...prior.outcomes[0], result }, prior.outcomes[1]] }]),
+  ] as const) {
+    fs.writeFileSync(file, JSON.stringify(invalid));
+    const handle = await port.start(checkout, gates, retry);
+    assert.deepEqual(handle?.retainedPasses, [], label);
+    await handle?.complete([], 'cancelled');
+  }
+});
+
+test('incomplete or changed inputs cannot settle a retained recheck as passed (TASK-2883.03)', async t => {
+  const { checkout, configuration, gates, file, context, port, prior, retry } = await retainedRetryFixture(t);
+  const incomplete = await port.start(checkout, gates, retry);
+  assert.equal(incomplete?.retainedPasses?.length, 1);
+  await assert.rejects(async () => incomplete!.complete(incomplete!.retainedPasses!, 'passed'), /complete current receipt/);
+  assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'cancelled');
+
+  fs.writeFileSync(file, JSON.stringify(prior));
+  fs.writeFileSync(path.join(checkout, 'untracked-input'), 'new verification input');
+  const handle = await port.start(checkout, gates, retry);
+  assert.deepEqual(handle?.retainedPasses, []);
+  await handle?.complete([], 'cancelled');
+
+  fs.unlinkSync(path.join(checkout, 'untracked-input'));
+  const drifted = await port.start(checkout, gates, context);
+  fs.writeFileSync(path.join(checkout, 'untracked-input'), 'changed during the failed attempt');
+  await drifted!.complete(prior.outcomes, 'failed');
+  fs.unlinkSync(path.join(checkout, 'untracked-input'));
+  const restored = readIntegrationGateRun(checkout, configuration);
+  assert.ok(restored?.gateRunId);
+  const rerun = await port.start(checkout, gates, { ...context, retainedFailedRunId: restored.gateRunId });
+  assert.deepEqual(rerun?.retainedPasses, []);
+  await rerun?.complete([], 'cancelled');
+});
+
+test('a stopped retained recheck requires fresh execution on restart (TASK-2883.03)', async t => {
+  const checkout = gateBoardCheckout(['true', 'false']);
+  const controller = new AbortController();
+  let rechecking: ReturnType<typeof runPhaseGates> | undefined;
+  t.after(async () => {
+    controller.abort();
+    try { await rechecking; }
+    finally { fs.rmSync(checkout, { recursive: true, force: true }); }
+  });
+  const { configuration } = gateBoardObserver(checkout);
+  const trace: string[] = [];
+  const run = (status: number, retainedFailedRunId?: string, stop = false) => runPhaseGates('integration', {
+    slug: GATE_BOARD_MISSION.id, checkoutPath: checkout, configuration, retainedFailedRunId,
+    signal: stop ? controller.signal : undefined, log: () => {}, error: () => {},
+    verificationEvidence: createIntegrationVerificationEvidencePort(configuration),
+    commandRunner: command => {
+      trace.push(command);
+      if (stop && command === 'false') {
+        assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'running');
+        controller.abort();
+        return { status: null, interrupted: true, stdout: '', stderr: '' };
+      }
+      return { status: command === 'true' ? 0 : status, stdout: '', stderr: 'defect' };
+    },
+  });
+  assert.equal((await run(7)).ok, false);
+  const prior = readIntegrationGateRun(checkout, configuration);
+  assert.ok(prior?.gateRunId);
+  rechecking = run(0, prior.gateRunId, true);
+  assert.equal((await rechecking).cancelled, true);
+  const stopped = readIntegrationGateRun(checkout, configuration);
+  assert.equal(stopped?.status, 'cancelled');
+  assert.deepEqual(stopped?.outcomes.map(outcome => [outcome.result, outcome.reusedFrom?.gateRunId]),
+    [['passed', prior.gateRunId], ['cancelled', undefined]]);
+  assert.equal((await run(0, prior.gateRunId)).ok, true);
+  assert.deepEqual(trace, ['true', 'false', 'false', 'true', 'false']);
+  assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'passed');
 });
 
 test('integration start and authoritative settlement share one gate run correlation (TASK-2859.10)', async () => {

@@ -152,19 +152,13 @@ if (process.argv[2] === '--fixture-public') {
     if (process.argv[2] === '--fixture-cli-lead') {
       const { createLeadSupervisorPort } = await import('../../src/composition/lead-supervisor.js');
       const { createLeadCommand } = await import('../../src/interfaces/cli/lead.js');
-      const { createActiveCommand } = await import('../../src/interfaces/cli/active.js');
       const { createCliServiceScope } = await import('../../src/composition/cli-service-scope.js');
       const target = { ...graph, presentationCapabilities: { ...graph.presentationCapabilities!, commandController: owned.service } };
-      const scope = { ...createCliServiceScope(root, configuration), openWorkflowServices: async () => target };
-      // Only the board queue is controlled; borrowing, forwarding, signals and ownership are real.
-      target.presentationCapabilities.boardProjection.build = async () => ({
-        attentionQueue: [{ missionId: slug, card: { lane: 'active', gate: 'PASS', currentWork: null }, reason: { kind: 'none' }, action: { kind: 'active:execute', display: `px active ${slug}` } }],
-      }) as never;
+      const scope = { ...createCliServiceScope(root, configuration),
+        openWorkflowServices: async () => ({ ...target, operatorState: { ...graph.operatorState, close: async () => {} } }) };
       const forwards = new Set<Promise<unknown>>();
       try {
         process.exitCode = await createLeadCommand(createLeadSupervisorPort(target, forwards, { rootDir: root, scope, configuration,
-          active: createActiveCommand((request, options) => active([...request.args], options)), registry: {},
-          runPublicCli: async () => { throw new Error('Unexpected non-active forward'); },
           launchRecovery: async () => { throw new Error('Unexpected recovery'); } }))([slug, '--poll', '60', '--budget', '0']);
       } finally { await Promise.allSettled(forwards); }
     } else {

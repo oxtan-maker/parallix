@@ -96,6 +96,12 @@ function toCardActions(card: MissionCard): WebCommandAction[] {
   }), editing];
 }
 
+function toWebReviewRecovery(recovery: MissionCard['reviewRecovery']): WebMissionCard['reviewRecovery'] {
+  if (!recovery) { return null; }
+  const { action, humanStop, evidence, guidance } = recovery;
+  return { action, humanStop, evidence, guidance };
+}
+
 function toWebMissionCard(card: MissionCard): WebMissionCard {
   const activity = projectMissionActivity(card);
   return {
@@ -123,7 +129,7 @@ function toWebMissionCard(card: MissionCard): WebMissionCard {
     reviewRound: card.reviewRound,
     reviewPhase: card.reviewPhase,
     humanReviewDue: card.humanReviewDue,
-    reviewRecovery: card.reviewRecovery ?? null,
+    reviewRecovery: toWebReviewRecovery(card.reviewRecovery),
     reviewDisposition: card.reviewDisposition,
     reviewHistory: card.reviewHistory.map(({ number, disposition }) => ({ number, disposition })),
     reviewActions: card.reviewActions ?? null,
@@ -196,6 +202,7 @@ function toAgentAvailability(metric: AgentAvailabilityMetric): WebAgentAvailabil
     available: metric.available,
     blockedFor: toWireDuration(metric.blockedForMs, `agentAvailability[${metric.family}]`),
     reason: metric.reason ?? null,
+    ...(metric.blockRoute ? { blockRoute: metric.blockRoute } : {}),
     ...(metric.runtimeBlocked ? { runtimeBlocked: true as const } : {}),
     ...(metric.runningSessions !== undefined ? { runningSessions: metric.runningSessions } : {}),
   };

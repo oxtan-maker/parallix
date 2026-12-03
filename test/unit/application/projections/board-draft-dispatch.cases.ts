@@ -98,6 +98,7 @@ function makeExecutionActivityRecorder(): { port: ExecutionActivityPort; events:
 function makeRequest(overrides: Partial<BoardCommandRequest> = {}): BoardCommandRequest {
   return {
     operationId: 'op-draft',
+    actor: 'board',
     kind: 'draft:create' as const,
     missionId: 'task-2427',
     missionStatusAtRequest: 'backlog',

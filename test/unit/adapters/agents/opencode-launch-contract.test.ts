@@ -247,7 +247,7 @@ describe("OpenCode launcher ,", () => {
 
   test('startOpencodeAgent retries without -s when spawn returns "Session not found" in stderr', async () => {
     const deletion: { value: Parameters<SessionMarkerPort['delete']> | null } = { value: null };
-    const mockSessionPort: SessionMarkerPort = { find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, shouldResume: async () => false, delete: async (...args) => { deletion.value = args; } };
+    const mockSessionPort: SessionMarkerPort = { find: async () => null, save: async () => { throw new Error('Unexpected session save'); }, findResumable: async () => null, delete: async (...args) => { deletion.value = args; } };
     let spawnCount = 0;
     const mockSpawn: NonNullable<Parameters<typeof opencode.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
       spawnCount++;
@@ -877,7 +877,7 @@ test('oversized OpenCode stdin survives transient, format and stale-session retr
   try {
     const result = await opencodeModule.startOpencodeAgent({ prompt, worktree: '/tmp', resume: true,
       sessionId: 'old-session', slug: fixtureMissionId('task-2761'), role: 'review',
-      sessionMarkerPort: { find: async () => null, save: async () => {}, shouldResume: async () => false, async delete() {} }, maxTransientRetries: 1 }).resultPromise;
+      sessionMarkerPort: { find: async () => null, save: async () => {}, findResumable: async () => null, async delete() {} }, maxTransientRetries: 1 }).resultPromise;
     assert.equal(result.status, 0);
     assert.equal(calls.length, 4);
     assert.ok(calls[0].includes('-s'));

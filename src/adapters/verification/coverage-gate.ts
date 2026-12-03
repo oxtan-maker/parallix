@@ -21,11 +21,10 @@ import { packageRoot } from '../filesystem/package-root.js';
 import { discoverSuites, selectTierFiles } from '../../../test/lib/test-tier-selection.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = packageRoot(MODULE_DIR);
 
 /** Every runnable suite below test/{unit,integration,e2e}, in UTF-16 order. */
 function discoverTestFiles() {
-  const testDir = path.join(REPO_ROOT, 'test');
+  const testDir = path.join(packageRoot(MODULE_DIR), 'test');
   if (!fs.existsSync(testDir)) {return [];}
   return discoverSuites(testDir)
     .map(file => path.join(testDir, ...file.split('/')))
@@ -36,7 +35,7 @@ function coverageTestFiles() {
   // Authoritative tier selection, not a filesystem glob: the hosted GitHub
   // population is unit ∪ integration-ci, selected through the planner (never a
   // glob) so integration-local can never leak into coverage.
-  const tiers = selectTierFiles(REPO_ROOT);
+  const tiers = selectTierFiles(packageRoot(MODULE_DIR));
   return [...tiers.unit, ...tiers.integrationCi];
 }
 

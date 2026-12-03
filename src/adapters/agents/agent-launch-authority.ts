@@ -1,12 +1,13 @@
+import { createHash } from 'node:crypto';
 import type { AgentProcessResult } from "./agent-process-types.js";
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import { CONFIG_PATH, readAgentConfig } from "./agent-config.js";
 import { resolveAgentBlockAuthority } from "./agent-block-authority.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
-import { type AgentFamily } from "../../domain/agents.js";
+import type { AgentBlockRoute, AgentFamily } from "../../domain/agents.js";
 import type { MissionId } from "../../domain/mission.js";
-import type { SessionRole } from "../../domain/session.js";
+import { sessionRouteKey, type SessionRole } from "../../domain/session.js";
 import type { StartAgentLoopDeps, PreparedLaunch } from './agent-launch-context.js';
 
 
@@ -40,6 +41,13 @@ export async function defaultSessionMarkerPort(worktree: string, configuration: 
   }
 }
 
+
+/** Use the existing operational-event writer for launch attribution. */
+export async function defaultLaunchHistory(configuration: ParallixConfiguration) {
+  const { initOperatorState } = await import('../sqlite/adapter-factory.js');
+  const { SqliteOperationalHistoryRepository } = await import('../sqlite/operational-history-repository.js');
+  return new SqliteOperationalHistoryRepository((await initOperatorState({ configuration })).db);
+}
 
 /**
  * Runtime callers describe the participant identity while SessionMarker uses
@@ -77,16 +85,24 @@ export function sessionAgentFamily(agent: string): AgentFamily {
   return agent as AgentFamily;
 }
 
+export function fingerprintSessionRoute(runner: string, model: string | null, provider: string | null) {
+  // Keep the tuple order consistent with 0050-session-marker-route-key.sql.
+  return sessionRouteKey(createHash('sha256').update(JSON.stringify([runner, model, provider])).digest('hex'));
+}
 
-export async function defaultIsAgentBlockedNow(agent: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION) {
+
+export async function defaultIsAgentBlockedNow(agent: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION, route?: AgentBlockRoute) {
   try {
     const { initOperatorState } = await import('../sqlite/adapter-factory.js');
     const { SqliteBlocklistRepository } = await import('../sqlite/blocklist-repository.js');
     const { AgentBlockService } = await import('../../application/services/agent-block-service.js');
     const config = readAgentConfig(CONFIG_PATH, { configuration });
     const state = await initOperatorState({ configuration });
-    const runtimeBlock = await new AgentBlockService(new SqliteBlocklistRepository(state.db)).query(agent);
-    return resolveAgentBlockAuthority(agent, runtimeBlock, config).blocked;
+    const blocks = new AgentBlockService(new SqliteBlocklistRepository(state.db));
+    const nowMs = Date.now();
+    const runtimeBlock = await blocks.query(agent, nowMs);
+    const routeBlock = route && await blocks.query(agent, nowMs, route);
+    return resolveAgentBlockAuthority(agent, runtimeBlock, config, nowMs, routeBlock, route).blocked;
   } catch (_err) {
     // If the config is malformed, surface that through the launcher path
     // (assertAgentSupported / launch) instead of silently rerouting. Treat as
@@ -97,7 +113,7 @@ export async function defaultIsAgentBlockedNow(agent: string, configuration: Par
 
 
 /** Runtime block writes require a composed configuration; never infer operator storage. */
-export async function updateAgentBlockChecked(agent: string, until: string, options: {reason?: string; configuration?: ParallixConfiguration} = {}) {
+export async function updateAgentBlockChecked(agent: string, until: string, options: {reason?: string; configuration?: ParallixConfiguration; route?: AgentBlockRoute} = {}) {
   if (!options.configuration) {
     throw new Error('updateAgentBlockChecked requires explicit configuration to select operator storage');
   }
@@ -105,20 +121,19 @@ export async function updateAgentBlockChecked(agent: string, until: string, opti
   const { SqliteBlocklistRepository } = await import('../sqlite/blocklist-repository.js');
   const { AgentBlockService } = await import('../../application/services/agent-block-service.js');
   const state = await initOperatorState({ configuration: options.configuration });
-  return new AgentBlockService(new SqliteBlocklistRepository(state.db)).block(agent, until, options.reason ?? null);
+  return new AgentBlockService(new SqliteBlocklistRepository(state.db)).block(agent, until, options.reason ?? null, options.route);
 }
 
 
 /**
  * Record the session marker so a subsequent same-(slug, role) launch knows
- * which family last ran here. Only persisted when the run exited cleanly
+ * which route last ran here. Only persisted when the run exited cleanly
  * (status 0 and no spawn error); a failed launch must not overwrite the
  * canonical session marker with a stale transcript.
  */
 export async function recordSessionMarker(deps: StartAgentLoopDeps, prepared: PreparedLaunch, chosen: string, result: AgentProcessResult | null | undefined): Promise<void> {
   const { worktree, slug, role } = deps;
   if (!(worktree && slug && role && result && result.status === 0 && !result.error)) { return; }
-  const launchSessionId = result && result.sessionId ? result.sessionId : null;
   if (!prepared.launchSessionMarkerPort || !prepared.sessionRole) {
     throw new Error('SessionMarkerPort and canonical role are required');
   }
@@ -128,7 +143,8 @@ export async function recordSessionMarker(deps: StartAgentLoopDeps, prepared: Pr
       role: prepared.sessionRole,
       agent: sessionAgentFamily(chosen),
       lastLaunched: new Date().toISOString(),
-      sessionId: launchSessionId,
+      sessionId: result.sessionId || null,
+      ...(prepared.sessionRouteKey ? { routeKey: prepared.sessionRouteKey } : {}),
     });
   } catch (err) {
     // Diagnostic: log full error details and database state

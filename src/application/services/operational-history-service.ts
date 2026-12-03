@@ -117,7 +117,7 @@ export class OperationalHistoryService {
     return left.verdictCorrelation === right.verdictCorrelation && left.operationId === right.operationId;
   }
 
-  private async missionPin(input: Pick<ReviewEntryPinInput, 'missionId' | 'repositoryId'>): Promise<ReviewEntryPin | null> {
+  async readReviewEntryPin(input: Pick<ReviewEntryPinInput, 'missionId' | 'repositoryId'>): Promise<ReviewEntryPin | null> {
     const rows = await this.loadAllByTypeForMission(REVIEW_ENTRY_PIN_EVENT, input.missionId);
     return rows.map(entry => JSON.parse(entry.eventData) as ReviewEntryPin)
       .find(entry => entry.repositoryId === input.repositoryId) ?? null;
@@ -125,7 +125,7 @@ export class OperationalHistoryService {
 
   /** Resolve the one artifact pin, electing one writer under concurrent entry. */
   async resolveReviewEntryPin(input: ReviewEntryPinInput): Promise<ReviewEntryPin | null> {
-    const existing = await this.missionPin(input);
+    const existing = await this.readReviewEntryPin(input);
     if (existing) { return existing; }
     const pin = reviewEntryPin(input);
     // The idempotent append elects one writer; a loser re-reads and adopts the winner's pin.
@@ -134,7 +134,7 @@ export class OperationalHistoryService {
       eventData: JSON.stringify(pin),
       createdAt: pin.recordedAt,
     }, pin.idempotencyKey)) { return pin; }
-    return await this.missionPin(input);
+    return await this.readReviewEntryPin(input);
   }
 
   /** Record a concurrent human-request cancellation once for its round and change identity. */

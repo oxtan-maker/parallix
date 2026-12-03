@@ -1,4 +1,5 @@
 import { failureReasonFromCause, recognizedFailureReason } from '../../domain/failure-reason.js';
+import { splitProviderModel } from '../../domain/agents.js';
 import type { PiSdk, PiSessionFactory, PiSessionOptions, PiModelRegistry, PiModelRegistryConstructor, PiStats, PiSession, PiStreamEvent, PiMessage } from './pi-sdk-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
@@ -133,9 +134,9 @@ async function createSdkSessionOptions(
   }
 
   if (!modelRegistry) { throw new Error(`Pi SDK cannot resolve the requested model: ${model}`); }
-  const slashIndex = model.indexOf('/');
-  if (slashIndex > 0) {
-    sdkOptions.model = modelRegistry.find(model.substring(0, slashIndex), model.substring(slashIndex + 1));
+  const qualifiedModel = splitProviderModel(model);
+  if (qualifiedModel) {
+    sdkOptions.model = modelRegistry.find(qualifiedModel.provider, qualifiedModel.model);
   } else {
     sdkOptions.model = modelRegistry.getAll().find((candidate) => candidate.id === model);
   }

@@ -10,7 +10,7 @@ import { missionVersion } from '../../../../src/application/domain-ports.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import type { PolicyActionName } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
-import { approvedReview, fixtureMission, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
 import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
@@ -19,7 +19,7 @@ import { missionApprovalCoverage } from '../../../../src/application/approval-co
 import { readRetainedTestsFailure } from '../../../../src/application/integrate/tests-action.js';
 import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
-import { ConfiguredReviewerEligibility, currentReviewRound } from '../../../../src/domain/review.js';
+import { bindPreparedReviewRevision, changeRevision, ConfiguredReviewerEligibility, currentReviewRound } from '../../../../src/domain/review.js';
 
 const SLUG = 'task-policy-action';
 
@@ -34,7 +34,10 @@ function reviewing(): Mission { return fixtureMission(SLUG, { status: 'review', 
  * the current round is approved only when the loop persisted the approval. The lifecycle lane move
  * asks the durable Review, so a static fixture would refuse a decision the round already made.
  */
-function liveStore(state: ReviewState, base = reviewing()) {
+function liveStore(state: ReviewState, base = fixtureMission(SLUG, {
+  status: 'review', assignee: agentFamily('codex'),
+  review: bindPreparedReviewRevision(pendingReview(SLUG), changeRevision('head-1')),
+})) {
   return { load: async () => ({ kind: 'found' as const, mission: liveMission(state, base), version: missionVersion(1) }) } as never;
 }
 
@@ -106,6 +109,11 @@ test('an unusable policy starts no fallback work (PX-0077)', async () => {
     await run();
     assert.equal(calls.tests, 0, `${selection} runs no tests`);
     assert.equal(fake.launches.length, 0, `${selection} launches no reviewer`);
+    if (selection === null) {
+      assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), []);
+      assert.deepEqual(fake.errors, [`POMDP could not select verification for ${SLUG}.`]);
+      assert.deepEqual(fake.exits, [1]);
+    }
   }
   const refused = scripted(['tests'], () => ({ kind: 'not-selected' }));
   const { fake, run } = loop(refused.actions);
@@ -368,8 +376,10 @@ test('an approval recorded for another round is stale and never reaches the huma
   const stale = ReviewState.from(SLUG, { ...state, round: state.round - 1, phase: 'approved', disposition: 'APPROVED' } as ReviewState);
   const base = scripted(['agent'], () => passed);
   let launched = () => false;
+  const mission = reviewing();
   const fake = fakeReviewLoopPorts({
-    slug: SLUG, missionStore: storeFor(reviewing()), state, policyActions: base.actions,
+    slug: SLUG, missionStore: storeFor(mission), state, policyActions: base.actions,
+    preReview: { head: () => currentReviewRound(mission.review!).subject.revision },
     stateport: { read: async () => launched() ? stale : state },
     artifacts: { consumeReviewer: async () => ({ consumed: true, ok: true as const, reviewState: 'REQUEST_CHANGES' }),
       consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: 'PUSHBACK_ALL' }) },
@@ -607,7 +617,7 @@ test('resumed approved repair uses the retained failed case before any gate run 
   });
   await run(40, true, true);
   assert.equal(base.calls.tests, 0, 'repair-tests starts no gate run');
-  assert.deepEqual(readRevisions, ['head-1']);
+  assert.deepEqual(readRevisions, ['head-1', 'head-1'], 'recheck eligibility and repair dispatch both read the approved revision');
   assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
   assert.match(fake.launches[0]?.prompt?.jointRepair ?? '', /expected gate-42, got gate-41/);
   assert.deepEqual(base.calls.select.at(-1), { missionId: SLUG, revision: 'head-2' });

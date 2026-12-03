@@ -1,6 +1,7 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { RunSummary } from '../application/run-history.js';
 import type { ReviewLivenessReader } from '../application/projections/review-liveness.js';
+import { workflowOperationActor } from '../application/ports/workflow-operation.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import { WorkflowProcessAdapter } from '../adapters/process/workflow-process.js';
 import { cliInvocation } from '../adapters/process/cli-invocation.js';
@@ -25,7 +26,7 @@ function ownsCurrentReviewOperation(
 ): boolean {
   return operation !== null && operation.id === operationId && operation.generation === operationGeneration
     && operation.phase === 'executing' && operation.owner?.pid === process.pid && operation.command === 'review:submit'
-    && operation.operatorInvocation === true && operation.invocation?.command === 'review';
+    && workflowOperationActor(operation) === 'operator' && operation.invocation?.command === 'review';
 }
 
 function isOwnedCoordinator(run: RunSummary, operation: Awaited<ReturnType<SqliteWorkflowOperationStore['current']>>): boolean {
@@ -42,17 +43,28 @@ export function createReviewLivenessReader(
   const mission = services.mission;
   const operations = db && mission ? new SqliteWorkflowOperationStore(db, mission.repositoryId) : null;
   const processes = new WorkflowProcessAdapter(cliInvocation(process.argv[1]), root, configuration);
-  return async slug => {
+  const processTable = async () => {
+    const table = await reviewLivenessSystem.startProcessTableRead();
+    const invokingPids = reviewLivenessSystem.currentInvocationProcessIds();
+    return table?.filter(entry => !invokingPids.has(entry.pid)) ?? null;
+  };
+  const snapshots = new WeakMap<object, ReturnType<typeof processTable>>();
+  function readTable(refresh?: object) {
+    if (!refresh) { return processTable(); }
+    const table = snapshots.get(refresh) ?? processTable();
+    snapshots.set(refresh, table);
+    return table;
+  }
+  return async (slug, refresh) => {
     try {
       const current = operations ? await operations.readOnly(() => operations.current(slug)) : null;
       const owned = ownsCurrentReviewOperation(current, configuration.runtime.workflowOperation, configuration.runtime.workflowGeneration);
       const operation = owned ? null : current;
       const owners = [operation?.owner, operation?.launcher].filter(owner => owner !== null && owner !== undefined);
       const workflowLive = operations ? anyLive(await Promise.all(owners.map(owner => processes.alive(owner)))) : null;
-      const table = await reviewLivenessSystem.startProcessTableRead();
-      const invokingPids = reviewLivenessSystem.currentInvocationProcessIds();
+      const table = await readTable(refresh);
       const sessions = reviewLivenessSystem.detectRunningMissionSessions({ rootDir: root, missionId: missionId(slug),
-        listProcesses: () => table?.filter(entry => !invokingPids.has(entry.pid)) ?? null });
+        listProcesses: () => table });
       const history = reviewLivenessSystem.createMissionTerminalCapability(root, configuration).history(slug);
       const runs = history.ok ? history.runs : [];
       const execution = history.ok && !history.unattributed.length

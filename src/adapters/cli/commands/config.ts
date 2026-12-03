@@ -2,7 +2,6 @@
 
 import * as fmt from '../../../application/presentation/cli-format.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
-import type { PolicyLoadResult } from '../../../application/ports/verification-policy.js';
 import { loadEffectiveConfig, loadWorkflowConfig, validateWorkflowConfig, hasGitRepository, resolveIntegrationMode } from '../../config/product-config.js';
 import { createPolicyArtifactLoader } from '../../config/verification-policy.js';
 
@@ -21,10 +20,6 @@ interface ConfigOptions {
 // truth to drift from (architecture migration Scope Amendment).
 function wantsConfigWrite(args: string[]): boolean {
   return args.includes('--write');
-}
-
-function describePolicy(policy: PolicyLoadResult): string {
-  return policy.kind === 'artifact' ? `usable (${policy.hash})` : `unusable (${policy.reason})`;
 }
 
 async function config(_args: string[] = [], opts: ConfigOptions = {}) {
@@ -84,7 +79,7 @@ async function config(_args: string[] = [], opts: ConfigOptions = {}) {
 
   const effective = loadEffectiveConfig(rootDir);
   const policy = createPolicyArtifactLoader(rootDir, effective.verificationPolicy)();
-  logFn(`Verification policy artifact: ${describePolicy(policy)}`);
+  logFn(`Verification policy artifact: ${effective.verificationPolicy.artifact ? '' : 'shipped time policy, '}usable (${policy.hash})`);
   logFn(JSON.stringify(effective, null, 2));
 }
 
