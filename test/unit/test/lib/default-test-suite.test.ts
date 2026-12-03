@@ -12,7 +12,13 @@ import { UNIT_TEST_HEADROOM_MS } from '../../../lib/unit-test-budget-reporter.mj
 import { withCoverageReporters } from '../../../lib/test-run-plan.js';
 import { discoverSuites, EARLY_CI_CPU_CUTOFF_MS, selectTierFiles, type LaneRegistry } from '../../../lib/test-tier-selection.js';
 import { unitProcessPartition } from '../../../lib/unit-process-partition.js';
-import { validateShardManifest } from '../../../lib/covered-shard-result.js';
+import os from 'node:os';
+import { ChildProcess } from 'node:child_process';
+import { setImmediate } from 'node:timers/promises';
+import { RUNNER_HEALTH_EXIT_STATUS } from '../../../../src/adapters/process/test-memory-cgroup.js';
+import { tryCoveredEarlyCi } from '../../../lib/covered-early-ci-runner.js';
+import { KUB2_OPT_IN } from '../../../lib/covered-early-ci.js';
+import { SHARD_MANIFEST, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, validateShardManifest } from '../../../lib/covered-shard-result.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..', '..', '..', '..');
@@ -101,6 +107,116 @@ test('covered early CI waits for both launched shards after remote failure and n
   assert.equal(runLocal.mock.callCount(), 1);
   assert.equal(close.mock.callCount(), 1);
 });
+
+for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy'] as const) {
+  test(`covered early CI coordinates shard start and cleanup when ${mode} (px-0091.01)`, async t => {
+    const root = mkdtemp('covered-admission-');
+    const previousOptIn = process.env[KUB2_OPT_IN];
+    t.after(() => {
+      if (previousOptIn === undefined) { delete process.env[KUB2_OPT_IN]; }
+      else { process.env[KUB2_OPT_IN] = previousOptIn; }
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    process.env[KUB2_OPT_IN] = '1';
+    t.mock.method(os, 'tmpdir', () => root);
+
+    const localSuite = 'test/integration/config/fixture.test.ts';
+    const remoteSuite = 'test/integration/verification/fixture.test.ts';
+    const plan = {
+      executionRoot: root, testNode: process.execPath, testFiles: [path.join(root, localSuite), path.join(root, remoteSuite)],
+      coveredEarlyCi: true, nodeArgs: [], runsIntegrationSuite: true, runsIntegrationCiSuite: true,
+      runsIntegrationLocalSuite: false, unitTestCpuBudgetMs: 200_000, unitTestHeadroomMs: null,
+    };
+    const destination = path.join(root, 'coverage.lcov');
+    const identity = { revision: 'commit', dependencies: 'dependencies', testNode: 'test runtime' };
+    const lcov = 'SF:src/example.ts\nDA:1,1\nLF:1\nLH:1\nend_of_record\n';
+    const child = new ChildProcess();
+    const local = Promise.withResolvers<string>();
+    let remoteClosed = false;
+    let localDir = '';
+    let localStarted = false;
+    let remoteStarted = false;
+    const stop = t.mock.method(child, 'kill', () => {
+      localStarted = fs.existsSync(path.join(localDir, 'start'));
+      Object.defineProperty(child, 'signalCode', { value: 'SIGTERM' });
+      child.emit('close', null, 'SIGTERM');
+      return true;
+    });
+    const finishLocal = (code: number) => {
+      Object.defineProperty(child, 'exitCode', { value: code });
+      child.emit('close', code, null);
+    };
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) { finishLocal(1); }
+    });
+    const run = tryCoveredEarlyCi(plan, false, destination, mode !== 'legacy', {
+      gitText: (_root, command) => command === 'ls-files' ? 'src/example.ts' : '',
+      shardIdentity: () => identity,
+      async admitKub2({ invocation, receive }) {
+        const manifest = (host: string, suite: string) => ({
+          invocation, identity, host, suites: [suite], coveredSuites: [suite], lcov, startedAt: 1, settledAt: 2,
+        });
+        return {
+          async close() { remoteClosed = true; },
+          async run(suites, beforeTests) {
+            assert.deepEqual(suites, [path.join(root, remoteSuite)]);
+            const dir = await local.promise;
+            await setImmediate();
+            if (mode === 'legacy') {
+              assert.equal(beforeTests, undefined);
+              assert.equal(child.exitCode, 0, 'workstation can finish before kub2 without a handshake');
+            } else {
+              assert.equal(fs.existsSync(path.join(dir, 'start')), false, 'workstation waits for kub2 admission');
+              assert.ok(beforeTests);
+              if (mode === 'kub2 rejected') {
+                throw Object.assign(new Error('kub2 scratch probe failed'), { status: RUNNER_HEALTH_EXIT_STATUS });
+              }
+              const bothAdmitted = beforeTests();
+              if (mode === 'workstation rejected') { finishLocal(RUNNER_HEALTH_EXIT_STATUS); }
+              await bothAdmitted;
+              remoteStarted = true;
+              await setImmediate();
+              localStarted = fs.existsSync(path.join(dir, 'start'));
+            }
+            fs.writeFileSync(path.join(dir, SHARD_MANIFEST), JSON.stringify(manifest('workstation', localSuite)));
+            if (mode !== 'legacy') { finishLocal(0); }
+            receive(manifest('kub2', remoteSuite));
+          },
+        };
+      },
+      spawnLocal(_command, args, options) {
+        localDir = options.env?.[SHARD_RESULT_DIR] ?? '';
+        local.resolve(localDir);
+        assert.deepEqual(args.slice(-1), [path.join(root, localSuite)]);
+        assert.equal(options.env?.[SHARD_WAIT_FOR_START], mode === 'legacy' ? '' : '1');
+        if (mode === 'legacy') { queueMicrotask(() => finishLocal(0)); }
+        else if (mode !== 'workstation rejected') { fs.writeFileSync(path.join(localDir, 'admitted'), ''); }
+        return child;
+      },
+    });
+
+    if (mode === 'kub2 rejected' || mode === 'workstation rejected') {
+      await assert.rejects(run, (error: unknown) => {
+        assert.ok(error instanceof AggregateError);
+        assert.ok(error.errors.some(failure => failure.status === RUNNER_HEALTH_EXIT_STATUS));
+        return true;
+      });
+      assert.equal(localStarted, false);
+      assert.equal(remoteStarted, false);
+      assert.equal(stop.mock.callCount(), mode === 'kub2 rejected' ? 1 : 0);
+      if (mode === 'kub2 rejected') { assert.deepEqual(stop.mock.calls[0].arguments, ['SIGTERM']); }
+      assert.equal(fs.existsSync(destination), false);
+    } else {
+      assert.equal(await run, true);
+      assert.equal(localStarted, mode === 'admitted');
+      assert.equal(remoteStarted, mode === 'admitted');
+      assert.equal(stop.mock.callCount(), 0);
+      assert.match(fs.readFileSync(destination, 'utf8'), /SF:src\/example\.ts/);
+    }
+    assert.equal(remoteClosed, true);
+    assert.equal(fs.existsSync(localDir), false, 'the shard scratch is removed after settlement');
+  });
+}
 
 test('covered shard validation requires fresh identity, exact suite completion and checkout-relative coverage', () => {
   const identity = { revision: 'revision', dependencies: 'dependency-inputs', testNode: 'v26.10.0' };

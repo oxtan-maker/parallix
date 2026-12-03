@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 
@@ -122,6 +123,20 @@ export class RunnerHealthError extends Error {
 
 type FilesystemCapacity = (directory: string) => { availableBytes: number; freeInodes: number };
 
+function filesystemCapacity(directory: string, allowMissing = false): ReturnType<FilesystemCapacity> {
+  let current = allowMissing ? path.resolve(directory) : directory;
+  for (;;) {
+    try {
+      const stats = fs.statfsSync(current);
+      return { availableBytes: stats.bavail * stats.bsize, freeInodes: stats.ffree };
+    } catch (error) {
+      const parent = path.dirname(current);
+      if (!allowMissing || (error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === current) { throw error; }
+      current = parent;
+    }
+  }
+}
+
 function assertFilesystemCapacity(directory: string, observedAt: string, capacity: FilesystemCapacity): void {
   try {
     const available = capacity(directory);
@@ -136,18 +151,23 @@ function assertFilesystemCapacity(directory: string, observedAt: string, capacit
 
 /** Fresh admission check; never cached or inherited as proof for a later run. */
 export function assertRunnerHealth(limitMiB: number | null, options: {
-  runtimeDir?: string; tempDir?: string; now?: () => string;
+  runtimeDir?: string; tempDir?: string; scratchDirs?: readonly string[]; now?: () => string;
   spawn?: SpawnSyncLike;
   capacity?: FilesystemCapacity;
 } = {}): void {
   const observedAt = (options.now ?? (() => new Date().toISOString()))();
   const runtimeDir = options.runtimeDir ?? `/run/user/${process.getuid?.() ?? 'unknown'}`;
-  const capacity = options.capacity ?? ((directory: string) => {
-    const stats = fs.statfsSync(directory);
-    return { availableBytes: stats.bavail * stats.bsize, freeInodes: stats.ffree };
-  });
-  for (const directory of [...(limitMiB === null ? [] : [runtimeDir]), options.tempDir ?? os.tmpdir()]) {
-    assertFilesystemCapacity(directory, observedAt, capacity);
+  const capacity = options.capacity ?? filesystemCapacity;
+  if (limitMiB !== null) {
+    assertFilesystemCapacity(runtimeDir, observedAt, capacity);
+  }
+  if (options.scratchDirs === undefined) {
+    assertFilesystemCapacity(options.tempDir ?? os.tmpdir(), observedAt, capacity);
+  } else {
+    const scratchCapacity = options.capacity ?? ((directory: string) => filesystemCapacity(directory, true));
+    for (const directory of new Set(options.scratchDirs)) {
+      assertFilesystemCapacity(directory, observedAt, scratchCapacity);
+    }
   }
   if (limitMiB !== null) {
     try { assertCgroupEnforcement(limitMiB, options.spawn); }

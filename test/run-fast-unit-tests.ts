@@ -42,7 +42,9 @@ async function runGroup(name: 'safe' | 'isolated', files: string[]) {
   // The native test coverage reporter emits this group's LCOV directly.
   // NODE_V8_COVERAGE would additionally dump a raw payload for every worker,
   // which is unused by coverage:merge and materially increases CPU cost.
-  delete env.NODE_V8_COVERAGE;
+  // An own undefined value prevents Node from inheriting the parent's setting
+  // and leaves the key unset in the child for native coverage cleanup.
+  env.NODE_V8_COVERAGE = undefined;
   const summary = await new Promise<string>((resolve, reject) => {
     const child = spawn(plan.testNode, argv, { cwd: root, env, stdio: ['inherit', 'pipe', 'pipe'] });
     let stdout = '';

@@ -70,29 +70,38 @@ Other platforms must opt out explicitly.
 
 Before expensive local verification or a test run starts, a fresh preflight
 creates a memory-limited scope and reads back its memory limit and zero swap
-cap. It also requires at least 64 MiB of available capacity and one free inode
-on the runtime filesystem (`XDG_RUNTIME_DIR`, or `/run/user/<uid>`) and the test
-temporary filesystem (`TMPDIR`, or the system temporary directory). This is an
-admission minimum, not a guarantee that a workload will fit. When the boundary
-is off, including the existing GitHub-hosted exception, preflight still checks
-temporary capacity but does not require a user manager or its runtime directory.
+cap. Admission requires at least 64 MiB of available capacity and one free
+inode on each required filesystem. These are minimums for starting a workload.
+With memory containment enabled, admission includes the runtime filesystem
+(`XDG_RUNTIME_DIR` or `/run/user/<uid>`). With containment off, it checks
+temporary capacity without requiring the user manager or its runtime directory.
+
+When the selected checkout configures Parallix's integration tests, the shell
+preflight checks runtime and memory health, then the test runner checks the
+actual scratch paths before launch. Ordinary tests use the checkout's fixture
+storage. Covered tests also check the disk-backed coverage scratch, including
+any fallback from a memory-backed `TMPDIR`. For split covered runs, each host
+checks its own fixture and raw coverage destinations, and both must pass
+before tests start. Outside Parallix's integration checkout, admission uses
+`TMPDIR` or the system temporary directory.
 
 A failed check exits with status `75` and a `[runner-health] infrastructure`
 diagnostic naming the operation, resource, observation time and remediation.
-Verification stops before builds or tests start. The workflow returns this
-infrastructure blocker to the operator without spending implementer repair
+An early preflight failure stops verification before builds. A scratch failure
+stops the selected test workload before workers start. The workflow returns
+this infrastructure blocker to the operator without spending implementer repair
 attempts. Restore capacity or the user manager as directed, then rerun the
 original verification command: recovery requires a fresh healthy preflight and
 successful verification. Parallix does not remove runtime data automatically.
 
 ## Temporary storage after an interrupted run
 
-The native coverage runner starts with a disk-backed `TMPDIR`, or `/var/tmp`
-when the configured temporary directory is memory-backed. If neither is
-writable on disk, startup fails with guidance to set `TMPDIR`. Once Node has
-allocated its raw coverage directory, the test bootstrap restores the ordinary
-fixture `TMPDIR`. Covered and uncovered fixtures therefore use the same
-filesystem; only raw coverage and explicitly isolated transcript storage need
+The native coverage runner uses a disk-backed `TMPDIR` when available. It can
+fall back to `/var/tmp` or test-owned temporary storage on disk. If it finds no
+writable disk-backed base, startup fails with guidance to set `TMPDIR`. Once
+Node has allocated its raw coverage directory, the test bootstrap restores the
+fixture `TMPDIR`. By default, covered and uncovered fixtures use the same
+filesystem. Raw coverage and explicitly isolated transcript storage need
 disk space.
 
 Scratch ownership is recorded before use, both in the runner manifest and

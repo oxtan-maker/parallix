@@ -1,13 +1,11 @@
 // Historical regression provenance: TASK-2357.
 import { reviewStatisticsObservation } from '../../fixtures/review-statistics.js';
-import { describe, it, afterEach } from 'node:test';
+import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
-import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteBoardLaneEventRepository } from '../../../src/adapters/sqlite/board-lane-event-repository.js';
 import { SqliteUsageRepository } from '../../../src/adapters/sqlite/usage-repository.js';
 import { ConcreteMetricsReadAdapter } from '../../../src/application/projections/metrics-read-adapter.js';
@@ -17,6 +15,8 @@ import type { MissionCohortMetadata } from '../../../src/application/projections
 import { agentFamily } from '../../../src/domain/agents.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { createPrimaryAndWorktree, fixedClock, insertUsageRow, laneEvent } from '../../fixtures/statistics-database.js';
+import { copyMigratedSchema, prepareMigratedSchema } from '../../fixtures/migrated-database.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 
 // ---------------------------------------------------------------------------
 // TASK-2357 Production Certification
@@ -97,30 +97,25 @@ const EXPECTED_REVIEW_FIX_OBS_AI_SDL_C = 3; // task-100(0), 101(2), 104(1)
 const EXPECTED_REVIEW_FIX_OBS_USER_VALUE = 0; // both unknown
 
 describe("production certification: full path from persisted facts to BoardMetrics", () => {
-  let dir: string;
-  let databasePath: string;
-  let db: SqliteDatabaseAdapter;
-  let laneEventRepo: SqliteBoardLaneEventRepository;
-  let usageRepo: SqliteUsageRepository;
-  let checkouts: ReturnType<typeof createPrimaryAndWorktree>;
+  before(prepareMigratedSchema);
 
-  afterEach(() => {
-    db.close();
-    checkouts.cleanup();
-  });
-
-  it('exercises the full production path with hand-computed assertions', async () => {
+  it('exercises the full production path with hand-computed assertions', async t => {
     // 1. Real Git primary + worktree
-    checkouts = createPrimaryAndWorktree('cert-repo');
+    const checkouts = createPrimaryAndWorktree('cert-repo');
+    t.after(() => checkouts.cleanup());
 
     // 2. Migrated SQLite database
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-cert-'));
-    databasePath = path.join(dir, 'parallix.db');
-    db = new SqliteDatabaseAdapter();
+    const dir = mkdtemp('parallix-cert-');
+    const databasePath = path.join(dir, 'parallix.db');
+    const db = new SqliteDatabaseAdapter();
+    t.after(async () => {
+      try { await db.close(); }
+      finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+    copyMigratedSchema(databasePath);
     await db.open({ path: databasePath });
-    await new SqliteMigrationRunner(db).applyPending(loadDefaultMigrations());
-    laneEventRepo = new SqliteBoardLaneEventRepository(db);
-    usageRepo = new SqliteUsageRepository(db);
+    const laneEventRepo = new SqliteBoardLaneEventRepository(db);
+    const usageRepo = new SqliteUsageRepository(db);
 
     // 3. Persist lane events (real SQLite writes)
     const task100 = missionId('task-100');
@@ -264,6 +259,5 @@ describe("production certification: full path from persisted facts to BoardMetri
     assert.equal(mondayTotal, 7, `Monday total 7 (task-104 absent before Thu intake)`);
 
     // Cleanup
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

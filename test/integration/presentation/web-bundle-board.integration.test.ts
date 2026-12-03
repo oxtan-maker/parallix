@@ -57,6 +57,11 @@ test('web bundle board: populated SQLite snapshot reads share one revision and t
   } finally {
     await stopHost(host);
   }
+  const rawCoverage = process.env.NODE_V8_COVERAGE;
+  if (rawCoverage) {
+    assert.ok(!fs.readdirSync(rawCoverage).some(name => name.startsWith(`coverage-${host.child.pid}-`)),
+      'the packaged host must leave the parent coverage directory free of its raw payload');
+  }
   await assert.rejects(() => get(`${host.origin}/`), 'the host and session must be unreachable once the px process has exited');
 });
 

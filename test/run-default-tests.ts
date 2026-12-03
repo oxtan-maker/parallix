@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildTestRunPlan, withCoverageReporters } from './lib/test-run-plan.js';
 import { defaultManifestDir, ensureManifestDir, recoverRecordedTempRoots, registerRunnerOwner } from '../src/adapters/verification/temp-root-registry.js';
-import { diskBackedTempBase } from '../src/adapters/process/bulk-storage.js';
+import { BulkStorageUnavailableError } from '../src/adapters/process/bulk-storage.js';
+import { isParallixIntegrationCheckout } from '../src/adapters/cli/commands/integrate-gate-plan.js';
 import { probeProcessLiveness, processStartIdentity } from '../src/adapters/process/process-liveness.js';
 import { cleanupRunnerTempRoots, legacyCoverageBases, reportUnresolvedTempRoots, signalExitCode } from './lib/test-runner-temp-roots.js';
 import { onGitHubActions } from './lib/unit-test-budget-reporter.mjs';
@@ -13,13 +14,13 @@ import { PROFILE_ENV } from './lib/file-timing-reporter.js';
 import { cpuSupervisor, readCpuReport } from './lib/cpu-supervisor.js';
 import { childCpuUsageModule } from './lib/child-cpu-usage.js';
 import { readCpuBudgetPolicy, suiteCpuBudget } from './lib/test-cpu-policy.mjs';
-import { checkoutTestTmpdir, linkSharedTsxCache } from './lib/test-tmpdir.js';
+import { checkoutTestTmpdir, linkSharedTsxCache, planTestScratch, selectCoverageTempBase } from './lib/test-tmpdir.js';
 import { assertValidTestLayout } from './lib/test-layout-validation.js';
 import { MEMORY_BOUNDARY_ENV, MEMORY_LIMIT_ENV, classifyWorkload, formatBreachReport, MEMORY_SCOPE_ENV, resolveMemoryBoundaryPolicy } from '../src/adapters/process/test-memory-policy.js';
-import { assertRunnerHealth, RUNNER_HEALTH_EXIT_STATUS, defaultUserRuntimeDir, forgetScope, scopeCgroupDir, scopeResult, watchScope, wrapInScope } from '../src/adapters/process/test-memory-cgroup.js';
+import { assertRunnerHealth, RunnerHealthError, RUNNER_HEALTH_EXIT_STATUS, defaultUserRuntimeDir, forgetScope, scopeCgroupDir, scopeResult, watchScope, wrapInScope } from '../src/adapters/process/test-memory-cgroup.js';
 import { tryCoveredEarlyCi } from './lib/covered-early-ci-runner.js';
 import { KUB2_OPT_IN } from './lib/covered-early-ci.js';
-import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_RESULT_DIR } from './lib/covered-shard-result.js';
+import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, waitForShardFile } from './lib/covered-shard-result.js';
 
 // A verifier may be launched from an operator checkout while it is validating
 // a mission worktree. Capture that selected root once and use it for every
@@ -61,6 +62,15 @@ const requestedArgs = shardDir ? ['--integration-ci', ...incomingArgs.slice(1)] 
 const plan = buildTestRunPlan({ executionRoot, requestedArgs, coverage: coverageEnabled, coveredCiShardWorkers: shardWorkers });
 const { testNode, nodeArgs, runsIntegrationSuite, runsIntegrationCiSuite, unitTestHeadroomMs } = plan;
 
+const coverageDestination = shardDir ? path.join(shardDir, SHARD_NATIVE_LCOV) : runsIntegrationCiSuite
+  ? path.join(executionRoot, 'coverage', '.lcov-integration-ci.info')
+  : path.join(executionRoot, 'coverage', '.lcov-unit.info');
+const shardRawDir = shardDir ? path.join(shardDir, 'raw') : undefined;
+const shardFixtureBase = shardDir ? process.env.PARALLIX_TEST_FIXTURE_TMPDIR : undefined;
+const fastUnit = process.env.PARALLIX_FAST_UNIT === '1';
+const parallixCheckout = isParallixIntegrationCheckout(executionRoot);
+let coverageTempBase: string | undefined;
+
 const memoryPolicy = resolveMemoryBoundaryPolicy({
   boundaryMode: process.env[MEMORY_BOUNDARY_ENV],
   limitMiB: process.env[MEMORY_LIMIT_ENV],
@@ -72,26 +82,41 @@ try {
     const runtimeDir = defaultUserRuntimeDir();
     if (runtimeDir) { process.env.XDG_RUNTIME_DIR = runtimeDir; }
   }
+  const scratch = parallixCheckout ? planTestScratch(executionRoot, {
+    fixtureBase: shardFixtureBase,
+    coverageDestination: coverageEnabled ? coverageDestination : undefined,
+    rawCoverageDir: shardRawDir ?? process.env.NODE_V8_COVERAGE,
+    fastUnit,
+  }) : undefined;
+  coverageTempBase = scratch?.coverageTempBase;
   assertRunnerHealth(memoryPolicy.mode === 'cgroup' ? memoryPolicy.limitMiB : null, {
     runtimeDir: process.env.XDG_RUNTIME_DIR,
+    scratchDirs: scratch?.scratchDirs,
   });
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  const failure = error instanceof BulkStorageUnavailableError
+    ? new RunnerHealthError('select-coverage-scratch', error.candidates.join(', '), new Date().toISOString(),
+      error.message, 'Set TMPDIR to a writable disk-backed directory and rerun verification')
+    : error;
+  console.error(failure instanceof Error ? failure.message : String(failure));
   process.exit(RUNNER_HEALTH_EXIT_STATUS);
 }
 
-const coverageDestination = shardDir ? path.join(shardDir, SHARD_NATIVE_LCOV) : runsIntegrationCiSuite
-  ? path.join(executionRoot, 'coverage', '.lcov-integration-ci.info')
-  : path.join(executionRoot, 'coverage', '.lcov-unit.info');
+if (shardDir && process.env[SHARD_WAIT_FOR_START] === '1') {
+  fs.writeFileSync(path.join(shardDir, 'admitted'), '', { flag: 'wx' });
+  await waitForShardFile(path.join(shardDir, 'start'));
+}
+
 try {
-  if (memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination)) {
+  if (memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination, parallixCheckout)) {
     process.exit(0);
   }
 } catch (error) {
   console.error(error);
-  process.exit(1);
+  const shardHealthFailure = error instanceof AggregateError
+    && error.errors.some(failure => failure?.status === RUNNER_HEALTH_EXIT_STATUS);
+  process.exit(parallixCheckout && shardHealthFailure ? RUNNER_HEALTH_EXIT_STATUS : 1);
 }
-const shardRawDir = shardDir ? path.join(shardDir, 'raw') : undefined;
 if (shardRawDir) { fs.mkdirSync(shardRawDir); }
 const nodeArgsWithCoverage = coverageEnabled
   ? withCoverageReporters(nodeArgs, coverageDestination)
@@ -108,7 +133,6 @@ const fileTimingProfile = resolveFileTimingProfile({
   ...(shardDir ? { env: { [PROFILE_ENV]: path.join(shardDir, SHARD_PROFILE) } } : {}),
 });
 const suiteNodeArgs = fileTimingProfile?.nodeArgs ?? nodeArgsWithCoverage;
-const fastUnit = process.env.PARALLIX_FAST_UNIT === '1';
 if (fastUnit && (runsIntegrationSuite || process.argv.slice(2).some(arg => arg !== '--unit-test-headroom'))) {
   throw new Error('PARALLIX_FAST_UNIT is only supported for the complete unit tier');
 }
@@ -119,7 +143,6 @@ const executedNodeArgs = fastUnit
   ? ['--import', 'tsx', path.join(testRoot, 'run-fast-unit-tests.ts')]
   : suiteNodeArgs;
 const checkoutCacheBases = new Set<string>();
-const shardFixtureBase = shardDir ? process.env.PARALLIX_TEST_FIXTURE_TMPDIR : undefined;
 function runnerCheckoutTmpdir(base?: string): string {
   const root = checkoutTestTmpdir(executionRoot, base);
   checkoutCacheBases.add(path.dirname(root));
@@ -136,8 +159,7 @@ let coverageBase: string | null = null;
 if (coverageEnabled) {
   try {
     coverageBase = checkoutTestTmpdir(executionRoot,
-      diskBackedTempBase(process.env.XDG_RUNTIME_DIR, [path.join(executionRoot, 'tmp'),
-        ...(process.env.PARALLIX_TEST_TRANSCRIPT_TMPDIR ? [process.env.PARALLIX_TEST_TRANSCRIPT_TMPDIR] : [])]));
+      coverageTempBase ?? selectCoverageTempBase(executionRoot));
     checkoutCacheBases.add(path.dirname(coverageBase));
   }
   catch (error) {
@@ -240,7 +262,7 @@ const child = spawn(launch.command, launch.args, {
   env: {
     ...process.env,
     [KUB2_OPT_IN]: '',
-    ...(shardRawDir ? { NODE_V8_COVERAGE: shardRawDir, [SHARD_RESULT_DIR]: '' } : {}),
+    ...(shardRawDir ? { NODE_V8_COVERAGE: shardRawDir, [SHARD_RESULT_DIR]: '', [SHARD_WAIT_FOR_START]: '' } : {}),
     ...(launch.unit !== null ? { [MEMORY_SCOPE_ENV]: launch.unit } : {}),
     // Coverage is a reporting profile for the pre-integration population.
     // Its instrumentation timing is not a hermetic per-test performance

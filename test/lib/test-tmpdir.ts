@@ -13,18 +13,51 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { selectDiskBackedDirectory, DISK_TEMP_FALLBACK } from '../../src/adapters/process/bulk-storage.js';
-import { checkoutCacheIdentity, ensureCheckoutCache, retireCheckoutCache } from '../../src/adapters/verification/checkout-cache.js';
+import { diskBackedTempBase, selectDiskBackedDirectory, DISK_TEMP_FALLBACK } from '../../src/adapters/process/bulk-storage.js';
+import { checkoutCacheIdentity, checkoutCacheRoot, ensureCheckoutCache, retireCheckoutCache } from '../../src/adapters/verification/checkout-cache.js';
+import { defaultManifestDir } from '../../src/adapters/verification/temp-root-registry.js';
 import { processStartIdentity } from '../../src/adapters/process/process-liveness.js';
 
 export function checkoutTestTmpdir(
   executionRoot: string,
   base: string = os.tmpdir(),
+  options: { create?: boolean } = {},
 ): string {
+  if (options.create === false) { return checkoutCacheRoot(executionRoot, base); }
   return ensureCheckoutCache(executionRoot, base, {
     pid: process.pid,
     startId: processStartIdentity(process.pid),
   });
+}
+
+export function selectCoverageTempBase(executionRoot: string): string {
+  const transcriptBase = process.env.PARALLIX_TEST_TRANSCRIPT_TMPDIR;
+  return diskBackedTempBase(process.env.XDG_RUNTIME_DIR, [
+    path.join(executionRoot, 'tmp'),
+    ...(transcriptBase ? [transcriptBase] : []),
+  ]);
+}
+
+export function planTestScratch(executionRoot: string, options: {
+  fixtureBase?: string;
+  coverageDestination?: string;
+  rawCoverageDir?: string;
+  fastUnit: boolean;
+}): { scratchDirs: string[]; coverageTempBase?: string } {
+  const stableTmpdir = checkoutTestTmpdir(executionRoot, undefined, { create: false });
+  const fixtureTmpdir = checkoutTestTmpdir(executionRoot, options.fixtureBase, { create: false });
+  const scratchDirs = [fixtureTmpdir, stableTmpdir];
+  let coverageTempBase: string | undefined;
+  if (options.coverageDestination) {
+    coverageTempBase = selectCoverageTempBase(executionRoot);
+    const coverageTmpdir = checkoutTestTmpdir(executionRoot, coverageTempBase, { create: false });
+    scratchDirs.push(coverageTmpdir, path.join(coverageTmpdir, 'manifests'), options.coverageDestination);
+    if (options.fastUnit) { scratchDirs.push(path.join(executionRoot, 'tmp')); }
+  } else {
+    scratchDirs.push(defaultManifestDir());
+  }
+  if (options.rawCoverageDir) { scratchDirs.push(path.resolve(executionRoot, options.rawCoverageDir)); }
+  return { scratchDirs, coverageTempBase };
 }
 
 /**

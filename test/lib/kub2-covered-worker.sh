@@ -102,7 +102,7 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 # checkout and bulk V8 coverage stay on disk.
 fixtures=$(mktemp -d /tmp/px-fixtures.XXXXXX)
 printf 'STAGED\n'
-IFS= read -r invocation
+IFS=' ' read -r invocation admission
 [[ "$invocation" =~ ^[a-f0-9-]{36}$ ]]
 mkdir -p "$root/result" "$root/tmp" "$root/home"
 printf '%s' "$invocation" > "$root/result/invocation"
@@ -113,12 +113,28 @@ export PARALLIX_TEST_FIXTURE_TMPDIR="$fixtures"
 export PARALLIX_TEST_NODE="$root/toolchain/bin/node"
 export PARALLIX_TEST_COVERAGE=1 PARALLIX_PREBUILT_PACK=1 PARALLIX_EXECUTION_ROOT="$PWD"
 export PARALLIX_COVERED_CI_SHARD="$root/result" FORCE_COLOR=0
+if [[ "$admission" == admit ]]; then export PARALLIX_COVERED_CI_WAIT_FOR_START=1; fi
 
 # Only the SSH shell and the detached supervisor own the slot. Workers log
 # to disk so a broken SSH pipe cannot interrupt the runner's cleanup.
 setsid --wait bash test/lib/kub2-covered-worker.sh supervise "$root" "$$" "${suites[@]}" \
   </dev/null > "$root/worker.log" 2>&1 &
 supervisor=$!
+if [[ "$admission" == admit ]]; then
+  while [[ ! -f "$root/result/admitted" && ! -f "$root/status" ]]; do
+    kill -0 "$supervisor" 2>/dev/null || exit 1
+    sleep .05
+  done
+  if [[ ! -f "$root/result/admitted" ]]; then
+    cat "$root/worker.log" >&2
+    read -r status < "$root/status"
+    exit "$status"
+  fi
+  printf 'ADMITTED\n'
+  IFS= read -r start
+  [[ "$start" == START ]]
+  touch "$root/result/start"
+fi
 exec 3<&0
 (IFS= read -r _ <&3 || touch "$root/cancel" 2>/dev/null || true) 9>&- &
 watcher=$!
@@ -129,7 +145,7 @@ while [[ ! -f "$root/status" ]]; do
   sleep .2
 done
 read -r status < "$root/status"
-[[ "$status" == 0 ]]
+if [[ "$status" != 0 ]]; then exit "$status"; fi
 printf 'RESULT\n'
 cat "$root/result/manifest.json"
 printf '\n'

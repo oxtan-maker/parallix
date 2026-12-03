@@ -3,15 +3,24 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { hostname } from 'node:os';
+import { setTimeout as pause } from 'node:timers/promises';
 import { mergeLcov } from '../../src/adapters/verification/coverage-gate.js';
 import type { FileTimingRecord, FileTimingSummary } from './file-timing-reporter.js';
 import { COVERAGE_EXCLUDES, COVERAGE_INCLUDES } from './test-run-plan.js';
 
 export const SHARD_RESULT_DIR = 'PARALLIX_COVERED_CI_SHARD';
+export const SHARD_WAIT_FOR_START = 'PARALLIX_COVERED_CI_WAIT_FOR_START';
 export const SHARD_ARG = '--covered-ci-shard';
 export const SHARD_MANIFEST = 'manifest.json';
 export const SHARD_PROFILE = 'suites.jsonl';
 export const SHARD_NATIVE_LCOV = 'native.lcov';
+
+export async function waitForShardFile(file: string, signal?: AbortSignal): Promise<void> {
+  const timeout = AbortSignal.timeout(45_000);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  while (!fs.existsSync(file)) { await pause(50, undefined, { signal: deadline }); }
+  deadline.throwIfAborted();
+}
 
 const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 const relative = (root: string, file: string) => path.relative(root, path.resolve(root, file));

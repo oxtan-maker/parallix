@@ -4,7 +4,7 @@ import type { TestRunPlan } from './test-run-plan.js';
 export const KUB2_OPT_IN = 'PARALLIX_KUB2_EARLY_CI';
 
 export interface CoveredEarlyCiRemote {
-  run(suites: string[]): Promise<void>;
+  run(suites: string[], beforeTests?: () => Promise<void>): Promise<void>;
   close(): Promise<void>;
 }
 

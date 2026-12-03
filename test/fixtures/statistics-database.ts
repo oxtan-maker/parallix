@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp } from '../helpers/temp-dir.js';
-import { spawnSync } from 'node:child_process';
+import { seedGit } from './git-repository.js';
 
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { copyMigratedSchema, prepareMigratedSchema } from './migrated-database.js';
@@ -172,13 +172,6 @@ export interface GitCheckouts {
   readonly cleanup: () => void;
 }
 
-function git(cwd: string, args: readonly string[]): void {
-  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
-  if (result.status !== 0) {
-    throw new Error(`git ${args.join(' ')} failed in ${cwd}: ${result.stderr || result.stdout}`);
-  }
-}
-
 /**
  * Create a real Git repository with one real linked worktree.
  *
@@ -193,14 +186,21 @@ export function createPrimaryAndWorktree(name: string): GitCheckouts {
   const resolvedRoot = fs.realpathSync(root);
   const primary = path.join(resolvedRoot, name);
   fs.mkdirSync(primary, { recursive: true });
-  git(primary, ['init', '--initial-branch=main']);
-  git(primary, ['config', 'user.email', 'fixture@example.invalid']);
-  git(primary, ['config', 'user.name', 'Fixture']);
   fs.writeFileSync(path.join(primary, 'README.md'), '# fixture\n');
-  git(primary, ['add', 'README.md']);
-  git(primary, ['commit', '-m', 'initial']);
   const worktree = path.join(resolvedRoot, `${name}-task-2357`);
-  git(primary, ['worktree', 'add', '-b', 'mission/task-2357', worktree]);
+  try {
+    seedGit(primary, [
+      ['init', '--initial-branch=main'],
+      ['config', 'user.email', 'fixture@example.invalid'],
+      ['config', 'user.name', 'Fixture'],
+      ['add', 'README.md'],
+      ['commit', '-m', 'initial'],
+      ['worktree', 'add', '-b', 'mission/task-2357', worktree],
+    ]);
+  } catch (error) {
+    fs.rmSync(resolvedRoot, { recursive: true, force: true });
+    throw error;
+  }
   return {
     primary,
     worktree,

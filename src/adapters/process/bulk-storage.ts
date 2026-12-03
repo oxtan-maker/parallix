@@ -51,7 +51,7 @@ export function isMemoryBacked(dir: string, runtimeDir?: string): boolean | null
 }
 
 export class BulkStorageUnavailableError extends Error {
-  constructor(purpose: string, candidates: readonly string[], remedy: string) {
+  constructor(purpose: string, readonly candidates: readonly string[], remedy: string) {
     super(`${purpose} need disk-backed storage, but every candidate is memory-backed, unreadable or not writable: ${candidates.join(', ')}. ${remedy}`);
     this.name = 'BulkStorageUnavailableError';
   }

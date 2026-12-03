@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import os from 'node:os';
-import { checkoutTestTmpdir, linkSharedTsxCache, createTestTranscriptRoot, restoreFixtureTmpdir } from '../../../lib/test-tmpdir.js';
+import { checkoutTestTmpdir, linkSharedTsxCache, createTestTranscriptRoot, planTestScratch, restoreFixtureTmpdir } from '../../../lib/test-tmpdir.js';
 import { DISK_TEMP_FALLBACK, bulkStorageProbe, diskBackedTempBase } from '../../../../src/adapters/process/bulk-storage.js';
 import { CHECKOUT_CACHE_OWNER_FILE, ensureCheckoutCache, readCheckoutCacheOwner, retireCheckoutCache } from '../../../../src/adapters/verification/checkout-cache.js';
 import { mkdtemp, mkdtempAt } from '../../../helpers/temp-dir.js';
@@ -47,6 +47,13 @@ test('covered runs keep raw coverage scratch off memory-backed temporary storage
   t.mock.method(bulkStorageProbe, 'statfs', (dir: string) => ({ type: dir === DISK_TEMP_FALLBACK ? fallbackType : tmpdirType }));
   t.mock.method(bulkStorageProbe, 'writable', () => true);
   assert.equal(diskBackedTempBase(undefined), DISK_TEMP_FALLBACK, 'a tmpfs TMPDIR falls back to the disk-backed system temp dir');
+  const fixtureBase = path.join(base, 'fixture-override');
+  const fixture = checkoutTestTmpdir('/work/repo-a', fixtureBase, { create: false });
+  const coverage = checkoutTestTmpdir('/work/repo-a', diskBackedTempBase(undefined), { create: false });
+  assert.equal(path.dirname(coverage), DISK_TEMP_FALLBACK);
+  assert.equal(path.dirname(fixture), fixtureBase);
+  assert.equal(fs.existsSync(fixtureBase), false, 'admission can plan a root before any inode is allocated');
+  assert.equal(checkoutTestTmpdir('/work/repo-a', fixtureBase), fixture);
   tmpdirType = 0xef53;
   assert.equal(diskBackedTempBase(undefined), path.resolve(os.tmpdir()), 'a disk-backed TMPDIR is used as is');
   assert.equal(diskBackedTempBase(os.tmpdir()), DISK_TEMP_FALLBACK, 'a TMPDIR that is the runtime directory counts as memory-backed');
@@ -59,6 +66,51 @@ test('covered runs keep raw coverage scratch off memory-backed temporary storage
     'an explicit disk-backed checkout fallback is used when system temporary storage is unavailable');
   t.mock.method(bulkStorageProbe, 'statfs', () => ({ type: TMPFS }));
   assert.throws(() => diskBackedTempBase(undefined), /Raw coverage payloads need disk-backed storage.*Set TMPDIR to a directory on a disk-backed filesystem/);
+});
+
+test('runner scratch plans include each workload destination before allocation (px-0091.01)', t => {
+  const root = mkdtemp('runner-scratch-plan-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const tmp = path.join(root, 'tmpfs');
+  const checkout = path.join(root, 'checkout');
+  const disk = path.join(checkout, 'tmp');
+  fs.mkdirSync(tmp);
+  fs.mkdirSync(disk, { recursive: true });
+  t.mock.method(os, 'tmpdir', () => tmp);
+  t.mock.method(bulkStorageProbe, 'statfs', (dir: string) => ({ type: dir === disk ? 0xef53 : 0x01021994 }));
+  t.mock.method(bulkStorageProbe, 'writable', (dir: string) => dir === disk);
+
+  const stableRoot = checkoutTestTmpdir(checkout, tmp, { create: false });
+  const coverageRoot = checkoutTestTmpdir(checkout, disk, { create: false });
+  const ordinary = planTestScratch(checkout, { fastUnit: false });
+  assert.deepEqual(new Set(ordinary.scratchDirs), new Set([
+    stableRoot, path.join(tmp, 'parallix-temp-root-manifests'),
+  ]));
+  assert.equal(ordinary.coverageTempBase, undefined);
+
+  const lcov = path.join(checkout, 'coverage', '.lcov-integration-ci.info');
+  const covered = planTestScratch(checkout, { coverageDestination: lcov, fastUnit: false });
+  assert.deepEqual(new Set(covered.scratchDirs), new Set([
+    stableRoot, coverageRoot, path.join(coverageRoot, 'manifests'), lcov,
+  ]));
+  assert.equal(covered.coverageTempBase, disk);
+
+  const shardLcov = path.join(root, 'result', 'native.lcov');
+  const fixtureBase = path.join(root, 'fixtures');
+  const fixtureRoot = checkoutTestTmpdir(checkout, fixtureBase, { create: false });
+  const shard = planTestScratch(checkout, {
+    coverageDestination: shardLcov, fixtureBase, rawCoverageDir: '../result/raw', fastUnit: false,
+  });
+  assert.deepEqual(shard.scratchDirs, [
+    fixtureRoot, stableRoot, coverageRoot, path.join(coverageRoot, 'manifests'), shardLcov, path.join(root, 'result', 'raw'),
+  ]);
+  assert.equal(shard.coverageTempBase, disk);
+  assert.deepEqual(new Set(planTestScratch(checkout, { coverageDestination: lcov, fastUnit: true }).scratchDirs),
+    new Set([...covered.scratchDirs, disk]));
+  assert.deepEqual(fs.readdirSync(tmp), []);
+  assert.deepEqual(fs.readdirSync(disk), []);
+  assert.equal(fs.existsSync(fixtureBase), false);
+  assert.equal(fs.existsSync(path.dirname(shardLcov)), false);
 });
 
 test('a planted link at the checkout directory on a shared base is refused (TASK-2816)', () => {

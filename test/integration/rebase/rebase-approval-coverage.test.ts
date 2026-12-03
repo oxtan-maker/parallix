@@ -30,7 +30,7 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { missionId, missionLabels, type Mission } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, reviewStatus, startReview } from '../../../src/domain/review.js';
-import { seedGit } from '../../fixtures/git-repository.js';
+import { reuseFixtureGitReads, seedGit } from '../../fixtures/git-repository.js';
 import { copyRepairGitMetadata, copyRepairSchema } from '../../lib/integration-repair-fixture.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
 
@@ -134,6 +134,7 @@ test('a completed conflict rebase carries the judged approval when upstream abso
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(`${root}.db`, { force: true });
   });
+  reuseFixtureGitReads(t, root);
   const { database, store } = await approvedMission(root, approved);
   try {
     const loaded = await store.load(missionId(slug));

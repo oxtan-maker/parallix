@@ -7,6 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isParallixIntegrationCheckout } from '../../../../src/adapters/cli/commands/integrate-gate-plan.js';
+import { mkdtemp } from '../../../helpers/temp-dir.js';
 import {
   DEFAULT_LIMIT_MIB, MIN_LIMIT_MIB, MemoryBoundaryConfigError, classifyWorkload, formatBreachReport, resolveMemoryBoundaryPolicy,
   type PolicyInput,
@@ -218,6 +220,72 @@ test('verification admission precedes build and test scratch setup with infrastr
   }
   assert.ok(runner.indexOf('assertRunnerHealth(') < runner.indexOf('cpuSupervisor(executionRoot)'));
   assert.match(runner, /process\.exit\(RUNNER_HEALTH_EXIT_STATUS\)/);
+});
+
+for (const failure of ['none', 'bytes', 'inodes', 'probe'] as const) {
+  test(`runner admits the selected fixture and coverage roots with ${failure} failure (px-0091.01)`, () => {
+    const checked: string[] = [];
+    const check = () => assertRunnerHealth(null, {
+      tempDir: '/unused-initial-temp',
+      scratchDirs: ['/fixture', '/fixture', '/coverage'],
+      capacity: directory => {
+        checked.push(directory);
+        if (directory === '/coverage' && failure === 'probe') { throw new Error('EIO'); }
+        return {
+          availableBytes: directory === '/coverage' && failure === 'bytes' ? RUNNER_HEALTH_MIN_BYTES - 1 : RUNNER_HEALTH_MIN_BYTES,
+          freeInodes: directory === '/coverage' && failure === 'inodes' ? 0 : 1,
+        };
+      },
+    });
+    if (failure === 'none') { check(); }
+    else { assert.throws(check, { name: 'RunnerHealthError', resource: '/coverage' }); }
+    assert.deepEqual(checked, ['/fixture', '/coverage']);
+  });
+}
+
+test('early integration admission can defer scratch while still checking runtime and memory (px-0091.01)', () => {
+  const checked: string[] = [];
+  let scopes = 0;
+  assertRunnerHealth(512, {
+    runtimeDir: '/runtime', tempDir: '/initial-temp', scratchDirs: [],
+    capacity: directory => {
+      checked.push(directory);
+      return { availableBytes: RUNNER_HEALTH_MIN_BYTES, freeInodes: 1 };
+    },
+    spawn: () => { scopes++; return { status: 0, stdout: `${512 * 1048576}\n0`, stderr: '' }; },
+  });
+  assert.deepEqual(checked, ['/runtime']);
+  assert.equal(scopes, 1);
+});
+
+test('integration scratch scope comes from the selected checkout pipeline (px-0091.01)', t => {
+  const otherCheckout = mkdtemp('runner-health-config-');
+  t.after(() => fs.rmSync(otherCheckout, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(otherCheckout, 'config'));
+  fs.writeFileSync(path.join(otherCheckout, 'config', 'integration-pipelines.json'),
+    JSON.stringify({ gates: { 'integration-local': { command: 'npm run test:integration:local:prebuilt' } } }));
+  assert.equal(isParallixIntegrationCheckout(path.resolve(import.meta.dirname, '../../../../')), true);
+  assert.equal(isParallixIntegrationCheckout(otherCheckout), false);
+});
+
+test('planned scratch admission probes the existing parent and reports a failed statfs (px-0091.01)', t => {
+  const base = mkdtemp('runner-health-scratch-');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'pending-scratch');
+  const checked: unknown[] = [];
+  let probeFails = false;
+  t.mock.method(fs, 'statfsSync', (directory: fs.PathLike) => {
+    checked.push(directory);
+    if (probeFails) { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }
+    if (directory === root) { throw Object.assign(new Error('missing directory'), { code: 'ENOENT' }); }
+    return { bavail: RUNNER_HEALTH_MIN_BYTES / 4096, bsize: 4096, ffree: 1 };
+  });
+  assertRunnerHealth(null, { scratchDirs: [root] });
+  assert.deepEqual(checked, [root, base]);
+  checked.length = 0;
+  probeFails = true;
+  assert.throws(() => assertRunnerHealth(null, { scratchDirs: [root] }), { name: 'RunnerHealthError', resource: root });
+  assert.deepEqual(checked, [root]);
 });
 
 for (const tempAvailable of [true, false]) {

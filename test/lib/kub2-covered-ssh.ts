@@ -104,11 +104,20 @@ export async function admitKub2(options: {
 
   return {
     close,
-    async run(suites) {
+    async run(suites, beforeTests) {
       signal.throwIfAborted();
-      child.stdin.write(`${invocation}\n${suites.map(suite => path.relative(root, suite)).join(' ')}\n`);
-      const marker = await until(lines.next(), 750_000, 'kub2 shard did not return a result', signal);
-      if (marker.value !== 'RESULT') { throw new Error('kub2 shard exited without a result'); }
+      child.stdin.write(`${invocation}${beforeTests ? ' admit' : ''}\n${suites.map(suite => path.relative(root, suite)).join(' ')}\n`);
+      let marker = await until(lines.next(), beforeTests ? 45_000 : 750_000, 'kub2 shard did not respond', signal);
+      if (beforeTests && marker.value === 'ADMITTED') {
+        await beforeTests();
+        signal.throwIfAborted();
+        child.stdin.write('START\n');
+        marker = await until(lines.next(), 750_000, 'kub2 shard did not return a result', signal);
+      }
+      if (marker.value !== 'RESULT') {
+        const status = await until(closed, 25_000, 'kub2 shard did not settle', signal);
+        throw Object.assign(new Error(`kub2 shard exited without a result (status ${status})`), { status });
+      }
       const result = await until(lines.next(), 15_000, 'kub2 result was interrupted', signal);
       if (result.done || await until(closed, 25_000, 'kub2 did not release its slot', signal) !== 0) {
         throw new Error('kub2 result was interrupted');

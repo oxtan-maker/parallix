@@ -164,7 +164,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     // Do not make these intentionally restarted CLI children emit redundant raw
     // V8 payloads into the parent test runner's scratch directory. They can
     // share an isolated compile cache because none contributes source coverage.
-    delete env.NODE_V8_COVERAGE;
+    if (!cli.loader) { env.NODE_V8_COVERAGE = ''; }
     delete env.NODE_DISABLE_COMPILE_CACHE;
     env.NODE_COMPILE_CACHE = path.join(root, 'node-compile-cache');
     const realCurl = process.env.PARALLIX_TEST_REAL_CURL;

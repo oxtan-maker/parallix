@@ -49,28 +49,68 @@ export function seedGit(cwd: string, commands: readonly (readonly string[])[], e
   return result.stdout.trim();
 }
 
-/** Reuse real Git's static path answers within a case. Refs, indexes and proof files are read live. */
-export function reuseFixtureGitPaths(t: TestContext, ...checkouts: string[]): void {
+const objectId = /^[a-f0-9]{40,64}$/;
+const commitObject = /^[a-f0-9]{40,64}\^\{commit\}$/;
+
+function isStableFixtureRead(args: string[]): boolean {
+  const [command, ...operands] = args;
+  if (command === 'rev-parse') {
+    const query = operands.join(' ');
+    return query === '--git-dir' || query === '--absolute-git-dir'
+      || query === '--git-common-dir' || query === '--show-toplevel'
+      || query === '--path-format=absolute --git-dir --git-common-dir'
+      || query === '--git-path integration-verification-proof.json'
+      || (operands.length === 2 && operands[0] === '--git-path' && operands[1].startsWith('logs/refs/heads/'))
+      || (operands.length === 3 && operands[0] === '--verify' && operands[1] === '--quiet' && commitObject.test(operands[2]));
+  }
+  if (command === 'ls-tree') {
+    return operands.length === 4 && operands.slice(0, 3).join(' ') === '-r -z --full-tree' && objectId.test(operands[3]);
+  }
+  if (command === 'rev-list') {
+    return operands[0] === '--no-walk' && operands.length > 1 && operands.slice(1).every(operand => commitObject.test(operand));
+  }
+  if (command === 'diff') {
+    const separator = operands.indexOf('--');
+    if (separator < 2) { return false; }
+    const flags = operands.slice(0, separator - 2).join(' ');
+    return ['--name-only --no-renames -z', '--binary --unified=0', '--quiet'].includes(flags)
+      && operands.slice(separator - 2, separator).every(operand => objectId.test(operand));
+  }
+  if (command === 'show') {
+    return (operands.length === 3 && operands[0] === '-s' && operands[1].startsWith('--format=') && objectId.test(operands[2]))
+      || (operands.length === 1 && objectId.test(operands[0].split(':', 1)[0]) && operands[0].includes(':'));
+  }
+  if (command === 'merge-base') {
+    return operands.length === 3 && operands[0] === '--is-ancestor' && operands.slice(1).every(operand => objectId.test(operand));
+  }
+  if (command === 'patch-id') { return operands.length === 1 && operands[0] === '--stable'; }
+  return false;
+}
+
+/**
+ * Reuse real Git answers for fixed metadata paths and pinned objects in a small,
+ * case-owned repository. Coverage makes repeated forks of the test worker
+ * expensive. Refs, worktree state, proof contents, and mutations stay live.
+ */
+export function reuseFixtureGitReads(t: TestContext, ...checkouts: string[]): void {
   const spawn = childProcess.spawnSync;
-  const paths = new Map<string, { anchor: string; result: ReturnType<typeof spawn> }>();
+  const reads = new Map<string, { anchor: string; result: ReturnType<typeof spawn> }>();
   const mock = t.mock.method(childProcess, 'spawnSync', (...call: Parameters<typeof spawn>) => {
     const [command, args, options] = call;
-    if (command !== 'git' || !Array.isArray(args) || options?.encoding !== 'utf8'
-      || args[0] !== '-C' || !checkouts.includes(args[1]) || args[2] !== 'rev-parse') { return spawn(...call); }
-    const query = args.slice(3).join('\0');
-    if (query !== '--absolute-git-dir' && query !== '--git-dir'
-      && query !== '--path-format=absolute\0--git-dir\0--git-common-dir'
-      && query !== '--git-path\0integration-verification-proof.json') { return spawn(...call); }
+    if (command !== 'git' || !Array.isArray(args) || options?.encoding !== 'utf8') { return spawn(...call); }
+    const checkout = args[0] === '-C' ? args[1] : options.cwd;
+    const query = args[0] === '-C' ? args.slice(2) : args;
+    if (typeof checkout !== 'string' || !checkouts.includes(checkout) || !isStableFixtureRead(query)) { return spawn(...call); }
     const env = options.env ?? process.env;
     if (env.GIT_DIR || env.GIT_COMMON_DIR || env.GIT_WORK_TREE) { return spawn(...call); }
-    const gitEntry = fs.lstatSync(path.join(args[1], '.git'), { throwIfNoEntry: false });
+    const gitEntry = fs.lstatSync(path.join(checkout, '.git'), { throwIfNoEntry: false });
     if (!gitEntry || !(gitEntry.isDirectory() || gitEntry.isFile())) { return spawn(...call); }
     const anchor = `${gitEntry.dev}:${gitEntry.ino}:${gitEntry.isFile() ? gitEntry.mtimeMs : ''}`;
-    const key = `${args[1]}\0${query}`;
-    const cached = paths.get(key);
+    const key = JSON.stringify([checkout, query, options.maxBuffer, options.input]);
+    const cached = reads.get(key);
     if (cached?.anchor === anchor) { return { ...cached.result }; }
     const result = spawn(...call);
-    if (result.status === 0) { paths.set(key, { anchor, result: { ...result } }); }
+    if (result.status === 0) { reads.set(key, { anchor, result: { ...result } }); }
     return result;
   });
   syncBuiltinESMExports();

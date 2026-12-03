@@ -64,7 +64,7 @@ import { recordApprovalSuperseded } from '../../../src/domain/approval-coverage.
 import { missionApprovalCoverage, recordBranchMove } from '../../../src/application/approval-coverage.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
 import { recordTestsRepair } from '../../helpers/completed-repair-review.js';
-import { reuseFixtureGitPaths } from '../../fixtures/git-repository.js';
+import { reuseFixtureGitReads } from '../../fixtures/git-repository.js';
 
 async function integrate(slug: string, worktree: string, args: string[] = []): Promise<number> {
   return await run(['integrate', slug, ...args], {
@@ -99,6 +99,7 @@ test('a stale approval opens a fresh concurrent review round (TASK-2620, PX-0081
   const fixture = await openRepairFixture({ slug: 'px-2620', recordBaseline: true, gateCommand: 'test -f feature.txt',
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
   const output: string[] = [];
   const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
@@ -158,7 +159,7 @@ test('a red concurrent gate leads to one repair and re-review before human appro
   const fixture = await openRepairFixture({ slug: 'px-2621', state: 'approved-review', recordBaseline: true,
     configuredVerification: false, verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
-  reuseFixtureGitPaths(t, fixture.worktree);
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
   // This contract asserts durable state and selected status output below; rendering
   // the workflow's otherwise-unobserved progress only consumes its finite CPU budget.
@@ -284,6 +285,7 @@ test('public review resumes a completed tests repair with the provider disabled 
   const fixture = await openRepairFixture({ slug: 'px-2878', gateCommand, recordBaseline: true,
     verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
   const base = fixture.git(fixture.repo, ['rev-parse', 'main']);
   const initial = await fixture.load();
@@ -353,7 +355,7 @@ test('review-owned gate repair withdraws the prior approval and continues on the
     configuredVerification: false, verificationPolicy: fixturePolicyBinding(),
     gateCommand: 'echo run >> ../gate-runs; test -f repaired.txt || { echo "AssertionError: missing repair" >&2; exit 1; }' });
   t.after(() => fixture.close());
-  reuseFixtureGitPaths(t, fixture.worktree);
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   const output: string[] = [];
   const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
   const logger = setLogger({ log: capture, error: capture });
@@ -365,8 +367,15 @@ test('review-owned gate repair withdraws the prior approval and continues on the
   const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
   const recordCheckpoint = createCheckpointCommand(new MissionCheckpointService(store, checkpointEvidenceReferences()),
     () => fixture.slug, fixture.worktree);
-  const resolveRepair = createResolveCommand(reviewVerbPorts({ rootDir: fixture.worktree,
-    configuration: resolveConfiguration(process.env), mission: { store, lifecycle } }));
+  const resolveRepair = createResolveCommand({
+    ...reviewVerbPorts({ rootDir: fixture.worktree, configuration: resolveConfiguration(process.env), mission: { store, lifecycle } }),
+    // The launcher already selected this checkout for the fake implementer.
+    resolveExecutionContext: slug => {
+      assert.equal(slug, fixture.slug);
+      return { ok: true, context: { missionId: slug, missionWorktree: fixture.worktree, missionBranch: `mission/${slug}`,
+        baseWorktree: fixture.repo, baseBranch: 'main' } };
+    },
+  });
   const original = await fixture.load();
   const baseHead = original.review!.rounds[0].subject.baseline;
   assert.ok(baseHead);
@@ -391,6 +400,7 @@ test('review-owned gate repair withdraws the prior approval and continues on the
         assert.deepEqual(result, { outcome: 'recorded' });
       } else {
         launches.push('repair');
+        assert.equal(worktree, fixture.worktree);
         assert.equal(current.status, 'review');
         assert.equal(round.number, 1);
         assert.equal(round.decision?.kind, 'approved');
@@ -627,6 +637,7 @@ test('public integrate lands with the original tests after a clean rebase and ve
   });
   t.after(() => fixture.close());
   const { repo, worktree, slug, approvedRevision, git } = fixture;
+  reuseFixtureGitReads(t, worktree, repo);
   const output: string[] = [];
   const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
   const previousLogger = setLogger({ log: capture, error: capture });
@@ -711,6 +722,7 @@ test('policy replay and integration admit the same evidence after completed conf
     baseFiles: { 'contract.txt': 'base contract\n' }, featureFiles: { 'contract.txt': 'mission contract\n' } });
   t.after(() => fixture.close());
   const { repo, worktree, git, approvedRevision, database } = fixture;
+  reuseFixtureGitReads(t, worktree, repo);
   const output: string[] = [];
   const capture = (value: unknown) => { output.push(String(value)); return ''; };
   const previousLogger = setLogger({ log: capture, error: capture });

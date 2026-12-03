@@ -21,7 +21,8 @@ function artifactEnvironment(): NodeJS.ProcessEnv {
   // ADR 0062: the source-free artifact cannot contribute src/ coverage.
   // Keep the test worker instrumented, but do not serialize discarded ranges or
   // disable compilation reuse in the packaged host and its observer.
-  delete env.NODE_V8_COVERAGE;
+  // Node copies the parent's coverage directory when the key is absent.
+  env.NODE_V8_COVERAGE = '';
   delete env.NODE_DISABLE_COMPILE_CACHE;
   return env;
 }

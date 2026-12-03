@@ -91,7 +91,7 @@ case "$subcommand" in
   ""|docs) ;;
   integrate)
     if [[ "${INTEGRATE_DRY_RUN:-}" != "true" ]]; then
-      node "$SCRIPT_DIR/check-runner-health.ts" || exit $?
+      node "$SCRIPT_DIR/check-runner-health.ts" integrate || exit $?
     fi
     ;;
   *) node "$SCRIPT_DIR/check-runner-health.ts" || exit $? ;;
@@ -335,7 +335,7 @@ for (const gate of relevantGates) {
   if (result.status !== 0) {
     fail(`=== FAIL: integration:${gate.key} ===`);
     fail(`Command: ${gate.command}`);
-    process.exit(result.status || 1);
+    process.exit(result.status ?? 1);
   }
   log(`=== PASS: integration:${gate.key} ===`);
 }
@@ -353,7 +353,7 @@ case "$subcommand" in
     ;;
   integrate)
     shift || true
-    gate_integrate "$@" || exit 1
+    gate_integrate "$@" || exit $?
     exit 0
     ;;
   all|workflow)

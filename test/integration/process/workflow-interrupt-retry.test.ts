@@ -1,5 +1,6 @@
 // Foreground interruption must settle its owner before an immediate retry.
 import { bundleWorkflowChild } from '../../fixtures/workflow-bundle.js';
+import { probeProcessLiveness } from '../../../src/adapters/process/process-liveness.js';
 import { WorkflowProcessAdapter } from '../../../src/adapters/process/workflow-process.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -52,4 +53,8 @@ test('direct active Ctrl+C settles held children and ownership before immediate 
     return runs.ok && 'hits' in history && history.totalHits === 1
       && runs.runs.some(run => run.record.runId === history.hits[0].runId && run.record.operationId === retry.operation.id);
   }, 'one stub agent launch under the retry operation');
+  // The completed operation is visible while its supervisor can still be flushing coverage.
+  const launcher = (await fixture.service.operation(retry.operation.id))?.launcher;
+  assert.ok(launcher, 'retry supervisor identity was recorded');
+  await until(() => probeProcessLiveness(launcher.pid, launcher.identity) === false, 'retry supervisor exit');
 });

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readIntegrationGateResult, runGit, withLifecycleFixture } from '../../fixtures/e2e-lifecycle-fixture.js';
-import { reuseFixtureGitPaths, seedGit } from '../../fixtures/git-repository.js';
+import { reuseFixtureGitReads, seedGit } from '../../fixtures/git-repository.js';
 
 /**
  * px-0050.01: two independent failures, one passing gate and one dependent of a failed prerequisite,
@@ -92,7 +92,7 @@ test('the tests action records the gate run and integrate refuses it without sta
   await withLifecycleFixture({ slug, title: 'Recorded Gate Failure Refusal', reusableVerification: false }, async fixture => {
     const { tmpRoot, repoRoot, stateHome, cli, postIntegrateHookLines } = fixture;
     const worktree = fixture.worktreePath(slug);
-    reuseFixtureGitPaths(t, repoRoot, worktree);
+    reuseFixtureGitReads(t, repoRoot, worktree);
     const markers = path.join(tmpRoot, 'gate-markers');
     const independentMarkers = ['failing', 'passing', 'second'];
     await t.test('draft prepares the revision with failing integration gates', async () => {
@@ -184,8 +184,8 @@ test('feature-branch lifecycle drafts, activates, reviews and integrates through
       slug = discoverAdhocSlug() ?? '';
       assert.match(slug, /^px-\d+$/, 'free-text intake must allocate a DB-owned identity');
       worktree = worktreePath(slug);
-      reuseFixtureGitPaths(t, repoRoot, worktree);
       assert.ok(fs.existsSync(worktree), `expected mission worktree at ${worktree}`);
+      reuseFixtureGitReads(t, repoRoot, worktree);
       pauseAfterWorktree(worktree);
       adhocMirror = taskFileIn(worktree, slug);
       assert.ok(adhocMirror, 'draft should create a best-effort Backlog mirror in the adhoc worktree');
