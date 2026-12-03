@@ -633,7 +633,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     '',
     '## Description',
     '',
-    'Fix the typo in hello.sh so it prints Hello, World!',
+    'Fix the greeting in hello.sh so it prints exactly `Hello, World!` on one line. The comma and exclamation mark are required. Carry this literal output into the Mission success criterion.',
     '',
     'Repository context: hello.sh is the only program; it is already executable. Read it before planning the change.',
     `Declare ${SMOKE_GATE_COMMAND} as the sole Mission gate. It checks worktree provisioning and there are no package dependencies.`,
@@ -938,10 +938,8 @@ async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
     // The draft's output is the mission contract recorded through `px goal
     // set` / `px scope set` / `px gate add`, read back from the operator
     // database via `px status --json` — the same authority `px active` checks.
-    // The seeded task description (`Fix the typo in hello.sh so it prints
-    // Hello, World!`) must survive into the contract. Case/separator-insensitive:
-    // the drafting model may render it as "Hello World", "Hello, World!",
-    // "hello-world", or "hello_world".
+    // The contract must describe the seeded greeting change. Match its topic
+    // independently of case or separators. The landed output is checked exactly.
     const helloWorld = /hello[\s,_-]*world/i;
     // Every part refine requires (requireDraftedContract), read back from the
     // same authority `px active` checks.

@@ -33,6 +33,7 @@ export interface ExecuteMissionRequest {
   readonly operationId: string;
   readonly slug: string;
   readonly agent?: string | null;
+  readonly agentRoute?: import('../domain/agents.js').AgentRoute;
   /** Explicit automatic-review family; omitted lets review selection choose. */
   readonly reviewer?: string;
   readonly capabilities: ReadonlySet<Capability>;
@@ -147,6 +148,7 @@ export class ExecuteMissionService {
       slug: request.slug,
       worktree: prepared.worktree,
       agent,
+      agentRoute: request.agentRoute,
       beginReviewPreparation: async () => { await beginReviewPreparation(request.slug, { store: this._ports.missionTransitions, lifecycle: new MissionLifecycleService(this._ports.missionTransitions) }); },
       prepareImplementationRepair: (diagnostic: string, reason: ReboundReason,
         returnStage: WorkflowReturnStage) => recordReviewPreparationFailure(request.slug, diagnostic, {
@@ -274,6 +276,7 @@ export class ExecuteMissionService {
       taskResolution: prepared.taskResolution,
       preselectedAgent: selectedAgent,
       pinnedAgent: request.pinnedAgent,
+      agentRoute: request.agentRoute,
       detached: request.detached === true,
       // A usage block reroutes the same operation to the next eligible family.
       // Republishing here keeps that one mission WORKING with an updated agent

@@ -25,6 +25,7 @@ const fullReviewArtifact = fullReviewArtifactPath && fs.existsSync(fullReviewArt
 fs.appendFileSync(launchLog, JSON.stringify({
   mode,
   args: process.argv.slice(2),
+  preReviewGateRepair: prompt.includes('PRE-REVIEW GATE FAILURE'),
   sessionID,
   promptSha256: crypto.createHash('sha256').update(prompt).digest('hex'),
   reviewOpinionCount: expectedReviewOpinion ? prompt.split(expectedReviewOpinion).length - 1 : 0,
@@ -79,7 +80,7 @@ if (process.env.REHEARSAL_DIRTY_HANDOFF_REPAIR && prompt.includes('PRE-REVIEW GA
   const checkpoint = state.checkpoints.find(item => item.repair && !item.repair.verified);
   if (checkpoint) write(['checkpoint', 'record', '--name', checkpoint.name, '--criterion', 'The disposable lifecycle reaches integration', '--evidence', 'src/value.js: fixed gate failure; repair-new.txt: untracked output', '--next', 'Verify and rebase the repaired candidate']);
   // Force a real rebase after repair without changing the primary source file.
-  if (!fs.existsSync(path.join(process.env.PRIMARY_WORKTREE, 'parallel.txt'))) {
+  if (!process.env.REHEARSAL_EXACT_IMPLEMENTER && !fs.existsSync(path.join(process.env.PRIMARY_WORKTREE, 'parallel.txt'))) {
   fs.writeFileSync(path.join(process.env.PRIMARY_WORKTREE, 'parallel.txt'), 'parallel work\n');
   cp.execFileSync('git', ['-C', process.env.PRIMARY_WORKTREE, 'add', 'parallel.txt']);
   cp.execFileSync('git', ['-C', process.env.PRIMARY_WORKTREE, 'commit', '-m', 'parallel main advance']);
@@ -116,7 +117,7 @@ if (process.env.REHEARSAL_INTEGRATION_REBOUND === '1' && prompt.includes('The in
   fs.writeFileSync(path.join(process.env.REHEARSAL_STATE, 'integration-repaired'), 'repaired');
 }
 if (/^Mode: review\./m.test(prompt)) {
-  if (process.env.REHEARSAL_DIRTY_HANDOFF_REPAIR) px(['rebase', slug]);
+  if (process.env.REHEARSAL_DIRTY_HANDOFF_REPAIR && !process.env.REHEARSAL_EXACT_IMPLEMENTER) px(['rebase', slug]);
   px(['verify', 'all']);
   const startupFailureMarker = path.join(process.env.REHEARSAL_STATE, 'reviewer-startup-failed');
   if (process.env.REHEARSAL_REVIEWER_STARTUP_RECOVERY === '1' && !fs.existsSync(startupFailureMarker)) {

@@ -76,6 +76,7 @@ export interface AgentLaunchRequest {
    */
   readonly detached?: boolean;
   readonly pinnedAgent?: boolean;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   /**
    * Called once per family the launcher actually starts, including every
    * automatic failover after a usage block.
@@ -176,6 +177,7 @@ export interface ReviewPreparationRunRequest {
   readonly slug: string;
   readonly worktree: string;
   readonly agent: string;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   /** Retry after a repair without creating a second workflow authority. */
   readonly force?: boolean;
 }
@@ -233,6 +235,7 @@ export interface ExecuteRepairLaunchPort {
     readonly slug: string;
     readonly worktree: string;
     readonly agent: string;
+    readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
     readonly prompt: string;
     readonly sessionPolicy?: import('../../domain/session.js').SessionLaunchPolicy;
     readonly onAgentChanged?: (_agent: string, _model?: string | null) => Promise<void>;

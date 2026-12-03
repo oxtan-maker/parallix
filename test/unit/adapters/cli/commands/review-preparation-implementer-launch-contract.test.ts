@@ -10,6 +10,7 @@ import { resolveConfiguration } from '../../../../../src/composition/config.js';
 import { agentFamily } from '../../../../../src/domain/agents.js';
 import { missionVersion } from '../../../../../src/application/domain-ports.js';
 import type { MissionTransitionRequest } from '../../../../../src/application/mission-lifecycle-service.js';
+import type { AgentRoute } from '../../../../../src/domain/agents.js';
 
 const agents = mockModule<typeof import('../../../../../src/adapters/agents/agents.js')>('../../../../../src/adapters/agents/agents.js', import.meta.url);
 await installModuleMocks();
@@ -18,7 +19,7 @@ const { createReviewPreparationPorts } = await importFresh<typeof import('../../
 
 const SLUG = 'task-2850-launch';
 
-function launchGraph(t: TestContext, executionContext: ReturnType<typeof missionExecutionContext> | undefined) {
+function launchGraph(t: TestContext, executionContext: ReturnType<typeof missionExecutionContext> | undefined, route?: AgentRoute) {
   let mission = fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: pendingReview(SLUG) });
   let version = missionVersion(1);
   const openedRoots: string[] = [];
@@ -42,12 +43,15 @@ function launchGraph(t: TestContext, executionContext: ReturnType<typeof mission
       nel: { recordNel: async () => { throw new Error('Unexpected NEL recording during launch identity capture'); } },
     };
   };
-  t.mock.method(agents, 'startAgent', async (_step: string, options: { onLaunch?: (event: { agent: string }) => unknown }) => {
-    await options.onLaunch?.({ agent: 'qwen' });
-    return { agent: 'qwen', result: { status: 0 } };
+  const launches: Array<Parameters<typeof agents.startAgent>[1]> = [];
+  t.mock.method(agents, 'startAgent', async (_step: string, options: NonNullable<Parameters<typeof agents.startAgent>[1]>) => {
+    launches.push(options);
+    const agent = route?.agent ?? 'qwen';
+    await options.onLaunch?.({ agent, model: null, invocation: null, startedAtMs: 0 });
+    return { agent, result: { status: 0 } };
   });
-  const ports = createReviewPreparationPorts(resolveConfiguration({}), missionServices, executionContext);
-  return { ports, openedRoots, transitions };
+  const ports = createReviewPreparationPorts(resolveConfiguration({}), missionServices, executionContext, route);
+  return { ports, openedRoots, transitions, launches };
 }
 
 test('review preparation records the family an automatic repair actually launched in the resolved checkout (TASK-2850 F1)', async t => {
@@ -58,4 +62,17 @@ test('review preparation records the family an automatic repair actually launche
   assert.equal(transitions.length, 1, 'the launch is recorded once through the existing lifecycle authority');
   assert.equal(transitions[0].command.type, 'record-implementer');
   assert.equal(transitions[0].command.agent, agentFamily('qwen'), 'the actually launched family becomes the recorded implementer');
+});
+
+test('review preparation repair forwards the exact pin and records only its family as implementer (px-0097.05)', async t => {
+  const route = { agent: 'opencode', provider: 'provider-b', model: 'vendor/model' };
+  const worktree = '/work/mission-checkout';
+  const { ports, launches, transitions } = launchGraph(t,
+    missionExecutionContext({ missionId: SLUG, missionWorktree: worktree, baseWorktree: '/work/base' }), route);
+  await ports.agents.startAgent('act-on-review', { prompt: 'repair', slug: SLUG, worktree, agent: route.agent });
+  assert.equal(launches.length, 1);
+  assert.deepEqual(launches[0]?.agentRoute, route);
+  assert.deepEqual(transitions.map(({ command }) => [command.type, 'agent' in command ? command.agent : null]), [
+    ['record-implementer', agentFamily('opencode')],
+  ]);
 });

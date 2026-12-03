@@ -273,6 +273,23 @@
                 }
               }
             },
+            "routes": {
+              "description": "Registered exact implementation pins. Each route is addressed as agent:provider/model.",
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["agent", "provider", "model"],
+                "properties": {
+                  "agent": { "enum": ["opencode", "pi", "custom", "codex"] },
+                  "provider": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" },
+                  "model": { "type": "string", "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$" }
+                },
+                "if": { "properties": { "agent": { "const": "codex" } } },
+                "then": { "properties": { "provider": { "const": "openai" } } }
+              }
+            },
             "subagents": {
               "type": "object",
               "description": "Operational limits for subagent spawning within an agent.",

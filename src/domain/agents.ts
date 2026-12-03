@@ -35,6 +35,20 @@ export interface AgentBlockRoute {
   readonly provider: string;
 }
 
+export interface AgentRoute extends AgentBlockRoute {
+  readonly agent: string;
+}
+
+export function parseAgentRoute(value: string): AgentRoute | undefined {
+  const separator = value.indexOf(':');
+  if (separator <= 0) { return undefined; }
+  const agent = value.slice(0, separator);
+  const route = splitProviderModel(value.slice(separator + 1));
+  if (!/^[a-z][a-z0-9-]*$/.test(agent) || !route || !/^[\w.-]+$/.test(route.provider)
+    || !/^[^\s\x00-\x1f\x7f]+$/.test(route.model)) { return undefined; }
+  return { agent, ...route };
+}
+
 /** Split at the first slash so model IDs can themselves contain slashes. */
 export function splitProviderModel(model: string | null): AgentBlockRoute | undefined {
   if (model === null) { return undefined; }

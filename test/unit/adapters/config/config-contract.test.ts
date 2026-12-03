@@ -30,6 +30,8 @@ import {
   evaluateRepositoryReadiness,
   findWorkflowConfig,
   loadEffectiveConfig,
+  isRegisteredAgentRoute,
+  resolveAgentModel,
   resolveIntegrationMode,
   resolveTaskProvider,
   resolvePromptConfiguration,
@@ -60,6 +62,30 @@ function withConfig(config: unknown | null, run: (_root: string) => void): void 
     run(root);
   });
 }
+
+test('configured exact agent routes keep model, provider and agent distinct (px-0097.05)', () => {
+  const routes = [
+    { agent: 'opencode', provider: 'provider-a', model: 'vendor/model-a' },
+    { agent: 'opencode', provider: 'provider-a', model: 'vendor/model-b' },
+    { agent: 'opencode', provider: 'provider-b', model: 'vendor/model-a' },
+    { agent: 'pi', provider: 'provider-a', model: 'vendor/model-a' },
+  ];
+  const config = { adapters: { agents: { routes, models: { opencode: 'provider-a/default' } } } };
+  assert.deepEqual(validateWorkflowConfig(config), []);
+  withConfig(config, root => {
+    for (const route of routes) { assert.equal(isRegisteredAgentRoute(root, route), true); }
+    assert.equal(isRegisteredAgentRoute(root, { ...routes[0], provider: 'unknown' }), false);
+    assert.equal(resolveAgentModel('opencode', root), 'provider-a/default');
+  });
+  for (const invalid of [
+    {}, [routes[0], routes[0]], [{ ...routes[0], agent: 'unregistered' }],
+    [{ ...routes[0], provider: 'provider/a' }], [{ ...routes[0], model: ' ' }],
+    [{ ...routes[0], agent: 'codex' }], [{ provider: 'provider-a', model: 'model-a' }],
+  ]) {
+    assert.ok(validateWorkflowConfig({ adapters: { agents: { routes: invalid } } })
+      .some(issue => issue.startsWith('adapters.agents.routes')), JSON.stringify(invalid));
+  }
+});
 
 test('policy loader pins canonical identity across artifact replacement (TASK-2859.06)', () => {
   let reads = 0;

@@ -147,6 +147,7 @@ function openLaunchRunSession(prepared: PreparedLaunch, deps: LaunchPreparedDeps
     runner: prepared.runner,
     attempt,
     model,
+    configuredProvider: prepared.configuredProvider,
     log: (line) => log(line)
   }, { configuration: deps.configuration });
 }

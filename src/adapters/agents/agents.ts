@@ -29,7 +29,7 @@ function setWorkflowLaunchPort(port: AgentLauncher | null): void {
 
 function resolveLoopOptions(opts: StartAgentOptions) {
   const {
-    agent: agentOverride,
+    agent: agentOverride = opts.agentRoute?.agent,
     exclude = [],
     detectLimitHitFn = detectLimitHit,
     updateAgentBlockFn = ((agent, until, options) => updateAgentBlockChecked(agent, until, { ...options, configuration: opts.configuration })) satisfies AgentBlockWriter,
@@ -38,9 +38,9 @@ function resolveLoopOptions(opts: StartAgentOptions) {
     isAgentBlockedFn = (agent, route) => defaultIsAgentBlockedNow(agent, opts.configuration, route),
     sessionMarkerPort,
     log = fmt.log.plain,
-    pinnedAgent = false,
     runtimeBlockContextFn = (step, tried) => defaultBlockContext(step, tried, opts.configuration),
   } = opts;
+  const pinnedAgent = opts.agentRoute !== undefined || opts.pinnedAgent === true;
 
   return { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, isAgentBlockedFn, sessionMarkerPort, log, pinnedAgent, runtimeBlockContextFn };
 }

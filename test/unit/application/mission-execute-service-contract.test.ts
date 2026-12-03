@@ -359,6 +359,38 @@ test('execute mission use case carries run state per call instead of holding it 
 import { ExecuteReviewPreparationService } from '../../../src/application/execute-review-preparation-service.js';
 import { validateCheckpointsBeforeReviewPreparation } from '../../../src/adapters/mission/checkpoint-validation.js';
 
+test('execute threads its exact route through checkpoint repair and keeps review family-based (px-0097.05)', async () => {
+  const { ports } = strictPorts();
+  const route = { agent: 'opencode', provider: 'provider', model: 'vendor/model' };
+  let repaired = false;
+  const baseLaunch = ports.agentExecution.launch;
+  ports.agentExecution.launch = async input => {
+    assert.deepEqual(input.agentRoute, route);
+    assert.equal(input.preselectedAgent, route.agent);
+    return { ...await baseLaunch(input), agent: route.agent };
+  };
+  ports.checkpointValidation.validateBeforeReviewPreparation = async () => repaired
+    ? { ok: true }
+    : { ok: false, nextCheckpoint: 'CP-2', source: 'recorded', error: 'missing checkpoint' };
+  ports.repairLaunch.launch = async input => {
+    assert.deepEqual(input.agentRoute, route);
+    assert.equal(input.agent, route.agent);
+    repaired = true;
+    return { agent: route.agent, result: { status: 0 } };
+  };
+  ports.reviewPreparationExecution.run = async input => {
+    assert.deepEqual(input.agentRoute, route);
+    return { ok: true };
+  };
+  ports.autonomousReview.start = async input => {
+    assert.equal(input.implementer, route.agent);
+    assert.equal(input.reviewer, 'claude');
+  };
+  const outcome = await new ExecuteMissionService(ports).execute(request({ agent: route.agent, agentRoute: route, reviewer: 'claude' }));
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Exact route execution did not complete');
+  assert.equal(repaired, true);
+});
+
 for (const callback of [true, false]) {
   test(`checkpoint repair fallback retains actual identity through review preparation/review, callback=${callback} (TASK-2778 F1)`, async () => {
     const { ports } = strictPorts();

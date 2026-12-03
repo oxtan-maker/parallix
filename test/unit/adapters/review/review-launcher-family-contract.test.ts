@@ -167,6 +167,20 @@ test("review preparation uses same-family reviewer only when cross-family select
   assert.deepEqual(assignment.reviewerEligibility.reviewers, ['codex']);
 });
 
+test('reviewer selection excludes the entire implementer family for an exact route (px-0097.05)', t => {
+  const worktree = registeredMkdtemp('review-exact-implementer-');
+  t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  const configuration = resolveConfiguration({ PARALLIX_HOME: worktree });
+  const config = { steps: { review: { eligible: ['opencode', 'claude'] } } };
+  const assignment = resolveReviewPreparationReviewAssignment('opencode', {
+    worktree,
+    eligibleAgentsForStepFn: () => config.steps.review.eligible,
+    selectAgentFn: (step, options) => selectAgent(step, { ...options, configuration, config, checkAvailability: false }),
+  });
+  assert.equal(assignment.implementer, 'opencode');
+  assert.equal(assignment.reviewer, 'claude');
+});
+
 // =============================================================================
 // CP-1 / CP-3: selectAgent cross-family exclusion (injected launcher probes)
 // =============================================================================

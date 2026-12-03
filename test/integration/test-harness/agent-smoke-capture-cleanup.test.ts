@@ -642,7 +642,7 @@ test('smoke repositories isolate credentials, sessions and mutable operator stat
     for (const fixture of fixtures) {
       const taskDir = path.join(fixture.repoRoot, 'backlog', 'tasks');
       const taskText = fs.readFileSync(path.join(taskDir, fs.readdirSync(taskDir)[0]), 'utf8');
-      assert.match(taskText, /Fix the typo in hello.sh so it prints Hello, World!/);
+      assert.match(taskText, /Fix the greeting in hello\.sh so it prints exactly `Hello, World!` on one line\./);
       assert.match(taskText, /px status --json/);
       assert.match(taskText, /workflow-owned metadata changes are expected/);
       assert.match(fs.readFileSync(path.join(fixture.repoRoot, 'AGENTS.md'), 'utf8'), /hello.sh/);

@@ -433,6 +433,21 @@ only when the prior session ID belongs to the same family, runner, model and
 provider route. A route change starts a fresh session in the existing mission
 worktree, where any on-disk changes are still available.
 
+Register exact implementation routes in `adapters.agents.routes` in
+`workflow.config.json`. Set `agent` to `opencode`, `pi`, or `custom` to
+choose a provider-qualified model. `custom` uses its configured runner.
+Codex accepts `openai` routes when Parallix can establish that Codex uses
+its built-in provider.
+
+Use `px active <slug> --implementer opencode:provider-a/vendor/model` to pin
+the first example below. The exact pin also applies to repair launches during
+review preparation. The pinned family must be in `steps.active.eligible` in
+`config/agents.json` for those repairs. If the route is blocked or unavailable,
+the launch fails without switching routes. Pass a family alone to use its
+configured default and normal fallback. Automatic draws still use the family
+defaults. The selected family's identity is used for Mission assignment and
+reviewer exclusion.
+
 ```json
 {
   "adapters": {
@@ -440,6 +455,10 @@ worktree, where any on-disk changes are still available.
       "maxConcurrentCustom": 2,
       "models": { "codex": "gpt-6.2-sol", "custom": "local-model" },
       "runners": { "custom": "pi" },
+      "routes": [
+        { "agent": "opencode", "provider": "provider-a", "model": "vendor/model" },
+        { "agent": "opencode", "provider": "provider-b", "model": "vendor/model" }
+      ],
       "subagents": { "maxParallel": 3 }
     }
   }

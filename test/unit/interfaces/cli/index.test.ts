@@ -270,8 +270,9 @@ test('printUsage documents draft and active implementer-selection syntax', () =>
   const all = lines.join('\n');
   assert.match(all, /draft \[<slug>\] \[--agent <family>\]/);
   assert.match(all, /--agent to select the draft implementer family/);
-  assert.match(all, /active \[<slug>\] \[--implementer <family>\]/);
-  assert.match(all, /--implementer selects its family/);
+  assert.match(all, /active \[<slug>\] \[--implementer <family\|agent:provider\/model>\]/);
+  assert.match(all, /--implementer accepts a family or an exact route registered in workflow\.config\.json/);
+  assert.match(all, /An exact route also pins review-preparation repairs/);
   assert.match(all, /--reviewer is the preferred first reviewer/);
   assert.match(all, /fall back to the next configured eligible independent family/);
   assert.match(all, /manual control/);

@@ -42,7 +42,7 @@ import type { MissionHistoryStorePort } from '../../application/ports/mission-te
 /** Pending text kept back for line-wise redaction before it is forced out. */
 const MAX_PENDING_REDACTION_CHARS = 64 * 1024;
 
-export interface OpenRunCaptureInput {
+export interface OpenRunCaptureInput extends Pick<RunRecord, 'configuredModel' | 'configuredProvider'> {
   /** Any checkout of the repository; history goes to its canonical root. */
   readonly worktree: string;
   readonly identity: Pick<RunRecord, 'missionId' | 'repositoryId' | 'role' | 'family' | 'attempt' | 'runner'>;
@@ -51,7 +51,6 @@ export interface OpenRunCaptureInput {
   readonly startedAt?: string;
   readonly operationGeneration?: number | null;
   readonly revision?: string | null;
-  readonly configuredModel?: string | null;
   readonly dependencies?: readonly string[] | null;
   readonly terminalHost: RunTerminalHost;
   readonly hostFallbackReason?: string | null;
@@ -359,6 +358,7 @@ export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
     sourceId: input.runId,
     revision: input.revision ?? null,
     configuredModel: input.configuredModel ?? null,
+    ...(input.configuredProvider !== undefined ? { configuredProvider: input.configuredProvider } : {}),
     dependencies: input.dependencies ?? null,
     execution,
     cpuMeasurement: input.cpuMeasurement ?? null,

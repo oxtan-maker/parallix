@@ -246,7 +246,8 @@ function launchConfinement(state: StartAgentLoopState, deps: StartAgentLoopDeps)
 export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps): Promise<PreparedLaunch | null> {
   const chosen = state.chosen || '';
   const { worktree, configuration, launchAgentFn } = deps;
-  const { runner, launcher, model, provider, blockRoute } = resolveConfiguredAgentRoute(chosen, worktree, configuration, deps.resolveAgentModelFn);
+  const exact = deps.opts.agentRoute;
+  const { runner, launcher, model, provider, blockRoute } = resolveConfiguredAgentRoute(chosen, worktree, configuration, deps.resolveAgentModelFn, exact);
   if (blockRoute && await deps.isAgentBlockedFn(chosen, blockRoute)) {
     refuseBlockedLaunch(state, deps, `route ${blockRoute.provider}/${blockRoute.model}`);
     return null;
@@ -255,6 +256,7 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
     launcher: launchAgentFn ?? launcher,
     runner: launchAgentFn ? null : runner,
     model,
+    configuredProvider: exact?.provider,
     blockRoute,
     sessionRouteKey: chosen === 'custom' || model !== null ? fingerprintSessionRoute(runner, model, provider) : undefined,
   };
@@ -275,7 +277,7 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
 }
 
 async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null,
-  launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'blockRoute' | 'sessionRouteKey'>): Promise<PreparedLaunch> {
+  launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'configuredProvider' | 'blockRoute' | 'sessionRouteKey'>): Promise<PreparedLaunch> {
   const { step, log, opts, worktree } = deps;
   const { runner, model } = launch;
   const customRunner = chosen === 'custom' ? runner ?? undefined : undefined;

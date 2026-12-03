@@ -2,12 +2,12 @@ import type { AgentProcessResult, AgentInvocation, AgentLauncher } from "./agent
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { detectLimitHit } from "../../application/services/agent-limit.js";
 import { resolveAgentModel } from "../config/product-config.js";
-import { selectAgent, assertAgentSupported, resolveNoOutputWatchdogConfig } from "./launcher-selection.js";
+import type { selectAgent, assertAgentSupported, resolveNoOutputWatchdogConfig } from "./launcher-selection.js";
 import { type BlockContext } from "./agent-block-selection.js";
 import { resolveSandboxProfile } from "../process/bubblewrap.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
 import type { SessionLaunchPolicy, SessionRole, SessionRouteKey } from "../../domain/session.js";
-import type { AgentBlockRoute } from '../../domain/agents.js';
+import type { AgentBlockRoute, AgentRoute } from '../../domain/agents.js';
 
 
 export interface LaunchResultLike {
@@ -32,6 +32,7 @@ export interface StartAgentOptions {
   prompt: string | ((agent: string) => string | Promise<string>);
   worktree?: string;
   agent?: string;
+  agentRoute?: AgentRoute;
   env?: {[key: string]: string};
   exclude?: string[] | Set<string>;
   onLimitHit?: (event: { agent: string; until: string; source?: string }) => unknown;
@@ -152,6 +153,7 @@ export type PreparedLaunch = {
   sessionRouteKey: SessionRouteKey | undefined;
   actualPrompt: string;
   model: string | null;
+  configuredProvider?: string;
   blockRoute?: AgentBlockRoute;
   watchdogConfig: ReturnType<typeof resolveNoOutputWatchdogConfig>;
   customReservation: { release: () => void; bindChild: (_pid?: number) => void } | null;

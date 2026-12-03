@@ -12,6 +12,7 @@ import { resolveTaskFile, transitionTask } from '../../backlog/backlog.js';
 import { assembleStagePrompt } from '../../assets/runtime-assets.js';
 import { resolvePromptConfiguration } from '../../config/product-config.js';
 import { isDbOwnedPxIdentity } from '../../../domain/mission.js';
+import { parseAgentRoute } from '../../../domain/agents.js';
 
 function renderActiveProgress(event: { phase: string; agent?: string }, logFn: Log) {
   if (event.phase === 'review-preparation') {
@@ -35,10 +36,10 @@ async function active(args: string[], options: ActiveOptions = {}) {
 async function runActive(args: string[], options: ActiveOptions, cancellation: { requested: boolean; stopOwnedWorkflow: boolean }) {
   const { operatorInvocation = false, activityActor } = options;
   const { inferSlugFn, service, controller, controllerFactory, serviceFactory, rootDir, exitFn, logFn, errorFn, missionTitleFn } = activeCommandBindings(options);
-  const explicitSlug = args[0];
+  const explicitSlug = args[0]?.startsWith('--') ? undefined : args[0];
   const slug = inferSlugFn(explicitSlug);
   if (!slug) {
-    errorFn('Usage: px active [<slug>] [--implementer <family>] [--reviewer <preferred-family>] (eligible runtime fallback applies)');
+    errorFn('Usage: px active [<slug>] [--implementer <family|agent:provider/model>] [--reviewer <preferred-family>]');
     exitFn(1);
     return;
   }
@@ -65,40 +66,54 @@ async function runActive(args: string[], options: ActiveOptions, cancellation: {
   const title = recordedTitle.startsWith('<Title>') ? '' : recordedTitle;
   logFn(`Mission ${fmt.slug(normalizedSlug)}${title ? `: ${title}` : ''}`);
 
-  // Allow operators to pin the implementer agent family via CLI flag instead of WORKFLOW_AGENT env var.
-  function flagValue(arr: string[], flag: string, name: string) {
-    const i = arr.indexOf(flag);
-    if (i === -1) { return null; }
-    const v = arr[i + 1];
-    if (!v || v.startsWith('--')) {
-      errorFn(fmt.status('FAIL', `Missing value for --${name}. Usage: px active <slug> --${name} <family>`));
-      exitFn(1);
-      return null;
-    }
-    return v;
+  const selection = readActiveAgentSelection(args, errorFn);
+  if (!selection) {
+    exitFn(1);
+    return;
   }
-  const preselectedImplementer = flagValue(args, '--implementer', 'implementer');
-  if (args.includes('--implementer') && !preselectedImplementer) { return; }
-  // The explicit reviewer is the first family attempted by automatic review;
-  // bounded runtime fallback remains within the configured eligible pool.
-  const requestedReviewer = flagValue(args, '--reviewer', 'reviewer');
-  if (args.includes('--reviewer') && !requestedReviewer) { return; }
 
   const renderProgress = (event: Pick<ProgressEvent, 'phase' | 'agent'>) => renderActiveProgress(event, logFn);
   const operationId = `active:${normalizedSlug}:${randomUUID()}`;
-  const outcome = await executeActiveCommand({ cancellation, operatorInvocation, activityActor, controller, controllerFactory, service, serviceFactory, rootDir, renderProgress, operationId, slug: normalizedSlug, agent: preselectedImplementer, reviewer: requestedReviewer });
+  const outcome = await executeActiveCommand({ cancellation, operatorInvocation, activityActor, controller, controllerFactory, service, serviceFactory, rootDir, renderProgress, operationId, slug: normalizedSlug, ...selection });
   if (outcome.status !== 'completed' || !outcome.value) {
     reportActiveFailure(outcome, normalizedSlug, errorFn, exitFn);
     return;
   }
 }
 
-async function executeActiveCommand({ cancellation, operatorInvocation, activityActor, controller, controllerFactory, service, serviceFactory, rootDir, renderProgress, operationId, slug, agent, reviewer }: ActiveExecution) {
+function readActiveAgentSelection(args: string[], errorFn: Log) {
+  function flagValue(name: string, syntax: string) {
+    const flag = `--${name}`;
+    const index = args.indexOf(flag);
+    if (index === -1) { return null; }
+    const value = args[index + 1];
+    if (!value || value.startsWith('--')) {
+      errorFn(fmt.status('FAIL', `Missing value for ${flag}. Usage: px active <slug> ${flag} ${syntax}`));
+      return undefined;
+    }
+    return value;
+  }
+
+  const implementer = flagValue('implementer', '<family|agent:provider/model>');
+  if (implementer === undefined) { return null; }
+  const isExactRoute = implementer !== null && implementer.includes(':');
+  const agentRoute = isExactRoute ? parseAgentRoute(implementer) : undefined;
+  if (isExactRoute && !agentRoute) {
+    errorFn(fmt.status('FAIL', 'Invalid implementer route. Use --implementer agent:provider/model.'));
+    return null;
+  }
+  // The preferred reviewer is attempted first within the eligible pool.
+  const reviewer = flagValue('reviewer', '<family>');
+  if (reviewer === undefined) { return null; }
+  return { agent: agentRoute?.agent ?? implementer, agentRoute, reviewer };
+}
+
+async function executeActiveCommand({ cancellation, operatorInvocation, activityActor, controller, controllerFactory, service, serviceFactory, rootDir, renderProgress, operationId, slug, agent, agentRoute, reviewer }: ActiveExecution) {
   const dispatcher = controller || (typeof controllerFactory === 'function' ? await controllerFactory(rootDir, renderProgress) : null);
-  if (dispatcher) { return dispatcher.dispatch({ kind: 'active:execute', missionId: slug, operationId, agent, reviewer, activityActor, capabilities: new Set(['active:execute']), detached: false, actor: operatorInvocation ? 'operator' : 'automation', cancellation }); }
+  if (dispatcher) { return dispatcher.dispatch({ kind: 'active:execute', missionId: slug, operationId, agent, agentRoute, reviewer, activityActor, capabilities: new Set(['active:execute']), detached: false, actor: operatorInvocation ? 'operator' : 'automation', cancellation }); }
   const executeService = service || (typeof serviceFactory === 'function' ? await serviceFactory(rootDir, renderProgress) : null);
   if (!executeService) { throw new Error('active command requires an injected execute-mission service'); }
-  return executeService.execute({ cancellation, operatorInvocation, operationId, slug, agent, reviewer: reviewer ?? undefined, capabilities: new Set(['active:execute']) });
+  return executeService.execute({ cancellation, operatorInvocation, operationId, slug, agent, agentRoute, reviewer: reviewer ?? undefined, capabilities: new Set(['active:execute']) });
 }
 
 function reportActiveFailure(outcome: ApplicationOutcome<unknown>, slug: string, errorFn: Log, exitFn: Exit) {
@@ -136,6 +151,7 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
       prompt,
       worktree,
       agent: preselected,
+      agentRoute: opts.agentRoute,
       pinnedAgent: opts.pinnedAgent,
       slug: slug,
       role: 'implementer',

@@ -43,6 +43,13 @@ test('actOnReviewEntrypoint returns correct commands', () => {
   assert.equal(actOnReviewEntrypoint('claude'), '/act-on-review');
 });
 
+test('direct OpenCode and Pi use their existing custom-runner entrypoints (px-0097.05)', () => {
+  for (const agent of ['opencode', 'pi']) {
+    assert.equal(reviewEntrypoint(agent), reviewEntrypoint('custom'));
+    assert.equal(actOnReviewEntrypoint(agent), actOnReviewEntrypoint('custom'));
+  }
+});
+
 test('reviewEntrypoint throws for unknown agent', () => {
   assert.throws(() => reviewEntrypoint('unknown'), /unknown agent family/i);
 });

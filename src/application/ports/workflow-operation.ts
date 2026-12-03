@@ -13,6 +13,7 @@ export interface WorkflowOperationRecord extends WorkflowOperation {
   readonly operatorInvocation?: boolean;
   readonly requestedAgent?: string | null;
   readonly pinnedAgent?: boolean;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   readonly invocation?: WorkflowInvocation;
   readonly reviewOperatorResume?: ReviewOperatorResumePermit;
 }

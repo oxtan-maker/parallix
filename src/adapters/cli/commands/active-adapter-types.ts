@@ -10,6 +10,7 @@ import type { inferSlug } from '../../filesystem/mission-utils.js';
 import type { transitionTask } from '../../backlog/backlog.js';
 import type { SessionMarkerPort } from '../../../application/domain-ports.js';
 import type { ExecutionActivityActor } from '../../../domain/execution-activity.js';
+import type { AgentRoute } from '../../../domain/agents.js';
 
 export type Log = (_message: string) => void;
 export type Exit = (_code: number) => void;
@@ -30,10 +31,12 @@ export interface ActiveOptions {
 export interface ActiveExecution extends Pick<ActiveOptions, 'controller' | 'controllerFactory' | 'service' | 'serviceFactory' | 'operatorInvocation' | 'activityActor'> {
   cancellation: import('../../../application/controller/board-command.js').BoardCancellation;
   rootDir: string; renderProgress: (_event: Pick<ProgressEvent, 'phase' | 'agent'>) => void; operationId: string; slug: string; agent: string | null; reviewer: string | null;
+  agentRoute?: AgentRoute;
 }
 export interface LaunchOptions {
   configuration?: ParallixConfiguration;
   slug: string; worktree: string; prompt: string; preselectedAgent?: string | null;
+  agentRoute?: AgentRoute;
   agentConfig: AgentConfig;
   /** Once-materialized SQLite blocklist rows consulted by the preselection. */
   runtimeBlocklist?: NonNullable<Parameters<typeof agents.selectAgent>[1]>['runtimeBlocklist'];

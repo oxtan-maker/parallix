@@ -84,6 +84,7 @@ export interface BoardCommandRequest {
   readonly activityActor?: ExecutionActivityActor;
   /** An explicit web selection must never reroute to another family. */
   readonly pinnedAgent?: boolean;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   /** Explicit automatic-review family for `active:execute`; absent keeps automatic selection. */
   readonly reviewer?: string | null;
   readonly capabilities: ReadonlySet<Capability>;

@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { mockModule, installModuleMocks } from '../../../../lib/module-mock.js';
+import type { BoardCommandRequest } from '../../../../../src/application/controller/board-command.js';
 const active = mockModule<typeof import('../../../../../src/adapters/cli/commands/active.js')>('../../../../../src/adapters/cli/commands/active.js', import.meta.url);
 await installModuleMocks();
 test.afterEach(() => mock.restoreAll());
@@ -134,4 +135,26 @@ test('active carries repeated interrupts across admission and removes handlers (
   });
   assert.equal(observed, true);
   assert.deepEqual([process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')], before);
+});
+
+test('active dispatch carries the exact route separately from its family and refuses malformed pins (px-0097.05)', async () => {
+  const requests: Array<Pick<BoardCommandRequest, 'agent' | 'agentRoute' | 'reviewer'>> = [];
+  const exits: number[] = [];
+  const run = (pin: string) => active.default(['--implementer', pin, '--reviewer', 'claude'], {
+    inferSlugFn: explicit => { assert.equal(explicit, undefined); return 'task-route'; },
+    logFn: () => {}, errorFn: () => {}, exitFn: code => { exits.push(code); },
+    controller: {
+      canExecute: () => true,
+      dispatch: async <T>({ agent, agentRoute, reviewer }: BoardCommandRequest) => {
+        requests.push({ agent, agentRoute, reviewer });
+        return { status: 'completed', value: { agent } as T, durableEvidence: [] };
+      },
+    },
+  });
+  await run('opencode:provider/vendor/model');
+  await run('opencode:provider/');
+  assert.deepEqual(exits, [1]);
+  assert.deepEqual(requests, [{
+    agent: 'opencode', agentRoute: { agent: 'opencode', provider: 'provider', model: 'vendor/model' }, reviewer: 'claude',
+  }]);
 });

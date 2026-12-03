@@ -149,7 +149,8 @@ function createVerificationPorts(configuration?: ParallixConfiguration): ReviewP
   };
 }
 
-export function createReviewPreparationPorts(configuration?: ParallixConfiguration, missionServices?: ReviewPreparationMissionServicesPort, executionContext?: LiveMissionExecutionContext): ReviewPreparationWorkflowPorts {
+export function createReviewPreparationPorts(configuration?: ParallixConfiguration, missionServices?: ReviewPreparationMissionServicesPort,
+  executionContext?: LiveMissionExecutionContext, agentRoute?: import('../../../domain/agents.js').AgentRoute): ReviewPreparationWorkflowPorts {
   return {
     declaredGateExecution: createDeclaredGateExecution(configuration),
     fileSystem: createReviewPreparationFileSystemPorts(),
@@ -193,7 +194,10 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
         const rebaseOptions = options as Parameters<typeof rebaseBeforeReviewRound>[1];
         return rebaseBeforeReviewRound(slug, {
           ...rebaseOptions,
-          rebaseWorkflowOptions: { ...rebaseOptions.rebaseWorkflowOptions, configuration },
+          rebaseWorkflowOptions: {
+            ...rebaseOptions.rebaseWorkflowOptions, configuration,
+            ...(agentRoute ? { startAgentFn: (step, options) => startAgent(step, { ...options, configuration, agentRoute }) } : {}),
+          },
         });
       },
     },
@@ -215,7 +219,7 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
       isForgejoReviewEnabled: (rootDir) => isForgejoReviewEnabled(rootDir),
     },
     agents: {
-      startAgent: (step, options) => startAgent(step, { ...options, configuration,
+      startAgent: (step, options) => startAgent(step, { ...options, configuration, agentRoute,
         onLaunch: async event => {
           if (missionServices && executionContext) {
             const root = executionContext.missionWorktree;
@@ -250,12 +254,13 @@ function verifyReviewPreparation(...args: UseCaseArgs<"verifyReviewPreparation">
 /** Checked adapter options; lifecycle authority remains in the application use case. */
 export type ReviewPreparationAdapterOptions = PerformReviewPreparationOptions & {
   configuration?: ParallixConfiguration;
+  agentRoute?: import('../../../domain/agents.js').AgentRoute;
   /** Caller metadata retained for bound review preparation mechanisms; the use case resolves its own authority. */
   forgejoUser?: string | null;
   reviewIdentity?: string | null;
 };
 function performReviewPreparation(slug: string, options: ReviewPreparationAdapterOptions) {
-  const ports = createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext);
+  const ports = createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext, options.agentRoute);
   return new ReviewPreparationCommandUseCase(ports).performReviewPreparation(slug, options);
 }
 

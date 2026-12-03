@@ -39,6 +39,7 @@ const { createDraftWorkflowAdapter } = await import('../../../../../src/adapters
 const { runRebaseWorkflow } = await import('../../../../../src/application/rebase-workflow.js');
 const { ReviewPreparationCommandUseCase } = await import('../../../../../src/application/review-preparation-command-use-case.js');
 const { setLogger } = await import('../../../../../src/application/presentation/cli-format.js');
+const { RESUME_CAPABLE } = await import('../../../../../src/adapters/agents/launcher-selection.js');
 const { agentFamily } = await import('../../../../../src/domain/agents.js');
 const { missionId, missionLabels } = await import('../../../../../src/domain/mission.js');
 const { repositoryId } = await import('../../../../../src/domain/repository.js');
@@ -235,11 +236,10 @@ describe("relaunchable repair", () => {
   test('SC 6: resume-capable agents use session persistence via startAgent', () => {
     const agentsSource = fs.readFileSync(path.join(import.meta.dirname, '../../../../../src/adapters/agents/agents.ts'), 'utf8');
     const preparationSource = fs.readFileSync(path.join(import.meta.dirname, '../../../../../src/adapters/agents/agent-launch-preparation.ts'), 'utf8');
-    const launcherSelectionSource = fs.readFileSync(path.join(import.meta.dirname, '../../../../../src/adapters/agents/launcher-selection.ts'), 'utf8');
     const activeSource = fs.readFileSync(path.join(import.meta.dirname, '../../../../../src/adapters/cli/commands/active.ts'), 'utf8');
 
     // Verify RESUME_CAPABLE matches the current resume-capable families
-    assert.ok(launcherSelectionSource.includes("RESUME_CAPABLE = new Set(['claude', 'codex', 'custom', 'qwen'])"), 'RESUME_CAPABLE should include the current resume-capable agents');
+    assert.deepEqual(RESUME_CAPABLE, new Set(['claude', 'codex', 'custom', 'opencode', 'pi', 'qwen']));
     assert.ok(agentsSource.includes('await prepareLaunch(state, deps)'), 'startAgent delegates session preparation');
     assert.ok(preparationSource.includes('await launchSessionMarkerPort.findResumable('), 'launch preparation should query the checked session-marker port');
 

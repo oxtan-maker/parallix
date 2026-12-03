@@ -149,6 +149,7 @@ export interface RunRecord {
   readonly sourceId?: string;
   readonly revision?: string | null;
   readonly configuredModel?: string | null;
+  readonly configuredProvider?: string;
   /** Explicit causal predecessors; [] is an observed root, null/absent is historical unknown. */
   readonly dependencies?: readonly string[] | null;
   readonly execution?: { readonly pid: number; readonly processIdentity: string | null } | null;

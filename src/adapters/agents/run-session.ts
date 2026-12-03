@@ -48,6 +48,7 @@ export interface RunSessionInput {
   readonly runner?: string | null;
   readonly attempt: number;
   readonly model?: string | null;
+  readonly configuredProvider?: string;
   readonly dependencies?: readonly string[] | null;
   readonly log: (_line: string) => void;
 }
@@ -214,6 +215,7 @@ function captureRunSession(input: RunSessionInput, worktree: string, identity: A
       operationGeneration: authorizedOperationGeneration() ?? configuration.runtime.workflowGeneration ?? null,
       revision: git(['-C', worktree, 'rev-parse', 'HEAD']).stdout.trim() || null,
       configuredModel: input.model ?? null,
+      configuredProvider: input.configuredProvider,
       dependencies: input.dependencies ?? [],
       terminalHost: useTmux ? 'tmux' : 'pipe',
       hostFallbackReason: fallbackReason,

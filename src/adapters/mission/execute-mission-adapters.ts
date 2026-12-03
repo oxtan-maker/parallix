@@ -81,7 +81,7 @@ export interface ExecuteMissionRuntime {
   readonly resolveStageTelemetry: (options: NonNullable<Parameters<typeof resolveStageTelemetry>[0]>) => ReturnType<typeof resolveStageTelemetry>;
   readonly resolveReviewActionLimit: typeof resolveReviewActionLimit;
   /** Individual post-execute mechanisms. The application service owns their ordering. */
-  readonly performReviewPreparation: (slug: string, options: { forgejoUser?: string; force?: boolean; executionContext: import('../../application/ports/mission-execution-context.js').LiveMissionExecutionContext }) => ReturnType<typeof performReviewPreparation>;
+  readonly performReviewPreparation: typeof performReviewPreparation;
   /** Binds the review-loop mechanisms; the application review loop sequences them. */
   readonly reviewLoopMechanisms: typeof createReviewLoopPorts;
   readonly repairReviewPreparation: (...args: Parameters<typeof repairReviewPreparation.repairReviewPreparation>) => Promise<{ repaired: boolean; blocker?: string | null }>;
@@ -190,6 +190,7 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
       worktree: request.worktree,
       preselectedAgent: request.preselectedAgent ?? request.plan.agent ?? null,
       pinnedAgent: request.pinnedAgent,
+      agentRoute: request.agentRoute,
       agentConfig: request.plan.agentConfig as object,
       runtimeBlocklist: this._operatorBlocklist,
       taskResolution: request.taskResolution,
@@ -264,7 +265,9 @@ class ReviewPreparationExecutionAdapter implements ReviewPreparationExecutionPor
   async run(request: ReviewPreparationRunRequest): Promise<ReviewPreparationRunResult> {
     const live = liveMissionExecutionContext(request.slug, this._runtime.resolveMutationContext(request.slug, request.worktree));
     if (!live.ok) { return { ok: false, reason: 'mutation-context-unavailable', error: live.reason, recoveryAttempted: true }; }
-    const result = await this._runtime.performReviewPreparation(request.slug, { forgejoUser: request.agent, executionContext: live.context, force: request.force });
+    const result = await this._runtime.performReviewPreparation(request.slug, {
+      forgejoUser: request.agent, agentRoute: request.agentRoute, executionContext: live.context, force: request.force,
+    });
     const { gateFailure, ...reviewPreparation } = result;
     return gateFailure
       ? { ...reviewPreparation, gateFailure: { kind: 'gate-failure', ...gateFailure } }
@@ -303,10 +306,13 @@ class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
     return result.status === 0 ? result.stdout.trim() : null;
   }
   async launch(request: Parameters<ExecuteRepairLaunchPort['launch']>[0]) {
-    const status = this.available(request.agent, request.worktree);
-    if (!status.supported) { throw new Error(`Agent ${request.agent} is not available for relaunch: ${status.detail || status.reason || 'unknown'}`); }
+    if (!request.agentRoute) {
+      const status = this.available(request.agent, request.worktree);
+      if (!status.supported) { throw new Error(`Agent ${request.agent} is not available for relaunch: ${status.detail || status.reason || 'unknown'}`); }
+    }
     return agents.startAgent('active', { configuration: this._configuration,
       prompt: request.prompt, worktree: request.worktree, agent: request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
+      agentRoute: request.agentRoute,
       onLaunch: async ({ agent, model }: { agent: string; model: string | null }) => {
         await request.onAgentChanged?.(agent, model);
         fmt.log.plain(`Relaunched ${fmt.agent(agent)} for repair. Session persistence will be used if available.`);

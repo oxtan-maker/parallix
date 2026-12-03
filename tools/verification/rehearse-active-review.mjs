@@ -7,7 +7,19 @@ import { spawnSync } from 'node:child_process';
 import { initCommittedRepository } from '../../test/fixtures/git-repository.ts';
 
 const cli = process.argv[2];
-const dirtyHandoffRepair = process.argv.includes('--dirty-handoff-repair');
+const registeredRoutes = [
+  { agent: 'opencode', provider: 'openai', model: 'vendor/pinned-model' },
+  { agent: 'opencode', provider: 'openai', model: 'alternate-model' },
+  { agent: 'opencode', provider: 'alternate', model: 'vendor/pinned-model' },
+  { agent: 'codex', provider: 'openai', model: 'vendor/pinned-model' },
+];
+const exactPin = process.argv.find(arg => arg.startsWith('--exact-implementer='))?.slice('--exact-implementer='.length)
+  ?? (process.argv.includes('--exact-implementer') ? 'opencode:openai/vendor/pinned-model' : undefined);
+const exactRoute = registeredRoutes.find(route => `${route.agent}:${route.provider}/${route.model}` === exactPin);
+assert.ok(!exactPin || exactRoute, 'choose a registered rehearsal route');
+const exactImplementer = exactRoute !== undefined;
+const exactModel = exactRoute && (exactRoute.agent === 'opencode' ? `${exactRoute.provider}/${exactRoute.model}` : exactRoute.model);
+const dirtyHandoffRepair = exactImplementer || process.argv.includes('--dirty-handoff-repair');
 const aggregateIntegrationRebound = process.argv.includes('--aggregate-integration-rebound');
 const integrationRebound = process.argv.includes('--integration-rebound') || aggregateIntegrationRebound;
 const preferredReviewerFallback = process.argv.includes('--preferred-reviewer-fallback');
@@ -37,12 +49,16 @@ const env = { ...process.env, PARALLIX_HOME: path.join(scratch, 'home'),
   REHEARSAL_STATE: scratch, REHEARSAL_COUNTS: countFile,
   PARALLIX_TEST_COVERAGE: 'true', FORCE_COLOR: '0', PARALLIX_NO_TUI: '1' };
 if (dirtyHandoffRepair) env.REHEARSAL_DIRTY_HANDOFF_REPAIR = '1';
+if (exactImplementer) {
+  env.REHEARSAL_EXACT_IMPLEMENTER = '1';
+  env.CODEX_HOME = path.join(scratch, 'codex-home');
+}
 if (integrationRebound) env.REHEARSAL_INTEGRATION_REBOUND = '1';
 if (aggregateIntegrationRebound) env.REHEARSAL_AGGREGATE_INTEGRATION_REBOUND = '1';
 for (const key of ['NODE_OPTIONS', 'NODE_V8_COVERAGE', 'PI_BIN', 'CLAUDE_BIN', 'CODEX_BIN', 'PARALLIX_AGENT_LAUNCH', 'PARALLIX_WORKFLOW_OPERATION', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_OPERATION_CAPTURE', 'PARALLIX_MISSION_TERMINAL', 'PARALLIX_MISSION_SOCKET']) delete env[key];
 if (preferredReviewerFallback) env.CLAUDE_BIN = claudeAgent;
-if (oneReviewer) env.CLAUDE_BIN = claudeAgent;
-if (preferredReviewerFallback || oneReviewer) env.PATH = scratch + path.delimiter + env.PATH;
+if (oneReviewer || exactImplementer) env.CLAUDE_BIN = claudeAgent;
+if (preferredReviewerFallback || oneReviewer || exactImplementer) env.PATH = scratch + path.delimiter + env.PATH;
 if (lostReviewerRestart) env.REHEARSAL_LOST_REVIEWER_RESTART = '1';
 if (reviewerStartupRecovery) env.REHEARSAL_REVIEWER_STARTUP_RECOVERY = '1';
 if (reviewOpinionFile) env.REHEARSAL_EXPECTED_REVIEW_OPINION_FILE = reviewOpinionFile;
@@ -58,7 +74,7 @@ const run = (cwd, args) => {
 };
 try {
   fs.mkdirSync(root);
-  if (dirtyHandoffRepair) {
+  if (dirtyHandoffRepair && !exactImplementer) {
     const bin = path.join(scratch, 'bin');
     fs.mkdirSync(bin);
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
@@ -79,6 +95,7 @@ exec '${realGit}' "$@"
   }
 
   fs.writeFileSync(agent, '#!' + process.execPath + '\n' + fs.readFileSync(path.join(import.meta.dirname, 'rehearsal-agent.cjs'), 'utf8'), { mode: 0o755 });
+  if (exactRoute?.agent === 'codex') { fs.copyFileSync(agent, path.join(scratch, 'codex')); }
   if (preferredReviewerFallback) {
     fs.writeFileSync(claudeAgent, `#!${process.execPath}
 const fs = require('node:fs');
@@ -88,7 +105,7 @@ fs.appendFileSync(path.join(process.env.REHEARSAL_STATE, 'preferred-reviewer-lau
 console.log(JSON.stringify({ type: 'rate_limit_event', api_error_status: 429, api_error: 'usage_limit_reached', rate_limit_info: { status: 'rejected', resetsAt: '2099-01-01T00:00:00.000Z' }, diagnostic: 'controlled disposable failure' }));
 process.exit(1);
 `, { mode: 0o755 });
-  } else if (oneReviewer) {
+  } else if (oneReviewer || exactImplementer) {
     fs.copyFileSync(agent, claudeAgent);
     fs.chmodSync(claudeAgent, 0o755);
   }
@@ -104,7 +121,8 @@ process.exit(1);
   ].join('\n');
   initCommittedRepository(root, {
     'config/agents.json': JSON.stringify({ steps: Object.fromEntries(['draft', 'active', 'review', 'integrate'].map(step => [step, {
-      eligible: step === 'review' ? (oneReviewer ? ['claude'] : preferredReviewerFallback ? ['claude', 'custom'] : ['custom']) : ['custom'],
+      eligible: step === 'review' ? (exactRoute ? [exactRoute.agent, 'claude'] : oneReviewer ? ['claude'] : preferredReviewerFallback ? ['claude', 'custom'] : ['custom'])
+        : step === 'active' && exactRoute ? [exactRoute.agent] : ['custom'],
     }])) }),
     '.gitignore': 'node_modules\ncoverage\n',
     ['backlog/tasks/' + slug + ' - Unit-rehearsal.md']: '---\nid: TASK-UNIT-REHEARSAL\ntitle: Unit rehearsal\nstatus: backlog\nassignee: []\nlabels: [ai_sdlc]\ndependencies: []\n---\n\nDisposable verification rehearsal.\n',
@@ -120,7 +138,11 @@ process.exit(1);
       ...(configureReviewOpinion ? { prompts: { reviewOverride: 'prompts/review.md' } } : {}),
       terminal: { host: 'pipe' },
       tasks: { provider: 'backlog-md', storage: 'backlog' },
-      agents: { models: { custom: 'stub/custom' }, runners: { custom: 'opencode' } },
+      agents: {
+        models: { custom: 'stub/custom', ...(exactImplementer ? { opencode: 'stub/default', codex: 'default' } : {}) },
+        runners: { custom: 'opencode' },
+        ...(exactImplementer ? { routes: registeredRoutes } : {}),
+      },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       verification: { command: './scripts/verify-local.sh all', defaultArea: 'all' },
       review: { provider: 'none', tmpDir: path.join(scratch, 'review') },
@@ -141,7 +163,8 @@ process.exit(1);
 
   fs.symlinkSync(path.join(repository, 'node_modules'), path.join(root, 'node_modules'));
   fs.symlinkSync(path.join(repository, 'node_modules'), path.join(worktree, 'node_modules'));
-  const activeArgs = ['active', slug, '--implementer', 'custom', ...(preferredReviewerFallback ? ['--reviewer', 'claude'] : [])];
+  const activeArgs = ['active', slug, '--implementer', exactPin ?? 'custom',
+    ...(preferredReviewerFallback ? ['--reviewer', 'claude'] : [])];
   const activeResult = reviewerStartupRecovery ? invoke(worktree, activeArgs) : null;
   if (reviewerStartupRecovery) {
     assert.notEqual(activeResult.status, 0, 'controlled reviewer startup must stop the public active workflow');
@@ -159,7 +182,8 @@ process.exit(1);
   } else {
     run(worktree, activeArgs);
     const approved = JSON.parse(run(worktree, ['status', slug, '--json']));
-    assert.equal(approved.missionStatus, 'integration');
+    if (exactImplementer) { assert.equal(approved.review.phase, 'approved'); }
+    else { assert.equal(approved.missionStatus, 'integration'); }
     if (oneReviewer) {
       assert.equal(approved.review.progress.requiredApprovals, 1);
       assert.equal(approved.review.progress.independentAvailable, 1);
@@ -184,7 +208,7 @@ process.exit(1);
       assert.equal(new Set(reviewLaunches.map(launch => launch.sessionID)).size, reviewLaunches.length, 'every reviewer restart uses a fresh native session');
       if (lostReviewerRestart) assert.ok(fs.existsSync(path.join(scratch, 'lost-reviewer')));
     }
-  if (!oneReviewer && !preferredReviewerFallback) {
+  if (!oneReviewer && !preferredReviewerFallback && !exactImplementer) {
     assert.equal(approved.review.progress.mode, 'same-agent');
     assert.equal(approved.review.progress.requiredApprovals, 1);
     assert.equal(approved.review.progress.independentAvailable, 0);
@@ -221,16 +245,35 @@ process.exit(1);
     assert.equal(reviews[1].fixedResolutionPresent, true, 'post-fix artifact carries the authoritative resolution');
     console.log(JSON.stringify({ lifecycle: 'public-review-preferred-runtime-fallback', invocation: 'px active task-unit-rehearsal --implementer custom --reviewer claude', preferredLaunches: 1, actualReviewer: 'custom', reviewerLaunches: reviews, nonReviewOpinionCounts: nonReviews.map(launch => ({ mode: launch.mode, count: launch.reviewOpinionCount })), incompleteArtifactRetries: 0, operatorState: env.PARALLIX_HOME, disposableRepository: root }, null, 2));
   } else if (dirtyHandoffRepair) {
-    const observed = fs.readFileSync(path.join(scratch, 'before-rebase'), 'utf8');
-    assert.equal(observed, 'workflow(' + slug + '): auto-commit mission artifacts before handoff\nuntracked repair output\n');
+    const observed = exactImplementer ? '' : fs.readFileSync(path.join(scratch, 'before-rebase'), 'utf8');
+    if (!exactImplementer) {
+      assert.equal(observed, 'workflow(' + slug + '): auto-commit mission artifacts before handoff\nuntracked repair output\n');
+    }
     assert.equal(fs.readFileSync(path.join(worktree, 'src/value.js'), 'utf8'), 'export const value = 2;\n');
     assert.equal(fs.existsSync(path.join(worktree, 'src/remove.js')), false);
     assert.equal(spawnSync('git', ['show', 'HEAD:src/renamed file.js'], { cwd: worktree, encoding: 'utf8' }).stdout, 'rename\n');
     assert.equal(fs.readFileSync(path.join(root, 'src/value.js'), 'utf8'), 'export const value = 0;\n');
     const log = fs.readFileSync(path.join(scratch, 'cli.log'), 'utf8');
-    assert.ok(log.includes('Mission changes committed before handoff verification and rebase.'));
+    assert.match(log, /Mission changes committed before (handoff|review preparation) verification and rebase\./);
     const rows = fs.readFileSync(countFile, 'utf8').trim().split('\n').map(JSON.parse);
-    console.log(JSON.stringify({ lifecycle: 'active-gate-failure-dirty-repair-autocommit-review-public-rebase', rebaseMode: 'explicit public CLI rebase before reviewer approval; provider none skips automatic pre-review rebase', beforeRebase: observed.trim().split('\n'), unitRuns: rows, status: approved.missionStatus, primaryImplementationUnchanged: true }, null, 2));
+    if (exactRoute) {
+      assert.equal(approved.assignee, exactRoute.agent);
+      assert.deepEqual(approved.review.progress.selected, ['claude']);
+      const launches = fs.readFileSync(path.join(scratch, 'agent-launches.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+      const implementation = launches.filter(launch => launch.mode === 'execute after lock' || launch.preReviewGateRepair);
+      assert.deepEqual(implementation.map(launch => launch.preReviewGateRepair), [false, true]);
+      assert.deepEqual(implementation.map(({ args }) => args[args.indexOf('-m') + 1]), [exactModel, exactModel]);
+      const retained = JSON.parse(run(worktree, ['history', slug, 'list', '--json']))
+        .map(item => item.record).filter(record => record.family === exactRoute.agent);
+      assert.deepEqual(retained.map(record => [record.runner, record.configuredModel, record.configuredProvider]), [
+        [exactRoute.agent, exactModel, exactRoute.provider], [exactRoute.agent, exactModel, exactRoute.provider],
+      ]);
+      assert.equal(new Set(retained.map(record => record.runId)).size, 2);
+      console.log(JSON.stringify({ invocation: `px ${activeArgs.join(' ')}`, implementationAndRepairModel: exactModel,
+        retainedRuns: retained.map(record => record.runId), reviewer: 'claude' }));
+    } else {
+      console.log(JSON.stringify({ lifecycle: 'active-gate-failure-dirty-repair-autocommit-review-public-rebase', rebaseMode: 'explicit public CLI rebase before reviewer approval; provider none skips automatic pre-review rebase', beforeRebase: observed.trim().split('\n'), unitRuns: rows, status: approved.missionStatus, primaryImplementationUnchanged: true }, null, 2));
+    }
   } else {
     const before = fs.readFileSync(countFile, 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(before.some(row => row.covered), false);

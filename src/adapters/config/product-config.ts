@@ -15,8 +15,10 @@ import type { GithubPublishConfig } from '../../application/ports/github-publish
 import type { VerificationPolicyConfiguration } from '../../application/ports/verification-policy.js';
 import { verificationPolicyConfig } from './verification-policy.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../../application/ports/review-action-history.js';
+import { parseAgentRoute, type AgentRoute } from '../../domain/agents.js';
 
 const REQUIRED_ADAPTER_KEYS = ['tasks', 'missions', 'verification', 'review', 'agents'] as const;
+export const PROVIDER_QUALIFIED_RUNNERS: ReadonlySet<string> = new Set(['opencode', 'pi']);
 
 /**
  * The task providers this release implements. Backlog Markdown is the only
@@ -354,6 +356,7 @@ function validateAgentsSection(section: unknown, issues: string[]): void {
     issues.push('adapters.agents.maxConcurrentCustom must be a positive integer');
   }
   validateAgentModels(section, issues);
+  validateAgentRoutes(section, issues);
   validateRunnerSelection(section, issues);
   validateSubagents(section, issues);
 }
@@ -411,10 +414,43 @@ function validateRunnerSelection(agents: PlainObject, issues: string[]): void {
       issues.push('adapters.agents.runners may only contain "custom"');
     }
   }
-  if ('custom' in runners && typeof runners.custom !== 'string') {
+  if (!('custom' in runners)) { return; }
+  if (typeof runners.custom !== 'string') {
     issues.push('adapters.agents.runners.custom must be a string');
-  } else if ('custom' in runners && runners.custom !== 'opencode' && runners.custom !== 'pi') {
+  } else if (!PROVIDER_QUALIFIED_RUNNERS.has(runners.custom)) {
     issues.push('adapters.agents.runners.custom must be one of "opencode", "pi"');
+  }
+}
+
+function hasAgentRouteFields(entry: unknown): entry is AgentRoute {
+  return isPlainObject(entry) && Object.keys(entry).length === 3 &&
+    typeof entry.agent === 'string' && typeof entry.provider === 'string' && typeof entry.model === 'string';
+}
+
+function validateAgentRoutes(agents: PlainObject, issues: string[]): void {
+  if (!('routes' in agents)) { return; }
+  if (!Array.isArray(agents.routes)) {
+    issues.push('adapters.agents.routes must be an array');
+    return;
+  }
+  const seen = new Set<string>();
+  for (const [index, entry] of agents.routes.entries()) {
+    const label = `adapters.agents.routes[${index}]`;
+    if (!hasAgentRouteFields(entry)) {
+      issues.push(`${label} must contain agent, provider and model strings`);
+      continue;
+    }
+    const { agent, provider, model } = entry;
+    const pin = `${agent}:${provider}/${model}`;
+    const parsed = parseAgentRoute(pin);
+    if (!parsed || parsed.agent !== agent || parsed.provider !== provider || parsed.model !== model) {
+      issues.push(`${label} must form a valid agent:provider/model pin`);
+    } else if (agent !== 'custom' && !PROVIDER_QUALIFIED_RUNNERS.has(agent) && !(agent === 'codex' && provider === 'openai')) {
+      issues.push(`${label} has no supported provider dispatch for ${agent}:${provider}`);
+    } else if (seen.has(pin)) {
+      issues.push(`${label} duplicates route ${pin}`);
+    }
+    seen.add(pin);
   }
 }
 
@@ -859,13 +895,19 @@ export function resolveAgentModel(agentFamily: string, rootDir: string = process
   return typeof model === 'string' && model.length > 0 ? model : null;
 }
 
+export function isRegisteredAgentRoute(rootDir: string, route: AgentRoute): boolean {
+  const agents = loadEffectiveConfig(rootDir).adapters.agents as PlainObject;
+  const routes = agents.routes as AgentRoute[] | undefined;
+  return routes?.some(entry => entry.agent === route.agent && entry.provider === route.provider && entry.model === route.model) ?? false;
+}
+
 export function resolveCustomRunner(rootDir: string = process.cwd()): string {
   // Launcher discovery checks the runner without loading a verification artifact.
   const { config } = loadWorkflowConfig(rootDir);
   if (!isPlainObject(config) || validateWorkflowConfig(config).length > 0) {return 'opencode';}
   const adapters = config.adapters as { agents?: { runners?: PlainObject } } | undefined;
   const customRunner = adapters?.agents?.runners?.custom;
-  return typeof customRunner === 'string' && ['opencode', 'pi'].includes(customRunner) ? customRunner : 'opencode';
+  return typeof customRunner === 'string' && PROVIDER_QUALIFIED_RUNNERS.has(customRunner) ? customRunner : 'opencode';
 }
 
 export function resolveMaxConcurrentCustom(rootDir: string = process.cwd()): number {

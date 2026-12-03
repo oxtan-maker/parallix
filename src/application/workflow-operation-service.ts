@@ -261,7 +261,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
           reviewer: request.reviewer ?? null, originalStatus: loaded.mission.status,
           previousAssignee: loaded.mission.assignee, owner: null, createdAt: now, updatedAt: now, reason: null,
         }), actor: request.actor, invocation: request.invocation, requestedAgent: request.agent, pinnedAgent: request.pinnedAgent,
-          activityActor: request.activityActor, reviewOperatorResume: reviewOperatorResume ?? undefined };
+          agentRoute: request.agentRoute, activityActor: request.activityActor, reviewOperatorResume: reviewOperatorResume ?? undefined };
         if (command === 'active:execute' && agent) {
           const activation = await new ExecutionStartService(this._missions).start(loaded.mission.id, agent, operation.id, loaded.version);
           operation = { ...operation, activationVersion: activation.version };
@@ -308,6 +308,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     const request: BoardCommandRequest = {
       operationId: operation.id, missionId: operation.missionId, kind: operation.command,
       capabilities: new Set([operation.command]), agent: operation.command === 'active:execute' ? operation.agent : operation.requestedAgent ?? null, pinnedAgent: operation.pinnedAgent, reviewer: operation.reviewer,
+      agentRoute: operation.agentRoute,
       actor: workflowOperationActor(operation), activityActor: operation.activityActor, detached: false,
     };
     let outcome: ApplicationOutcome<unknown>;

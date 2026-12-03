@@ -330,6 +330,7 @@ export class BoardCommandController implements BoardCommandDispatcher {
       slug: request.missionId.toLowerCase(),
       agent: request.agent ?? undefined,
       pinnedAgent: request.pinnedAgent,
+      agentRoute: request.agentRoute,
       reviewer: request.reviewer ?? undefined,
       capabilities: request.capabilities,
       cancellation: request.cancellation,

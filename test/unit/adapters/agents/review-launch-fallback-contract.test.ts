@@ -7,8 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fakeLauncher } from '../../../lib/agent-mock.js';
+import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { eligibleAgentsForStep, startAgent } from '../../../../src/adapters/agents/agents.js';
 import { fingerprintSessionRoute } from '../../../../src/adapters/agents/agent-launch-authority.js';
+import { resolveConfiguredAgentRoute } from '../../../../src/adapters/agents/launcher-selection.js';
 import { setBubblewrapProbeForTest } from '../../../../src/adapters/process/bubblewrap.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { AgentPoolExhaustedError, agentFamily } from '../../../../src/domain/agents.js';
@@ -20,6 +22,74 @@ import { normalizeProviderFailure } from '../../../../src/adapters/process/failu
 import { missionRunsDir } from '../../../../src/adapters/filesystem/run-history-store.js';
 import type { OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
 import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, recordedLaunches } from '../../../../src/application/run-launch-history.js';
+
+test('exact routes dispatch their registered model and provider without family fallback (px-0097.05)', async t => {
+  const worktree = registeredMkdtemp('explicit-routes-');
+  const configuration = resolveConfiguration({ PARALLIX_HOME: worktree });
+  setBubblewrapProbeForTest(() => true);
+  t.after(() => setBubblewrapProbeForTest(null));
+  const routes = [
+    { agent: 'opencode', provider: 'p1', model: 'vendor/m1', runner: 'opencode' },
+    { agent: 'opencode', provider: 'p1', model: 'm2', runner: 'opencode' },
+    { agent: 'opencode', provider: 'p2', model: 'vendor/m1', runner: 'opencode' },
+    { agent: 'pi', provider: 'p1', model: 'vendor/m1', runner: 'pi' },
+    { agent: 'custom', provider: 'p1', model: 'vendor/m1', runner: 'pi' },
+  ];
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+    routes: routes.map(({ runner: _runner, ...route }) => route),
+    models: { opencode: 'p1/default', custom: 'legacy/custom' }, runners: { custom: 'pi' },
+  } } }));
+  const launched: Array<string | null | undefined> = [];
+  let blockedModel: string | undefined;
+  const options = {
+    configuration, worktree, prompt: 'fixture', log: () => {},
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['opencode', 'pi', 'custom'], tried, new Set()),
+    assertAgentSupportedFn: () => {}, selectAgentFn: () => assert.fail('unexpected fallback'),
+    isAgentBlockedFn: (family, route) => family === 'opencode' && route?.provider === 'p1' && route.model === blockedModel,
+    launchAgentFn: ({ model }) => {
+      launched.push(model);
+      return { result: { status: 0, stdout: '', stderr: '' } };
+    },
+  } satisfies StartAgentOptions;
+  for (const { runner, ...route } of routes) {
+    const resolved = resolveConfiguredAgentRoute(route.agent, worktree, configuration, undefined, route);
+    assert.equal(resolved.runner, runner);
+    assert.equal(typeof resolved.launcher, 'function');
+    assert.equal((await startAgent('act-on-review', { ...options, agentRoute: route })).agent, route.agent);
+  }
+  const { runner: _runner, ...exact } = routes[0];
+  blockedModel = 'm2';
+  await assert.rejects(startAgent('act-on-review', { ...options, agentRoute: { ...exact, model: blockedModel } }),
+    { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'route p1/m2 currently blocked by the block authority' });
+  await assert.rejects(startAgent('active', { ...options, agentRoute: { ...exact, model: 'unregistered' } }),
+    { code: 'PINNED_AGENT_UNAVAILABLE', message: /not registered/ });
+  await assert.rejects(startAgent('active', {
+    ...options, agentRoute: exact, assertAgentSupportedFn: () => {
+      throw Object.assign(new Error('missing launcher fixture'), { code: 'LAUNCHER_UNAVAILABLE' });
+    },
+  }), { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'missing launcher fixture' });
+  await startAgent('active', { ...options, agent: 'opencode' });
+  await startAgent('active', { ...options, agent: 'custom' });
+  assert.deepEqual(launched, ['p1/vendor/m1', 'p1/m2', 'p2/vendor/m1', 'p1/vendor/m1', 'p1/vendor/m1', 'p1/default', 'legacy/custom']);
+});
+
+test('repair refuses both family and exact pins outside active eligibility (px-0097.05)', async () => {
+  const worktree = registeredMkdtemp('excluded-route-pin-');
+  const route = { agent: 'opencode', provider: 'p1', model: 'm1' };
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { routes: [route] } } }));
+  const options = {
+    configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, prompt: 'repair', log: () => {},
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['custom'], tried, new Set()),
+    assertAgentSupportedFn: () => {},
+    isAgentBlockedFn: () => false,
+    selectAgentFn: () => assert.fail('an excluded pin must not select a fallback'),
+    launchAgentFn: () => assert.fail('an excluded pin must not launch'),
+  } satisfies StartAgentOptions;
+  for (const pin of [{ agent: route.agent, pinnedAgent: true }, { agentRoute: route }]) {
+    await assert.rejects(startAgent('act-on-review', { ...options, ...pin }),
+      { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'excluded by active agent policy' });
+  }
+});
 
 // Regression provenance: TASK-1036.
 
@@ -425,7 +495,6 @@ import { tryAcquireCustomCapacity, activeCustomCapacityCount } from '../../../..
 import { clearCustomAdmissionStateCache } from '../../../../src/adapters/sqlite/custom-admission-state.js';
 import { admitCustomCapacity } from '../../../../src/adapters/agents/agent-launch-preparation.js';
 import type { StartAgentLoopDeps } from '../../../../src/adapters/agents/agent-launch-context.js';
-import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 
 const customCapacity = mockModule<typeof import('../../../../src/adapters/agents/custom-capacity.js')>(

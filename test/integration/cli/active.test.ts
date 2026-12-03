@@ -407,7 +407,7 @@ test('active() exits non-zero with usage text when --implementer is missing its 
   }).catch(err => { if (err.message !== '__stop__') { throw err; } });
 
   assert.equal(exitCode.value, 1);
-  assert.ok(errors.some(msg => msg.includes('px active <slug> --implementer <family>')));
+  assert.ok(errors.some(msg => msg.includes('px active <slug> --implementer <family|agent:provider/model>')));
 });
 
 test('active() does not pre-write backlog state before the execute agent actually launches', async () => {

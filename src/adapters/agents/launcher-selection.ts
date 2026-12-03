@@ -13,11 +13,12 @@ import { startOpencodeAgent, resolveOpencodeCommand } from './opencode.js';
 import { startPiAgent, resolvePiCommand } from './pi.js';
 import { startQwenAgent, resolveQwenCommand } from './qwen.js';
 import { CONFIG_PATH, readAgentConfig, isAgentBlocked, type AgentConfig, type ReadAgentConfigOptions } from './agent-config.js';
-import { resolveAgentModel, resolveCustomRunner } from '../config/product-config.js';
+import { isRegisteredAgentRoute, PROVIDER_QUALIFIED_RUNNERS, resolveAgentModel, resolveCustomRunner } from '../config/product-config.js';
+import { PinnedAgentUnavailableError } from './agent-launch-context.js';
 import { originatingCodexStateRoot } from '../config/state-homes.js';
 import { isPersistedAgentBlocked } from './agent-block-authority.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
-import { agentPolicyStep, agentFamily, selectAgent as selectFromSnapshot, selectionPolicy, splitProviderModel, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentBlockRoute, type AgentSelectionSnapshot } from '../../domain/agents.js';
+import { agentPolicyStep, agentFamily, selectAgent as selectFromSnapshot, selectionPolicy, splitProviderModel, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentBlockRoute, type AgentRoute, type AgentSelectionSnapshot } from '../../domain/agents.js';
 
 interface LauncherStatus {
   agent: string;
@@ -61,12 +62,29 @@ export function resolveConfiguredAgentRoute(
   worktree = process.cwd(),
   configuration = DEFAULT_CONFIGURATION,
   resolveModel = resolveAgentModel,
+  exact?: AgentRoute,
 ) {
   const runner = agent === 'custom' ? resolveCustomRunner(worktree) : agent;
-  const model = resolveModel(agent, worktree);
-  const qualifiedModel = runner === 'opencode' || runner === 'pi' ? splitProviderModel(model) : undefined;
+  const providerQualified = PROVIDER_QUALIFIED_RUNNERS.has(runner);
+  const model = exact
+    ? (providerQualified ? `${exact.provider}/${exact.model}` : exact.model)
+    : resolveModel(agent, worktree);
+  const qualifiedModel = providerQualified ? splitProviderModel(model) : undefined;
   const blockRoute = resolveAgentBlockRoute(runner, model, qualifiedModel, worktree, configuration);
-  return { runner, launcher: LAUNCHERS[runner], model, provider: qualifiedModel?.provider ?? null, blockRoute };
+  if (exact) {
+    assertExactAgentRoute(agent, worktree, exact, blockRoute);
+  }
+  return { runner, launcher: LAUNCHERS[runner], model, provider: exact?.provider ?? qualifiedModel?.provider ?? null, blockRoute };
+}
+
+function assertExactAgentRoute(agent: string, worktree: string, exact: AgentRoute, blockRoute: AgentBlockRoute | undefined) {
+  const identity = `${exact.agent}:${exact.provider}/${exact.model}`;
+  if (agent !== exact.agent || !isRegisteredAgentRoute(worktree, exact)) {
+    throw new PinnedAgentUnavailableError(agent, `route ${identity} is not registered in workflow.config.json`);
+  }
+  if (blockRoute?.provider !== exact.provider || blockRoute.model !== exact.model) {
+    throw new PinnedAgentUnavailableError(agent, `launcher cannot establish provider ${exact.provider} for route ${identity}`);
+  }
 }
 
 /** Only use route identities established before the provider starts. */
@@ -78,7 +96,7 @@ function resolveAgentBlockRoute(
   configuration: ParallixConfiguration,
 ): AgentBlockRoute | undefined {
   if (!model?.trim()) { return undefined; }
-  if (runner === 'opencode' || runner === 'pi') {
+  if (PROVIDER_QUALIFIED_RUNNERS.has(runner)) {
     return qualifiedModel?.model.trim() && qualifiedModel.provider.trim() ? qualifiedModel : undefined;
   }
   if (runner === 'codex' && usesDefaultCodexProvider(worktree, configuration)) {
@@ -95,7 +113,7 @@ function usesDefaultCodexProvider(worktree: string, configuration: ParallixConfi
   }
 }
 
-const RESUME_CAPABLE = new Set(['claude', 'codex', 'custom', 'qwen']);
+const RESUME_CAPABLE = new Set(['claude', 'codex', 'custom', 'opencode', 'pi', 'qwen']);
 const HEALTH_PROBE_ARGS: {[key: string]: string[]} = Object.freeze({
   codex: ['--help'],
   claude: ['--help'],
@@ -238,7 +256,7 @@ function selectAgent(step: string, options: AgentSelectionOptions = {}): string 
 }
 
 function assertAgentSupported(agent: string, worktree?: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION) {
-  if (!LAUNCHERS[agent]) {
+  if (!Object.hasOwn(LAUNCHERS, agent)) {
     // Special case: custom is valid but dispatches to a real runner
     if (agent === 'custom') {
       const runner = resolveCustomRunner(worktree);
@@ -250,7 +268,7 @@ function assertAgentSupported(agent: string, worktree?: string, configuration: P
       }
     } else {
       const error = new Error(
-        `Unknown agent: "${fmt.agent(agent)}". Supported agents: ${WORKFLOW_AGENT_NAMES.join(', ')}.`
+        `Unknown agent: "${fmt.agent(agent)}". Supported agents: ${[...Object.keys(LAUNCHERS), 'custom'].join(', ')}.`
       );
       throw Object.assign(error, { code: 'UNKNOWN_AGENT' });
     }

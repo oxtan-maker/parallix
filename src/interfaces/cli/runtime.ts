@@ -278,7 +278,7 @@ Usage: px <command> [args]
 
 ${fmt.bold('Core Commands:')}
   draft [<slug>] [--agent <family>]  Mission setup automation; use --agent to select the draft implementer family.
-  active [<slug>] [--implementer <family>] [--reviewer <family>]  Run preflight and launch the execute agent; --implementer selects its family, while --reviewer is the preferred first reviewer and may fall back to the next configured eligible independent family at runtime (omitted = automatic selection). Restrict review eligibility or stop and resume with px review --reviewer <family> for manual control.
+  active [<slug>] [--implementer <family|agent:provider/model>] [--reviewer <family>]  Run preflight and launch the execute agent. --implementer accepts a family or an exact route registered in workflow.config.json. An exact route also pins review-preparation repairs. --reviewer is the preferred first reviewer and may fall back to the next configured eligible independent family at runtime (omitted = automatic selection). Restrict review eligibility or resume with px review --reviewer <family> for manual control.
   review [options]  From the mission worktree, create or resume review and retained repair from Mission state; --status inspects without running review.
   integrate [<slug>] [--dry-run]  Record human approval and land when POMDP selects merge and recorded tests cover the candidate. Other verification actions return to the review workflow. --dry-run reports recorded readiness without writes.
 

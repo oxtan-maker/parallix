@@ -27,6 +27,7 @@ export interface ExecuteReviewPreparationRequest {
   readonly slug: string;
   readonly worktree: string;
   readonly agent: string;
+  readonly agentRoute?: import('../domain/agents.js').AgentRoute;
   /** Explicit automatic-review family; carried unchanged through review preparation retries. */
   readonly reviewer?: string;
   readonly taskFile: string | null;
@@ -196,6 +197,7 @@ export class ExecuteReviewPreparationService {
       },
       startAgent: async (_step, options) => this._ports.repairLaunch.launch({
         slug: request.slug, worktree: request.worktree, agent: request.agent,
+        agentRoute: request.agentRoute,
         prompt: typeof options.prompt === 'function' ? options.prompt(request.agent) : String(options.prompt ?? ''),
         sessionPolicy: options.sessionPolicy,
         onAgentChanged: async (agent, model) => { await request.onImplementerLaunched?.(agent); await request.onAgentLaunched?.(agent, 'review-response', model); },

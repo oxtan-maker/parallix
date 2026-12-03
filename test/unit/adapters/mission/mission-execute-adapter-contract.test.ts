@@ -3,7 +3,6 @@ import { missionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
-import type { LiveMissionExecutionContext } from '../../../../src/application/ports/mission-execution-context.js';
 import { missionVersion, type MissionTransitionStore } from '../../../../src/application/domain-ports.js';
 import type { ExecuteMissionRuntime } from '../../../../src/adapters/mission/execute-mission-adapters.js';
 import type { ExecuteMissionRequest } from '../../../../src/application/execute-mission-service.js';
@@ -305,18 +304,17 @@ describe('Execute Mission adapters', () => {
     assert.equal(windows[0].sinceMs, Date.parse('2026-07-20T10:00:00Z'));
   });
 
-  test("typed review preparation adapter forwards the resolved task file and returns the pipeline verdict", async () => {
-    const seen: Array<unknown[]> = [];
+  test('review preparation adapter forwards the resolved context and optional route and returns the pipeline verdict', async () => {
+    const seen: Parameters<ExecuteMissionRuntime['performReviewPreparation']>[] = [];
     const ports = createExecuteMissionPorts('/repo', { missionTransitionStore: transitionStore }, runtimeStub({
-      async performReviewPreparation(...args: unknown[]) { seen.push(args); return { ok: false as const }; },
+      async performReviewPreparation(...args) { seen.push(args); return { ok: false as const }; },
     }));
-    const onAgentLaunched = async () => {};
-    const onAutonomousStop = async () => {};
-    const verdict = await ports.reviewPreparationExecution.run({ slug: 'task-1', worktree: '/worktree', agent: 'codex' });
-    assert.equal(verdict.ok, false);
-    assert.deepEqual(seen[0], [
-      'task-1', { forgejoUser: 'codex', executionContext: missionExecutionContext({ missionId: 'task-1', missionWorktree: '/worktree' }), force: undefined },
-    ]);
+    const executionContext = missionExecutionContext({ missionId: 'task-1', missionWorktree: '/worktree' });
+    for (const agentRoute of [undefined, { agent: 'codex', provider: 'openai', model: 'pinned-model' }]) {
+      const verdict = await ports.reviewPreparationExecution.run({ slug: 'task-1', worktree: '/worktree', agent: 'codex', agentRoute });
+      assert.equal(verdict.ok, false);
+      assert.deepEqual(seen.pop(), ['task-1', { forgejoUser: 'codex', agentRoute, executionContext, force: undefined }]);
+    }
   });
 
   test('review preparation rejects an inconsistent mutation context before the pipeline', async () => {
@@ -407,7 +405,7 @@ describe('Execute Mission characterization', () => {
       resolveStageTelemetry() { calls.push('telemetry'); return null; },
       resolveReviewActionLimit() { return 40; },
       async validateCheckpointsBeforeReviewPreparation() { return { ok: true as const }; },
-      async performReviewPreparation(slug: string, options: { executionContext: LiveMissionExecutionContext; forgejoUser?: string }) {
+      async performReviewPreparation(slug, options) {
         calls.push(`review-preparation:${slug}:${options.executionContext.missionWorktree}:${options.forgejoUser}`);
         return { ok: true as const };
       },
@@ -576,7 +574,7 @@ describe('Execute Mission characterization', () => {
   test("execute workflow: a review preparation relaunch retry that recovers still completes the launch", async () => {
     let reviewPreparationAttempts = 0;
     const { runtime, calls, transitionStore } = executeFixture({
-      async performReviewPreparation(slug: string, options: { executionContext: LiveMissionExecutionContext; forgejoUser?: string }) {
+      async performReviewPreparation(slug, options) {
         reviewPreparationAttempts++;
         calls.push(`review-preparation:${slug}:${options.executionContext.missionWorktree}:${options.forgejoUser}`);
         // The relaunch/retry loop lives inside the handoff mechanism; the
