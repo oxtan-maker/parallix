@@ -47,16 +47,15 @@ import * as post from './integrate-post.js';
 import type { IntegrateWorkflowPorts } from '../../../application/ports/integrate-workflow.js';
 
 function createIntegrationGateRunner(configuration: ParallixConfiguration | undefined,
-  policyFactory: VerificationActionPolicyFactory | undefined,
-  operatorInvocation: boolean): typeof repositoryGates.runPhaseGates {
-  return (phase, options) => {
+  policyFactory: VerificationActionPolicyFactory | undefined, operatorInvocation: boolean): IntegrateWorkflowPorts['gates']['runPhaseGates'] {
+  return (phase, options, store) => {
     const policy = phase === 'integration' && options.targetBranch
       ? policyFactory?.({ rootDir: options.checkoutPath, targetBranch: options.targetBranch, slug: options.slug }) : undefined;
     return repositoryGates.runPhaseGates(phase, {
       ...options, configuration, operatorInvocation,
       verificationEvidence: createIntegrationVerificationEvidencePort(configuration,
         processIdentityForObservation(process.pid), testsActionObservationBinding(policy, fmt.log.plain),
-        reviewAdapter.createGateRunReportPublisher(configuration)),
+        reviewAdapter.createGateRunReportPublisher(configuration, undefined, store)),
     });
   };
 }
@@ -76,7 +75,7 @@ function createSubmitApproval(configuration: ParallixConfiguration | undefined):
 }
 
 function composeIntegrationGates(configuration: ParallixConfiguration | undefined,
-  runIntegrationGates: typeof repositoryGates.runPhaseGates): IntegrateWorkflowPorts['gates'] {
+  runIntegrationGates: IntegrateWorkflowPorts['gates']['runPhaseGates']): IntegrateWorkflowPorts['gates'] {
   return {
     readGateRun: checkout => readIntegrationGateRun(checkout, configuration),
     readGateResult: readIntegrationGateResult,
@@ -84,7 +83,7 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
     invalidateApproval: invalidateApprovedPrReview,
     loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
     loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
-    runPhaseGates: (phase, options) => runIntegrationGates(phase, options),
+    runPhaseGates: runIntegrationGates,
     captureFinalIntegrationTree: rootDir => gates.captureFinalIntegrationTree(rootDir),
     resolveIntegrationVerificationWorktree: (slug, options) => gates.resolveIntegrationVerificationWorktree(slug, options),
     isIntendedPayloadAtHead: (rootDir, paths, options) => gates.isIntendedPayloadAtHead(rootDir, paths, options),

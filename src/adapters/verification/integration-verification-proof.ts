@@ -18,7 +18,7 @@ import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
 import { createActiveVerificationIdentity } from './active-verification-identity.js';
 import { verificationDigest } from './verification-proof-inputs.js';
-import { gateRunReport, publishReport } from './integration-gate-run-report.js';
+import { gateRunReport, publishReport, retainGateReportEvidence } from './integration-gate-run-report.js';
 
 type Gate = { key: string; command: string };
 type Outcome = IntegrationGateEvidenceOutcome;
@@ -476,7 +476,7 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
         operatorInvocation: context.operatorInvocation }).catch(() => undefined);
     }
     if (!pending) { return null; }
-    return { retainedPasses: pending.retainedPasses, complete: async (outcomes, disposition) => {
+    return { retainedPasses: pending.retainedPasses, complete: async (outcomes, disposition, output) => {
       const finishedAt = new Date().toISOString();
       const { settled, settledOutcomes, sameInputs } = checkSettlement(pending, outcomes, disposition, configuration);
       const reusable = finishIntegrationRun(pending, settledOutcomes, settled, finishedAt, sameInputs, configuration);
@@ -487,8 +487,8 @@ export function createIntegrationVerificationEvidencePort(configuration?: Parall
           passed: settled === 'passed', finishedAt }).catch(() => undefined);
       }
       if (reports && reusable !== null) {
-        await publishReport(reports, root, gateRunReport(context.missionId,
-          { ...pending.run, finishedAt, revision: pending.revision, gates: pending.gates, outcomes: settledOutcomes }, settled, pending.configured));
+        const report = gateRunReport(context.missionId, { ...pending.run, finishedAt, revision: pending.revision, gates: pending.gates, outcomes: settledOutcomes }, settled, pending.configured);
+        await publishReport(reports, root, retainGateReportEvidence(root, report, settledOutcomes, output, configuration));
       }
       if (disposition === 'passed' && pending.retainedPasses.length > 0 && (settled !== 'passed' || reusable === null)) {
         throw new Error('Retained integration recheck did not settle a complete current receipt.');

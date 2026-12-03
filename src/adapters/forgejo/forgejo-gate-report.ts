@@ -1,13 +1,18 @@
-import type { GateReportOutcome, GateRunReport, GateRunReportState } from '../../application/ports/gate-run-report.js';
+import type { GateReportOutcome, GateRunReport, GateRunReportGate, GateRunReportState } from '../../application/ports/gate-run-report.js';
 import { scrubCredentials } from '../../application/recovery-evidence.js';
 import { claimLocalProcessLock } from '../filesystem/recovery-claim.js';
 import { forgejoApiAsync } from './forgejo-api.js';
-import type { ForgejoApiOptions, ForgejoApiResult, ForgejoAsyncApiCall, ForgejoIssueComment, ForgejoPullRequest } from './forgejo-types.js';
+import type { ForgejoApiOptions, ForgejoAsyncApiCall, ForgejoIssueComment, ForgejoPullRequest } from './forgejo-types.js';
+import type { MissionLoadResult } from '../../application/domain-ports.js';
+import type { Mission } from '../../domain/mission.js';
+import { currentReviewRound } from '../../domain/review.js';
+import { repairSummary } from './forgejo-repair-summary.js';
 
 /** The commit-status context the aggregate pre-integration result is published under. */
 export const GATE_REPORT_CONTEXT = 'parallix/pre-integration';
 const DIAGNOSTIC_LIMIT = 800;
 const DESCRIPTION_LIMIT = 140;
+export const COMMENT_LIMIT = 24_000;
 const STATUS_STATE: Record<GateRunReportState, 'pending' | 'success' | 'failure' | 'error'> = {
   running: 'pending', passed: 'success', failed: 'failure', interrupted: 'error', cancelled: 'error',
 };
@@ -24,8 +29,7 @@ export interface ForgejoGateReportOptions {
   readonly apiCall?: ForgejoAsyncApiCall;
 }
 
-const runMarker = (id: string) => `<!-- parallix-gate-run:${id} -->`;
-const shortId = (id: string) => id.slice(0, 8);
+const runMarker = (id: string, part = 0) => `<!-- parallix-gate-run:${id}${part ? `:${part + 1}` : ''} -->`;
 
 function listed(report: GateRunReport, outcome: GateReportOutcome): string {
   return report.gates.filter(gate => gate.outcome === outcome).map(gate => gate.key).join(', ');
@@ -33,48 +37,82 @@ function listed(report: GateRunReport, outcome: GateReportOutcome): string {
 
 /** The status description: terminal word, the names that explain it, and the run identity that orders it. */
 export function statusDescription(report: GateRunReport): string {
-  const suffix = ` · run ${shortId(report.gateRunId)} @ ${report.startedAt}`;
-  const cause = report.state === 'failed' ? listed(report, 'failed') : '';
+  const suffix = ` · run ${report.gateRunId} @ ${report.startedAt}`;
+  const cause = report.state === 'failed' ? scrubCredentials(listed(report, 'failed')).replace(/[\r\n]/g, ' ') : '';
   const head = `${report.state[0].toUpperCase()}${report.state.slice(1)}${cause ? `: ${cause}` : ''}`;
   return `${head.slice(0, DESCRIPTION_LIMIT - suffix.length)}${suffix}`;
 }
 
-function diagnosticBlock(key: string, diagnostics: string): string {
-  const tail = scrubCredentials(diagnostics).replaceAll('```', "'''").trim().slice(-DIAGNOSTIC_LIMIT);
-  return `<details><summary>${key} diagnostics</summary>\n\n\`\`\`\n${tail}\n\`\`\`\n</details>`;
+function diagnosticBlock(gate: GateRunReportGate): string {
+  const clean = scrubCredentials((gate.diagnostics ?? '').replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, ''));
+  const meaningful = clean.split(/\r?\n/).map(line => line.trim()).filter(line =>
+    line && !/^(?:at\s|Traceback \(|File ["']|\.\.\. \d+ more)/i.test(line));
+  const actionable = meaningful.filter(line => /(?:assert|expected|error|fail|exception|denied|timed? out|not found|mismatch)/i.test(line));
+  const excerpt = (actionable.length ? actionable : meaningful).slice(0, 5)
+    .map(line => line.slice(0, 240)).join('\n').slice(0, DIAGNOSTIC_LIMIT).replaceAll('```', "'''");
+  const logs = gate.evidence
+    ? `Retained ${gate.evidence.complete ? 'output' : 'partial output'} in the verification checkout at \`${gate.evidence.directory}/\` (\`attempt-1.json\`, \`attempt-1.stdout.txt\`, \`attempt-1.stderr.txt\`).`
+    : 'Retained output unavailable.';
+  return excerpt ? `${logs}\n\n\`\`\`text\n${excerpt}\n\`\`\`` : `${logs} No diagnostic text available.`;
 }
 
-/** One comment per run: tested revision, every configured gate, and bounded redacted diagnostics. */
-export function gateReportComment(report: GateRunReport, head: string | null): string {
-  const stale = head && head !== report.revision ? ` · not the current pull-request head (\`${head.slice(0, 12)}\`)` : '';
+function inline(value: string): string {
+  return scrubCredentials(value).replace(/[\r\n]/g, ' ').replace(/[\\|`<>]/g, char => `\\${char}`);
+}
+
+/** Leave room for complete identifiers and formatting when splitting large gate tables. */
+function gateReportComments(report: GateRunReport): string[] {
   const settled = report.finishedAt ? ` · finished ${report.finishedAt}` : '';
-  const rows = report.gates.map(gate => {
-    const detail = gate.outcome === 'blocked' && gate.blockedBy.length ? ` by ${gate.blockedBy.join(', ')}`
+  const revision = `Tested revision \`${report.revision}\` · run \`${report.gateRunId}\` · started ${report.startedAt}${settled}`;
+  const table = '| Gate | Outcome |\n| --- | --- |';
+  const parts: { rows: string[]; diagnostics: string[] }[] = [{ rows: [], diagnostics: [] }];
+  for (const [index, gate] of report.gates.entries()) {
+    const detail = gate.outcome === 'blocked' && gate.blockedBy.length ? ` by ${gate.blockedBy.map(inline).join(', ')}`
       : gate.outcome === 'failed' && gate.exitCode !== null ? ` (exit ${gate.exitCode})` : '';
-    return `| ${gate.key} | ${OUTCOME_MARK[gate.outcome]}${detail} |`;
-  });
-  const diagnostics = report.gates.filter(gate => gate.outcome === 'failed' && gate.diagnostics?.trim())
-    .map(gate => diagnosticBlock(gate.key, gate.diagnostics!));
-  return [runMarker(report.gateRunId),
-    `### Pre-integration gates: ${report.state}`,
-    `Tested revision \`${report.revision.slice(0, 12)}\` · run \`${shortId(report.gateRunId)}\` · started ${report.startedAt}${settled}${stale}`,
-    '', '| Gate | Outcome |', '| --- | --- |', ...rows, ...(diagnostics.length ? ['', ...diagnostics] : [])].join('\n');
+    let row = `| ${inline(gate.key)} | ${OUTCOME_MARK[gate.outcome]}${detail} |`;
+    if (Buffer.byteLength(row) > 4000) {
+      row = `| Configured gate ${index + 1} | ${OUTCOME_MARK[gate.outcome]} · see the gate plan on the tested revision |`;
+    }
+    const diagnostic = gate.outcome === 'failed'
+      ? `#### Gate ${index + 1} · ${inline(gate.key).slice(0, 250)}\n\n${diagnosticBlock(gate)}` : '';
+    let part = parts.at(-1)!;
+    if (Buffer.byteLength([...part.rows, ...part.diagnostics, row, diagnostic].join('\n\n')) > COMMENT_LIMIT - 1024) {
+      part = { rows: [], diagnostics: [] };
+      parts.push(part);
+    }
+    part.rows.push(row);
+    if (diagnostic) { part.diagnostics.push(diagnostic); }
+  }
+  return parts.map((part, index) => [
+    runMarker(report.gateRunId, index), `### Pre-integration gates: ${report.state}`,
+    revision, ...(parts.length > 1 ? [`Part ${index + 1} of ${parts.length}`] : []),
+    '', table, ...part.rows, '', ...part.diagnostics,
+  ].join('\n').trimEnd());
 }
 
-type StatusEntry = { context?: string; description?: string; status?: string; state?: string };
+type StatusEntry = { id?: number; context?: string; description?: string; status?: string; state?: string };
 type Reads = { api: ForgejoAsyncApiCall; token: string; call: ForgejoApiOptions };
 const PAGE_SIZE = 50;
 const MAX_PAGES = 20;
 
-/** Every record of a list endpoint, or null when any page is unreadable or the page cap is hit: a partial list is never a complete one. */
-async function listAll<T>({ api, token, call }: Reads, endpoint: string): Promise<T[] | null> {
+/** Forgejo can repeat entries on subsequent pages. An entry without an ID can still carry publication evidence. */
+async function listAll<T extends { id?: number; number?: number }>({ api, token, call }: Reads, endpoint: string,
+  key: (item: T) => string | number = item => item.id ?? item.number ?? JSON.stringify(item)): Promise<T[] | null> {
   const all: T[] = [];
+  const seen = new Set<string | number>();
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const joiner = endpoint.includes('?') ? '&' : '?';
     const result = await api<T[]>('GET', `${endpoint}${joiner}limit=${PAGE_SIZE}&page=${page}`, token, undefined, call);
     if (!result.ok || !Array.isArray(result.data)) { return null; }
-    all.push(...result.data);
-    if (result.data.length < PAGE_SIZE) { return all; }
+    let added = 0;
+    for (const item of result.data) {
+      const identity = key(item);
+      if (seen.has(identity)) { continue; }
+      seen.add(identity);
+      all.push(item);
+      added += 1;
+    }
+    if (added === 0) { return all; }
   }
   return null;
 }
@@ -82,10 +120,18 @@ async function listAll<T>({ api, token, call }: Reads, endpoint: string): Promis
 /** A published run's place in the order: when it started, then its run id, so two runs started in the
  * same millisecond still order the same way in every process. */
 interface RunKey { started: number; id: string }
-const RUN_MARK = /· run ([0-9a-f]{8}) @ (\S+)$/;
+const RUN_MARK = /· run ([0-9a-f]{8}(?:-[0-9a-z-]+)?) @ (\S+)$/;
 const afterRun = (a: RunKey, b: RunKey): boolean => a.started > b.started || (a.started === b.started && a.id > b.id);
-const sameRun = (a: RunKey, b: RunKey): boolean => a.started === b.started && a.id === b.id;
-const reportKey = (report: GateRunReport): RunKey => ({ started: Date.parse(report.startedAt), id: shortId(report.gateRunId) });
+const sameRun = (a: RunKey, b: RunKey): boolean => a.started === b.started
+  && (a.id === b.id || (Math.min(a.id.length, b.id.length) === 8 && a.id.slice(0, 8) === b.id.slice(0, 8)));
+const reportKey = (report: GateRunReport): RunKey => ({ started: Date.parse(report.startedAt), id: report.gateRunId });
+const stateOf = (status: StatusEntry) => status.status ?? status.state;
+
+function listStatuses(reads: Reads, path: string): Promise<StatusEntry[] | null> {
+  // The description carries the run identity. Keep its distinct status transitions.
+  return listAll<StatusEntry>(reads, path, entry => entry.id
+    ?? JSON.stringify([entry.context, entry.description, stateOf(entry)]));
+}
 
 function runKeyOf(status: StatusEntry): RunKey | null {
   const mark = status.context === GATE_REPORT_CONTEXT ? RUN_MARK.exec(status.description ?? '') : null;
@@ -94,42 +140,23 @@ function runKeyOf(status: StatusEntry): RunKey | null {
 }
 
 /**
- * The run that started last on a revision, with its last-written status: the provider lists
- * statuses oldest first, so a later entry of the same run supersedes the earlier one.
+ * The run that started last on a revision. A terminal status wins over pending
+ * for that identity regardless of the order Forgejo returns the entries.
  */
 function newestStatus(statuses: readonly StatusEntry[]): { key: RunKey; status: StatusEntry } | null {
   let newest: { key: RunKey; status: StatusEntry } | null = null;
   for (const status of statuses) {
     const key = runKeyOf(status);
-    if (key && (newest === null || afterRun(key, newest.key) || sameRun(key, newest.key))) { newest = { key, status }; }
+    if (key && (newest === null || (sameRun(key, newest.key)
+      ? stateOf(newest.status) === 'pending' || stateOf(status) !== 'pending'
+      : afterRun(key, newest.key)))) { newest = { key, status }; }
   }
   return newest;
 }
 
-/** A newer run on this revision has already reported: a late older run must not replace it. */
-const supersededOnRevision = (statuses: readonly StatusEntry[], report: GateRunReport): boolean => {
-  const newest = newestStatus(statuses);
-  return newest !== null && afterRun(newest.key, reportKey(report));
-};
-
-type Plan = { superseded: true } | { superseded: false; pr: ForgejoPullRequest | null; commentId: number | null };
-
-/**
- * Every read the publication depends on. Any unreadable read fails the whole
- * publication before a write, so ordering and comment identity are enforced, not best effort.
- */
-async function planPublication(reads: Reads, report: GateRunReport, branch: string): Promise<Plan | null> {
-  const statuses = await listAll<StatusEntry>(reads, `/commits/${report.revision}/statuses`);
-  if (statuses === null) { return null; }
-  if (supersededOnRevision(statuses, report)) { return { superseded: true }; }
+async function findPull(reads: Reads, branch: string): Promise<ForgejoPullRequest | null | undefined> {
   const pulls = await listAll<ForgejoPullRequest>(reads, '/pulls?state=open');
-  if (pulls === null) { return null; }
-  const pr = pulls.find(candidate => candidate.head?.ref === branch) ?? null;
-  if (pr?.number === undefined) { return { superseded: false, pr: null, commentId: null }; }
-  const comments = await listAll<ForgejoIssueComment>(reads, `/issues/${pr.number}/comments`);
-  if (comments === null) { return null; }
-  const own = comments.find(comment => comment.body?.startsWith(runMarker(report.gateRunId)));
-  return { superseded: false, pr, commentId: own?.id ?? null };
+  return pulls === null ? undefined : pulls.find(candidate => candidate.head?.ref === branch) ?? null;
 }
 
 /**
@@ -144,10 +171,10 @@ const LOCK_WAIT_MS = 2_000;
 const LOCK_POLL_MS = 20;
 
 /** Claim the revision lock, waiting briefly for a publication that overlaps this one. */
-async function takeRevisionLock(revision: string): Promise<(() => Promise<void>) | null> {
+async function takePublicationLock(slot: string): Promise<(() => Promise<void>) | null> {
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
-    const release = claimLocalProcessLock(`gate-report-${revision}`);
+    const release = claimLocalProcessLock(`gate-report-${slot}`);
     if (release) { return release; }
     if (Date.now() >= deadline) { return null; }
     await new Promise(resolve => setTimeout(resolve, LOCK_POLL_MS));
@@ -155,39 +182,143 @@ async function takeRevisionLock(revision: string): Promise<(() => Promise<void>)
 }
 
 /** Run `work` with this revision's status slot to ourselves; null when the lock is held elsewhere. */
-async function withRevisionLock<T>(revision: string, work: () => Promise<T>): Promise<T | null> {
-  const release = await takeRevisionLock(revision);
+async function withPublicationLock<T>(slot: string, work: () => Promise<T>): Promise<T | null> {
+  const release = await takePublicationLock(slot);
   if (!release) { return null; }
   try { return await work(); } finally { await release(); }
 }
 
-/** A publication succeeded only when its status and its run comment both landed. */
-function publicationResult(posted: ForgejoApiResult<unknown>, written: ForgejoApiResult<unknown> | null): { ok: boolean; error?: string } {
-  return posted.ok && (written === null || written.ok) ? { ok: true }
-    : { ok: false, error: posted.error ?? written?.error ?? undefined };
+function readOptions(options: ForgejoGateReportOptions): Reads {
+  return { api: options.apiCall ?? forgejoApiAsync, token: options.token,
+    call: { rootDir: options.rootDir, configuration: options.configuration } };
+}
+
+const commentPath = (pr: number) => `/issues/${pr}/comments`;
+const matchingComment = (comments: readonly ForgejoIssueComment[], marker: string) =>
+  comments.find(comment => comment.body?.startsWith(marker));
+
+async function writeComment(reads: Reads, pr: number, marker: string, body: string,
+  existing?: ForgejoIssueComment): Promise<{ ok: boolean; id?: number }> {
+  if (existing?.body === body) { return { ok: true, id: existing.id }; }
+  if (existing && existing.id === undefined) { return { ok: false }; }
+  const { api, token, call } = reads;
+  const written = existing ? await api<ForgejoIssueComment>('PATCH', `/issues/comments/${existing.id}`, token, { body }, call)
+    : await api<ForgejoIssueComment>('POST', commentPath(pr), token, { body }, call);
+  if (written.ok) { return { ok: true, id: written.data?.id ?? existing?.id }; }
+  const refreshed = await listAll<ForgejoIssueComment>(reads, commentPath(pr));
+  const accepted = refreshed && matchingComment(refreshed, marker);
+  return accepted?.body === body ? { ok: true, id: accepted.id } : { ok: false };
+}
+
+function skippedStatus(newest: ReturnType<typeof newestStatus>, report: GateRunReport): boolean {
+  if (!newest) { return false; }
+  const key = reportKey(report);
+  if (sameRun(newest.key, key)) { return stateOf(newest.status) !== 'pending' || report.state === 'running'; }
+  return afterRun(newest.key, key);
+}
+
+async function publishStatus(reads: Reads, report: GateRunReport, statusPath: string, targetUrl?: string): Promise<boolean> {
+  const { api, token, call } = reads;
+  const state = STATUS_STATE[report.state];
+  const description = statusDescription(report);
+  const posted = await api('POST', `/statuses/${report.revision}`, token,
+    { state, context: GATE_REPORT_CONTEXT, description, ...(targetUrl ? { target_url: targetUrl } : {}) }, call);
+  if (posted.ok) { return true; }
+  const statuses = await listStatuses(reads, statusPath);
+  return statuses?.some(entry => entry.context === GATE_REPORT_CONTEXT
+    && entry.description === description && stateOf(entry) === state) === true;
+}
+
+async function publishRunComments(reads: Reads, pr: number, report: GateRunReport,
+  comments: readonly ForgejoIssueComment[]): Promise<{ ok: boolean; id?: number }> {
+  let first: number | undefined;
+  for (const [index, body] of gateReportComments(report).entries()) {
+    const marker = runMarker(report.gateRunId, index);
+    const existing = matchingComment(comments, marker);
+    // A terminal report describes immutable run facts. Legacy pending reports can still settle.
+    const result = existing && !existing.body?.includes('\n### Pre-integration gates: running\n')
+      ? { ok: true, id: existing.id } : await writeComment(reads, pr, marker, body, existing);
+    if (!result.ok) { return result; }
+    if (index === 0) { first = result.id; }
+  }
+  return { ok: true, id: first };
+}
+
+function needsRunComment(report: GateRunReport, comments: readonly ForgejoIssueComment[]): boolean {
+  return report.state !== 'running' && (report.state !== 'passed'
+    || report.gates.some(gate => gate.outcome !== 'passed')
+    || matchingComment(comments, runMarker(report.gateRunId)) !== undefined);
+}
+
+async function publishGateDiscussion(reads: Reads, pr: ForgejoPullRequest | null, report: GateRunReport):
+  Promise<{ ok: boolean; targetUrl?: string } | null> {
+  if (!pr?.number) { return { ok: true }; }
+  const comments = await listAll<ForgejoIssueComment>(reads, commentPath(pr.number));
+  if (!comments) { return null; }
+  const written = needsRunComment(report, comments) ? await publishRunComments(reads, pr.number, report, comments) : { ok: true };
+  const target = written.id ?? matchingComment(comments, REPAIR_MARKER)?.id;
+  return { ok: written.ok, targetUrl: target && pr.html_url ? `${pr.html_url}#issuecomment-${target}` : undefined };
 }
 
 /**
  * Publish one gate run on Forgejo: the aggregate verdict as a commit status on
  * the tested revision, ordered by run identity against what the provider already
- * shows for it, and the per-gate detail as one pull-request comment owned by the
- * run. Review decisions are never touched.
+ * shows for it, plus immutable per-gate discussion when there is detail the
+ * status cannot carry. Each failed run keeps its evidence even if it reports late.
  */
 export async function publishGateRunReport(report: GateRunReport, options: ForgejoGateReportOptions): Promise<{ ok: boolean; error?: string }> {
-  const reads: Reads = { api: options.apiCall ?? forgejoApiAsync, token: options.token,
-    call: { rootDir: options.rootDir, configuration: options.configuration } };
-  const published = await withRevisionLock(report.revision, async () => {
-    const plan = await planPublication(reads, report, options.branch);
-    if (plan === null) { return { ok: false, error: 'gate-report-lookup-failed' }; }
-    if (plan.superseded) { return { ok: true }; }
-    const { api, token, call } = reads;
-    const posted = await api('POST', `/statuses/${report.revision}`, token,
-      { state: STATUS_STATE[report.state], context: GATE_REPORT_CONTEXT, description: statusDescription(report) }, call);
-    if (!plan.pr?.number) { return publicationResult(posted, null); }
-    const body = gateReportComment(report, plan.pr.head?.sha ?? null);
-    const written = plan.commentId === null ? await api('POST', `/issues/${plan.pr.number}/comments`, token, { body }, call)
-      : await api('PATCH', `/issues/comments/${plan.commentId}`, token, { body }, call);
-    return publicationResult(posted, written);
+  const reads = readOptions(options);
+  const statusPath = `/commits/${report.revision}/statuses`;
+  const published = await withPublicationLock(report.revision, async () => {
+    const statuses = await listStatuses(reads, statusPath);
+    const pr = await findPull(reads, options.branch);
+    if (statuses === null || pr === undefined) { return { ok: false, error: 'gate-report-lookup-failed' }; }
+    const skip = skippedStatus(newestStatus(statuses), report);
+    const discussion = await publishGateDiscussion(reads, pr, report);
+    if (!discussion) { return { ok: false, error: 'gate-report-lookup-failed' }; }
+    const posted = skip || await publishStatus(reads, report, statusPath, discussion.targetUrl);
+    return posted && discussion.ok ? { ok: true } : { ok: false, error: 'gate-report-write-failed' };
   });
   return published ?? { ok: false, error: 'gate-report-locked' };
+}
+
+const REPAIR_MARKER = '<!-- parallix-pr-repairs:v1 -->';
+
+async function findRepairPull(reads: Reads, branch: string, mission: Mission): Promise<ForgejoPullRequest | null | undefined> {
+  const change = mission.review ? currentReviewRound(mission.review).subject.change : null;
+  // Local landing can close the pull request before persisting the Mission's done state.
+  if (mission.status === 'done' && change?.kind === 'pull-request' && change.provider === 'forgejo' && /^[1-9]\d*$/.test(change.id)) {
+    const recorded = await reads.api<ForgejoPullRequest>('GET', `/pulls/${change.id}`, reads.token, undefined, reads.call);
+    return recorded.ok ? recorded.data : undefined;
+  }
+  return findPull(reads, branch);
+}
+
+async function updateRepairComment(reads: Reads, pr: number, head: string | null,
+  { mission, version }: Extract<MissionLoadResult, { kind: 'found' }>, previous: ForgejoIssueComment | undefined): Promise<boolean> {
+  if (mission.status === 'done' && !previous) { return true; }
+  const prefix = `${REPAIR_MARKER}\n<!-- mission-version:`;
+  const delivered = Number(previous?.body?.slice(prefix.length).split(' ')[0]);
+  if (delivered > version) { return true; }
+  const mark = `${prefix}${version} -->\n`;
+  const summary = repairSummary(mission, head, COMMENT_LIMIT - Buffer.byteLength(mark));
+  if (!summary && !previous) { return true; }
+  const body = summary ?? '### Review and repairs\n\nNo pending repair or review action recorded.';
+  if (previous?.body?.split('\n').slice(2).join('\n') === body) { return true; }
+  return (await writeComment(reads, pr, REPAIR_MARKER, mark + body, previous)).ok;
+}
+
+/** Re-read the aggregate under the PR publication claim so delayed callers cannot replay a stale repair snapshot. */
+export async function publishRepairSummary(options: ForgejoGateReportOptions,
+  load: () => Promise<MissionLoadResult>): Promise<boolean> {
+  const reads = readOptions(options);
+  return await withPublicationLock(`repairs-${options.branch}`, async () => {
+    const current = await load();
+    if (current.kind !== 'found') { return false; }
+    const pr = await findRepairPull(reads, options.branch, current.mission);
+    if (!pr?.number) { return pr === null; }
+    const comments = await listAll<ForgejoIssueComment>(reads, commentPath(pr.number));
+    if (!comments) { return false; }
+    return updateRepairComment(reads, pr.number, pr.head?.sha ?? null, current, matchingComment(comments, REPAIR_MARKER));
+  }) ?? false;
 }

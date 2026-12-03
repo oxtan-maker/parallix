@@ -1,5 +1,5 @@
 import type { AgentFamily } from '../../domain/agents.js';
-import { parseResolutionDispositions, type Review, type ReviewDisposition, type ReviewPhase } from '../../domain/review.js';
+import { parseResolutionDispositions, type Review, type ReviewDisposition, type ReviewFinding, type ReviewPhase } from '../../domain/review.js';
 import type { ReviewDecisionSupersession } from '../../domain/review-decision-source.js';
 
 type SupersessionSummary = { readonly revision: string; readonly by: string; readonly at: string };
@@ -15,6 +15,7 @@ export interface ReviewRoundSummary {
   readonly disposition: ReviewDisposition | null;
   readonly comment: string | null;
   readonly findingSummaries: readonly string[];
+  readonly findings?: readonly ReviewFinding[];
   readonly pushbacks: readonly string[];
   readonly fixes: readonly string[];
   readonly revocation?: { readonly by: string; readonly reason: string; readonly at: string };
@@ -93,9 +94,7 @@ export function projectReviewHistory(review: Review | null): readonly ReviewRoun
         ? outcomeDisposition(outcome?.verdict ?? null) ?? round.disposition
         : round.disposition,
       comment: round.decision?.comment ?? outcomeComment(outcome?.content ?? ''),
-      findingSummaries: round.decision?.kind === 'changes-requested'
-        ? [...round.decision.findings.map((finding) => finding.summary), ...humanNotes]
-        : findings ? [...findingSummaries(findings.content), ...humanNotes] : humanNotes,
+      ...roundFindings(round, findings, humanNotes),
       pushbacks: hasResolutions
         ? resolutions.filter((r) => r.kind === 'disputed')
           .map((r) => `${r.findingId}: ${r.rationale}`)
@@ -113,6 +112,14 @@ export function projectReviewHistory(review: Review | null): readonly ReviewRoun
 
 type HistoryRound = Review['rounds'][number];
 type HistoryEvent = Review['reviewEvents'][number];
+
+function roundFindings(round: HistoryRound, event: HistoryEvent | undefined, humanNotes: readonly string[]) {
+  if (round.decision?.kind === 'changes-requested') {
+    return { findings: round.decision.findings, findingSummaries: [...round.decision.findings.map(finding => finding.summary), ...humanNotes] };
+  }
+  return { findingSummaries: event ? [...findingSummaries(event.content), ...humanNotes] : humanNotes };
+}
+
 function roundResolutions(round: HistoryRound, summary: HistoryEvent | undefined) {
   const resolutions = round.response?.resolutions;
   const hasResolutions = resolutions && resolutions.length > 0;

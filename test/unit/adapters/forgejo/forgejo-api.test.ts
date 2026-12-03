@@ -396,6 +396,24 @@ test('forgejoApiAsync returns error on generic request failure without sandbox h
   }
 });
 
+test('forgejoApiAsync reports an interrupted acknowledgement body (PX-0093)', async t => {
+  mockResolveForgejoSettings();
+  t.mock.method(httpModule, 'request', (_url: unknown, _options: unknown, callback: (_response: IncomingMessage) => void) => {
+    const request = new MockRequest();
+    request.end = () => {
+      const response = new IncomingMessage(new Socket());
+      response.statusCode = 201;
+      callback(response);
+      response.emit('data', '{"id":');
+      response.emit('error', new Error('aborted'));
+    };
+    return request;
+  });
+  const result = await forgejoApiAsync('POST', '/issues/1/comments', 'token', { body: 'failure' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'aborted');
+});
+
 test('forgejoApiAsync returns timeout error', async () => {
   mockResolveForgejoSettings();
   const mockRequest = mock.method(httpModule, 'request', (_url: Parameters<(typeof httpModule)["request"]>[0], _opts: Parameters<(typeof httpModule)["request"]>[1], callback: Parameters<(typeof httpModule)["request"]>[2]) => {

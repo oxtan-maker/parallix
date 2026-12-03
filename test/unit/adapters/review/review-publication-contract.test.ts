@@ -499,6 +499,27 @@ test('publication identity preserves distinct native attempts and event types wi
   assert.equal(reviewPublicationBody('identical prose', outcome).startsWith('identical prose'), true);
 });
 
+test('recovering two attempts with identical findings posts each attempt once (PX-0093)', async () => {
+  const store = publicationStore();
+  const loaded = await store.load();
+  const review = loaded.mission.review!;
+  const event = review.reviewEvents[0]!;
+  const attempts = ['native-run-1', 'native-run-2'];
+  await store.save({ ...loaded.mission, review: { ...review, reviewEvents: attempts.map((attempt, position) => ({
+    ...event, position, followUpReference: reviewPublicationReference({ ...publication, attempt }),
+  })) } }, loaded.version);
+  const comments: { body: string }[] = [];
+  const options = { ...postingOptions(store, comments),
+    postCommentFn: (_branch: string, _token: string, body: string) => {
+      comments.push({ body });
+      return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+    },
+  };
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 2 });
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 0 });
+  assert.deepEqual(comments.map(comment => parseReviewPublicationBody(comment.body)?.attempt), attempts);
+});
+
 test('publication recovery retains the native attempt identity (TASK-2870.02)', async () => {
   const store = publicationStore();
   const loaded = await store.load();

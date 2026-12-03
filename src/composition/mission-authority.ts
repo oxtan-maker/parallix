@@ -7,6 +7,7 @@ import { bindInheritedWorkflowAuthorization } from './workflow-authorization.js'
 import { createMissionStore } from './mission-persistence.js';
 import { MissionLifecycleService } from '../application/mission-lifecycle-service.js';
 import type { MissionApplicationServiceOverrides } from './mission-services.js';
+import type { Mission } from '../domain/mission.js';
 
 /** Shared durable authority for full Mission services and short review writers. */
 export async function createMissionAuthority(rootDir: string, overrides: MissionApplicationServiceOverrides = {}) {
@@ -39,5 +40,25 @@ export async function createMissionAuthority(rootDir: string, overrides: Mission
   registerOperatorStateShutdown(clearOperatorStateCache, clearOperatorStateCacheSync);
   bindInheritedWorkflowAuthorization(configuration, overrides.inheritWorkflowAuthorization, { repositoryId: repoId }, db);
   const store = createMissionStore(db);
+  // Publication observes committed facts and never participates in the write or its CAS.
+  const refresh = async (mission: Mission) => {
+    if (mission.review || mission.checkpoints.some(checkpoint => checkpoint.repair)) {
+      await import('../adapters/review/review-adapter.js')
+        .then(({ refreshMissionRepairSummary }) => refreshMissionRepairSummary(mission.id, store, rootDir, configuration))
+        .catch(() => undefined);
+    }
+  };
+  const save = store.save.bind(store);
+  store.save = async (mission, expected) => {
+    const version = await save(mission, expected);
+    await refresh(mission);
+    return version;
+  };
+  const saveWithTransition = store.saveWithTransition.bind(store);
+  store.saveWithTransition = async (mission, expected, event) => {
+    const version = await saveWithTransition(mission, expected, event);
+    await refresh(mission);
+    return version;
+  };
   return { db, repositoryId: repoId, store, lifecycle: new MissionLifecycleService(store) };
 }

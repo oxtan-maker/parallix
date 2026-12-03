@@ -12,10 +12,13 @@ import { resolveConfiguration } from '../../../src/composition/config.js';
 import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { createIntegrationVerificationEvidencePort } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { missionId } from '../../../src/domain/mission.js';
+import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../fixtures/mission-builders.js';
+import { RepairCheckpointService } from '../../../src/application/repair-checkpoint-service.js';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 const git = mockModule<typeof import('../../../src/adapters/git/git.js')>('../../../src/adapters/git/git.js', import.meta.url);
 const pr = mockModule<typeof import('../../../src/adapters/forgejo/forgejo-pr.js')>('../../../src/adapters/forgejo/forgejo-pr.js', import.meta.url);
 await installModuleMocks();
+const { createGateRunReportPublisher } = await import('../../../src/adapters/review/review-adapter.js');
 
 test('PR publication mirrors baseline without running implicit verification (TASK-2715)', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'px-local-publication-'));
@@ -75,11 +78,13 @@ for (const author of ['codex', 'claude', 'test-org']) {
   });
 }
 
-type Posted = { method: string; endpoint: string; body: { state?: string; context?: string; description?: string; body?: string } };
+type Posted = { method: string; endpoint: string; body: { state?: string; context?: string; description?: string; body?: string; target_url?: string } };
 
 /** A recording Forgejo double: commit statuses per sha, one open PR for the mission branch, and its comments. */
 function gateReportForgejo(branch: string, head: () => string, faults: {
-  otherPulls?: number; unreadable?: RegExp;
+  otherPulls?: number; unreadable?: RegExp; loseAcknowledgement?: RegExp; repeatCommentPage?: boolean;
+  omitStatusIds?: boolean;
+  closed?: () => boolean;
   /** Blocks the first matching call until `until` settles, standing in for a publication that overlaps another run. */
   pause?: { matches: (_method: string, _endpoint: string, _body: Posted['body']) => boolean; onArrive: () => void; until: Promise<void> };
 } = {}) {
@@ -87,6 +92,7 @@ function gateReportForgejo(branch: string, head: () => string, faults: {
   const statuses = new Map<string, { context: string; state: string; description: string }[]>();
   const comments: { id: number; body: string }[] = [];
   let paused = false;
+  const lost = new Set<string>();
   const apiCall = forgejoAsyncApiFixture(async (method, endpoint, _token, body) => {
     const payload = (body ?? {}) as Posted['body'];
     if (!paused && faults.pause?.matches(method, endpoint, payload)) {
@@ -97,19 +103,40 @@ function gateReportForgejo(branch: string, head: () => string, faults: {
     if (method !== 'GET') { posts.push({ method, endpoint, body: payload }); }
     if (method === 'GET' && faults.unreadable?.test(endpoint)) { return { ok: false, error: 'unreadable' }; }
     const page = Number(/page=(\d+)/.exec(endpoint)?.[1] ?? 1);
+    const paged = <T>(records: T[]) => records.slice((page - 1) * 50, page * 50);
+    const acknowledge = (data: unknown) => {
+      if (!lost.has(endpoint) && faults.loseAcknowledgement?.test(endpoint)) {
+        lost.add(endpoint);
+        return { ok: false, error: 'connection closed after acceptance' };
+      }
+      return { ok: true, data };
+    };
     const sha = /\/(?:commits|statuses)\/([0-9a-f]{40})/.exec(endpoint)?.[1];
-    // Forgejo lists a commit's statuses oldest first and names each state `status` (measured on 14.0.3).
+    // The Forgejo API can return the terminal entry before the same run's pending entry.
     if (method === 'GET' && sha) {
-      return { ok: true, data: (statuses.get(sha) ?? []).map(entry => ({ context: entry.context, status: entry.state, description: entry.description })) };
+      return { ok: true, data: paged((statuses.get(sha) ?? []).map((entry, index) =>
+        ({ ...(faults.omitStatusIds ? {} : { id: index + 1 }),
+          context: entry.context, status: entry.state, description: entry.description })).reverse()) };
     }
-    if (method === 'POST' && sha) { statuses.set(sha, [...(statuses.get(sha) ?? []), payload as { context: string; state: string; description: string }]); return { ok: true, data: {} }; }
+    if (method === 'POST' && sha) {
+      statuses.set(sha, [...(statuses.get(sha) ?? []), payload as { context: string; state: string; description: string }]);
+      return acknowledge({});
+    }
+    const pull = { number: 7, html_url: 'http://fixture/pulls/7', head: { ref: branch, sha: head() } };
+    if (method === 'GET' && endpoint === '/pulls/7') { return { ok: true, data: pull }; }
     if (method === 'GET' && endpoint.startsWith('/pulls')) {
       const open = [...Array.from({ length: faults.otherPulls ?? 0 }, (_, index) => ({ number: 100 + index, head: { ref: `mission/other-${index}` } })),
-        { number: 7, head: { ref: branch, sha: head() } }];
-      return { ok: true, data: open.slice((page - 1) * 50, page * 50) };
+        ...(faults.closed?.() ? [] : [pull])];
+      return { ok: true, data: paged(open) };
     }
-    if (method === 'GET' && endpoint.startsWith('/issues/7/comments')) { return { ok: true, data: comments }; }
-    if (method === 'POST' && endpoint === '/issues/7/comments') { comments.push({ id: comments.length + 1, body: payload.body! }); return { ok: true, data: {} }; }
+    if (method === 'GET' && endpoint.startsWith('/issues/7/comments')) {
+      return { ok: true, data: faults.repeatCommentPage ? comments : paged(comments) };
+    }
+    if (method === 'POST' && endpoint === '/issues/7/comments') {
+      const created = { id: comments.length + 1, body: payload.body! };
+      comments.push(created);
+      return acknowledge(created);
+    }
     const edited = /^\/issues\/comments\/(\d+)$/.exec(endpoint);
     if (method === 'PATCH' && edited) { comments[Number(edited[1]) - 1]!.body = payload.body!; return { ok: true, data: {} }; }
     return { ok: false, error: `unexpected ${method} ${endpoint}` };
@@ -137,31 +164,42 @@ async function gateReportRun(t: TestContext, qualityExit: number, planned = REPO
   fs.writeFileSync(path.join(forgejoHome, 'tokens', 'parallix'), 'fixture-token\n');
   const base = resolveConfiguration({ ...process.env, PARALLIX_HOME: path.join(root, '.git', 'home') });
   const configuration = { ...base, forgejo: { ...base.forgejo, home: forgejoHome } };
-  const forgejo = gateReportForgejo(`mission/${slug}`, () => repo.git('rev-parse', 'HEAD').trim());
-  const { createGateRunReportPublisher } = await import('../../../src/adapters/review/review-adapter.js');
+  let head = '';
+  const forgejo = gateReportForgejo(`mission/${slug}`, () => head);
   const commandRunner = (command: string) => command === 'quality' && qualityExit !== 0
-    ? { status: qualityExit, stdout: '', stderr: `token=abcdefghijklmnopqrstuvwxyz123456\n${'x'.repeat(3000)}` }
+    ? { status: qualityExit, stdout: '', stderr: `AssertionError: expected 42, got 0; token=abcdefghijklmnopqrstuvwxyz123456\n${'    at runner (runner.js:100:2)\n'.repeat(300)}` }
     : { status: 0, stdout: '', stderr: '' };
-  const result = () => runPhaseGates('integration', { slug, checkoutPath: root, gates: planned, commandRunner, configuration, log: () => {}, error: () => {},
-    verificationEvidence: createIntegrationVerificationEvidencePort(configuration, null, undefined, createGateRunReportPublisher(configuration, forgejo.apiCall)) });
+  const result = () => {
+    head = repo.git('rev-parse', 'HEAD').trim();
+    return runPhaseGates('integration', { slug, checkoutPath: root, gates: planned, commandRunner, configuration, log: () => {}, error: () => {},
+      verificationEvidence: createIntegrationVerificationEvidencePort(configuration, null, undefined, createGateRunReportPublisher(configuration, forgejo.apiCall)) });
+  };
   return { repo, forgejo, root, result };
 }
 
-test('a failed concurrent gate run publishes one revision-bound result naming every configured gate (TASK-2870.01)', async t => {
-  const { repo, forgejo, result } = await gateReportRun(t, 3);
+test('a failed concurrent gate run publishes every result and an assertion before a long stack (PX-0093)', async t => {
+  const { repo, forgejo, root, result } = await gateReportRun(t, 3);
   const tested = repo.git('rev-parse', 'HEAD').trim();
   assert.equal((await result()).ok, false);
   const statuses = forgejo.statuses.get(tested) ?? [];
   assert.deepEqual(statuses.map(status => status.state), ['pending', 'failure'], 'one result on the tested revision settles from pending to failure');
   assert.ok(statuses.every(status => status.context === 'parallix/pre-integration'));
-  assert.match(statuses[1]!.description, /^Failed: quality-gate · run [0-9a-f]{8} @ /, 'the failed gate is named by its configured key');
-  assert.equal(forgejo.comments.length, 1, 'the run owns one comment that settles in place');
+  assert.match(statuses[1]!.description, /^Failed: quality-gate · run [0-9a-f-]{36} @ /, 'the failed gate is named by its configured key');
+  assert.equal(forgejo.comments.length, 1, 'only the failure produces discussion');
   const comment = forgejo.comments[0]!.body;
-  assert.match(comment, new RegExp(`Tested revision \`${tested.slice(0, 12)}\``));
+  assert.match(comment, new RegExp(`Tested revision \`${tested}\``));
   assert.match(comment, /\| verification \| ✓ passed \|/);
   assert.match(comment, /\| quality-gate \| ✗ failed \(exit 3\) \|/);
   assert.match(comment, /\| integration-ci \| ⊘ blocked by quality-gate \|/, 'a blocked gate is not a failed gate');
   assert.doesNotMatch(comment, /abcdefghijklmnopqrstuvwxyz123456/, 'credentials are redacted');
+  assert.match(comment, /AssertionError: expected 42, got 0/);
+  assert.doesNotMatch(comment, /at runner/);
+  const directory = /\`(\.workflow\/recovery-evidence\/[^\`]+)\/\`/.exec(comment)?.[1];
+  assert.ok(directory);
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, directory, 'attempt-1.json'), 'utf8'));
+  assert.equal(metadata.capturedRevision, tested);
+  assert.equal(metadata.command, 'quality');
+  assert.match(fs.readFileSync(path.join(root, directory, 'attempt-1.stderr.txt'), 'utf8'), /at runner/);
   assert.ok(comment.length < 2000, 'diagnostics are bounded');
 });
 
@@ -177,7 +215,7 @@ test('a passing repair run publishes on its own revision and leaves the earlier 
   assert.equal((await result()).ok, true);
   assert.deepEqual((forgejo.statuses.get(repaired) ?? []).map(status => status.state), ['pending', 'success']);
   assert.deepEqual(forgejo.statuses.get(earlier), [prior], 'the earlier revision keeps its own verdict');
-  assert.match(forgejo.comments[0]!.body, /Pre-integration gates: passed/);
+  assert.equal(forgejo.comments.length, 0, 'a routine pass uses status history');
 });
 
 test('a late older gate run cannot supersede a newer run on the same revision (TASK-2870.01)', async () => {
@@ -192,7 +230,8 @@ test('a late older gate run cannot supersede a newer run on the same revision (T
   await publishGateRunReport(report('11111111-aaaa', '2026-11-23T10:05:00.000Z', 'running'), options);
   const before = forgejo.posts.length;
   await publishGateRunReport(report('00000000-bbbb', '2026-11-23T10:00:00.000Z', 'failed'), options);
-  assert.equal(forgejo.posts.length, before, 'the older run publishes nothing after the newer run reported');
+  assert.equal(forgejo.posts.length, before + 1, 'the stale failure keeps its history without a status write');
+  assert.match(forgejo.comments[0]!.body, /00000000-bbbb/);
   assert.deepEqual((forgejo.statuses.get(revision) ?? []).map(status => status.state), ['pending']);
 });
 
@@ -224,7 +263,7 @@ test('an older run overlapping a newer publication holds the revision slot so th
   assert.deepEqual((forgejo.statuses.get(revision) ?? []).map(status => status.state), ['failure', 'pending']);
   const shown = (forgejo.statuses.get(revision) ?? []).at(-1)!;
   assert.equal(shown.state, 'pending');
-  assert.match(shown.description, /run 11111111 @ /, 'the newest run keeps the verdict Forgejo shows');
+  assert.match(shown.description, /run 11111111-aaaa @ /, 'the newest run keeps the verdict Forgejo shows');
 });
 
 test('an older run replays nothing over the newest run\'s settled verdict (TASK-2870.01)', async () => {
@@ -240,7 +279,7 @@ test('an older run replays nothing over the newest run\'s settled verdict (TASK-
   assert.equal(result.ok, true, 'a superseded run reports its publication without touching the slot');
   assert.deepEqual((forgejo.statuses.get(revision) ?? []).map(status => status.state), ['pending', 'success'],
     'no cached status is written back over the settled verdict');
-  assert.equal(forgejo.comments.length, 0);
+  assert.equal(forgejo.comments.length, 1, 'the distinct failure stays in the discussion');
 });
 
 /** Which runs wrote a status on this revision, in write order. */
@@ -318,7 +357,7 @@ test('an explicit integration that skipped validated gates still lists every con
 /** A report for one run on one revision; `startedAt` orders it against other runs. */
 function gateRunReportOn(revision: string, gateRunId: string, startedAt: string, state: 'running' | 'passed' | 'failed') {
   return { missionId: missionId('task-2870'), gateRunId, revision, startedAt, finishedAt: null, state,
-    gates: [{ key: 'verification', outcome: state === 'failed' ? 'failed' as const : 'pending' as const, exitCode: null, blockedBy: [], diagnostics: null }] };
+    gates: [{ key: 'verification', outcome: state === 'running' ? 'pending' as const : state, exitCode: null, blockedBy: [], diagnostics: null }] };
 }
 
 test('an unreadable provider read publishes nothing instead of guessing (TASK-2870.01)', async () => {
@@ -339,7 +378,119 @@ test('the mission pull request is found beyond the first page of open pulls (TAS
   const forgejo = gateReportForgejo('mission/task-2870', () => revision, { otherPulls: 60 });
   const options = { branch: 'mission/task-2870', token: 'fixture-token', apiCall: forgejo.apiCall };
   assert.equal((await publishGateRunReport(gateRunReportOn(revision, '33333333-dddd', '2026-11-23T10:00:00.000Z', 'running'), options)).ok, true);
-  assert.equal((await publishGateRunReport(gateRunReportOn(revision, '33333333-dddd', '2026-11-23T10:00:00.000Z', 'passed'), options)).ok, true);
-  assert.equal(forgejo.comments.length, 1, 'the run comment settles in place on the later page');
-  assert.match(forgejo.comments[0]!.body, /Pre-integration gates: passed/);
+  assert.equal((await publishGateRunReport(gateRunReportOn(revision, '33333333-dddd', '2026-11-23T10:00:00.000Z', 'failed'), options)).ok, true);
+  assert.equal(forgejo.comments.length, 1, 'the failure is reported on the later page');
+  assert.match(forgejo.comments[0]!.body, /Pre-integration gates: failed/);
+});
+
+test('commit statuses without provider IDs still reconcile accepted writes and preserve run order (PX-0093)', async () => {
+  const { publishGateRunReport } = await import('../../../src/adapters/forgejo/forgejo-gate-report.js');
+  const revision = '7'.repeat(40);
+  const branch = 'mission/task-2870';
+  const provider = gateReportForgejo(branch, () => revision, { omitStatusIds: true, loseAcknowledgement: /^\/statuses\// });
+  const options = { branch, token: 'fixture-token', apiCall: provider.apiCall };
+  const pending = gateRunReportOn(revision, '77777777-aaaa', '2026-11-23T10:00:00.000Z', 'running');
+  const failed = { ...pending, state: 'failed' as const };
+
+  assert.deepEqual(await publishGateRunReport(pending, options), { ok: true });
+  assert.deepEqual(await publishGateRunReport(failed, options), { ok: true });
+  assert.deepEqual(await publishGateRunReport(failed, options), { ok: true });
+  assert.deepEqual(await publishGateRunReport(pending, options), { ok: true });
+  assert.deepEqual(provider.statuses.get(revision)?.map(status => status.state), ['pending', 'failure']);
+  assert.equal(provider.comments.length, 1);
+});
+
+test('lost acknowledgements and concurrent retries settle each exact run once (PX-0093)', async () => {
+  const { publishGateRunReport } = await import('../../../src/adapters/forgejo/forgejo-gate-report.js');
+  const revision = '3'.repeat(40);
+  const branch = 'mission/task-2870';
+  const forgejo = gateReportForgejo(branch, () => revision, {
+    loseAcknowledgement: /^\/(?:issues\/7\/comments|statuses\/)/, repeatCommentPage: true,
+  });
+  const options = { branch, token: 'fixture-token', apiCall: forgejo.apiCall };
+  const started = '2026-11-23T10:00:00.000Z';
+  const first = gateRunReportOn(revision, '33333333-aaaa', started, 'failed');
+  const second = gateRunReportOn(revision, '33333333-bbbb', started, 'failed');
+  const attempts = await Promise.all([publishGateRunReport(first, options), publishGateRunReport(first, options)]);
+  assert.ok(attempts.every(result => result.ok));
+  assert.equal((await publishGateRunReport({ ...first, state: 'running' }, options)).ok, true);
+  assert.equal((await publishGateRunReport(second, options)).ok, true);
+  assert.deepEqual(forgejo.comments.map(comment => comment.body.split('\n')[0]), [
+    '<!-- parallix-gate-run:33333333-aaaa -->', '<!-- parallix-gate-run:33333333-bbbb -->',
+  ]);
+  assert.deepEqual(forgejo.statuses.get(revision)?.map(status => status.state), ['failure', 'failure']);
+  assert.equal(forgejo.posts.length, 4);
+});
+
+test('a large gate report stays bounded and every gate remains identifiable (PX-0093)', async () => {
+  const { COMMENT_LIMIT, publishGateRunReport } = await import('../../../src/adapters/forgejo/forgejo-gate-report.js');
+  const revision = '4'.repeat(40);
+  const branch = 'mission/task-2870';
+  const provider = gateReportForgejo(branch, () => revision);
+  const base = gateRunReportOn(revision, '44444444-aaaa', '2026-11-23T10:00:00.000Z', 'failed');
+  const gates = Array.from({ length: 60 }, (_, index) => ({
+    ...base.gates[0]!, key: `check-${index}`, diagnostics: `AssertionError: ${'𐀀'.repeat(500)}`,
+  }));
+  const options = { branch, token: 'fixture-token', apiCall: provider.apiCall };
+  assert.equal((await publishGateRunReport({ ...base, gates }, options)).ok, true);
+  assert.ok(provider.comments.length > 1);
+  assert.ok(provider.comments.every(comment => Buffer.byteLength(comment.body) <= COMMENT_LIMIT && comment.body.includes(revision)));
+  const joined = provider.comments.map(comment => comment.body).join('\n');
+  for (const { key } of gates) { assert.ok(joined.includes(`| ${key} |`)); }
+  await publishGateRunReport({ ...base, gates }, options);
+  assert.equal(provider.posts.length, provider.comments.length + 1);
+});
+
+test('a stale repair refresh cannot erase a later repair or reopen a settled one (PX-0093)', async () => {
+  const { publishRepairSummary } = await import('../../../src/adapters/forgejo/forgejo-gate-report.js');
+  const slug = 'task-2870';
+  const branch = `mission/${slug}`;
+  const original = '5'.repeat(40);
+  const repaired = '6'.repeat(40);
+  let head = original;
+  let closed = false;
+  const provider = gateReportForgejo(branch, () => head, { loseAcknowledgement: /^\/issues\/7\/comments$/, closed: () => closed });
+  const options = { branch, token: 'fixture-token', apiCall: provider.apiCall };
+  const review = pendingReview(slug);
+  const round = review.rounds[0];
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review: { ...review, rounds: [{ ...round, subject: {
+    ...round.subject, change: { kind: 'pull-request', provider: 'forgejo', id: '7', url: null, sourceBranch: branch, targetBranch: 'main' },
+  } }] },
+    brief: { goal: 'fix gate', why: 'broken', scope: 'gate', outOfScope: [] }, checkpoints: [] }));
+  const repairs = new RepairCheckpointService(store);
+  const failedGate = { key: 'unit', command: 'verify', exitCode: 1 };
+  const failure = { kind: 'ready' as const, runId: 'failed-run', failedGate, brief: 'failure', failedGates: [failedGate] };
+  const [ref] = await repairs.openTestsRepair(slug, '/checkout', original, failure);
+  const pending = await store.load();
+  assert.equal(await publishRepairSummary(options, () => store.load()), true);
+  assert.match(provider.comments[0]!.body, /repair pending/);
+  const evidence = { recordedAt: '2026-11-23T10:00:00.000Z', recordedRound: 1, missionRevision: pending.version + 1 };
+  const cp = pending.mission.checkpoints[0]!;
+  await store.save({ ...pending.mission, checkpoints: [{ ...cp, repair: { ...cp.repair!, evidenceRecorded: true },
+    recording: evidence, goalCheck: [{ criterion: 'fix gate', evidence: 'package.json' }] }] });
+  await repairs.completeTestsRepair(slug, failure.runId, repaired);
+  head = repaired;
+  await publishRepairSummary(options, () => store.load());
+  assert.match(provider.comments[0]!.body, new RegExp(`submitted for verification[^\n]+${repaired}`));
+  const submitted = await store.load();
+  const proof = await repairs.prepareVerification(slug, ref!.name, { worktree: '/checkout', executionRevision: repaired });
+  assert.ok(proof);
+  const execution = { id: 'exact-green-run', producer: 'policy-tests-gate-run' as const,
+    gateKey: 'unit', startedAt: '2099-01-01T10:00:00.000Z', completedAt: '2099-01-01T10:01:00.000Z', exitCode: 0 as const };
+  await repairs.verifyPolicyTests(slug, [{ name: ref!.name, proof: { snapshot: proof, command: 'verify', revisionAfter: repaired, execution } }]);
+  assert.ok((await store.load()).version > submitted.version);
+  await publishRepairSummary(options, () => store.load());
+  await publishRepairSummary(options, async () => pending);
+  assert.equal(provider.comments.length, 1);
+  assert.match(provider.comments[0]!.body, /review pending/);
+  assert.match(provider.comments[0]!.body, new RegExp(`passed on[^\n]+${repaired}[^\n]+exact-green-run`));
+  assert.doesNotMatch(provider.comments[0]!.body, /repair pending/);
+  closed = true;
+  const settled = await store.load();
+  await store.save(fixtureMission(slug, { ...settled.mission, status: 'done', closedAt: '2099-01-01T10:02:00.000Z' }));
+  assert.equal(await publishRepairSummary(options, () => store.load()), true);
+  await publishRepairSummary(options, async () => settled);
+  assert.equal(provider.comments.length, 1);
+  assert.doesNotMatch(provider.comments[0]!.body, /review pending|repair pending/);
+  assert.match(provider.comments[0]!.body, /exact-green-run/);
 });

@@ -480,6 +480,7 @@ describe("focused Mission status reads only the selected Mission", () => {
       'Board build used for one mission',
       'Unrelated metric work',
     ]);
+    assert.deepEqual(data.reviewHistory[0].findings?.map(finding => finding.id), ['task-2402-finding', 'task-2402-disputed']);
     assert.match(data.reviewHistory[0].fixes[0] ?? '', /Focused query covers it/);
     assert.match(data.reviewHistory[0].pushbacks[0] ?? '', /Owned by TASK-2400/);
   });

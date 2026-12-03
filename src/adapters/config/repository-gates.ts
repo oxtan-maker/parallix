@@ -438,7 +438,7 @@ class PhaseGateExecution {
     const settled = this.state.cancellation.operatorCancelled ? 'cancelled'
       : this.state.failure.failedGate !== null ? 'failed'
         : this.state.controller.signal.aborted ? 'cancelled' : 'passed';
-    return await this.state.coverage.complete(evidenceOutcomes(this.state.gates, this.state.outcomes, this.state.failure.blocked, new Set(cancelledKeys)), settled);
+    return await this.state.coverage.complete(evidenceOutcomes(this.state.gates, this.state.outcomes, this.state.failure.blocked, new Set(cancelledKeys)), settled, this.state.failure.all);
   }
 
   private async executeGates(): Promise<PhaseGateRunResult> {

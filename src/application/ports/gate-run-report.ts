@@ -12,8 +12,9 @@ export interface GateRunReportGate {
   readonly outcome: GateReportOutcome;
   readonly exitCode: number | null;
   readonly blockedBy: readonly string[];
-  /** Bounded tail of a failed gate's captured output; publishers redact it before display. */
+  /** Captured diagnostic detail. Publishers redact it before display. */
   readonly diagnostics: string | null;
+  readonly evidence?: { readonly directory: string; readonly complete: boolean };
 }
 
 /**

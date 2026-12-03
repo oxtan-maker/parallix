@@ -1,6 +1,10 @@
 import type { GateRunReport, GateRunReportGate, GateRunReportPublisher, GateRunReportState } from '../../application/ports/gate-run-report.js';
-import type { IntegrationGateEvidenceOutcome } from '../../application/ports/integration-verification-evidence.js';
+import type { IntegrationGateEvidenceOutcome, IntegrationGateOutput } from '../../application/ports/integration-verification-evidence.js';
+import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { MissionId } from '../../domain/mission.js';
+import { captureRecoveryEvidence, incidentDirName, resolveConfiguredCredentialRedactor } from '../../application/recovery-evidence.js';
+import { recoveryEvidenceFileSystem } from '../filesystem/recovery-evidence-fs.js';
+import { createHash } from 'node:crypto';
 
 type GateCommand = { key: string; command: string };
 
@@ -37,4 +41,35 @@ export function gateRunReport(missionId: MissionId, run: ReportableRun, state: G
 /** Publication is best effort: a lost report is a missing display, never a wrong verdict. */
 export function publishReport(publisher: GateRunReportPublisher | undefined, root: string, report: GateRunReport | null): Promise<void> {
   return publisher && report ? publisher.publish(root, report).catch(() => undefined) : Promise.resolve();
+}
+
+/** Retain the executor's captured streams under the existing recovery evidence policy. */
+export function retainGateReportEvidence(root: string, report: GateRunReport | null,
+  outcomes: readonly IntegrationGateEvidenceOutcome[], output?: readonly IntegrationGateOutput[],
+  configuration?: ParallixConfiguration): GateRunReport | null {
+  if (!report || !output?.length) { return report; }
+  const redactor = resolveConfiguredCredentialRedactor(configuration?.runtime.credentialRedactor);
+  const evidenceScope = `${report.missionId}-pre-integration`;
+  const gates = report.gates.map(gate => {
+    if (gate.outcome !== 'failed') { return gate; }
+    const outcome = outcomes.find(item => item.key === gate.key);
+    const captured = output.find(item => item.key === gate.key);
+    if (!outcome || !captured) { return gate; }
+    const raw = [captured.stdout, captured.stderr].filter(Boolean).join('\n');
+    const diagnostics = redactor ? redactor(raw) : raw;
+    const incidentId = createHash('sha256').update(JSON.stringify([report.revision, report.gateRunId, gate.key])).digest('hex');
+    try {
+      const saved = captureRecoveryEvidence({
+        ...captured, incidentId, command: outcome.command, cwd: root, missionId: evidenceScope,
+        capturedRevision: report.revision, exitCode: gate.exitCode, signal: outcome.signal ?? null,
+        failureReason: outcome.failureReason, ...(redactor ? { redactor } : {}),
+      }, { fs: recoveryEvidenceFileSystem });
+      if (saved.ok && saved.ref) {
+        const directory = `.workflow/recovery-evidence/${incidentDirName(evidenceScope, root)}/${saved.ref.incidentId}`;
+        return { ...gate, diagnostics, evidence: { directory, complete: saved.ref.captureComplete } };
+      }
+    } catch { /* Publication cannot change the gate verdict. */ }
+    return { ...gate, diagnostics };
+  });
+  return { ...report, gates };
 }

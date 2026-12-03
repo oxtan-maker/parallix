@@ -242,7 +242,7 @@ export interface IntegrateGatesPort {
 
   loadPhaseGates(_rootDir: string, _phase: 'preIntegration'): IntegrationGateDefinition[];
   loadRequirePreIntegration(_rootDir: string): boolean;
-  runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null; retainedFailedRunId?: string }): Promise<IntegrationGateRunResult>;
+  runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null; retainedFailedRunId?: string }, _store?: MissionStore): Promise<IntegrationGateRunResult>;
   captureFinalIntegrationTree(_rootDir: string): { ok: boolean; error?: string; rootDir?: string; commit?: string; tree?: string };
   resolveIntegrationVerificationWorktree(_slug: string, _options: { baseWorktree: string }): string;
   isIntendedPayloadAtHead(_rootDir: string, _paths: Iterable<string>, _options: { gitRunner: IntegrateGitRunner }): boolean;

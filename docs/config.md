@@ -843,24 +843,34 @@ plan; existing human-only classifications stop with their evidence and launch
 no agent. Configuring one phase does not require configuring the
 others; unconfigured phases remain gated-off.
 
-With the Forgejo review provider, every `preIntegration` run — concurrent
-review, sequential verification and repair rerun — is
-also shown on the Mission's pull request. The aggregate verdict is a
-`parallix/pre-integration` commit status on the revision the run tested
-(pending while running, then success, failure, or error for an interrupted or
-cancelled run), so only the pull-request head's own run is its verdict. One
-comment per run lists every configured gate by key as passed, failed, blocked,
-cancelled, or not run, with a bounded,
-credential-scrubbed tail for each failed gate. A run that started earlier never replaces a newer run's status on the
-same revision. On one Parallix host, publications for one revision are
-serialized so two runs reporting at the same time land one after the other; a
-publication that cannot establish that ordering writes nothing. Publications
-from different hosts are not serialized with each other. A run replaced
-before it settled is reported interrupted against the gates configured when
-that run started, so a later configuration change can neither drop its keys nor
-credit it with a gate it never had. When the provider cannot be read completely enough to order
-the run or find its comment, nothing is published. Review decisions and approval withdrawals stay separate from
-this result, and publication failures never change the gate outcome.
+With Forgejo, the `parallix/pre-integration` status on the tested commit shows
+the current gate verdict and its run ID. Routine starts and full passes appear
+in the commit's status history. Failure, interruption, cancellation and passes
+that relied on earlier validation include a gate breakdown in the PR
+discussion. Distinct failures keep their own reports, including when a newer
+run has already taken over the status on that commit. Interrupted runs show
+the gate plan they started with.
+
+The **Review and repairs** comment tracks current checkpoint and review
+actions. It shows when a repair was submitted, what needs to happen next, and
+the exact verification run and revision that settled it. A passing gate run
+can still leave review or an operator decision pending. Use
+`px status <slug> --json` for recorded checkpoints, verification receipts,
+and review history with finding IDs, including when the PR summary runs out
+of space.
+
+Failure reports show a short, credential-scrubbed excerpt when output is
+available. They identify the tested revision, run, and gate, and give the
+path to the captured streams in the verification checkout. Operators with
+access to that checkout can open the metadata and stream files there for as
+long as recovery evidence is retained.
+
+Parallix serializes competing publication updates on one host and checks
+Forgejo for an accepted write before retrying. Older updates cannot replace a
+newer status on the same revision. The PR head's status, formal reviews,
+approval withdrawals and operator decisions keep their own identities.
+Publication failures leave verification and review authority with the
+recorded workflow.
 
 `requirePreIntegration` opts the repository into a fail-closed integration
 merge. It defaults to `false`, so an unconfigured repository completes the

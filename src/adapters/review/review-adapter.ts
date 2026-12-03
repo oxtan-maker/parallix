@@ -10,9 +10,12 @@ import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js"
 import { resolveReviewAdapter, isForgejoReviewEnabled, resolveReviewArtifactDir } from '../config/product-config.js';
 import * as forgejo from '../forgejo/forgejo.js';
 import type { HttpRequestFn } from '../forgejo/forgejo-auth.js';
-import { publishGateRunReport } from '../forgejo/forgejo-gate-report.js';
+import { publishGateRunReport, publishRepairSummary } from '../forgejo/forgejo-gate-report.js';
 import type { ForgejoAsyncApiCall } from '../forgejo/forgejo-types.js';
 import type { GateRunReportPublisher } from '../../application/ports/gate-run-report.js';
+import type { MissionStore } from '../../application/domain-ports.js';
+import type { MissionId } from '../../domain/mission.js';
+import { missionBranchName } from '../filesystem/mission-utils.js';
 import { PARALLIX_FORGEJO_USER } from './setup-review-repository.js';
 
 const NOOP_PR_STATUS = Object.freeze({
@@ -211,11 +214,21 @@ export async function getLatestDispositionEvidenceForPr(prNumber: number, implem
 }
 
 /** Publishes gate-run reports on the mission's Forgejo pull request; a disabled provider or missing token publishes nothing. */
-export function createGateRunReportPublisher(configuration?: ParallixConfiguration, apiCall?: ForgejoAsyncApiCall): GateRunReportPublisher {
+export function createGateRunReportPublisher(configuration?: ParallixConfiguration, apiCall?: ForgejoAsyncApiCall,
+  store?: MissionStore): GateRunReportPublisher {
   return { publish: async (root, report) => {
     const token = readToken(PARALLIX_FORGEJO_USER, { rootDir: root, configuration });
     if (!token) { return; }
-    const result = await publishGateRunReport(report, { branch: `mission/${report.missionId}`, token, rootDir: root, configuration, apiCall });
+    const options = { branch: missionBranchName(report.missionId, root), token, rootDir: root, configuration, apiCall };
+    const result = await publishGateRunReport(report, options);
+    if (store) { await publishRepairSummary(options, () => store.load(report.missionId)); }
     if (!result.ok) { throw new Error(result.error ?? 'gate result publication failed'); }
   } };
+}
+
+export async function refreshMissionRepairSummary(id: MissionId, store: MissionStore, rootDir: string,
+  configuration: ParallixConfiguration): Promise<void> {
+  const token = readToken(PARALLIX_FORGEJO_USER, { rootDir, configuration });
+  if (!token) { return; }
+  await publishRepairSummary({ branch: missionBranchName(id, rootDir), token, rootDir, configuration }, () => store.load(id));
 }

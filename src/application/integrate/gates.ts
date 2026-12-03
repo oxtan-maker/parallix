@@ -43,7 +43,7 @@ class IntegrationGateStep {
    * Returns the Verification evidence the readiness view reports: exactly what
    * ran, never "passed" without a gate result behind it.
    */
-  private async executeGatePlan({ slug, context, realAgent, realAgentModel, configuration, retainedFailedRunId }: GateStepRequest) {
+  private async executeGatePlan({ slug, context, realAgent, realAgentModel, configuration, retainedFailedRunId, missionServices }: GateStepRequest) {
     // The integration checkout is the mission's own worktree. Verify the
     // exact resulting tree is finalized before any gate runs, then run the
     // repository's configured pre-integration gates from that checkout.
@@ -76,7 +76,7 @@ class IntegrationGateStep {
       realAgent,
       realAgentModel,
       retainedFailedRunId,
-    });
+    }, missionServices.store);
 
     return { configured, requirePreIntegration, result, finalTree };
   }

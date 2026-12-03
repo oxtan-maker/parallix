@@ -19,8 +19,15 @@ export interface IntegrationVerificationEvidencePort {
     readonly retainedPasses?: readonly RetainedIntegrationGatePass[];
     /** Settles the run; resolves after any outward publication of the terminal result. */
     complete(_outcomes: readonly IntegrationGateEvidenceOutcome[],
-      _disposition: 'passed' | 'failed' | 'cancelled'): boolean | Promise<boolean>;
+      _disposition: 'passed' | 'failed' | 'cancelled',
+      _output?: readonly IntegrationGateOutput[]): boolean | Promise<boolean>;
   } | null>;
+}
+
+export interface IntegrationGateOutput {
+  readonly key: string;
+  readonly stdout: string;
+  readonly stderr: string;
 }
 
 /** Optional verification observer composed at the action-start boundary. */

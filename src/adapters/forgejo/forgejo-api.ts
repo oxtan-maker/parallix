@@ -109,6 +109,10 @@ async function forgejoApiAsync<T = unknown>(
       settled = true;
       resolve(result.ok ? result : { ...result, failureReason: result.failureReason ?? failureReason('infrastructure', 'forgejo', { operation: method, httpStatus: result.statusCode }) });
     };
+    const transportFailure = (error: Error) => finish({
+      ok: false, data: null, status: null, statusCode: null,
+      stderr: error.message || null, error: error.message,
+    });
 
     const req = transport.request(url, {
       method,
@@ -120,6 +124,7 @@ async function forgejoApiAsync<T = unknown>(
       }
     }, (res: IncomingMessage) => {
       let responseBody = '';
+      res.on('error', transportFailure);
       res.setEncoding('utf8');
       res.on('data', (chunk: string | Buffer) => {
         responseBody += chunk;
@@ -144,16 +149,7 @@ async function forgejoApiAsync<T = unknown>(
       });
     });
 
-    req.on('error', (error: Error & { code?: string }) => {
-      finish({
-        ok: false,
-        data: null,
-        status: null,
-        statusCode: null,
-        stderr: error.message || null,
-        error: error.message
-      });
-    });
+    req.on('error', transportFailure);
 
     req.on('timeout', () => {
       req.destroy(new Error('request timeout'));
