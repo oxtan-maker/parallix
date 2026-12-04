@@ -64,6 +64,30 @@ function withConfig(config: unknown | null, run: (_root: string) => void): void 
   });
 }
 
+test('replica pools validate arbitrary sizes and reject malformed descriptors (px-0103.01)', () => {
+  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8')).properties.adapters.properties.agents.properties.replicaPools;
+  assert.equal(new RegExp(schema.propertyNames.pattern).test(' '), false);
+  assert.equal(new RegExp(schema.additionalProperties.items.properties.model.pattern).test('\t'), false);
+  assert.deepEqual(schema.additionalProperties.items.properties.provider.enum, ['opencode', 'pi']);
+  assert.equal(schema.additionalProperties.items.additionalProperties, false);
+  const issues = (replicaPools: unknown) => validateWorkflowConfig({ adapters: { agents: { replicaPools } } });
+  const replica = { id: 'replica-a', model: 'serving', capacity: 2 };
+  assert.deepEqual(issues({ logical: Array.from({ length: 60 }, (_, i) => ({
+    ...replica, id: `replica-${i}`, provider: i % 2 ? 'pi' : 'opencode',
+  })) }), []);
+  assert.deepEqual(issues({ logical: [replica], alias: [replica] }), []);
+  assert.deepEqual(validateWorkflowConfig({ adapters: { agents: {} } }), []);
+  for (const pool of [
+    { ' ': [replica] }, { logical: [] }, { logical: [replica, { ...replica, capacity: 1 }] },
+    ...[
+      { id: ' ' }, { id: 'bad/id' }, { model: '\t' }, { capacity: 0 }, { capacity: -1 }, { capacity: 1.5 },
+      { provider: '' }, { provider: 'bogus' }, { provider: null }, { unexpected: true },
+    ].map(fields => ({ logical: [{ ...replica, ...fields }] })),
+  ]) {
+    assert.ok(issues(pool).length, JSON.stringify(pool));
+  }
+});
+
 test('configured exact agent routes keep model, provider and agent distinct (px-0097.05)', () => {
   const routes = [
     { agent: 'opencode', provider: 'provider-a', model: 'vendor/model-a' },

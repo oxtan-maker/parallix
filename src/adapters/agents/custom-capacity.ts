@@ -1,5 +1,5 @@
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import { resolveCustomAdmission } from '../config/product-config.js';
+import { resolveCustomAdmission, resolveReplicaPool } from '../config/product-config.js';
 import { processIdentity } from '../process/process-liveness.js';
 import { initCustomAdmissionState } from '../sqlite/custom-admission-state.js';
 import { waitForAdmission, type AdmissionWaitPolicy } from '../process/admission-wait.js';
@@ -57,14 +57,16 @@ export async function waitForCustomCapacity(
   return admitted.value.reservation;
 }
 
-export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration): Promise<CustomCapacityReservation | null> {
+export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration, model?: string): Promise<CustomCapacityReservation | null> {
   const { repositoryRoot, capacity } = resolveCustomAdmission(configuration?.agents.customAdmissionRepository ?? rootDir);
-  if (!Number.isFinite(capacity)) { return { bindChild() {}, release() {} }; }
+  const pool = resolveReplicaPool(repositoryRoot, model);
+  // When no overall limit and no pool, admission is unlimited.
+  if (!Number.isFinite(capacity) && !pool) { return { bindChild() {}, release() {} }; }
   const launcher = processIdentity(process.pid);
   if (!launcher) { throw new Error('Cannot establish launcher process identity for custom-agent admission'); }
   const { db, leaseDb } = await initCustomAdmissionState(configuration);
   const leases = new SqliteCustomAgentLeaseRepository(db, 'agents', leaseDb);
-  const leaseId = await leases.acquire(repositoryRoot, capacity, launcher);
+  const leaseId = await leases.acquire(repositoryRoot, capacity, launcher, pool);
   if (!leaseId) { return null; }
   let released = false;
   return {

@@ -1,5 +1,9 @@
 import type { ParallixConfiguration } from "../../../src/application/ports/configuration.js";
-import type { SqliteDatabaseAdapter } from "../../../src/adapters/sqlite/database-adapter.js";
+import { SqliteDatabaseAdapter } from "../../../src/adapters/sqlite/database-adapter.js";
+import { resolveDatabasePath } from '../../../src/adapters/sqlite/database-path-resolver.js';
+import { loadDefaultMigrations, SqliteMigrationRunner } from '../../../src/adapters/sqlite/migration-runner.js';
+import { SqliteCustomAgentLeaseRepository } from '../../../src/adapters/sqlite/custom-agent-lease-repository.js';
+import { processIdentity } from '../../../src/adapters/process/process-liveness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -30,6 +34,93 @@ test('repositories sharing PARALLIX_HOME share custom capacity', async (t) => {
   assert.ok(first);
   assert.equal(await tryAcquireCustomCapacity(roots[1], configuration), null);
   first.release();
+});
+
+test('canonical repositories share replica limits across model aliases (px-0103.01)', async t => {
+  const temp = mkdtemp('custom-replica-alias-');
+  const reservations: { release(): void }[] = [];
+  t.after(async () => {
+    try { for (const reservation of reservations) reservation.release(); }
+    finally {
+      await clearCustomAdmissionStateCache();
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+  const configuration = resolveConfiguration({ PARALLIX_CUSTOM_ADMISSION_HOME: path.join(temp, 'admission') });
+  const [one, two] = ['one', 'two'].map((model, index) => {
+    const root = path.join(temp, model);
+    fs.mkdirSync(root);
+    assert.equal(spawnSync('git', ['-C', root, 'init', '-q']).status, 0);
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+      maxConcurrentCustom: 4, replicaPools: { [model]: [{ id: 'shared', model: 'serving', capacity: index + 1 }] },
+    } } }));
+    return root;
+  });
+  const owner = await tryAcquireCustomCapacity(one, configuration, 'one');
+  assert.ok(owner);
+  reservations.push(owner);
+  const acquireAlias = (root?: string) => tryAcquireCustomCapacity(root, configuration, 'two');
+  const abort = new AbortController();
+  await assert.rejects(waitForCustomCapacity(two, () => abort.abort(), acquireAlias, undefined, abort.signal),
+    (error: Error) => error.name === 'AbortError');
+  assert.equal(await activeCustomCapacityCount(configuration), 1);
+  let waits = 0;
+  const waiter = await waitForCustomCapacity(two, () => { waits++; }, acquireAlias, async () => owner.release());
+  reservations.push(waiter);
+  assert.equal(waits, 1);
+  const secondAlias = await acquireAlias(two);
+  assert.ok(secondAlias);
+  reservations.push(secondAlias);
+  assert.equal(await acquireAlias(two), null);
+});
+
+test('operator and dedicated admission stores upgrade with live anonymous and verification leases (px-0103.01)', async t => {
+  const temp = mkdtemp('custom-replica-upgrade-');
+  const owner = processIdentity(process.pid)!;
+  t.after(async () => {
+    await clearCustomAdmissionStateCache();
+    await clearOperatorStateCache();
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+  const migrations = loadDefaultMigrations();
+  const preReplica = migrations.filter(migration => migration.id < '0052-replica-pools');
+  for (const dedicated of [false, true]) {
+    const home = path.join(temp, dedicated ? 'dedicated' : 'operator');
+    const configuration = resolveConfiguration({ PARALLIX_HOME: home,
+      ...(dedicated ? { PARALLIX_CUSTOM_ADMISSION_HOME: home } : {}),
+    });
+    const file = dedicated ? path.join(home, 'custom-admission.db') : resolveDatabasePath({ configuration });
+    const old = new SqliteDatabaseAdapter(configuration);
+    try {
+      await old.open({ path: file });
+      if (dedicated) {
+        for (const migration of preReplica.filter(entry => /^(0019|0041)-/.test(entry.id))) {
+          await old.execute(migration.up);
+        }
+      } else {
+        await new SqliteMigrationRunner(old).applyPending(preReplica);
+      }
+      for (const resource of ['agents', 'verification']) {
+        await old.execute(`INSERT INTO custom_agent_leases
+          (lease_id, repository_root, capacity, launcher_pid, launcher_start_id, created_at, resource)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`, [resource, temp, 2, owner.pid, owner.startId, new Date().toISOString(), resource]);
+      }
+    } finally { await old.close(); }
+
+    const { db, leaseDb } = await initCustomAdmissionState(configuration);
+    const agents = new SqliteCustomAgentLeaseRepository(db, 'agents', leaseDb);
+    const gates = new SqliteCustomAgentLeaseRepository(db, 'verification', leaseDb);
+    const pool = [{ id: 'replica', capacity: 1 }];
+    const pooled = await agents.acquire(temp, 3, owner, pool);
+    assert.ok(pooled, 'the anonymous owner uses only overall capacity');
+    assert.equal(await agents.acquire(temp, 3, owner, [{ id: 'other', capacity: 1 }]), null,
+      'the prior overall bound still applies');
+    assert.equal(await gates.acquire(temp, 1, owner), null, 'the verification owner survived upgrade');
+    agents.release(pooled);
+    const remaining = await db.query<{ replica_id: string | null; replica_capacity: number | null }>(
+      'SELECT replica_id, replica_capacity FROM custom_agent_leases');
+    assert.deepEqual(remaining.map(row => [row.replica_id, row.replica_capacity]), [[null, null], [null, null]]);
+  }
 });
 
 test('unrelated fixture failure and cleanup preserve a live operator lease (PX-0053)', async t => {
@@ -159,8 +250,6 @@ test('default-home lease bindings and release tolerate external writer contentio
   const reservation = await tryAcquireCustomCapacity(root, configuration);
   assert.ok(reservation);
   const state = await initCustomAdmissionState(configuration);
-  const { SqliteCustomAgentLeaseRepository } = await import('../../../src/adapters/sqlite/custom-agent-lease-repository.js');
-  const { processIdentity } = await import('../../../src/adapters/process/process-liveness.js');
   const identity = processIdentity(process.pid)!;
   const gates = new SqliteCustomAgentLeaseRepository(state.db, 'verification:test', state.leaseDb);
   const gateLease = await gates.acquire(root, 1, identity);
@@ -262,8 +351,6 @@ test('verification leases exclude independently of agent capacity and recover st
   fs.writeFileSync(path.join(temp, 'workflow.config.json'), JSON.stringify({ adapters: { gates: { maxConcurrent: 1 } } }));
   const configuration = resolveConfiguration({ PARALLIX_CUSTOM_ADMISSION_HOME: temp });
   t.after(async () => { await clearCustomAdmissionStateCache(); fs.rmSync(temp, { recursive: true, force: true }); });
-  const { SqliteCustomAgentLeaseRepository } = await import('../../../src/adapters/sqlite/custom-agent-lease-repository.js');
-  const { processIdentity } = await import('../../../src/adapters/process/process-liveness.js');
   const { createGateAdmission } = await import('../../../src/composition/gate-admission.js');
   const { db } = await initCustomAdmissionState(configuration);
   const gates = new SqliteCustomAgentLeaseRepository(db, 'verification');

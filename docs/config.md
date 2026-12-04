@@ -577,6 +577,44 @@ resolving shared-file rebase conflicts.
 }
 ```
 
+`adapters.agents.replicaPools` is an optional object keyed by logical custom-agent
+model name. Each key maps to a nonempty array of replica descriptors. A replica
+declares a stable `id` (alphanumeric, underscore, dot, colon or hyphen), a
+serving `model` identifier, a positive integer
+`capacity` (maximum concurrent leases), and an optional `provider` reference
+using existing provider naming (`opencode` or `pi`). The serving model and
+provider are replica metadata. The launch uses the existing selected model
+and runner. Runtime validation requires unique replica IDs within each pool.
+
+Replica allocation is enforced atomically inside the existing SQLite admission
+transaction together with `maxConcurrentCustom`. Admission selects the first
+available replica in pool order, including when `maxConcurrentCustom` is omitted.
+Across canonical repositories and logical model aliases, the same replica ID
+shares a counter within one database. This is the operator database by default,
+or the dedicated database in `PARALLIX_CUSTOM_ADMISSION_HOME` when configured.
+Use the same database and ID for every configuration that targets the same
+replica. When capacities disagree, the lowest value declared by the requesting
+pool or held by a live lease for that ID governs allocation.
+
+Models outside a configured pool use anonymous leases when subject to
+`maxConcurrentCustom`. These count toward overall capacity only. Launches
+with neither an overall limit nor a matching pool skip admission.
+
+```json
+{
+  "adapters": {
+    "agents": {
+      "replicaPools": {
+        "local-model": [
+          { "id": "replica-a", "model": "llama-3-70b", "capacity": 2, "provider": "pi" },
+          { "id": "replica-b", "model": "llama-3-70b", "capacity": 2, "provider": "opencode" }
+        ]
+      }
+    }
+  }
+}
+```
+
 List registered `agent:provider/model` keys alongside family names in
 `steps.active.eligible` to include them in automatic implementation and repair
 selection. In a weighted policy, use those same keys in `weights`. The Board

@@ -295,6 +295,42 @@
                   "description": "Maximum number of parallel subagent forks. When unset, null, or zero, no limit is applied."
                 }
               }
+            },
+            "replicaPools": {
+              "type": "object",
+              "description": "Optional replica pools keyed by logical custom-agent model. The runtime requires unique replica IDs within each pool. Reuse an ID across repositories and aliases that share an admission database and refer to the same replica.",
+              "propertyNames": { "pattern": "\\S" },
+              "additionalProperties": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["id", "model", "capacity"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_.:-]+$",
+                      "description": "Stable resource identifier for this replica. Shared across repositories and model aliases that reference the same physical serving resource."
+                    },
+                    "model": {
+                      "type": "string",
+                      "pattern": "\\S",
+                      "description": "Serving model identifier recorded as replica metadata."
+                    },
+                    "capacity": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Maximum number of concurrent leases this replica accepts. Must be a positive integer."
+                    },
+                    "provider": {
+                      "enum": ["opencode", "pi"],
+                      "description": "Optional replica metadata using the existing provider names."
+                    }
+                  }
+                }
+              }
             }
           }
         },

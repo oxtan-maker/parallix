@@ -60,3 +60,14 @@ test('cancellation racing a successful capacity acquisition releases the slot (T
   }, undefined, controller.signal), error => (error as Error).name === 'AbortError');
   assert.equal(releases, 1);
 });
+
+test('a saturated replica waiter yields when its selected route loses eligibility (px-0103.01)', async () => {
+  let eligible = true;
+  let attempts = 0;
+  const reservation = await waitForCustomCapacity('/mission', undefined, async () => {
+    attempts++;
+    return null;
+  }, async () => { eligible = false; }, undefined, async () => eligible);
+  assert.equal(reservation, null);
+  assert.equal(attempts, 1);
+});

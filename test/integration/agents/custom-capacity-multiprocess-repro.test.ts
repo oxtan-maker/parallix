@@ -9,13 +9,14 @@ import path from 'node:path';
 const capacityModule = new URL('../../../src/adapters/agents/custom-capacity.ts', import.meta.url).href;
 const configModule = new URL('../../../src/composition/config.ts', import.meta.url).href;
 
-function contender(root: string, home: string, admission: string, policy: string, wait = false, childPid?: number) {
+function contender(root: string, home: string, admission: string, policy: string, wait = false, childPid?: number, model?: string) {
   const script = `
     import { tryAcquireCustomCapacity, waitForCustomCapacity } from ${JSON.stringify(capacityModule)};
     import { resolveConfiguration } from ${JSON.stringify(configModule)};
     const config = resolveConfiguration(process.env);
     const timer = setTimeout(() => process.exit(99), 8000);
-    const acquire = root => tryAcquireCustomCapacity(root, config);
+    const model = ${model ? JSON.stringify(model) : 'undefined'};
+    const acquire = root => tryAcquireCustomCapacity(root, config, model);
     const lease = ${wait} ? await waitForCustomCapacity(process.argv[1],
       () => process.send('waiting'), acquire, () => new Promise(r => setTimeout(r, 10)))
       : await acquire(process.argv[1]);
@@ -115,6 +116,37 @@ test('live bound child retains admission after launcher exit and child exit admi
   const waiter = start('two', true); assert.equal(await message(waiter), 'waiting');
   const admitted = message(waiter);
   await stop(child);
+  assert.equal(await admitted, 'acquired');
+  await stop(waiter, 'release');
+});
+
+test('replica-pool capacity one serializes independent processes and reclaims stale allocation (px-0103)', { timeout: 10000 }, async t => {
+  const temp = mkdtemp('custom-capacity-replica-');
+  const children: ChildProcess[] = [];
+  t.after(async () => {
+    try { for (const child of children) await stop(child); }
+    finally { fs.rmSync(temp, { recursive: true, force: true }); }
+  });
+  const policy = path.join(temp, 'policy'); fs.mkdirSync(policy);
+  // No maxConcurrentCustom — only replica pool capacity enforces the limit.
+  fs.writeFileSync(path.join(policy, 'workflow.config.json'), JSON.stringify({
+    adapters: { agents: { replicaPools: { 'my-model': [{ id: 'replica-1', model: 'serving', capacity: 1 }] } } }
+  }));
+  const start = (name: string, wait = false) => {
+    const root = path.join(temp, name); fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {} } }));
+    const child = contender(root, path.join(temp, `${name}-operator`), path.join(temp, 'admission'), policy, wait, undefined, 'my-model');
+    children.push(child); return child;
+  };
+  const first = start('one');
+  const second = start('two');
+  const responses = await Promise.all([message(first), message(second)]);
+  assert.deepEqual(responses.toSorted(), ['acquired', 'rejected']);
+  const owner = responses[0] === 'acquired' ? first : second;
+  const waiter = start('waiter', true);
+  assert.equal(await message(waiter), 'waiting');
+  const admitted = message(waiter);
+  await stop(owner);
   assert.equal(await admitted, 'acquired');
   await stop(waiter, 'release');
 });

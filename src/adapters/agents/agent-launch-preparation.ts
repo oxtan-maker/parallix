@@ -238,9 +238,9 @@ export type CustomCapacityAdmission =
  * is eligible, unblocked and launchable, so custom remains available if every
  * alternative later fails.
  */
-export async function admitCustomCapacity(state: StartAgentLoopState, deps: StartAgentLoopDeps): Promise<CustomCapacityAdmission> {
+export async function admitCustomCapacity(state: StartAgentLoopState, deps: StartAgentLoopDeps, model?: string | null): Promise<CustomCapacityAdmission> {
   if (deps.pinnedAgent || !CAPACITY_SWITCH_STEPS.has(deps.step)) { return { kind: "wait" }; }
-  const reservation = await tryAcquireCustomCapacity(deps.worktree, deps.configuration);
+  const reservation = await tryAcquireCustomCapacity(deps.worktree, deps.configuration, model ?? undefined);
   if (reservation) { return { kind: "reserved", reservation }; }
 
   const probe: StartAgentLoopState = {
@@ -400,7 +400,7 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
   const launch = configuredLaunch(state, deps, selection, retainedPrimary);
   let admitted: CustomCapacityReservation | null = null;
   if (chosen === 'custom') {
-    const admission = await admitCustomCapacity(state, deps);
+    const admission = await admitCustomCapacity(state, deps, selection.configured.model);
     if (admission.kind === 'switched') { return null; }
     if (admission.kind === 'reserved') { admitted = admission.reservation; }
   }
@@ -472,7 +472,7 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
           occurredAt: new Date().toISOString() }, operationId);
       }
       log(fmt.status('INFO', 'Custom-agent capacity is saturated; waiting for an available slot.'));
-    }, root => tryAcquireCustomCapacity(root, deps.configuration), undefined, undefined, launch.recheckRouteFallback)
+    }, root => tryAcquireCustomCapacity(root, deps.configuration, model ?? undefined), undefined, undefined, launch.recheckRouteFallback)
     : null;
   if (chosen === 'custom' && !customReservation) { return null; }
   return { ...launch, agentEnv, ...session, actualPrompt, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };

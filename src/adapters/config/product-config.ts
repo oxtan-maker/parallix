@@ -348,6 +348,7 @@ function validateAgentsSection(section: unknown, issues: string[]): void {
   validateAgentRoutes(section, issues);
   validateRunnerSelection(section, issues);
   validateSubagents(section, issues);
+  validateReplicaPools(section, issues);
 }
 
 function validateWebSection(section: unknown, issues: string[]): void {
@@ -454,6 +455,58 @@ function validateAgentRouteFallbacks(agents: PlainObject, routes: ReadonlySet<st
     if (!routes.has(primary) || typeof target !== 'string' || !routes.has(target) || primary === target) {
       issues.push(`adapters.agents.routeFallbacks[${JSON.stringify(primary)}] must map between two distinct registered routes`);
     }
+  }
+}
+
+function validateReplicaPools(agents: PlainObject, issues: string[]): void {
+  if (!('replicaPools' in agents)) { return; }
+  const pools = agents.replicaPools;
+  if (!isPlainObject(pools)) {
+    issues.push('adapters.agents.replicaPools must be an object keyed by logical model');
+    return;
+  }
+  for (const [model, replicas] of Object.entries(pools)) {
+    const label = `adapters.agents.replicaPools.${model}`;
+    if (!model.trim()) { issues.push('adapters.agents.replicaPools keys must be nonempty logical model identifiers'); }
+    if (!Array.isArray(replicas) || replicas.length === 0) {
+      issues.push(`${label} must be a nonempty array of replica descriptors`);
+      continue;
+    }
+    const seen = new Set<string>();
+    for (const [index, replica] of replicas.entries()) {
+      validateReplicaDescriptor(replica, `${label}[${index}]`, model, seen, issues);
+    }
+  }
+}
+
+function validateReplicaDescriptor(replica: unknown, label: string, model: string, seen: Set<string>, issues: string[]): void {
+  if (!isPlainObject(replica)) {
+    issues.push(`${label} must be an object`);
+    return;
+  }
+  const id = replica.id;
+  if (Object.keys(replica).some(key => !['id', 'model', 'capacity', 'provider'].includes(key))) {
+    issues.push(`${label} may only specify id, model, capacity and provider`);
+  }
+  if (typeof id !== 'string' || id.trim().length === 0) {
+    issues.push(`${label}.id must be a nonempty string`);
+  } else if (!/^[A-Za-z0-9_.:-]+$/.test(id)) {
+    issues.push(`${label}.id must contain only alphanumeric, underscore, dot, colon or hyphen`);
+  } else if (seen.has(id)) {
+    issues.push(`${label}.id duplicates replica id ${id} within pool ${model}`);
+  } else {
+    seen.add(id);
+  }
+  if (typeof replica.model !== 'string' || replica.model.trim().length === 0) {
+    issues.push(`${label}.model must be a nonempty string`);
+  }
+  const cap = replica.capacity;
+  if (!Number.isInteger(cap) || (cap as number) < 1) {
+    issues.push(`${label}.capacity must be a positive integer`);
+  }
+  if ('provider' in replica &&
+      (typeof replica.provider !== 'string' || !PROVIDER_QUALIFIED_RUNNERS.has(replica.provider))) {
+    issues.push(`${label}.provider must be one of "opencode", "pi"`);
   }
 }
 
@@ -955,6 +1008,25 @@ export function usesAdmittedVerification(rootDir: string = process.cwd()): boole
 export function resolveCustomAdmission(rootDir: string = process.cwd()): { repositoryRoot: string; capacity: number } {
   const repositoryRoot = resolveCanonicalRepositoryRoot(rootDir);
   return { repositoryRoot, capacity: readAdmissionLimit(repositoryRoot, 'adapters.agents.maxConcurrentCustom', resolveMaxConcurrentCustom) };
+}
+
+export interface ReplicaDescriptor {
+  readonly id: string;
+  readonly model: string;
+  readonly capacity: number;
+  readonly provider?: string;
+}
+
+/** Resolve the replica pool for a logical model from the canonical configuration. */
+export function resolveReplicaPool(repositoryRoot: string, model: string | undefined): readonly ReplicaDescriptor[] | undefined {
+  if (!model) { return undefined; }
+  const config = loadEffectiveConfig(repositoryRoot);
+  const agents = config.adapters.agents as PlainObject | undefined;
+  const pools = agents?.replicaPools;
+  if (!isPlainObject(pools)) { return undefined; }
+  const pool = pools[model];
+  if (!Array.isArray(pool) || pool.length === 0) { return undefined; }
+  return pool as ReplicaDescriptor[];
 }
 
 export function resolveCanonicalMaxConcurrentGates(rootDir: string = process.cwd()): number {

@@ -1,17 +1,27 @@
 import crypto from 'node:crypto';
-import type { CustomAgentLeaseRepository } from '../../application/ports/custom-agent-admission.js';
+import type { CustomAgentLeaseRepository, ReplicaCapacity } from '../../application/ports/custom-agent-admission.js';
+import type { ProcessIdentity } from '../../application/ports/process-identity.js';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 import { gateDescendants, isLiveProcessGroup } from '../process/process-group-liveness.js';
 import { isSameLiveProcess } from '../process/process-liveness.js';
 
-type LeaseRow = { lease_id: string; capacity: number | null; launcher_pid: number; launcher_start_id: string | null; child_pid: number | null; child_start_id: string | null };
+type LeaseRow = {
+  lease_id: string;
+  capacity: number | null;
+  replica_id: string | null;
+  replica_capacity: number | null;
+  launcher_pid: number;
+  launcher_start_id: string | null;
+  child_pid: number | null;
+  child_start_id: string | null;
+};
 const RELEASE_LEASE_SQL = 'DELETE FROM custom_agent_leases WHERE lease_id = ?';
 
 export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseRepository {
   constructor(private readonly _db: SqliteDatabaseAdapter, private readonly resource = 'agents',
     private readonly leaseDb: SqliteDatabaseAdapter = _db) {}
 
-  async acquire(repositoryRoot: string, capacity: number, launcher: {pid: number; startId: string | null}): Promise<string | null> {
+  async acquire(repositoryRoot: string, capacity: number, launcher: ProcessIdentity, pool?: readonly ReplicaCapacity[]): Promise<string | null> {
     try {
       await this._db.beginImmediateTransaction({ independent: true });
     } catch (error) {
@@ -19,25 +29,22 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
       throw error;
     }
     try {
-      const rows = await this._db.query<LeaseRow>('SELECT lease_id, capacity, launcher_pid, launcher_start_id, child_pid, child_start_id FROM custom_agent_leases WHERE resource = ?', [this.resource]);
-      for (const row of rows) {
-        const live = row.child_pid !== null ? isSameLiveProcess(row.child_pid, row.child_start_id) : isSameLiveProcess(row.launcher_pid, row.launcher_start_id);
-        const verification = this.resource.startsWith('verification');
-        const groups = verification
-          ? await this._db.query<{ pid: number; start_id: string }>('SELECT pid, start_id FROM admission_process_groups WHERE lease_id = ?', [row.lease_id]) : [];
-        const descendants = verification && !live ? gateDescendants(row.lease_id) : [];
-        if (!live && descendants.length === 0 && !groups.some(group => isLiveProcessGroup(group.pid, group.start_id))) {
-          await this._db.execute(RELEASE_LEASE_SQL, [row.lease_id]);
-        }
-      }
-      const liveRows = await this._db.query<LeaseRow>('SELECT lease_id, capacity, launcher_pid, launcher_start_id, child_pid, child_start_id FROM custom_agent_leases WHERE resource = ?', [this.resource]);
-      const finite = [capacity, ...liveRows.map(row => row.capacity).filter((value): value is number => value !== null)];
-      if (liveRows.length >= Math.min(...finite)) {
+      const { overallLimit, liveCount, replicas } = await this.collectLiveUsage(capacity);
+      const selected = pool?.find(replica => {
+        const usage = replicas.get(replica.id);
+        return (usage?.count ?? 0) < Math.min(replica.capacity, usage?.limit ?? Infinity);
+      });
+      if (liveCount >= overallLimit || (pool && !selected)) {
         await this._db.rollbackTransaction();
         return null;
       }
       const leaseId = crypto.randomUUID();
-      await this._db.execute('INSERT INTO custom_agent_leases (lease_id, repository_root, capacity, launcher_pid, launcher_start_id, created_at, resource) VALUES (?, ?, ?, ?, ?, ?, ?)', [leaseId, repositoryRoot, capacity, launcher.pid, launcher.startId, new Date().toISOString(), this.resource]);
+      await this._db.execute(`INSERT INTO custom_agent_leases (
+        lease_id, repository_root, capacity, replica_id, replica_capacity, launcher_pid, launcher_start_id, created_at, resource
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        leaseId, repositoryRoot, Number.isFinite(capacity) ? capacity : null,
+        selected?.id ?? null, selected?.capacity ?? null, launcher.pid, launcher.startId, new Date().toISOString(), this.resource,
+      ]);
       await this._db.commitTransaction();
       return leaseId;
     } catch (error) {
@@ -45,6 +52,34 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
       if (sqliteBusy(error)) { return null; }
       throw error;
     }
+  }
+
+  private async collectLiveUsage(capacity: number) {
+    const rows = await this._db.query<LeaseRow>(`SELECT lease_id, capacity, replica_id, replica_capacity,
+      launcher_pid, launcher_start_id, child_pid, child_start_id FROM custom_agent_leases WHERE resource = ?`, [this.resource]);
+    let overallLimit = capacity;
+    let liveCount = 0;
+    const replicas = new Map<string, { count: number; limit: number }>();
+    const verification = this.resource.startsWith('verification');
+    for (const row of rows) {
+      const live = row.child_pid !== null ? isSameLiveProcess(row.child_pid, row.child_start_id) : isSameLiveProcess(row.launcher_pid, row.launcher_start_id);
+      const groups = verification
+        ? await this._db.query<{ pid: number; start_id: string }>('SELECT pid, start_id FROM admission_process_groups WHERE lease_id = ?', [row.lease_id]) : [];
+      const descendants = verification && !live ? gateDescendants(row.lease_id) : [];
+      if (!live && descendants.length === 0 && !groups.some(group => isLiveProcessGroup(group.pid, group.start_id))) {
+        await this._db.execute(RELEASE_LEASE_SQL, [row.lease_id]);
+        continue;
+      }
+      liveCount++;
+      overallLimit = Math.min(overallLimit, row.capacity ?? Infinity);
+      if (row.replica_id !== null) {
+        const replica = replicas.get(row.replica_id) ?? { count: 0, limit: Infinity };
+        replica.count++;
+        replica.limit = Math.min(replica.limit, row.replica_capacity ?? Infinity);
+        replicas.set(row.replica_id, replica);
+      }
+    }
+    return { overallLimit, liveCount, replicas };
   }
 
   bindChild(leaseId: string, child: {pid: number; startId: string | null}): void {

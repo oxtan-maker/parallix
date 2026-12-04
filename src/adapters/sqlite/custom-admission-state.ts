@@ -45,17 +45,23 @@ async function openOperatorAdmissionState(file: string, configuration?: Parallix
 }
 
 async function openAdmissionState(file: string, configuration?: ParallixConfiguration) {
-  const schema = loadDefaultMigrations().find(migration => migration.id === '0019-custom-agent-leases');
+  const migrations = loadDefaultMigrations();
+  const schema = migrations.find(migration => migration.id === '0019-custom-agent-leases');
   if (!schema) { throw new Error('Custom admission lease schema is unavailable'); }
   const db = new SqliteDatabaseAdapter(configuration);
   try {
     await db.open({ path: file });
     await db.execute(schema.up);
-    const resources = loadDefaultMigrations().find(migration => migration.id === '0041-admission-resources');
+    const resources = migrations.find(migration => migration.id === '0041-admission-resources');
     if (!resources) { throw new Error('Admission resource schema is unavailable'); }
     await db.beginImmediateTransaction();
     const columns = await db.query<{ name: string }>('PRAGMA table_info(custom_agent_leases)');
     if (!columns.some(column => column.name === 'resource')) { await db.execute(resources.up); }
+    const replicaPools = migrations.find(migration => migration.id === '0052-replica-pools');
+    const replicaCapacity = migrations.find(migration => migration.id === '0053-replica-lease-capacity');
+    if (!replicaPools || !replicaCapacity) { throw new Error('Replica lease schema is unavailable'); }
+    if (!columns.some(column => column.name === 'replica_id')) { await db.execute(replicaPools.up); }
+    if (!columns.some(column => column.name === 'replica_capacity')) { await db.execute(replicaCapacity.up); }
     await db.commitTransaction();
     return { db, leaseDb: db };
   } catch (error) {
