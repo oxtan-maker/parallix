@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { LinuxMount } from '../../application/ports/scratch-observation.js';
 
 /**
  * Bulk-storage placement (TASK-2816).
@@ -76,5 +77,33 @@ export function diskBackedTempBase(runtimeDir: string | undefined, ownedFallback
     candidates: [os.tmpdir(), ...(process.platform === 'win32' ? [] : [DISK_TEMP_FALLBACK]), ...ownedFallbacks],
     remedy: 'Set TMPDIR to a directory on a disk-backed filesystem.',
     runtimeDir,
+  });
+}
+
+// Linux O_PATH pins a filesystem object without opening its data.
+export const LINUX_O_PATH = 0o10000000;
+
+export function linuxDescriptorMountId(fd: number): string | undefined {
+  return /^mnt_id:\s+(\d+)$/m.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[1];
+}
+
+export function readLinuxMounts(): LinuxMount[] {
+  return parseLinuxMounts(fs.readFileSync('/proc/self/mountinfo', 'utf8'));
+}
+
+export function parseLinuxMounts(mountinfo: string): LinuxMount[] {
+  return mountinfo.trimEnd().split('\n').map(line => {
+    const fields = line.split(' ');
+    const separator = fields.indexOf('-');
+    if (!/^\d+$/.test(fields[0]) || !/^\d+$/.test(fields[1]) || !/^\d+:\d+$/.test(fields[2])
+      || !fields[3] || !fields[4]?.startsWith('/') || !fields[5]
+      || separator < 6 || fields.length !== separator + 4 || fields.slice(separator + 1).some(field => !field)) {
+      throw new Error('incomplete mount information');
+    }
+    const decode = (value: string) => value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+    return {
+      id: fields[0], root: decode(fields[3]), target: decode(fields[4]), device: fields[2],
+      type: fields[separator + 1], options: [...fields[5].split(','), ...fields[separator + 3].split(',')],
+    };
   });
 }

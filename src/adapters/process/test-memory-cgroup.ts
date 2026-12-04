@@ -112,8 +112,8 @@ export class RunnerHealthError extends Error {
   readonly operation: string;
   readonly resource: string;
   readonly observedAt: string;
-  constructor(operation: string, resource: string, observedAt: string, detail: string, remediation: string) {
-    super(`[runner-health] infrastructure: operation=${operation}; resource=${resource}; observedAt=${observedAt}; ${detail}; remediation=${remediation}`);
+  constructor(operation: string, resource: string, observedAt: string, detail: string, remediation: string, diagnostics = '') {
+    super(`[runner-health] infrastructure: operation=${operation}; resource=${resource}; observedAt=${observedAt}; ${detail}; remediation=${remediation}${diagnostics}`);
     this.name = 'RunnerHealthError';
     this.operation = operation;
     this.resource = resource;
@@ -121,32 +121,49 @@ export class RunnerHealthError extends Error {
   }
 }
 
-type FilesystemCapacity = (directory: string) => { availableBytes: number; freeInodes: number };
+interface CapacityReading { availableBytes: number; freeInodes: number; mountId?: string }
+type FilesystemCapacity = (_directory: string) => CapacityReading;
+type LowCapacityDetail = (_probedPath: string, _reading: CapacityReading) => string;
 
-function filesystemCapacity(directory: string, allowMissing = false): ReturnType<FilesystemCapacity> {
-  let current = allowMissing ? path.resolve(directory) : directory;
-  for (;;) {
-    try {
-      const stats = fs.statfsSync(current);
-      return { availableBytes: stats.bavail * stats.bsize, freeInodes: stats.ffree };
-    } catch (error) {
-      const parent = path.dirname(current);
-      if (!allowMissing || (error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === current) { throw error; }
-      current = parent;
-    }
-  }
+function healthyCapacity(reading: CapacityReading): boolean {
+  return reading.availableBytes >= RUNNER_HEALTH_MIN_BYTES && reading.freeInodes > 0;
 }
 
-function assertFilesystemCapacity(directory: string, observedAt: string, capacity: FilesystemCapacity): void {
+export function readFilesystemCapacity(directory: string): CapacityReading {
+  const stats = fs.statfsSync(directory);
+  return { availableBytes: stats.bavail * stats.bsize, freeInodes: stats.ffree };
+}
+
+function assertFilesystemCapacity(directory: string, observedAt: string, capacity: FilesystemCapacity,
+  lowCapacityDetail?: LowCapacityDetail, allowMissing = false): void {
+  const remediation = 'Restore writable free space and inodes on this filesystem, then rerun the original verification command';
+  let probedPath = allowMissing ? path.resolve(directory) : directory;
+  let available: CapacityReading;
   try {
-    const available = capacity(directory);
-    if (!(available.availableBytes >= RUNNER_HEALTH_MIN_BYTES) || !(available.freeInodes > 0)) {
-      throw new Error(`availableBytes=${available.availableBytes}, freeInodes=${available.freeInodes}, minimumBytes=${RUNNER_HEALTH_MIN_BYTES}, minimumFreeInodes=1`);
+    for (;;) {
+      try {
+        available = capacity(probedPath);
+        break;
+      } catch (error) {
+        const parent = path.dirname(probedPath);
+        if (!allowMissing || (error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === probedPath) { throw error; }
+        probedPath = parent;
+      }
+    }
+    if (![available.availableBytes, available.freeInodes].every(value => Number.isFinite(value) && value >= 0)) {
+      throw new Error('capacity probe returned invalid counts');
     }
   } catch (error) {
-    throw new RunnerHealthError('check-filesystem-capacity', directory, observedAt, String(error),
-      'Restore writable free space and inodes on this filesystem, then rerun the original verification command');
+    throw new RunnerHealthError('check-filesystem-capacity', directory, observedAt, String(error), remediation);
   }
+  if (healthyCapacity(available)) { return; }
+  const detail = `availableBytes=${available.availableBytes}, freeInodes=${available.freeInodes}, minimumBytes=${RUNNER_HEALTH_MIN_BYTES}, minimumFreeInodes=1`;
+  let diagnostics = '';
+  if (lowCapacityDetail) {
+    try { const report = lowCapacityDetail(probedPath, available); if (report) { diagnostics = `\n${report}`; } }
+    catch { diagnostics = '\n[temp-root-recovery] unresolved: scratch assessment failed'; }
+  }
+  throw new RunnerHealthError('check-filesystem-capacity', directory, observedAt, detail, remediation, diagnostics);
 }
 
 /** Fresh admission check; never cached or inherited as proof for a later run. */
@@ -154,19 +171,19 @@ export function assertRunnerHealth(limitMiB: number | null, options: {
   runtimeDir?: string; tempDir?: string; scratchDirs?: readonly string[]; now?: () => string;
   spawn?: SpawnSyncLike;
   capacity?: FilesystemCapacity;
+  lowCapacityDetail?: LowCapacityDetail;
 } = {}): void {
   const observedAt = (options.now ?? (() => new Date().toISOString()))();
   const runtimeDir = options.runtimeDir ?? `/run/user/${process.getuid?.() ?? 'unknown'}`;
-  const capacity = options.capacity ?? filesystemCapacity;
+  const capacity = options.capacity ?? readFilesystemCapacity;
   if (limitMiB !== null) {
-    assertFilesystemCapacity(runtimeDir, observedAt, capacity);
+    assertFilesystemCapacity(runtimeDir, observedAt, capacity, options.lowCapacityDetail);
   }
   if (options.scratchDirs === undefined) {
-    assertFilesystemCapacity(options.tempDir ?? os.tmpdir(), observedAt, capacity);
+    assertFilesystemCapacity(options.tempDir ?? os.tmpdir(), observedAt, capacity, options.lowCapacityDetail);
   } else {
-    const scratchCapacity = options.capacity ?? ((directory: string) => filesystemCapacity(directory, true));
     for (const directory of new Set(options.scratchDirs)) {
-      assertFilesystemCapacity(directory, observedAt, scratchCapacity);
+      assertFilesystemCapacity(directory, observedAt, capacity, options.lowCapacityDetail, true);
     }
   }
   if (limitMiB !== null) {

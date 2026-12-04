@@ -183,15 +183,17 @@ test('scope watching keeps the latest sample, signals a breach once and survives
 });
 
 // Runner admission belongs with the existing memory enforcement contract.
-for (const failed of ['runtime', 'temp', 'scope', 'enforcement', 'inodes', 'unavailable', 'healthy'] as const) {
+for (const failed of ['runtime', 'temp', 'scope', 'enforcement', 'inodes', 'unavailable', 'invalid-count', 'healthy'] as const) {
   test(`runner health checks ${failed} before admission (TASK-2815)`, () => {
     let scopes = 0;
+    const assessed: string[] = [];
     const check = () => assertRunnerHealth(512, {
       runtimeDir: '/runtime', tempDir: '/temp', now: () => '2026-11-01T12:00:00Z',
       capacity: directory => {
         if (failed === 'unavailable') { throw new Error('EACCES'); }
-        return { availableBytes: directory === `/${failed}` ? 0 : RUNNER_HEALTH_MIN_BYTES, freeInodes: failed === 'inodes' ? 0 : 10 };
+        return { availableBytes: failed === 'invalid-count' ? NaN : directory === `/${failed}` ? 0 : RUNNER_HEALTH_MIN_BYTES, freeInodes: failed === 'inodes' ? 0 : 10 };
       },
+      lowCapacityDetail: directory => { assessed.push(directory); return 'mount=/fixture, stale=1, active=1, unresolved=1'; },
       spawn: () => { scopes++; return { status: failed === 'scope' ? 1 : 0, stdout: failed === 'enforcement' ? 'max\n0' : `${512 * 1048576}\n0`, stderr: 'scope unavailable' }; },
     });
     if (failed === 'healthy') { check(); assert.equal(scopes, 1); }
@@ -200,12 +202,26 @@ for (const failed of ['runtime', 'temp', 'scope', 'enforcement', 'inodes', 'unav
         assert.ok(error instanceof RunnerHealthError);
         assert.match(error.message, /infrastructure: operation=.*resource=.*observedAt=2026-11-01T12:00:00Z.*remediation=/);
         assert.deepEqual(error.failureReason, { version: 1, code: 'infrastructure' });
+        if (assessed.length > 0) { assert.match(error.message, /availableBytes=\d+, freeInodes=\d+.*\nmount=\/fixture, stale=1, active=1, unresolved=1/); }
         return true;
       });
       assert.equal(scopes, failed === 'scope' || failed === 'enforcement' ? 1 : 0);
     }
+    assert.deepEqual(assessed, failed === 'runtime' || failed === 'inodes' ? ['/runtime'] : failed === 'temp' ? ['/temp'] : []);
   });
 }
+
+test('a failed scratch assessment preserves the admission blocker (px-0091.02)', () => {
+  assert.throws(() => assertRunnerHealth(null, {
+    capacity: () => ({ availableBytes: 0, freeInodes: 1 }),
+    lowCapacityDetail: () => { throw new Error('unreadable'); },
+  }), error => {
+    assert.ok(error instanceof RunnerHealthError);
+    assert.deepEqual(error.failureReason, { version: 1, code: 'infrastructure' });
+    assert.match(error.message, /availableBytes=0, freeInodes=1.*\n\[temp-root-recovery\] unresolved: scratch assessment failed/);
+    return true;
+  });
+});
 
 test('verification admission precedes build and test scratch setup with infrastructure status (TASK-2815)', () => {
   const verifier = fs.readFileSync('scripts/verify-local.sh', 'utf8');
@@ -268,24 +284,38 @@ test('integration scratch scope comes from the selected checkout pipeline (px-00
   assert.equal(isParallixIntegrationCheckout(otherCheckout), false);
 });
 
-test('planned scratch admission probes the existing parent and reports a failed statfs (px-0091.01)', t => {
+test('planned scratch admission uses the existing parent for capacity and pressure details (px-0091.01, px-0091.02)', t => {
   const base = mkdtemp('runner-health-scratch-');
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'pending-scratch');
   const checked: unknown[] = [];
+  const assessed: string[] = [];
+  let lowCapacity = false;
   let probeFails = false;
   t.mock.method(fs, 'statfsSync', (directory: fs.PathLike) => {
     checked.push(directory);
     if (probeFails) { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }
     if (directory === root) { throw Object.assign(new Error('missing directory'), { code: 'ENOENT' }); }
-    return { bavail: RUNNER_HEALTH_MIN_BYTES / 4096, bsize: 4096, ffree: 1 };
+    return { bavail: lowCapacity ? 0 : RUNNER_HEALTH_MIN_BYTES / 4096, bsize: 4096, ffree: 1 };
   });
-  assertRunnerHealth(null, { scratchDirs: [root] });
+  const check = () => assertRunnerHealth(null, {
+    scratchDirs: [root],
+    lowCapacityDetail: directory => { assessed.push(directory); return 'scratch pressure report'; },
+  });
+  check();
   assert.deepEqual(checked, [root, base]);
+  assert.deepEqual(assessed, []);
   checked.length = 0;
+  lowCapacity = true;
+  assert.throws(check, { name: 'RunnerHealthError', resource: root, message: /scratch pressure report/ });
+  assert.deepEqual(checked, [root, base]);
+  assert.deepEqual(assessed, [base]);
+  checked.length = 0;
+  assessed.length = 0;
   probeFails = true;
-  assert.throws(() => assertRunnerHealth(null, { scratchDirs: [root] }), { name: 'RunnerHealthError', resource: root });
+  assert.throws(check, { name: 'RunnerHealthError', resource: root });
   assert.deepEqual(checked, [root]);
+  assert.deepEqual(assessed, []);
 });
 
 for (const tempAvailable of [true, false]) {

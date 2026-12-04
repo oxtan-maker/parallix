@@ -556,6 +556,10 @@ test('SC1 reverse: all durable-IO files under src/ are present in the inventory'
     'src/adapters/verification/verification-proof-inputs.ts',
     // Temporary-root cleanup manifests are verification infrastructure, not domain state.
     'src/adapters/verification/temp-root-registry.ts',
+    // Pressure assessment reads temporary ownership records without persisting state.
+    'src/adapters/verification/scratch-filesystem.ts',
+    // Bulk placement reads kernel mount and descriptor metadata without persisting state.
+    'src/adapters/process/bulk-storage.ts',
     // Coverage normalization reads production source to detect erased types;
     // it owns no durable-state concept and writes no files.
     'src/adapters/verification/type-only-coverage.ts',

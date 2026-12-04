@@ -7,7 +7,7 @@ import { defaultManifestDir, ensureManifestDir, recoverRecordedTempRoots, regist
 import { BulkStorageUnavailableError } from '../src/adapters/process/bulk-storage.js';
 import { isParallixIntegrationCheckout } from '../src/adapters/cli/commands/integrate-gate-plan.js';
 import { probeProcessLiveness, processStartIdentity } from '../src/adapters/process/process-liveness.js';
-import { cleanupRunnerTempRoots, legacyCoverageBases, reportUnresolvedTempRoots, signalExitCode } from './lib/test-runner-temp-roots.js';
+import { cleanupRunnerTempRoots, legacyCoverageBases, readScratchCapacity, reportScratchPressure, reportUnresolvedTempRoots, signalExitCode } from './lib/test-runner-temp-roots.js';
 import { onGitHubActions } from './lib/unit-test-budget-reporter.mjs';
 import { resolveFileTimingProfile, printFileTimingSummary } from './lib/file-timing-profile.js';
 import { PROFILE_ENV } from './lib/file-timing-reporter.js';
@@ -89,9 +89,15 @@ try {
     fastUnit,
   }) : undefined;
   coverageTempBase = scratch?.coverageTempBase;
+  const integrationRoot = path.join(testRoot, 'integration') + path.sep;
+  const assessPressure = parallixCheckout && runsIntegrationSuite
+    && plan.testFiles.some(file => path.resolve(executionRoot, file).startsWith(integrationRoot));
   assertRunnerHealth(memoryPolicy.mode === 'cgroup' ? memoryPolicy.limitMiB : null, {
     runtimeDir: process.env.XDG_RUNTIME_DIR,
     scratchDirs: scratch?.scratchDirs,
+    capacity: assessPressure ? readScratchCapacity : undefined,
+    lowCapacityDetail: assessPressure
+      ? (directory, reading) => reportScratchPressure(executionRoot, directory, reading.mountId) : undefined,
   });
 } catch (error) {
   const failure = error instanceof BulkStorageUnavailableError

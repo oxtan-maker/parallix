@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DISK_TEMP_FALLBACK } from '../../src/adapters/process/bulk-storage.js';
+import { DISK_TEMP_FALLBACK, LINUX_O_PATH, linuxDescriptorMountId } from '../../src/adapters/process/bulk-storage.js';
+import { observeFileUse, probeProcessLiveness, scratchMountObservation } from '../../src/adapters/process/process-liveness.js';
+import { readFilesystemCapacity, RUNNER_HEALTH_MIN_BYTES } from '../../src/adapters/process/test-memory-cgroup.js';
 import { checkoutCacheIdentity, retireCheckoutCache } from '../../src/adapters/verification/checkout-cache.js';
-import type { TempRootRecoveryReport } from '../../src/adapters/verification/temp-root-registry.js';
+import { assessScratchPressure, type TempRootRecoveryReport } from '../../src/adapters/verification/temp-root-registry.js';
+import { scratchFilesystem } from '../../src/adapters/verification/scratch-filesystem.js';
 import { retireFixtureCheckoutTmpdir } from './test-tmpdir.js';
 
 function cleanupRunnerTempRoots(manifestDir: string, checkout?: {
@@ -55,6 +58,54 @@ function reportUnresolvedTempRoots(report: TempRootRecoveryReport, write: (_line
   const preview = examples.join('; ');
   const details = preview.length <= 800 ? preview : `${preview.slice(0, 799)}…`;
   write(`[temp-root-recovery] kept ${report.unresolved.length} unresolved temporary root(s): ${details}${omitted > 0 ? `; ${omitted} more` : ''}`);
+}
+
+/** Tie the low-capacity reading to the mount that will be assessed. */
+export function readScratchCapacity(directory: string): ReturnType<typeof readFilesystemCapacity> {
+  if (process.platform !== 'linux') { return readFilesystemCapacity(directory); }
+  try {
+    const fd = fs.openSync(directory, LINUX_O_PATH);
+    try {
+      const reading = readFilesystemCapacity(`/proc/self/fd/${fd}`);
+      if (reading.availableBytes < RUNNER_HEALTH_MIN_BYTES || reading.freeInodes === 0) {
+        reading.mountId = linuxDescriptorMountId(fd);
+      }
+      return reading;
+    } finally { fs.closeSync(fd); }
+  } catch { return readFilesystemCapacity(directory); }
+}
+
+export function reportScratchPressure(executionRoot: string, directory: string, mountId?: string): string {
+  const pkg: { name?: unknown } = JSON.parse(fs.readFileSync(path.join(executionRoot, 'package.json'), 'utf8'));
+  if (pkg.name !== '@magnusekdahl/parallix') { return ''; }
+  const { mount, findings } = assessScratchPressure(directory, {
+    bases: legacyCoverageBases(),
+    ownerLiveness: (pid, start) => probeProcessLiveness(pid, start, true),
+    observe: observeFileUse,
+    filesystem: (dir, now) => {
+      if (mountId === undefined) { throw new Error('capacity mount identity unavailable'); }
+      const disk = scratchFilesystem(dir, now, scratchMountObservation);
+      if (disk.mount.id !== mountId) { throw new Error('capacity mount changed'); }
+      return disk;
+    },
+    disposableRoots: process.env.PARALLIX_TEST_DISPOSABLE_ROOTS?.split(path.delimiter).filter(Boolean),
+    protectedPaths: [executionRoot, ...[
+      process.env.XDG_RUNTIME_DIR, process.env.PARALLIX_HOME,
+      process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config'),
+      process.env.XDG_DATA_HOME ?? path.join(os.homedir(), '.local', 'share'),
+      process.env.XDG_STATE_HOME ?? path.join(os.homedir(), '.local', 'state'),
+    ].filter((dir): dir is string => Boolean(dir))],
+  });
+  const lines = [`[temp-root-recovery] pressure mount=${mount === null ? 'unknown' : JSON.stringify(mount)}`];
+  for (const status of ['stale', 'active', 'unresolved'] as const) {
+    const matches = findings.filter(finding => finding.status === status);
+    lines.push(`[temp-root-recovery] ${status}=${matches.length}`);
+    for (const { path: file, ageHours, reason } of matches.slice(0, 5)) {
+      const age = ageHours === undefined ? '' : `, age=${ageHours.toFixed(2)}h`;
+      lines.push(`  ${JSON.stringify(file)} (${reason.replace(/[\r\n]/g, ' ')}${age})`);
+    }
+  }
+  return lines.join('\n');
 }
 
 function signalExitCode(signal: NodeJS.Signals) {

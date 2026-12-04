@@ -94,6 +94,24 @@ attempts. Restore capacity or the user manager as directed, then rerun the
 original verification command: recovery requires a fresh healthy preflight and
 successful verification. Parallix does not remove runtime data automatically.
 
+When a capacity probe confirms low space or low inodes during a Parallix
+integration run, including a covered run, the blocker also reports the mount
+and classifies old scratch as **stale**, **active**, or **unresolved**. The report
+looks for regular files whose modification time is more than 24 hours old.
+Verified runner and checkout ownership, open descriptors, and file mappings
+protect current work. Descriptor and mapping matches use device and inode
+identity, so a change of name does not hide a match.
+
+Stale requires verified disposable ownership, a confirmed mount with
+comparable file and mapping identities, and a stable view of process
+descriptors and mappings from Linux's initial PID namespace. Full access to
+`/proc` typically requires root or `CAP_SYS_PTRACE` in the relevant user
+namespace. A restricted observer can still report active files from matching
+descriptors, mappings or live Parallix ownership. Files without positive
+evidence remain unresolved when visibility is restricted or observations
+change. The assessment stays on the pressured mount, skips protected service
+paths and symlinks, and leaves files in place.
+
 ## Temporary storage after an interrupted run
 
 The native coverage runner uses a disk-backed `TMPDIR` when available. It can
@@ -144,6 +162,11 @@ has no linked-worktree retirement proof and is never recovered through this
 path. Missing or conflicting proof leaves the cache untouched and reports it as
 unresolved. Recovery does not age-delete cache-shaped directories or scan
 unrelated temporary data.
+
+To include additional disposable scratch in a low-capacity report, set
+`PARALLIX_TEST_DISPOSABLE_ROOTS` to absolute paths separated by `:` on Linux.
+Name private directories owned by the runner user. Keep shared temporary bases,
+checkout data and service state outside those directories.
 
 ## What is not contained
 

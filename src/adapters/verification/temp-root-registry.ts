@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CHECKOUT_CACHE_OWNER_FILE, checkoutCacheIdentity, checkoutCacheRoot, readCheckoutCacheOwner } from './checkout-cache.js';
+import { inspectScratchFiles, scratchManifestRecords, scratchPathProtection, withinPath, type PressureOwnership, type ScratchFilesystem, type ScratchFinding } from './scratch-filesystem.js';
+import type { ObserveFileUse } from '../../application/ports/scratch-observation.js';
 
 type Manifest = { pid: number; roots: string[] } | string[];
 
@@ -104,8 +106,8 @@ function readJson(file: string): unknown {
 }
 
 /** A runner records its start identity so a reused PID cannot keep its roots alive. */
-function nestedOwnerAlive(entryPath: string, pid: number, alive: (_pid: number) => boolean, liveness: OwnerLiveness): boolean | null {
-  const owner = readJson(path.join(entryPath, OWNER_FILE)) as { pid?: unknown; startId?: unknown; bootId?: unknown } | null;
+function nestedOwnerAlive(entryPath: string, pid: number, alive: (_pid: number) => boolean | null, liveness: OwnerLiveness, read = readJson): boolean | null {
+  const owner = read(path.join(entryPath, OWNER_FILE)) as { pid?: unknown; startId?: unknown; bootId?: unknown } | null;
   if (owner && owner.pid === pid && (typeof owner.startId === 'string' || owner.startId === null)) {
     const boot = bootIdentity();
     if (boot !== null && typeof owner.bootId === 'string' && owner.bootId !== boot) { return false; }
@@ -173,15 +175,19 @@ function validScratchOwner(owner: ScratchOwner, root: string): boolean {
 }
 
 /** Durable proof travels with the data, independently of volatile/older manifests. */
-function scratchOwner(root: string): ScratchOwner | null {
+function scratchOwner(root: string, read?: typeof readJson): ScratchOwner | null {
   try {
     const file = path.join(root, SCRATCH_OWNER_FILE);
-    const stat = fs.lstatSync(file);
-    const uid = process.getuid?.();
-    if (!stat.isFile() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) { return null; }
-    const owner = readJson(file) as ScratchOwner | null;
-    return owner && validScratchOwner(owner, root) ? owner : null;
-  } catch { return null; }
+    if (!read) {
+      const stat = fs.lstatSync(file);
+      const uid = process.getuid?.();
+      if (!stat.isFile() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) { return null; }
+    }
+    const owner = (read ?? readJson)(file) as ScratchOwner | null;
+    if (owner && validScratchOwner(owner, root)) { return owner; }
+    if (read && owner !== null) { throw new Error('untrusted scratch ownership record'); }
+    return null;
+  } catch (error) { if (read) { throw error; } return null; }
 }
 
 function scratchOwnerAlive(owner: ScratchOwner, liveness: OwnerLiveness): boolean | null {
@@ -192,8 +198,8 @@ function scratchOwnerAlive(owner: ScratchOwner, liveness: OwnerLiveness): boolea
 }
 
 /** Legacy scratch roots under each base, by exact layout. */
-function legacyScratchRoots(bases: readonly string[]): string[] {
-  const listed = (dir: string, pattern: RegExp) => { try { return fs.readdirSync(dir).filter(name => pattern.test(name)); } catch (_) { return []; } };
+function legacyScratchRoots(bases: readonly string[], entries: (_dir: string) => string[] = dir => fs.readdirSync(dir)): string[] {
+  const listed = (dir: string, pattern: RegExp) => { try { return entries(dir).filter(name => pattern.test(name)); } catch (_) { return []; } };
   return [...new Set(bases.map(dir => path.resolve(dir)))].flatMap(base => listed(base, CHECKOUT_TMP)
     .flatMap(checkout => listed(path.join(base, checkout), COVERAGE_SCRATCH).map(name => path.join(base, checkout, name))));
 }
@@ -203,8 +209,7 @@ function legacyScratchVerdict(root: string, liveness: OwnerLiveness, nowMs: numb
   if (!ownedDirectory(root) || fs.realpathSync(root) !== path.resolve(root)) { return 'coverage scratch is not a directory owned by this user'; }
   const owner = scratchOwner(root);
   if (owner !== null) {
-    const alive = scratchOwnerAlive(owner, liveness);
-    return alive === false ? 'reclaim' : alive === true ? 'keep' : 'owner absence cannot be confirmed';
+    return livenessVerdict(scratchOwnerAlive(owner, liveness));
   }
   if (nowMs - fs.lstatSync(root).mtimeMs < LEGACY_SCRATCH_MIN_AGE_MS) { return 'keep'; }
   return 'no trusted ownership record; owner absence cannot be confirmed';
@@ -221,11 +226,12 @@ function recoverLegacyCoverageScratch(bases: readonly string[], protectedSet: Se
 }
 
 /** Exact checkout-cache roots directly below an already-declared temporary base. */
-function checkoutCacheRoots(bases: readonly string[]): string[] {
+function checkoutCacheRoots(bases: readonly string[], entries: (_dir: string) => string[] = dir => fs.readdirSync(dir),
+  hasOwner: (_root: string) => boolean = root => fs.existsSync(path.join(root, CHECKOUT_CACHE_OWNER_FILE))): string[] {
   return [...new Set(bases.map(base => path.resolve(base)))].flatMap(base => {
-    try { return fs.readdirSync(base).filter(name => /^px-tmp-[a-f0-9]{12}$/.test(name))
+    try { return entries(base).filter(name => /^px-tmp-[a-f0-9]{12}$/.test(name))
       .map(name => path.join(base, name))
-      .filter(root => fs.existsSync(path.join(root, CHECKOUT_CACHE_OWNER_FILE))); }
+      .filter(hasOwner); }
     catch { return []; }
   });
 }
@@ -253,9 +259,9 @@ function livenessVerdict(alive: boolean | null): 'reclaim' | 'keep' | string {
 }
 
 /** `reclaim`, `keep`, or the fail-closed reason the cache remains unresolved. */
-function abandonedCheckoutCacheVerdict(root: string, liveness: OwnerLiveness): 'reclaim' | 'keep' | string {
-  if (!currentOwnedDirectory(root)) { return 'checkout cache is not a non-symlink directory owned by this user'; }
-  const owner = readCheckoutCacheOwner(root);
+function abandonedCheckoutCacheVerdict(root: string, liveness: OwnerLiveness, read?: typeof readJson): 'reclaim' | 'keep' | string {
+  if (!read && !currentOwnedDirectory(root)) { return 'checkout cache is not a non-symlink directory owned by this user'; }
+  const owner = readCheckoutCacheOwner(root, read);
   if (owner === null) { return 'no durable checkout-cache ownership record'; }
   if (!matchesCheckoutCacheIdentity(root, owner)) {
     return 'checkout-cache path does not match its durable checkout identity';
@@ -384,6 +390,95 @@ function createTempRootRegistry({ manifestDir = defaultManifestDir(), pid = proc
   };
   flush();
   return { cleanup, manifestDir, manifestPath, register, release };
+}
+
+const pressureOwnership = (alive: boolean | null): PressureOwnership => alive === true ? 'active' : alive === false ? 'disposable' : 'unresolved';
+
+function pressureManifestRoots(disk: ScratchFilesystem, directories: string[], liveness: OwnerLiveness,
+  add: (_root: string, _owner: PressureOwnership) => void): void {
+  for (const { pid, ownerDirectory, files } of scratchManifestRecords(disk, directories)) {
+    const alive = ownerDirectory ? nestedOwnerAlive(ownerDirectory, pid, pidOnlyLiveness, liveness, disk.readJson) : pidOnlyLiveness(pid);
+    for (const record of files) {
+      const manifest = disk.readJson(record) as Manifest | null;
+      if (manifest === null) { throw new Error('manifest disappeared or was invalid'); }
+      for (const root of manifestRoots(manifest)) { if (typeof root === 'string' && path.isAbsolute(root)) { add(root, pressureOwnership(alive)); } }
+    }
+  }
+}
+
+export function assessScratchPressure(pressuredPath: string, options: {
+  bases: readonly string[];
+  disposableRoots?: readonly string[];
+  protectedPaths?: readonly string[];
+  manifestDir?: string;
+  nowMs?: number;
+  ownerLiveness: OwnerLiveness;
+  observe: ObserveFileUse;
+  filesystem: (_path: string, _nowMs: number) => ScratchFilesystem;
+}): { mount: string | null; findings: ScratchFinding[] } {
+  const findings: ScratchFinding[] = [];
+  const unresolved = (file: string, reason: string) => findings.push({ path: file, status: 'unresolved', reason });
+  let disk: ScratchFilesystem;
+  try { disk = options.filesystem(pressuredPath, options.nowMs ?? Date.now()); }
+  catch { unresolved(pressuredPath, 'pressured mount identity cannot be confirmed'); return { mount: null, findings }; }
+  const protectedRoot = scratchPathProtection(options.protectedPaths ?? []);
+  const bases = [...new Set(options.bases.map(base => path.resolve(base)))];
+  const liveness = options.ownerLiveness;
+  const roots = new Map<string, () => PressureOwnership>();
+  const entries = (dir: string) => protectedRoot(dir) ? [] : disk.entries(dir);
+  const legacy = legacyScratchRoots(bases, entries);
+  const manifestDirs = [options.manifestDir ?? defaultManifestDir(), ...new Set(legacy.map(root => path.join(path.dirname(root), 'manifests')))].filter(dir => !protectedRoot(dir));
+  const recorded = new Map<string, PressureOwnership>();
+  let manifestsReadable = true;
+  const readManifests = (target: Map<string, PressureOwnership>) => pressureManifestRoots(disk, manifestDirs, liveness, (root, owner) => {
+    const resolved = path.resolve(root);
+    if (bases.some(base => resolved !== base && withinPath(base, resolved)) && (owner === 'active' || !target.has(resolved) || target.get(resolved) === 'disposable')) {
+      target.set(resolved, owner);
+    }
+  });
+  try { readManifests(recorded); } catch { manifestsReadable = false; }
+  for (const root of new Set([...legacy, ...recorded.keys()])) {
+    roots.set(root, () => {
+      const owner = scratchOwner(root, disk.readJson);
+      const manifest = recorded.get(root) ?? 'unresolved';
+      return owner && manifest !== 'active' ? pressureOwnership(scratchOwnerAlive(owner, liveness)) : manifest;
+    });
+  }
+  for (const root of checkoutCacheRoots(bases, entries, root => {
+    try { return disk.readJson(path.join(root, CHECKOUT_CACHE_OWNER_FILE)) !== null; }
+    catch { return true; }
+  })) {
+    if (roots.has(root)) { continue; }
+    roots.set(root, () => {
+      const owner = readCheckoutCacheOwner(root, disk.readJson);
+      if (owner && matchesCheckoutCacheIdentity(root, owner)
+        && (liveness(owner.owner.pid, owner.owner.startId) === true
+          || (owner.checkoutGitDir !== null && activeCheckoutVerdict(owner) === 'keep'))) { return 'active'; }
+      const verdict = abandonedCheckoutCacheVerdict(root, liveness, disk.readJson);
+      return verdict === 'reclaim' ? 'disposable' : 'unresolved';
+    });
+  }
+  for (const declared of options.disposableRoots ?? []) {
+    if (!path.isAbsolute(declared)) { unresolved(declared, 'disposable root must be absolute'); continue; }
+    const root = path.resolve(declared);
+    if (['/tmp', '/var/tmp', '/dev/shm', disk.mount.target, os.homedir()].includes(root)) { unresolved(root, 'shared or protected root'); continue; }
+    const known = roots.get(root);
+    roots.set(root, () => disk.directory(root, true) ? (known?.() ?? 'disposable') : 'unresolved');
+  }
+  const ownerOf = (root: string): PressureOwnership => {
+    const ancestor = [...roots].filter(([parent]) => parent !== root && withinPath(parent, root)).map(([, owner]) => owner());
+    return ancestor.includes('active') ? 'active' : ancestor.includes('unresolved') ? 'unresolved' : roots.get(root)!();
+  };
+  const files = inspectScratchFiles(disk, new Set(roots.keys()), {
+    ownerOf, protectedPath: protectedRoot, unresolved, observe: options.observe,
+    stableManifests: () => {
+      const current = new Map<string, PressureOwnership>();
+      try { readManifests(current); } catch { return false; }
+      return manifestsReadable && current.size === recorded.size
+        && [...recorded].every(([root, owner]) => current.get(root) === owner);
+    },
+  });
+  return { mount: disk.mount.target, findings: [...findings, ...files] };
 }
 
 export { createTempRootRegistry, defaultManifestDir, ensureManifestDir, recoverRecordedTempRoots, registerRunnerOwner };

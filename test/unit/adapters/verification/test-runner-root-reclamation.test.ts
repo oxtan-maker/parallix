@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createTempRootRegistry, recoverRecordedTempRoots, registerRunnerOwner } from '../../../../src/adapters/verification/temp-root-registry.js';
-import { probeProcessLiveness, processStartIdentity } from '../../../../src/adapters/process/process-liveness.js';
+import { assessScratchPressure, createTempRootRegistry, recoverRecordedTempRoots, registerRunnerOwner } from '../../../../src/adapters/verification/temp-root-registry.js';
+import { fileIdentity, probeProcessLiveness, processStartIdentity, scratchMountObservation } from '../../../../src/adapters/process/process-liveness.js';
+import { scratchFilesystem } from '../../../../src/adapters/verification/scratch-filesystem.js';
 import { cleanupRunnerTempRoots, reportUnresolvedTempRoots, signalExitCode } from '../../../lib/test-runner-temp-roots.js';
 import { mkdtemp as registeredMkdtemp, mkdtempAt } from '../../../helpers/temp-dir.js';
 import { CHECKOUT_CACHE_OWNER_FILE, ensureCheckoutCache, readCheckoutCacheOwner } from '../../../../src/adapters/verification/checkout-cache.js';
@@ -336,4 +337,129 @@ test('abandoned checkout caches require retired checkout and dead durable owner 
     const again = recoverRecordedTempRoots({ manifestDir: path.join(fixture, 'manifests'), legacyCoverageBases: [base], ownerLiveness: liveness });
     assert.equal(again.reclaimed.length, 0, 'recovery is idempotent');
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test('pressure assessment protects live, retained, linked and mapped files and observes the strict age boundary (px-0091.02)',
+  { skip: process.platform !== 'linux' && 'Linux mount and file identity observations' }, t => {
+  const fixture = registeredMkdtemp('scratch-pressure-');
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const base = mkdtempAt(fixture, 'base-');
+  const disposable = mkdtempAt(base, 'disposable-');
+  const checkout = mkdtempAt(fixture, 'checkout-');
+  fs.mkdirSync(path.join(checkout, '.git'));
+  const retained = ensureCheckoutCache(checkout, base, { pid: 321, startId: 'exited' });
+  const manifests = mkdtempAt(base, 'manifests-');
+  const record = path.join(manifests, 'test-run-123');
+  fs.mkdirSync(record);
+  const live = registerRunnerOwner(record, { pid: 123, startId: 'live' }).register(mkdtempAt(base, 'live-'));
+  const manifestOnly = mkdtempAt(base, 'worker-');
+  fs.writeFileSync(path.join(record, '123.json'), JSON.stringify([manifestOnly]));
+  const ambiguous = path.join(base, 'px-tmp-0123456789ab', 'coverage-scratch-Legacy');
+  fs.mkdirSync(ambiguous, { recursive: true });
+  const protectedService = path.join(disposable, 'systemd');
+  const otherMount = path.join(disposable, 'other-mount');
+  for (const dir of [protectedService, otherMount]) { fs.mkdirSync(dir); }
+  const nowMs = 1_800_000_000_000;
+  const old = nowMs - 24 * 60 * 60 * 1000;
+  const write = (dir: string, name: string, mtimeMs = old - 1000) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, name);
+    fs.utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+    return file;
+  };
+  const stale = write(disposable, 'stale');
+  const oldLive = write(live, 'active-runner');
+  const oldWorker = write(manifestOnly, 'active-worker');
+  const oldRetained = write(retained, 'retained-checkout');
+  const oldAmbiguous = write(ambiguous, 'no-trusted-owner');
+  const boundary = write(disposable, 'exactly-24-hours', old);
+  const recent = write(disposable, 'younger', old + 1000);
+  const protectedFile = write(protectedService, 'secret');
+  const offMount = write(otherMount, 'off-mount');
+  const symlink = path.join(disposable, 'symlink');
+  fs.symlinkSync(offMount, symlink);
+  const descriptor = write(disposable, 'descriptor');
+  const alias = path.join(base, 'alias');
+  fs.linkSync(descriptor, alias);
+  const mapping = write(disposable, 'mapping');
+  const readFile = fs.readFileSync.bind(fs);
+  const readDescriptor = (file: unknown) => typeof file === 'string' && /^\/proc\/self\/fdinfo\/(\d+)$/.exec(file);
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    const [file] = args;
+    const contents = readFile(...args);
+    const fd = readDescriptor(file);
+    if (fd && fs.readlinkSync(`/proc/self/fd/${fd[1]}`) === otherMount) {
+      // Model a second mount with the same device, as with a bind mount.
+      return String(contents).replace(/^mnt_id:\s+\d+$/m, 'mnt_id: 999999');
+    }
+    return contents;
+  });
+  const active = new Map([
+    [fileIdentity(fs.statSync(alias, { bigint: true })), 'open descriptor in PID 11'],
+    [fileIdentity(fs.statSync(mapping, { bigint: true })), 'file mapping in PID 12'],
+  ]);
+  const inputs = {
+    bases: [base], disposableRoots: [disposable], manifestDir: manifests, nowMs,
+    ownerLiveness: (pid: number) => pid === 123,
+    filesystem: (dir: string, now: number) => ({ ...scratchFilesystem(dir, now, scratchMountObservation), comparableMappings: true }),
+  };
+  const result = assessScratchPressure(stale, { ...inputs, observe: identities => {
+    assert.ok(identities.has(fileIdentity(fs.statSync(stale, { bigint: true }))));
+    return { complete: true, active };
+  } });
+  assert.ok(result.mount);
+  const findings = new Map(result.findings.map(finding => [finding.path, finding]));
+  assert.equal(findings.get(stale)?.status, 'stale');
+  for (const file of [oldLive, oldWorker, oldRetained, descriptor, mapping]) {
+    assert.equal(findings.get(file)?.status, 'active', file);
+  }
+  assert.match(findings.get(descriptor)!.reason, /open descriptor/);
+  assert.match(findings.get(mapping)!.reason, /file mapping/);
+  assert.match(findings.get(ambiguous)!.reason, /ownership/);
+  assert.match(findings.get(protectedService)!.reason, /protected/);
+  assert.match(findings.get(otherMount)!.reason, /mount boundary/);
+  assert.match(findings.get(symlink)!.reason, /symlink/);
+  for (const file of [boundary, recent, protectedFile, offMount, oldAmbiguous]) { assert.ok(!findings.has(file), file); }
+
+  const before = fs.readdirSync(disposable, { recursive: true });
+  const contents = new Map([stale, recent, protectedFile, offMount].map(file => [file, readFile(file, 'utf8')]));
+  const partial = assessScratchPressure(base, { ...inputs, observe: () => ({ complete: false, active }) });
+  assert.match(partial.findings.find(finding => finding.path === stale)!.reason, /visibility is incomplete/);
+  assert.equal(partial.findings.find(finding => finding.path === mapping)?.status, 'active');
+  assert.equal(partial.findings.find(finding => finding.path === oldLive)?.status, 'active');
+  const unsupported = assessScratchPressure(base, { ...inputs, filesystem: (dir, now) => ({
+    ...inputs.filesystem(dir, now), comparableMappings: false,
+  }), observe: () => ({ complete: true, active }) });
+  assert.match(unsupported.findings.find(finding => finding.path === stale)!.reason, /mapping identity/);
+  assert.equal(unsupported.findings.find(finding => finding.path === oldLive)?.status, 'active');
+  const unknown = assessScratchPressure(base, {
+    ...inputs, filesystem: (dir, now) => scratchFilesystem(dir, now, { ...scratchMountObservation, readMounts: () => [] }),
+    observe: () => assert.fail('unknown mount must not trigger a process scan') });
+  assert.equal(unknown.mount, null);
+  assert.deepEqual(unknown.findings.map(finding => finding.status), ['unresolved']);
+
+  assert.deepEqual(fs.readdirSync(disposable, { recursive: true }), before);
+  for (const [file, expected] of contents) { assert.equal(readFile(file, 'utf8'), expected); }
+  assert.equal(fs.readlinkSync(symlink), offMount);
+});
+
+test('pressure assessment leaves files unresolved when their observation changes (px-0091.02)',
+  { skip: process.platform !== 'linux' && 'Linux mount and file identity observations' }, t => {
+  const fixture = registeredMkdtemp('scratch-pressure-race-');
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const disposable = mkdtempAt(fixture, 'disposable-');
+  const file = path.join(disposable, 'raced');
+  fs.writeFileSync(file, 'old');
+  fs.utimesSync(file, 1, 1);
+  const result = assessScratchPressure(fixture, {
+    bases: [fixture], disposableRoots: [disposable], manifestDir: path.join(fixture, 'manifests'),
+    ownerLiveness: () => null,
+    filesystem: (dir, now) => scratchFilesystem(dir, now, scratchMountObservation),
+    observe: () => {
+      fs.renameSync(file, file + '.moved');
+      fs.writeFileSync(file, 'replacement');
+      return { complete: true, active: new Map() };
+    },
+  });
+  assert.deepEqual(result.findings.map(({ path, status }) => [path, status]), [[file, 'unresolved']]);
 });

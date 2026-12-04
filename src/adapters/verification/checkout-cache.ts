@@ -107,9 +107,13 @@ export function isCheckoutCacheOwner(value: unknown): value is CheckoutCacheOwne
     && isProcessIdentity(owner.owner);
 }
 
-function readOwner(cacheRoot: string): CheckoutCacheOwner | null {
+function readOwner(cacheRoot: string, read?: (_file: string) => unknown): CheckoutCacheOwner | null {
   try {
     const file = path.join(cacheRoot, CHECKOUT_CACHE_OWNER_FILE);
+    if (read) {
+      const owner = read(file);
+      return isCheckoutCacheOwner(owner) ? owner : null;
+    }
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || (process.getuid?.() !== undefined && stat.uid !== process.getuid?.())) { return null; }
     const owner: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -160,6 +164,6 @@ export function retireCheckoutCache(executionRoot: string, base: string = os.tmp
   } catch { return false; }
 }
 
-export function readCheckoutCacheOwner(cacheRoot: string): CheckoutCacheOwner | null {
-  return readOwner(cacheRoot);
+export function readCheckoutCacheOwner(cacheRoot: string, read?: (_file: string) => unknown): CheckoutCacheOwner | null {
+  return readOwner(cacheRoot, read);
 }
