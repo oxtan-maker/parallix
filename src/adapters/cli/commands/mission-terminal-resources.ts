@@ -5,11 +5,11 @@ import type { ParallixConfiguration } from '../../../application/ports/configura
 import type { MissionTerminalCapability } from '../../../application/ports/mission-terminal.js';
 import type { RecordedOutputRenderer } from '../../../application/ports/recorded-output-renderer.js';
 import { createMissionTerminalService } from '../../../application/mission-terminal.js';
-import { resolveCanonicalRepositoryId } from '../../git/repository-identity.js';
+import { observeRepositoryIdentity } from '../../git/repository-identity.js';
 import type { RepositoryId } from '../../../domain/repository.js';
 import { canonicalMissionRepositoryKey } from '../../filesystem/mission-repository-key.js';
 import { resolveWorktree } from '../../filesystem/mission-utils.js';
-import { createRunHistoryStore, historyRepositoryRoot } from '../../filesystem/run-history-store.js';
+import { createRunHistoryStore, preserveWorktreeRunHistory } from '../../filesystem/run-history-store.js';
 import { createTmuxMissionTerminalHost, probeMissionExecution } from '../../process/tmux-mission-terminal.js';
 
 /** A repository identity resolved earlier, so a read-only observer needs no Git of its own. */
@@ -21,8 +21,14 @@ export interface ResolvedMissionRepository {
 
 /** Resolve the canonical root, identity and terminal key of any checkout once; this reads Git. */
 export function resolveMissionRepository(checkout: string): ResolvedMissionRepository {
-  const root = historyRepositoryRoot(checkout);
-  return { root, id: resolveCanonicalRepositoryId(root), key: canonicalMissionRepositoryKey(root) };
+  const { id, historyRoot } = observeRepositoryIdentity(checkout);
+  return { root: historyRoot, id, key: canonicalMissionRepositoryKey(historyRoot) };
+}
+
+/** Retain legacy terminal records under the same identity used to read them. */
+export function preserveMissionTerminalHistory(missionId: string, worktree: string, checkout: string): string[] {
+  const { root, id, key } = resolveMissionRepository(checkout);
+  return preserveWorktreeRunHistory(worktree, root, { repositoryKey: key, repositoryId: id, missionId });
 }
 
 export interface MissionTerminalResourceOptions {
@@ -42,11 +48,12 @@ export interface MissionTerminalResourceOptions {
  * removed Mission worktree changes neither.
  */
 export function createMissionTerminalResources(checkout: string, options: MissionTerminalResourceOptions): MissionTerminalCapability {
-  const repositoryRoot = options.repository?.root ?? historyRepositoryRoot(checkout);
-  const repositoryKey = options.repository?.key ?? (options.repositoryKeyFn ?? canonicalMissionRepositoryKey)(repositoryRoot);
+  const repository = options.repository ?? resolveMissionRepository(checkout);
+  const repositoryRoot = repository.root;
+  const repositoryKey = options.repository ? repository.key : options.repositoryKeyFn?.(repositoryRoot) ?? repository.key;
   const store = createRunHistoryStore({ repositoryRoot, executionAlive: execution => probeMissionExecution(execution.pid, execution), repositoryKey, resolveWorktree: options.resolveWorktreeFn ?? (missionId => resolveWorktree(missionId)) });
   return createMissionTerminalService({
-    repositoryId: options.repository?.id ?? resolveCanonicalRepositoryId(repositoryRoot),
+    repositoryId: repository.id,
     host: createTmuxMissionTerminalHost({ configuration: options.configuration, repositoryKey, recordedExecution: (identity, runId) => recordedExecution(store, identity, runId), ...(options.spawnSyncFn ? { spawnSyncFn: options.spawnSyncFn } : {}) }),
     store,
     ...(options.renderer ? { renderer: options.renderer } : {}),

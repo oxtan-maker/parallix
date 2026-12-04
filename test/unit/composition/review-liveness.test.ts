@@ -49,7 +49,7 @@ test('a Board refresh shares one process table and isolates every mission histor
   const processes = t.mock.method(reviewLivenessSystem, 'startProcessTableRead', async () => []);
   t.mock.method(reviewLivenessSystem, 'detectRunningMissionSessions', () => []);
   const history = t.mock.fn((slug: string) => ({ ok: true, runs: [], unattributed: slug === 'task-batch-0' ? [{}] : [] }));
-  t.mock.method(reviewLivenessSystem, 'createMissionTerminalCapability', () =>
+  const terminal = t.mock.method(reviewLivenessSystem, 'createMissionTerminalCapability', () =>
     ({ history }) as unknown as MissionTerminalCapability);
   const repo = repositoryId('repo');
   const graph = { operatorState: { db: { query: async () => [] } }, mission: { repositoryId: repo } } as unknown as ProductionApplicationServices;
@@ -67,6 +67,7 @@ test('a Board refresh shares one process table and isolates every mission histor
   await projectReviewRecoveryBoard(board, read);
   await read('task-batch-0');
   assert.equal(processes.mock.callCount(), 3, 'a later refresh and direct admission each take a fresh snapshot');
+  assert.equal(terminal.mock.callCount(), 1, 'fresh observations share one repository binding');
   assert.equal(history.mock.callCount(), 41);
 });
 

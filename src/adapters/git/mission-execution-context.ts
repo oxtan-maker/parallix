@@ -4,9 +4,8 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
 import type { LandedProofReader, MissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
 import { missionBranchName } from '../filesystem/mission-paths.js';
 import * as gitModule from './git.js';
-import { resolvePrimaryCheckout } from './repository-identity.js';
 import { assertLocalBaseBranch, checkOutBaseWorktree, conventionalWorktreePath, getPrimaryBranch, getPrimaryWorktree,
-  readRepositoryWorktrees, registeredWorktreeAt, resolveMissionBaseBranch, worktreeForBranch,
+  primaryRepositoryWorktree, readRepositoryWorktrees, registeredWorktreeAt, resolveMissionBaseBranch, worktreeForBranch,
   type GitReader, type RepositoryWorktree } from './worktree.js';
 
 /**
@@ -126,7 +125,7 @@ function locateMissionWorktree(slug: string, root: string, missionBranch: string
     if (rebase.inProgress && rebase.branch === missionBranch) { return { path: launch.path }; }
   }
   let expected: string;
-  try { expected = conventionalWorktreePath(slug, repositoryAnchor(root, checkouts, configuration, gitFn)); }
+  try { expected = conventionalWorktreePath(slug, repositoryAnchor(checkouts, configuration)); }
   catch (error) { return { fact: `mission worktree for ${missionBranch} cannot be located: ${(error as Error).message}` }; }
   // The conventional path counts only when it is a checkout of this repository:
   // a configured primary checkout in another repository never answers for root.
@@ -147,9 +146,8 @@ function registeredLaunchWorktree(checkouts: RepositoryWorktree[], root: string,
 }
 
 /** The checkout this repository lays its conventional mission path out from. */
-function repositoryAnchor(root: string, checkouts: RepositoryWorktree[], configuration: ParallixConfiguration, gitFn: GitReader): string {
-  const primary = registeredWorktreeAt(checkouts, resolvePrimaryCheckout(root, gitFn));
-  return primary && !primary.bare && !primary.prunable ? primary.path : getPrimaryWorktree(configuration);
+function repositoryAnchor(checkouts: RepositoryWorktree[], configuration: ParallixConfiguration): string {
+  return primaryRepositoryWorktree(checkouts)?.path ?? getPrimaryWorktree(configuration);
 }
 
 /** Where the mission payload lands, observed from registered checkouts only; `worktree` is null when none is checked out. */
@@ -165,7 +163,7 @@ function observeReceivingBase(slug: string, configRoot: string, checkouts: Repos
   // there would run closeout in the wrong tree. Only a checkout that has the base
   // branch checked out is a base worktree.
   if (branch === getPrimaryBranch(configRoot, gitFn)) {
-    const main = registeredWorktreeAt(checkouts, resolvePrimaryCheckout(configRoot, gitFn))?.path;
+    const main = primaryRepositoryWorktree(checkouts)?.path;
     const current = main ? gitModule.getCurrentBranch(main, gitFn) : null;
     return { fact: `receiving base ${branch} is not checked out: the repository checkout${main ? ` ${main}` : ''} is on ${current || '(detached HEAD)'}. Check out ${branch} there before integrating.` };
   }
@@ -182,7 +180,7 @@ const unresolvedBase = (branch: string, detail: string) => `receiving base workt
 function baseAnchorFor(slug: string, root: string, base: { branch: string; worktree: string | null }, checkouts: RepositoryWorktree[], configuration: ParallixConfiguration, gitFn: GitReader): { anchor: string } | { fact: string } {
   if (base.worktree) { return { anchor: base.worktree }; }
   let anchor: string;
-  try { anchor = repositoryAnchor(root, checkouts, configuration, gitFn); }
+  try { anchor = repositoryAnchor(checkouts, configuration); }
   catch (error) { return { fact: unresolvedBase(base.branch, (error as Error).message) }; }
   if (!registeredWorktreeAt(checkouts, anchor)) {
     return { fact: unresolvedBase(base.branch, `no checkout of the repository at ${root} can anchor a base worktree; add it with git worktree add <path> ${base.branch} before integrating.`) };

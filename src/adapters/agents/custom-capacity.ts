@@ -1,5 +1,5 @@
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import { resolveCanonicalMaxConcurrentCustom, resolveCanonicalRepositoryRoot } from '../config/product-config.js';
+import { resolveCustomAdmission } from '../config/product-config.js';
 import { processIdentity } from '../process/process-liveness.js';
 import { initCustomAdmissionState } from '../sqlite/custom-admission-state.js';
 import { waitForAdmission, type AdmissionWaitPolicy } from '../process/admission-wait.js';
@@ -42,8 +42,7 @@ export async function waitForCustomCapacity(
 }
 
 export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration): Promise<CustomCapacityReservation | null> {
-  const repositoryRoot = resolveCanonicalRepositoryRoot(configuration?.agents.customAdmissionRepository ?? rootDir);
-  const capacity = resolveCanonicalMaxConcurrentCustom(repositoryRoot);
+  const { repositoryRoot, capacity } = resolveCustomAdmission(configuration?.agents.customAdmissionRepository ?? rootDir);
   if (!Number.isFinite(capacity)) { return { bindChild() {}, release() {} }; }
   const launcher = processIdentity(process.pid);
   if (!launcher) { throw new Error('Cannot establish launcher process identity for custom-agent admission'); }

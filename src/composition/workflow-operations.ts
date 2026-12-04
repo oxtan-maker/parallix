@@ -4,6 +4,7 @@ import { REBOUND_OUTCOME_EVENT, type ReboundOutcomeRecord } from '../application
 import { requireWorkflowOwner, type WorkflowOperation } from '../domain/workflow-operation.js';
 import { resolveDatabasePath } from '../adapters/sqlite/database-path-resolver.js';
 import { ACTIVE_WORKFLOW_OBSERVATION_MS, type workflowCliObserver } from './workflow-cli.js';
+import { resolveMissionRepository, type ResolvedMissionRepository } from '../adapters/cli/commands/mission-terminal-resources.js';
 import type { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import { missionLabels } from '../domain/mission.js';
 import { completed, failure } from '../application/contracts.js';
@@ -21,7 +22,6 @@ import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operat
 import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operational-history-repository.js';
 import { WorkflowProcessAdapter } from '../adapters/process/workflow-process.js';
 import { cliInvocation, type CliInvocation } from '../adapters/process/cli-invocation.js';
-import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identity.js';
 import { resolveWorktree } from '../adapters/git/worktree.js';
 import { observeMissionCheckout } from '../adapters/git/mission-execution-context.js';
 import { findLandedSquashOnBaseBranch } from '../adapters/cli/commands/landed-squash.js';
@@ -36,23 +36,24 @@ import { workflowExecutionConfiguration } from './config.js';
 
 /** Admission owns a dedicated connection, never the HTTP graph's shared handle. */
 export async function composeWorkflowOperations(root: string, configuration: ParallixConfiguration, dispatcher: BoardCommandDispatcher,
-  dbPath: string, select: () => Promise<string>, cli: CliInvocation = cliInvocation(process.argv[1]), observe?: Parameters<typeof workflowCliObserver>[1] | false, eligible?: (_agent: string) => Promise<boolean>) {
+  dbPath: string, select: () => Promise<string>, cli: CliInvocation = cliInvocation(process.argv[1]), observe?: Parameters<typeof workflowCliObserver>[1] | false, eligible?: (_agent: string) => Promise<boolean>,
+  missionRepository: ResolvedMissionRepository = resolveMissionRepository(root)) {
   const db = new SqliteDatabaseAdapter(configuration);
   // Do not block the HTTP loop behind a worker's SQLite writer.
   await db.open({ path: dbPath, busyTimeoutMs: 0 });
-  const repository = resolveCanonicalRepositoryId(root);
+  const repository = missionRepository.id;
   let terminal: ReturnType<typeof createMissionTerminalCapability> | undefined;
   const loadTerminal = async () => {
     if (!terminal) {
       const { createMissionTerminalCapability } = await import('./mission-terminal-capability.js');
-      terminal ??= createMissionTerminalCapability(root, configuration);
+      terminal ??= createMissionTerminalCapability(root, configuration, undefined, missionRepository);
     }
     return terminal;
   };
   // Recovery needs terminal resources only when an operation has effects to
   // reconcile. An empty intent store must not initialize provider rendering.
   const terminalFactory = observe === false ? undefined : (await import('./mission-terminal-capability.js')).createMissionTerminalCapability;
-  const observedTerminal = () => terminal ??= terminalFactory!(root, configuration);
+  const observedTerminal = () => terminal ??= terminalFactory!(root, configuration, undefined, missionRepository);
   const retainedAgents = async (operation: WorkflowOperation) => {
     const history = (await loadTerminal()).history(operation.missionId);
     if (!history.ok) { return null; }
@@ -86,7 +87,7 @@ export async function composeWorkflowOperations(root: string, configuration: Par
     }, observe, undefined, undefined, operations.activity), undefined, eligible, () => {
       const head = git(['-C', root, 'rev-parse', 'HEAD']);
       return head.status === 0 ? head.stdout.trim() : null;
-    }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository } }, root, configuration),
+    }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository }, missionRepository }, root, configuration),
     mission => findLandedSquashOnBaseBranch(root, mission));
   const failureEvidence = async (operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => {
     const history = (await loadTerminal()).history(operation.missionId);
@@ -234,7 +235,7 @@ export async function attachWorkflowOperations(root: string, configuration: Para
   const owned = await workflowAttachmentSystem.composeWorkflowOperations(root, configuration, capabilities.commandController, dbPath, async () => {
     const selected = await graph.executePorts.agentExecution.select?.('');
     if (!selected) { throw new Error('No configured execute agent'); } return selected;
-  }, undefined, progress, agent => graph.executePorts.agentExecution.eligible(agent));
+  }, undefined, progress, agent => graph.executePorts.agentExecution.eligible(agent), graph.missionRepository);
   const { workflowFailureController } = await import('./workflow-cli.js');
   const controller = workflowFailureController(owned.service, id => owned.service.operation(id), owned.failureEvidence, mission => owned.service.current(mission));
   const recovery = recover ? workflowAttachmentSystem.startWorkflowRecovery(root, configuration) : null;

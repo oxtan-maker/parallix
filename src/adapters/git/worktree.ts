@@ -340,6 +340,7 @@ function workTreeRootFor(candidate: string, runGit: GitReader): string {
 
 export interface WorktreeTopologySnapshot {
   resolveWorktree(_slug: string, _options?: { cwd?: string }): string | null;
+  repositoryWorktrees(): readonly RepositoryWorktree[];
   /**
    * Every mission worktree path of this repository mapped to its mission id, read
    * from the same topology listing. A consumer that wants the whole map takes it
@@ -364,7 +365,7 @@ export function parseWorktreeTopology(output: string): RepositoryWorktree[] {
     for (const line of output.split('\n')) {
       if (line.startsWith('worktree ')) {
         if (current) { entries.push(current); }
-        current = { path: line.slice('worktree '.length).trim(), branch: null, bare: false, prunable: false };
+        current = { path: line.slice('worktree '.length), branch: null, bare: false, prunable: false };
       } else if (current && line.startsWith('branch ')) {
         current.branch = line.slice('branch '.length).trim();
       } else if (current && line === 'bare') {
@@ -411,7 +412,7 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
   let branchAtCwd: string | null | undefined;
   let missionPaths: ReadonlyMap<string, MissionId> | null = null;
   let topologyAvailable = false;
-  const entries: Array<{ path: string; branch: string | null; prunable: boolean }> = [];
+  const entries: RepositoryWorktree[] = [];
   try {
     entries.push(...readRepositoryWorktrees(cwd, runGit));
     topologyAvailable = true;
@@ -420,6 +421,7 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
   }
 
   return Object.freeze({
+    repositoryWorktrees: () => entries,
     missionWorktrees(): ReadonlyMap<string, MissionId> | null {
       if (!topologyAvailable) { return null; }
       if (missionPaths === null) {

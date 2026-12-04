@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import type { GitReader } from '../../../../src/adapters/git/git.js';
+import { observeRepositoryIdentity } from '../../../../src/adapters/git/repository-identity.js';
 import { mkdtemp as registeredMkdtemp, mkdtemp } from '../../../helpers/temp-dir.js';
 import { getConflictFiles, findLastNonNoiseCommit, squashTrailingBacklogNoiseIntoPreviousMission, softResetTrailingBacklogNoise, findMissionDocInBranches, isMissionArtifact } from '../../../../src/adapters/filesystem/mission-utils.js';
 import { checkBacklogIntegrity, pruneStaleBacklogDuplicates, resolveTaskFile } from '../../../../src/adapters/backlog/backlog.js';
@@ -330,6 +331,21 @@ describe("merge-noise classification of backlog paths", () => {
 
 // ---- task-2407 snapshotWorktreeTopology composition export (consolidated from test/task-2407-snapshot-worktree-topology-runtime-repro.test.ts, TASK-2622.09) ----
 describe("snapshotWorktreeTopology composition export", async () => {
+  test('one topology read preserves distinct mission identity and history roots for a bare primary', () => {
+    const checkout = '/repo/mission';
+    const runner = mock.fn<GitReader>(() => ({ status: 0, stderr: '', stdout: [
+      'worktree /repo/history.git ', 'bare', '',
+      'worktree /repo/stale', 'prunable gitdir file points to non-existent location', '',
+      'worktree /repo/primary', 'branch refs/heads/main', '',
+      `worktree ${checkout}`, 'branch refs/heads/mission/task-2777', '',
+    ].join('\n') }));
+
+    assert.deepEqual(observeRepositoryIdentity(checkout, runner), { id: 'primary', historyRoot: '/repo/history.git ' });
+    assert.deepEqual(runner.mock.calls.map(call => call.arguments[0]), [
+      ['-C', checkout, 'worktree', 'list', '--porcelain'],
+    ]);
+  });
+
   test('worktree topology owns porcelain parsing and repository-scoped branch/path lookup (TASK-2777)', () => {
     const topology = parseWorktreeTopology([
       'worktree /repo main',

@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 
 import { git } from './git.js';
-import { primaryRepositoryWorktree, readRepositoryWorktrees, type GitReader } from './worktree.js';
+import { primaryRepositoryWorktree, readRepositoryWorktrees, type GitReader, type RepositoryWorktree } from './worktree.js';
 import { repositoryId, type RepositoryId } from '../../domain/repository.js';
 
 // ---------------------------------------------------------------------------
@@ -41,5 +41,27 @@ export function resolvePrimaryCheckout(rootDir: string, gitFn: GitReader = git):
  */
 export function resolveCanonicalRepositoryId(rootDir: string): RepositoryId {
   const primary = resolvePrimaryCheckout(rootDir);
-  return repositoryId(path.basename(primary) || primary);
+  return idFromCheckout(primary);
+}
+
+/** Observe both repository identity and the retained-history root in one Git read.
+ * The history store uses Git's first entry, which can be a bare repository.
+ */
+export function observeRepositoryIdentity(rootDir: string, gitFn: GitReader = git): { id: RepositoryId; historyRoot: string } {
+  let entries: ReturnType<typeof readRepositoryWorktrees>;
+  try { entries = readRepositoryWorktrees(rootDir, gitFn); }
+  catch { entries = []; }
+  return repositoryIdentityFromWorktrees(rootDir, entries);
+}
+
+export function repositoryIdentityFromWorktrees(rootDir: string, entries: readonly RepositoryWorktree[]): ReturnType<typeof observeRepositoryIdentity> {
+  const primary = primaryRepositoryWorktree(entries)?.path ?? rootDir;
+  return {
+    id: idFromCheckout(primary),
+    historyRoot: path.resolve(entries[0]?.path ?? rootDir),
+  };
+}
+
+function idFromCheckout(checkout: string): RepositoryId {
+  return repositoryId(path.basename(checkout) || checkout);
 }

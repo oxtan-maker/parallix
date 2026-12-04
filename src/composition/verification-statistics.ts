@@ -10,7 +10,8 @@ import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operation
 import { SqliteWorkflowOperationStore, workflowOperationCollectionDefects } from '../adapters/sqlite/workflow-operation-store.js';
 import { SqliteBoardLaneEventRepository } from '../adapters/sqlite/board-lane-event-repository.js';
 import { retainedRepositoryRunRecords } from '../adapters/filesystem/run-history-store.js';
-import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identity.js';
+import { repositoryIdentityFromWorktrees } from '../adapters/git/repository-identity.js';
+import { canonicalMissionRepositoryKey } from '../adapters/filesystem/mission-repository-key.js';
 import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
@@ -87,7 +88,8 @@ export function createVerificationStatisticsReader(root: string, configuration?:
   sharedRepairs?: () => Promise<readonly ReboundRepairHistoryEntry[]>): VerificationStatisticsReadPort {
   return verificationStatisticsReader(async (requestedMissions, flowRunMissions) => {
     const { db } = await initOperatorState({ configuration });
-    const repositoryId = resolveCanonicalRepositoryId(root);
+    const topology = snapshotWorktreeTopology({ cwd: root });
+    const { id: repositoryId, historyRoot } = repositoryIdentityFromWorktrees(root, topology.repositoryWorktrees());
     const historyRepo = new SqliteOperationalHistoryRepository(db);
     const missionStore = createMissionStore(db);
     const actionMissions = requestedMissions ?? new Set(
@@ -106,14 +108,13 @@ export function createVerificationStatisticsReader(root: string, configuration?:
       sharedRepairs ? sharedRepairs() : historyRepo.findReboundRepairs(),
     ]);
     const operations = operationHistory.operations;
-    // One worktree listing serves every Mission; resolving each Mission through its own Git calls made this read scale with history.
-    const topology = snapshotWorktreeTopology({ cwd: root });
     const flowMissions = flowRunMissions ?? new Set([...operations.map(value => value.missionId), ...lifecycle.map(value => value.missionId)]);
     const policy = configuredVerificationProjectionPolicy(root);
     return { repositoryId, history, operations, lifecycle, reboundRepairs,
-      runs: retainedRepositoryRunRecords(root), policyValues: policy.values, flowPolicy: policy.flow,
+      runs: retainedRepositoryRunRecords(root, historyRoot), policyValues: policy.values, flowPolicy: policy.flow,
       flowLaunchHistory: await retainedFlowRunRecords(createMissionTerminalCapability(root, configuration ?? DEFAULT_CONFIGURATION,
-        mission => topology.resolveWorktree(mission)), flowMissions, historyRepo, repositoryId, operations, lifecycle),
+        mission => topology.resolveWorktree(mission), { root: historyRoot, id: repositoryId, key: canonicalMissionRepositoryKey(historyRoot) }),
+      flowMissions, historyRepo, repositoryId, operations, lifecycle),
       repositoryDiagnostics: workflowOperationCollectionDefects(operationHistory.unreadableRowCount) };
   });
 }

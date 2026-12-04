@@ -21,7 +21,7 @@ import {
   runSegmentName,
 } from '../../application/run-history-types.js';
 import type { RunHistoryFileSystem, RunRecord, RunSource, RunStreamName, RunTerminalHost } from '../../application/run-history-types.js';
-import type { MissionHistoryStorePort } from '../../application/ports/mission-terminal.js';
+import type { MissionHistoryStorePort, MissionTerminalScope } from '../../application/ports/mission-terminal.js';
 
 /**
  * Durable agent-run capture (TASK-2643): the writer half of the run-history
@@ -45,6 +45,7 @@ const MAX_PENDING_REDACTION_CHARS = 64 * 1024;
 export interface OpenRunCaptureInput extends Pick<RunRecord, 'configuredModel' | 'configuredProvider'> {
   /** Any checkout of the repository; history goes to its canonical root. */
   readonly worktree: string;
+  readonly repositoryRoot?: string;
   readonly identity: Pick<RunRecord, 'missionId' | 'repositoryId' | 'role' | 'family' | 'attempt' | 'runner'>;
   readonly captureKind?: 'agent' | 'coordinator';
   readonly runId: string;
@@ -129,9 +130,9 @@ export function missionHistoryLocations(repositoryRoot: string, missionId: strin
  * the run ids moved. Anything not moved is removed with the worktree, exactly
  * as before; callers report a failure instead of blocking cleanup.
  */
-export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: string, owner: { readonly repositoryKey: string; readonly missionId: string }): string[] {
+export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: string, owner: { readonly repositoryKey: string; readonly missionId: string; readonly repositoryId?: MissionTerminalScope['repositoryId'] }): string[] {
   if (runHistoryRoot(worktree) === runHistoryRoot(repositoryRoot)) { return []; }
-  const identity = { repositoryId: resolveCanonicalRepositoryId(repositoryRoot), missionId: missionId(owner.missionId) };
+  const identity = { repositoryId: owner.repositoryId ?? resolveCanonicalRepositoryId(repositoryRoot), missionId: missionId(owner.missionId) };
   const target = missionRunsDir(repositoryRoot, identity.missionId);
   const moved: string[] = [];
   for (const { runsDir } of missionHistoryLocations(worktree, identity.missionId, null)) {
@@ -160,8 +161,8 @@ export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: str
  * is far more expensive when the Mission population is the whole repository.
  * Records are attributed exactly as the per-Mission reader attributes them.
  */
-export function retainedRepositoryRunRecords(checkout: string): RunRecord[] {
-  const base = runHistoryRoot(historyRepositoryRoot(checkout));
+export function retainedRepositoryRunRecords(checkout: string, repositoryRoot = historyRepositoryRoot(checkout)): RunRecord[] {
+  const base = runHistoryRoot(repositoryRoot);
   const records: RunRecord[] = [];
   for (const missionStore of runHistoryFileSystem.listDirs(base)) {
     const runsDir = path.join(base, missionStore);
@@ -325,7 +326,7 @@ function streamCoverage(streams: Record<RunStreamName, StreamWriter>): RunRecord
 export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
   if (!isRunHistoryId(input.runId)) { throw new Error('Invalid retained capture id'); }
   const now = input.now ?? (() => new Date());
-  const repositoryRoot = historyRepositoryRoot(input.worktree);
+  const repositoryRoot = input.repositoryRoot ?? historyRepositoryRoot(input.worktree);
   ensureHistoryRoot(repositoryRoot);
   const runsDir = missionRunsDir(repositoryRoot, input.identity.missionId);
   retireOldRuns(runsDir, now().getTime(), MAX_RUNS_PER_MISSION - 1);

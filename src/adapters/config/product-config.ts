@@ -957,8 +957,10 @@ export function usesAdmittedVerification(rootDir: string = process.cwd()): boole
   return Number.isFinite(resolveCanonicalMaxConcurrentGates(rootDir)) || resolveVerificationResource(rootDir) !== undefined;
 }
 
-export function resolveCanonicalMaxConcurrentCustom(rootDir: string = process.cwd()): number {
-  return resolveCanonicalAdmissionLimit(rootDir, 'adapters.agents.maxConcurrentCustom', resolveMaxConcurrentCustom);
+/** Read the capacity and the repository that owns its leases together. */
+export function resolveCustomAdmission(rootDir: string = process.cwd()): { repositoryRoot: string; capacity: number } {
+  const repositoryRoot = resolveCanonicalRepositoryRoot(rootDir);
+  return { repositoryRoot, capacity: readAdmissionLimit(repositoryRoot, 'adapters.agents.maxConcurrentCustom', resolveMaxConcurrentCustom) };
 }
 
 export function resolveCanonicalMaxConcurrentGates(rootDir: string = process.cwd()): number {
@@ -966,7 +968,10 @@ export function resolveCanonicalMaxConcurrentGates(rootDir: string = process.cwd
 }
 
 function resolveCanonicalAdmissionLimit<T>(rootDir: string, setting: string, resolve: (_root: string) => T): T {
-  const canonicalRoot = resolveCanonicalRepositoryRoot(rootDir);
+  return readAdmissionLimit(resolveCanonicalRepositoryRoot(rootDir), setting, resolve);
+}
+
+function readAdmissionLimit<T>(canonicalRoot: string, setting: string, resolve: (_root: string) => T): T {
   const loaded = loadWorkflowConfig(canonicalRoot);
   if (loaded.found && (loaded.parseError || validateWorkflowConfig(loaded.config).length > 0)) {
     throw new Error(`Invalid workflow.config.json at ${loaded.configPath}: ${setting} admission fails closed`);

@@ -6,12 +6,13 @@ import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operat
 import { WorkflowProcessAdapter } from '../adapters/process/workflow-process.js';
 import { cliInvocation } from '../adapters/process/cli-invocation.js';
 import { currentInvocationProcessIds, detectRunningMissionSessions, startProcessTableRead } from '../adapters/agents/running-sessions.js';
-import { createMissionTerminalCapability } from './mission-terminal-capability.js';
+import { createMissionTerminalCapability, type ResolvedMissionRepository } from './mission-terminal-capability.js';
 import { missionId } from '../domain/mission.js';
 
 export const reviewLivenessSystem = { currentInvocationProcessIds, startProcessTableRead, detectRunningMissionSessions, createMissionTerminalCapability };
 
 interface ReviewLivenessServices {
+  readonly missionRepository?: ResolvedMissionRepository;
   readonly operatorState: { readonly db?: import('../adapters/sqlite/database-adapter.js').SqliteDatabaseAdapter | null };
   readonly mission?: { readonly repositoryId: import('../domain/repository.js').RepositoryId } | null;
 }
@@ -43,6 +44,7 @@ export function createReviewLivenessReader(
   const mission = services.mission;
   const operations = db && mission ? new SqliteWorkflowOperationStore(db, mission.repositoryId) : null;
   const processes = new WorkflowProcessAdapter(cliInvocation(process.argv[1]), root, configuration);
+  let terminal: ReturnType<typeof createMissionTerminalCapability> | undefined;
   const processTable = async () => {
     const table = await reviewLivenessSystem.startProcessTableRead();
     const invokingPids = reviewLivenessSystem.currentInvocationProcessIds();
@@ -65,7 +67,10 @@ export function createReviewLivenessReader(
       const table = await readTable(refresh);
       const sessions = reviewLivenessSystem.detectRunningMissionSessions({ rootDir: root, missionId: missionId(slug),
         listProcesses: () => table });
-      const history = reviewLivenessSystem.createMissionTerminalCapability(root, configuration).history(slug);
+      // The capability is repository-scoped. Its history reads still recheck
+      // the mission worktree, recorded runs and process liveness on every call.
+      terminal ??= reviewLivenessSystem.createMissionTerminalCapability(root, configuration, undefined, services.missionRepository);
+      const history = terminal.history(slug);
       const runs = history.ok ? history.runs : [];
       const execution = history.ok && !history.unattributed.length
         ? anyLive(runs.filter(run => run.record.captureKind === 'agent').map(run => run.executionProbeUnavailable ? null : run.execution === 'live' ? true : run.execution === 'stopped' ? false : null)) : null;

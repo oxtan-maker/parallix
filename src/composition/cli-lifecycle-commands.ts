@@ -56,6 +56,7 @@ import type { StartReviewRound } from '../application/ports/review-round.js';
 import { inferSlug } from '../adapters/filesystem/mission-paths.js';
 import type { CliCommandContext } from './cli-service-scope.js';
 import { createTestsActionPolicyFactory } from './review-start-observation.js';
+import { attachWorkflowOperations } from './workflow-operations.js';
 
 export function createLifecycleCommands(context: CliCommandContext): Record<string, Command> {
   const { rootDir, configuration, scope } = context;
@@ -179,10 +180,11 @@ async function prepareOperatorApproval(mission: MissionApplicationServices, slug
 }
 
 function createActiveService(context: CliCommandContext): Command {
-  const { rootDir, scope, active } = context;
-  const { withGraph } = scope;
+  const { rootDir, scope, active, configuration } = context;
   const withActiveService = async (args: string[], options: Record<string, unknown> = {}) => {
     const activeServices: { value: Awaited<ReturnType<typeof createProductionApplicationServices>> | null } = { value: null };
+    let titleServices: Awaited<ReturnType<typeof createProductionApplicationServices>> | undefined;
+    let renderProgress: BoardProgressSink | undefined;
     try {
       return await active(args, {
         ...options,
@@ -190,16 +192,26 @@ function createActiveService(context: CliCommandContext): Command {
         // SC4: refuse to activate a mission whose payload already landed.
         payloadLandedFn: (s: string) => findLandedSquashOnBaseBranch(rootDir, s) !== null,
         // The headline names the Mission exactly as `px status` does.
-        missionTitleFn: (s: string) => withGraph(services => statusMissionTitle(services, s, rootDir)),
+        missionTitleFn: async (s: string) => {
+          titleServices ??= await scope.openServices(rootDir, event => renderProgress?.(event));
+          return statusMissionTitle(titleServices, s, rootDir);
+        },
         controllerFactory: async (requestedRoot: string, progress: BoardProgressSink) => {
-          activeServices.value = await scope.openWorkflowServices(requestedRoot, progress);
+          renderProgress = progress;
+          if (titleServices && requestedRoot === rootDir) {
+            activeServices.value = await attachWorkflowOperations(rootDir, configuration, titleServices, false, progress);
+            titleServices = undefined;
+          } else {
+            activeServices.value = await scope.openWorkflowServices(requestedRoot, progress);
+          }
           const controller = activeServices.value.presentationCapabilities?.commandController;
           if (!controller) { throw new Error('active command requires BoardCommandController from presentation capabilities'); }
           return controller;
         },
       });
     } finally {
-      await activeServices.value?.operatorState.close();
+      try { await activeServices.value?.operatorState.close(); }
+      finally { await titleServices?.operatorState.close(); }
     }
   };
   return withActiveService;

@@ -147,7 +147,10 @@ export function scratchFilesystem(pressuredPath: string, nowMs: number, kernel: 
     sameMount(): boolean {
       try {
         const current = kernel.readMounts().find(row => row.id === mount.id);
-        return JSON.stringify(current) === JSON.stringify(mount) && withPath(pressuredPath, fd => onMount(fd).isDirectory());
+        return JSON.stringify(current) === JSON.stringify(mount) && withPath(pressuredPath, fd => {
+          const stat = onMount(fd);
+          return stat.isDirectory() || stat.isFile();
+        });
       } catch { return false; }
     },
   };

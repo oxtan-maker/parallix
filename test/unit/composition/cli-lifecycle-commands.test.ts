@@ -8,6 +8,7 @@ import { configureMissionWriteAuthorization } from '../../../src/application/por
 import { ExecutionActivityRecorder, NO_EXECUTION_ACTIVITY } from '../../../src/application/recording/execution-activity-recorder.js';
 import { completed, failure } from '../../../src/application/contracts.js';
 import type { BoardCommandRequest } from '../../../src/application/controller/board-command.js';
+import type { BoardProgressSink } from '../../../src/application/controller/board-command.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { CliCommandContext } from '../../../src/composition/cli-service-scope.js';
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
@@ -132,6 +133,43 @@ test('standalone integration defers to review within its existing workflow claim
   assert.equal(f.directReviews(), 1);
   assert.deepEqual(f.borrowedGraphs, [f.graph]);
   assert.deepEqual(f.requests, [], 'handoff does not try to admit a second operation');
+});
+
+test('active borrows the title graph for execution and drains it once (PX-0090.02)', async () => {
+  const rootDir = '/fixture';
+  let graphOpens = 0;
+  let graphCloses = 0;
+  let progress: BoardProgressSink | undefined;
+  const graph = {
+    operatorState: { close: async () => { graphCloses++; } },
+    presentationCapabilities: { commandController: {}, boardProjection: {
+      buildMissionCard: async () => null,
+    } },
+  } as unknown as ProductionApplicationServices;
+  const scope = {
+    openServices: async (_root: string, sink: BoardProgressSink) => {
+      graphOpens++;
+      progress = sink;
+      return graph;
+    },
+    openWorkflowServices: async () => assert.fail('the controller can use the existing graph'),
+  } as unknown as CliCommandContext['scope'];
+  const events: unknown[] = [];
+  const commands = createLifecycleCommands({
+    rootDir, packageDir: rootDir, configuration, scope, commands: () => ({}),
+    active: async (_args, options) => {
+      const readTitle = options?.missionTitleFn as (_slug: string) => Promise<string | null>;
+      const getController = options?.controllerFactory as (_root: string, _sink: BoardProgressSink) => Promise<unknown>;
+      await readTitle('task-nested');
+      assert.equal(await getController(rootDir, event => { events.push(event); }), graph.presentationCapabilities?.commandController);
+      const event = { operationId: 'active', sequence: 1, phase: 'active', message: 'working', timestamp: '2026-12-03T00:00:00Z' };
+      progress?.(event);
+      assert.deepEqual(events, [event]);
+    },
+  });
+  await commands.active(['task-nested']);
+  assert.equal(graphOpens, 1);
+  assert.equal(graphCloses, 1);
 });
 
 

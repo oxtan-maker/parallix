@@ -33,8 +33,7 @@ import { missionId } from '../../../domain/mission.js';
 import { toCanonicalUtcInstant } from '../../../domain/instant.js';
 import { classifyHookFailure } from '../../../application/hook-failure-workflow.js';
 import { bookkeepingCommitMessage } from '../../../domain/approval-coverage.js';
-import { historyRepositoryRoot, preserveWorktreeRunHistory } from '../../filesystem/run-history-store.js';
-import { missionRepositoryKey } from '../../filesystem/mission-repository-key.js';
+import { preserveMissionTerminalHistory } from './mission-terminal-resources.js';
 import { createMissionTerminalResources } from './mission-terminal-resources.js';
 import { retireCheckoutCache } from '../../verification/checkout-cache.js';
 import { diskBackedTempBase } from '../../process/bulk-storage.js';
@@ -407,7 +406,7 @@ export function cleanupMissionWorktree(
     removeDir = (target: string) => removeMissionDirectory(target, rootDir, configuration),
     existsSync = fs.existsSync,
     retireTerminal = (mission: string, root: string) => retireMissionResources(mission, root, configuration),
-    preserveHistory = (mission: string, worktree: string, root: string) => preserveWorktreeRunHistory(worktree, historyRepositoryRoot(root), { repositoryKey: missionRepositoryKey(historyRepositoryRoot(root)), missionId: mission }),
+    preserveHistory = preserveMissionTerminalHistory,
     cacheBases,
   }: {configuration?: ParallixConfiguration, rootDir?: string, gitRunner?: typeof git, removeDir?: (target: string) => void, existsSync?: typeof fs.existsSync, retireTerminal?: (_slug: string, _root: string) => void, preserveHistory?: (_slug: string, _worktree: string, _root: string) => unknown, cacheBases?: readonly string[]} = {}
 ) {

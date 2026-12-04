@@ -1,6 +1,6 @@
 import { authorizedOperationGeneration, authorizedOperationId } from '../../application/ports/mission-write-authorization.js';
 import { processStartIdentity } from '../process/process-liveness.js';
-import { resolveCanonicalRepositoryId } from '../git/repository-identity.js';
+import { observeRepositoryIdentity } from '../git/repository-identity.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import fs from 'node:fs';
@@ -11,7 +11,7 @@ import { matchingAgentCpuReceipt, providerResourceObservation, type ProcessTreeC
 import { agentRunId, agentRunIdentity } from '../../domain/agent-run.js';
 import type { AgentRunIdentity } from '../../domain/agent-run.js';
 import { loadAdapterConfig } from '../config/product-config.js';
-import { missionRepositoryKey } from '../filesystem/mission-repository-key.js';
+import { canonicalMissionRepositoryKey } from '../filesystem/mission-repository-key.js';
 import { claudeProjectDir, codexHomeRoot, qwenHomeRoot } from '../config/state-homes.js';
 import { terminalHostConfig } from '../config/terminal-host-config.js';
 import type { TerminalHostConfig } from '../config/terminal-host-config.js';
@@ -147,9 +147,12 @@ export function openRunSession(input: RunSessionInput, deps: RunSessionDeps = {}
   const configuration = deps.configuration ?? DEFAULT_CONFIGURATION;
   const now = deps.now ?? (() => new Date());
   let identity: AgentRunIdentity;
+  let repositoryRoot: string;
   try {
+    const repository = observeRepositoryIdentity(worktree);
+    repositoryRoot = repository.historyRoot;
     identity = agentRunIdentity({
-      repositoryId: resolveCanonicalRepositoryId(worktree),
+      repositoryId: repository.id,
       missionId: input.slug, role: input.role, family: input.family,
       attempt: input.attempt, startedAtMs: now().getTime(),
     });
@@ -157,12 +160,12 @@ export function openRunSession(input: RunSessionInput, deps: RunSessionDeps = {}
     input.log(fmt.status('WARN', `Run history and terminal hosting are unavailable for this launch: ${(err as Error).message}`));
     return null;
   }
-  const terminal = { ...identity, repositoryKey: (deps.repositoryKey ?? missionRepositoryKey)(worktree) };
+  const terminal = { ...identity, repositoryKey: deps.repositoryKey?.(worktree) ?? canonicalMissionRepositoryKey(repositoryRoot) };
   const runId = agentRunId(identity);
   const config = (deps.config ?? ((root: string) => terminalHostConfig(loadAdapterConfig(root))))(worktree);
   const choice = chooseTerminalHost(input, terminal, config, deps, configuration);
   const { inheritedTerminal } = choice;
-  const capture = captureRunSession(input, worktree, terminal, runId, choice, now, configuration);
+  const capture = captureRunSession(input, worktree, repositoryRoot, terminal, runId, choice, now, configuration);
   if (inheritedTerminal) { capture?.addTmuxSession(tmuxSessionName(identity)); }
   let localCpu: ProcessTreeCpuObservation | null = null;
   let spawned = false;
@@ -203,12 +206,12 @@ function chooseTerminalHost(input: RunSessionInput, identity: AgentRunIdentity &
   return { useTmux, inheritedTerminal, fallbackReason: selection.kind === 'pipe' ? selection.reason : null };
 }
 
-function captureRunSession(input: RunSessionInput, worktree: string, identity: AgentRunIdentity & { repositoryKey: string }, runId: string, choice: TerminalChoice, now: () => Date, configuration: ParallixConfiguration): RunCapture | null {
+function captureRunSession(input: RunSessionInput, worktree: string, repositoryRoot: string, identity: AgentRunIdentity & { repositoryKey: string }, runId: string, choice: TerminalChoice, now: () => Date, configuration: ParallixConfiguration): RunCapture | null {
   const { useTmux, inheritedTerminal, fallbackReason } = choice;
   let capture: RunCapture | null = null;
   try {
     capture = openRunCapture({
-      worktree, identity: { ...identity, runner: selectedRunner(input) },
+      worktree, repositoryRoot, identity: { ...identity, runner: selectedRunner(input) },
       runId,
       startedAt: new Date(identity.startedAtMs).toISOString(),
       cpuMeasurement: openCpuMeasurement(runId, configuration),

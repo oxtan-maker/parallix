@@ -5,19 +5,18 @@ import { randomUUID } from 'node:crypto';
 import { constants as osConstants } from 'node:os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { missionId } from '../domain/mission.js';
-import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identity.js';
+import { observeRepositoryIdentity } from '../adapters/git/repository-identity.js';
 import type { ExecutionActivityIntent } from '../application/recording/execution-activity-recorder.js';
-import type { OpenRunCaptureInput } from '../adapters/filesystem/run-history-store.js';
 import type { NativeMissionTerminalIdentity } from '../adapters/process/mission-terminal-identity.js';
 import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
 import type { RunSource } from '../application/run-history-types.js';
-import { loadAdapterConfig, resolveCanonicalRepositoryRoot } from '../adapters/config/product-config.js';
+import { loadAdapterConfig } from '../adapters/config/product-config.js';
 import { terminalHostConfig } from '../adapters/config/terminal-host-config.js';
 import type { TerminalHostConfig } from '../adapters/config/terminal-host-config.js';
 import type { TerminalHostAvailability } from '../application/ports/terminal-host-selection.js';
 import { selectTerminalHost, selectionAfterLaunchFailure } from '../application/ports/terminal-host-selection.js';
 import { inferSlug, isMissionSlugCandidate, resolveWorktree } from '../adapters/filesystem/mission-utils.js';
-import { missionRepositoryKey } from '../adapters/filesystem/mission-repository-key.js';
+import { canonicalMissionRepositoryKey, missionRepositoryKey } from '../adapters/filesystem/mission-repository-key.js';
 import { openRunCapture, correlateRunOperation } from '../adapters/filesystem/run-history-store.js';
 import type { RunCapture } from '../adapters/filesystem/run-history-store.js';
 import { missionTerminalRequest } from '../interfaces/cli/mission-terminal-policy.js';
@@ -28,7 +27,7 @@ import { observeTmuxLaunchExecution } from '../adapters/process/tmux-launch-exec
 import { spawnWorkflowCoordinator } from '../adapters/process/workflow-process.js';
 
 /** The mission and identity of a mission operation command, or `null` when it is not one. */
-function operationIdentity(command: string, args: string[], target: string): { slug: string; worktree: string; identity: OpenRunCaptureInput['identity']; runId: string; terminal: NativeMissionTerminalIdentity & { role: string } } | null {
+function operationIdentity(command: string, args: string[], target: string) {
   const request = missionTerminalRequest(command, args);
   if (!request || (request.slug && !isMissionSlugCandidate(request.slug))) { return null; }
   const slug = inferSlug(request.slug);
@@ -36,19 +35,22 @@ function operationIdentity(command: string, args: string[], target: string): { s
   const worktree = resolveWorktree(slug) ?? target;
   try {
     // The canonical Mission ID is kept as is; an invalid one hosts nothing.
+    const repository = observeRepositoryIdentity(worktree);
+    const id = missionId(slug);
     return {
-      slug, worktree, runId: `workflow-${randomUUID()}`,
-      identity: { repositoryId: resolveCanonicalRepositoryId(worktree), missionId: missionId(slug), role: command, family: null, attempt: null },
-      terminal: { repositoryKey: missionRepositoryKey(worktree), missionId: missionId(slug), role: command },
+      slug, worktree, repositoryRoot: repository.historyRoot, runId: `workflow-${randomUUID()}`,
+      identity: { repositoryId: repository.id, missionId: id, role: command, family: null, attempt: null },
+      terminal: { repositoryKey: canonicalMissionRepositoryKey(repository.historyRoot), missionId: id, role: command },
     };
   } catch { return null; }
 }
 
 /** Open the operation's retained, redacted history record; capture never blocks the command. */
-function openOperationCapture(worktree: string, identity: OpenRunCaptureInput['identity'], runId: string, configuration: ParallixConfiguration, tmuxSocketPath: string | null, log: (_line: string) => void, hostFallbackReason: string | null = null): RunCapture | null {
+function openOperationCapture(operation: NonNullable<ReturnType<typeof operationIdentity>>, configuration: ParallixConfiguration, tmuxSocketPath: string | null, log: (_line: string) => void, hostFallbackReason: string | null = null): RunCapture | null {
+  const { worktree, repositoryRoot, identity, runId } = operation;
   try {
     return openRunCapture({
-      worktree, identity, runId, captureKind: 'coordinator', terminalHost: tmuxSocketPath ? 'tmux' : 'pipe', hostFallbackReason, tmuxSocketPath,
+      worktree, repositoryRoot, identity, runId, captureKind: 'coordinator', terminalHost: tmuxSocketPath ? 'tmux' : 'pipe', hostFallbackReason, tmuxSocketPath,
       redactor: resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor),
     });
   } catch (error) {
@@ -104,13 +106,13 @@ export async function hostMissionCommand(command: string, args: string[], target
   const configuration = options.configuration;
   const operation = operationIdentity(command, args, target);
   if (!operation) { return null; }
-  const { slug, worktree, identity, terminal, runId } = operation;
+  const { slug, worktree, repositoryRoot, terminal, runId } = operation;
   const config = terminalHostConfig(loadAdapterConfig(worktree));
   const result = await runHostedOperation({
     config, configuration, identity: terminal, runId, cwd: worktree, command: cli.command, args: [...cli.args, command, ...args],
     readDeepInfraKey: configuration.agents.readDeepInfraKey,
     ...(options.supervise ? { supervise: options.supervise } : {}),
-    extraEnv: { PARALLIX_TERMINAL_RETURN_DIR: resolveCanonicalRepositoryRoot(worktree) },
+    extraEnv: { PARALLIX_TERMINAL_RETURN_DIR: repositoryRoot },
     select: socketPath => isHosted(config, slug, socketPath, log, options),
     // An unsafe transcript destination is actionable even when pipe hosting takes over; a command that never started only records the reason.
     onPipeHandover: (reason, phase) => {
@@ -120,7 +122,7 @@ export async function hostMissionCommand(command: string, args: string[], target
     onPrepared: socketPath => {
       log(`Mission terminal: px attach ${slug} (detach with Ctrl-b d).`);
       // The supervisor records every pane byte of the operation, attached or not.
-      return openOperationCapture(worktree, identity, runId, configuration, socketPath, log);
+      return openOperationCapture(operation, configuration, socketPath, log);
     },
     finish: (capture, exit, started) => finishOperation(capture, exit, { kind: 'terminal-bytes', path: 'stdout', covers: `everything the hosted ${command} operation drew in its terminal pane: harness, preflight, gates, agent output, review preparation and review messages (stderr merged by the terminal)`, complete: true },
       started ? [] : ['The operation did not start in the terminal; it may run through the pipe host as a separate operation.']),
@@ -223,7 +225,7 @@ export async function captureMissionCommand(command: string, args: string[], tar
   if (configuration.terminal.operationCapture) { return run(); }
   const operation = operationIdentity(command, args, target);
   if (!operation) { return run(); }
-  const capture = openOperationCapture(operation.worktree, operation.identity, operation.runId, configuration, null, () => {}, hostFallbackReason);
+  const capture = openOperationCapture(operation, configuration, null, () => {}, hostFallbackReason);
   if (!capture) { return run(); }
   const restore = [tee(process.stdout, 'stdout', capture), tee(process.stderr, 'stderr', capture)];
   let exitCode: number | null = null;

@@ -59,7 +59,7 @@ import type { IdempotentOperationalHistoryRepository, BoardLaneEventRepository }
 import type { UsageRepository } from '../application/ports/mission-measurements.js';
 import type { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import type { ProductionCapabilities } from './production-capabilities.js';
-import { createMissionTerminalCapability } from './mission-terminal-capability.js';
+import { createMissionTerminalCapability, resolveMissionRepository, type ResolvedMissionRepository } from './mission-terminal-capability.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
 
 export type OperatorStateServices = {
@@ -144,6 +144,8 @@ export interface MissionApplicationServices {
 }
 
 export interface ProductionApplicationServices {
+  /** Repository observation shared with read capabilities for this checkout. */
+  readonly missionRepository?: ResolvedMissionRepository;
   readonly executeMission: ExecuteMissionService;
   /** Shared execute mechanism set; presentation composition uses these exact instances. */
   readonly executePorts: ExecuteMissionPorts;
@@ -286,11 +288,13 @@ export async function createProductionApplicationServices(
     : await materializeOperatorState(options.configuration);
 
   const operatorServices = bindOperatorServices(operatorState.repositories);
+  const missionRepository = options.includeOperatorState === false ? undefined : resolveMissionRepository(rootDir);
 
   const mission = options.includeOperatorState === false
     ? null
     : await createMissionApplicationServices(rootDir, {
       configuration: options.configuration, inheritWorkflowAuthorization: options.inheritWorkflowAuthorization,
+      repositoryId: missionRepository?.id,
     });
   // Build a SessionMarkerPort from the shared database connection so that
   // startAgent reuses the composition root's SQLite handle instead of opening
@@ -345,6 +349,7 @@ export async function createProductionApplicationServices(
   bindRecoveryPorts(operatorState.repositories, mission, rootDir);
   const presentationCapabilities = await bindPresentationCapabilities(rootDir, options, operatorState, mission, sessionMarkers, executePorts, currentWork, activeProgress);
   return {
+    missionRepository,
     currentWork,
     executeMission: new ExecuteMissionService(executePorts, activeProgress, currentWork),
     executePorts,
