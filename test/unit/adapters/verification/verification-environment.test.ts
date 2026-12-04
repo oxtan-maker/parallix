@@ -3,6 +3,7 @@ import type { GitOptions } from '../../../../src/adapters/git/git.js';
 import test, { mock } from 'node:test';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { verificationEnvironment, verificationEnvironmentInputs } from '../../../../src/adapters/config/verification-environment.js';
 import { resolveConfiguration, workflowExecutionConfiguration } from '../../../../src/composition/config.js';
 import { inheritWorkflowAuthorization } from '../../../../src/composition/workflow-authorization.js';
@@ -21,6 +22,15 @@ test.afterEach(() => mock.restoreAll());
 const inherited = { PATH: '/toolchain/bin', HOME: '/operator', NODE_OPTIONS: '--max-old-space-size=1024',
   PARALLIX_WORKFLOW_OPERATION: 'parent-workflow', PARALLIX_WORKFLOW_GENERATION: '3' };
 const configured = resolveConfiguration(inherited);
+
+test('verification scrubs the DeepInfra credential even when the runner overlays ambient variables (px-0097.09)', () => {
+  const ambient = { PATH: '/tools', DEEPINFRA_API_KEY: randomUUID() };
+  assert.equal(Object.hasOwn(verificationEnvironment(ambient), 'DEEPINFRA_API_KEY'), false);
+  const overlay = verificationEnvironment(ambient, { overridesProcessEnv: true });
+  assert.equal(Object.hasOwn(overlay, 'DEEPINFRA_API_KEY'), true);
+  assert.ok({ ...ambient, ...overlay }.DEEPINFRA_API_KEY === undefined);
+  assert.deepEqual(verificationEnvironmentInputs(overlay, false), [['PATH', '/tools']]);
+});
 
 test('retained repair verification isolates its write fence and preserves command and failure evidence (TASK-2750)', async () => {
   // Output capture belongs to runToExit, which returns when the check itself exits (TASK-2806).

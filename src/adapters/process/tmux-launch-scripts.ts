@@ -1,4 +1,7 @@
 import path from 'node:path';
+import { DEEPINFRA_API_KEY, DEEPINFRA_CREDENTIAL_FD } from '../config/deepinfra-environment.js';
+
+export type TmuxCredentialInput = 'provider' | 'coordinator';
 
 /** Single-quote one value for POSIX `sh`. */
 export function shellQuote(value: string): string {
@@ -6,8 +9,9 @@ export function shellQuote(value: string): string {
 }
 
 /** Record the command identity, then preserve its PID by replacing both shells. */
-export function commandScript(socketPath: string, scratch: string, command: string, args: readonly string[], hasInput: boolean): string {
+export function commandScript(socketPath: string, scratch: string, command: string, args: readonly string[], hasInput: boolean, credentialInput?: TmuxCredentialInput): string {
   const input = shellQuote(path.join(scratch, 'stdin'));
+  const credential = shellQuote(path.join(scratch, 'credential'));
   return [
     '#!/bin/sh',
     `{ printf '%s\\n' "$$"; if [ -r /proc/$$/stat ]; then cat /proc/$$/stat; else ps -p "$$" -o lstart=; fi; } > ${shellQuote(path.join(scratch, 'command.identity.tmp'))}`,
@@ -15,6 +19,15 @@ export function commandScript(socketPath: string, scratch: string, command: stri
     `printf '%s' "$$" > ${shellQuote(path.join(scratch, 'command.pid'))}`,
     `tmux -S ${shellQuote(socketPath)} set-option -w -t "$TMUX_PANE" @px_command_pid "$$"`,
     ...(hasInput ? [`exec 3< ${input} || exit 66`, `rm -f ${input}`] : []),
+    ...(credentialInput ? [`exec 4< ${credential} || exit 70`, `rm -f ${credential}`] : []),
+    ...(credentialInput === 'provider' ? [
+      // The trailing dot keeps the shell from trimming any newline in the value.
+      `${DEEPINFRA_API_KEY}=$(cat <&4 && printf .) || exit 70`,
+      'exec 4<&-',
+      `export ${DEEPINFRA_API_KEY}="\${${DEEPINFRA_API_KEY}%.}"`,
+    ] : credentialInput === 'coordinator' ? [
+      `export ${DEEPINFRA_CREDENTIAL_FD}=4`,
+    ] : []),
     `exec ${[command, ...args].map(shellQuote).join(' ')}${hasInput ? ' <&3 3<&-' : ''}`,
     '',
   ].join('\n');
@@ -30,6 +43,7 @@ export function paneScript(socketPath: string, windowName: string, scratch: stri
   const setup = [
     '#!/bin/sh',
     `${t} wait-for ${shellQuote(`${windowName}-go`)}`,
+    `unset ${DEEPINFRA_API_KEY} ${DEEPINFRA_CREDENTIAL_FD}`,
     `. ${shellQuote(path.join(scratch, 'pane.env'))}`,
     `rm -f ${shellQuote(path.join(scratch, 'pane.env'))}`,
   ];

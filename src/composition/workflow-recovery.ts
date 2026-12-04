@@ -1,17 +1,15 @@
-import { spawn } from 'node:child_process';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import { failure } from '../application/contracts.js';
 import { resolveDatabasePath } from '../adapters/sqlite/database-path-resolver.js';
 import { cliInvocation, type CliInvocation } from '../adapters/process/cli-invocation.js';
+import { spawnWorkflowCoordinator } from '../adapters/process/workflow-process.js';
 import type { composeWorkflowOperations } from './workflow-operations.js';
 import { setImmediate } from 'node:timers/promises';
 import * as fmt from '../application/presentation/cli-format.js';
 
-export const workflowRecoverySystem = { spawn };
-
 /** Recovery observes native processes and retained output outside the UI loop. */
 export function startWorkflowRecovery(root: string, configuration: ParallixConfiguration, cli: CliInvocation = cliInvocation(process.argv[1])) {
-  let child: ReturnType<typeof spawn> | null = null;
+  let child: ReturnType<typeof spawnWorkflowCoordinator> | null = null;
   let retry: ReturnType<typeof setTimeout> | null = null;
   let detach: (() => void) | null = null;
   let closed = false;
@@ -30,11 +28,11 @@ export function startWorkflowRecovery(root: string, configuration: ParallixConfi
   };
   const start = () => {
     if (closed) { return; }
-    let launched: ReturnType<typeof spawn>;
+    let launched: ReturnType<typeof spawnWorkflowCoordinator>;
     try {
-      launched = workflowRecoverySystem.spawn(cli.command, [...cli.args, '--workflow-recover', root], {
-        cwd: root, env: { ...configuration.forwardedEnvironment }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-      });
+      launched = spawnWorkflowCoordinator(cli.command, [...cli.args, '--workflow-recover', root], {
+        cwd: root, env: configuration.forwardedEnvironment,
+      }, 'ipc', configuration);
     } catch (error) { failed(error instanceof Error ? error.message : String(error)); return; }
     child = launched;
     let ended = false;

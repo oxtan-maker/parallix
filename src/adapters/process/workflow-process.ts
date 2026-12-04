@@ -1,19 +1,54 @@
 import { readFile, readdir } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import type { WorkflowProcessPort } from '../../application/ports/workflow-operation.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import type { CliInvocation } from './cli-invocation.js';
 import { processStartIdentity, probeProcessLiveness } from './process-liveness.js';
 import { VERIFICATION_WORKFLOW_ENV, verificationWorkflowTag } from '../config/verification-environment.js';
+import { DEEPINFRA_CREDENTIAL_FD, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 type OwnedProcess = NonNullable<WorkflowOperation['owner']>;
 
 /** Native process boundary, replaceable by isolated unit doubles. */
-export const workflowProcessSystem = { readFile, readdir, spawn, processStartIdentity, probeProcessLiveness,
+export const workflowProcessSystem = {
+  readFile, readdir, spawn: (...args: Parameters<typeof spawn>) => spawn(...args), processStartIdentity, probeProcessLiveness,
   kill: (pid: number, signal: NodeJS.Signals | 0) => process.kill(pid, signal),
   pause: () => new Promise(resolve => setTimeout(resolve, 50)),
 };
+
+/** Consume the coordinator pipe or socket without reading an unrelated file at fd 4. */
+export function readHostedDeepInfraKey(): string | undefined {
+  try {
+    const input = fstatSync(4);
+    if (input.isFIFO() || input.isSocket()) {
+      try { return readFileSync(4, 'utf8'); } finally { closeSync(4); }
+    }
+  } catch { /* Missing input is reported by the selected launch. */ }
+  return undefined;
+}
+
+/** Give only a trusted px coordinator a private descriptor for the operator credential. */
+export function spawnWorkflowCoordinator(command: string, args: string[], options: SpawnOptions, mode: 'ignore' | 'pipe' | 'ipc',
+  configuration: ParallixConfiguration) {
+  const deepInfraKey = configuration.agents.readDeepInfraKey?.();
+  const output = mode === 'pipe' ? 'pipe' : 'ignore';
+  const env = withoutDeepInfraCredential(options.env ?? {});
+  const stdio: SpawnOptions['stdio'] = ['ignore', output, output];
+  if (mode === 'ipc' || deepInfraKey) { stdio.push(mode === 'ipc' ? 'ipc' : 'ignore'); }
+  if (deepInfraKey) {
+    env[DEEPINFRA_CREDENTIAL_FD] = '4';
+    stdio.push('pipe');
+  }
+  const child = workflowProcessSystem.spawn(command, args, { ...options, env, stdio });
+  if (deepInfraKey) {
+    const channel = child.stdio[4] as NodeJS.WritableStream;
+    channel.on('error', () => { /* An early close is reported by the child. */ });
+    channel.end(deepInfraKey);
+  }
+  return child;
+}
 
 /** Detached owner has independent stdio and a process group scoped to its work. */
 export class WorkflowProcessAdapter implements WorkflowProcessPort {
@@ -37,9 +72,9 @@ export class WorkflowProcessAdapter implements WorkflowProcessPort {
     return { pid: process.pid, identity };
   }
   async launch(id: string): Promise<void> {
-    const child = workflowProcessSystem.spawn(this._cli.command, [...this._cli.args, '--workflow-worker', id, this._root], {
-      cwd: this._root, env: { ...this._configuration.forwardedEnvironment }, detached: true, stdio: 'ignore',
-    });
+    const child = spawnWorkflowCoordinator(this._cli.command, [...this._cli.args, '--workflow-worker', id, this._root], {
+      cwd: this._root, env: { ...this._configuration.forwardedEnvironment }, detached: true,
+    }, 'ignore', this._configuration);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
     child.unref();
   }

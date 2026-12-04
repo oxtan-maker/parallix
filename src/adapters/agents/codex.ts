@@ -1,5 +1,6 @@
 import { failureReason, recognizedFailureReason, type FailureReason } from '../../domain/failure-reason.js';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import fs from 'node:fs';
@@ -256,7 +257,7 @@ function usageLimitFailureReason(resetEpochSeconds: number | null): FailureReaso
 async function probeCodexRateLimitReset(worktree: string, configuration: ParallixConfiguration, extraEnv: NodeJS.ProcessEnv): Promise<number | null> {
   let child: ChildProcess;
   try {
-    const environment: NodeJS.ProcessEnv = { ...configuration.forwardedEnvironment, ...extraEnv, HOME: configuration.storage.homeDirectory, CODEX_HOME: codexStateRoot(worktree) };
+    const environment = withoutDeepInfraCredential({ ...configuration.forwardedEnvironment, ...extraEnv, HOME: configuration.storage.homeDirectory, CODEX_HOME: codexStateRoot(worktree) });
     for (const name of DECISION_CREDENTIAL_ENV) { delete environment[name]; }
     const confined = wrapWithBubblewrap(resolveCodexCommand(), ['app-server'], worktree, configuration);
     child = spawn(confined.command, confined.args, {

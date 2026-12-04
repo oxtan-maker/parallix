@@ -6,7 +6,8 @@ import { runWorkflowWorker, composeWorkflowOperations } from '../../../src/compo
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { WorkflowOperationService } from '../../../src/application/workflow-operation-service.js';
 import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
-import { runWorkflowRecovery, startWorkflowRecovery, workflowRecoverySystem } from '../../../src/composition/workflow-recovery.js';
+import { runWorkflowRecovery, startWorkflowRecovery } from '../../../src/composition/workflow-recovery.js';
+import { workflowProcessSystem } from '../../../src/adapters/process/workflow-process.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
 
 function fixture(reserved = true, claimed = false, settled = true, liveness: false | null = false) {
@@ -121,7 +122,7 @@ test('recovery runs in a configured child, restarts exits and bounds host shutdo
   const children: Array<EventEmitter & { connected: boolean; disconnect(): void; kill(signal: string): boolean }> = [];
   const signals: string[] = [];
   let invocation: unknown[] = [];
-  mock.method(workflowRecoverySystem, 'spawn', (...args: unknown[]) => {
+  mock.method(workflowProcessSystem, 'spawn', (...args: unknown[]) => {
     invocation = args;
     const child = Object.assign(new EventEmitter(), { connected: true,
       disconnect() { this.connected = false; },
@@ -149,6 +150,29 @@ test('recovery runs in a configured child, restarts exits and bounds host shutdo
   assert.equal(children.length, 2, 'shutdown must not restart its recovery child');
 });
 
+test('recovery sends the enabled DeepInfra credential on fd 4 while retaining IPC (px-0097.09 F3)', async t => {
+  const dummyCredential = 'dummy-recovery-credential\n';
+  const channel = Object.assign(new EventEmitter(), { end: t.mock.fn((_value: string) => {}) });
+  const child = Object.assign(new EventEmitter(), {
+    connected: true,
+    disconnect() { child.emit('exit', 0); },
+    stdio: [null, null, null, null, channel],
+  });
+  const spawn = t.mock.method(workflowProcessSystem, 'spawn', () => child);
+  const configuration = resolveConfiguration({ PARALLIX_ENABLE_DEEPINFRA: '1', DEEPINFRA_API_KEY: dummyCredential });
+  const recovery = startWorkflowRecovery('/unused', configuration, { command: 'configured-node', args: ['pinned-cli'] });
+  try {
+    const [invocation] = spawn.mock.calls;
+    assert.ok(!JSON.stringify(invocation.arguments).includes(dummyCredential.trim()));
+    assert.deepEqual(invocation.arguments, ['configured-node', ['pinned-cli', '--workflow-recover', '/unused'], {
+      cwd: '/unused', env: { PARALLIX_ENABLE_DEEPINFRA: '1', PARALLIX_DEEPINFRA_CREDENTIAL_FD: '4' },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc', 'pipe'],
+    }]);
+    assert.equal(channel.end.mock.callCount(), 1);
+    assert.ok(channel.end.mock.calls[0].arguments[0] === dummyCredential, 'fd 4 receives the exact credential');
+  } finally { await recovery.close(); }
+});
+
 test('recovery shutdown rejects when termination cannot be confirmed and cleans up (TASK-2750)', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => mock.restoreAll());
@@ -158,7 +182,7 @@ test('recovery shutdown rejects when termination cannot be confirmed and cleans 
     kill(signal: string) { signals.push(signal); return false; },
   });
   let launches = 0;
-  mock.method(workflowRecoverySystem, 'spawn', () => { launches++; return child; });
+  mock.method(workflowProcessSystem, 'spawn', () => { launches++; return child; });
   const recovery = startWorkflowRecovery('/unused', resolveConfiguration({}), { command: 'unused', args: [] });
   const result: { outcome: unknown } = { outcome: 'pending' };
   const closing = recovery.close().then(() => { result.outcome = 'completed'; }, error => { result.outcome = error; });
@@ -182,7 +206,7 @@ test('recovery startup failures exhaust a finite budget with backoff and diagnos
   const diagnostics: string[] = [];
   const previous = setLogger({ log: () => {}, error: (message: unknown) => { diagnostics.push(String(message)); } });
   t.after(() => { setLogger(previous); });
-  mock.method(workflowRecoverySystem, 'spawn', () => {
+  mock.method(workflowProcessSystem, 'spawn', () => {
     const child = new EventEmitter(); children.push(child); return child;
   });
   const recovery = startWorkflowRecovery('/unused', resolveConfiguration({}), { command: 'unused', args: [] });
@@ -215,7 +239,7 @@ test('thirty seconds of healthy recovery restores the consecutive failure budget
   mock.method(console, 'error', () => {});
   const previous = setLogger({ log: () => {}, error: (message: unknown) => { diagnostics.push(String(message)); } });
   t.after(() => { setLogger(previous); });
-  mock.method(workflowRecoverySystem, 'spawn', () => {
+  mock.method(workflowProcessSystem, 'spawn', () => {
     const child = new EventEmitter(); children.push(child); return child;
   });
   const recovery = startWorkflowRecovery('/unused', resolveConfiguration({}), { command: 'unused', args: [] });
@@ -243,7 +267,7 @@ test('an exited recovery child cannot reset the next child failure budget (TASK-
   const diagnostics: string[] = [];
   const previous = setLogger({ log: () => {}, error: (message: unknown) => { diagnostics.push(String(message)); } });
   t.after(() => { setLogger(previous); });
-  mock.method(workflowRecoverySystem, 'spawn', () => {
+  mock.method(workflowProcessSystem, 'spawn', () => {
     const child = new EventEmitter(); children.push(child); return child;
   });
   const recovery = startWorkflowRecovery('/unused', resolveConfiguration({}), { command: 'unused', args: [] });

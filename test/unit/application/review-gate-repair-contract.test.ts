@@ -185,6 +185,7 @@ describe("pre review gate", { concurrency: false }, () => {
           assert.deepEqual(options?.env, {
             PATH: '/toolchain', PARALLIX_VERIFICATION_WORKFLOW: '3:review-operation',
             PARALLIX_WORKFLOW_OPERATION: undefined, PARALLIX_WORKFLOW_GENERATION: undefined, PARALLIX_AGENT_LAUNCH: undefined,
+            DEEPINFRA_API_KEY: undefined, PARALLIX_DEEPINFRA_CREDENTIAL_FD: undefined,
           });
           return { signal: null, status: 0, stdout: 'ok\n', stderr: '' };
         },

@@ -12,6 +12,7 @@ import { wrapWithBubblewrap } from './bubblewrap.js';
 import { settleOnExit } from '../config/child-exit.js';
 import { isSea } from 'node:sea';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
+import { DEEPINFRA_API_KEY, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 export const DEFAULT_MAX_TAIL_BYTES = 64 * 1024;
 
@@ -57,6 +58,8 @@ export interface SpawnTeeOptions {
   noOutputWatchdog?: NoOutputWatchdog | null;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /** Scoped OpenCode credential, resolved by the admitted run immediately before spawning. */
+  deepInfraKey?: string;
   /**
    * Unref the child and its piped stdio so a long-running child cannot keep
    * the host process alive. Used by board fire-and-forget dispatch, where the
@@ -174,8 +177,11 @@ process.exitCode = await (${waitForObservedExit.toString()})(report, command, ar
 export type HostPresentation = 'claude-stream';
 
 export interface TerminalHost {
-  /** A host must deliver `input`, when present, as the hosted command's stdin followed by EOF. */
-  host(_launch: { command: string; args: string[]; input?: Buffer }, _context: { cwd: string; env: NodeJS.ProcessEnv; presentation?: HostPresentation }): { command: string; args: string[]; cleanup(): void };
+  /**
+   * Deliver `input` as the command's stdin followed by EOF. When credentialInput
+   * is set, the host receives the credential through its own stdin separately.
+   */
+  host(_launch: { command: string; args: string[]; input?: Buffer }, _context: { cwd: string; env: NodeJS.ProcessEnv; presentation?: HostPresentation; credentialInput?: 'provider' }): { command: string; args: string[]; cleanup(): void };
 }
 
 export interface OutputCapture {
@@ -327,12 +333,12 @@ function routeStdin(launch: { command: string; args: string[] }, stdinPath?: str
 
 function childEnvironment(spawnOptions: SpawnOptions, resolvedCwd: string,
   resourceBoundary: SpawnTeeOptions['resourceBoundary']): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
+  const env = withoutDeepInfraCredential({
     ...process.env,
     ...(spawnOptions.env || {}),
     PWD: resolvedCwd,
     ...(resourceBoundary ? { PARALLIX_RESOURCE_BOUNDARY: resourceBoundary.boundary } : {}),
-  };
+  });
   for (const name of DECISION_CREDENTIAL_ENV) { delete env[name]; }
   return env;
 }
@@ -357,10 +363,16 @@ function measuredLaunch(command: string, args: string[], resolvedCwd: string,
 }
 
 function hostedLaunch(terminalHost: TerminalHost | undefined, launch: { command: string; args: string[] },
-  inputBytes: Buffer | null, resolvedCwd: string, env: NodeJS.ProcessEnv, hostPresentation: HostPresentation | undefined) {
+  inputBytes: Buffer | null, resolvedCwd: string, env: NodeJS.ProcessEnv, hostPresentation: HostPresentation | undefined, deepInfraKey: string | undefined) {
   if (!terminalHost) { return null; }
   return terminalHost.host({ ...launch, ...(inputBytes ? { input: inputBytes } : {}) },
-    { cwd: resolvedCwd, env, ...(hostPresentation ? { presentation: hostPresentation } : {}) });
+    { cwd: resolvedCwd, env, ...(hostPresentation ? { presentation: hostPresentation } : {}), ...(deepInfraKey ? { credentialInput: 'provider' } : {}) });
+}
+
+function scopedLaunchInput(env: NodeJS.ProcessEnv, hosted: boolean, input: Buffer | null, deepInfraKey: string | undefined): Buffer | null {
+  if (hosted) { return deepInfraKey ? Buffer.from(deepInfraKey) : null; }
+  if (deepInfraKey) { env[DEEPINFRA_API_KEY] = deepInfraKey; }
+  return input;
 }
 
 export function spawnAndTee(command: string, args: string[], options: SpawnTeeOptions = {}): Promise<SpawnTeeResult> {
@@ -373,6 +385,7 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
     unrefChild = false,
     onSpawn,
     terminalHost,
+    deepInfraKey,
     capture,
     hostPresentation,
     input,
@@ -398,7 +411,7 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
     const inputBytes = input === undefined ? null : Buffer.from(input);
     let hosted: ReturnType<TerminalHost['host']> | null = null;
     try {
-      hosted = hostedLaunch(terminalHost, measured.launch, inputBytes, resolvedCwd, env, hostPresentation);
+      hosted = hostedLaunch(terminalHost, measured.launch, inputBytes, resolvedCwd, env, hostPresentation, deepInfraKey);
     } catch (err) {
       cpu?.finish();
       measured.termination?.finish();
@@ -412,7 +425,8 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
     const detached = hasNoOutputDeadline || Boolean(resourceBoundary);
     let child: ChildProcess;
     try {
-      child = spawnCapturedChild(launch, spawnOptions as SpawnOptions, env, detached, onSpawn, unrefChild, hosted ? null : inputBytes, stdinPolicy);
+      const childInput = scopedLaunchInput(env, Boolean(hosted), inputBytes, deepInfraKey);
+      child = spawnCapturedChild(launch, spawnOptions as SpawnOptions, env, detached, onSpawn, unrefChild, childInput, stdinPolicy);
     } catch (err) {
       cpu?.finish();
       measured.termination?.finish();

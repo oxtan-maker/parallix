@@ -4,6 +4,7 @@ const environment: NodeJS.ProcessEnv = { ...process.env, PARALLIX_TERMINAL_TRANS
 import fs from 'node:fs';
 import path from 'node:path';
 import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test, { afterEach, beforeEach, mock } from 'node:test';
@@ -210,6 +211,29 @@ test('a hosted px command keeps decision keys in its private pane environment on
     assert.equal(launch.args.join(' ').includes(value), false);
   }
   launch.cleanup();
+});
+
+test('agent and coordinator tmux preparation reserve a pipe without persisting the DeepInfra key (px-0097.09)', () => {
+  const { fn } = fakeSpawnSync('');
+  const value = randomUUID();
+  const configuration = resolveConfiguration({ ...environment, DEEPINFRA_API_KEY: value,
+    PARALLIX_TERMINAL_STATE_DIR: path.join(mkdtemp('px-tmux-credential-'), 'state') });
+  for (const credentialInput of [undefined, 'provider', 'coordinator'] as const) {
+    const launch = prepareTmuxLaunch({ identity: identity(), spawnIndex: 0, command: 'fixture', args: [], cwd: '/w',
+      credentialInput, env: { DEEPINFRA_API_KEY: value, OTHER: 'preserved' } }, { configuration, spawnSyncFn: fn });
+    try {
+      const scratch = path.dirname(launch.args[0]);
+      const read = (file: string) => fs.readFileSync(path.join(scratch, file), 'utf8');
+      assert.equal(launch.args.some(arg => arg.includes(value)), false);
+      for (const file of fs.readdirSync(scratch)) { assert.equal(read(file).includes(value), false); }
+      assert.doesNotMatch(read('pane.env'), /DEEPINFRA/);
+      assert.match(read('pane.env'), /OTHER='preserved'/);
+      assert.match(read('pane.sh'), /unset DEEPINFRA_API_KEY/);
+      assert.equal(read('host.sh').includes('mkfifo -m 600'), credentialInput !== undefined);
+      assert.equal(read('command.sh').includes('export DEEPINFRA_API_KEY'), credentialInput === 'provider');
+      assert.equal(read('command.sh').includes('export PARALLIX_DEEPINFRA_CREDENTIAL_FD'), credentialInput === 'coordinator');
+    } finally { launch.cleanup(); }
+  }
 });
 
 test('the console px wrapper cannot re-enter itself from an operator rc file (TASK-2675)', () => {

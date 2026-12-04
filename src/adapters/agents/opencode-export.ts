@@ -5,6 +5,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 interface ExportChild {
   on(event: string, listener: () => void): unknown;
@@ -113,7 +114,7 @@ function captureOpencodeExport(sessionId: string, opts: CaptureOpencodeExportOpt
     try {
       child = spawn(resolveOpencodeCommand(configuration), ['export', sessionId], {
         cwd: worktree,
-        env: { ...configuration.forwardedEnvironment, ...(env || {}) },
+        env: withoutDeepInfraCredential({ ...configuration.forwardedEnvironment, ...env }),
         stdio: ['ignore', tmpFd !== null ? tmpFd : 'pipe', 'pipe'],
       });
     } catch (_) {

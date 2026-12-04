@@ -14,7 +14,7 @@ import { isRunHistoryId } from '../../application/run-history-types.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { MissionTerminalHostPort, MissionTerminalSessionsResult } from '../../application/ports/mission-terminal.js';
 import type { MissionTerminalScope } from '../../application/ports/mission-terminal.js';
-import { closeMissionTerminal, missionSocketPath, retireMissionTerminal, stopEmptyServer, tmuxAttachArgs, tmuxSessionName } from './tmux-host.js';
+import { closeMissionTerminal, missionSocketPath, retireMissionTerminal, spawnTmuxCommand, stopEmptyServer, tmuxAttachArgs, tmuxSessionName } from './tmux-host.js';
 
 type SpawnSync = typeof childProcess.spawnSync;
 
@@ -46,7 +46,7 @@ export function probeMissionExecution(pid: number, recorded: { readonly pid: num
 }
 
 export function createTmuxMissionTerminalHost(options: { readonly configuration: ParallixConfiguration; readonly spawnSyncFn?: SpawnSync; readonly repositoryKey: string; readonly recordedExecution?: (_identity: MissionTerminalScope, _runId: string) => { readonly pid: number; readonly processIdentity: string | null } | null }): MissionTerminalHostPort {
-  const spawnSyncFn = options.spawnSyncFn ?? childProcess.spawnSync;
+  const spawnSyncFn = options.spawnSyncFn ?? spawnTmuxCommand;
   const socketOf = (identity: MissionTerminalScope) => missionSocketPath({ repositoryKey: options.repositoryKey, missionId: identity.missionId }, options.configuration);
   const run = (args: string[]) => spawnSyncFn('tmux', args, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
   return {

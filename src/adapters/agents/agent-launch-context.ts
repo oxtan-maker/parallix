@@ -142,6 +142,7 @@ export type StartAgentLoopState = {
 
 
 export type PreparedLaunch = {
+  readonly readDeepInfraKey?: () => string | undefined;
   launcher: AgentLauncher;
   /** The runner the launcher actually implements; `chosen` can be a configured alias such as `custom`. */
   runner: string | null;

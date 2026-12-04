@@ -2,6 +2,7 @@ import { ActivityRecorderFixture } from '../../fixtures/execution-activity.js';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import fs from 'node:fs';
@@ -301,6 +302,38 @@ test('foreground hosting refuses when tmux is required and unavailable, and neve
     { configuration: resolveConfiguration({ PARALLIX_MISSION_TERMINAL: 'task-999999' }), interactive: true, probe: () => { throw new Error('inherited terminal must not probe'); } });
   assert.equal(inherited, null);
 });
+
+for (const command of ['recover', 'verify']) {
+  test(`foreground ${command} keeps the private coordinator credential transport (px-0097.09)`, async t => {
+    t.mock.method(bulkStorageProbe, 'statfs', () => ({ type: 0xef53 }));
+    t.mock.method(bulkStorageProbe, 'writable', () => true);
+    const root = terminalRoot('px-foreground-credential-', { host: 'tmux' });
+    t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+    t.mock.method(process, 'cwd', () => root);
+    const git = t.mock.method(childProcess, 'spawnSync', (_command: string, args: string[]) =>
+      args.includes('--show-current')
+        ? { status: 0, stdout: 'mission/task-999999.9\n', stderr: '' }
+        : { status: 1, stdout: '', stderr: '' });
+    syncBuiltinESMExports();
+    t.after(() => { git.mock.restore(); syncBuiltinESMExports(); });
+    const key = randomUUID();
+    const configuration = resolveConfiguration({ PARALLIX_TERMINAL_STATE_DIR: path.join(root, 'terminal'),
+      PARALLIX_ENABLE_DEEPINFRA: '1', DEEPINFRA_API_KEY: key });
+    const exit = await hostMissionCommand(command, command === 'recover' ? ['task-999999.9'] : [], root, () => {}, cli, {
+      configuration, interactive: true, probe: () => ({ available: true, reason: null }),
+      supervise: async (launch, options) => {
+        try {
+          assert.ok(options?.deepInfraKey === key);
+          const scratch = path.dirname(launch.args[0]);
+          assert.match(fs.readFileSync(path.join(scratch, 'command.sh'), 'utf8'), /PARALLIX_DEEPINFRA_CREDENTIAL_FD=4/);
+          assert.ok(!fs.readFileSync(path.join(scratch, 'pane.env'), 'utf8').includes(key));
+          return { exitCode: 0, signal: null };
+        } finally { launch.cleanup(); }
+      },
+    });
+    assert.equal(exit, 0);
+  });
+}
 
 test('a pipe-executed operation records the host fallback reason it was given (TASK-2861.01)', async () => {
   const root = mkdtemp('px-capture-fallback-');

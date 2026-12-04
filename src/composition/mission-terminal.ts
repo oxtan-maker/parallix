@@ -1,5 +1,4 @@
 import { reviewOperation } from '../domain/review-command-policy.js';
-import { spawn } from 'node:child_process';
 import type { WorkflowOperationRecord as WorkflowOperation } from '../application/ports/workflow-operation.js';
 import type { ParallixConfiguration } from "../application/ports/configuration.js";
 import { randomUUID } from 'node:crypto';
@@ -26,6 +25,7 @@ import { missionSocketPath, prepareTmuxLaunch, probeTmux, reconcileOrphanSession
 import type { TmuxLaunch, TmuxLaunchExit } from '../adapters/process/tmux-host.js';
 import type { CliInvocation } from '../adapters/process/cli-invocation.js';
 import { observeTmuxLaunchExecution } from '../adapters/process/tmux-launch-execution.js';
+import { spawnWorkflowCoordinator } from '../adapters/process/workflow-process.js';
 
 /** The mission and identity of a mission operation command, or `null` when it is not one. */
 function operationIdentity(command: string, args: string[], target: string): { slug: string; worktree: string; identity: OpenRunCaptureInput['identity']; runId: string; terminal: NativeMissionTerminalIdentity & { role: string } } | null {
@@ -108,6 +108,7 @@ export async function hostMissionCommand(command: string, args: string[], target
   const config = terminalHostConfig(loadAdapterConfig(worktree));
   const result = await runHostedOperation({
     config, configuration, identity: terminal, runId, cwd: worktree, command: cli.command, args: [...cli.args, command, ...args],
+    readDeepInfraKey: configuration.agents.readDeepInfraKey,
     ...(options.supervise ? { supervise: options.supervise } : {}),
     extraEnv: { PARALLIX_TERMINAL_RETURN_DIR: resolveCanonicalRepositoryRoot(worktree) },
     select: socketPath => isHosted(config, slug, socketPath, log, options),
@@ -137,6 +138,7 @@ interface HostedOperation {
   readonly command: string;
   readonly args: readonly string[];
   readonly extraEnv?: Readonly<Record<string, string>>;
+  readonly readDeepInfraKey?: () => string | undefined;
   /** Applies the shared selection policy to the resolved socket; `false` means the caller already handed the operation to the pipe host. */
   readonly select: (_socketPath: string) => boolean;
   /** The launch failed before the command started and the pipe host takes over; `prepare` failures never created a session. */
@@ -161,11 +163,13 @@ async function runHostedOperation(operation: HostedOperation): Promise<TmuxLaunc
   const socketPath = missionSocketPath(identity, configuration);
   if (!operation.select(socketPath)) { return null; }
   reconcileOrphanSessions(identity, { allRoles: true, configuration });
+  const deepInfraKey = operation.readDeepInfraKey?.();
   let launch: TmuxLaunch;
   try {
     launch = prepareTmuxLaunch({
       identity, runId, spawnIndex: 0, command: operation.command, args: [...operation.args], cwd: operation.cwd,
       env: { ...configuration.forwardedEnvironment, PARALLIX_MISSION_TERMINAL: identity.missionId, PARALLIX_MISSION_SOCKET: socketPath, PARALLIX_OPERATION_CAPTURE: runId, ...operation.extraEnv },
+      ...(deepInfraKey ? { credentialInput: 'coordinator' } : {}),
     }, { configuration });
   } catch (error) {
     const failed = selectionAfterLaunchFailure(config, (error as Error).message);
@@ -178,7 +182,10 @@ async function runHostedOperation(operation: HostedOperation): Promise<TmuxLaunc
   const stopObservation = observeTmuxLaunchExecution(launch, (pid, processIdentity) => capture?.observeExecution(pid, processIdentity));
   let exit: TmuxLaunchExit;
   try {
-    exit = await (operation.supervise ?? superviseTmuxLaunch)(launch, { onOutput: (stream, chunk) => { try { capture?.write(stream, chunk); } catch { /* keep the command running */ } } });
+    exit = await (operation.supervise ?? superviseTmuxLaunch)(launch, {
+      ...(deepInfraKey ? { deepInfraKey } : {}),
+      onOutput: (stream, chunk) => { try { capture?.write(stream, chunk); } catch { /* keep the command running */ } },
+    });
   } finally { stopObservation(); }
   const started = launch.started();
   operation.finish?.(capture, exit, started);
@@ -250,10 +257,12 @@ export async function hostWorkflowExecutor(cli: CliInvocation, operation: Workfl
   const hosted = await hostWorkflowTerminal(cli, args, operation, root, runId, capture, configuration, probe, supervise);
   if (hosted) { return hosted; }
   capture.setTerminalHost?.('pipe', null);
-  const child = spawn(cli.command, args, { cwd: root, env: { ...configuration.forwardedEnvironment, PARALLIX_OPERATION_CAPTURE: runId }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.on('data', chunk => capture.write('stdout', chunk));
+  const child = spawnWorkflowCoordinator(cli.command, args, { cwd: root, detached: true,
+    env: { ...configuration.forwardedEnvironment, PARALLIX_OPERATION_CAPTURE: runId },
+  }, 'pipe', configuration);
+  child.stdout?.on('data', chunk => capture.write('stdout', chunk));
   // One coordinator transcript preserves the observed order of both pipes.
-  child.stderr.on('data', chunk => capture.write('stdout', chunk));
+  child.stderr?.on('data', chunk => capture.write('stdout', chunk));
   return new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (exitCode, signal) => resolve({ exitCode, signal })); });
 }
 
@@ -264,6 +273,7 @@ async function hostWorkflowTerminal(cli: CliInvocation, args: readonly string[],
   const policy = terminalHostConfig(loadAdapterConfig(root));
   const exit = await runHostedOperation({
     config: policy, configuration, runId, cwd: root, command: cli.command, args, ...(supervise ? { supervise } : {}),
+    readDeepInfraKey: configuration.agents.readDeepInfraKey,
     identity: { repositoryKey: missionRepositoryKey(root), missionId: operation.missionId, role: operation.command.split(':')[0] },
     select: () => {
       // The executor is hosted for the retained mission console whether or not a caller TTY exists; attaching stays the operator's TTY-conditional choice.

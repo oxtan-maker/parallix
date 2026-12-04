@@ -22,6 +22,7 @@ import { setBubblewrapProbeForTest, BUBBLEWRAP_COMMAND, BubblewrapGuardError, bu
 import { __setSpawnAndTeeForTest } from '../../../../src/adapters/agents/qwen.js';
 import { mkdtemp as registeredMkdtemp, mkdtempAt } from '../../../helpers/temp-dir.js';
 import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { childProcessDouble, type ChildProcessDouble } from '../../../fixtures/child-process-double.js';
 import { Writable } from 'node:stream';
 import { setImmediate } from 'node:timers';
@@ -663,6 +664,48 @@ describe("Bubblewrap guard", () => {
       assert.equal(result.signal, null);
       assert.equal(result.stdout, 'hello');
     } finally { mocked.mock.restore(); fs.rmSync(worktree, { recursive: true, force: true }); }
+  });
+
+  test('confinement carries the selected key through only the direct spawn or private host input (px-0097.09)', async t => {
+    setBubblewrapProbeForTest(() => true);
+    const worktree = makeWorktree();
+    const supplied = randomUUID();
+    const selected = randomUUID();
+    let runs = 0;
+    t.mock.method(childProcess, 'spawn', (command: string, args: string[], options: { env: NodeJS.ProcessEnv; stdio: unknown[] }) => {
+      runs += 1;
+      assert.equal(command, runs < 3 ? BUBBLEWRAP_COMMAND : 'fixture-host');
+      assert.ok([supplied, selected].every(key => !JSON.stringify(args).includes(key)));
+      assert.ok(options.env.DEEPINFRA_API_KEY === (runs === 2 ? selected : undefined));
+      const child = fakeChild() as ChildProcessDouble & { stdin?: Writable };
+      if (runs === 3) {
+        assert.equal(options.stdio[0], 'pipe');
+        child.stdin = new Writable({ write(bytes, _encoding, done) {
+          assert.ok(bytes.equals(Buffer.from(selected)));
+          done();
+        } });
+      }
+      return child;
+    });
+    const profile = resolveSandboxProfile('active', worktree, undefined, undefined, resolveConfiguration(environment));
+    const options = { cwd: worktree, env: { DEEPINFRA_API_KEY: supplied }, stdoutSink: nullSink(), stderrSink: nullSink() };
+    try {
+      assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], options))).status, 0);
+      assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], { ...options, deepInfraKey: selected }))).status, 0);
+      const terminalHost = { host(launch: { command: string; input?: Buffer }, context: { env: NodeJS.ProcessEnv; credentialInput?: 'provider' }) {
+        assert.equal(launch.command, BUBBLEWRAP_COMMAND);
+        assert.equal(launch.input?.toString(), 'fixture prompt');
+        assert.ok(context.env.DEEPINFRA_API_KEY === undefined);
+        assert.equal(context.credentialInput, 'provider');
+        return { command: 'fixture-host', args: [], cleanup() {} };
+      } };
+      assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], {
+        ...options, terminalHost, input: 'fixture prompt', deepInfraKey: selected,
+      }))).status, 0);
+      assert.equal(runs, 3);
+    } finally {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
   });
 
   test('a stdin prompt crosses bwrap through the piped stdin, never the confined argv (TASK-2760)', async () => {

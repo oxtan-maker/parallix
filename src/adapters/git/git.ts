@@ -9,6 +9,7 @@ import * as osMod from 'node:os';
 import { withAsyncCommandProgress, withCommandProgress } from './command-progress.js';
 import { commandProgressLabel } from './command-identity.js';
 import { parseUnmergedFiles } from './unmerged-paths.js';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 export interface GitOptions {
   /** Explicit wall bound for admission; default waits until release/cancellation. */
@@ -90,7 +91,7 @@ export function git(args: string[], options: GitOptions = {}): GitResult {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'] as const,
     ...processOptions,
-    env: { ...process.env, ...processOptions.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: withoutDeepInfraCredential({ ...process.env, ...processOptions.env, GIT_OPTIONAL_LOCKS: '0' }),
   };
   // Never include remote URLs/arguments: authenticated Git URLs contain tokens.
   const operation = args.find(value => ['push', 'fetch', 'rebase', 'commit', 'merge'].includes(value));
@@ -111,10 +112,11 @@ export function git(args: string[], options: GitOptions = {}): GitResult {
 function gitFailureIdentity(result: Pick<ReturnType<typeof spawnSync>, 'status' | 'signal'>, args: string[], options: GitOptions, operation: string | undefined) {
   let reason = result.status === 0 && !result.signal ? undefined : failureReason('git-failed', 'git', { operation: subcommandLabel('git', args), exitCode: result.status });
   if (result.status !== 0 && (operation === 'rebase' || operation === 'merge')) {
-    const state = spawnSync('git', [...(options.cwd ? [] : args.slice(0, args.indexOf(operation))), 'ls-files', '-u'], { encoding: 'utf8', cwd: options.cwd });
+    const probeOptions = { encoding: 'utf8', cwd: options.cwd } as const;
+    const state = spawnSync('git', [...(options.cwd ? [] : args.slice(0, args.indexOf(operation))), 'ls-files', '-u'], probeOptions);
     if (state.status === 0 && String(state.stdout ?? '').trim()) { reason = failureReason('git-conflict', 'git', { operation }); }
     else if (operation === 'merge' && args.includes('--abort')) {
-      const head = spawnSync('git', [...(options.cwd ? [] : args.slice(0, args.indexOf(operation))), 'rev-parse', '-q', '--verify', 'MERGE_HEAD'], { encoding: 'utf8', cwd: options.cwd });
+      const head = spawnSync('git', [...(options.cwd ? [] : args.slice(0, args.indexOf(operation))), 'rev-parse', '-q', '--verify', 'MERGE_HEAD'], probeOptions);
       if (head.status === 1) { reason = failureReason('git-no-merge', 'git'); }
     }
   }
@@ -127,7 +129,7 @@ export function run(command: string, args: string[], options: GitOptions = {}): 
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'] as const,
     ...processOptions,
-    env: { ...process.env, ...processOptions.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: withoutDeepInfraCredential({ ...process.env, ...processOptions.env, GIT_OPTIONAL_LOCKS: '0' }),
   };
   // codeql[js/shell-command-injection-from-environment] -- `command` is the git executable and `args` are internal filesystem paths
   // (repo root, config dirs) resolved from trusted sources, never user input;
@@ -184,7 +186,7 @@ export async function runToExit(command: string, args: string[], options: GitOpt
       let escalation: NodeJS.Timeout | undefined;
       let settled = false;
       // codeql[js/shell-command-injection-from-environment] -- same trusted command surface as run().
-      const child = spawn(command, args, { ...(spawnOptions as SpawnOptions), env: { ...process.env, ...spawnOptions.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', fds[0], fds[1]] });
+      const child = spawn(command, args, { ...(spawnOptions as SpawnOptions), env: withoutDeepInfraCredential({ ...process.env, ...spawnOptions.env, GIT_OPTIONAL_LOCKS: '0' }), stdio: ['ignore', fds[0], fds[1]] });
       const exceeded = () => fds.some(fd => fsMod.fstatSync(fd).size > maxBuffer);
       const overflowError = () => new CommandOutputLimitError(subcommandLabel(command, args), 'ENOBUFS', maxBuffer, NARROW_RECOVERY);
       const poll = setInterval(() => {

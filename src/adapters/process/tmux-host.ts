@@ -10,7 +10,8 @@ import { agentRunId } from '../../domain/agent-run.js';
 import { missionTerminalIdentity } from './mission-terminal-identity.js';
 import { ensurePrivateDir, terminalSocketFallbackRoot, terminalStateRoot } from './terminal-state-root.js';
 import { prepareMissionTranscript, type MissionTranscript } from './terminal-transcript.js';
-import { commandScript, paneScript, shellQuote } from './tmux-launch-scripts.js';
+import { commandScript, paneScript, shellQuote, type TmuxCredentialInput } from './tmux-launch-scripts.js';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 export { shellQuote } from './tmux-launch-scripts.js';
 
@@ -26,8 +27,11 @@ export type SpawnSyncFn = (command: string, args: string[], options: childProces
   status: number | null; stdout?: string | Buffer | null; stderr?: string | Buffer | null; error?: NodeJS.ErrnoException;
 };
 
+export const spawnTmuxCommand = (command: string, args: string[], options: childProcess.SpawnSyncOptions) =>
+  childProcess.spawnSync(command, args, { ...options, env: withoutDeepInfraCredential(options.env ?? { ...process.env }) });
+
 /** Probe whether tmux can host a launch on this platform. */
-export function probeTmux(spawnSyncFn: SpawnSyncFn = childProcess.spawnSync, platform: NodeJS.Platform = process.platform): TmuxProbe {
+export function probeTmux(spawnSyncFn: SpawnSyncFn = spawnTmuxCommand, platform: NodeJS.Platform = process.platform): TmuxProbe {
   if (platform === 'win32') {
     return { available: false, version: null, reason: 'tmux terminal hosting is supported on Linux and macOS only' };
   }
@@ -80,6 +84,8 @@ export type TmuxLaunchInput = {
   readonly presenter?: { readonly command: string; readonly args: readonly string[] };
   /** Bytes the command reads from stdin, followed by EOF, instead of the pane terminal. */
   readonly input?: Buffer;
+  /** The supervisor supplies credential bytes over its private stdin pipe. */
+  readonly credentialInput?: TmuxCredentialInput;
 } & ({ readonly identity: NativeMissionTerminalIdentity; readonly runId: string }
   | { readonly identity: NativeTerminalRun; readonly runId?: undefined });
 
@@ -123,14 +129,29 @@ function consolePxScript(command: string | undefined, mission: string): string {
     `PARALLIX_CONSOLE_PX=1 exec /bin/bash -ic 'unset PARALLIX_CONSOLE_PX; exec "$@"' bash ${quoted} "$@"`, ''].join('\n');
 }
 
-function hostScript(socketPath: string, sessionName: string, windowName: string, scratch: string, cwd: string, supervisorPid: number, consoleBin: string, transcript: MissionTranscript, terminalStateDir: string, configuration: ParallixConfiguration, presented: boolean, runId: string): string {
+function hostCredentialTransport(scratch: string, credentialInput?: TmuxCredentialInput) {
+  if (!credentialInput) { return { create: [], start: [], cleanup: [], finish: [] }; }
+  const credential = shellQuote(path.join(scratch, 'credential'));
+  // The pane unlinks the FIFO on open. Before that, the writer can block on redirection.
+  const stop = `[ ! -p ${credential} ] || [ -z "$credential_writer" ] || kill "$credential_writer" 2>/dev/null`;
+  return {
+    create: [`mkfifo -m 600 ${credential} || exit 70`],
+    // POSIX shells redirect background stdin to /dev/null unless explicitly preserved.
+    start: ['exec 4<&0', `cat <&4 4<&- > ${credential} &`, 'credential_writer=$!', 'exec 4<&-'],
+    cleanup: [`  ${stop}`],
+    finish: [stop, 'wait "$credential_writer" 2>/dev/null'],
+  };
+}
+
+function hostScript(socketPath: string, sessionName: string, windowName: string, scratch: string, cwd: string, supervisorPid: number, consoleBin: string, transcript: MissionTranscript, terminalStateDir: string, configuration: ParallixConfiguration, presented: boolean, runId: string, credentialInput?: TmuxCredentialInput): string {
   // The tmux server, and every window it later launches, must not inherit operation credentials.
   // The retained console is the operator's own interactive shell and reads their rc files like any terminal.
-  const cleanEnv = Object.entries(configuration.terminal.hostEnvironment).filter(([, value]) => value !== undefined && value !== '')
+  const cleanEnv = Object.entries(withoutDeepInfraCredential(configuration.terminal.hostEnvironment)).filter(([, value]) => value !== undefined && value !== '')
     .map(([key, value]) => `${key}=${shellQuote(value!)}`).join(' ');
   const stateRoot = path.dirname(path.dirname(socketPath));
   const t = `env -i ${cleanEnv} PARALLIX_TERMINAL_STATE_DIR=${shellQuote(stateRoot)} tmux -S ${shellQuote(socketPath)}`;
   const fifo = shellQuote(path.join(scratch, 'out'));
+  const credential = hostCredentialTransport(scratch, credentialInput);
   const raw = shellQuote(path.join(scratch, 'raw'));
   const status = shellQuote(path.join(scratch, 'status'));
   const paneExit = shellQuote(path.join(scratch, 'pane-exit'));
@@ -164,6 +185,7 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
     '  [ -z "$relay" ] || kill "$relay" 2>/dev/null',
     '  [ -z "$rawrelay" ] || kill "$rawrelay" 2>/dev/null',
     '  [ -z "$writer" ] || kill "$writer" 2>/dev/null',
+    ...credential.cleanup,
     '}',
 
     'terminate() {',
@@ -182,6 +204,7 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
     "trap ':' PIPE",
     `rm -f ${fifo} ${transcriptFifo} ${status} ${paneExit}`,
     `mkfifo ${fifo} || exit 70`,
+    ...credential.create,
     ...(presented ? [] : [`mkfifo ${transcriptFifo} || exit 70`]),
     // Presented launches relay the raw stream to the supervisor separately from the pane's readable view.
     ...(presented ? [`mkfifo ${raw} || exit 70`, `cat ${raw} &`, 'rawrelay=$!'] : []),
@@ -199,10 +222,12 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
       : [`${writer(shellQuote(windowName))} < ${transcriptFifo} &`, 'writer=$!', `cat ${fifo} | tee ${transcriptFifo} &`]),
     'relay=$!',
     `${t} select-window -t ${target}`,
+    ...credential.start,
     `${t} wait-for -S ${shellQuote(`${windowName}-go`)}`,
     ...completionWait.map(line => `${line} &`),
     'completion=$!',
     'wait "$completion"',
+    ...credential.finish,
     ...(presented ? [`${t} pipe-pane -t ${target}`] : [`${t} kill-window -t ${target} 2>/dev/null`]),
     'wait "$relay"',
     '[ -z "$writer" ] || wait "$writer"',
@@ -254,12 +279,12 @@ export function prepareTmuxLaunch(input: TmuxLaunchInput, options: { configurati
     try { return fs.statSync(candidate).isFile(); } catch { return false; }
   });
   fs.writeFileSync(path.join(consoleBin, 'px'), consolePxScript(commandPath, input.identity.missionId), { mode: 0o700 });
-  writeEnvFile(path.join(scratch, 'pane.env'), { ...input.env, PWD: input.cwd, PARALLIX_MISSION_TERMINAL: input.identity.missionId, PARALLIX_MISSION_SOCKET: socketPath });
+  writeEnvFile(path.join(scratch, 'pane.env'), { ...withoutDeepInfraCredential(input.env), PWD: input.cwd, PARALLIX_MISSION_TERMINAL: input.identity.missionId, PARALLIX_MISSION_SOCKET: socketPath });
   if (input.input) { fs.writeFileSync(path.join(scratch, 'stdin'), input.input, { mode: 0o600 }); }
-  fs.writeFileSync(path.join(scratch, 'command.sh'), commandScript(socketPath, scratch, input.command, input.args, Boolean(input.input)), { mode: 0o700 });
+  fs.writeFileSync(path.join(scratch, 'command.sh'), commandScript(socketPath, scratch, input.command, input.args, Boolean(input.input), input.credentialInput), { mode: 0o700 });
   fs.writeFileSync(path.join(scratch, 'pane.sh'), paneScript(socketPath, windowName, scratch, input.presenter), { mode: 0o700 });
-  fs.writeFileSync(path.join(scratch, 'host.sh'), hostScript(socketPath, sessionName, windowName, scratch, input.cwd, input.supervisorPid ?? process.pid, consoleBin, transcript, terminalStateRoot(configuration), configuration, Boolean(input.presenter), runId), { mode: 0o700 });
-  const spawnSyncFn = options.spawnSyncFn ?? childProcess.spawnSync;
+  fs.writeFileSync(path.join(scratch, 'host.sh'), hostScript(socketPath, sessionName, windowName, scratch, input.cwd, input.supervisorPid ?? process.pid, consoleBin, transcript, terminalStateRoot(configuration), configuration, Boolean(input.presenter), runId, input.credentialInput), { mode: 0o700 });
+  const spawnSyncFn = options.spawnSyncFn ?? spawnTmuxCommand;
   let started = false;
   return {
     command: 'sh',
@@ -294,7 +319,7 @@ function positivePid(value: string | undefined): number | null {
 }
 
 /** List the sessions on one Mission socket; empty when no server answers. */
-export function listTmuxSessions(socketPath: string, spawnSyncFn: SpawnSyncFn = childProcess.spawnSync): TmuxSessionEntry[] {
+export function listTmuxSessions(socketPath: string, spawnSyncFn: SpawnSyncFn = spawnTmuxCommand): TmuxSessionEntry[] {
   if (!fs.existsSync(socketPath)) { return []; }
   const listed = spawnSyncFn('tmux', ['-S', socketPath, 'list-sessions', '-F', '#{session_name}\t#{@px_host_pid}\t#{@px_supervisor_pid}\t#{session_attached}'], { encoding: 'utf8', timeout: 5000 });
   if (listed.status !== 0) { return []; }
@@ -305,7 +330,7 @@ export function listTmuxSessions(socketPath: string, spawnSyncFn: SpawnSyncFn = 
 }
 
 /** Stop the Mission's server and drop its socket once no session remains. */
-export function stopEmptyServer(socketPath: string, spawnSyncFn: SpawnSyncFn = childProcess.spawnSync): void {
+export function stopEmptyServer(socketPath: string, spawnSyncFn: SpawnSyncFn = spawnTmuxCommand): void {
   if (listTmuxSessions(socketPath, spawnSyncFn).length > 0) { return; }
   spawnSyncFn('tmux', ['-S', socketPath, 'kill-server'], { stdio: 'ignore', timeout: 5000 });
   fs.rmSync(socketPath, { force: true });
@@ -326,7 +351,7 @@ export function reconcileOrphanSessions(
 ): string[] {
   const socketPath = missionSocketPath(identity, options.configuration ?? DEFAULT_CONFIGURATION);
   const session = tmuxSessionName(identity);
-  const spawnSyncFn = options.spawnSyncFn ?? childProcess.spawnSync;
+  const spawnSyncFn = options.spawnSyncFn ?? spawnTmuxCommand;
   const isAlive = options.isAlive ?? pidAlive;
   if (!fs.existsSync(socketPath)) { return []; }
   const listed = spawnSyncFn('tmux', ['-S', socketPath, 'list-windows', '-t', `=${session}`, '-F', '#{window_name}\t#{@px_host_pid}\t#{@px_supervisor_pid}\t#{@px_command_pid}'], { encoding: 'utf8', timeout: 5000 });
@@ -358,10 +383,15 @@ export function tmuxAttachArgs(socketPath: string, sessionName: string, readOnly
  * `onOutput` receives every byte the operation pane relays (stderr merged by
  * the terminal), whether or not an operator is attached (TASK-2749).
  */
-export function superviseTmuxLaunch(launch: TmuxLaunch, options: { onOutput?: (_stream: 'stdout' | 'stderr', _chunk: Buffer) => void } = {}): Promise<TmuxLaunchExit> {
+export function superviseTmuxLaunch(launch: TmuxLaunch, options: { onOutput?: (_stream: 'stdout' | 'stderr', _chunk: Buffer) => void; deepInfraKey?: string } = {}): Promise<TmuxLaunchExit> {
   return new Promise((resolve, reject) => {
     const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    const child = childProcess.spawn(launch.command, launch.args, { stdio: ['inherit', 'pipe', 'pipe'], detached: true });
+    const env = withoutDeepInfraCredential({ ...process.env });
+    const child = childProcess.spawn(launch.command, launch.args, { stdio: [options.deepInfraKey ? 'pipe' : 'inherit', 'pipe', 'pipe'], env, detached: true });
+    if (options.deepInfraKey) {
+      child.stdin?.on('error', () => { /* The host exit reports early failure. */ });
+      child.stdin?.end(options.deepInfraKey);
+    }
     let client: childProcess.ChildProcess | null = null;
     let finished = false;
     let commandClosed = false;
@@ -380,11 +410,11 @@ export function superviseTmuxLaunch(launch: TmuxLaunch, options: { onOutput?: (_
       if (finished) { return; }
       readiness = childProcess.execFile('tmux', commandClosed
         ? ['-S', launch.socketPath, 'has-session', '-t', `=${launch.sessionName}`]
-        : ['-S', launch.socketPath, 'display-message', '-p', '-t', `=${launch.sessionName}:${launch.windowName}`, '#{pane_id}'], { timeout: 500 }, error => {
+        : ['-S', launch.socketPath, 'display-message', '-p', '-t', `=${launch.sessionName}:${launch.windowName}`, '#{pane_id}'], { timeout: 500, env }, error => {
         readiness = null;
         if (finished) { return; }
         if (error) { if (commandClosed) { settle(commandExit); } else { scheduleAttach(); } return; }
-        client = childProcess.spawn('tmux', ['-S', launch.socketPath, 'attach-session', '-t', `=${launch.sessionName}`], { stdio: 'inherit' });
+        client = childProcess.spawn('tmux', ['-S', launch.socketPath, 'attach-session', '-t', `=${launch.sessionName}`], { stdio: 'inherit', env });
         attachedOnce = true;
         const attached = client;
         attached.once('error', () => {
@@ -434,7 +464,7 @@ export function superviseTmuxLaunch(launch: TmuxLaunch, options: { onOutput?: (_
 }
 
 /** Explicit idle-terminal cleanup; never cancel an operation as a side effect. */
-export function closeMissionTerminal(socketPath: string, sessionName: string, spawnSyncFn: SpawnSyncFn = childProcess.spawnSync): void {
+export function closeMissionTerminal(socketPath: string, sessionName: string, spawnSyncFn: SpawnSyncFn = spawnTmuxCommand): void {
   const windows = spawnSyncFn('tmux', ['-S', socketPath, 'list-windows', '-t', `=${sessionName}`, '-F', '#{@px_host_pid}'], { encoding: 'utf8', timeout: 5000 });
   if (windows.status !== 0) { throw new Error('Cannot inspect mission terminal before closing it.'); }
   if (String(windows.stdout).split('\n').some(pid => positivePid(pid) !== null)) {
@@ -446,7 +476,7 @@ export function closeMissionTerminal(socketPath: string, sessionName: string, sp
 }
 
 /** Worktree cleanup retires idle consoles now, or after active operations drain. */
-export function retireMissionTerminal(socketPath: string, sessionName: string, spawnSyncFn: SpawnSyncFn = childProcess.spawnSync): void {
+export function retireMissionTerminal(socketPath: string, sessionName: string, spawnSyncFn: SpawnSyncFn = spawnTmuxCommand): void {
   if (!fs.existsSync(socketPath)) { return; }
   if (listTmuxSessions(socketPath, spawnSyncFn).length === 0) { stopEmptyServer(socketPath, spawnSyncFn); return; }
   const retired = spawnSyncFn('tmux', ['-S', socketPath, 'set-option', '-t', sessionName, '@px_retired', '1'], { stdio: 'ignore', timeout: 5000 });

@@ -2,6 +2,7 @@ import { reportAuthorizedActivity, authorizedOperationGeneration, authorizedOper
 import { git } from '../git/git.js';
 import * as fmt from "../../application/presentation/cli-format.js";
 import { resolveReviewArtifactDir } from "../config/product-config.js";
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 import { RESUME_CAPABLE, resolveNoOutputWatchdogConfig, resolveConfiguredAgentRoute } from "./launcher-selection.js";
 import { filterBlockedFallback } from "./agent-block-selection.js";
 import { resolveSandboxProfile } from "../process/bubblewrap.js";
@@ -9,6 +10,7 @@ import { selectConfinement, supportsNativeSandbox, ConfinementBlockedError, isBu
 import { tryAcquireCustomCapacity, waitForCustomCapacity, type CustomCapacityReservation } from "./custom-capacity.js";
 import { FRESH_SESSION_MARKER_PORT } from "../../application/fresh-session-marker-port.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
+import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { SessionRole, SessionRouteKey } from "../../domain/session.js";
 import type { StartAgentLoopState, StartAgentLoopDeps, PreparedLaunch } from './agent-launch-context.js';
 import { isAgentPoolExhaustionError, agentPoolExhaustedError } from './agent-launch-outcome.js';
@@ -260,6 +262,7 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
     blockRoute,
     sessionRouteKey: chosen === 'custom' || model !== null ? fingerprintSessionRoute(runner, model, provider) : undefined,
   };
+  const readDeepInfraKey = deepInfraReader(configuration, launch.runner, blockRoute?.provider);
   let admitted: CustomCapacityReservation | null = null;
   if (chosen === 'custom') {
     const admission = await admitCustomCapacity(state, deps);
@@ -269,15 +272,19 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
   state.tried.add(chosen);
   state.launched.add(chosen);
   try {
-    return await assembleLaunch(state, deps, chosen, admitted, launch);
+    return await assembleLaunch(state, deps, chosen, admitted, { ...launch, readDeepInfraKey });
   } catch (err) {
     admitted?.release();
     throw err;
   }
 }
 
+function deepInfraReader(configuration: ParallixConfiguration, runner: PreparedLaunch['runner'], provider: string | undefined) {
+  return runner === 'opencode' && provider === 'deepinfra' ? configuration.agents.readDeepInfraKey : undefined;
+}
+
 async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null,
-  launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'configuredProvider' | 'blockRoute' | 'sessionRouteKey'>): Promise<PreparedLaunch> {
+  launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'configuredProvider' | 'blockRoute' | 'sessionRouteKey' | 'readDeepInfraKey'>): Promise<PreparedLaunch> {
   const { step, log, opts, worktree } = deps;
   const { runner, model } = launch;
   const customRunner = chosen === 'custom' ? runner ?? undefined : undefined;
@@ -289,7 +296,7 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
   // the runner's read-only coverage directory and corrupt the merged report.
   // FORGEJO_USER is set last so the harness-selected identity always wins;
   // a caller-supplied env.FORGEJO_USER cannot override it.
-  const agentEnv: NodeJS.ProcessEnv = { ...deps.env, NODE_V8_COVERAGE: undefined, FORGEJO_USER: chosen };
+  const agentEnv: NodeJS.ProcessEnv = { ...withoutDeepInfraCredential(deps.env), NODE_V8_COVERAGE: undefined, FORGEJO_USER: chosen };
 
   // Resolve the prompt string. If a function was provided, call it with the
   // currently chosen agent name (architecture migration). This ensures that if startAgent

@@ -97,6 +97,19 @@ switch accounts. This capability introduces no automatic workflow decisions.
 The boundary and rationale are recorded in
 [ADR 0065](adr/0065-generic-decision-capability-and-operator-provider-discovery.md).
 
+## DeepInfra credentials for OpenCode
+
+Parallix supplies `DEEPINFRA_API_KEY` to an OpenCode run when the selected
+configured model is a qualified `deepinfra/…` route and the operator has set
+`PARALLIX_ENABLE_DEEPINFRA=1` in the environment that starts Parallix. Export
+the key in that same environment. If the enabled route has no key, the launch
+reports `DEEPINFRA_API_KEY` as missing.
+
+Parallix takes the key out of its inherited environment at startup. Pre-draft
+hooks, verification, launcher probes, session exports and other providers do
+not receive it. A tmux-hosted launch uses a private pipe for the key so the
+saved pane environment and command contain no credential.
+
 ## Web board
 
 The local web board shows open missions and, by default, closed DONE missions

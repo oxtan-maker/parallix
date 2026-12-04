@@ -212,7 +212,7 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
     } });
     if (operation.invocation) {
       const { run } = await import('./create-cli.js');
-      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, environment: configuration.forwardedEnvironment, operatorInvocation: request.actor === 'operator' });
+      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, configuration, operatorInvocation: request.actor === 'operator' });
       return status === 0 ? completed({ operationId: id }) : failure('execution', `Workflow exited with status ${status}`, [],
         failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: status }));
     }

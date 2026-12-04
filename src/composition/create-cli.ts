@@ -63,6 +63,7 @@ interface RunOptions {
   baseCwd?: string;
   /** Host environment to resolve configuration from; defaults to the process environment. */
   environment?: NodeJS.ProcessEnv;
+  configuration?: ParallixConfiguration;
 }
 
 async function runtimeOptions(rootDir: string, configuration: ParallixConfiguration, operatorInvocation = false, command = ''): Promise<Pick<MainOptions, 'commandFns' | 'ensureStandaloneGitRepoFn' | 'loadAliasesFn' | 'product' | 'runtime'>> {
@@ -312,7 +313,7 @@ export function run(argv = process.argv.slice(2), options: RunOptions = {}): Pro
 }
 
 async function runInvocation(argv: string[], options: RunOptions): Promise<number> {
-  const configuration = options.environment ? resolveConfiguration(options.environment) : resolveProcessConfiguration();
+  const configuration = options.configuration ?? (options.environment ? resolveConfiguration(options.environment) : resolveProcessConfiguration());
   const log = options.log || fmt.log.plain;
   const error = options.error || fmt.log.plainError;
   const baseCwd = options.baseCwd || process.cwd();

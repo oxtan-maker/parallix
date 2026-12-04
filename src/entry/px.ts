@@ -44,7 +44,7 @@ if (process.argv[2] === '--terminal-transcript-writer') {
   runPiWorker();
 } else if (process.argv[2] === '--claude-stream-presenter') {
   const { runClaudeStreamPresenter } = await import('../composition/claude-presenter.js');
-  runClaudeStreamPresenter();
+  runClaudeStreamPresenter(configuration);
 } else {
   const { run } = await import('../composition/create-cli.js');
   const childEnvironment = { ...configuration.forwardedEnvironment };
@@ -68,7 +68,7 @@ if (process.argv[2] === '--terminal-transcript-writer') {
     for (const stream of pending) { stream.write('', flushed); }
   };
 
-  run(process.argv.slice(2), { environment: childEnvironment, cliInvocation: cliInvocation(process.argv[1]) }).then(code => {
+  run(process.argv.slice(2), { configuration, cliInvocation: cliInvocation(process.argv[1]) }).then(code => {
     // The command has already closed its owned services by the time `run()`
     // resolves or rejects, but a completed operation can still leave loop anchors
     // behind (a kept-alive Forgejo socket, an agent SDK handle, a borrowed graph

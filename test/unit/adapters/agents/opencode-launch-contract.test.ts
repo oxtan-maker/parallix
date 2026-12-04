@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { childProcessDouble } from '../../../fixtures/child-process-double.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
@@ -32,6 +34,60 @@ describe("OpenCode launcher ,", () => {
   test.afterEach(() => mock.restoreAll());
 
   const opencode = opencodeModule;
+
+  test('only admitted OpenCode runs receive the launch-time key, including retries (px-0097.09)', async t => {
+    const source = { DEEPINFRA_API_KEY: randomUUID(), PARALLIX_ENABLE_DEEPINFRA: '1' };
+    const configuration = resolveConfiguration(source);
+    const callerEnv = { DEEPINFRA_API_KEY: randomUUID(), OTHER: 'preserved' };
+    t.mock.method(childProcess, 'spawnSync', (_command: string, args: string[], opts: childProcess.SpawnSyncOptions) => {
+      assert.deepEqual(args, ['--format', 'json', '--help']);
+      assert.ok(opts.env);
+      assert.ok(opts.env.DEEPINFRA_API_KEY === undefined);
+      return { status: 0 };
+    });
+    opencode.__setJsonFormatSupportForTest(null);
+    let runs = 0;
+    opencode.__setSpawnAndTeeForTest(async (_command, args, options) => {
+      assert.ok(options);
+      assert.ok(options.env?.DEEPINFRA_API_KEY === undefined);
+      assert.equal(options.env?.OTHER, 'preserved');
+      assert.ok(!JSON.stringify([args, options.input]).includes(source.DEEPINFRA_API_KEY));
+      runs += 1;
+      if (runs === 1) {
+        assert.ok(options.deepInfraKey === undefined);
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      assert.ok(options.deepInfraKey === source.DEEPINFRA_API_KEY);
+      if (runs === 2) {
+        source.DEEPINFRA_API_KEY = randomUUID();
+        return { status: 1, stdout: '', stderr: '', failureReason: { version: 1, code: 'provider-unavailable' } };
+      }
+      return { status: 0, stdout: '{"sessionID":"ses_scoped"}', stderr: '' };
+    });
+    let exports = 0;
+    opencode.__setExportCaptureForTest((session, opts) => opencodeExportModule.captureOpencodeExport(session, {
+      ...opts,
+      spawn: (_command, args, options) => {
+        exports += 1;
+        assert.deepEqual(args, ['export', 'ses_scoped']);
+        assert.ok(options.env?.DEEPINFRA_API_KEY === undefined);
+        assert.equal(options.env?.OTHER, 'preserved');
+        const child = childProcessDouble();
+        queueMicrotask(() => child.emit('close', 0));
+        return child;
+      },
+    }));
+    const input = { configuration, prompt: 'fixture prompt', worktree: '/tmp', env: callerEnv, teeOptions: { env: callerEnv } };
+    await opencode.startOpencodeAgent({ ...input, model: 'ordinary/model' }).resultPromise;
+    const scoped = { ...input, model: 'deepinfra/vendor/model', readDeepInfraKey: configuration.agents.readDeepInfraKey };
+    const selected = opencode.startOpencodeAgent(scoped);
+    assert.ok(!JSON.stringify(selected.invocation).includes(source.DEEPINFRA_API_KEY));
+    assert.equal((await selected.resultPromise).status, 0);
+    await assert.rejects(opencode.startOpencodeAgent({ ...scoped, readDeepInfraKey: () => undefined }).resultPromise,
+      { message: 'Missing DEEPINFRA_API_KEY' });
+    assert.equal(runs, 3);
+    assert.equal(exports, 1);
+  });
 
   // Reset the feature-detect cache after each test so subsequent tests don't
   // inherit stale results from a real opencode binary on the host.

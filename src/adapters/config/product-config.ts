@@ -918,7 +918,9 @@ export function resolveMaxConcurrentCustom(rootDir: string = process.cwd()): num
 
 /** The first worktree is Git's canonical checkout; mission worktrees are not policy authorities. */
 export function resolveCanonicalRepositoryRoot(rootDir: string = process.cwd()): string {
-  const result = spawnSync('git', ['-C', rootDir, 'worktree', 'list', '--porcelain'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8' });
+  const result = spawnSync('git', ['-C', rootDir, 'worktree', 'list', '--porcelain'], {
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8',
+  });
   const first = result.status === 0 ? result.stdout.match(/^worktree (.+)$/m)?.[1] : null;
   return first ? path.resolve(first) : path.resolve(rootDir);
 }

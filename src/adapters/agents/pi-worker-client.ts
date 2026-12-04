@@ -11,6 +11,7 @@ import type { RenderSink } from './agent-stream-view.js';
 import type { PiWorkerMessage, PiWorkerObservation, PiWorkerResult as Result } from './pi-worker-protocol.js';
 import { PI_WORKER_ISOLATED_GROUP } from './pi-worker-protocol.js';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 import type { AgentProcessResult } from './agent-process-types.js';
 
 /**
@@ -114,11 +115,11 @@ function reportWorkerTreeCpu(measured: ReturnType<typeof processTreeMeasurement>
 function workerEnvironment(request: PiWorkerRequest, inherited: NodeJS.ProcessEnv, detached: boolean,
   measured: ReturnType<typeof processTreeMeasurement>): NodeJS.ProcessEnv {
   const boundary = measured ? request.teeOptions?.resourceBoundary : undefined;
-  const environment: NodeJS.ProcessEnv = {
+  const environment = withoutDeepInfraCredential({
     ...inherited,
     [PI_WORKER_ISOLATED_GROUP]: detached ? '1' : undefined,
     ...(boundary ? { PARALLIX_RESOURCE_BOUNDARY: boundary.boundary } : {}),
-  };
+  });
   for (const key of DECISION_CREDENTIAL_ENV) { delete environment[key]; }
   return environment;
 }

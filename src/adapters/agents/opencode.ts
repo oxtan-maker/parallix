@@ -6,12 +6,13 @@ import type { AgentProcessResult, AgentProcessSpawn } from './agent-process-type
 import { spawnAndTee, type SpawnTeeOptions } from '../process/spawn-tee.js';
 import { extractOpencodeTelemetryFromExport } from './opencode-telemetry.js';
 import { captureOpencodeExport } from './opencode-export.js';
-import { spawnSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { resolveOpencodeCommand } from './opencode-command.js';
 import type { SessionMarkerPort } from '../../application/domain-ports.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { SessionRole } from '../../domain/session.js';
 import { buildSubagentLimitPrefix } from './subagent-limit.js';
+import { DEEPINFRA_API_KEY, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 interface BuildOpencodeInvocationOptions {
   configuration?: ParallixConfiguration;
@@ -25,6 +26,7 @@ interface BuildOpencodeInvocationOptions {
 }
 
 interface StartOpencodeAgentOptions {
+  readDeepInfraKey?: () => string | undefined;
   configuration?: ParallixConfiguration;
   prompt: string;
   worktree: string;
@@ -112,7 +114,8 @@ function checkJsonFormatSupport(configuration: ParallixConfiguration) {
     return _jsonFormatSupported;
   }
   try {
-    const result = spawnSync(resolveOpencodeCommand(configuration), ['--format', 'json', '--help'], {
+    const result = childProcess.spawnSync(resolveOpencodeCommand(configuration), ['--format', 'json', '--help'], {
+      env: withoutDeepInfraCredential({ ...process.env, ...configuration.forwardedEnvironment }),
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -155,7 +158,7 @@ function buildOpencodeInvocation({ configuration = DEFAULT_CONFIGURATION, prompt
       input: prompt,
       stdio: 'inherit',
       cwd: worktree,
-      env: { ...configuration.forwardedEnvironment, ...env }
+      env: withoutDeepInfraCredential({ ...configuration.forwardedEnvironment, ...env })
     }
   };
 }
@@ -204,6 +207,7 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   prompt,
   worktree,
   env,
+  readDeepInfraKey,
   resume = false,
   sessionId = null,
   model = null,
@@ -225,7 +229,10 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   }
 
   function runInvocation(invocation: ReturnType<typeof buildOpencodeInvocation>) {
-    const spawnOptions = { ...invocation.options, ...teeOptions, configuration };
+    const deepInfraKey = readDeepInfraKey?.();
+    if (readDeepInfraKey && !deepInfraKey?.trim()) { throw new Error(`Missing ${DEEPINFRA_API_KEY}`); }
+    const spawnOptions = { ...invocation.options, ...teeOptions, configuration, deepInfraKey,
+      env: withoutDeepInfraCredential(teeOptions.env ?? invocation.options.env) };
     return _spawnAndTee(invocation.command, invocation.args, spawnOptions);
   }
 
@@ -259,7 +266,7 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   async function addOpencodeTelemetry(result: AgentProcessResult): Promise<void> {
     if (!result.sessionId) { return; }
     try {
-      const exportJson = await _captureExport(result.sessionId, { configuration, worktree, env });
+      const exportJson = await _captureExport(result.sessionId, { configuration, worktree, env: withoutDeepInfraCredential(env ?? {}) });
       const telemetry = exportJson && extractOpencodeTelemetryFromExport(exportJson, model || undefined);
       if (!telemetry) { return; }
       result.telemetry = telemetry;

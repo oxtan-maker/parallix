@@ -2,6 +2,8 @@ import path from 'node:path';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import { PI_WORKER_ISOLATED_GROUP } from '../adapters/agents/pi-worker-protocol.js';
 import { VERIFICATION_WORKFLOW_ENV, verificationWorkflowTag } from '../adapters/config/verification-environment.js';
+import { DEEPINFRA_API_KEY, DEEPINFRA_CREDENTIAL_FD, withoutDeepInfraCredential } from '../adapters/config/deepinfra-environment.js';
+import { readHostedDeepInfraKey } from '../adapters/process/workflow-process.js';
 
 type Source = Readonly<Record<string, string | undefined>>;
 
@@ -48,12 +50,16 @@ function hasVerificationShellStartup(source: Source): boolean {
     || Object.keys(source).some(key => key.startsWith('BASH_FUNC_'));
 }
 
+function deepInfraCapability(source: Source, readDeepInfraKey: () => string | undefined) {
+  return source.PARALLIX_ENABLE_DEEPINFRA === '1' && source.PARALLIX_AGENT_LAUNCH !== '1' ? { readDeepInfraKey } : {};
+}
+
 /**
  * The only place that interprets host environment variables. Callers supply
  * the source so production and tests share one contract without touching
  * global state.
  */
-export function resolveConfiguration(source: Source): ParallixConfiguration {
+export function resolveConfiguration(source: Source, readDeepInfraKey = () => source[DEEPINFRA_API_KEY]): ParallixConfiguration {
   const e = (name: string): string | undefined => source[name];
   const workflowOperation = e('PARALLIX_WORKFLOW_OPERATION');
   const workflowGeneration = e('PARALLIX_WORKFLOW_GENERATION');
@@ -71,6 +77,7 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
       xdgDataHome: e('XDG_DATA_HOME'), xdgConfigHome: e('XDG_CONFIG_HOME'), xdgCacheHome: e('XDG_CACHE_HOME'),
     }),
     agents: Object.freeze({
+      ...deepInfraCapability(source, readDeepInfraKey),
       override: e('WORKFLOW_AGENT'),
       customAdmissionHome: e('PARALLIX_CUSTOM_ADMISSION_HOME'),
       customAdmissionRepository: e('PARALLIX_CUSTOM_ADMISSION_REPOSITORY'),
@@ -131,13 +138,18 @@ export function resolveConfiguration(source: Source): ParallixConfiguration {
       agentUsers: e('WORKFLOW_SETUP_AGENT_USERS'), ownerPassword: e('WORKFLOW_SETUP_OWNER_PASSWORD'),
       agentPassword: e('WORKFLOW_SETUP_AGENT_PASSWORD'), reviewRemote: e('WORKFLOW_SETUP_REVIEW_REMOTE'),
     }),
-    forwardedEnvironment: tagWorkflowEnvironment(source, workflowOperation, workflowGeneration),
+    forwardedEnvironment: tagWorkflowEnvironment(withoutDeepInfraCredential(source), workflowOperation, workflowGeneration),
   });
 }
 
-/** Resolve configuration from the live process environment. */
-export function resolveProcessConfiguration(): ParallixConfiguration {
-  return resolveConfiguration(process.env);
+/** Consume private launch inputs before any tool can inherit them. */
+export function resolveProcessConfiguration(environment = process.env): ParallixConfiguration {
+  const ambientKey = environment[DEEPINFRA_API_KEY];
+  const hosted = environment[DEEPINFRA_CREDENTIAL_FD] === '4';
+  delete environment[DEEPINFRA_API_KEY];
+  delete environment[DEEPINFRA_CREDENTIAL_FD];
+  const credential = hosted ? readHostedDeepInfraKey() : ambientKey;
+  return resolveConfiguration(environment, () => credential);
 }
 
 /** Consume the private launch marker before the Pi SDK or its tools can inherit it. */

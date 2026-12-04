@@ -2,8 +2,8 @@
  * Typed operator configuration resolved once at the composition root from the
  * host environment (`src/composition/config.ts`). Adapters and use cases take
  * the slice they need instead of interpreting `process.env` themselves.
- * `forwardedEnvironment` is the opaque host environment, for handing to child
- * processes only; nothing may interpret individual keys from it.
+ * `forwardedEnvironment` contains the host variables available to generic
+ * child processes. Scoped credentials use their own typed configuration.
  */
 export type OptionalString = string | undefined;
 
@@ -33,6 +33,8 @@ export interface StorageConfiguration {
 }
 
 export interface AgentConfiguration {
+  /** Operator opt-in supplies a live credential source only to the OpenCode launch boundary. */
+  readonly readDeepInfraKey?: () => OptionalString;
   /** Separate lease-only boundary; operator and mission storage stay unchanged. */
   readonly customAdmissionHome?: string;
   /** Canonical checkout supplying admission policy for shared disposable clients. */

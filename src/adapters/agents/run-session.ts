@@ -238,7 +238,7 @@ function runTeeOptions(input: RunSessionInput, identity: AgentRunIdentity & { re
   const terminalHost: TerminalHost | undefined = useTmux && !inheritedTerminal ? {
     host: (launch, context) => {
       const presenter = context.presentation === 'claude-stream' ? presenterInvocation(deps.cli) : undefined;
-      const hosted = prepareTmuxLaunch({ identity, runId: agentRunId(identity), spawnIndex: spawnIndex++, command: launch.command, args: launch.args, ...(launch.input ? { input: launch.input } : {}), cwd: context.cwd, env: context.env, ...(presenter ? { presenter } : {}) }, { configuration, ...(deps.spawnSyncFn ? { spawnSyncFn: deps.spawnSyncFn } : {}) });
+      const hosted = prepareTmuxLaunch({ identity, runId: agentRunId(identity), spawnIndex: spawnIndex++, command: launch.command, args: launch.args, ...(launch.input ? { input: launch.input } : {}), cwd: context.cwd, env: context.env, credentialInput: context.credentialInput, ...(presenter ? { presenter } : {}) }, { configuration, ...(deps.spawnSyncFn ? { spawnSyncFn: deps.spawnSyncFn } : {}) });
       capture?.addTmuxSession(hosted.sessionName);
       input.log(fmt.status('INFO', `Agent terminal: attach with ${fmt.command(`px attach ${input.slug}`)} (detach with Ctrl-b d).`));
       return hosted;

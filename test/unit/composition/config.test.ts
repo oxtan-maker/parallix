@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveConfiguration } from '../../../src/composition/config.js';
+import { resolveConfiguration, resolveProcessConfiguration } from '../../../src/composition/config.js';
+import { randomUUID } from 'node:crypto';
 
 // Owns the host-environment parsing contract; adapter suites own what they do with the typed values.
 test('resolves typed slices from an explicit source and freezes them (TASK-2668.05)', () => {
@@ -14,9 +15,42 @@ test('resolves typed slices from an explicit source and freezes them (TASK-2668.
   assert.equal(config.runtime.ci, true);
   assert.equal(config.runtime.resourceBoundary, 'parent-run');
   assert.equal(config.forgejo.url, undefined);
-  assert.equal(config.forwardedEnvironment, source);
+  assert.deepEqual(config.forwardedEnvironment, source);
   for (const slice of [config, config.agents, config.runtime, config.forgejo, config.decision]) {
     assert.equal(Object.isFrozen(slice), true);
+  }
+});
+
+test('only an opted-in operator environment provides a live DeepInfra credential source (px-0097.09)', () => {
+  const source: NodeJS.ProcessEnv = { PATH: '/tools', DEEPINFRA_API_KEY: randomUUID() };
+  const disabled = resolveConfiguration(source);
+  assert.equal(disabled.agents.readDeepInfraKey, undefined);
+  assert.equal(Object.hasOwn(disabled.forwardedEnvironment, 'DEEPINFRA_API_KEY'), false);
+  assert.equal(disabled.forwardedEnvironment.PATH, '/tools');
+
+  source.PARALLIX_ENABLE_DEEPINFRA = '1';
+  const enabled = resolveConfiguration(source);
+  source.DEEPINFRA_API_KEY = randomUUID();
+  assert.ok(enabled.agents.readDeepInfraKey?.() === source.DEEPINFRA_API_KEY);
+  assert.ok(enabled.forwardedEnvironment.DEEPINFRA_API_KEY === undefined);
+  assert.ok(enabled.terminal.hostEnvironment.DEEPINFRA_API_KEY === undefined);
+  assert.ok(!JSON.stringify(enabled).includes(source.DEEPINFRA_API_KEY));
+  assert.equal(resolveConfiguration({ ...source, PARALLIX_AGENT_LAUNCH: '1' }).agents.readDeepInfraKey, undefined);
+  delete source.DEEPINFRA_API_KEY;
+  assert.equal(enabled.agents.readDeepInfraKey?.(), undefined);
+});
+
+test('consumes private inputs before the CLI can forward its ambient environment (px-0097.09)', () => {
+  const key = randomUUID();
+  for (const enabled of ['0', '1']) {
+    const ambient = { PATH: '/tools', DEEPINFRA_API_KEY: key, PARALLIX_ENABLE_DEEPINFRA: enabled,
+      PARALLIX_DEEPINFRA_CREDENTIAL_FD: 'invalid' };
+    const configuration = resolveProcessConfiguration(ambient);
+    assert.ok(!Object.hasOwn(ambient, 'DEEPINFRA_API_KEY'));
+    assert.ok(!Object.hasOwn(ambient, 'PARALLIX_DEEPINFRA_CREDENTIAL_FD'));
+    assert.deepEqual(configuration.forwardedEnvironment, ambient);
+    assert.ok(configuration.agents.readDeepInfraKey?.() === (enabled === '1' ? key : undefined));
+    assert.ok(!JSON.stringify(configuration).includes(key));
   }
 });
 

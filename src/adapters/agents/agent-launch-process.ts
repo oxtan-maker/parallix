@@ -234,6 +234,7 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
       prompt: actualPrompt,
       worktree: deps.worktree!,
       env: agentEnv,
+      readDeepInfraKey: prepared.readDeepInfraKey,
       resume,
       sessionId,
       model,

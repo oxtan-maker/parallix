@@ -2,6 +2,7 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
 // Launcher availability probes and their injection seams stay independent of
 // agent dispatch so the test bootstrap can install doubles without loading it.
 import { spawnSync } from 'node:child_process';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 let commandPathProbe: ((name: string) => string | null) | null = null;
 
@@ -13,7 +14,7 @@ function commandInPath(name: string, configuration?: ParallixConfiguration) {
   // interpolating it into the shell string, so shell metacharacters in the
   // name cannot be interpreted by bash (CodeQL js/shell-command-injection).
   const result = spawnSync('bash', ['-c', 'command -v "$1"', '_', name], {
-    encoding: 'utf8', env: configuration?.forwardedEnvironment,
+    encoding: 'utf8', env: withoutDeepInfraCredential(configuration?.forwardedEnvironment ?? { ...process.env }),
     stdio: ['ignore', 'pipe', 'ignore']
   });
   return result.status === 0 && result.stdout.trim().length > 0;
@@ -30,7 +31,7 @@ function probeLauncherHealth(command: string, args: string[], configuration?: Pa
     return launcherHealthProbe(command, args);
   }
   const probe = spawnSync(command, args, {
-    encoding: 'utf8', env: configuration?.forwardedEnvironment,
+    encoding: 'utf8', env: withoutDeepInfraCredential(configuration?.forwardedEnvironment ?? { ...process.env }),
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 3000
   });
