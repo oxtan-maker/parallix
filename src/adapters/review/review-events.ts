@@ -71,6 +71,9 @@ export interface CreateEventOptions {
   missionStore?: MissionStore | null;
 }
 
+export type CreateEventFn = (_slug: string, _eventType: string, _params: CreateEventParams,
+  _options: CreateEventOptions) => CreateEventResult | Promise<CreateEventResult>;
+
 export interface CreateEventResult {
   ok: boolean;
   path: string | null;

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { recordProviderResolution } from './provider-observations.js';
 /**
  * The implementer half of a round: launch act-on-review, consume and recover
@@ -7,25 +8,15 @@ import { recordProviderResolution } from './provider-observations.js';
 import { currentReviewRound, isPausedImplementerDisposition, reviewStatus, type ReviewRound as StoredReviewRound } from '../../domain/review.js';
 import { startReviewAction } from './action-limit.js';
 import { missionId, type Mission } from '../../domain/mission.js';
+import { agentFamily } from '../../domain/agents.js';
 import { isStaleWrite, type MissionVersion } from '../domain-ports.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import { durableHumanHandoff } from '../review-recovery.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
-import { isArtifactInfraFailure, isPollTimeout, type ImplementerArtifactFacts } from '../ports/review-round.js';
+import { isPollTimeout } from '../ports/review-round.js';
 import { persistReviewRepairPhases, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
-
-/** Implementer-phase scratch for one round. */
-interface Disposition {
-  value: unknown;
-  /** A stale BLOCKED/PARKED found on continuation: the implementer is relaunched. */
-  reLaunch: boolean;
-  sinceIso: string;
-  /** The disposition predates this run, so no relaunch produced a revision. */
-  skippedLaunch: boolean;
-  implementerExited: boolean;
-  providerObserved: boolean;
-}
+import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, type Disposition } from './implementer-response.js';
 
 type Step = 'stop' | 'next-round' | 'repaired';
 
@@ -101,121 +92,46 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
     context.emit({ kind: 'autonomous-implementer', attempt: round.attempt });
     return null;
   }
+  return await runImplementerLaunch(context, round, reviewState, disposition);
+}
+
+async function runImplementerLaunch(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  disposition: Disposition): Promise<'stop' | null> {
+  const { ports, identities } = context;
   context.emit({ kind: 'implementer-launching', attempt: round.attempt, implementer: identities.implementer });
   let launch;
   try {
+    if (disposition.response) { disposition.responseAuthority = await selectedResponseAuthority(context); }
     launch = await ports.agents.launch({ role: 'implementer', agent: identities.implementer,
-      exclude: [identities.reviewer], prompt: round.promptFacts(reviewState),
+      exclude: [identities.reviewer], prompt: { ...round.promptFacts(reviewState), responseId: disposition.response?.id },
       ...(round.approvedTestsRepair ? { pinnedAgent: true } : {}) });
   } catch (err: unknown) {
     context.emit({ kind: 'implementer-launch-failed', implementer: identities.implementer, message: (err as Error).message });
     context.exit(1);
     return 'stop';
   }
-  await adoptLaunchedAgent(context, 'implementer', identities.implementer, launch);
-  disposition.implementerExited = launch?.result?.status === 0;
-  await ports.agents.recordStage('implementer', state, identities, launch);
+  await recordImplementerLaunchResult(context, disposition, launch);
+  if (disposition.response && launch?.result?.invalidContract) {
+    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    return 'stop';
+  }
   context.emit({ kind: 'implementer-completed', attempt: round.attempt, implementer: identities.implementer });
   return null;
 }
 
-/**
- * A resolution may commit to Mission authority while the implementer still
- * runs. Accept it only for this exact implementer turn: same round, same
- * implementer, CHANGES_MADE, and a resulting revision equal to the branch tip.
- */
-async function storedImplementerResolution(context: LoopContext): Promise<string | null> {
-  const store = context.ports.missionStore;
-  if (!store) { return null; }
-  try {
-    const loaded = await store.load(missionId(context.slug));
-    if (loaded.kind !== 'found' || !loaded.mission.review) { return null; }
-    const round = currentReviewRound(loaded.mission.review);
-    if (round.number !== context.state.round || round.implementer !== context.identities.implementer || round.disposition !== 'CHANGES_MADE' || !round.response) {
-      return null;
-    }
-    const revision = context.ports.preReview.head();
-    return revision && round.response.resultingRevision === revision ? 'CHANGES_MADE' : null;
-  } catch {
-    return null;
-  }
-}
-
-function implementerDiagnostic(context: LoopContext, artifacts: ImplementerArtifactFacts, fallback: string): string {
-  return artifacts.diagnostic || (artifacts.consumed ? `Implementer ${context.identities.implementer} ${fallback}` : `Implementer ${context.identities.implementer} completed with no protocol output`);
-}
-
-/**
- * Consume the implementer's output; incomplete output is relaunched through one
- * rebound occurrence, and an infrastructure failure or spent budget escalates.
- */
-async function consumeImplementerOutput(context: LoopContext, round: ReviewRound, reviewState: unknown, disposition: Disposition): Promise<'stop' | null> {
+async function recordImplementerLaunchResult(context: LoopContext, disposition: Disposition,
+  launch: Awaited<ReturnType<LoopContext['ports']['agents']['launch']>>): Promise<void> {
   const { ports, state, identities } = context;
-  let artifacts = await ports.artifacts.consumeImplementer(identities.implementer, state);
-  if (!artifacts.consumed && disposition.implementerExited) {
-    const stored = await storedImplementerResolution(context);
-    if (stored) {
-      disposition.value = stored;
-      context.emit({ kind: 'stored-resolution', attempt: round.attempt, implementer: identities.implementer });
-      return null;
-    }
-    context.emit({ kind: 'missing-implementer-output', attempt: round.attempt, implementer: identities.implementer });
+  const initialAgent = identities.implementer;
+  const actualAgent = await adoptLaunchedAgent(context, 'implementer', initialAgent, launch);
+  if (actualAgent !== initialAgent && disposition.responseAuthority) {
+    disposition.responseAuthority.assignee = agentFamily(actualAgent);
+    disposition.responseAuthority.implementer = agentFamily(actualAgent);
   }
-  if (!artifacts.consumed && !disposition.implementerExited) { return null; }
-  if (artifacts.changedRevision === false) {
-    await context.escalateToHumanReview('IMPLEMENTER_NO_CHANGE');
-    return 'stop';
-  }
-  if (artifacts.ok) {
-    disposition.value = artifacts.disposition;
-    return null;
-  }
-  const diagnostic = implementerDiagnostic(context, artifacts, 'produced incomplete or invalid artifacts');
-  if (isArtifactInfraFailure(artifacts.failureReason)) {
-    context.emit({ kind: 'implementer-artifact-infra', diagnostic: diagnostic });
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
-    return 'stop';
-  }
-  if (round.capReached()) { return await round.stopForCap('implementer artifact'); }
-  let stored: string | null = null;
-  const maxAttempts = round.occurrenceBudget(DEFAULT_REBOUND_ATTEMPTS);
-  const recovery = await rebound({ kind: 'artifact-incomplete', role: 'implementer', diagnostic, failureReason: artifacts.failureReason }, {
-    ...reboundCollaborators(context, 'implementer', () => round.promptFacts(reviewState)),
-    implementer: identities.implementer, maxAttempts,
-    verify: async () => {
-      artifacts = await ports.artifacts.consumeImplementer(identities.implementer);
-      if (!artifacts.consumed) {
-        stored = await storedImplementerResolution(context);
-        if (stored) {
-          context.emit({ kind: 'stored-recovery-resolution', attempt: round.attempt, implementer: identities.implementer });
-          return { ok: true };
-        }
-        return { ok: false, diagnostic: `Implementer ${identities.implementer} produced no round artifacts after the relaunch` };
-      }
-      return artifacts.ok ? { ok: true } : { ok: false, diagnostic: artifacts.diagnostic || `Implementer ${identities.implementer} still produced incomplete artifacts after the relaunch`, reason: { kind: 'artifact-incomplete', role: 'implementer', diagnostic: artifacts.diagnostic ?? '', failureReason: artifacts.failureReason } };
-    },
-  });
-  round.used += recovery.attempts ?? 0;
-  identities.implementer = recovery.implementer || identities.implementer;
-  if (recovery.outcome !== 'fixed') {
-    return await failedImplementerRecovery(context, round, recovery, maxAttempts);
-  }
-  context.emit({ kind: 'implementer-artifacts-recovered', attempts: recovery.attempts });
-  disposition.value = (artifacts.consumed ? artifacts.disposition : null) || stored;
-  return null;
-}
-
-async function failedImplementerRecovery(context: LoopContext, round: ReviewRound, recovery: Awaited<ReturnType<typeof rebound>>, maxAttempts: number): Promise<'stop' | null> {
-  const { slug } = context;
-  if (recovery.outcome === 'human-only') {
-    context.emit({ kind: 'implementer-recovery-human', slug: slug });
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
-    return 'stop';
-  }
-  if (round.capReached()) { return await round.stopForCap('implementer artifact'); }
-  context.emit({ kind: 'implementer-recovery-exhausted', maxAttempts: maxAttempts, slug: slug });
-  await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED');
-  return 'stop';
+  const result = launch?.result;
+  disposition.implementerExited = result?.status === 0
+    || Boolean(disposition.response && typeof result?.status === 'number' && !result.invalidContract);
+  await ports.agents.recordStage('implementer', state, identities, launch);
 }
 
 /** Poll for the disposition; a timeout relaunches the implementer through the kernel. */
@@ -223,19 +139,44 @@ async function pollDisposition(context: LoopContext, round: ReviewRound, reviewS
   const { ports, state, identities } = context;
   if (!disposition.value && ports.provider) {
     disposition.providerObserved = true;
-    disposition.value = await ports.provider.pollDisposition(identities.implementer, disposition.sinceIso, { label: `round ${round.attempt} disposition`, retryCount: 0 });
+    const observed = await ports.provider.pollDisposition(identities.implementer, disposition.sinceIso, { label: `round ${round.attempt} disposition`, retryCount: 0 });
+    if (disposition.response) {
+      if (await consumeImplementerOutput(context, round, reviewState, disposition)) { return 'stop'; }
+      if (disposition.value) { disposition.providerObserved = false; return null; }
+    }
+    disposition.value = observed;
   }
   if (!isPollTimeout(disposition.value)) {
-    if (disposition.value) { return null; }
+    if (disposition.value) { return acceptPolledDisposition(context, round, reviewState, disposition); }
     context.emit({ kind: 'missing-disposition', implementer: identities.implementer });
     context.exit(1);
     return 'stop';
   }
-  const recovery = await rebound({
+  const timeout = {
     kind: 'agent-timeout', role: 'implementer',
     diagnostic: `No implementer disposition for ${ports.branch} after ${elapsedSince(state.startedAt)}.`,
     expectedOutput: 'a disposition: PUSHBACK_ALL, BLOCKED, PARKED, or a completed fix response',
-  }, {
+  } as const;
+  if (disposition.response) { return recoverImplementerResponse(context, round, reviewState, disposition, timeout); }
+  return recoverProviderTimeout(context, round, reviewState, disposition, timeout);
+}
+
+function acceptPolledDisposition(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  disposition: Disposition): Promise<'stop' | null> | null {
+  const { value, response } = disposition;
+  if (!disposition.providerObserved || !response?.tests || isPausedImplementerDisposition(value)) { return null; }
+  if (value === 'PUSHBACK_ALL') {
+    return stopTestsRepair(context, 'REFUSED', 'The implementer disputed the retained test failure.');
+  }
+  return recoverImplementerResponse(context, round, reviewState, disposition, {
+    kind: 'artifact-incomplete', role: 'implementer', diagnostic: 'Submit the retained TESTS response with px resolve.',
+  });
+}
+
+async function recoverProviderTimeout(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  disposition: Disposition, timeout: Extract<Parameters<typeof rebound>[0], { kind: 'agent-timeout' }>): Promise<'stop' | null> {
+  const { ports, state, identities } = context;
+  const recovery = await rebound(timeout, {
     ...reboundCollaborators(context, 'implementer', () => round.promptFacts(reviewState)),
     implementer: identities.implementer, step: 'act-on-review', role: 'implementer', exclude: [identities.reviewer],
     maxAttempts: round.occurrenceBudget(DEFAULT_REBOUND_ATTEMPTS),
@@ -291,6 +232,10 @@ async function finishApprovedTestsRepair(context: LoopContext, round: ReviewRoun
 /** Turn the final disposition into the next step. */
 async function applyDisposition(context: LoopContext, round: ReviewRound, disposition: Disposition, preFixHead: string | null): Promise<Step> {
   const { ports, state } = context;
+  if (disposition.validatedRevision && disposition.validatedRevision !== ports.preReview.head()) {
+    return refuseRepair(context, `the checkout changed after the implementer submitted ${disposition.validatedRevision}`);
+  }
+  if (round.testsRecheckAccepted) { return 'repaired'; }
   const value = disposition.value as string;
   context.emit({ kind: 'implementer-disposition', attempt: round.attempt, value: value });
   state.disposition = value;
@@ -319,10 +264,6 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     return 'stop';
   }
   await recordObservedResolution(context, disposition, value);
-  if (round.testsRepairRunId && postFixHead) {
-    try { await ports.policyActions!.completeTestsRepair!(round.testsRepairRunId, postFixHead); }
-    catch (error) { return await stopTestsRepair(context, 'REFUSED', String(error)); }
-  }
   if (round.approvedTestsRepair) { return await finishApprovedTestsRepair(context, round, preFixHead, postFixHead); }
   return await publishImplementerRevision(context, round, preFixHead);
 }
@@ -363,15 +304,12 @@ async function publishImplementerRevision(context: LoopContext, round: ReviewRou
 export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown): Promise<Step> {
   const preFixHead = context.ports.preReview.head();
   const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
-  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
-  let candidate = await repairDispatchCandidate(context, round);
-  if (!candidate) { return 'stop'; }
-  if (!round.testsRepairRevision) { await existingDispositionOnContinue(context, round, disposition); }
-  if (!round.testsRepairRevision && context.isContinue && round.attempt === context.state.round && context.ports.provider) {
-    if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
-    candidate = await repairDispatchCandidate(context, round);
-    if (!candidate) { return 'stop'; }
+  if (context.selectedRepair || round.testsRepairRevision) {
+    disposition.response = { id: randomUUID(), originalRevision: preFixHead, tests: Boolean(round.testsRepairRevision),
+      approved: Boolean(round.approvedTestsRepair), requiredFindings: round.blockingFindings.map(finding => finding.id) };
   }
+  const candidate = await selectRepairDispatch(context, round, disposition);
+  if (!candidate) { return 'stop'; }
   if (disposition.value) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;
@@ -382,6 +320,16 @@ export async function runImplementerPhase(context: LoopContext, round: ReviewRou
     if (await pollDisposition(context, round, reviewState, disposition)) { return 'stop'; }
   }
   return applyDisposition(context, round, disposition, preFixHead);
+}
+
+async function selectRepairDispatch(context: LoopContext, round: ReviewRound, disposition: Disposition) {
+  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return null; }
+  const candidate = await repairDispatchCandidate(context, round);
+  if (!candidate || round.testsRepairRevision) { return candidate; }
+  await existingDispositionOnContinue(context, round, disposition);
+  if (!context.isContinue || round.attempt !== context.state.round || !context.ports.provider) { return candidate; }
+  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return null; }
+  return repairDispatchCandidate(context, round);
 }
 
 interface RepairDispatchCandidate {

@@ -1,3 +1,4 @@
+import { withSelectedReviewResponse } from './selected-review-response.js';
 import { invalidateApprovedPrReview, recoverApprovalWithdrawal } from './integration-approval-invalidation.js';
 import { createHumanWithdrawalFence } from './integration-approval-invalidation.js';
 import { createReviewObservationRecorder } from './review-observation-recording.js';
@@ -212,10 +213,11 @@ function providerPort(slug: string, branch: string, worktree: string, target: Re
 /** Role prompts and launches through the configured agent launcher. */
 export function reviewerLaunchConfiguration(configuration: ParallixConfiguration | undefined,
   role: ReviewAgentLaunch['role'], prompt?: ReviewPromptFacts): ParallixConfiguration | undefined {
-  if (!configuration || role !== 'reviewer' || !prompt) { return configuration; }
-  return { ...configuration, forwardedEnvironment: { ...configuration.forwardedEnvironment,
-    PARALLIX_REVIEW_SOURCE_ROUND: String(prompt.attempt),
-  } };
+  if (!prompt || (!configuration && role === 'reviewer')) { return configuration; }
+  const binding = role === 'reviewer' ? { PARALLIX_REVIEW_SOURCE_ROUND: String(prompt.attempt) }
+    : prompt.responseId ? { PARALLIX_REVIEW_RESPONSE_ID: prompt.responseId } : null;
+  const base = configuration ?? DEFAULT_CONFIGURATION;
+  return binding ? { ...base, forwardedEnvironment: { ...base.forwardedEnvironment, ...binding } } : configuration;
 }
 
 function agentPort(slug: string, branch: string, worktree: string, missionPath: string | undefined, target: ReviewLoopTarget, bindings: ReviewLoopBindings, writeState: typeof writeReviewState, log: (_msg: string) => void, error: (_msg: string) => void): ReviewAgentPort {
@@ -236,7 +238,7 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
       const launchSessionPolicy = role === 'reviewer'
         ? 'fresh-ephemeral' as const
         : sessionPolicy ?? recovery?.sessionPolicy;
-      return await (bindings.startAgent ?? startAgent)(role === 'reviewer' ? 'review' : 'act-on-review', {
+      const launch = () => (bindings.startAgent ?? startAgent)(role === 'reviewer' ? 'review' : 'act-on-review', {
         configuration: reviewerLaunchConfiguration(bindings.configuration, role, prompt),
         agent,
         preferredAgent: role === 'reviewer' && bindings.preferredReviewer !== undefined,
@@ -259,6 +261,7 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
           catch { log(fmt.status('WARN', 'Reviewer progress observation unavailable; reviewer execution continues.')); }
         },
       });
+      return await withSelectedReviewResponse(slug, worktree, prompt?.responseId, launch);
     },
     dryRunPrompt(role, facts) {
       return role === 'reviewer'
@@ -421,7 +424,8 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
         ...artifactOptions(state), verbose, missionStore,
         ...(launch ? { processResult: launch.result ?? null } : {}),
       }),
-      consumeImplementer: async (implementer, state) => await (bindings.consumeImplementerArtifacts ?? consumeImplementerArtifacts)(slug, implementer, artifactOptions(state)),
+      consumeImplementer: async (implementer, state, selectedResponse) => await (bindings.consumeImplementerArtifacts ?? consumeImplementerArtifacts)(slug, implementer,
+        { ...artifactOptions(state), ...(selectedResponse ? { selectedResponse, missionStore } : {}) }),
     },
     preReview: {
       approvalCoverage: review => missionApprovalCoverage(review, changeIdentity),

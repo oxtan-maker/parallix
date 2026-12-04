@@ -21,7 +21,8 @@ import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
-import { verifiedPolicyTestsReceipt } from '../../src/domain/repair-coverage.js';
+import { repairOccurrence as testRepairOccurrence, verifiedPolicyTestsReceipt } from '../../src/domain/repair-coverage.js';
+import { REVIEW_ACTION_STARTED_EVENT, type ReviewActionStarted } from '../../src/application/ports/review-action-history.js';
 import { agentRepairPolicyArtifact, ALL_ACTIONS, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 
 const keyedResume = process.argv.includes('--keyed-retained');
@@ -29,7 +30,8 @@ const equivalent = keyedResume || process.argv.includes('--equivalent');
 const failingCheck = process.argv.includes('--failing-check');
 // The retained review resume scenario runs in its own disposable home before the approved-continuation scenario.
 const resumeScenario = keyedResume || equivalent && process.argv.includes('--resume-scenario');
-const retainedPolicyRepair = process.argv.includes('--retained-policy-tests-repair');
+const retryTestsHandoff = process.argv.includes('--retry-retained-tests-handoff');
+const retainedPolicyRepair = retryTestsHandoff || process.argv.includes('--retained-policy-tests-repair');
 const undecidedTestsRepair = process.argv.includes('--undecided-policy-tests-repair');
 const undecidedReview = undecidedTestsRepair || resumeScenario;
 const aggregateMode = process.argv.includes('--aggregate-review') || process.argv.includes('--aggregate-execute');
@@ -447,6 +449,9 @@ ${exactCommand}
     let implementers = 0;
     let reviewers = 0;
     let gatesAtRepair: number | null = null;
+    let originalOccurrences: ReturnType<typeof testRepairOccurrence>[];
+    let retryDiagnostic: string | undefined;
+    let failedRunId: string | null | undefined;
     setCommandPathProbe(() => '/disposable-review-or-repair-actor');
     setLauncherHealthProbe(() => ({ ok: true }));
     setWorkflowLaunchPort(input => ({
@@ -465,22 +470,43 @@ ${exactCommand}
           assert.equal(retained?.status, 'failed');
           assert.equal(retained.revision, approvedRevision);
           assert.equal(retained.outcomes[0]?.diagnostics, caseOutput);
-          fs.writeFileSync(path.join(temporary, 'gate-green'), 'green\n');
-          fs.writeFileSync(path.join(worktree, 'deliverable.txt'), 'repaired behavior\n');
-          git(worktree, 'add', 'deliverable.txt');
-          git(worktree, 'commit', '-qm', 'repair invoice preview totals');
           const loaded = await services.store.load(missionId(slug));
           assert.equal(loaded.kind, 'found');
           const checkpoints = loaded.mission.checkpoints.filter(cp => cp.repair?.testsAction);
           assert.deepEqual(checkpoints.map(cp => cp.repair?.gateKey), testRepairGates.map(gate => gate.key));
+          if (implementers === 1) {
+            originalOccurrences = checkpoints.map(testRepairOccurrence);
+            failedRunId = retained.gateRunId;
+          } else {
+            assert.deepEqual(checkpoints.map(testRepairOccurrence), originalOccurrences);
+            assert.deepEqual(currentReviewRound(loaded.mission.review!).decision, currentReviewRound(review).decision);
+            retryDiagnostic = `Record fix evidence for ${checkpoints[0].name} before handing off test repair ${failedRunId}`;
+            assert.ok(input.prompt.includes(retryDiagnostic), input.prompt);
+            assert.equal(loaded.mission.status, 'review');
+            assert.equal(loaded.mission.assignee, 'codex');
+          }
+          const recordEvidence = !retryTestsHandoff || implementers > 1;
+          if (recordEvidence) { fs.writeFileSync(path.join(temporary, 'gate-green'), 'green\n'); }
+          if (!retryTestsHandoff) {
+            fs.writeFileSync(path.join(worktree, 'deliverable.txt'), 'repaired behavior\n');
+            git(worktree, 'add', 'deliverable.txt');
+            git(worktree, 'commit', '-qm', 'repair invoice preview totals');
+          }
           for (const { name } of checkpoints) {
             assert.ok(input.prompt.includes(name));
+            if (!recordEvidence) { continue; }
             assert.equal(await run(['checkpoint', 'record', '--slug', slug, '--name', name,
               '--criterion', 'The deliverable is repaired', '--evidence', 'deliverable.txt:1', '--next', 'Return to verification'],
             { baseCwd: input.worktree }), 0);
           }
-          assert.equal(await run(['resolve', '--slug', slug, '--actor', 'codex', '--finding', 'TESTS',
-            '--fixed', 'Corrected invoice preview totals.'], { baseCwd: input.worktree }), 0);
+          const responseId = input.configuration?.forwardedEnvironment.PARALLIX_REVIEW_RESPONSE_ID;
+          assert.ok(responseId, 'the launched agent receives a response identity');
+          process.env.PARALLIX_REVIEW_RESPONSE_ID = responseId;
+          try {
+            assert.equal(await run(['resolve', '--slug', slug, '--actor', 'codex', '--finding', 'TESTS',
+              '--fixed', retryTestsHandoff ? 'Recheck the retained test failure on this revision.' : 'Corrected invoice preview totals.'],
+            { baseCwd: input.worktree }), 0);
+          } finally { delete process.env.PARALLIX_REVIEW_RESPONSE_ID; }
         }
         return { status: 0, stdout: '', stderr: '' };
       })(),
@@ -503,18 +529,40 @@ ${exactCommand}
     const decisions = (await services.operationalHistory.loadAllByTypeForMission(REVIEW_START_DECISION_EVENT, missionId(slug)))
       .map(entry => JSON.parse(entry.eventData) as ReviewStartDecision).sort((left, right) => left.actionSequence - right.actionSequence);
     const next = decisions.find(decision => decision.actualAction === 'tests' && decision.gateRunId === readIntegrationGateRun(worktree)?.gateRunId);
-    assert.equal(implementers, 1);
+    assert.equal(implementers, retryTestsHandoff ? 2 : 1);
     assert.equal(next?.recommendedAction, 'tests');
     const rerun = readIntegrationGateRun(worktree);
     assert.ok(rerun?.status === 'passed' && rerun.gateRunId === next.gateRunId);
-    assert.equal(git(worktree, 'show', `${rerun.revision}:deliverable.txt`), 'repaired behavior');
+    if (retryTestsHandoff) { assert.equal(rerun.revision, approvedRevision); }
+    else { assert.equal(git(worktree, 'show', `${rerun.revision}:deliverable.txt`), 'repaired behavior'); }
     assert.equal(countGates(), 4);
     const settled = await services.store.load(missionId(slug));
     assert.equal(settled.kind, 'found');
-    const certificates = settled.mission.checkpoints.filter(cp => cp.repair?.testsAction).map(cp => verifiedPolicyTestsReceipt(cp)?.execution);
+    const repairedCheckpoints = settled.mission.checkpoints.filter(cp => cp.repair?.testsAction);
+    const certificates = repairedCheckpoints.map(cp => verifiedPolicyTestsReceipt(cp)?.execution);
     assert.deepEqual(certificates.map(proof => proof?.id), [rerun.gateRunId, rerun.gateRunId]);
     assert.deepEqual(certificates.map(proof => proof?.producer === 'policy-tests-gate-run' && proof.gateKey), testRepairGates.map(gate => gate.key));
     assert.equal(git(repo, 'rev-parse', 'HEAD'), baseline);
+    if (retryTestsHandoff) {
+      const actions = (await services.operationalHistory.loadAllByTypeForMission(REVIEW_ACTION_STARTED_EVENT, missionId(slug)))
+        .map(row => JSON.parse(row.eventData) as ReviewActionStarted);
+      const attempts = actions.filter(action => action.action === 'repair');
+      assert.equal(attempts.length, 2);
+      assert.ok(attempts.some(action => action.correlation.includes(':rebound:implementer:')));
+      assert.ok(attempts.every(action => action.changeIdentity === approvedRevision));
+      assert.equal(git(worktree, 'rev-parse', 'HEAD'), approvedRevision);
+      const settledReview = settled.mission.review!;
+      const settledRound = currentReviewRound(settledReview);
+      assert.deepEqual(settledRound.decision, currentReviewRound(review).decision);
+      assert.equal(settledRound.response?.resultingRevision, approvedRevision);
+      assert.equal(settledReview.reviewEvents.filter(event => event.eventType === 'implementer_round_summary'
+        && event.itemDispositions?.some(item => item.findingId === 'TESTS' && item.kind === 'fixed')).length, 1);
+      assert.deepEqual(repairedCheckpoints.map(testRepairOccurrence), originalOccurrences!);
+      assert.equal(reviewers, 0);
+      console.log(JSON.stringify({ retryDiagnostic, head: approvedRevision, approvalPreserved: true,
+        checkpoints: repairedCheckpoints.map(cp => cp.name), failedRunId, settledRunId: rerun.gateRunId,
+        settledLane: settled.mission.status, attempts }));
+    }
     console.log(JSON.stringify({ observation: retainedPolicyRepair ? 'resumed policy tests repair' : 'undecided policy tests repair', priorGates: 2, gatesAtRepair, totalGates: countGates(),
       implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction, certificates }));
 

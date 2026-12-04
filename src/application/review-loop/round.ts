@@ -131,6 +131,8 @@ export class ReviewRound {
   jointAgentFindings = '';
   testsRepairRevision?: string;
   testsRepairRunId?: string;
+  validateTestsRecheck?: () => Promise<void>;
+  testsRecheckAccepted = false;
   approvedTestsRepair?: ApprovedTestsRepair;
   /** In-flight rule-(a) mechanisms for this round. */
   concurrentVerification?: {
@@ -216,27 +218,33 @@ function excludedFor(context: LoopContext, role: ReviewRole): string {
  * With `prompt` the relaunch carries the role prompt plus the kernel's recovery
  * instructions; without it the kernel's repair prompt is launched on its own.
  */
-export function reboundCollaborators(context: LoopContext, role: ReviewRole, prompt?: () => ReviewPromptFacts): Pick<ReboundContext, 'startAgent' | 'applyAgentFallback' | 'readHead' | 'slug' | 'worktree' | 'log' | 'error'> {
+export function reboundCollaborators(context: LoopContext, role: ReviewRole, prompt?: () => ReviewPromptFacts, pinnedAgent = role === 'reviewer'): Pick<ReboundContext, 'startAgent' | 'applyAgentFallback' | 'readHead' | 'slug' | 'worktree' | 'log' | 'error'> {
   const startAgent: ReboundStartAgent = async (_step, launchOptions) => {
     const agent = (prompt ? context.identities[role] : launchOptions.agent) as string;
     const admitted = await startReviewAction(context, 'repair',
       `review:${context.state.round}:rebound:${role}:${agent}:${context.actionCount + 1}`);
     if (!admitted) { throw new ReviewActionLimitReached(effectiveReviewActionLimit(context)); }
-    return await context.ports.agents.launch({
+    const facts = prompt?.();
+    const launch = await context.ports.agents.launch({
       role,
       agent,
       exclude: prompt ? [excludedFor(context, role)] : (launchOptions.exclude as string[] | undefined) ?? [],
-      ...(prompt ? { prompt: prompt() } : {}),
+      ...(facts ? { prompt: facts } : {}),
       ...(role === 'reviewer' ? { sessionPolicy: 'fresh-ephemeral' as const } : {}),
-      ...(role === 'reviewer' ? { pinnedAgent: true } : {}),
+      ...(pinnedAgent ? { pinnedAgent: true } : {}),
       recovery: { prompt: launchOptions.prompt as (_actual: string) => unknown, sessionPolicy: launchOptions.sessionPolicy },
-    }) ?? null;
+    });
+    if (role === 'implementer' && facts?.responseId) {
+      await context.ports.agents.recordStage(role, context.state, context.identities, launch);
+    }
+    return launch ?? null;
   };
   return {
     slug: context.slug,
     worktree: context.ports.worktree,
     startAgent,
-    applyAgentFallback: async ({ launchResult, original }) => await adoptLaunchedAgent(context, role, original, launchResult),
+    applyAgentFallback: async ({ launchResult, original }) => pinnedAgent && role === 'implementer'
+      ? original : await adoptLaunchedAgent(context, role, original, launchResult),
     readHead: () => context.ports.preReview.head(),
     log: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'log', diagnostic }),
     error: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'error', diagnostic }),

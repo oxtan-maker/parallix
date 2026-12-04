@@ -19,6 +19,7 @@ import { missionApprovalCoverage } from '../../../../src/application/approval-co
 import { readRetainedTestsFailure } from '../../../../src/application/integrate/tests-action.js';
 import { RevokeReviewDecisionUseCase } from '../../../../src/application/revoke-review-decision-use-case.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { TestsRepairEvidenceMissing } from '../../../../src/application/repair-checkpoint-service.js';
 import { bindPreparedReviewRevision, changeRevision, ConfiguredReviewerEligibility, currentReviewRound } from '../../../../src/domain/review.js';
 
 const SLUG = 'task-policy-action';
@@ -496,7 +497,7 @@ test('blocked, parked and no-change implementer exits stay explicit typed stops 
   const outcomes: Array<[string, { disposition: string; changed: boolean }, string]> = [
     ['blocked', { disposition: 'BLOCKED', changed: false }, 'implementer reported BLOCKED'],
     ['parked', { disposition: 'PARKED', changed: false }, 'implementer reported PARKED'],
-    ['no change', { disposition: 'CHANGES_MADE', changed: false }, 'implementer reported CHANGES_MADE with no new revision'],
+    ['no change', { disposition: 'CHANGES_MADE', changed: false }, 'IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED'],
   ];
   for (const [name, outcome, stop] of outcomes) {
     const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
@@ -506,8 +507,9 @@ test('blocked, parked and no-change implementer exits stay explicit typed stops 
         consumeImplementer: async () => ({ consumed: true, ok: true as const, disposition: outcome.disposition }) },
       ...(outcome.changed ? {} : { preReview: { head: () => 'head-1' } }),
     });
-    await run(4);
+    await run(8);
     assert.deepEqual(fake.stops, [stop], name);
+    assert.equal(fake.launches.filter(launch => launch.recovery).length, name === 'no change' ? 2 : 0, name);
     assert.equal(fake.launches.filter(launch => launch.role === 'reviewer').length, 1, `${name}: no second review after the stop`);
     assert.equal(fake.current()?.phase, 'fixing', `${name}: the unrepaired round stays durable for a restart`);
   }
@@ -643,6 +645,49 @@ test('an approved tests selection settles red before selecting one retained repa
   assert.equal(base.calls.tests, 1);
   assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer', 'implementer']);
   assert.match(fake.launches.at(-1)?.prompt?.jointRepair ?? '', /FAIL invoice preview: 12 !== 10/);
+});
+
+test('a selected repair receives the checkpoint rejection before policy selects again (px-0098)', async () => {
+  const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex', phase: 'approved', round: 1 });
+  const base = scripted(['repair-tests', 'human'], () => passed);
+  const gate = { key: 'unit', command: 'npm test', exitCode: 1, diagnostics: 'retained failure' };
+  const diagnostic = 'Record fix evidence for CP-2 before handing off test repair gate-42';
+  const order: string[] = [];
+  let head = 'head-1';
+  const stages: Array<string | undefined> = [];
+  const actions: PolicyActionPort = { ...base.actions,
+    select: async facts => {
+      const selected = await base.actions.select(facts);
+      order.push(`select ${selected.action}`);
+      return selected;
+    },
+    retainedTestsFailure: () => ({ kind: 'ready', runId: 'gate-42', brief: gate.diagnostics, failedGate: gate, failedGates: [gate] }),
+    openTestsRepair: async () => [{ name: 'CP-2', gateKey: gate.key }],
+    completeTestsRepair: async () => {
+      if (!order.includes('retry')) { throw new TestsRepairEvidenceMissing('CP-2', 'gate-42'); }
+      order.push('validated');
+    },
+    completeApprovedTestsRepair: async () => {},
+  };
+  const { fake, run } = repairing(['APPROVED'], base, {
+    state, missionStore: liveStore(state), lifecycle: laneOwner(), policyActions: actions,
+    preReview: { head: () => head },
+    agents: { recordStage: async (_role, _state, _identity, launch) => { stages.push(launch?.result?.runId as string); },
+      launch: async launch => {
+      order.push(launch.recovery ? 'retry' : 'implementer');
+      head = 'head-2';
+      return { agent: launch.agent, result: { status: 0, runId: `run-${stages.length + 1}` } };
+    } },
+  });
+  await run(40, true, true);
+  const retry = fake.launches[1];
+  const prompt = `${retry?.prompt?.jointRepair ?? ''}\n${retry?.recovery?.prompt('codex') ?? ''}`;
+  assert.ok(prompt.includes(diagnostic), `retry prompt must include the exact checkpoint rejection: ${prompt}`);
+  assert.match(prompt, /px checkpoint record[^\n]*--name CP-2/);
+  assert.match(prompt, /px resolve[^\n]*--finding TESTS/);
+  assert.deepEqual(stages, ['run-1', 'run-2']);
+  assert.equal(retry?.pinnedAgent, true);
+  assert.deepEqual(order, ['select repair-tests', 'implementer', 'retry', 'validated', 'select human']);
 });
 
 test('missing, incomplete or stale retained test results start no work (TASK-2877.01)', async () => {

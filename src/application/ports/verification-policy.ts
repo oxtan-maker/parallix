@@ -271,6 +271,7 @@ export interface PolicyActionPort {
   retainedTestsFailure?(_revision: string): RetainedTestsFailure;
   openTestsRepair?(_failure: Extract<RetainedTestsFailure, { kind: 'ready' }>, _revision: string): Promise<readonly { name: string; gateKey: string }[]>;
   completeTestsRepair?(_runId: string, _revision: string): Promise<void>;
+  validateTestsRepair?(_runId: string, _revision: string): Promise<void>;
   reconcileTestsCheckpoints?(): Promise<void>;
   /** Use the integration repair authority to withdraw approval after the repair changes HEAD. */
   completeApprovedTestsRepair?(_repair: ApprovedTestsRepair, _revision: string): Promise<void>;

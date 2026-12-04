@@ -31,6 +31,12 @@ const RESUME_CAPABILITY: Capability = 'checkpoint:record';
 type CheckpointProof = RepairVerificationProof | PolicyTestsRepairProof;
 type CheckWithProof<Proof extends CheckpointProof> = { readonly name: string; readonly proof: Proof };
 
+export class TestsRepairEvidenceMissing extends Error {
+  constructor(checkpoint: string, runId: string) {
+    super(`Record fix evidence for ${checkpoint} before handing off test repair ${runId}`);
+  }
+}
+
 /** Writes through MissionStore CAS; no legacy documents and no agent-authored proof. */
 export class RepairCheckpointService implements RepairCheckpointPort {
   constructor(private readonly _store: MissionStore) {}
@@ -86,29 +92,45 @@ export class RepairCheckpointService implements RepairCheckpointPort {
 
   async completeTestsRepair(slug: string, runId: string, revision: string,
     resume?: { sameReviewedChange?: ChangeIdentityPort['sameReviewedChange'] }): Promise<void> {
+    const handoff = await this.loadTestsRepairHandoff(slug, runId, revision);
+    if (!handoff) { return; }
+    const { mission, version, repairs } = handoff;
+    if (resume && pausedApprovedTestsRepair(mission, repairs, resume.sameReviewedChange)) { return; }
+    this.assertTestsRepairEvidence(mission, repairs, runId, revision);
+    if (repairs.every(cp => cp.repair!.testsAction!.repairedRevision === revision)) { return; }
+    const completedAt = new Date().toISOString();
+    const checkpoints = mission.checkpoints.map(cp => repairs.includes(cp) ? { ...cp,
+      repair: { ...cp.repair!, testsAction: { ...cp.repair!.testsAction, completedAt, repairedRevision: revision, implementer: mission.assignee ?? undefined } } } : cp);
+    await this._store.save({ ...mission, checkpoints }, version);
+  }
+
+  async validateTestsRepair(slug: string, runId: string, revision: string): Promise<void> {
+    const handoff = await this.loadTestsRepairHandoff(slug, runId, revision);
+    if (handoff) { this.assertTestsRepairEvidence(handoff.mission, handoff.repairs, runId, revision); }
+  }
+
+  private async loadTestsRepairHandoff(slug: string, runId: string, revision: string) {
     const { mission, version } = await this.load(slug);
-    if (!mission.brief) { return; }
+    if (!mission.brief) { return null; }
     const incident = mission.checkpoints.filter(cp => cp.repair?.testsAction && cp.repair.incidentId === runId);
     // A gate already settled by an exact rerun still owns its original receipt.
     const repairs = incident.filter(cp => !verifiedPolicyTestsReceipt(cp) || cp.repair!.testsAction!.completedAt);
     if (!revision || !incident.length || repairs.some(cp => cp.repair!.occurrence?.failureRevision === revision)) {
       throw new Error(`Test repair ${runId} needs a committed repair revision`);
     }
-    if (resume && pausedApprovedTestsRepair(mission, repairs, resume.sameReviewedChange)) { return; }
+    return { mission, version, repairs };
+  }
+
+  private assertTestsRepairEvidence(mission: Mission, repairs: readonly CheckpointData[], runId: string, revision: string): void {
     const invalid = repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
     if (invalid) { throw new Error(invalid); }
     for (const cp of repairs) {
       const previous = cp.repair!.testsAction!.repairedRevision;
       if (previous && previous !== revision) { throw new Error(`Test repair ${runId} already handed off ${previous}`); }
       if (!cp.recording || !cp.repair!.evidenceRecorded || !freshGoalCheckRows(cp.goalCheck).length) {
-        throw new Error(`Record fix evidence for ${cp.name} before handing off test repair ${runId}`);
+        throw new TestsRepairEvidenceMissing(cp.name, runId);
       }
     }
-    if (repairs.every(cp => cp.repair!.testsAction!.repairedRevision === revision)) { return; }
-    const completedAt = new Date().toISOString();
-    const checkpoints = mission.checkpoints.map(cp => repairs.includes(cp) ? { ...cp,
-      repair: { ...cp.repair!, testsAction: { ...cp.repair!.testsAction, completedAt, repairedRevision: revision, implementer: mission.assignee ?? undefined } } } : cp);
-    await this._store.save({ ...mission, checkpoints }, version);
   }
 
   async recordedEvidence(request: OpenRepairCheckpoint) {

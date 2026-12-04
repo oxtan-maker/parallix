@@ -70,7 +70,7 @@ export interface ReviewVerbPorts {
     },
     _executionContext: LiveMissionExecutionContext,
     _expectedVersion?: number,
-  ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null }>;
+  ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null; pending?: boolean }>;
 }
 
 function fail(message: string): never { throw new Error(message); }
@@ -302,7 +302,7 @@ export function createResolveCommand(ports: ReviewVerbPorts) {
       ...(revision ? { resultingRevision: revision } : {}),
     }, executionContext, version);
     if (!result.consumed || !result.ok) { fail(`could not record the implementer resolution: ${result.diagnostic ?? 'unknown error'}`); }
-    fmt.log.plain(fmt.status('PASS', `Recorded ${items.length} resolution(s) for ${slug} (round ${round}).`));
+    fmt.log.plain(fmt.status('PASS', `${result.pending ? 'Submitted' : 'Recorded'} ${items.length} resolution(s) for ${slug} (round ${round}).`));
   };
 }
 

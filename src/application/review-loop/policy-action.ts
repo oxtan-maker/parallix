@@ -2,7 +2,7 @@ import { missionId } from '../../domain/mission.js';
 import { currentReviewIntervention, currentReviewRound, reviewStatus, type Review } from '../../domain/review.js';
 import type { PolicyActionPort, PolicyTestsOutcome, RetainedTestsFailure } from '../ports/verification-policy.js';
 import { agentReviewCoversRevision } from '../approval-coverage.js';
-import { recordedTestsRepairCanRecheck } from '../integrate/test-repair-checkpoints.js';
+import { recordedTestsRepairRecheckFailure } from '../integrate/test-repair-checkpoints.js';
 import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
 import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
@@ -60,8 +60,7 @@ async function dispatchPolicySelection(context: LoopContext, selection: Awaited<
   if (selection.action === 'repair-tests') {
     const recheckRunId = await approvedTestsRecheck(context, revision);
     if (recheckRunId) {
-      context.selectedAction = 'tests';
-      return await runSelectedTests(context, revision, recheckRunId);
+      return await runApprovedTestsRecheck(context, revision, recheckRunId);
     }
     context.selectedTestsRepairRevision = revision;
     return 'repair-tests';
@@ -84,8 +83,13 @@ async function approvedTestsRecheck(context: LoopContext, revision: string): Pro
   const mission = await currentApprovedMission(context, revision);
   if (!mission || currentReviewIntervention(mission.review)) { return null; }
   const failure = context.ports.policyActions?.retainedTestsFailure?.(revision);
-  return failure?.kind === 'ready' && recordedTestsRepairCanRecheck(mission, context.ports.worktree, revision, failure)
+  return failure?.kind === 'ready' && !recordedTestsRepairRecheckFailure(mission, context.ports.worktree, revision, failure)
     ? failure.runId : null;
+}
+
+function runApprovedTestsRecheck(context: LoopContext, revision: string, runId: string): Promise<PolicyTestsStep> {
+  context.selectedAction = 'tests';
+  return runSelectedTests(context, revision, runId);
 }
 
 /** What is decided before the policy is asked: an explicit command, no policy services, or a closed window. */
@@ -160,20 +164,51 @@ export async function runSelectedTestsRepair(context: LoopContext, round: Review
   if (failure.kind !== 'ready') {
     return await stopTestsRepair(context, failure.kind === 'stale' ? 'STALE' : 'MISSING', failure.detail);
   }
-  if (context.state.phase === 'approved') {
-    if (!actions.completeApprovedTestsRepair) {
-      return await stopTestsRepair(context, 'REFUSED', `Approved test repair authority is unavailable for ${slug}.`);
-    }
-    round.approvedTestsRepair = { round: round.attempt, testedRevision: revision, failedGate: failure.failedGate };
-  }
+  if (await bindApprovedTestsRepair(context, round, revision, failure.failedGate)) { return 'stop' as const; }
   round.testsRepairRevision = revision;
   const findings = round.jointAgentFindings || await repairAgentFindings(context, round);
   if (await stopIfControllerSuperseded(context, 'test repair preparation')) { return 'stop' as const; }
   const checkpoints = await openSelectedTestRepair(context, round, failure, revision);
   if (checkpoints === null) { return 'stop' as const; }
-  round.jointRepair = failure.brief + checkpoints + (findings ? `\n\nJoint agent findings: ${findings}` :
+  round.jointRepair = failure.brief + checkpoints + (findings ? `\n\nJoint agent findings: ${findings}\nInclude --finding TESTS --fixed "<evidence>" with your answers to every outstanding finding in one px resolve command.` :
     `\n\nFor a tests-only repair, submit the response with px resolve --slug ${slug} --actor ${context.identities.implementer} --finding TESTS --fixed "<evidence>".`);
-  return await runImplementerPhase(context, round, reviewState);
+  allowApprovedTestsRecheck(context, round, revision, failure.runId, findings);
+  return await runPreparedTestsRepair(context, round, reviewState, revision, failure.runId);
+}
+
+async function runPreparedTestsRepair(context: LoopContext, round: ReviewRound, reviewState: unknown, revision: string, runId: string) {
+  const result = await runImplementerPhase(context, round, reviewState);
+  if (result !== 'repaired' || !round.testsRecheckAccepted) { return result; }
+  const rechecked = await runApprovedTestsRecheck(context, revision, runId);
+  if (rechecked === 'ran') { return 'approved' as const; }
+  return rechecked === 'repaired' ? rechecked : 'stop' as const;
+}
+
+async function bindApprovedTestsRepair(context: LoopContext, round: ReviewRound, revision: string,
+  failedGate: Extract<RetainedTestsFailure, { kind: 'ready' }>['failedGate']): Promise<'stop' | undefined> {
+  if (context.state.phase !== 'approved') { return; }
+  if (!context.ports.policyActions?.completeApprovedTestsRepair) {
+    return await stopTestsRepair(context, 'REFUSED', `Approved test repair authority is unavailable for ${context.slug}.`);
+  }
+  round.approvedTestsRepair = { round: round.attempt, testedRevision: revision, failedGate };
+}
+
+function allowApprovedTestsRecheck(context: LoopContext, round: ReviewRound, revision: string, runId: string,
+  findings: string): void {
+  if (!round.approvedTestsRepair || !round.testsRepairRunId) { return; }
+  if (!findings) {
+    round.jointRepair += '\nIf the approved revision needs only a recheck, keep HEAD unchanged and submit TESTS after recording the evidence. The policy runs the recheck.';
+  }
+  round.validateTestsRecheck = async () => {
+    const mission = await currentApprovedMission(context, revision);
+    if (!mission || currentReviewIntervention(mission.review)) { throw new Error(`The approval no longer covers ${revision}.`); }
+    const retained = context.ports.policyActions!.retainedTestsFailure?.(revision);
+    if (retained?.kind !== 'ready' || retained.runId !== runId) {
+      throw new Error(`Retained test run ${runId} no longer covers ${revision}.`);
+    }
+    const rejection = recordedTestsRepairRecheckFailure(mission, context.ports.worktree, revision, retained);
+    if (rejection) { throw rejection; }
+  };
 }
 
 async function openSelectedTestRepair(context: LoopContext, round: ReviewRound,
@@ -187,7 +222,8 @@ async function openSelectedTestRepair(context: LoopContext, round: ReviewRound,
       return null;
     }
     round.testsRepairRunId = failure.runId;
-    return `\n\nRecord fix evidence with px checkpoint record for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref => `${ref.name} — ${ref.gateKey}`).join('\n')}`;
+    return `\n\nRecord fix evidence for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref =>
+      `${ref.name} — ${ref.gateKey}\npx checkpoint record --name ${ref.name} --criterion "<exact success criterion>" --evidence "<reference>" --next "<next action>"`).join('\n')}`;
   } catch (error) {
     await stopTestsRepair(context, 'REFUSED', String(error));
     return null;

@@ -35,6 +35,7 @@ import {
   changeRevision,
   currentReviewIntervention,
   currentReviewRound,
+  replaceCurrentRound,
   reviewStatus,
   type FindingResolution,
   type ReviewApprovalSource,
@@ -309,6 +310,8 @@ export async function recordImplementerResolution(
     evidence: string;
     resultingRevision: string;
     respondedAt: string;
+    /** Evidence from the controller-validated retained TESTS handoff. */
+    retainedTestsEvidence?: string;
     /** Mission version the caller read; a mismatch fails closed. */
     expectedVersion?: number;
     observedRound?: ReviewRoundObservation;
@@ -322,16 +325,18 @@ export async function recordImplementerResolution(
     const loaded = await readReviewForDecision(slug, store, input.expectedVersion, 'resolve', input.observedRound);
     if (loaded.kind === 'failed') { return loaded.result; }
     const mission = loaded.mission;
+    if (input.retainedTestsEvidence !== undefined) {
+      const review = recordRetainedTestsResponse(mission.review, input);
+      await store.save({ ...mission, review }, loaded.version);
+      return { outcome: 'recorded' };
+    }
     if (reviewStatus(mission.review) !== 'awaiting-implementation') {
       const review = appendReviewPublicationEvents(mission.review, input.publicationEvents);
       if (review !== mission.review) { await store.save({ ...mission, review }, loaded.version); }
       return { outcome: 'unchanged', reason: `review is ${reviewStatus(mission.review)}` };
     }
     const currentRound = currentReviewRound(mission.review);
-    const decision = currentRound.decision;
-    const findings = decision?.kind === 'changes-requested' ? decision.findings : [];
-    const evidence = input.evidence.trim() || `Round resolution for ${slug}`;
-    const resolutions = resolutionsFor(findings, input.itemDispositions, evidence, input.disposition === 'PUSHBACK_ALL');
+    const resolutions = resolutionsForRound(currentRound, input, slug);
     // TASK-2478/criterion 8: a claimed fix on an unchanged revision was NOT addressed; recording it would let a
     // later resume open round 2 on the original revision and approve the finding. A rebuttal (every finding
     // disputed) claims no fix: the renewed review of the same revision is the reviewer's answer.
@@ -352,6 +357,31 @@ export async function recordImplementerResolution(
     return roundWriteFailure(error, 'Implementer resolution write failed');
   }
 }
+function resolutionsForRound(round: ReturnType<typeof currentReviewRound>,
+  input: { itemDispositions: readonly ReviewItemDisposition[]; evidence: string; disposition?: string }, slug: string) {
+  const findings = round.decision?.kind === 'changes-requested' ? round.decision.findings : [];
+  return resolutionsFor(findings, input.itemDispositions, input.evidence.trim() || `Round resolution for ${slug}`, input.disposition === 'PUSHBACK_ALL');
+}
+
+function recordRetainedTestsResponse(review: Review, input: {
+  retainedTestsEvidence?: string; resultingRevision: string; respondedAt: string;
+  publicationEvents?: readonly ReviewEventDraft[];
+}): Review {
+  if (reviewStatus(review) !== 'approved' || currentReviewIntervention(review)) {
+    throw new Error('The review no longer authorizes a retained TESTS response');
+  }
+  const evidence = input.retainedTestsEvidence?.trim();
+  if (!evidence) { throw new Error('A retained TESTS response requires evidence'); }
+  const round = currentReviewRound(review);
+  // TESTS is a policy finding on an approved round. Its answer belongs to
+  // the audit event. Round resolution items reference actual reviewer findings.
+  const rounds = replaceCurrentRound(review, { ...round, response: {
+    kind: 'resolved', respondedAt: input.respondedAt,
+    resultingRevision: changeRevision(input.resultingRevision), resolutions: [],
+  } });
+  return appendReviewPublicationEvents({ ...review, rounds }, input.publicationEvents);
+}
+
 function isChangesRequestedDisposition(value: ReviewDisposition): value is Exclude<ReviewDisposition, 'APPROVED' | 'CHANGES_MADE'> {
   return CHANGES_REQUESTED_DISPOSITIONS.includes(value);
 }

@@ -3,7 +3,7 @@
     "plain": 200000,
     "fastPlain": 200000,
     "covered": 225000,
-    "fastCovered": 280000
+    "fastCovered": 315000
   },
   "integrationSuites": {
     "plainCi": 310000,

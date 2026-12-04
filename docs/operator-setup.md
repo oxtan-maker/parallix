@@ -689,19 +689,26 @@ tests run again to establish a current verdict. If the selected repair loses
 its evidence or the failed case output is unavailable, review stops the repair
 before an implementer starts.
 
-The implementer records fix evidence for each gate and commits the repair before
-handing back the candidate. After a successful handoff, review withdraws approval
-of the prior candidate. If the round has no reviewer verdict yet, review prepares
-the repaired candidate in the same round. POMDP chooses the next action while
-the handed-off checkpoints await verification.
+The implementer records fix evidence for each failed gate and submits the
+resolution with `px resolve`. When the handoff needs a correction, review
+relaunches the selected repair within its existing retry budget. The prompt names
+the rejection and gives the commands to complete the same turn on its original
+checkpoints.
+
+A code fix needs a new commit. After a successful handoff of that commit, review
+withdraws approval of the prior candidate. If the round has no reviewer verdict
+yet, review prepares the repaired candidate in the same round. POMDP chooses the
+next action while the handed-off checkpoints await verification.
 
 After an interrupted handoff, record any missing checkpoint evidence and resume
 in the same worktree. Review can recognize the committed repair after a recorded
-rebase. If the approved revision is unchanged and the retained failed gates
-have fresh evidence from that round, a `repair-tests` selection rechecks the
-candidate through the integration tests action. Parallix reuses eligible passes
+rebase. A TESTS-only handoff can request a recheck on the unchanged approved
+revision. Review validates the original failed run, fresh checkpoint evidence,
+and current approval before it records the TESTS resolution in the round
+history. The policy then rechecks the candidate. Parallix reuses eligible passes
 from that retained failed run when the candidate inputs, gate plan, and toolchain
-still match. It reruns failed and uncovered gates with their configured dependencies.
+still match. It reruns failed and uncovered gates with their configured
+dependencies.
 The new receipt identifies the run and revision that supplied each reused pass.
 A complete passing receipt settles the matching repair checkpoint when the
 repaired gate passed after its fix evidence was recorded. On restart, Parallix

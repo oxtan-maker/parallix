@@ -1,4 +1,3 @@
-import { recognizedFailureReason } from '../../domain/failure-reason.js';
 import type { OperatorReviewSource, ReviewDisposition, ReviewFinding, ReviewItemDisposition } from '../../domain/review.js';
 /**
  * Mechanism ports for the application-owned autonomous review loop.
@@ -27,6 +26,9 @@ import type { ReviewOperatorResumeAssessment } from '../review-recovery.js';
 import type { LiveMissionExecutionContext } from './mission-execution-context.js';
 import type { PolicyActionPort, ReviewStartFacts } from './verification-policy.js';
 import type { ReviewActionHistoryPort } from './review-action-history.js';
+import type { ReviewArtifactPort } from './review-artifacts.js';
+export type { ImplementerArtifactFacts, ReviewArtifactPort, ReviewerArtifactFacts, SelectedRepairResponse } from './review-artifacts.js';
+export { isArtifactInfraFailure } from './review-artifacts.js';
 export type { ReviewStartFacts } from './verification-policy.js';
 
 /* ------------------------------------------------------------------ *
@@ -308,6 +310,7 @@ export interface ReviewPromptFacts {
   readonly humanFeedback?: string;
   /** Joined automated failure evidence for the one current-round repair. */
   readonly jointRepair?: string;
+  readonly responseId?: string;
 }
 
 export interface ReviewAgentLaunch {
@@ -333,39 +336,6 @@ export interface ReviewAgentPort {
   dryRunPrompt(_role: ReviewRole, _facts: ReviewPromptFacts): string;
   /** Best-effort stage telemetry for a completed launch. */
   recordStage(_role: ReviewRole, _state: ReviewLoopState, _identity: { reviewer?: string; implementer?: string }, _launch: AgentLaunchResult | null | undefined): Promise<void>;
-}
-
-/* ------------------------------------------------------------------ *
- * Review artifacts
- * ------------------------------------------------------------------ */
-
-export interface ReviewerArtifactFacts {
-  readonly failureReason?: import('../../domain/failure-reason.js').FailureReason;
-  readonly consumed: boolean;
-  readonly ok?: boolean;
-  readonly diagnostic?: string | null;
-  readonly reviewState?: string | null;
-  readonly reviewFindings?: { id: string; summary: string }[];
-}
-
-export interface ImplementerArtifactFacts {
-  readonly failureReason?: import('../../domain/failure-reason.js').FailureReason;
-  readonly consumed: boolean;
-  readonly ok?: boolean;
-  readonly diagnostic?: string | null;
-  readonly disposition?: string | null;
-  readonly changedRevision?: boolean;
-}
-
-/** Workflow output written by the reviewer and implementer for this round. */
-export interface ReviewArtifactPort {
-  consumeReviewer(_reviewer: string, _state?: ReviewLoopState, _launch?: AgentLaunchResult | null): Promise<ReviewerArtifactFacts>;
-  consumeImplementer(_implementer: string, _state?: ReviewLoopState): Promise<ImplementerArtifactFacts>;
-}
-
-/** A downstream publication/storage rejection is an explicit producer fact. */
-export function isArtifactInfraFailure(reason: unknown): boolean {
-  return recognizedFailureReason(reason)?.code === 'infrastructure';
 }
 
 /* ------------------------------------------------------------------ *

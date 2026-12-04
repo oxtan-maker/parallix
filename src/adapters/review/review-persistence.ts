@@ -93,8 +93,7 @@ export function bindReviewPersistence(store: MissionStore | null, lifecycleServi
  */
 export function reviewLoopBindings(store: MissionStore, lifecycleService?: MissionLifecycleService | null, sessionMarkerPort?: SessionMarkerPort | null) {
   const persistence = bindReviewPersistence(store, lifecycleService, sessionMarkerPort);
-  // The loop's completion signal is the same persisted conversation written by
-  // `px verdict`/`px resolve`; artifact files are not a production input here.
+  // Ordinary review completion comes from the persisted conversation.
   const reviewerOutput = async (
     slug: string,
     reviewer: string,
@@ -144,6 +143,7 @@ export function reviewLoopBindings(store: MissionStore, lifecycleService?: Missi
     implementer: string,
     options: Parameters<typeof consumeImplementerArtifacts>[2],
   ) => {
+    if (options.selectedResponse) { return persistence.consumeImplementerArtifacts(slug, implementer, options); }
     const worktree = options.executionContext.missionWorktree;
     const state = await persistence.readReviewState(slug, worktree);
     if (!state) { return { consumed: false }; }

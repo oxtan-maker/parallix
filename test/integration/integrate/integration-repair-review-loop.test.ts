@@ -426,6 +426,7 @@ test('review-owned gate repair withdraws the prior approval and continues on the
   });
   const settled = await fixture.load();
   assert.equal(code, 0, output.join('\n'));
+  assert.ok(output.some(line => line.includes(`Submitted 1 resolution(s) for ${fixture.slug} (round 1).`)));
   assert.deepEqual(launches, ['repair', 'review'], output.join('\n'));
   assert.equal(settled.status, 'review');
   assert.equal(settled.review?.rounds.length, 2);

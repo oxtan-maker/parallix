@@ -61,6 +61,7 @@ export function createPolicyActionPort(input: {
     },
     openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, missionWorktree, revision, failure),
     completeTestsRepair: (runId, revision) => repairs.completeTestsRepair(slug, runId, revision),
+    validateTestsRepair: (runId, revision) => repairs.validateTestsRepair(slug, runId, revision),
     reconcileTestsCheckpoints: async () => {
       const checkout = integration.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree });
       const candidate = integration.gates.captureFinalIntegrationTree(checkout);

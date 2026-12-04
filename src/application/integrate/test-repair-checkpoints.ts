@@ -2,7 +2,7 @@ import { missionId, type Mission } from '../../domain/mission.js';
 import { passingIntegrationReceiptApplies } from '../../domain/integration-validation-policy.js';
 import { isUnpaidPolicyTestsRepair, policyTestsEvidencePredatesExecution,
   policyTestsRepairOccurrence, sameRepairAuthority, verifiedPolicyTestsReceipt } from '../../domain/repair-coverage.js';
-import { repairContractFailure, RepairCheckpointService } from '../repair-checkpoint-service.js';
+import { repairContractFailure, RepairCheckpointService, TestsRepairEvidenceMissing } from '../repair-checkpoint-service.js';
 import { freshGoalCheckRows, type CheckpointData } from '../../domain/checkpoint.js';
 import { currentImplementerPaused, currentReviewRound, type ReviewRound } from '../../domain/review.js';
 import { reviewedChangeCovers, type ChangeIdentityPort } from '../approval-coverage.js';
@@ -17,20 +17,27 @@ type SettledRun = Run & { gateRunId: string; startedAt: string; finishedAt: stri
 type Candidate = { checkout: string; revision: string | null; target: string };
 
 /** A repair recorded by the current approved round can be checked on the unchanged failed revision. */
-export function recordedTestsRepairCanRecheck(mission: Mission, checkout: string, revision: string,
-  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>): boolean {
+export function recordedTestsRepairRecheckFailure(mission: Mission, checkout: string, revision: string,
+  failure: Extract<RetainedTestsFailure, { kind: 'ready' }>): Error | null {
   const { checkpoints, declaredGates, successCriteria, review } = mission;
-  if (!review || repairContractFailure(checkpoints, declaredGates, successCriteria)) { return false; }
+  if (!review) { return new Error('Review authority is unavailable for the retained test repair.'); }
+  const invalid = repairContractFailure(checkpoints, declaredGates, successCriteria);
+  if (invalid) { return new Error(invalid); }
   const round = currentReviewRound(review);
   const scope = { missionId: mission.id, worktree: checkout, failureRevision: revision, runId: failure.runId };
   const pending = checkpoints.filter(cp => isUnpaidPolicyTestsRepair(cp, scope) && policyTestsRepairOccurrence(cp, scope));
-  return pending.length > 0 && pending.length === failure.failedGates.length && failure.failedGates.every(gate => {
+  const stale = () => new Error(`The original repair checkpoints no longer match retained test run ${failure.runId} on ${revision}.`);
+  if (!pending.length || pending.length !== failure.failedGates.length) { return stale(); }
+  for (const gate of failure.failedGates) {
     const matches = pending.filter(cp => cp.repair!.gateKey === gate.key && cp.repair!.command === gate.command);
-    if (matches.length !== 1) { return false; }
+    if (matches.length !== 1) { return stale(); }
     const [cp] = matches;
-    return !cp.repair!.testsAction!.completedAt && !cp.repair!.testsAction!.repairedRevision && cp.repair!.evidenceRecorded
-      && Boolean(recordingForTurn(cp, round)) && freshGoalCheckRows(cp.goalCheck).length > 0;
-  });
+    if (cp.repair!.testsAction!.completedAt || cp.repair!.testsAction!.repairedRevision) { return stale(); }
+    if (!cp.repair!.evidenceRecorded || !recordingForTurn(cp, round) || !freshGoalCheckRows(cp.goalCheck).length) {
+      return new TestsRepairEvidenceMissing(cp.name, failure.runId);
+    }
+  }
+  return null;
 }
 
 /** The active approval, completed occurrence, and live candidate must describe one repair. */

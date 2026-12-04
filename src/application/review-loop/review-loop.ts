@@ -416,6 +416,7 @@ async function settleApproval(context: LoopContext): Promise<'done' | 'repaired'
     if (tests === 'ran') { continue; }
     if (tests === 'repair-tests') {
       const result = await runSelectedTestsRepair(context, new ReviewRound(context.state.round, context), context.state.disposition);
+      if (result === 'approved') { continue; }
       return result === 'repaired' ? 'repaired' : 'done';
     }
     return tests === 'repaired' ? 'repaired' : 'done';

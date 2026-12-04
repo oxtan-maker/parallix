@@ -9,7 +9,9 @@ import type { postComment, getComments } from './review-adapter.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { readReviewState, writeReviewState } from './review-state.js';
 import type { MissionStore } from '../../application/domain-ports.js';
-import { parseResolutionDispositions, type ReviewItemDisposition } from '../../domain/review.js';
+import { currentReviewRound, parseResolutionDispositions, type ReviewItemDisposition } from '../../domain/review.js';
+import { missionId } from '../../domain/mission.js';
+import type { ImplementerArtifactFacts, SelectedRepairResponse } from '../../application/ports/review-round.js';
 import { createEvent, consumeHumanNotes, VALID_EVENT_TYPES, CreateEventParams, CreateEventOptions, CreateEventResult } from './review-events.js';
 import { recordImplementerResolution } from './review-round.js';
 import { type ReviewStateReader, reviewArtifactPath, staleReviewWrite, renderResolution, resolveArtifactRead, resolveArtifactDir, readArtifactFile, deleteArtifactFile, normalizeDisposition, headRevision } from './review-artifact-files.js';
@@ -19,6 +21,8 @@ import { resolveProviderEnabled, type RepoEventFn } from './review-reviewer-arti
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
 import { reviewPublicationReference, type ReviewEventDraft } from './review-publication.js';
 import { artifactPublicationRevision } from './review-artifact-publication.js';
+import { inProcessResponseId, readSelectedResolution, submitSelectedResolution, type SubmittedResolution,
+  type ImplementerResolutionOutput } from './selected-review-response.js';
 
 type ImplementerArtifactOptions = {
   executionContext: LiveMissionExecutionContext;
@@ -45,17 +49,66 @@ type ImplementerArtifactOptions = {
    * dispositions reach the domain typed, and the round-summary Markdown is
    * rendered here for the event body rather than parsed back out of it.
    */
-  output?: {
-    items: readonly ReviewItemDisposition[];
-    evidence: readonly string[];
-    blockedReason?: string | null;
-    disposition: string;
-    resultingRevision?: string;
-  };
+  output?: ImplementerResolutionOutput;
   /** Mission version the caller read; threaded to the recorder so a stale resolution fails closed. */
   expectedVersion?: number;
   configuration?: ParallixConfiguration;
+  selectedResponse?: SelectedRepairResponse;
 };
+
+function rejectResponse(diagnostic: string): ImplementerArtifactFailure {
+  return { consumed: true, ok: false, diagnostic };
+}
+
+function checkFindingAnswers(output: ImplementerResolutionOutput, selected: SelectedRepairResponse, findings: readonly string[]) {
+  const answers = new Map(output.items.map(item => [String(item.findingId).toUpperCase(), item.kind]));
+  if (answers.size !== output.items.length) { return rejectResponse('Submit exactly one resolution per finding.'); }
+  const required = new Set([...selected.requiredFindings, ...findings]);
+  const missing = [...required].filter(id => !answers.has(id.toUpperCase()));
+  if (missing.length) { return rejectResponse(`Missing resolutions for ${missing.join(', ')}.`); }
+  if (selected.tests && answers.get('TESTS') === 'pushed_back') {
+    return { ...rejectResponse('The implementer disputed the retained test failure.'), repairRefused: true };
+  }
+  if (selected.tests && answers.get('TESTS') !== 'fixed') { return rejectResponse('Submit a fixed response for TESTS.'); }
+  return null;
+}
+
+async function validateSelectedResolution(slug: string, implementer: string, submission: SubmittedResolution,
+  options: ImplementerArtifactOptions, selected: SelectedRepairResponse): Promise<ImplementerArtifactFacts> {
+  const { output, revision } = submission;
+  const head = (options.headRevisionFn ?? headRevision)(options.executionContext.missionWorktree);
+  if (submission.actor !== implementer || !head || revision !== head || (output.resultingRevision && output.resultingRevision !== head)) {
+    return rejectResponse('The response must name the selected implementer and the current committed revision.');
+  }
+  if (output.disposition === 'BLOCKED' || output.disposition === 'PARKED') {
+    return { consumed: true, ok: true, disposition: output.disposition };
+  }
+  const findings = await selectedRoundFindings(slug, options.missionStore);
+  const incomplete = checkFindingAnswers(output, selected, findings);
+  if (incomplete) { return incomplete; }
+  return validateSelectedRevision(output, selected, head);
+}
+
+async function selectedRoundFindings(slug: string, store: MissionStore | null | undefined): Promise<readonly string[]> {
+  const loaded = await store?.load(missionId(slug));
+  const decision = loaded?.kind === 'found' && loaded.mission.review ? currentReviewRound(loaded.mission.review).decision : null;
+  return decision?.kind === 'changes-requested' ? decision.findings.map(finding => finding.id) : [];
+}
+
+async function validateSelectedRevision(output: ImplementerResolutionOutput, selected: SelectedRepairResponse,
+  head: string): Promise<ImplementerArtifactFacts> {
+  const testsOnly = selected.approved && output.disposition === 'CHANGES_MADE' && output.items.length === 1
+    && output.items[0].findingId.toUpperCase() === 'TESTS' && output.items[0].kind === 'fixed';
+  if (head === selected.originalRevision && testsOnly && selected.validateTestsRecheck) {
+    const rejection = await selected.validateTestsRecheck();
+    return rejection ?? { consumed: true, ok: true, disposition: output.disposition, testsOnly, resultingRevision: head };
+  }
+  if (output.disposition === 'CHANGES_MADE' && head === selected.originalRevision) {
+    return rejectResponse('A claimed code fix needs a new committed revision.');
+  }
+  const invalidEvidence = await selected.validateCommittedTestsEvidence?.(head);
+  return invalidEvidence ?? { consumed: true, ok: true, disposition: output.disposition, resultingRevision: head };
+}
 
 type ResolvedImplementerArtifactSet = {
   resolution: string | null;
@@ -63,8 +116,6 @@ type ResolvedImplementerArtifactSet = {
   resolutionPath: string;
   dispositionPath: string;
 };
-
-/** Provider flag precedence: explicit > forgejo alias > worktree config. */
 
 function typedImplementerArtifactSet(slug: string, tmpDir: string, output: { items: readonly ReviewItemDisposition[]; evidence: readonly string[]; blockedReason?: string | null; disposition: string }): ResolvedImplementerArtifactSet {
   return {
@@ -85,8 +136,6 @@ function resolveImplementerArtifactSet(slug: string, options: { tmpDir: string; 
     dispositionPath: dispositionResolved.path,
   };
 }
-
-/** Persist the reviewer findings and outcome events to the repo store. */
 
 type ImplementerArtifactFailure = { consumed: true; ok: false; failureReason?: FailureReason; diagnostic: string };
 
@@ -139,7 +188,7 @@ function parseImplementerResolution(resolution: string, disposition: string): { 
 async function closeImplementerRound(slug: string, context: {
   disposition: string; itemDispositions: ReviewItemDisposition[]; worktree: string;
   implementer: string; round: number; phase: ReviewPhase; resolution: string; blockedReason: string | null; providerEnabled: boolean;
-  revision: string; options: ImplementerArtifactOptions; log: (_msg: string) => void; error: (_msg: string) => void;
+  revision: string; testsRecheck: boolean; options: ImplementerArtifactOptions; log: (_msg: string) => void; error: (_msg: string) => void;
 }): Promise<ImplementerArtifactFailure | null> {
   const { disposition, itemDispositions, options, log, error } = context;
   const recordImplementerResolutionFn = options.recordImplementerResolutionFn || recordImplementerResolution;
@@ -149,8 +198,9 @@ async function closeImplementerRound(slug: string, context: {
     disposition,
     evidence: `${disposition} — implementer round summary for ${slug}`,
     resultingRevision,
+    ...(context.testsRecheck ? { retainedTestsEvidence: options.output?.evidence.join('\n') ?? '' } : {}),
     respondedAt: new Date().toISOString(),
-    publicationEvents: context.providerEnabled ? implementerPublicationEventDrafts({
+    publicationEvents: context.providerEnabled || context.testsRecheck ? implementerPublicationEventDrafts({
       slug, implementer: context.implementer, round: context.round, phase: context.phase,
       resolution: context.resolution, disposition, itemDispositions, blockedReason: context.blockedReason,
       providerEnabled: context.providerEnabled, revision: resultingRevision,
@@ -291,17 +341,19 @@ function prepareImplementerArtifacts(slug: string, options: ImplementerArtifactO
 async function publishImplementerArtifacts(context: {
   slug: string; implementer: string; round: number; phase: ReviewPhase; resolution: string; disposition: string;
   itemDispositions: ReviewItemDisposition[]; blockedReason: string | null; providerEnabled: boolean;
-  worktree: string; revision: string; options: ImplementerArtifactOptions; log: (_message: string) => void; error: (_message: string) => void;
+  worktree: string; revision: string; testsRecheck: boolean; options: ImplementerArtifactOptions; log: (_message: string) => void; error: (_message: string) => void;
 }): Promise<ImplementerArtifactFailure | null> {
   const { slug, implementer, round, phase, resolution, disposition, itemDispositions, blockedReason,
     providerEnabled, worktree, revision, options, log, error } = context;
-  const persisted = await persistImplementerEvents({
-    slug, implementer, round, phase, resolution, disposition, itemDispositions, blockedReason,
-    createEventFn: options.createEventFn || createEvent, executionContext: options.executionContext, log, error,
-    missionStore: options.missionStore,
-    providerEnabled, revision,
-  });
-  if (!persisted.ok) { return { consumed: true, ok: false, diagnostic: persisted.diagnostic }; }
+  if (!context.testsRecheck) {
+    const persisted = await persistImplementerEvents({
+      slug, implementer, round, phase, resolution, disposition, itemDispositions, blockedReason,
+      createEventFn: options.createEventFn || createEvent, executionContext: options.executionContext, log, error,
+      missionStore: options.missionStore,
+      providerEnabled, revision,
+    });
+    if (!persisted.ok) { return { consumed: true, ...persisted }; }
+  }
   await consumeImplementerHumanNotes(slug, implementer, providerEnabled, worktree, options, log, error);
   if (!providerEnabled) {
     log(fmt.status('INFO', `Review provider disabled; skipping PR mirroring for ${slug}`));
@@ -316,12 +368,44 @@ export async function consumeImplementerArtifacts(
   slug: string,
   implementer: string,
   options: ImplementerArtifactOptions
-): Promise<{ consumed: boolean; failureReason?: FailureReason; ok?: boolean; disposition?: string | null; diagnostic?: string | null }> {
+): Promise<ImplementerArtifactFacts & { pending?: boolean }> {
+  const worktree = options.executionContext.missionWorktree;
+  const responseId = options.configuration?.forwardedEnvironment.PARALLIX_REVIEW_RESPONSE_ID
+    ?? inProcessResponseId(slug, worktree);
+  if (options.output && responseId) {
+    const revision = (options.headRevisionFn ?? headRevision)(worktree);
+    return submitSelectedResolution(slug, worktree, responseId,
+      { actor: implementer, revision, output: options.output, expectedVersion: options.expectedVersion });
+  }
+  if (options.selectedResponse) { return consumeSelectedResolution(slug, implementer, options, options.selectedResponse); }
+  return recordImplementerArtifacts(slug, implementer, options);
+}
+
+async function consumeSelectedResolution(slug: string, implementer: string, options: ImplementerArtifactOptions,
+  selected: SelectedRepairResponse): Promise<ImplementerArtifactFacts> {
+  const submitted = readSelectedResolution(slug, options.executionContext.missionWorktree, selected.id,
+    options.readArtifactFn, options.deleteArtifactFn);
+  if (!submitted) { return { consumed: false }; }
+  if ('diagnostic' in submitted) { return rejectResponse(submitted.diagnostic); }
+
+  // Bind the eventual audit write to the snapshot that precedes validation.
+  const loaded = await options.missionStore?.load(missionId(slug));
+  const expectedVersion = submitted.expectedVersion ?? (loaded?.kind === 'found' ? loaded.version : undefined);
+  const stale = await staleReviewWrite(slug, expectedVersion, options.missionStore);
+  if (stale) { return rejectResponse(stale); }
+  const validated = await validateSelectedResolution(slug, implementer, submitted, options, selected);
+  if (!validated.ok) { return validated; }
+  const recorded = await recordImplementerArtifacts(slug, implementer, {
+    ...options, expectedVersion, output: { ...submitted.output, resultingRevision: submitted.revision },
+  }, Boolean(validated.testsOnly));
+  return recorded.ok ? { ...recorded, testsOnly: validated.testsOnly, resultingRevision: submitted.revision } : recorded;
+}
+
+async function recordImplementerArtifacts(slug: string, implementer: string, options: ImplementerArtifactOptions,
+  testsRecheck = false): Promise<ImplementerArtifactFacts> {
   const { log, error, deleteArtifactFn, worktree, providerEnabled, artifacts, disposition, hasAny } = prepareImplementerArtifacts(slug, options);
 
-  if (!hasAny) {
-    return { consumed: false };
-  }
+  if (!hasAny) { return { consumed: false }; }
   if (!artifacts.resolution || !disposition) {
     return reportIncompleteImplementerArtifacts({ slug, resolution: artifacts.resolution, disposition, resolutionPath: artifacts.resolutionPath, dispositionPath: artifacts.dispositionPath, providerEnabled: Boolean(providerEnabled), error });
   }
@@ -353,14 +437,14 @@ export async function consumeImplementerArtifacts(
   if (disposition !== 'BLOCKED') {
     const closed = await closeImplementerRound(slug, {
       disposition, itemDispositions, worktree, implementer, round, phase, resolution: artifacts.resolution,
-      blockedReason, providerEnabled: Boolean(providerEnabled), revision: publication.revision, options, log, error,
+      blockedReason, providerEnabled: Boolean(providerEnabled), revision: publication.revision, testsRecheck, options, log, error,
     });
     if (closed) { return closed; }
   }
 
   const publicationFailure = await publishImplementerArtifacts({
     slug, implementer, round, phase, resolution: artifacts.resolution, disposition, itemDispositions, blockedReason,
-    providerEnabled: Boolean(providerEnabled), worktree, revision: publication.revision, options, log, error,
+    providerEnabled: Boolean(providerEnabled), worktree, revision: publication.revision, testsRecheck, options, log, error,
   });
   if (publicationFailure) { return publicationFailure; }
 
