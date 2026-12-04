@@ -317,6 +317,12 @@ export class SqliteMissionStore implements MissionStore {
     mission = normalizeStoredMission(mission);
     await this.validateDefectAttribution(mission);
     const nextVersion = await writeMissionRoot(this.db, mission, expectedVersion);
+    // Legacy assessments are retained history rather than inputs to the current Review.
+    const assessments = expectedVersion !== null && mission.review
+      ? await this.db.query<{ round_number: number; started_at: string; revision: string; assessment: string }>(
+        `SELECT round_number, started_at, revision, integration_repair_assessment AS assessment
+         FROM mission_review_rounds WHERE mission_id = ? AND integration_repair_assessment IS NOT NULL`, [mission.id])
+      : [];
     if (expectedVersion !== null) { await this.clearAggregateValues(mission); }
 
     mission = alignStoredCriteria(mission);
@@ -325,6 +331,12 @@ export class SqliteMissionStore implements MissionStore {
     await checkpointHistory.append(mission);
     await checkpointHistory.captureRounds(mission);
     await this.valueWriter.insert(mission);
+    for (const recorded of assessments) {
+      await this.db.execute(
+        `UPDATE mission_review_rounds SET integration_repair_assessment = ?
+         WHERE mission_id = ? AND round_number = ? AND started_at = ? AND revision = ?`,
+        [recorded.assessment, mission.id, recorded.round_number, recorded.started_at, recorded.revision]);
+    }
     return nextVersion;
   }
 

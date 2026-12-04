@@ -23,6 +23,7 @@ const REQUIRED_PATHS = [
   'build/asset-manifest.json',
   'build/manifest.sha256',
   'build/package.json',
+  'build/prompts/repair.md',
   'build/sbom.json',
   'build/web/index.html',
   'build/web/manifest.json',

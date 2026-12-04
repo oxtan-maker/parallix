@@ -32,6 +32,7 @@ import {
   loadEffectiveConfig,
   isRegisteredAgentRoute,
   resolveAgentModel,
+  resolveAgentRouteFallbacks,
   resolveIntegrationMode,
   resolveTaskProvider,
   resolvePromptConfiguration,
@@ -87,6 +88,20 @@ test('configured exact agent routes keep model, provider and agent distinct (px-
   }
 });
 
+test('route fallback configuration requires two distinct registered pins (px-0097.07)', () => {
+  const routes = [{ agent: 'opencode', provider: 'one', model: 'vendor/main' },
+    { agent: 'pi', provider: 'two', model: 'alternate' }];
+  const primary = 'opencode:one/vendor/main';
+  const routeFallbacks = { [primary]: 'pi:two/alternate' };
+  withConfig({ adapters: { agents: { routes, routeFallbacks } } }, root => {
+    assert.deepEqual(resolveAgentRouteFallbacks(root), routeFallbacks);
+  });
+  for (const invalid of [[primary], { [primary]: primary }, { [primary]: 'pi:two/missing' }, { missing: primary }]) {
+    const config = { adapters: { agents: { routes, routeFallbacks: invalid } } };
+    assert.ok(validateWorkflowConfig(config).some(issue => issue.startsWith('adapters.agents.routeFallbacks')));
+  }
+});
+
 test('policy loader pins canonical identity across artifact replacement (TASK-2859.06)', () => {
   let reads = 0;
   let input = JSON.stringify(fixture());
@@ -123,6 +138,12 @@ test('repository pins the recalculated time-objective contract-v2 artifact (TASK
 test('effective config rejects missing, unreadable and invalid configured artifacts (TASK-2887.01, TASK-2859.06)', () => {
   withConfig({ verificationPolicy: { artifact: 'policy.json' } }, root => {
     const artifact = path.join(root, 'policy.json');
+    fs.writeFileSync(artifact, JSON.stringify(fixture()));
+    assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, { artifact: 'policy.json' });
+    assert.deepEqual(loadEffectiveConfig(root).verificationPolicy, { artifact: 'policy.json' });
+    fs.writeFileSync(artifact, JSON.stringify({ ...fixture(), schemaVersion: 1 }));
+    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*schema-version/);
+    fs.unlinkSync(artifact);
     assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is missing \(ENOENT\)/);
     fs.mkdirSync(artifact);
     assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is unreadable \(EISDIR\)/);
@@ -131,8 +152,6 @@ test('effective config rejects missing, unreadable and invalid configured artifa
     assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*invalid-json/);
     fs.writeFileSync(artifact, '{}');
     assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*missing-field/);
-    fs.writeFileSync(artifact, JSON.stringify({ ...fixture(), schemaVersion: 1 }));
-    assert.throws(() => loadEffectiveConfig(root), /verificationPolicy\.artifact .* is invalid: .*schema-version/);
   });
 });
 
@@ -282,12 +301,12 @@ describe("integration.mode configuration", () => {
     }
   });
 
-  test('the public schema enum accepts exactly the three supported integration modes', () => {
+  test('the public schema enum allows local integration', () => {
     const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8')) as {
       properties: { integration: { properties: { mode: { enum: string[] } } } };
     };
     assert.deepEqual(schema.properties.integration.properties.mode.enum, [...INTEGRATION_MODES]);
-    assert.deepEqual([...INTEGRATION_MODES], ['local', 'github-publish', 'github-pr']);
+    assert.deepEqual([...INTEGRATION_MODES], ['local']);
     assert.equal(DEFAULT_INTEGRATION_MODE, 'local');
   });
 
@@ -295,14 +314,14 @@ describe("integration.mode configuration", () => {
     withConfig({ integration: { mode: 'gitlab-mr' } }, root => {
       assert.throws(() => resolveIntegrationMode(root), (error: Error) => {
         assert.match(error.message, /"gitlab-mr"/);
-        assert.match(error.message, /\{ local, github-publish, github-pr \}/);
+        assert.match(error.message, /\{ local \}/);
         return true;
       });
     });
     assert.deepEqual(validateWorkflowConfig({ integration: { mode: 'gitlab-mr' } }).length, 1);
     assert.match(
       validateWorkflowConfig({ integration: { mode: 'gitlab-mr' } })[0],
-      /integration\.mode "gitlab-mr" is not a supported integration mode\. Allowed values: \{ local, github-publish, github-pr \}/,
+      /integration\.mode "gitlab-mr" is not a supported integration mode\. Allowed values: \{ local \}/,
     );
   });
 
@@ -316,7 +335,7 @@ describe("integration.mode configuration", () => {
   test('parseIntegrationMode treats absent input as local and rejects unknown input', () => {
     assert.equal(parseIntegrationMode(undefined), 'local');
     assert.equal(parseIntegrationMode(null), 'local');
-    assert.equal(parseIntegrationMode('github-pr'), 'github-pr');
+    assert.equal(parseIntegrationMode('local'), 'local');
     assert.throws(() => parseIntegrationMode(7), /is not a supported integration mode/);
     assert.equal(parseIntegrationMode(DEFAULT_INTEGRATION_MODE), DEFAULT_INTEGRATION_MODE);
     assert.throws(() => parseIntegrationMode('bogus'), /not a supported integration mode/);

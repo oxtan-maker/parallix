@@ -168,8 +168,10 @@ async function classifierLifecycle(t: TestContext, generalReviewers: 1 | 2, reco
     process.env.FORGEJO_REPO = 'human/probe';
     process.env.FORGEJO_AUTHORIZED_APPROVER = 'human';
     const hooksPath = path.join(root, 'empty-hooks');
-    git(root, '-c', `core.hooksPath=${hooksPath}`, 'clone', '--branch', 'main', '--origin', 'review', provider.remote, repo);
-    git(repo, 'config', 'core.hooksPath', hooksPath);
+    // The disposable clone and its linked worktree are removed at teardown.
+    // Avoid spawning automatic Git maintenance after their commits and fetches.
+    git(root, 'clone', '--config', `core.hooksPath=${hooksPath}`, '--config', 'maintenance.auto=false',
+      '--branch', 'main', '--origin', 'review', provider.remote, repo);
     write(path.join(repo, 'config/time-policy.json'), JSON.stringify(reviewJoinPolicyArtifact({ allowMerge: true })));
     write(path.join(repo, 'workflow.config.json'), JSON.stringify({ product: { name: 'classifier-lifecycle', targetUser: 'tests' },
       verificationPolicy: { artifact: 'config/time-policy.json' }, adapters: {

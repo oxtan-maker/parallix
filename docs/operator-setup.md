@@ -356,6 +356,11 @@ rebase, `--continue`, `--abort` and `--skip` are listed with what each one
 discards. Parallix runs none of these commands. Once the blockers are cleared,
 retry with `px integrate <slug> --dry-run`.
 
+Preflight also stops when an uncommitted receiving-checkout path overlaps the
+landing payload or the files written during closeout. It names the exact paths
+so you can resolve the local edits before retrying. It preserves unrelated local
+changes by stashing them temporarily during landing.
+
 When the squash landed but restoring the temporarily stashed checkout changes
 conflicted, the report confirms the landing from HEAD and names the one stash
 Parallix created, identified by reference, object and marker. Verify that
@@ -416,7 +421,8 @@ revision stays in review history.
 
 An active mission with a completed tests-repair checkpoint for the current
 approved round and checked-out repair can withdraw the stale approval
-automatically. Review preparation submits the repaired candidate, then the
+automatically. `px active` hands that committed repair directly to Review.
+Review preparation submits the repaired candidate, then the
 pinned policy selects verification. A retry through `px review` resumes the
 recorded round and returns verification to the policy. This also works with
 the review provider disabled. A repair reported as blocked or parked stays
@@ -433,6 +439,16 @@ the tests action exposes the change. The old judgment and verification history
 remain available. `px integrate` directs the operator back to `px review` when a
 stale approval blocks landing.
 
+When an approved round still has a retained gate repair, run `px review <slug>`
+directly. It withdraws the approval before resuming the exact failed check.
+Review submission, `px active`, and the Board direct you to that command and
+preserve the approval. `px active` stops before starting an implementer.
+
+When Review has recorded an intervention, `px active` shows the reason and
+directs you to `px review <slug>` before it starts an implementer. The Board
+uses the same Review recovery. Check `px status <slug>` if recovery reports
+that owned work has yet to settle.
+
 If coverage is unknown, restore access to the reported revision and retry
 `px review`. If the command reports a human-only blocker, inspect
 `px status <slug>` and resolve the recorded blocker before retrying.
@@ -445,6 +461,8 @@ approval must be revoked before changing implementer.
 Rebase recovery uses the database-assigned Mission implementer even before a
 review round exists. Missing identity or an unreadable database stops recovery;
 replayed task files cannot replace that identity.
+While Git has a paused rebase, review entry and submission direct you to
+`px rebase <slug>` before they open or reset a round.
 
 Review preparation publishes with the actual implementer's credentials and stops if the
 Mission and review disagree about that identity. Missing implementer credentials
@@ -490,6 +508,8 @@ same identity must publish a fresh result before it counts again. An implementer
 reviewer's assignment. After a repair, successful preparation returns an undecided
 round to review and retains earlier findings and implementer responses. The
 recorded policy, with the reason for any fallback, appears in the review output.
+If Forgejo rejects the repaired branch push because its lease is stale, Parallix
+fetches the review branch and retries with the freshly observed revision.
 On an eligible re-review, Jev is attempted before general reviewers. A supported
 exact-revision clear replaces one selected general approval. One general reviewer
 still settles a two-reviewer policy, while Jev alone satisfies a one-reviewer
@@ -505,16 +525,20 @@ that action explicitly. Otherwise, human inspection in Forgejo or through
 `px integrate` stays optional.
 
 When provider mirroring is enabled, accepted findings, decisions and responses
-are recorded locally before their PR publication is attempted. A rejected or
-interrupted publication remains visible in text and JSON status and prevents the
-review loop from consuming that event. Retrying review reconciles the existing PR
-marker and completes the same publication without posting it twice.
+are recorded locally before their PR publication is attempted. Concurrent
+reviewers settle their own publications as each provider result arrives. Review
+recovery waits for an in-flight publication within its claim lease before
+continuing. A rejected or interrupted publication remains visible in text and
+JSON status and prevents the review loop from consuming that event. Retrying
+review reconciles the existing PR marker and completes the same publication
+without posting it twice.
 
 A launcher fallback counts only as the family that actually reviewed the change,
 even when that family already has a reviewer slot. Usage-blocked reviewers are
-unavailable even when their launcher is installed. Resume and explicit approval
-submission recheck availability: when only one independent reviewer remains,
-one approval is enough. That recheck also reconsiders a reviewer recorded as
+unavailable even when their launcher is installed. Review rechecks availability
+on resume, on explicit approval submission, and after a provider outage during
+launch. When only one independent reviewer remains, one approval is enough.
+The resume check also reconsiders a reviewer recorded as
 unavailable earlier once it can run again. A saved approval can complete that reduced requirement
 without another verdict, including one submitted by a reviewer retry that then
 stopped without further output. If the approval transition is interrupted, resume with `px review <slug>`
@@ -529,8 +553,9 @@ the Jev decision ID, exact revision, and reviewer it replaces. The TUI card
 shows Jev and the reviewer it replaces. A degraded one-reviewer or fresh same-agent policy names
 its reason; failed runs and blocking findings name the blocker and the next
 operator command. When human review is next, the card, lane, status output and
-attention queue show the same recorded reason. This projection does not
-introduce a waiting-for-human lifecycle state.
+attention queue show the same recorded reason. When an approved review still
+owes configured integration tests, the attention queue offers `px review`
+until the current candidate has a passing integration receipt.
 
 Complete an explicit human turn with `px verdict`. An approval records the
 human pass on the current round and returns that round to POMDP. When POMDP
@@ -554,8 +579,13 @@ and the current integration test status.
 `px integrate <slug>` can complete that human turn when the current change
 already has both an agent approval and a complete passing integration-test
 action. The command records one human approval and moves the mission to
-integration before continuing the normal landing workflow. With Forgejo review
-enabled, Parallix publishes the operator's approval when the PR head matches
+integration before continuing the normal landing workflow. On the Web board,
+Integrate from review becomes available once the current integration tests pass.
+Use Review to resume verification while the tests are outstanding. If an
+Integrate request resumes verification, human approval stays pending. Use
+Integrate again once the current change has both an agent approval and passing tests.
+
+With Forgejo review enabled, Parallix publishes the operator's approval when the PR head matches
 the reviewed revision or the verified landing candidate. This supports a
 local rebase that preserves review and test coverage. The command records the
 human pass for the verified candidate after provider publication and then
@@ -574,6 +604,8 @@ approval and passing integration tests, the operator can still approve and
 land with `px integrate <slug>`. If verification remains outstanding, the
 command reports the missing evidence and the stop. Use `px review <slug>`
 to acknowledge the stop and resume verification once owned work has settled.
+If review preparation encounters a paused round, it reports the recorded stop
+before starting gates or submitting another round.
 If action history was unavailable, retry integration after it recovers and
 review resumes.
 
@@ -587,6 +619,9 @@ available for ordinary work; conflict resolution does not resume its conversatio
 or read or change its saved session marker. Recorded review decisions and
 pending human review do not block the resolver. After Git finishes, approval
 coverage determines whether the rebased change needs fresh review.
+If the recorded implementer is blocked, Parallix selects an available
+replacement through the mission's Active agent policy. If every eligible
+replacement is unavailable, the rebase stays paused and reports the block.
 
 The resolver completes the Git rebase and runs the repository's verification
 against the final repaired tree. A failed repository check stops completion and
@@ -612,11 +647,16 @@ There is no default elapsed-time cutoff for an external Git holder because hooks
 and other Git processes can run for an unknown duration. Ctrl-C cancels waiting;
 an explicitly bounded caller reports when its wait limit is reached. Cooperating
 mutations require the host's `flock` utility (util-linux on Linux).
+A landing also waits when the receiving checkout has a live integration owner
+outside its own process tree. After release it rechecks the base and candidate
+before publishing. Ctrl-C cancels the wait.
 
 A lock failure during rebase preserves Git's paused state. After release, Parallix
 inspects that state and continues a supported paused rebase. A later `px rebase`
 can also resume a clean paused rebase whose recorded branch matches the mission,
-including detached HEAD. Unsupported or uncertain progress stops with instructions
+including detached HEAD. Review of an approved round waits for `px rebase`
+to settle the checkout and preserves the integration lane while it waits.
+Unsupported or uncertain progress stops with instructions
 to inspect Git state instead of replaying the original operation. Other active
 sequencers block a new rebase. Workflow completion and publication require the expected
 branch, completed sequencer, no conflicts and the expected base ancestry. Nested
@@ -627,6 +667,9 @@ An ordinary failure after `px rebase` starts records a failed rebase outcome
 before the command exits. FLOW can distinguish that outcome from an interrupted
 rebase with unfinished recovery state. A preflight rejection before claim
 appears in command history as a blocker.
+If tracked changes prevent Git from starting a rebase, the blocker names the
+mission checkout and the Parallix command to retry after committing or stashing
+the changes.
 
 Current conflicts come from the paused Git index. Before a pause, replacement
 launches retain the workflow’s predicted conflicts and identify them as predicted.
@@ -661,7 +704,9 @@ When `px review` resumes a retained gate repair through its authorized verifier,
 it reads the checkpoint's original failure. A passing exact rerun can also
 cover open checkpoints for the same command, worktree and repair authority
 when each checkpoint's own retained failure matches. Review reuses the receipt
-on later entries. If a selected capture has expired, is ambiguous, or has a
+on later entries. If the implementer returns before recording fresh evidence,
+review names the checkpoint in its next repair attempt and waits for evidence
+before rerunning the gate. If a selected capture has expired, is ambiguous, or has a
 different identity, review stops and names the outstanding checkpoint.
 
 This resume behavior also applies to captured repairs for configured gates
@@ -687,10 +732,12 @@ outstanding agent and human findings in one pass. The same dispatch applies when
 covers the current revision and gate plan, it can inform the policy while
 tests run again to establish a current verdict. If the selected repair loses
 its evidence or the failed case output is unavailable, review stops the repair
-before an implementer starts.
+before an implementer starts. Workflow history records the reason that the
+retained failure could not be used.
 
-The implementer records fix evidence for each failed gate and submits the
-resolution with `px resolve`. When the handoff needs a correction, review
+The implementer records fix evidence for each failed gate and submits all
+outstanding findings in one `px resolve` command. The command names any missing
+findings before accepting the response. When the handoff needs a correction, review
 relaunches the selected repair within its existing retry budget. The prompt names
 the rejection and gives the commands to complete the same turn on its original
 checkpoints.
@@ -701,7 +748,8 @@ yet, review prepares the repaired candidate in the same round. POMDP chooses the
 next action while the handed-off checkpoints await verification.
 
 After an interrupted handoff, record any missing checkpoint evidence and resume
-in the same worktree. Review can recognize the committed repair after a recorded
+in the same worktree. Automatic recovery fills the existing plan and rechecks the
+remaining evidence before review preparation. Review can recognize the committed repair after a recorded
 rebase. A TESTS-only handoff can request a recheck on the unchanged approved
 revision. Review validates the original failed run, fresh checkpoint evidence,
 and current approval before it records the TESTS resolution in the round
@@ -781,14 +829,16 @@ After a manual stop, use the restart command named for the Mission's current
 lane. If the payload has already landed, Board and automated execution direct
 you to `px integrate <slug> --recover-landed` to finish closeout. When the round
 is fixing, `px active <slug>` can resume the implementer with unfinished
-checkpoints. Checkpoint evidence is required before
-leaving active work for reviewer review preparation.
+checkpoints. If findings still need an implementer response after execution,
+the review loop continues the recorded round. The next round requires current
+checkpoint evidence before a reviewer starts.
 In `px status --json`, `workflowNextAction` is the available next command
 when recovery guidance is absent. Recovery appears in `review.recovery`
 with a review round, or in `workflowRecovery` when there is no round.
-Review resumes repair against the current recorded round and revision. If the
-candidate moves during selection, run `px review` again to continue on the
-current candidate. A recorded repair response is reused on continuation.
+Review resumes repair against the current recorded round and revision. When the
+implementer records a response during repair selection, review prepares the next
+round if the response still matches the checkout. If the checkout moves to a
+different revision, review reports the stop and keeps the recorded response.
 Continuation advances once the repair agent and each check have exited; a
 background process they leave holding their output is read for at most half a
 second, never awaited beyond that, and never signalled. Admitted gates still keep their lease until their process group
@@ -828,9 +878,10 @@ decision.
 
 `px checkpoint read --name CP-5` and `px status --json` retain the original
 blocker's diagnostic, authority reason and proposed correction alongside each
-operator correction, its evidence, identity and time. Clearing resumes work at
-the first unfinished planned checkpoint. It records no Goal Check rows, completes
-no criteria and certifies no gate. Inspect `px checkpoint check --json` for the
+operator correction, its evidence, identity and time. CLI and Web Integrate
+honor the unresolved blocker even when a passing receipt exists. Clearing resumes
+work at the first unfinished planned checkpoint. It records no Goal Check rows,
+completes no criteria and certifies no gate. Inspect `px checkpoint check --json` for the
 remaining evidence obligations; fresh repair proof and the original required
 checks are still owed before review preparation. Independent review and approval remain
 required.

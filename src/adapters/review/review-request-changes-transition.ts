@@ -19,9 +19,12 @@ export async function settleRequestedChanges(slug: string, mission: Mission & { 
   ports: ReviewRoundPorts, operator?: string): Promise<ReviewRoundResult> {
   if (mission.status === 'active') { return { outcome: 'unchanged', reason: 'requested changes and active lane are already recorded' }; }
   if (mission.status !== 'review') { return { outcome: 'failed', diagnostic: `Cannot settle requested changes for ${slug} from ${mission.status}` }; }
-  if (!ports.lifecycleService) { return { outcome: 'failed', diagnostic: `Requested changes for ${slug} require the lifecycle service to move review → active` }; }
   const round = currentReviewRound(mission.review);
   if (round.decision?.kind !== 'changes-requested') { return { outcome: 'failed', diagnostic: 'Requested changes require a recorded decision' }; }
+  if (round.response) {
+    return { outcome: 'unchanged', reason: 'the implementer has already answered this request', requestAlreadyAnswered: true };
+  }
+  if (!ports.lifecycleService) { return { outcome: 'failed', diagnostic: `Requested changes for ${slug} require the lifecycle service to move review → active` }; }
   const transition = await ports.lifecycleService.transition({
     operationId: `review-request-changes:${slug}`, missionId: missionId(slug), expectedVersion: version,
     capabilities: new Set(['mission:transition']), command: { type: 'request-changes', review: mission.review },

@@ -307,69 +307,6 @@ describe("stash-pop corruption", () => {
     return root;
   }
 
-  /**
-   * Simulate the integrate stash/closeout/restore sequence.
-   * Returns { corruptionDetected: boolean, details: string }.
-   */
-  function simulateStashCloseoutRestore(root: string, taskFile: fs.PathOrFileDescriptor, missionDoc: fs.PathOrFileDescriptor) {
-    const originalTaskContent = fs.readFileSync(taskFile, 'utf8');
-    const originalMissionContent = fs.readFileSync(missionDoc, 'utf8');
-
-    // Make files dirty
-    const dirtyTask = originalTaskContent.replace(
-      'Status: \u25cb ready-for-integration',
-      'Status: \u25cb ready-for-integration\n\n<!-- operator note -->'
-    );
-    fs.writeFileSync(taskFile, dirtyTask, 'utf8');
-
-    const dirtyMission = originalMissionContent + '\n<!-- operator note -->';
-    fs.writeFileSync(missionDoc, dirtyMission, 'utf8');
-
-    // Stash
-    const stashResult = childProcess.spawnSync('git', [
-      '-C', root, 'stash', 'push', '--include-untracked', '-m', 'integrate:task-1410: stash'
-    ], { encoding: 'utf8' });
-    if (stashResult.status !== 0) return { corruptionDetected: false, details: 'stash failed' };
-
-    // Closeout: edit both files at same paths
-    const closeoutTask = originalTaskContent.replace(
-      'Status: \u25cb ready-for-integration',
-      'Status: \u25cb done'
-    );
-    fs.writeFileSync(taskFile, closeoutTask, 'utf8');
-
-    const closeoutMission = originalMissionContent.replace(
-      'Mission: task-1410',
-      'Mission: task-1410 (rewritten by integrate closeout)'
-    );
-    fs.writeFileSync(missionDoc, closeoutMission, 'utf8');
-
-    runGit(root, ['add', '-A']);
-    runGit(root, ['commit', '-m', 'mission/task-1410: closeout']);
-
-    // Plain stash pop (the bug)
-    const restoreResult = childProcess.spawnSync('git', [
-      '-C', root, 'stash', 'pop'
-    ], { encoding: 'utf8' });
-
-    // Check for corruption
-    const unresolvedConflicts = runGit(root, ['ls-files', '-u']);
-    const dirtyStatus = runGit(root, ['status', '--porcelain']);
-
-    const hasUnmergedConflicts = unresolvedConflicts.trim().length > 0;
-    const hasDeletedTracked = dirtyStatus.includes('D backlog/') || dirtyStatus.includes('D missions/');
-    const hasCollisionMarkers = dirtyStatus.includes('MM missions/') || dirtyStatus.includes('UU backlog/');
-
-    return {
-      corruptionDetected: hasUnmergedConflicts || hasDeletedTracked || hasCollisionMarkers,
-      details: [
-        hasUnmergedConflicts ? 'unmerged index entries' : '',
-        hasDeletedTracked ? 'deleted tracked files' : '',
-        hasCollisionMarkers ? 'collision markers' : ''
-      ].filter(Boolean).join(', ') || 'none'
-    };
-  }
-
   // Tests -----------------------------------------------------------------
 
   test('reproduction: overlapping dirty paths trigger FAIL in preflight (blocks integrate)', () => {
@@ -475,7 +412,7 @@ describe("stash-pop corruption", () => {
         resolveTokenFileFn: () => null,
         isForgejoReviewEnabledFn: () => false,
         getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] }),
-        gitFn: () => ({ status: 0, stdout: 'src/adapters/cli/commands/integrate.ts\n', stderr: '', signal: null })
+        gitFn: () => ({ status: 0, stdout: 'src/adapters/cli/commands/integrate.ts\0', stderr: '', signal: null })
       });
 
       assert.ok(result.failures.includes('main-dirty-overlap'));
@@ -593,24 +530,16 @@ describe("stash-pop corruption", () => {
     }
   });
 
-  test('reproduction: dirty task+mission files cause stash-pop collision (proves corruption vector)', () => {
-    // Full reproduce: run preflight, then simulate the sequence if preflight doesn't block.
-    //
-    // On unfixed code: preflight returns WARN → sequence runs → corruption → FAIL (RED)
-    // On fixed code: preflight returns FAIL → sequence skipped → PASS (GREEN)
-
+  test('an edit to the receiving checkout’s own Backlog task blocks integration before stashing (TASK-2832)', () => {
     const root = createTestRepo();
     const taskFile = path.join(root, 'backlog', 'tasks',
       'task-1410 - prevent-integrate-from-corrupting-main.md');
     const missionDoc = path.join(root, 'missions', 'task-1410', 'MISSION.md');
 
     try {
-      // Make mission doc dirty
-      const originalMissionContent = fs.readFileSync(missionDoc, 'utf8');
-      const dirtyMission = originalMissionContent + '\n<!-- operator note -->';
-      fs.writeFileSync(missionDoc, dirtyMission, 'utf8');
+      const dirtyTask = fs.readFileSync(taskFile, 'utf8') + '\n<!-- operator note -->';
+      fs.writeFileSync(taskFile, dirtyTask, 'utf8');
 
-      // 1. Run preflight
       const context = integrationContext({
         slug: 'task-1410',
         branch: 'mission/task-1410',
@@ -628,7 +557,7 @@ describe("stash-pop corruption", () => {
         baseWorktree: root,
         mainBranch: 'main',
         mainDirty: true,
-        mainDirtyEntries: [' M missions/task-1410/MISSION.md']
+        mainDirtyEntries: [` M ${path.relative(root, taskFile)}`]
       });
 
       const preflightResult = printIntegrationPreflight(context, {
@@ -638,20 +567,9 @@ describe("stash-pop corruption", () => {
         getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] })
       });
 
-      // FIX EXPECTATION: preflight should return FAIL for overlapping dirty paths.
-      // If it does, the integrate is blocked and no corruption occurs → test passes.
-      // If preflight returns WARN (unfixed code), simulate the sequence and check for corruption.
-      if (preflightResult.failures.includes('main-dirty-overlap')) {
-        // Fix is in place: preflight blocked the integrate. No further check needed.
-        assert.ok(true, 'Preflight blocked integrate with FAIL for overlapping dirty paths.');
-      } else {
-        // Unfixed code: preflight only warned. Simulate the sequence and verify corruption.
-        const { corruptionDetected, details } = simulateStashCloseoutRestore(root, taskFile, missionDoc);
-        assert.equal(corruptionDetected, false,
-          `Stash pop left corruption: ${details}. ` +
-          'Fix should block via overlap detection in preflight.'
-        );
-      }
+      assert.ok(preflightResult.failures.includes('main-dirty-overlap'));
+      assert.equal(fs.readFileSync(taskFile, 'utf8'), dirtyTask);
+      assert.equal(runGit(root, ['stash', 'list']), '');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

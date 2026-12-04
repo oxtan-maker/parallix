@@ -63,7 +63,9 @@ export async function resumeRetainedRepair(request: ReviewLoopRequest, mission: 
     if (result.outcome !== 'fixed') { ports.output.exit(1); return false; }
     return true;
   } catch (cause) {
-    ports.output.error(`Retained verification repair failed for ${checkpoint?.name ?? request.slug}: ${causeText(cause)}`);
+    const reason = `Retained verification repair failed for ${checkpoint?.name ?? request.slug}: ${causeText(cause)}`;
+    ports.output.error(reason);
+    if (!request.dryRun) { await ports.output.onAutonomousStop?.(reason); }
     ports.output.exit(1);
     return false;
   }

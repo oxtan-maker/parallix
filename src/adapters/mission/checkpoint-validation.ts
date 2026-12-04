@@ -40,7 +40,12 @@ function validateRecordedCheckpoints(recorded: { planned: string[]; recorded: st
     return fail(`Invalid locked contract requires human review: ${JSON.stringify(recorded.humanOnlyContractBlocker)}`, { humanOnlyContractBlocker: recorded.humanOnlyContractBlocker });
   }
   const missing = recorded.planned.filter(name => !recorded.recorded.includes(name));
-  if (missing.length) { return fail(`Planned checkpoint evidence is missing before review preparation: ${missing.join(', ')}. Record each with \`px checkpoint record --name <CP-N>\` before review preparation.`, { missingCheckpoints: missing, nextCheckpoint: missing[0] }); }
+  if (missing.length) {
+    return fail(`Planned checkpoint evidence is missing before review preparation: ${missing.join(', ')}. Record each with \`px checkpoint record --name <CP-N>\` before review preparation.`, {
+      missingCheckpoints: missing, nextCheckpoint: missing[0],
+      failureReason: failureReason('incomplete-evidence', 'review-preparation', { finding: 'missing-checkpoint' }),
+    });
+  }
   options.log?.(fmt.status('PASS', `All ${recorded.planned.length} planned checkpoint(s) have recorded evidence.`));
   return { ok: true, declaredCheckpoints: recorded.planned };
 }

@@ -126,6 +126,6 @@ test('task-2429: integration authorization exit returns a board failure, not com
   assert.equal(result.error?.kind, 'execution');
   assert.notEqual(result.status, 'completed');
   assert.deepEqual(resolved, ['task-2429'], 'use the supplied resolver instead of real Git (TASK-2777 F1)');
-  assert.equal(result.error?.message, 'integrate:merge for task-2429 failed: integration workflow exited with code 1');
+  assert.equal(result.error?.message, 'integrate:merge for task-2429 failed: Gemini is not authorized to run integrate. Post a review preparation comment on the PR and stop.');
   assert.match(lines.join('\n'), /Gemini is not authorized to run integrate/, 'reach the authorization guard (TASK-2777 F1)');
 });

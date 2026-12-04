@@ -130,9 +130,10 @@ function approvedCandidateAction(facts: FixedVerificationNextActionFacts): Fixed
     return { kind: 'human-review', reason: 'integrate-shortcut-eligible' };
   }
   if (facts.status !== 'review' || facts.reviewPhase !== 'approved') { return null; }
+  if (facts.agentReviewCurrent === false) { return { kind: 'agent-review', reason: 'review-unfinished' }; }
   // The human turn waits on a current recorded run, so the fixed sequence schedules the tests action
   // before it hands the landing to a person (TASK-2872.02 SC2). Unknown evidence stays a human handoff.
-  if (facts.agentReviewCurrent !== false && facts.testsConfigured === true && facts.testsCurrent === false) {
+  if (facts.testsConfigured === true && facts.testsCurrent === false) {
     return { kind: 'tests', reason: 'tests-not-current' };
   }
   return { kind: 'human-review', reason: 'agent-review-approved' };

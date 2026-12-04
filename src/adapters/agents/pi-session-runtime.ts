@@ -1,4 +1,4 @@
-import { failureReasonFromCause, recognizedFailureReason } from '../../domain/failure-reason.js';
+import { failureReason, failureReasonFromCause, recognizedFailureReason, StructuredFailure } from '../../domain/failure-reason.js';
 import { splitProviderModel } from '../../domain/agents.js';
 import type { PiSdk, PiSessionFactory, PiSessionOptions, PiModelRegistry, PiModelRegistryConstructor, PiStats, PiSession, PiStreamEvent, PiMessage } from './pi-sdk-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
@@ -57,6 +57,7 @@ function __setSessionsForTest(_mod: unknown) { /* no-op: pi.ts uses SessionMarke
 
 function isTransientPiFailure(error: { failureReason?: unknown; stdout?: string; stderr?: string } | null) {
   const reason = recognizedFailureReason(error?.failureReason);
+  if (reason?.context?.sdkRetriesExhausted === true) { return false; }
   return reason?.code === 'provider-unavailable' || reason?.code === 'infrastructure' && reason.source === 'provider';
 }
 
@@ -146,7 +147,7 @@ async function createSdkSessionOptions(
 
 interface PiRunState {
   assistantText: string;
-  settleError: string | null;
+  settleError: Error | null;
   stopReason?: string;
 }
 
@@ -273,7 +274,7 @@ async function runPiSession(
     unsubscribe = subscribePiEvents(session, watchdog, renderer, state, observations.republish);
     prompting = session.prompt(prompt);
     await (interruptSignal ? untilInterrupted(prompting, interruptSignal) : prompting);
-    if (state.settleError) { throw new Error(state.settleError); }
+    if (state.settleError) { throw state.settleError; }
     const result = piResult(session, state, null, attempts, startedAt, usage.baseline);
     if (!state.assistantText && result.stdout) { renderer.render([{ kind: 'text', text: result.stdout, agent: null }]); }
     return result;
@@ -311,15 +312,32 @@ function piMessageError(last: PiMessage | undefined): string | null {
         : last?.stopReason === 'aborted' ? 'agent session aborted' : null;
 }
 
+/** Translate the SDK's terminal connection error field, outside assistant output. */
+function piConnectionFailure(message: string, sdkRetriesExhausted: boolean): Error {
+  return message === 'Connection error.'
+    ? new StructuredFailure(message, failureReason('provider-unavailable', 'provider', { sdkRetriesExhausted }))
+    : new Error(message);
+}
+
+function settlePiAgentEnd(event: PiStreamEvent, state: PiRunState): void {
+  const last = event.messages?.findLast(message => message.role === 'assistant') ?? event.messages?.at(-1);
+  state.stopReason = last?.stopReason === 'length' ? 'output-token-limit' : last?.stopReason;
+  const message = piMessageError(last);
+  if (!message) { state.settleError = null; }
+  else if (state.settleError?.message !== message) {
+    state.settleError = last?.role === 'assistant' && last.stopReason === 'error'
+      ? piConnectionFailure(message, false) : new Error(message);
+  }
+}
+
 function updatePiSettlement(event: PiStreamEvent, state: PiRunState) {
-    if (event.type === 'message_start' && event.message?.role === 'assistant') { state.settleError = null; }
-    if (event.type === 'agent_end' && !event.willRetry) {
-      const last = event.messages?.findLast((message) => message.role === 'assistant') ?? event.messages?.at(-1);
-      state.stopReason = last?.stopReason === 'length' ? 'output-token-limit' : last?.stopReason;
-      state.settleError = piMessageError(last);
-    } else if (event.type === 'auto_retry_end') {
-      state.settleError = event.success === false ? event.finalError || 'agent retries exhausted without a model response' : null;
-    }
+  if (event.type === 'message_start' && event.message?.role === 'assistant') { state.settleError = null; }
+  if (event.type === 'agent_end' && !event.willRetry) { settlePiAgentEnd(event, state); }
+  if (event.type === 'auto_retry_end') {
+    state.settleError = event.success === false
+      ? piConnectionFailure(event.finalError || state.settleError?.message || 'agent retries exhausted without a model response', true)
+      : null;
+  }
 }
 
 function subscribePiEvents(session: PiSession, watchdog: { noteOutput: () => void }, renderer: AgentStreamRenderer, state: PiRunState, onObservation?: () => void) {

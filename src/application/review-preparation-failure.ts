@@ -2,6 +2,10 @@ import { gateFailureReasonFromProcess } from '../domain/failure-classification.j
 import { failureReason, type FailureReason, type FailureReasonCode, type FailureSource } from '../domain/failure-reason.js';
 import type { ReviewPreparationResult } from './ports/review-preparation-workflow.js';
 
+export function reviewWaitingForRebase(slug: string): string {
+  return `is waiting for a completed rebase. Run px rebase ${slug} before retrying`;
+}
+
 /** One boundary for producer-owned identity and recovery evidence. */
 export function preparationFailure(error: string, code: FailureReasonCode, source: FailureSource = 'review-preparation', context?: FailureReason['context']): ReviewPreparationResult & { ok: false; error: string } {
   return completePreparationFailure({ ok: false, error, failureReason: failureReason(code, source, context) });

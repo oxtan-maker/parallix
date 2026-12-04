@@ -93,26 +93,10 @@ test('validateWorkflowConfig flags a non-object tasks section', () => {
   assert.ok(issues.some(i => i.includes('adapters.tasks must be an object')));
 });
 
-test('validateWorkflowConfig flags invalid githubPublish fields', () => {
-  const issues = validateWorkflowConfig({
-    adapters: {
-      githubPublish: {
-        enabled: 'yes',
-        pollIntervalMs: -5,
-        maxPollAttempts: 1.5,
-      },
-    },
-  });
-  assert.ok(issues.some(i => i.includes('githubPublish.enabled')));
-  assert.ok(issues.some(i => i.includes('pollIntervalMs')));
-  assert.ok(issues.some(i => i.includes('maxPollAttempts')));
-});
-
-test('validateWorkflowConfig accepts a null maxPollAttempts and rejects an unknown review provider', () => {
+test('validateWorkflowConfig rejects an unknown review provider', () => {
   const issues = validateWorkflowConfig({
     adapters: {
       review: { provider: 'sentry' },
-      githubPublish: { maxPollAttempts: null },
     },
   });
   assert.ok(issues.some(i => i.includes('review.provider')));
@@ -357,8 +341,8 @@ test('resolveTaskProvider throws for an unsupported provider', () => {
 test('resolveIntegrationMode defaults to local and reads a configured mode', () => {
   withTempDir((root) => {
     assert.equal(pc.resolveIntegrationMode(root), 'local');
-    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode: 'github-publish' } }));
-    assert.equal(pc.resolveIntegrationMode(root), 'github-publish');
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode: 'local' } }));
+    assert.equal(pc.resolveIntegrationMode(root), 'local');
   });
 });
 
@@ -366,41 +350,6 @@ test('resolveIntegrationMode throws when integration is not an object', () => {
   withTempDir((root) => {
     fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: 'local' }));
     assert.throws(() => pc.resolveIntegrationMode(root), /integration must be an object/);
-  });
-});
-
-// ---------- resolveGithubPublishConfig ----------
-
-test('resolveGithubPublishConfig defaults and reads configured values', () => {
-  withTempDir((root) => {
-    const def = pc.resolveGithubPublishConfig(root);
-    assert.equal(def.enabled, false);
-    assert.equal(def.mainBranch, null);
-    assert.equal(def.verificationRemote, 'origin');
-    assert.equal(def.verificationRefPrefix, 'github-publish');
-    assert.equal(def.pollIntervalMs, 30000);
-    assert.equal(def.maxPollAttempts, null);
-  });
-  withTempDir((root) => {
-    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
-      adapters: { githubPublish: { enabled: true, mainBranch: 'main', pollIntervalMs: 5000, maxPollAttempts: 3 } },
-    }));
-    const cfg = pc.resolveGithubPublishConfig(root);
-    assert.equal(cfg.enabled, true);
-    assert.equal(cfg.mainBranch, 'main');
-    assert.equal(cfg.pollIntervalMs, 5000);
-    assert.equal(cfg.maxPollAttempts, 3);
-  });
-});
-
-test('resolveGithubPublishConfig coerces invalid numeric fields to defaults', () => {
-  withTempDir((root) => {
-    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
-      adapters: { githubPublish: { pollIntervalMs: 0, maxPollAttempts: -1 } },
-    }));
-    const cfg = pc.resolveGithubPublishConfig(root);
-    assert.equal(cfg.pollIntervalMs, 30000);
-    assert.equal(cfg.maxPollAttempts, null);
   });
 });
 
@@ -555,7 +504,7 @@ test('validateWorkflowConfig rejects an unsupported integration.mode', () => {
 });
 
 test('validateWorkflowConfig accepts a supported integration.mode', () => {
-  assert.deepEqual(pc.validateWorkflowConfig({ integration: { mode: 'github-pr' } }), []);
+  assert.deepEqual(pc.validateWorkflowConfig({ integration: { mode: 'local' } }), []);
 });
 
 // ---------- resolveTaskStorage storage object fallbacks ----------

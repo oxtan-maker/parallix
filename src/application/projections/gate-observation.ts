@@ -1,4 +1,5 @@
 import type { Mission } from '../../domain/mission.js';
+import { reviewStatus } from '../../domain/review.js';
 import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import type {
   GateEvidenceReader,
@@ -39,6 +40,10 @@ export function combineGateStates(states: readonly GateState[]): GateState {
   return PRECEDENCE.find(state => states.includes(state)) ?? 'not-run';
 }
 
+export function isApprovedReviewLane(mission: Mission): boolean {
+  return mission.status === 'review' && mission.review !== null && reviewStatus(mission.review) === 'approved';
+}
+
 /**
  * Derives a mission's gate state from typed verification facts and its owning
  * workflow. Lifecycle selects which gates apply and whether a checkout is
@@ -49,10 +54,10 @@ export class VerificationGateObserver {
 
   async observeGate(mission: Mission, operation: WorkflowOperation | null): Promise<GateState> {
     const scope: GateEvidenceScope = { repositoryId: mission.repositoryId, missionId: mission.id };
-    // An approved mission may integrate from active or review.
+    const approvedReview = isApprovedReviewLane(mission);
     try {
-      if (mission.status === 'integration' || mission.status === 'done' || operation?.command === 'integrate:merge') {
-        return await this.integration(scope, operation);
+      if (approvedReview || mission.status === 'integration' || mission.status === 'done' || operation?.command === 'integrate:merge') {
+        return await this.integration(scope, operation, approvedReview);
       }
       if ((mission.status === 'active' || mission.status === 'review')
         && (await this._evidence.readIntegrationGates(scope, operation)).running) { return 'running'; }
@@ -83,14 +88,15 @@ export class VerificationGateObserver {
    * workflow's checking phase also covers preflight, rebase and landing, so it
    * cannot stand in for gate execution.
    */
-  private async integration(scope: GateEvidenceScope, operation: WorkflowOperation | null): Promise<GateState> {
+  private async integration(scope: GateEvidenceScope, operation: WorkflowOperation | null, requireReceipt: boolean): Promise<GateState> {
     const evidence = await this._evidence.readIntegrationGates(scope, operation);
     if (evidence.checkout.kind === 'absent') { return 'unavailable'; }
     if (evidence.configured.length === 0) { return 'unconfigured'; }
     if (evidence.running) { return 'running'; }
-    return combineGateStates(evidence.configured.map(key => {
+    const result = combineGateStates(evidence.configured.map(key => {
       const gate = evidence.gates.find(candidate => candidate.key === key);
       return gate ? gateResultState(gate) : 'not-run';
     }));
+    return requireReceipt && result === 'passed' && !evidence.receipt?.passed ? 'not-run' : result;
   }
 }

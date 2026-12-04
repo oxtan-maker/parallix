@@ -12,6 +12,10 @@ import { bindReviewPersistence, reviewLoopBindings } from '../adapters/review/re
 import { createReviewStartPolicyPorts, createTestsActionPolicyFactory, type ReviewStartObservationServices } from './review-start-observation.js';
 import { createPolicyActionPort } from './review-policy-actions.js';
 import { missionId } from '../domain/mission.js';
+import { parseAgentRoute } from '../domain/agents.js';
+import { resolveAgentRouteFallbacks } from '../adapters/config/product-config.js';
+import { FLOW_LAUNCH_CANCELLED_EVENT, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_PREPARED_EVENT, recordedLaunches, type RunLaunch } from '../application/run-launch-history.js';
+import type { StartReviewRound } from '../application/ports/review-round.js';
 
 export { bindReviewPersistence, reviewLoopBindings };
 
@@ -68,4 +72,47 @@ export function createPersistentReviewLoopPorts(
     actionHistory,
   });
   return ports;
+}
+
+/** Restore selection context from confirmed launches when a new CLI resumes review. */
+export async function restoreReviewLaunchRoutes(request: Pick<StartReviewRound, 'slug' | 'isContinue' | 'reset' | 'implementer' | 'executionContext'>,
+  { operationalHistory, repositoryId }: { operationalHistory: Pick<OperationalHistoryService, 'loadAllByTypeForMission'> | null; repositoryId: RepositoryId }):
+  Promise<Pick<ReviewLoopBindings, 'implementerRoute' | 'lastImplementerRoute' | 'lastImplementerFamily'>> {
+  if (!request.isContinue || request.reset || request.implementer || !operationalHistory) { return {}; }
+  const mappings = resolveAgentRouteFallbacks(request.executionContext.missionWorktree);
+  if (!Object.keys(mappings).length) { return {}; }
+  const read = (type: string) => operationalHistory.loadAllByTypeForMission(type, request.slug);
+  const [confirmed, cancelled] = await Promise.all([read(FLOW_LAUNCH_EVENT), read(FLOW_LAUNCH_CANCELLED_EVENT)]);
+  const last = recordedLaunches([...confirmed, ...cancelled], repositoryId).get(request.slug)?.launches
+    .findLast(launch => ['execute', 'implementer'].includes(launch.role));
+  if (!last) { return {}; }
+  const routes = last.mappedRoutes ?? await legacyMappedReviewRoutes(last, mappings, read);
+  return reviewLaunchRouteBindings(last.family, routes, mappings);
+}
+
+function reviewLaunchRouteBindings(family: string, routes: { primary: string; actual: string } | undefined, mappings: Readonly<Record<string, string>>) {
+  if (typeof routes?.primary !== 'string' || typeof routes.actual !== 'string' || !Object.hasOwn(mappings, routes.primary)) { return {}; }
+  const implementerRoute = parseAgentRoute(routes.primary);
+  if (!implementerRoute) { return {}; }
+  const lastImplementerRoute = parseAgentRoute(routes.actual);
+  if (lastImplementerRoute?.agent === family) { return { implementerRoute, lastImplementerRoute }; }
+  return routes.actual === family ? { implementerRoute, lastImplementerFamily: family } : {};
+}
+
+async function legacyMappedReviewRoutes(last: RunLaunch, mappings: Readonly<Record<string, string>>,
+  read: (_type: string) => ReturnType<OperationalHistoryService['loadAllByTypeForMission']>) {
+  // Before exact routes were recorded, a matching preparation proves this
+  // launch went through mapping admission. Require an unambiguous route pair.
+  const possible = Object.entries(mappings).flatMap(([primary, target]) => [primary, target].filter(actual => {
+    const route = parseAgentRoute(actual);
+    return route?.agent === last.family && (route.model === last.model || `${route.provider}/${route.model}` === last.model);
+  }).map(actual => ({ primary, actual })));
+  if (possible.length !== 1) { return undefined; }
+  const prepared = (await read(FLOW_LAUNCH_PREPARED_EVENT)).some(row => {
+    try {
+      const entry = JSON.parse(row.eventData) as Pick<RunLaunch, 'repositoryId' | 'missionId' | 'runId'> | null;
+      return entry?.repositoryId === last.repositoryId && entry.missionId === last.missionId && entry.runId === last.runId;
+    } catch { return false; }
+  });
+  return prepared ? possible[0] : undefined;
 }

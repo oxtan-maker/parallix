@@ -3,7 +3,7 @@ import { invalidContractRecoveryCommands } from '../checkpoint-recovery-commands
 import { workflowEligible, type WorkflowRecoveryControl } from '../../domain/workflow-command-policy.js';
 import { isOpenWorkflow } from '../../domain/workflow-operation.js';
 import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
-import type { GateState } from './gate-observation.js';
+import { isApprovedReviewLane, type GateState } from './gate-observation.js';
 import type { ProviderExecutionFacts } from './provider-execution.js';
 import { projectReviewHistory, type ReviewRoundSummary } from './review-history.js';
 import { effectiveRepairObligations } from '../../domain/repair-coverage.js';
@@ -251,6 +251,10 @@ function availability(
   return { command, enabled, reason: enabled ? null : reason, targetLane, ...(label === undefined ? {} : { label }) };
 }
 
+function reviewNeedsPassingTests(mission: Mission, gate: GateState | undefined): boolean {
+  return isApprovedReviewLane(mission) && gate !== 'passed';
+}
+
 export function availableBoardCommands(
   mission: Mission,
   facts: Pick<MissionOperationalFacts, 'reviewApproval'> & Partial<Pick<MissionOperationalFacts, 'currentWork' | 'latestGate'>>,
@@ -259,12 +263,15 @@ export function availableBoardCommands(
   const reviewMode = mission.status !== 'integration' || integrationReview ? 'enter' : 'status';
   const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) =>
     workflowEligible(command, mission, reviewMode, false, facts.reviewApproval?.subject ?? null);
+  const reviewNeedsTests = reviewNeedsPassingTests(mission, facts.latestGate);
   const resumesFindings = mission.status === 'review' && mission.review?.rounds.at(-1)?.phase === 'fixing';
   const activeLabel = resumesFindings ? 'findings ↩' : facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
   return [
     availability('active', eligible('active:execute') && (!facts.currentWork || facts.currentWork.freshness === 'stale'), mission.status === 'backlog' ? 'Mission must be refined before it can be activated' : 'Execution requires refined or active work, or review findings', 'active', activeLabel),
     availability('review', eligible('review:submit'), 'Review requires an active mission or an existing review', 'review', 'review ▸'),
-    availability('integrate', eligible('integrate:merge'), 'Integration requires the integration queue or an approved review', 'integration', 'integrate ▸'),
+    availability('integrate', eligible('integrate:merge') && !reviewNeedsTests,
+      reviewNeedsTests ? 'Integration from review requires current passing integration tests' : 'Integration requires the integration queue or an approved review',
+      'integration', 'integrate ▸'),
     availability('draft', eligible('draft:create'), 'Draft requires a backlog mission', 'refined', 'draft ▸'),
     availability('cancel', mission.status !== 'done', 'Delivered missions must finish integration closeout', null, 'cancel ✕'),
   ];
@@ -279,10 +286,11 @@ function gateNeedsRun(gate: GateState | null | undefined): boolean {
 }
 
 function cardVerificationFacts(mission: Mission, facts: MissionOperationalFacts) {
-  const integrationGate = mission.status === 'integration' ? facts.latestGate : null;
+  const integrationGate = mission.status === 'integration' || isApprovedReviewLane(mission) ? facts.latestGate : null;
+  const coverage = facts.approvalCoverage?.kind;
   return fixedVerificationFacts({
     mission, ownedAction: facts.ownedAction,
-    agentReviewCurrent: facts.approvalCoverage?.kind === 'stale' ? false : null,
+    agentReviewCurrent: coverage === 'covers' ? true : coverage === 'stale' ? false : null,
     testsConfigured: integrationGate === null ? null : !['unavailable', 'unconfigured'].includes(integrationGate),
     testsCurrent: integrationGate === 'passed' ? true : gateNeedsRun(integrationGate) ? false : null,
   });
@@ -329,7 +337,8 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
       : facts.flags,
     commands: availableBoardCommands(mission, facts),
     verificationFacts,
-    humanReviewDue: humanReviewDue(fixedVerificationNextAction(verificationFacts)),
+    humanReviewDue: reviewNeedsPassingTests(mission, facts.latestGate)
+      ? null : humanReviewDue(fixedVerificationNextAction(verificationFacts)),
   });
 }
 
@@ -425,7 +434,8 @@ function cardReviewRound(mission: Mission, currentRound: ReturnType<typeof curre
     reviewRound: currentRound?.number ?? null,
     reviewPhase: currentRound?.phase ?? null,
     reviewHumanStop: currentReviewIntervention(mission.review)?.reason ?? null,
-    reviewPreparationPending: reviewPreparationNeeded(mission),
+    reviewPreparationPending: reviewPreparationNeeded(mission)
+      || (mission.status === 'active' && !mission.review && mission.reviewPreparationPending === true),
     reviewDisposition: currentRound?.disposition ?? null,
     sameAgentReview: currentRound ? currentRound.reviewer === currentRound.implementer : false,
     awaitingApprovals: projectedAwaitingApprovals(mission, currentRound),

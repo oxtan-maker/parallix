@@ -199,18 +199,58 @@ test('resume-in-place keeps one observation identity and distinct conflict attem
   assert.deepEqual(h.exitCodes, [0]);
 });
 
-test('shared rebase owner retains a non-conflict failed terminal (TASK-2835)', async () => {
-  const observations: import('../../../src/application/ports/rebase-workflow.js').RebaseObservationInput[] = [];
-  const h = harness({
-    newRebaseObservationId: () => 'rebase-failed-1',
-    observeRebase: async value => { observations.push(value); },
-    git: (args: string[]) => subcommand(args)[0] === 'rebase'
-      ? { status: 128, stdout: '', stderr: 'fatal: invalid upstream', failureReason: { version: 1, code: 'git-behind', source: 'git' } }
-      : { ...OK, stdout: subcommand(args)[0] === 'rev-parse' ? 'revision\n' : '' },
+for (const [kind, status, diagnostic] of [
+  ['git-behind', 128, 'fatal: invalid upstream'],
+  ['git-dirty', 1, 'error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.'],
+] as const) {
+  test(`shared rebase owner retains a non-conflict terminal and the Git blocker before exit (${kind}, TASK-2835, PX-0095.11)`, async () => {
+    const observations: import('../../../src/application/ports/rebase-workflow.js').RebaseObservationInput[] = [];
+    const stops: string[] = [];
+    const h = harness({
+      newRebaseObservationId: () => 'rebase-failed-1',
+      observeRebase: async value => { observations.push(value); },
+      git: (args: string[]) => subcommand(args)[0] === 'rebase'
+        ? { status, stdout: '', stderr: diagnostic, failureReason: { version: 1, code: kind, source: 'git' } }
+        : { ...OK, stdout: subcommand(args)[0] === 'rev-parse' ? 'revision\n' : '' },
+      exit: code => { stops.push(`exit ${code}`); },
+    });
+    const command = new RebaseCommandUseCase(h.port, async blocker => { stops.push(blocker); });
+    await command.execute(['task-2332.12']);
+    assert.deepEqual(observations.map(value => value.outcome), ['running', 'failed']);
+    assert.equal(observations.at(-1)?.revisionAfter, 'revision');
+    assert.deepEqual(stops, [diagnostic, 'exit 1']);
   });
-  await run(h);
-  assert.deepEqual(observations.map(value => value.outcome), ['running', 'failed']);
-  assert.equal(observations.at(-1)?.revisionAfter, 'revision');
+}
+
+test('dirty mission rebase reports the checkout and entry to retry before any sequencer starts (PX-0062.04)', async () => {
+  for (const [stage, command] of [
+    ['direct-rebase', 'rebase'], ['pre-review-rebase', 'review'], ['integration-rebase', 'integrate'],
+  ] as const) {
+    const raw = 'fel: kan inte rebase: Du har oköade ändringar.\nfel: Checka in eller använd ”stash” på dem.';
+    const stops: string[] = [];
+    const h = harness({
+      rebaseObservationStage: stage,
+      git: args => {
+        const [operation] = subcommand(args);
+        if (operation === 'status') {
+          assert.equal(args[1], '/worktree');
+          return { ...OK, stdout: ' M feature.txt\0' };
+        }
+        return operation === 'rebase' ? { ...OK, status: 1, stderr: raw } : OK;
+      },
+      onFailure: failure => { stops.push(failure.output); },
+    });
+    await run(h);
+    const output = h.lines.join('\n');
+    assert.deepEqual(h.exitCodes, [1]);
+    assert.deepEqual(h.agentLaunches, []);
+    assert.match(output, /checkout \/worktree has tracked changes/);
+    assert.match(output, new RegExp(`px ${command} task-2332.12`));
+    assert.doesNotMatch(output, /git rebase --abort/);
+    assert.equal(stops.length, 1);
+    assert.ok(stops[0].includes(raw));
+    assert.match(stops[0], new RegExp(`px ${command} task-2332.12`));
+  }
 });
 
 test('rebase use case auto-resolves mission-specific conflicts with --theirs', async () => {

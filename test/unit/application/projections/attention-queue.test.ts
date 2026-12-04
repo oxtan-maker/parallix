@@ -26,7 +26,7 @@ import type { Mission, MissionId, MissionStatus } from '../../../../src/domain/m
 import { missionId, missionLabels } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { applyImplementerCommand, changeRevision, requestReviewIntervention, reviewFindingId } from '../../../../src/domain/review.js';
-import { automaticWorkflowRefusal, workflowEligible, workflowRecoveryRefusal } from '../../../../src/domain/workflow-command-policy.js';
+import { workflowEligible, workflowRecoveryRefusal, workflowStopRefusal } from '../../../../src/domain/workflow-command-policy.js';
 import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
 import { approvedReview, pendingReview, requestedChangesReview } from '../../../fixtures/mission-builders.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
@@ -199,16 +199,16 @@ test('automatic execution and review honor durable operator stops (PX-0095.10)',
   });
   const intervention = { ...active, review };
   for (const command of ['active:execute', 'review:submit'] as const) {
-    assert.equal(automaticWorkflowRefusal(command, active, false), null);
-    const stopped = automaticWorkflowRefusal(command, active, true);
+    assert.equal(workflowStopRefusal(command, active, false), null);
+    const stopped = workflowStopRefusal(command, active, true);
     assert.equal(stopped?.kind, 'workflow-stopped');
     assert.match(stopped.message, /requires an explicit restart/);
-    const operatorDecision = automaticWorkflowRefusal(command, intervention, false);
+    const operatorDecision = workflowStopRefusal(command, intervention, false);
     assert.equal(operatorDecision?.kind, 'review-intervention');
     assert.match(operatorDecision.message, /Review stopped for the operator \(MAX_ATTEMPTS\)/);
-    assert.deepEqual(automaticWorkflowRefusal(command, intervention, true), operatorDecision);
+    assert.deepEqual(workflowStopRefusal(command, intervention, true), operatorDecision);
   }
-  assert.equal(automaticWorkflowRefusal('integrate:merge', intervention, true), null, 'integration has separate eligibility');
+  assert.equal(workflowStopRefusal('integrate:merge', intervention, true), null, 'integration has separate eligibility');
 });
 
 test('planned active checkpoint awaiting operator decision is manual attention (TASK-2799)', async () => {
@@ -431,6 +431,13 @@ describe("Attention queue ranking and sources —", () => {
     assert.deepEqual(project([observed]).attentionQueue[0]?.action,
       { kind: 'review:submit', display: 'px review task-settled-review' });
     assert.equal(observed.commands.find(command => command.command === 'active')?.enabled, false);
+  });
+
+  test('status attention resumes recorded review preparation without relaunching execute (PX-0095.11)', () => {
+    const aggregate: Mission = { ...mission('px-settled-preparation', 'active'), reviewPreparationPending: true };
+    const card = projectMissionCard(aggregate, { latestGate: 'not-run', reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
+    assert.deepEqual(project([card]).attentionQueue[0]?.action,
+      { kind: 'review:submit', display: 'px review px-settled-preparation' });
   });
 
   test('an exhausted approved review still offers an operator continuation once ownership settles (PX-0095.10)', async () => {

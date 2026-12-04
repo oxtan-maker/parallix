@@ -48,7 +48,7 @@ import { type Command } from '../interfaces/cli/runtime.js';
 import { createProductionApplicationServices, type MissionApplicationServices } from './application-services.js';
 import { createStatusCardReader, statusMissionTitle } from './status-board.js';
 import { createReviewLivenessReader } from './review-liveness.js';
-import { bindReviewPersistence, createPersistentReviewLoopPorts } from './review-persistence.js';
+import { bindReviewPersistence, createPersistentReviewLoopPorts, restoreReviewLaunchRoutes } from './review-persistence.js';
 import { SqliteSessionMarkerAdapter } from '../adapters/sqlite/session-marker-adapter.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import type { ReviewLoopObservers } from '../adapters/review/review-workflow-adapter.js';
@@ -60,7 +60,7 @@ import { attachWorkflowOperations } from './workflow-operations.js';
 
 export function createLifecycleCommands(context: CliCommandContext): Record<string, Command> {
   const { rootDir, configuration, scope } = context;
-  const { withGraph, withMissionFactories, withMissionAndGraph } = scope;
+  const { withGraph, withMissionAndGraph } = scope;
   const withActiveService = createActiveService(context);
   const runReview = (args: string[], options: Record<string, unknown> = {}, borrowed?: Awaited<ReturnType<typeof createProductionApplicationServices>>): Promise<unknown> => withMissionAndGraph(async (missionServicesFn, services) => {
       if (!services.mission) { throw new Error('mission services are unavailable'); }
@@ -103,10 +103,11 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
         lifecycleService: mission.lifecycle,
         // The composition root binds the review-loop mechanisms; the
         // application review loop decides how they are sequenced.
-        reviewLoopMechanisms: (request: StartReviewRound, observers: ReviewLoopObservers) => createPersistentReviewLoopPorts(request.slug, {
+        reviewLoopMechanisms: async (request: StartReviewRound, observers: ReviewLoopObservers) => createPersistentReviewLoopPorts(request.slug, {
           ...request,
         }, {
           ...observers,
+          ...await restoreReviewLaunchRoutes(request, mission),
           configuration,
           integrationClaimHeld: options.integrationOwnsReview === true,
           classification: createReviewClassification(request.slug, request.executionContext.missionWorktree, configuration.decision, configuration),
@@ -155,9 +156,9 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       if (!controller) { throw new Error('cancel requires BoardCommandController from presentation capabilities'); }
       return createCancelCommand(controller)(args, context.operatorInvocation ? 'operator' : 'automation');
     }),
-    rebase: createRebaseCommand((args, options) => withMissionFactories(missionServicesFn => rebase(args, {
-      ...options, rootDir, configuration, missionServicesFn,
-    }))),
+    rebase: createRebaseCommand((args, options) => withMissionAndGraph((missionServicesFn, services) => rebase(args, {
+      ...options, rootDir, configuration, missionServicesFn, currentWork: services.currentWork,
+    }), { includePresentationCapabilities: false })),
     review: runReview
   };
 }
@@ -217,6 +218,14 @@ function createActiveService(context: CliCommandContext): Command {
   return withActiveService;
 }
 
+/** Review continues on the existing integration claim and carries no operator authority. */
+export async function continueIntegrationVerification(slug: string, review: Command, nestedWork?: unknown): Promise<void> {
+  const status = await commandInvocation(exit => review([slug], {
+    operatorInvocation: false, integrationOwnsReview: true, nestedWork, exit,
+  }));
+  if (status !== 0) { throw new Error(`Review verification for ${slug} exited with status ${status}.`); }
+}
+
 function createIntegrationRunner(context: CliCommandContext, runReview: (args: string[], options: Record<string, unknown>, borrowed?: Awaited<ReturnType<typeof createProductionApplicationServices>>) => Promise<unknown>) {
   const { rootDir, configuration, scope } = context;
   const { withMissionFactories } = scope;
@@ -239,16 +248,12 @@ function createIntegrationRunner(context: CliCommandContext, runReview: (args: s
         }) : undefined,
       // In-process CLI and board workflows must return through their owners:
       // process.exit skips current-work cleanup and caller verification.
-      exitFn: typeof innerOptions.exitFn === 'function' ? innerOptions.exitFn as (_code: number) => void : ((code: number) => {
-        if (code !== 0) { throw new Error(`Integration exited with status ${code}`); }
+      exitFn: typeof innerOptions.exitFn === 'function' ? innerOptions.exitFn as (_code: number, _reason?: string | null) => void : ((code: number, reason?: string | null) => {
+        if (code !== 0) { throw new Error(reason ?? `Integration exited with status ${code}`); }
       }),
       missionServicesFn,
-      continueVerification: async (slug: string) => {
-        const status = await commandInvocation(exit => runReview([slug], {
-          operatorInvocation: false, integrationOwnsReview: true, nestedWork: innerOptions.nestedWork, exit,
-        }, services));
-        if (status !== 0) { throw new Error(`Review verification for ${slug} exited with status ${status}.`); }
-      },
+      continueVerification: slug => continueIntegrationVerification(slug,
+        (args, options = {}) => runReview(args, options, services), innerOptions.nestedWork),
       reReviewFn: (slug: string) => reReviewRepairedRevision(slug, services, innerOptions.nestedWork),
     }), services);
   const reReviewRepairedRevision = async (slug: string, services: Awaited<ReturnType<typeof createProductionApplicationServices>>, nestedWork?: unknown) => {

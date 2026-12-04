@@ -23,22 +23,38 @@ export const CUSTOM_CAPACITY_ADMISSION_POLICY: AdmissionWaitPolicy = {
   progressEveryMs: 15_000,
 };
 
-/** Wait for admission without changing the selected agent or consuming a retry. */
+/** Wait for admission, or return to selection if the mapped route becomes ineligible. */
+export function waitForCustomCapacity(
+  rootDir?: string,
+  onWaiting?: () => void | Promise<void>,
+  acquire?: typeof tryAcquireCustomCapacity,
+  pause?: () => Promise<void>,
+  signal?: AbortSignal,
+): Promise<CustomCapacityReservation>;
+export function waitForCustomCapacity(
+  rootDir: string | undefined,
+  onWaiting: (() => void | Promise<void>) | undefined,
+  acquire: typeof tryAcquireCustomCapacity | undefined,
+  pause: (() => Promise<void>) | undefined,
+  signal: AbortSignal | undefined,
+  recheck: (() => Promise<boolean>) | undefined,
+): Promise<CustomCapacityReservation | null>;
 export async function waitForCustomCapacity(
   rootDir?: string,
   onWaiting: () => void | Promise<void> = () => {},
   acquire = tryAcquireCustomCapacity,
   pause?: () => Promise<void>,
   signal?: AbortSignal,
-): Promise<CustomCapacityReservation> {
-  const admitted = await waitForAdmission<CustomCapacityReservation>(
-    () => acquire(rootDir),
-    CUSTOM_CAPACITY_ADMISSION_POLICY,
-    { signal, onWaiting, ...(pause ? { pause: () => pause() } : {}) },
-  );
+  recheck?: () => Promise<boolean>,
+): Promise<CustomCapacityReservation | null> {
+  const admitted = await waitForAdmission(async () => {
+    if (recheck && !await recheck()) { return { reservation: null }; }
+    const reservation = await acquire(rootDir);
+    return reservation && { reservation };
+  }, CUSTOM_CAPACITY_ADMISSION_POLICY, { signal, onWaiting, ...(pause ? { pause: () => pause() } : {}) });
   if (!admitted.value) { throw new Error(`Custom-agent capacity wait closed after ${admitted.attempts} attempts`); }
-  if (signal?.aborted) { admitted.value.release(); signal.throwIfAborted(); }
-  return admitted.value;
+  if (signal?.aborted) { admitted.value.reservation?.release(); signal.throwIfAborted(); }
+  return admitted.value.reservation;
 }
 
 export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration): Promise<CustomCapacityReservation | null> {

@@ -35,7 +35,7 @@ describe("OpenCode launcher ,", () => {
 
   const opencode = opencodeModule;
 
-  test('only admitted OpenCode runs receive the launch-time key, including retries (px-0097.09)', async t => {
+  test('only admitted OpenCode runs receive the launch-time key, including Standard retries (px-0097.09, px-0097.10)', async t => {
     const source = { DEEPINFRA_API_KEY: randomUUID(), PARALLIX_ENABLE_DEEPINFRA: '1' };
     const configuration = resolveConfiguration(source);
     const callerEnv = { DEEPINFRA_API_KEY: randomUUID(), OTHER: 'preserved' };
@@ -54,9 +54,11 @@ describe("OpenCode launcher ,", () => {
       assert.ok(!JSON.stringify([args, options.input]).includes(source.DEEPINFRA_API_KEY));
       runs += 1;
       if (runs === 1) {
+        assert.ok(args.includes('opencode/deepseek-v4.1-flash-free'));
         assert.ok(options.deepInfraKey === undefined);
         return { status: 0, stdout: '', stderr: '' };
       }
+      assert.ok(args.includes('deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017'));
       assert.ok(options.deepInfraKey === source.DEEPINFRA_API_KEY);
       if (runs === 2) {
         source.DEEPINFRA_API_KEY = randomUUID();
@@ -78,12 +80,12 @@ describe("OpenCode launcher ,", () => {
       },
     }));
     const input = { configuration, prompt: 'fixture prompt', worktree: '/tmp', env: callerEnv, teeOptions: { env: callerEnv } };
-    await opencode.startOpencodeAgent({ ...input, model: 'ordinary/model' }).resultPromise;
-    const scoped = { ...input, model: 'deepinfra/vendor/model', readDeepInfraKey: configuration.agents.readDeepInfraKey };
+    await opencode.startOpencodeAgent({ ...input, model: 'opencode/deepseek-v4.1-flash-free' }).resultPromise;
+    const scoped = { ...input, model: 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017', readDeepInfraKey: configuration.agents.readDeepInfraKey };
     const selected = opencode.startOpencodeAgent(scoped);
     assert.ok(!JSON.stringify(selected.invocation).includes(source.DEEPINFRA_API_KEY));
     assert.equal((await selected.resultPromise).status, 0);
-    await assert.rejects(opencode.startOpencodeAgent({ ...scoped, readDeepInfraKey: () => undefined }).resultPromise,
+    assert.throws(() => opencode.startOpencodeAgent({ ...scoped, readDeepInfraKey: () => undefined }),
       { message: 'Missing DEEPINFRA_API_KEY' });
     assert.equal(runs, 3);
     assert.equal(exports, 1);
@@ -917,6 +919,7 @@ test('first and later fresh repair ignore historical session IDs (TASK-2700)', (
 test('oversized OpenCode stdin survives transient, format and stale-session retries (TASK-2761)', async () => {
   const prompt = 'café contract 🌍\n'.repeat(12000);
   const calls: string[][] = [];
+  const retryAdmissions: number[] = [];
   // Each branch receives the complete provider input, including any advisory.
   const failures = ['Session not found', 'unrecognized option: --format', 'fetch failed', ''];
   const reasons = ['provider-session-missing', 'provider-config', 'provider-unavailable', undefined];
@@ -924,6 +927,7 @@ test('oversized OpenCode stdin survives transient, format and stale-session retr
   opencodeModule.__setExportCaptureForTest(async () => null);
   opencodeModule.__setSpawnAndTeeForTest(async (command, args, options) => {
     assert.ok(options);
+    await options.admitSpawn?.();
     assert.equal(options.input, buildSubagentLimitPrefix(undefined) + prompt, 'provider advisory is accounted for explicitly');
     assert.ok(!JSON.stringify({ args, env: options.env }).includes(prompt));
     calls.push(args);
@@ -933,9 +937,11 @@ test('oversized OpenCode stdin survives transient, format and stale-session retr
   try {
     const result = await opencodeModule.startOpencodeAgent({ prompt, worktree: '/tmp', resume: true,
       sessionId: 'old-session', slug: fixtureMissionId('task-2761'), role: 'review',
+      teeOptions: { admitSpawn: async () => { retryAdmissions.push(calls.length); return true; } },
       sessionMarkerPort: { find: async () => null, save: async () => {}, findResumable: async () => null, async delete() {} }, maxTransientRetries: 1 }).resultPromise;
     assert.equal(result.status, 0);
     assert.equal(calls.length, 4);
+    assert.deepEqual(retryAdmissions, [0, 1, 2, 3], 'each dispatch checks admission (px-0097.10)');
     assert.ok(calls[0].includes('-s'));
     assert.ok(!calls[1].includes('-s'));
     assert.ok(!calls[2].includes('--format'));

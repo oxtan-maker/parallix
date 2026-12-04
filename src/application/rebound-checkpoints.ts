@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ReboundContext, ReboundReason, ReboundClassification } from './rebound-kernel.js';
+import type { ReboundContext, ReboundReason, ReboundClassification, VerifyResult } from './rebound-kernel.js';
 import type { OpenRepairCheckpoint, RepairCheckpointPort } from './ports/repair-checkpoint.js';
 import { repairCheckpointPort } from './ports/repair-checkpoint.js';
 import { captureGateFailureEvidence, recoveryEvidenceForPrompt } from './rebound-evidence.js';
@@ -10,6 +10,7 @@ import { renderRepairPrompt } from './ports/repair-prompts.js';
 import type { FixLaunch } from './rebound-launch-result.js';
 import type { InvalidContractBlocker } from '../domain/rebound-policy.js';
 import { NON_GATE_REPAIR_COMMANDS } from '../domain/repair-coverage.js';
+import { recognizedFailureReason } from '../domain/failure-reason.js';
 export { isRetainedGateRepair } from '../domain/repair-coverage.js';
 
 const _NON_GATE_REPAIR_COMMANDS_COMPLETE: Record<Exclude<ReboundReason['kind'],
@@ -95,7 +96,7 @@ function reviewerOutputRepairPrompt(state: RepairPromptState, context: ReboundCo
 async function prepareCheckpointRepairPrompt(state: RepairPromptState, context: ReboundContext,
   attempt: number, maxAttempts: number): Promise<PreparedRepairPrompt> {
   const { slug, worktree } = context;
-  const repairPort = context.repairCheckpoints ?? repairCheckpointPort();
+  const repairPort = checkpointAuthority(state, context);
   // A phase rerun can expose a different failed gate. Authorize the check
   // named by this launch, while retaining the original diagnostic for history.
   const command = repairCommand(state.reason);
@@ -120,6 +121,14 @@ async function prepareCheckpointRepairPrompt(state: RepairPromptState, context: 
 function repairCommand(reason: ReboundReason): string {
   return reason.kind === 'gate-failure' || reason.kind === 'declared-gate-validation'
     ? reason.command : NON_GATE_REPAIR_COMMANDS[reason.kind];
+}
+
+function checkpointAuthority(state: RepairPromptState, context: ReboundContext): RepairCheckpointPort | undefined {
+  const reason = state.reason;
+  const failure = reason.kind === 'review-preparation-verification' ? recognizedFailureReason(reason.failureReason) : null;
+  // Fill the existing plan. Its evidence is the verifier for this recovery.
+  if (failure?.code === 'incomplete-evidence' && failure.context?.finding === 'missing-checkpoint') { return undefined; }
+  return context.repairCheckpoints ?? repairCheckpointPort();
 }
 
 async function captureAggregateEvidence(state: RepairPromptState, context: ReboundContext,
@@ -174,7 +183,7 @@ function recoveryPromptLookup(context: ReboundContext) {
  * can run against before any implementer launch. Aggregate, workflow and reviewer repairs never reuse it.
  */
 export async function recordedRepairCheckpoint(state: RepairPromptState, context: ReboundContext): Promise<PreparedRepairPrompt | null> {
-  const repairPort = context.repairCheckpoints ?? repairCheckpointPort();
+  const repairPort = checkpointAuthority(state, context);
   if (context.repairPrompt !== undefined || isReviewerOutputFailure(state.reason) || state.repairObligations?.length
     || !repairPort?.recordedEvidence) { return null; }
   const command = repairCommand(state.reason);
@@ -206,8 +215,12 @@ export async function runCheckpointVerification(context: ReboundContext, prepare
   if (collectionBased && snapshots.some(item => !item.snapshot)) {
     throw new Error('Every gate repair checkpoint needs fresh authorized evidence before the integration gates rerun');
   }
+  const retainedNeedsExactProof = retained && requiresExactRepairProof(retained, repairPort);
+  const missingRetainedEvidence = retainedNeedsExactProof && !snapshots[0]?.snapshot;
   const startedAt = new Date().toISOString();
-  const verified = await context.verify(attempt);
+  const verified: VerifyResult = missingRetainedEvidence
+    ? { ok: false, checkpointEvidenceMissing: `Record fix evidence for ${retained.name} before rerunning its authorized gate.` }
+    : await context.verify(attempt);
   const revisionAfter = snapshots.some(item => item.snapshot) ? await readHead() : null;
   const exactExecutions = verified.exactExecutions ?? (verified.exactExecution ? [verified.exactExecution] : []);
   return { verified, certify: async () => {
@@ -226,13 +239,17 @@ export async function runCheckpointVerification(context: ReboundContext, prepare
         if (!repairPort?.verifyAll) { throw new Error('Gate repair checkpoint collection authority is unavailable'); }
         await repairPort.verifyAll(context.slug, checks);
       } else if (refs[0]) {
-        if (retained && (retained.gateKey !== undefined || retained.occurrence || snapshots[0].snapshot) && !checks[0]) {
+        if (retainedNeedsExactProof && !checks[0]) {
           throw new Error(`Retained repair ${retained.name} requires fresh authorized evidence and a matching exact check receipt`);
         }
         await repairPort!.verify(context.slug, refs[0].name, ...(checks[0] ? [checks[0].proof] : []));
       }
     }
   } };
+}
+
+function requiresExactRepairProof(retained: NonNullable<ReboundContext['retainedCheckpoint']>, repairPort: PreparedRepairPrompt['repairPort']): boolean {
+  return retained.gateKey !== undefined || retained.occurrence !== undefined || repairPort?.prepareVerification !== undefined;
 }
 
 function preparedCheckpointSet(prepared: PreparedRepairPrompt): readonly { readonly name: string }[] {

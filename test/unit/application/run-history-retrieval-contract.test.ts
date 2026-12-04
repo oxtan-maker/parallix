@@ -21,6 +21,7 @@ import { getRun, listRuns, searchRuns, showRun, stripTerminalControl } from '../
 import { MAX_RUN_SEARCH_HITS, MAX_RUN_SHOW_BYTES, MAX_RUNS_PER_MISSION, parseRunHistoryRef } from '../../../src/application/run-history-types.js';
 import { scrubCredentials } from '../../../src/application/recovery-evidence.js';
 import { createMissionTerminalService } from '../../../src/application/mission-terminal.js';
+import { deferredCaptureCases } from './run-history-deferred-capture.cases.js';
 import { launchIdentityCases } from './run-history-launch-identity.cases.js';
 import type { MissionHistoryError, MissionTerminalHostPort, MissionTerminalSessionsResult } from '../../../src/application/ports/mission-terminal.js';
 
@@ -87,6 +88,8 @@ test('configured redaction scrubs a credential split across chunks and is disclo
   assert.ok(getRun(s, record.runId).run!.coverage.some(line => /redaction ran/.test(line)));
 });
 
+deferredCaptureCases(open, scope);
+
 test('a run whose supervisor died reads as interrupted and keeps the bytes it wrote (TASK-2643)', () => {
   const worktree = mkdtemp('px-runs-interrupted-');
   const capture = open(worktree, { supervisorPid: 4242, segmentBytes: 64, maxStreamBytes: 4096 });
@@ -145,6 +148,30 @@ test('retention keeps at most the TASK-2642 record budget per Mission, oldest re
   const remaining = runHistoryFileSystem.listDirs(runsDir);
   assert.equal(remaining.length, MAX_RUNS_PER_MISSION);
   assert.equal(remaining.includes('execute-codex-a1-old0'), false, 'the oldest run is retired');
+});
+
+test('deferred opens reclaim abandoned captures and preserve live stages and confirmed runs (px-0097.07 F40)', t => {
+  const worktree = mkdtemp('px-pending-run-retention-');
+  const root = runHistoryRoot(worktree);
+  const deadPid = 2_000_000_001;
+  const supervisorLiveness = {
+    identity: (pid: number) => ({ pid, startId: String(pid) }),
+    alive: ({ pid, startId }) => pid !== deadPid && startId === String(pid),
+  } satisfies NonNullable<Parameters<typeof openRunCapture>[0]['supervisorLiveness']>;
+  const confirmed = open(worktree).finish({ exitCode: 0, signal: null });
+  const settings = { deferUntilExecution: true, supervisorLiveness };
+  const live = open(worktree, settings);
+  t.after(() => live.discard());
+  live.write('stdout', Buffer.from('live output'));
+  const abandonedSettings = { ...settings, supervisorPid: deadPid };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    open(worktree, abandonedSettings).write('stdout', Buffer.from('abandoned output'));
+    assert.equal(fs.readdirSync(root).filter(name => name.startsWith(`.pending-${deadPid}.`)).length, 1);
+    assert.equal(fs.readdirSync(root).filter(name => name.startsWith(`.pending-${process.pid}.`)).length, 1);
+    assert.deepEqual(listRuns(scope(worktree)).map(run => run.record.runId), [confirmed.runId]);
+  }
+  open(worktree, settings).discard();
+  assert.equal(fs.readdirSync(root).some(name => name.startsWith(`.pending-${deadPid}.`)), false);
 });
 
 function hostDouble(sessions: MissionTerminalSessionsResult = { ok: true, sessions: null }) {

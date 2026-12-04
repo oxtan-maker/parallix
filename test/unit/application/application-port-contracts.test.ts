@@ -176,6 +176,8 @@ describe("Command dispatch convergence", () => {
       workspace: {
         preflight: async () => true,
         resolveWorktree: async () => '/tmp/wt',
+        finalizedRevision: () => null,
+        sameReviewedChange: () => false,
         resolveTaskFile: async () => ({ ok: true as const, taskFile: '/tmp/task.md' }),
         readTaskStatus: async () => 'active',
         enforceCommitSafety: async () => {},

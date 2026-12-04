@@ -6,7 +6,7 @@ import { spawn, type SpawnOptions } from 'node:child_process';
 import { setImmediate } from 'node:timers';
 import { cliInvocation, type CliInvocation } from '../process/cli-invocation.js';
 import { createOutputWatchdog, type NoOutputWatchdog } from '../process/output-watchdog.js';
-import { processTreeMeasurement, type SpawnTeeOptions, type SupervisedChild } from '../process/spawn-tee.js';
+import { processTreeMeasurement, SpawnAdmissionRefusedError, type SpawnTeeOptions, type SupervisedChild } from '../process/spawn-tee.js';
 import type { RenderSink } from './agent-stream-view.js';
 import type { PiWorkerMessage, PiWorkerObservation, PiWorkerResult as Result } from './pi-worker-protocol.js';
 import { PI_WORKER_ISOLATED_GROUP } from './pi-worker-protocol.js';
@@ -51,7 +51,9 @@ export interface PiWorkerRequest {
     stdoutSink?: RenderSink;
     stderrSink?: RenderSink;
     noOutputWatchdog?: NoOutputWatchdog | null;
-    onSpawn?: (_child: SupervisedChild) => void;
+    admitSpawn?: SpawnTeeOptions['admitSpawn'];
+    onHostSpawn?: SpawnTeeOptions['onHostSpawn'];
+    onSpawn?: SpawnTeeOptions['onSpawn'];
     /** The worker tree's CPU is measured and reported when the run names its resource boundary. */
     resourceBoundary?: SpawnTeeOptions['resourceBoundary'];
     onProcessTreeCpu?: SpawnTeeOptions['onProcessTreeCpu'];
@@ -124,26 +126,51 @@ function workerEnvironment(request: PiWorkerRequest, inherited: NodeJS.ProcessEn
   return environment;
 }
 
+function acknowledgesStartup(message: PiWorkerMessage): boolean {
+  switch (message?.kind) {
+    case 'started':
+    case 'result':
+    case 'observed':
+    case 'clear-stale-marker':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function forwardWorkerOutput(child: PiWorkerChild, tee: PiWorkerRequest['teeOptions'], noteOutput: () => void): void {
+  child.stdout!.on('data', (chunk: Buffer) => { noteOutput(); (tee?.stdoutSink ?? process.stdout).write(chunk.toString()); });
+  child.stderr!.on('data', (chunk: Buffer) => { noteOutput(); (tee?.stderrSink ?? process.stderr).write(chunk.toString()); });
+}
+
+function spawnPiWorker(request: PiWorkerRequest, cli: CliInvocation, env: NodeJS.ProcessEnv, deps: PiWorkerClientDeps) {
+  const confined = wrapWithBubblewrap(cli.command, [...cli.args, '--pi-session-worker'], request.worktree, request.configuration ?? DEFAULT_CONFIGURATION);
+  const spawnChild: PiWorkerSpawn = deps.spawn ?? ((command, args, options) => spawn(command, args, options));
+  const measured = measureWorkerTree(confined, request);
+  const launch = measured?.launch ?? confined;
+  const detached = process.platform !== 'win32';
+  const child = spawnChild(launch.command, launch.args, {
+    cwd: request.worktree, detached, env: workerEnvironment(request, env, detached, measured),
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced',
+  });
+  return { child, measured };
+}
+
 /** The worker inherits the launch environment without changing the parent's. */
-export function startPiWorker(request: PiWorkerRequest, invocation: { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } }, clearStaleMarker: () => Promise<void>, worker: CliInvocation = cliInvocation(process.argv[1]), deps: PiWorkerClientDeps = {}): Promise<Result & Pick<AgentProcessResult, 'providerExit'>> {
+export async function startPiWorker(request: PiWorkerRequest, invocation: { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } }, clearStaleMarker: () => Promise<void>, worker: CliInvocation = cliInvocation(process.argv[1]), deps: PiWorkerClientDeps = {}): Promise<Result & Pick<AgentProcessResult, 'providerExit'>> {
+  if (request.teeOptions?.admitSpawn && !await request.teeOptions.admitSpawn()) {
+    throw new SpawnAdmissionRefusedError();
+  }
   const startedAt = new Date().toISOString();
-  const cli = worker;
   return new Promise((resolve) => {
     let result: Result | null = null;
     let observed: PiWorkerObservation | null = null;
+    let workerStarted = false;
     let settled = false;
     let timedOut = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let escalation: ReturnType<typeof setTimeout> | undefined;
-    const confined = wrapWithBubblewrap(cli.command, [...cli.args, '--pi-session-worker'], request.worktree, request.configuration ?? DEFAULT_CONFIGURATION);
-    const spawnChild: PiWorkerSpawn = deps.spawn ?? ((command, args, options) => spawn(command, args, options));
-    const measured = measureWorkerTree(confined, request);
-    const launch = measured?.launch ?? confined;
-    const detached = process.platform !== 'win32';
-    const child = spawnChild(launch.command, launch.args, {
-      cwd: request.worktree, detached, env: workerEnvironment(request, invocation.options.env, detached, measured),
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced',
-    });
+    const { child, measured } = spawnPiWorker(request, worker, invocation.options.env, deps);
     const watchdog = createOutputWatchdog(request.teeOptions?.noOutputWatchdog, { ...invocation, pid: child.pid });
     const signalTree = (signal: NodeJS.Signals) => {
       try { process.kill(process.platform === 'win32' ? child.pid! : -child.pid!, signal); } catch { /* Already exited. */ }
@@ -177,7 +204,10 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
       reportWorkerTreeCpu(measured, request);
       process.removeListener('exit', parentExit);
       process.removeListener('SIGTERM', parentSignal); process.removeListener('SIGINT', parentSignal);
-      const failure = timedOut ? Object.assign(new Error('No output before configured liveness deadline'), { code: 'NO_OUTPUT_TIMEOUT' }) : error;
+      const failure = timedOut ? Object.assign(new Error('No output before configured liveness deadline'), { code: 'NO_OUTPUT_TIMEOUT' })
+        : error ?? (request.teeOptions?.admitSpawn && !workerStarted && signal === null
+          ? Object.assign(new Error(`Pi worker exited before acknowledging startup (status ${code})`), { code: 'LAUNCHER_UNAVAILABLE' })
+          : null);
       const outcome = result ? mergeResultObservation(result, observed) : interruptedWorkerResult(observed, failure, signal, startedAt);
       resolve({ ...outcome, providerExit: { status: code, signal } });
       // Give the launch continuation one event-loop turn to finalize durable run
@@ -186,9 +216,12 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
       if (reraisedSignal) { setImmediate(() => process.kill(process.pid, reraisedSignal)); }
     };
     const noteOutput = () => { watchdog.noteOutput(); clearTimeout(deadline); };
-    child.stdout!.on('data', (chunk: Buffer) => { noteOutput(); (request.teeOptions?.stdoutSink ?? process.stdout).write(chunk.toString()); });
-    child.stderr!.on('data', (chunk: Buffer) => { noteOutput(); (request.teeOptions?.stderrSink ?? process.stderr).write(chunk.toString()); });
+    forwardWorkerOutput(child, request.teeOptions, noteOutput);
     child.on('message', (message: PiWorkerMessage) => {
+      if (!workerStarted && acknowledgesStartup(message)) {
+        workerStarted = true;
+        if (request.teeOptions?.admitSpawn) { request.teeOptions.onSpawn?.(child as SupervisedChild); }
+      }
       if (message?.kind === 'result') { result = message.result; }
       if (message?.kind === 'observed') { observed = mergeObservation(observed, message.observation); }
       if (message?.kind === 'clear-stale-marker') {
@@ -214,7 +247,8 @@ export function startPiWorker(request: PiWorkerRequest, invocation: { command: s
     }
     try {
       // The confined launcher patches the real child; a protocol double omits the tree helpers.
-      request.teeOptions?.onSpawn?.(child as SupervisedChild);
+      if (request.teeOptions?.admitSpawn) { request.teeOptions.onHostSpawn?.(child as SupervisedChild); }
+      else { request.teeOptions?.onSpawn?.(child as SupervisedChild); }
       const { prompt, worktree, resume, sessionId, model, maxTransientRetries } = request;
       child.send({ kind: 'run', request: { prompt, worktree, resume, sessionId, model, maxTransientRetries } });
     } catch (error) { onError(error as Error); }

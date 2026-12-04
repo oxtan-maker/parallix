@@ -1,4 +1,5 @@
 import type { DecisionData, DecisionRequest, DecisionRequestBudget } from '../ports/decision.js';
+import { gitPatchSections, gitSectionPath } from '../../domain/git-path.js';
 import { EvidenceOverBudgetError } from '../ports/review-evidence.js';
 import type { MeasureBudget } from './repair-evidence-packet.js';
 
@@ -6,15 +7,12 @@ export interface FileDiff { readonly path: string; readonly added: number; reado
 
 /** Git file boundaries, including binary changes, mode changes and renames. No repository policy lives here. */
 export function splitFileDiffs(diff: string): FileDiff[] {
-  return diff.split(/(?=^diff --git )/m).filter(Boolean).map(text => {
-    const header = text.match(/^diff --git (?:".*?"|a\/.*?) (".*?"|b\/.*?)$/m);
-    const destination = text.match(/^\+\+\+ (?:b\/([^\n\t]+)|(".*?"))/m);
-    const raw = destination?.[1] ?? destination?.[2] ?? header?.[1] ?? '(unlabelled diff)';
-    let path = raw;
-    if (raw.startsWith('"')) { try { path = JSON.parse(raw) as string; } catch { /* retain quoted path */ } }
-    path = path.replace(/^b\//, '');
-    return { path, added: (text.match(/^\+(?!\+\+ )/gm) ?? []).length,
-      removed: (text.match(/^-(?!-- )/gm) ?? []).length, text };
+  return gitPatchSections(diff).map(text => {
+    const lines = text.split('\n');
+    const hunk = lines.findIndex(line => line.startsWith('@@'));
+    const body = hunk < 0 ? [] : lines.slice(hunk + 1);
+    return { path: gitSectionPath(text) ?? '(unlabelled diff)', added: body.filter(line => line.startsWith('+')).length,
+      removed: body.filter(line => line.startsWith('-')).length, text };
   });
 }
 

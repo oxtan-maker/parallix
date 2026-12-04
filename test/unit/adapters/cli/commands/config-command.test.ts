@@ -131,17 +131,24 @@ test('config leaves a non-git standalone directory unchanged', () => {
 
 // task-2500.01: `integration.mode` is the repository's merge authority, so an
 // unknown value must fail closed on the config surface rather than default away.
-test('config prints the active integration mode and rejects an unknown one with a non-zero exit', async () => {
+test('config prints local integration and rejects external integration settings (PX-0095.11)', async () => {
   await withTempDir(async (root) => {
-    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode: 'github-pr' } }));
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode: 'local' } }));
     const configured = await runConfig(root);
     assert.equal(configured.exitCode, null);
-    assert.match(configured.logs.join('\n'), /"mode": "github-pr"/);
+    assert.match(configured.logs.join('\n'), /"mode": "local"/);
 
-    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode: 'gitlab-mr' } }));
+    for (const mode of ['github-pr', 'github-publish', 'gitlab-mr']) {
+      fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ integration: { mode } }));
+      const invalid = await runConfig(root);
+      assert.equal(invalid.exitCode, 1, mode);
+      assert.ok(invalid.errors.join('\n').includes(`integration.mode "${mode}" is not a supported integration mode`));
+      assert.match(invalid.errors.join('\n'), /\{ local \}/);
+    }
+
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { githubPublish: { enabled: true } } }));
     const invalid = await runConfig(root);
     assert.equal(invalid.exitCode, 1);
-    assert.match(invalid.errors.join('\n'), /integration\.mode "gitlab-mr" is not a supported integration mode/);
-    assert.match(invalid.errors.join('\n'), /\{ local, github-publish, github-pr \}/);
+    assert.match(invalid.errors.join('\n'), /Remove adapters\.githubPublish/);
   });
 });

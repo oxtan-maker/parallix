@@ -251,7 +251,9 @@ test('repeat focused runs of the measurement store family leave zero new px-meas
   for (let run = 1; run <= 2; run++) {
     const privateTmp = mkdtemp('task-2577-private-');
     try {
-      const { code, stderr } = await runChild(['--import', 'tsx', '--test', CUTOVER_FILE], { TMPDIR: privateTmp });
+      // Each invocation already has a fresh process and TMPDIR for this one file.
+      const { code, stderr } = await runChild(['--import', 'tsx', '--test', '--test-isolation=none', CUTOVER_FILE],
+        { TMPDIR: privateTmp });
       assert.equal(code, 0, `focused run ${run} of ${CUTOVER_FILE} must pass: ${stderr.slice(-500)}`);
       const leaked = fixtureDirsIn(privateTmp, ['px-measure-']);
       assert.equal(
@@ -289,7 +291,10 @@ for (const file of TASK_2521_04_FILES) {
 test('an interrupted child running the task-2339 drain scenario leaves no orphaned fixture dirs', async () => {
   const manifestDir = mkdtemp('task-2577-manifest-');
   const privateTmp = mkdtemp('task-2577-private-');
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, PARALLIX_TEST_MANIFEST_DIR: manifestDir, TMPDIR: privateTmp };
+  // The owning suite already covers the drain scenario. A child killed during
+  // teardown can leave an incomplete V8 file in the outer runner's collector.
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: undefined,
+    PARALLIX_TEST_MANIFEST_DIR: manifestDir, TMPDIR: privateTmp };
   for (const key of Object.keys(childEnv)) {
     if (key.startsWith('NODE_TEST_')) { delete childEnv[key]; }
   }

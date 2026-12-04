@@ -677,11 +677,19 @@ test('a later edit after the recorded tests refuses naming tests; bookkeeping-on
   const previous = setLogger({ log: () => {}, error: () => {} });
   const repo = openGitRepo();
   try {
+    const testFile = 'test/unit/application/integrate/integration-gate-progress-presentation.test.ts';
+    repo.commit({ [testFile]: 'export const expected = 1;\n' }, 'add the tracked test');
     await recordGreenTests(repo);
     repo.commit({ [TASK_FILE]: 'status: review\n' }, 'backlog bookkeeping');
     assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
     repo.commit({ 'src/a.ts': 'export const a = 3;\n' }, 'new implementation');
     assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /needs current passing tests/);
+    repo.git('revert', '--no-edit', 'HEAD');
+    assert.match(requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root), /2 integration test\(s\) passed/);
+    const testEdit = repo.commit({ [testFile]: 'export const expected = 2;\n' }, 'change only the tracked test');
+    assert.throws(() => requireCurrentIntegrationTests(landingPorts(repo), SLUG, repo.root),
+      { message: new RegExp(String.raw`latest recorded run \(passed\) does not cover revision ${testEdit}`) },
+      'PX-0077: green evidence from before a test-only edit cannot admit the new revision');
   } finally { setLogger(previous); repo.close(); }
 });
 

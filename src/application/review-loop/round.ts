@@ -90,7 +90,7 @@ export interface LoopContext {
   readonly identities: { implementer: string; reviewer: string };
   emit(_event: ReviewLoopEvent): void;
   exit(_code: number): void;
-  escalateToHumanReview(_reason: string): Promise<void>;
+  escalateToHumanReview(_reason: string, _diagnostic?: string): Promise<void>;
 }
 
 /** True only for the action or round the explicit operator command requested. */
@@ -234,21 +234,25 @@ export function reboundCollaborators(context: LoopContext, role: ReviewRole, pro
       ...(pinnedAgent ? { pinnedAgent: true } : {}),
       recovery: { prompt: launchOptions.prompt as (_actual: string) => unknown, sessionPolicy: launchOptions.sessionPolicy },
     });
-    if (role === 'implementer' && facts?.responseId) {
-      await context.ports.agents.recordStage(role, context.state, context.identities, launch);
-    }
+    if (role === 'implementer' && facts?.responseId) { await recordImplementerRebound(context, launch); }
     return launch ?? null;
   };
   return {
     slug: context.slug,
     worktree: context.ports.worktree,
     startAgent,
-    applyAgentFallback: async ({ launchResult, original }) => pinnedAgent && role === 'implementer'
+    applyAgentFallback: async ({ launchResult, original }) => pinnedAgent && role === 'implementer' && !launchResult?.mappedPrimary
       ? original : await adoptLaunchedAgent(context, role, original, launchResult),
     readHead: () => context.ports.preReview.head(),
     log: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'log', diagnostic }),
     error: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'error', diagnostic }),
   };
+}
+
+async function recordImplementerRebound(context: LoopContext, launch: AgentLaunchResult | null | undefined): Promise<void> {
+  const actual = launch?.mappedPrimary ? launch.agent : undefined;
+  const identities = actual ? { ...context.identities, implementer: actual } : context.identities;
+  await context.ports.agents.recordStage('implementer', context.state, identities, launch);
 }
 
 /** Configured review-step eligibility for a review-repair transition (AC12). */

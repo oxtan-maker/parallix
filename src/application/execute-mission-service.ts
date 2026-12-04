@@ -1,4 +1,5 @@
-import { failureReasonFromCause } from '../domain/failure-reason.js';
+import { failureReason, failureReasonFromCause, StructuredFailure } from '../domain/failure-reason.js';
+import { workflowStopRefusal } from '../domain/workflow-command-policy.js';
 import type { ReboundReason } from '../domain/rebound-policy.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 import { beginReviewPreparation, recordReviewPreparationFailure } from "./review-submission-service.js";
@@ -6,10 +7,13 @@ import { ExecutionStartService } from './execution-start-service.js';
 import { assertWorkflowControl, authorizedExecutionStart, reportWorkflowProviderStarted } from './ports/mission-write-authorization.js';
 import { MissionCheckpointService } from './mission-checkpoint-service.js';
 import { recordImplementerLaunch } from './rebase-identity.js';
+import { retainedVerificationApprovalStop } from './review-recovery.js';
+import { completedApprovalRepair } from './integrate/test-repair-checkpoints.js';
 import type { ApplicationOutcome, Cancellation, Capability, DurableEvidence } from './contracts.js';
-import { failure, rejected } from './contracts.js';
+import { completed, failure, rejected } from './contracts.js';
 import { MissionLifecycleService, type MissionTransitionResult } from './mission-lifecycle-service.js';
-import { missionId, isMissionSlugCandidate } from '../domain/mission.js';
+import { missionId, isMissionSlugCandidate, type Mission } from '../domain/mission.js';
+import { parseAgentRoute } from '../domain/agents.js';
 import type {
   AgentLaunchOutcome,
   AgentLaunchPlan,
@@ -62,6 +66,10 @@ interface ExecuteWorkspace {
   readonly taskResolution: TaskFileResolution;
 }
 
+function resolvedTaskFile(resolution: TaskFileResolution | undefined): string | null {
+  return resolution?.ok ? resolution.taskFile ?? null : null;
+}
+
 /**
  * `ExecuteMission` — the `px active` workflow.
  *
@@ -96,9 +104,14 @@ export class ExecuteMissionService {
     let activationAgent: string | null = null;
     let agentStarted = false;
     try {
-      await this.prepareOperatorResume(request);
-      const selectedAgent = await this.resolveAgent(request);
-      if (!selectedAgent) { throw new Error('Could not select an execute agent.'); }
+      const current = await this.prepareOperatorResume(request);
+      const resumed = await this.resumeCompletedRepair(request, current);
+      if (resumed) { return resumed; }
+      const selection = await this.resolveAgent(request);
+      if (!selection) { throw new Error('Could not select an execute agent.'); }
+      const selectedRoute = parseAgentRoute(selection);
+      const selectedAgent = selectedRoute?.agent ?? selection;
+      const launchRequest = selectedRoute ? { ...request, agentRoute: selectedRoute, pinnedAgent: Boolean(request.agent) } : request;
       activation = await this.synchronizeLifecycle(request.slug, selectedAgent, request.operationId);
       activationAgent = selectedAgent;
       this.emit(request, 1, 'launch', 'preparing execute agent');
@@ -106,7 +119,7 @@ export class ExecuteMissionService {
       const prepared = await this.resolveWorkspace(request.slug);
       if (typeof prepared === 'string') { throw new WorkspaceRefusal(prepared); }
       const plan = await this._ports.agentExecution.prepare({ slug: request.slug, worktree: prepared.worktree });
-      const launch = await this.launchAgent(request, prepared, plan, selectedAgent, () => { agentStarted = true; }, activation.mission.review?.rounds.at(-1)?.implementer);
+      const launch = await this.launchAgent(launchRequest, prepared, plan, selectedAgent, () => { agentStarted = true; }, activation.mission.review?.rounds.at(-1)?.implementer);
       const evidence: DurableEvidence[] = [
         { id: `${request.slug}:agent`, source: 'task-markdown', detail: 'execute agent launch completed' },
       ];
@@ -120,7 +133,7 @@ export class ExecuteMissionService {
       }
 
       try {
-        await this.review(request, prepared, launch.agent);
+        await this.review(launchRequest, prepared, launch);
       } catch (error) {
         // The implementer's assignment is already committed and recorded. A
         // later review stop belongs to the review workflow: keep its blocked
@@ -138,8 +151,33 @@ export class ExecuteMissionService {
     }
   }
 
+  /** Keep completed tests repair in Active until the Review owner can withdraw stale approval. */
+  private async resumeCompletedRepair(request: ExecuteMissionRequest, mission: Mission | null): Promise<ApplicationOutcome<ExecuteMissionResult> | null> {
+    if (!mission?.assignee || mission.status !== 'active'
+      || !mission.checkpoints.some(cp => cp.repair?.testsAction?.repairedRevision)) { return null; }
+    const workspace = this._ports.workspace;
+    const worktree = await workspace.resolveWorktree(request.slug);
+    if (!worktree) { return null; }
+    const completion = completedApprovalRepair(mission, worktree, workspace.finalizedRevision(worktree),
+      (from, to, target, source) => workspace.sameReviewedChange(worktree, from, to, target, source));
+    if (!completion) { return null; }
+    const evidence = [{ id: completion.incidentId, source: 'mission-store' as const, detail: 'completed tests repair' }];
+    if (request.cancellation?.requested) { return failure('cancelled', 'cancelled before resuming the completed repair', evidence); }
+    try {
+      await this.review(request, { worktree }, { agent: mission.assignee }, true);
+      return completed({ agent: mission.assignee }, evidence);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Review after completed repair failed';
+      return failure('execution', message, evidence, failureReasonFromCause(error, 'review-preparation'));
+    } finally { await this.endWork(request); }
+  }
+
   /** Review preparation and autonomous review after the implementer's work is committed. */
-  private async review(request: ExecuteMissionRequest, prepared: ExecuteWorkspace, agent: string): Promise<void> {
+  private async review(request: ExecuteMissionRequest, prepared: { worktree: string; taskResolution?: TaskFileResolution },
+    launch: Pick<AgentLaunchOutcome, 'agent' | 'agentRoute' | 'mappedPrimary'>, resumeExistingReview = false): Promise<void> {
+    const { agent } = launch;
+    const strictRoute = request.pinnedAgent !== false && request.agentRoute;
+    const agentRoute = strictRoute || launch.agentRoute;
     this.emit(request, 3, 'review-preparation', "starting review preparation", agent);
     await this.publishWork(request, 'review', 'preparing agent review', null);
     let preparationFailure: string | null = null;
@@ -148,15 +186,19 @@ export class ExecuteMissionService {
       slug: request.slug,
       worktree: prepared.worktree,
       agent,
-      agentRoute: request.agentRoute,
-      beginReviewPreparation: async () => { await beginReviewPreparation(request.slug, { store: this._ports.missionTransitions, lifecycle: new MissionLifecycleService(this._ports.missionTransitions) }); },
+      agentRoute,
+      lastImplementerRoute: launch.agentRoute ?? null,
+      mappedPrimary: launch.mappedPrimary,
+      ...(agentRoute && !strictRoute ? { pinnedAgent: false } : {}),
+      beginReviewPreparation: async () => resumeExistingReview ? { resumeReview: true } : beginReviewPreparation(request.slug,
+        { store: this._ports.missionTransitions, lifecycle: new MissionLifecycleService(this._ports.missionTransitions) }),
       prepareImplementationRepair: (diagnostic: string, reason: ReboundReason,
         returnStage: WorkflowReturnStage) => recordReviewPreparationFailure(request.slug, diagnostic, {
         store: this._ports.missionTransitions, lifecycle: new MissionLifecycleService(this._ports.missionTransitions),
         checkpoints: new MissionCheckpointService(this._ports.missionTransitions),
       }, reason, returnStage),
       reviewer: request.reviewer,
-      taskFile: prepared.taskResolution.ok ? prepared.taskResolution.taskFile ?? null : null,
+      taskFile: resolvedTaskFile(prepared.taskResolution),
       onImplementerLaunched: async (agent: string) => {
         await recordImplementerLaunch(request.slug, agent, this._ports.missionTransitions, new MissionLifecycleService(this._ports.missionTransitions));
       },
@@ -203,23 +245,37 @@ export class ExecuteMissionService {
     return null;
   }
 
-  private async prepareOperatorResume(request: ExecuteMissionRequest): Promise<void> {
-    if (request.operatorInvocation) {
+  private async prepareOperatorResume(request: ExecuteMissionRequest): Promise<Mission | null> {
+    let mission = await this.loadBeforeExecution(request.slug);
+    if (!mission) { return null; }
+    if (request.operatorInvocation && mission.checkpoints.some(cp => cp.repair && !cp.repair.verified)) {
       await new MissionCheckpointService(this._ports.missionTransitions).acknowledgeOperatorResume({
         operationId: request.operationId, missionId: missionId(request.slug),
         capabilities: new Set(['checkpoint:record']), actor: 'px active operator', occurredAt: new Date().toISOString(),
       });
+      mission = await this.loadBeforeExecution(request.slug);
     }
-    await this.assertNoRecordedStop(request.slug);
+    if (mission) { await this.assertNoRecordedStop(request.slug, mission); }
+    return mission;
   }
 
-  private async assertNoRecordedStop(slug: string): Promise<void> {
-    const loaded = await this._ports.missionTransitions.load(missionId(slug));
-    if (loaded.kind !== 'found') { return; }
-    const checkpoint = loaded.mission.checkpoints.find(cp => cp.repair?.blocker);
+  private async assertNoRecordedStop(slug: string, loaded?: Mission): Promise<void> {
+    const mission = loaded ?? await this.loadBeforeExecution(slug);
+    if (!mission) { return; }
+    const checkpoint = mission.checkpoints.find(cp => cp.repair?.blocker);
     if (checkpoint?.repair?.blocker) {
       throw new Error(`Blocked at ${checkpoint.name}: ${checkpoint.repair.blocker.diagnostic}`);
     }
+    const approvalStop = retainedVerificationApprovalStop(mission);
+    if (approvalStop) { throw new Error(approvalStop); }
+  }
+
+  private async loadBeforeExecution(slug: string) {
+    const loaded = await this._ports.missionTransitions.load(missionId(slug));
+    if (loaded.kind !== 'found') { return null; }
+    const stopped = workflowStopRefusal('active:execute', loaded.mission, false);
+    if (stopped) { throw new StructuredFailure(stopped.message, failureReason('workflow-stopped', 'lifecycle')); }
+    return loaded.mission;
   }
 
   private async failedExecution(request: ExecuteMissionRequest, error: unknown, activation: MissionTransitionResult | null, activationAgent: string | null, agentStarted: boolean): Promise<ApplicationOutcome<ExecuteMissionResult>> {

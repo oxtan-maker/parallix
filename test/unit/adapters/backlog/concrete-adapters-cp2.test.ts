@@ -122,6 +122,7 @@ test('AgentReadAdapter loadAgentAvailability returns availability from blocklist
 
   const adapter = new ConcreteAgentReadAdapter({
     rootDir: '/tmp',
+    readAgentConfig: () => null,
     blocklistRepo: blocklist,
     knownAgentFamilies: [agentFamily('codex'), agentFamily('claude')],
     resolveTaskFile: () => ({ ok: false as const, matches: [] }),
@@ -148,6 +149,7 @@ test('AgentReadAdapter loadAgentAvailability handles timed blocks', async () => 
 
   const adapter = new ConcreteAgentReadAdapter({
     rootDir: '/tmp',
+    readAgentConfig: () => null,
     blocklistRepo: blocklist,
     knownAgentFamilies: [agentFamily('gemini')],
     resolveTaskFile: () => ({ ok: false as const, matches: [] }),
@@ -243,6 +245,7 @@ test('AgentReadAdapter loadAgentAvailability returns empty blocklist as all avai
 
   const adapter = new ConcreteAgentReadAdapter({
     rootDir: '/tmp',
+    readAgentConfig: () => null,
     blocklistRepo: blocklist,
     knownAgentFamilies: [agentFamily('codex'), agentFamily('claude'), agentFamily('gemini')],
     resolveTaskFile: () => ({ ok: false as const, matches: [] }),

@@ -112,7 +112,9 @@ for (const scenario of [
     assert.equal(mergeAdmissions, 0, 'no integration admission requested');
     assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), [], 'no approval mirroring occurred');
     const diagnostic = `POMDP could not select verification for ${SLUG}`;
-    assert.deepEqual(fake.errors, [scenario.evaluated ? `${diagnostic} (history-unavailable). verification history could not be read` : `${diagnostic}.`]);
+    const reason = scenario.evaluated ? `${diagnostic} (history-unavailable). verification history could not be read` : `${diagnostic}.`;
+    assert.deepEqual(fake.errors, [reason]);
+    assert.deepEqual(fake.stops, [reason], 'the operation owner receives the same stop reason');
     assert.deepEqual(fake.exits, [1]);
   });
 }

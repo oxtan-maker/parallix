@@ -187,11 +187,12 @@ test('fixed owner names only exact-current agent and tests evidence as integrate
     { kind: 'human-review', reason: 'integrate-shortcut-eligible' });
   for (const facts of [
     {}, { agentReviewCurrent: null, testsCurrent: null }, { agentReviewCurrent: true, testsCurrent: false },
-    { agentReviewCurrent: false, testsCurrent: true },
   ]) {
     assert.deepEqual(fixedVerificationNextAction({ mission, ...facts }),
       { kind: 'human-review', reason: 'agent-review-approved' }, JSON.stringify(facts));
   }
+  assert.deepEqual(fixedVerificationNextAction({ mission, agentReviewCurrent: false, testsCurrent: true }),
+    { kind: 'agent-review', reason: 'review-unfinished' }, 'a stale approval cannot hand the reviewed candidate to a human');
   assert.deepEqual(fixedVerificationNextAction({ mission: { ...mission, status: 'integration', closedAt: null },
     agentReviewCurrent: true, testsCurrent: true }), { kind: 'integration-handoff', reason: 'fixed-sequence-complete' });
 });

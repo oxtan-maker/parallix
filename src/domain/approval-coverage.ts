@@ -6,7 +6,8 @@ import {
   type Review,
   type ReviewDecisionSupersession,
 } from './review.js';
-import { currentRevisionApprovals, validReviewerApprovals } from './reviewer-result.js';
+import { validReviewerApprovals } from './reviewer-result.js';
+import { approvalRequirementMet } from './reviewer-policy.js';
 
 /**
  * Git trailer that marks a commit Parallix made for its own bookkeeping on a
@@ -85,19 +86,21 @@ function resultBackedApprovalCoverage(
   round: number,
   approvedRevision: ChangeRevision,
 ): ApprovalCoverage {
-  const current = currentRevisionApprovals(review, observation.landedRevision);
-  if (current.length > 0) { return { kind: 'covers', round, approvedRevision: observation.landedRevision }; }
+  if (approvalRequirementMet(review, observation.landedRevision)) {
+    return { kind: 'covers', round, approvedRevision: observation.landedRevision };
+  }
+  const decidedApprovalMeetsPolicy = approvalRequirementMet(review, approvedRevision);
   const valid = validReviewerApprovals(review);
-  if (valid.length === 0) {
+  if (!decidedApprovalMeetsPolicy && valid.length === 0) {
     return { kind: 'unverifiable', round, approvedRevision: null, reason: 'no valid reviewer result approves the current revision' };
   }
   if (observation.sameChange === null) {
     return { kind: 'unverifiable', round, approvedRevision, reason: `approved revision ${approvedRevision} is not a readable commit` };
   }
-  if (observation.sameChange === true && currentRevisionApprovals(review, approvedRevision).length > 0) {
+  if (observation.sameChange === true && decidedApprovalMeetsPolicy) {
     return { kind: 'covers', round, approvedRevision };
   }
-  return { kind: 'stale', round, approvedRevision: valid[valid.length - 1].revision,
+  return { kind: 'stale', round, approvedRevision: decidedApprovalMeetsPolicy ? approvedRevision : valid[valid.length - 1].revision,
     landedRevision: observation.landedRevision, recorded: null };
 }
 

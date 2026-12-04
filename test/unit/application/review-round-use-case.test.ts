@@ -133,16 +133,25 @@ test("starting a known mission without Review still stops at rejected review pre
 });
 
 test('a retained human stop can only be cleared by an operator and cannot replace the lifetime action limit (TASK-2839, TASK-2859.20)', async () => {
-  const stopped = () => new ReviewState('task-2637', { round: 10, phase: 'reviewing', disposition: 'MAX_ATTEMPTS', metadata: { humanEscalationReason: 'MAX_ATTEMPTS' } });
-  const operator = fixture(10, false, {}, true);
-  await operator.useCase.enter({ ...base });
-  assert.deepEqual(operator.calls, ['acknowledge operator', 'clear intervention', 'invalidate blocker', 'bind mechanisms']);
-  assert.equal(operator.requests[0].actionLimit, 40);
-  const automatic = fixture(10, true, { state: stopped() });
-  await automatic.useCase.enter({ ...base });
-  assert.deepEqual(automatic.calls, ['bind mechanisms'], 'no acknowledgment or intervention clear without the operator port');
-  assert.match(automatic.fake.errors.join('\n'), /Review entry blocked for task-2637: MAX_ATTEMPTS/);
-  assert.deepEqual(automatic.fake.writes, [], 'the retained stop and round limit stay unchanged');
+  for (const reason of ['MAX_ATTEMPTS', 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED', 'REVIEWER_LAUNCH_FAILURE']) {
+    const state = new ReviewState(base.slug, { round: 10, phase: 'reviewing', disposition: reason, metadata: { humanEscalationReason: reason } });
+    const automatic = fixture(10, true, { state });
+    await automatic.useCase.enter({ ...base });
+    const diagnostic = `Review entry blocked for ${base.slug}: ${reason}. Operator recovery: px review ${base.slug}.`;
+    assert.deepEqual(automatic.calls, ['bind mechanisms']);
+    assert.ok(automatic.fake.errors.includes(diagnostic));
+    assert.deepEqual(automatic.fake.stops, [diagnostic]);
+    assert.deepEqual(automatic.fake.writes, []);
+    assert.deepEqual(automatic.fake.launches, []);
+
+    const operator = fixture(10, false, { state }, true, {
+      outcome: 'permitted', recovery: { action: 'acknowledge-and-resume', humanStop: reason, evidence: ['settled'], guidance: 'resume' },
+    });
+    await operator.useCase.enter({ ...base });
+    assert.deepEqual(operator.calls, ['acknowledge operator', 'clear intervention', 'invalidate blocker', 'bind mechanisms']);
+    assert.equal(operator.requests[0].isContinue, true);
+    assert.equal(operator.requests[0].actionLimit, 40);
+  }
 });
 
 test('direct operator acknowledgment precedes continuation readiness and dry-run preserves retained stops (TASK-2759)', async () => {

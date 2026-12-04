@@ -24,9 +24,12 @@ import { mkdtemp as registeredMkdtemp, mkdtempAt } from '../../../helpers/temp-d
 import childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { childProcessDouble, type ChildProcessDouble } from '../../../fixtures/child-process-double.js';
-import { Writable } from 'node:stream';
+import { mockProviderDispatchSockets, requestProviderDispatch } from '../../../fixtures/provider-dispatch-sockets.js';
+import { PassThrough, Writable } from 'node:stream';
 import { setImmediate } from 'node:timers';
-import { spawnAndTee } from '../../../../src/adapters/process/spawn-tee.js';
+import { SpawnAdmissionRefusedError, spawnAndTee } from '../../../../src/adapters/process/spawn-tee.js';
+import { agentRouteKey } from '../../../../src/domain/agents.js';
+import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 
 describe('Confinement selection', () => {
   // selectConfinement: Bubblewrap is selected for a mutating launch when bwrap is
@@ -212,6 +215,41 @@ describe("Confinement launch gating", () => {
       fs.rmSync(worktree, { recursive: true, force: true });
     }
   });
+
+  for (const bubblewrapAvailable of [true, false]) {
+    test(`an exact Codex selection retains ${bubblewrapAvailable ? 'Bubblewrap state homes' : 'native sandbox fallback'} (px-0097.06)`, async t => {
+      const worktree = makeWorktree();
+      t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+      setBubblewrapProbeForTest(() => bubblewrapAvailable);
+      const operatorHome = path.join(worktree, 'operator-state');
+      const configuration = resolveConfiguration({ HOME: worktree, PARALLIX_HOME: operatorHome });
+      const route = { agent: 'codex', provider: 'openai', model: 'fixture' };
+      const key = agentRouteKey(route);
+      fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { routes: [route] } } }));
+      const startAgent = await startAgentForTest();
+      const result = await startAgent('active', {
+        configuration, worktree, prompt: 'Execute',
+        selectAgentFn: () => key,
+        runtimeBlockContextFn: async (_step, tried) => resolveBlockContext([key], tried, new Set()),
+        assertAgentSupportedFn: () => {},
+        isAgentBlockedFn: () => false,
+        detectLimitHitFn: () => null,
+        launchAgentFn: input => {
+          assert.equal(input.model, route.model);
+          assert.equal(input.sandbox, !bubblewrapAvailable);
+          const invocation = wrapWithBubblewrap('codex', [], worktree, configuration);
+          assert.equal(invocation.command, bubblewrapAvailable ? BUBBLEWRAP_COMMAND : 'codex');
+          if (bubblewrapAvailable) {
+            assert.ok(fs.statSync(operatorHome).isDirectory());
+            assert.ok(fs.statSync(path.join(worktree, '.workflow', 'codex-home')).isDirectory());
+          }
+          return { invocation, result: { status: 0 } };
+        },
+        log: () => {},
+      });
+      assert.deepEqual(result.agentRoute, route);
+    });
+  }
 
   // SC 2 (real argv): with Bubblewrap missing, the real qwen launcher must emit
   // its native `-s` flag. This pins NATIVE_SANDBOX_AGENTS membership to an
@@ -666,45 +704,77 @@ describe("Bubblewrap guard", () => {
     } finally { mocked.mock.restore(); fs.rmSync(worktree, { recursive: true, force: true }); }
   });
 
-  test('confinement carries the selected key through only the direct spawn or private host input (px-0097.09)', async t => {
+  test('a separate tmux pane receives output while confined OpenCode receives its prompt and key (px-0097.10)', async t => {
     setBubblewrapProbeForTest(() => true);
     const worktree = makeWorktree();
     const supplied = randomUUID();
     const selected = randomUUID();
+    const output: Buffer[] = [];
+    const prompts: Buffer[] = [];
     let runs = 0;
+    mockProviderDispatchSockets(t.mock);
     t.mock.method(childProcess, 'spawn', (command: string, args: string[], options: { env: NodeJS.ProcessEnv; stdio: unknown[] }) => {
       runs += 1;
-      assert.equal(command, runs < 3 ? BUBBLEWRAP_COMMAND : 'fixture-host');
+      assert.equal(command, runs === 3 ? 'fixture-host' : BUBBLEWRAP_COMMAND);
       assert.ok([supplied, selected].every(key => !JSON.stringify(args).includes(key)));
-      assert.ok(options.env.DEEPINFRA_API_KEY === (runs === 2 ? selected : undefined));
-      const child = fakeChild() as ChildProcessDouble & { stdin?: Writable };
-      if (runs === 3) {
-        assert.equal(options.stdio[0], 'pipe');
-        child.stdin = new Writable({ write(bytes, _encoding, done) {
-          assert.ok(bytes.equals(Buffer.from(selected)));
-          done();
-        } });
+      assert.equal(options.env.DEEPINFRA_API_KEY, undefined);
+      if (runs === 1) { return fakeChild(); }
+      if (runs >= 3) { assert.equal(options.stdio[0], 'pipe'); }
+      const child = Object.assign(childProcessDouble({ pid: 4320 + runs }), { stdout: new PassThrough(), stderr: new PassThrough(),
+        stdin: new Writable({ write(bytes, _encoding, done) { (command === 'fixture-host' ? output : prompts).push(bytes); done(); } }) });
+      if (runs === 3) { child.stdin.on('finish', () => child.emit('close', 0, null)); }
+      else {
+        setImmediate(async () => {
+          const grant = await requestProviderDispatch(args);
+          assert.ok(grant && grant.key === selected);
+          grant.reply(true);
+          child.stdout.end('hello');
+          child.emit('close', 0, null);
+        });
       }
       return child;
     });
     const profile = resolveSandboxProfile('active', worktree, undefined, undefined, resolveConfiguration(environment));
-    const options = { cwd: worktree, env: { DEEPINFRA_API_KEY: supplied }, stdoutSink: nullSink(), stderrSink: nullSink() };
+    const terminalHost = { host(launch: { command: string; input?: Buffer }, context: { env: NodeJS.ProcessEnv; streamInput?: 'output' }) {
+      assert.equal(launch.command, BUBBLEWRAP_COMMAND);
+      assert.equal(launch.input, undefined);
+      assert.ok(context.env.DEEPINFRA_API_KEY === undefined);
+      assert.equal(context.streamInput, 'output');
+      return { command: 'fixture-host', args: [], cleanup() {}, handoff: { ready: () => true, drained: () => true, complete: () => {} } };
+    } };
     try {
+      const options = { cwd: worktree, env: { DEEPINFRA_API_KEY: supplied }, stdoutSink: nullSink(), stderrSink: nullSink() };
       assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], options))).status, 0);
       assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], { ...options, deepInfraKey: selected }))).status, 0);
-      const terminalHost = { host(launch: { command: string; input?: Buffer }, context: { env: NodeJS.ProcessEnv; credentialInput?: 'provider' }) {
-        assert.equal(launch.command, BUBBLEWRAP_COMMAND);
-        assert.equal(launch.input?.toString(), 'fixture prompt');
-        assert.ok(context.env.DEEPINFRA_API_KEY === undefined);
-        assert.equal(context.credentialInput, 'provider');
-        return { command: 'fixture-host', args: [], cleanup() {} };
-      } };
-      assert.equal((await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], {
-        ...options, terminalHost, input: 'fixture prompt', deepInfraKey: selected,
-      }))).status, 0);
-      assert.equal(runs, 3);
+      const result = await withSandboxProfile(profile, () => spawnAndTee('opencode', ['run'], {
+        ...options, terminalHost, input: 'fixture prompt', deepInfraKey: selected, admitSpawn: async () => true,
+      }));
+      assert.equal(result.status, 0);
+      assert.equal(Buffer.concat(output).toString(), 'hello');
+      assert.equal(Buffer.concat(prompts).toString(), 'fixture prompt');
+      assert.equal(runs, 4);
+    } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
+  });
+
+  test('cancellation settles pending spawn admission before the authority returns (px-0097.10)', async t => {
+    const admission = Promise.withResolvers<boolean>();
+    const checking = Promise.withResolvers<void>();
+    const cancellation = new AbortController();
+    const spawn = t.mock.method(childProcess, 'spawn', () => assert.fail('Cancelled launch spawned'));
+    const result = spawnAndTee('opencode', ['run'], {
+      admitSpawn: () => { checking.resolve(); return admission.promise; },
+      launchSignal: cancellation.signal,
+    });
+    const deadline = AbortSignal.timeout(350);
+    const stalled = new Promise((_, reject) => deadline.addEventListener('abort', () => reject(new Error('Spawn admission did not settle')), { once: true }));
+    try {
+      await checking.promise;
+      cancellation.abort();
+      await assert.rejects(Promise.race([result, stalled]), SpawnAdmissionRefusedError);
+      assert.equal(spawn.mock.callCount(), 0);
     } finally {
-      fs.rmSync(worktree, { recursive: true, force: true });
+      admission.resolve(true);
+      await result.catch(() => {});
     }
   });
 

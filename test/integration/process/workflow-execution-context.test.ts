@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as gitModule from '../../../src/adapters/git/git.js';
 import { resolveMissionExecutionContext } from '../../../src/adapters/git/mission-execution-context.js';
 import { findLandedSquashOnBaseBranch } from '../../../src/adapters/cli/commands/landed-squash.js';
@@ -16,10 +16,44 @@ import { runWorkflowWorker, type composeWorkflowOperations } from '../../../src/
 import { createBoardIntegrateService } from '../../../src/composition/application-services.js';
 import { NO_EXECUTION_ACTIVITY } from '../../../src/application/recording/execution-activity-recorder.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
+import { prepareTmuxLaunch } from '../../../src/adapters/process/tmux-host.js';
+import { missionTerminalIdentity } from '../../../src/adapters/process/mission-terminal-identity.js';
+import { bulkStorageProbe } from '../../../src/adapters/process/bulk-storage.js';
 import type { WorkflowOperationRecord as WorkflowOperation } from '../../../src/application/ports/workflow-operation.js';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+test('a terminal executor enters the resolved checkout and refuses a disappeared checkout (PX-0046.03)', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'px-workdir-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(bulkStorageProbe, 'statfs', () => ({ type: 0xef53 }));
+  const checkout = path.join(root, "Mission's checkout");
+  fs.mkdirSync(checkout);
+  fs.writeFileSync(path.join(root, 'tmux'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const env = { PATH: `${root}:${process.env.PATH}`, PARALLIX_TERMINAL_STATE_DIR: path.join(root, 'state'),
+    PARALLIX_TERMINAL_TRANSCRIPT_DIR: path.join(root, 'transcript') };
+  const launch = prepareTmuxLaunch({
+    identity: missionTerminalIdentity({ missionId: 'px-0046.03', repositoryKey: 'fixture' }),
+    runId: 'workflow-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', spawnIndex: 0,
+    command: '/bin/sh', args: ['-c', 'pwd -P; touch command-ran'], cwd: checkout, env,
+  }, { configuration: resolveConfiguration(env), spawnSyncFn: () => ({ status: 0 }) });
+  t.after(() => launch.cleanup());
+  const command = path.join(path.dirname(launch.args[0]), 'command.sh');
+  const run = () => spawnSync('/bin/sh', [command], { cwd: root, env, encoding: 'utf8', timeout: 10_000 });
+  fs.rmdirSync(checkout);
+  const missing = run();
+  assert.equal(missing.status, 1, missing.stdout);
+  assert.match(missing.stderr, /Workflow checkout is unavailable/);
+  assert.ok(missing.stderr.includes(checkout));
+  assert.equal(fs.existsSync(path.join(root, 'command-ran')), false, 'the executor cannot run in tmux’s fallback directory');
+  assert.equal(launch.started(), false);
+  fs.mkdirSync(checkout);
+  const present = run();
+  assert.equal(present.status, 0, present.stderr);
+  assert.equal(present.stdout.trim(), checkout);
+  assert.equal(fs.existsSync(path.join(checkout, 'command-ran')), true);
+});
 
 /** A primary checkout on main (the web host's root) plus one worktree per mission. */
 function repository(t: test.TestContext, slugs: readonly string[]) {
@@ -84,7 +118,7 @@ test('board integration preflight reads the resolved mission branch, not the hos
   const store = { load: async () => ({ kind: 'found', version: 1, mission: { id: 'task-97772', status: 'integration', labels: ['ai_sdlc'], brief: null, review: null, checkpoints: [] } }) };
   const cwd = process.cwd();
   const service = createBoardIntegrateService({ store } as never, NO_EXECUTION_ACTIVITY, fixture.configuration, fixture.primary);
-  await assert.rejects(service.execute(['task-97772', '--dry-run']), /exited with code 1/);
+  await assert.rejects(service.execute(['task-97772', '--dry-run']), /Integration preflight failed/);
   const output = lines.join('\n');
   assert.match(output, /Integration preflight failed/);
   assert.match(output, /Mission doc: .* not found/);
@@ -186,7 +220,7 @@ test('board integration with a resolved context keeps every preflight safeguard 
   t.after(() => { setLogger(previous); });
   const store = { load: async () => ({ kind: 'found', version: 1, mission: { id: slug, status: 'review', labels: ['ai_sdlc'], brief: { goal: 'g' }, review: null, checkpoints: [] } }) };
   const service = createBoardIntegrateService({ store } as never, NO_EXECUTION_ACTIVITY, fixture.configuration, fixture.primary);
-  await assert.rejects(service.execute([slug, '--dry-run']), /exited with code 1/);
+  await assert.rejects(service.execute([slug, '--dry-run']), /Integration preflight failed/);
   const output = lines.join('\n');
   assert.doesNotMatch(output, /Mission branch: current branch/);
   assert.match(output, /Mission status: expected approved, or review with an approved Forgejo PR; found review/);
@@ -199,7 +233,7 @@ test('board integration with a resolved context keeps every preflight safeguard 
   assert.ok(release);
   t.after(() => release());
   lines.length = 0;
-  await assert.rejects(service.execute([slug, '--dry-run']), /exited with code 1/);
+  await assert.rejects(service.execute([slug, '--dry-run']), new RegExp(`Integration of ${slug} is already running in process \\d+`));
   assert.match(lines.join('\n'), new RegExp(`Integration of ${slug} is already running in process \\d+`));
 });
 
@@ -416,7 +450,7 @@ test('board admission and its supervisor add no base worktree before the shared 
   t.after(() => { setLogger(previous); });
   const store = { load: async () => ({ kind: 'found', version: 1, mission: { id: slug, status: 'integration', labels: ['ai_sdlc'], brief: null, review: null, checkpoints: [] } }) };
   const service = createBoardIntegrateService({ store } as never, NO_EXECUTION_ACTIVITY, fixture.configuration, fixture.primary);
-  await assert.rejects(service.execute([slug, '--dry-run']), /exited with code 1/);
+  await assert.rejects(service.execute([slug, '--dry-run']), new RegExp(`Integration of ${slug} is already running in process \\d+`));
   assert.match(lines.join('\n'), new RegExp(`Integration of ${slug} is already running in process \\d+`));
   assert.equal(worktrees(), before, 'the losing board run must not add the recorded base checkout');
 });

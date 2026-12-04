@@ -50,8 +50,6 @@ export type { ReboundContext, RepairStrategy, VerifyResult } from './rebound-con
 /** Default per-occurrence attempt budget. */
 export { DEFAULT_REBOUND_ATTEMPTS } from '../domain/rebound-policy.js';
 
-// ── Reason: structured failure values, never a regex match on combined text ──
-
 /**
  * A thrown cause may be a structured stop sentinel; its shape is the only reportable diagnostic.
  * Reporting must never throw: this runs inside a catch on the repair-stop path, so a serialization
@@ -167,10 +165,6 @@ function recoveryDossier(reason: ReboundReason, context: ReboundContext, history
   }
   return lines.join('\n');
 }
-
-// ── Fix prompt ───────────────────────────────────────────────────────────────
-
-// ── Kernel ───────────────────────────────────────────────────────────────────
 
 /**
  * Bounce one failing occurrence back to the implementer and verify the fix.
@@ -297,7 +291,7 @@ async function runRepairAttempts(state: ReboundState, options: RepairOptions): P
     const headBefore = await currentHead(context);
     const fingerprintBefore = failureFingerprint(state.reason);
     const launch = await launchFixAttempt({ startAgent, applyAgentFallback, onLaunchSettled: context.onLaunchSettled,
-      implementer: state.implementer, fixPrompt, slug, worktree, step: context.step, role: context.role, exclude: context.exclude, sessionPolicy: 'fresh-ephemeral' });
+      implementer: state.implementer, agentRoute: context.agentRoute, fixPrompt, slug, worktree, step: context.step, role: context.role, exclude: context.exclude, sessionPolicy: 'fresh-ephemeral' });
     state.implementer = launch.implementer;
     const checkpointOutcome = await repairCheckpointOutcome(state, context, prepared, launch, attempt);
     if (checkpointOutcome) { return checkpointOutcome; }
@@ -353,6 +347,7 @@ async function verifyRecordedRepair(state: ReboundState, context: ReboundContext
       log(fmt.status('PASS', `${state.classification.label} repaired: the recorded evidence was certified by the exact check.`));
       return { outcome: 'fixed', attempts: 0, diagnostic: verified.diagnostic || '', classification: state.classification, implementer: state.implementer };
     }
+    if (verified.checkpointEvidenceMissing) { state.diagnostic = verified.checkpointEvidenceMissing; return null; }
     refreshReboundState(state, verified, log);
     if (repairVerificationRequiresHuman(verified.reason)) { return humanOnlyOutcome(state, context, error); }
     await discardRecordedEvidence(context, prepared);
@@ -439,7 +434,8 @@ async function repairCheckpointOutcome(state: ReboundState, context: ReboundCont
 async function finishVerifiedRepair(state: ReboundState, options: RepairOptions, attempt: number, before: { strategy: RepairStrategy; headBefore: string | null; fingerprintBefore: string; startedAt: number; launch: Awaited<ReturnType<typeof launchFixAttempt>> }, verified: VerifyResult): Promise<ReboundOutcome | 'stop' | null> {
   const { context, maxAttempts, worktree, log, error } = options;
   const { strategy, headBefore, fingerprintBefore, startedAt, launch } = before;
-  const detail: RepairEvidence = { strategy, agent: state.implementer, context: 'fresh', headBefore, headAfter: await currentHead(context), fingerprintBefore, fingerprintAfter: verified.ok ? fingerprintBefore : failureFingerprint(refreshedReason(state.reason, verified)) };
+  const fingerprintAfter = verified.checkpointEvidenceMissing ?? (verified.ok ? fingerprintBefore : failureFingerprint(refreshedReason(state.reason, verified)));
+  const detail: RepairEvidence = { strategy, agent: state.implementer, context: 'fresh', headBefore, headAfter: await currentHead(context), fingerprintBefore, fingerprintAfter };
   state.attemptsDetail.push(detail);
   await recordAttemptTelemetry(state, context, [attempt, maxAttempts], detail, startedAt, launch, verified);
   if (verified.ok) {
@@ -447,15 +443,18 @@ async function finishVerifiedRepair(state: ReboundState, options: RepairOptions,
     recordRepairTelemetry(context, { strategy, outcome: 'rescue' });
     return { outcome: 'fixed', attempts: state.attempts, diagnostic: verified.diagnostic || '', classification: state.classification, implementer: state.implementer, attemptsDetail: state.attemptsDetail };
   }
-  refreshReboundState(state, verified, log);
-  // Persist this failed relaunch as the next attempt in the original incident
-  // so the whole recovery series survives a restart, not just the first failure.
-  // Do not overwrite state.capturedEvidence: the prompt must still name the
-  // original failure, while the retry surfaces via the recent-incident route.
-  await captureRetryEvidence(state, worktree, context);
+  if (verified.checkpointEvidenceMissing) {
+    state.diagnostic = verified.checkpointEvidenceMissing;
+    state.history.push(state.diagnostic);
+  } else {
+    refreshReboundState(state, verified, log);
+    // Keep the original capture for prompts and retain the new failed gate separately.
+    await captureRetryEvidence(state, worktree, context);
+  }
   if (attempt < maxAttempts && state.classification.isRelaunchable) { recordRepairTelemetry(context, { strategy, outcome: 'advance' }); }
   if (reboundRequiresHuman(state.reason, state.classification)) { return 'stop'; }
-  error(fmt.status('WARN', `${state.classification.label}: the check still fails after attempt ${attempt}/${maxAttempts}.`));
+  error(fmt.status('WARN', verified.checkpointEvidenceMissing
+    ?? `${state.classification.label}: the check still fails after attempt ${attempt}/${maxAttempts}.`));
   return null;
 }
 
@@ -464,6 +463,7 @@ async function launchFixAttempt(options: {
   applyAgentFallback?: ReboundContext['applyAgentFallback'];
   onLaunchSettled?: ReboundContext['onLaunchSettled'];
   implementer: string;
+  agentRoute?: ReboundContext['agentRoute'];
   fixPrompt: string;
   slug: string;
   worktree: string;
@@ -478,7 +478,8 @@ async function launchFixAttempt(options: {
   let launchResult: AgentLaunchResult | null | undefined;
   try {
     launchResult = await startAgent(step, {
-      agent: implementer,
+      agent: options.agentRoute?.agent ?? implementer,
+      ...(options.agentRoute ? { agentRoute: options.agentRoute } : {}),
       prompt: (_actualImplementer: string) => fixPrompt,
       worktree,
       slug,

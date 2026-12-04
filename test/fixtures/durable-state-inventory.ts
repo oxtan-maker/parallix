@@ -1233,6 +1233,24 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     cutoverTask: null,
   },
   {
+    id: 'mission-outcome-run-history-segments-write',
+    concept: 'MissionOutcome',
+    pathType: 'default',
+    fileLocation: 'src/adapters/filesystem/run-history-stream.ts',
+    operation: 'write',
+    classification: 'generated-artifact',
+    cutoverTask: null,
+  },
+  {
+    id: 'mission-outcome-unstarted-run-capture-cleanup',
+    concept: 'MissionOutcome',
+    pathType: 'default',
+    fileLocation: 'src/adapters/agents/run-session.ts',
+    operation: 'write',
+    classification: 'generated-artifact',
+    cutoverTask: null,
+  },
+  {
     // TASK-2643: owner-only tmux terminal state (per-Mission sockets, per-run
     // host/pane scripts and the pane's one-shot launch environment). Scratch
     // removed when the run ends; never Mission persistence.
@@ -1240,6 +1258,15 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     concept: 'LargeArtifacts',
     pathType: 'default',
     fileLocation: 'src/adapters/process/tmux-host.ts',
+    operation: 'write',
+    classification: 'generated-artifact',
+    cutoverTask: null,
+  },
+  {
+    id: 'large-artifacts-tmux-launch-scripts-write',
+    concept: 'LargeArtifacts',
+    pathType: 'default',
+    fileLocation: 'src/adapters/process/tmux-launch-scripts.ts',
     operation: 'write',
     classification: 'generated-artifact',
     cutoverTask: null,

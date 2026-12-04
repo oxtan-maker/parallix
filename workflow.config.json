@@ -9,7 +9,9 @@
       "maxConcurrentCustom": 1,
       "models": { "codex": "gpt-6.2-sol" },
       "runners": { "custom": "pi" },
-      "routes": [],
+      "routes": [
+        { "agent": "opencode", "provider": "opencode", "model": "deepseek-v4.1-flash-free" }
+      ],
       "subagents": { "maxParallel": 2 }
     },
     "missions": {

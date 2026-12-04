@@ -43,6 +43,7 @@ export function runPiWorker(): void {
   });
   async function execute(message: PiWorkerMessage) {
     if (message?.kind !== 'run') { process.exit(1); }
+    process.send!({ kind: 'started' } satisfies PiWorkerMessage);
     const { runPiSdk } = await import('../adapters/agents/pi-session-runtime.js');
     const result = await runPiSdk({ ...message.request, configuration: resolveProcessConfiguration(),
       interruptSignal: interrupt.signal,

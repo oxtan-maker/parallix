@@ -36,6 +36,7 @@ function blockValues(entry: AgentBlockEntry) {
 }
 
 const blockColumns = 'COALESCE(route_family, agent) AS agent, model, provider, blocked, until, reason';
+const allBlocks = `SELECT ${blockColumns} FROM agent_blocklist ORDER BY agent, model, provider`;
 const updateBlock = 'DO UPDATE SET blocked = excluded.blocked, until = excluded.until, reason = excluded.reason, updated_at = excluded.updated_at';
 
 /** Operator-local AgentBlock persistence in the existing SQLite blocklist. */
@@ -43,9 +44,11 @@ export class SqliteBlocklistRepository implements AgentBlocklistRepository {
   constructor(private readonly db: Pick<SqliteDatabaseAdapter, 'query' | 'execute'>) {}
 
   async findAll(): Promise<readonly AgentBlockEntry[]> {
-    const rows = await this.db.query<BlockRow>(
-      `SELECT ${blockColumns} FROM agent_blocklist ORDER BY agent, model, provider`);
-    return rows.map(blockEntry);
+    return (await this.db.query<BlockRow>(allBlocks)).map(blockEntry);
+  }
+
+  static readSnapshot(db: Pick<SqliteDatabaseAdapter, 'querySync'>): readonly AgentBlockEntry[] {
+    return db.querySync<BlockRow>(allBlocks).map(blockEntry);
   }
 
   async findByAgent(agent: string, route?: AgentBlockRoute): Promise<AgentBlockEntry | undefined> {

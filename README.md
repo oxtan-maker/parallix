@@ -121,7 +121,7 @@ px active task-042
 px integrate task-042
 ```
 
-Parallix runs on built-in defaults with no config file; `px setup` writes one when you want to declare your own verification gate or mission layout. See the [configuration reference](docs/config.md) for the supported overrides and their defaults. Verification actions use the gates declared in `workflow.config.json`; `px review` and `px active` can run the selected tests action, while `px integrate` only admits current recorded results and never starts a gate. Independent gates can run concurrently, while a gate that consumes an artifact waits for its producer. The terminal shows one row per configured gate and lets you inspect its isolated output; failures expand their output automatically. When a repair attempt exhausts its budget, the workflow exits with a failure status and returns control to the shell for the stated manual action. Local SonarQube Cloud analysis waits for fresh coverage from the same mission checkout; the service decision and reconsideration triggers are in [ADR 0060](docs/adr/0060-per-worktree-sonarqube-analysis-identity.md). The Cloud scan entrypoint shared with GitHub is `npm run sonar` (config in `sonar-project.properties`; the operator token is exported, never committed).
+Parallix runs on built-in defaults with no config file; `px setup` writes one when you want to declare your own verification gate or mission layout. See the [configuration reference](docs/config.md) for the supported overrides and their defaults. Verification actions use the gates declared in `workflow.config.json`; `px review` and `px active` can run the selected tests action, while `px integrate` only admits current recorded results and never starts a gate. Independent gates can run concurrently, while a gate that consumes an artifact waits for its producer. The terminal shows one row per configured gate and lets you inspect its isolated output; failures expand their output automatically. When a repair attempt exhausts its budget, the workflow exits with a failure status and returns control to the shell for the stated manual action.
 
 When a mission goes wrong and you want to start it over, `px cancel <slug> --yes`
 retires it: it deletes that one mission's lifecycle rows from the operator
@@ -226,6 +226,10 @@ npm run test:codeql       # CodeQL SAST scan (javascript-typescript security/cod
 
 LCOV reports omit TypeScript modules that compile to no runtime code. Modules
 with runtime declarations or imports remain subject to coverage requirements.
+
+This repository runs SonarQube Cloud analysis with `npm run sonar`. Local
+analysis waits for fresh coverage from the same mission checkout. The repository’s
+hosted CI calls the same script. See [ADR 0060](docs/adr/0060-per-worktree-sonarqube-analysis-identity.md).
 
 Four Node floors are distinct here: the shipped runtime floor is `>=22.23.1` (`package.json` `engines.node`, also the bundle target); the ordinary development and unit-test floor is Node `24.15.0` or newer, which the unit-test module mock helper needs; the coverage-tooling floor is Node `26.7` or newer for `--test-coverage-include-all`; and GitHub CI selects Node `26` for the coverage run and Node `24` for the release path. The local verifier accepts any Node `20` or newer so `node --test` runs, but coverage still needs the `26.7` floor. Contributions follow the same mission lifecycle the tool itself runs: branch, worktree, checkpoints, a second review, and a passing gate before integration. To exercise the packaged artifact the way a user receives it: `npm pack && npm install -g ./magnusekdahl-parallix-*.tgz`.
 

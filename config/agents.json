@@ -7,7 +7,7 @@
       "selection": "random"
     },
     "active": {
-      "eligible": ["codex", "claude", "custom"],
+      "eligible": ["codex", "claude", "custom", "opencode:opencode/deepseek-v4.1-flash-free"],
       "selection": "random"
     },
     "review": {

@@ -12,6 +12,8 @@ export interface CommandAgentResult {
 }
 export interface CommandAgentLaunch {
   agent: string;
+  agentRoute?: import('../../../domain/agents.js').AgentRoute;
+  mappedPrimary?: import('../../../domain/agents.js').AgentRoute;
   result: CommandAgentResult;
 }
 

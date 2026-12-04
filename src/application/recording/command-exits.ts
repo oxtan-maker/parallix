@@ -10,7 +10,7 @@ export function observeCommandExits(options: Record<string, unknown>) {
     observed[key] = (value?: number, why?: string | null) => {
       if (value) { code = value; reason = why ?? null; }
       try {
-        return (exit as (_code?: number) => unknown)(value);
+        return (exit as (_code?: number, _reason?: string | null) => unknown)(value, why);
       } catch (error) {
         termination = { error };
         throw error;

@@ -18,7 +18,9 @@ export const EXIT_DRAIN_MS = 500;
  * timeout path owns completion and its escalation, so the pipes are left untouched.
  */
 export function settleOnExit(child: ChildProcess, settle: (_code: number | null, _signal: NodeJS.Signals | null) => void,
-  { drainMs = EXIT_DRAIN_MS, terminating = () => false }: { drainMs?: number; terminating?: () => boolean } = {}): void {
+  { drainMs = EXIT_DRAIN_MS, terminating = () => false, onTruncated }: {
+    drainMs?: number; terminating?: () => boolean; onTruncated?: () => void;
+  } = {}): void {
   const streams = [child.stdout, child.stderr].filter((stream): stream is NonNullable<typeof stream> => Boolean(stream));
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
@@ -28,6 +30,7 @@ export function settleOnExit(child: ChildProcess, settle: (_code: number | null,
       // Timers run before the poll phase; let output already in the pipe be read first.
       setImmediate(() => {
         if (closed || terminating()) { return; }
+        if (streams.some(stream => !stream.readableEnded)) { onTruncated?.(); }
         for (const stream of streams) { stream.destroy(); }
         settle(code, signal);
       });

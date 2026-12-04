@@ -176,6 +176,10 @@ Integration rebase checks start from this step in the sequential flow. A
 pilot-only window shows real integration rebases and keeps no-op checks in the
 rebase details.
 
+If launch confirmation and its coverage record both fail, Parallix stops the
+agent and FLOW reports incomplete launch coverage, even after the transcript
+rotates. An unresolved preparation does not count as a launch.
+
 **How FLOW counts add up** shows the observations behind each box. Implement
 counts baseline work for delivered missions and distinct observed returns.
 Rebase counts runs, which can repeat within a single implementation. Test

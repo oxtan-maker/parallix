@@ -1,10 +1,11 @@
 import { POLL_TIMEOUT, type ProviderPollRequest, type ProviderReviewObservation, type ProviderPoll, type ProviderReviewChanges } from '../ports/review-round.js';
 import { missionId } from '../../domain/mission.js';
-import { currentReviewRound, type ReviewRound as StoredRound } from '../../domain/review.js';
+import { currentReviewRound, reviewReturnStage, type ReviewRound as StoredRound } from '../../domain/review.js';
+import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import type { LoopContext, ReviewRound } from './round.js';
 
 /** Existing protocol submissions already own their decision or response. */
-async function observedRound(context: LoopContext): Promise<StoredRound | null> {
+async function observedReview(context: LoopContext) {
   const store = context.ports.missionStore;
   if (!store) { return null; }
   const loaded = await store.load(missionId(context.slug));
@@ -13,7 +14,11 @@ async function observedRound(context: LoopContext): Promise<StoredRound | null> 
   if (round.number !== context.state.round || round.startedAt !== context.state.startedAt) {
     throw new Error('Provider observation is stale; reload the current round');
   }
-  return round;
+  return { round, mission: loaded.mission, version: loaded.version };
+}
+
+async function observedRound(context: LoopContext): Promise<StoredRound | null> {
+  return (await observedReview(context))?.round ?? null;
 }
 
 /** Record provider findings before launching implementation or mirroring its lane. */
@@ -37,6 +42,20 @@ export async function settleRecordedChanges(context: LoopContext, scratch: Revie
     comment: round.decision.comment ?? '', revision: round.decision.revision ?? null, decidedAt: round.decision.decidedAt });
   scratch.blockingFindings = [...round.decision.findings];
   return true;
+}
+
+/** Resume an interrupted handoff with an outstanding recorded rejection. */
+export async function resumeRecordedRejection(context: LoopContext): Promise<void> {
+  const { state, dryRun, ports, slug } = context;
+  if (dryRun || !ports.missionStore || state.phase !== 'reviewing' || state.disposition !== 'REQUEST_CHANGES') { return; }
+  const observed = await observedReview(context);
+  if (!observed || observed.round.decision?.kind !== 'changes-requested' || observed.round.response) { return; }
+  if (observed.mission.status !== 'review' && observed.mission.status !== 'active') { return; }
+  if (observed.mission.status === 'review') {
+    await transitionReviewRepair(slug, { destination: 'active', sourceStage: reviewReturnStage(observed.round),
+      expectedVersion: observed.version }, context.identities.implementer, ports.missionStore, ports.lifecycle);
+  }
+  state.transitionTo('fixing');
 }
 
 /** Persist the response before resetting the phase or opening the next round. */

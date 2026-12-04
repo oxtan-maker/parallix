@@ -162,16 +162,18 @@ describe('SQLite operator-state transaction contract (CP3)', () => {
 
   // --- Static proof: the real consumer modules declare zero async ---
 
-  it('agent-config.ts consumer functions are not async', () => {
-    const content = fs.readFileSync(
-      path.resolve('src/adapters/agents/agent-config.ts'),
-      'utf8',
-    );
-    for (const fn of ['readAgentConfig', 'isAgentBlocked', 'parseBlockUntil', 'readAgentConfigOrExit', 'parseAgentConfigFile']) {
-      assert.ok(content.includes(`function ${fn}(`), `${fn} should exist`);
-      assert.ok(!content.includes(`async function ${fn}(`), `${fn} must NOT be async`);
+  it('agent configuration and block authority consumers are synchronous', () => {
+    const consumers = {
+      'agent-config.ts': ['readAgentConfig', 'parseBlockUntil', 'readAgentConfigOrExit', 'parseAgentConfigFile'],
+      'agent-block-authority.ts': ['resolveAgentBlockAuthority', 'resolvePersistedAgentBlock', 'isPersistedAgentBlocked'],
+    };
+    for (const [file, functions] of Object.entries(consumers)) {
+      const content = fs.readFileSync(path.resolve('src/adapters/agents', file), 'utf8');
+      for (const fn of functions) {
+        assert.ok(content.includes(`function ${fn}(`), `${fn} should exist in ${file}`);
+      }
+      assert.doesNotMatch(content, /async\s+function\s+\w+/, `${file} must declare only synchronous functions`);
     }
-    assert.equal((content.match(/async\s+function\s+\w+/g) ?? []).length, 0, 'agent-config.ts has no async functions');
   });
 
   it('launcher-selection.ts selection functions are not async', () => {

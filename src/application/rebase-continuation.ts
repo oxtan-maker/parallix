@@ -239,37 +239,48 @@ async function reboundHookFailure(
  */
 export async function handleNonConflictRebaseFailure(ctx: RebaseContext, rebaseResult: GitCommandResult, rebaseOutput: string): Promise<boolean> {
   const { port } = ctx;
-  port.onFailure?.({ kind: 'other', operation: 'rebase', output: rebaseOutput || 'Rebase failed with a non-conflict error.' });
   fmt.log.fail('Rebase failed with a non-conflict error.');
   if (rebaseOutput) {
     fmt.log.fail('--- Git Output ---');
     fmt.log.fail(rebaseOutput);
     fmt.log.fail('------------------');
   }
+  const classification = classifyHookFailure(rebaseResult);
+  const dirtyRecovery = rebaseResult.status === 1 && !classification.isHookFailure ? dirtyCheckoutRecovery(ctx) : null;
   if (rebaseResult.status === 128) {
     fmt.log.fail('Hint: This might be a repository lock or an invalid upstream branch.');
-    fmt.log.fail(`Recovery: ${fmt.command('git rebase --abort')}`);
-    port.exit(1);
-    return false;
-  }
-
-  const classification = classifyHookFailure(rebaseResult);
-  if (classification.isHookFailure && (typeof port.missionServices === 'function' || Boolean(port.onHookFailure))) {
-    const bounce = await reboundHookFailure(ctx, rebaseOutput, classification, () => continueRebaseCommand(ctx));
-    if (bounce.outcome === 'fixed') {
-      return true;
+  } else {
+    if (classification.isHookFailure && (typeof port.missionServices === 'function' || Boolean(port.onHookFailure))) {
+      const bounce = await reboundHookFailure(ctx, rebaseOutput, classification, () => continueRebaseCommand(ctx));
+      if (bounce.outcome === 'fixed') { return true; }
+      if (bounce.outcome === 'stranded') {
+        fmt.log.fail('Rebase still failed after implementer hook fix. Manual intervention required.');
+      }
+    } else if (classification.isHookFailure) {
+      fmt.log.fail('Hint: A git hook failed. Fix the issues reported above.');
     }
-    if (bounce.outcome === 'stranded') {
-      fmt.log.fail('Rebase still failed after implementer hook fix. Manual intervention required.');
-    }
-  } else if (classification.isHookFailure) {
-    // Keep the established diagnostic for direct callers that have not composed
-    // the mission persistence services required for rebounce.
-    fmt.log.fail('Hint: A git hook failed. Fix the issues reported above.');
   }
-  fmt.log.fail(`Recovery: ${fmt.command('git rebase --abort')}`);
+  const output = [rebaseOutput, dirtyRecovery].filter(Boolean).join('\n') || 'Rebase failed with a non-conflict error.';
+  port.onFailure?.({ kind: 'other', operation: 'rebase', output, failureReason: rebaseResult.failureReason });
+  fmt.log.fail(dirtyRecovery ?? `Recovery: ${fmt.command('git rebase --abort')}`);
   port.exit(1);
   return false;
+}
+
+function dirtyCheckoutRecovery(ctx: RebaseContext): string | null {
+  const { port, executionRoot, gitFn, slug } = ctx;
+  try {
+    const state = port.detectRebaseState(executionRoot);
+    if (state.inProgress || state.otherOperation) { return null; }
+    const status = gitFn(['-C', executionRoot, 'status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    if (status.status !== 0 || !status.stdout) { return null; }
+    const command = port.rebaseObservationStage === 'pre-review-rebase' ? 'review'
+      : port.rebaseObservationStage === 'integration-rebase' ? 'integrate' : 'rebase';
+    const retry = `px ${command} ${slug}${command === 'rebase' && ctx.isPush ? ' --push' : ''}`;
+    return `The mission checkout ${executionRoot} has tracked changes. Commit or stash them there, then retry ${retry}.`;
+  } catch {
+    return null;
+  }
 }
 
 function continueRebaseCommand(ctx: RebaseContext, opts: { stdio?: string } = {}): GitCommandResult {

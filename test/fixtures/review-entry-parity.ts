@@ -20,7 +20,7 @@ import { recordApproval, recordImplementerResolution, recordRequestedChanges, re
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
 import { openRepairFixture, fixturePolicyBinding, type RepairFixture } from '../lib/integration-repair-fixture.js';
 import { enterReviewVia } from './review-repair-recovery.js';
-import { seedGit } from './git-repository.js';
+import { reuseFixtureGitReads, seedGit } from './git-repository.js';
 
 export type ParityScenario = "first-review preparation" | 'interrupted-pending-review' | 'findings-request' | 'findings-resolution' | 'human-intervention' | 'already-approved';
 
@@ -186,6 +186,7 @@ export async function concurrentPolicyCase(t: TestContext, dualFailure = false):
     if (priorConfinement === undefined) delete process.env.PARALLIX_NO_BUBBLEWRAP; else process.env.PARALLIX_NO_BUBBLEWRAP = priorConfinement;
     await fixture.close();
   });
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   setCommandPathProbe(() => '/fixture-agent'); setLauncherHealthProbe(() => ({ ok: true as const }));
   const store = new SqliteMissionStore(fixture.database);
   const invoke = (args: string[]) => runCli(args, { operatorInvocation: false, baseCwd: fixture.worktree,

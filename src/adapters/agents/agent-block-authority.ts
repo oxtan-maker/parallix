@@ -1,6 +1,6 @@
 import { agentBlockState, type AgentBlockState } from '../../application/services/agent-block-service.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
-import type { AgentBlockRoute } from '../../domain/agents.js';
+import { agentRouteKey, type AgentBlockRoute } from '../../domain/agents.js';
 import { parseBlockUntil, type AgentConfig } from './agent-config.js';
 
 function localOverride(agent: string, entry: unknown, nowMs: number): AgentBlockState | null {
@@ -32,7 +32,7 @@ function timedOverride(agent: string, block: { until?: unknown; reason?: string 
  * A local override replaces persistence at its own scope. An effective
  * family block covers every route even when a route has a local unblock.
  */
-function resolveAgentBlockAuthority(
+export function resolveAgentBlockAuthority(
   agent: string,
   runtimeState: AgentBlockState,
   config: AgentConfig | null | undefined,
@@ -59,13 +59,20 @@ function findRouteOverride(config: AgentConfig | null | undefined, agent: string
  * rows are interpreted at the current instant by the same rule as
  * AgentBlockService, then the explicit local config entry takes precedence.
  */
-function isPersistedAgentBlocked(
+export function resolvePersistedAgentBlock(
   agent: string,
   persisted: Readonly<Record<string, AgentBlockEntry>>,
   config: AgentConfig | null | undefined,
   nowMs = Date.now(),
-): boolean {
-  return resolveAgentBlockAuthority(agent, agentBlockState(agent, persisted[agent.toLowerCase()], nowMs), config, nowMs).blocked;
+  route?: AgentBlockRoute,
+) {
+  const family = agent.toLowerCase();
+  const routeState = route && agentBlockState(agent, persisted[agentRouteKey({ agent: family, ...route })], nowMs);
+  return resolveAgentBlockAuthority(agent, agentBlockState(agent, persisted[family], nowMs), config, nowMs, routeState, route);
 }
 
-export { resolveAgentBlockAuthority, isPersistedAgentBlocked };
+export function isPersistedAgentBlocked(
+  agent: string, persisted: Readonly<Record<string, AgentBlockEntry>>, config: AgentConfig | null, nowMs: number,
+): boolean {
+  return resolvePersistedAgentBlock(agent, persisted, config, nowMs).blocked;
+}

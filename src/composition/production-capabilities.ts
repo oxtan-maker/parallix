@@ -208,8 +208,9 @@ function createBoardReviewPreparationWorkflow(
       const live = liveMissionExecutionContext(slug, resolveContext(slug, rootDir, configuration));
       if (!live.ok) { throw new Error(live.reason); }
       const worktree = live.context.missionWorktree;
+      let blocker: string | null = null;
       // The browser host must never be exited by the loop; a stop is a failed dispatch.
-      const exit = (code: number): never => { throw new Error(`review workflow stopped (exit ${code})`); };
+      const exit = (code: number): never => { throw new Error(blocker ?? `review workflow stopped (exit ${code})`); };
       const loaded = await store.load(missionId(slug));
       // Admission routes permitted browser recovery through the operator Review CLI.
       // Raw preparation must preserve the intervention when it has no permit.
@@ -235,12 +236,14 @@ function createBoardReviewPreparationWorkflow(
         mechanisms: () => createPersistentReviewLoopPorts(slug, { executionContext: live.context }, {
           configuration,
           preferredReviewer: agent, performReviewPreparationFn: reviewReviewPreparation, exit,
+          onAutonomousStop: reason => { blocker = reason; },
           classification: createReviewClassification(slug, worktree, configuration.decision, configuration),
         }, {
           mission: { store, lifecycle, operationalHistory: missionServices.operationalHistory, repositoryId, integration: missionServices.integration },
           operatorState: { db: database, repositories: { boardLaneEvents: persistence.laneEvents } },
         }),
       }, reviewLoop).enter({ slug, reviewer: agent, focus: 'all', actionLimit: resolveReviewActionLimit(worktree), dryRun: false, reset: false, verbose: false, pollTimeoutSeconds: null, executionContext: live.context, operatorInvocation: false });
+      if (blocker) { throw new Error(blocker); }
     },
   };
 }

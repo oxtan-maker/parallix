@@ -22,6 +22,7 @@ export interface PiWorkerObservation {
 
 export type PiWorkerMessage =
   | { kind: 'run'; request: PiWorkerPayload }
+  | { kind: 'started' }
   | { kind: 'result'; result: PiWorkerResult }
   | { kind: 'observed'; observation: PiWorkerObservation }
   /** Ask the worker to settle now; its wrapper cannot forward a stop signal. */

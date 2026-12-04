@@ -9,7 +9,7 @@ import type { postComment, getComments } from './review-adapter.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { readReviewState, writeReviewState } from './review-state.js';
 import type { MissionStore } from '../../application/domain-ports.js';
-import { currentReviewRound, parseResolutionDispositions, type ReviewItemDisposition } from '../../domain/review.js';
+import { currentReviewRound, isPausedImplementerDisposition, parseResolutionDispositions, type ReviewItemDisposition } from '../../domain/review.js';
 import { missionId } from '../../domain/mission.js';
 import type { ImplementerArtifactFacts, SelectedRepairResponse } from '../../application/ports/review-round.js';
 import { createEvent, consumeHumanNotes, VALID_EVENT_TYPES, CreateEventParams, CreateEventOptions, CreateEventResult } from './review-events.js';
@@ -60,16 +60,15 @@ function rejectResponse(diagnostic: string): ImplementerArtifactFailure {
   return { consumed: true, ok: false, diagnostic };
 }
 
-function checkFindingAnswers(output: ImplementerResolutionOutput, selected: SelectedRepairResponse, findings: readonly string[]) {
+function checkFindingAnswers(output: ImplementerResolutionOutput, findings: readonly string[], tests = false) {
   const answers = new Map(output.items.map(item => [String(item.findingId).toUpperCase(), item.kind]));
   if (answers.size !== output.items.length) { return rejectResponse('Submit exactly one resolution per finding.'); }
-  const required = new Set([...selected.requiredFindings, ...findings]);
-  const missing = [...required].filter(id => !answers.has(id.toUpperCase()));
-  if (missing.length) { return rejectResponse(`Missing resolutions for ${missing.join(', ')}.`); }
-  if (selected.tests && answers.get('TESTS') === 'pushed_back') {
+  const missing = [...new Set(findings)].filter(id => !answers.has(id.toUpperCase()));
+  if (missing.length) { return rejectResponse(`Missing resolutions for ${missing.join(', ')}. Submit every outstanding finding together with px resolve.`); }
+  if (tests && answers.get('TESTS') === 'pushed_back') {
     return { ...rejectResponse('The implementer disputed the retained test failure.'), repairRefused: true };
   }
-  if (selected.tests && answers.get('TESTS') !== 'fixed') { return rejectResponse('Submit a fixed response for TESTS.'); }
+  if (tests && answers.get('TESTS') !== 'fixed') { return rejectResponse('Submit a fixed response for TESTS.'); }
   return null;
 }
 
@@ -80,19 +79,22 @@ async function validateSelectedResolution(slug: string, implementer: string, sub
   if (submission.actor !== implementer || !head || revision !== head || (output.resultingRevision && output.resultingRevision !== head)) {
     return rejectResponse('The response must name the selected implementer and the current committed revision.');
   }
-  if (output.disposition === 'BLOCKED' || output.disposition === 'PARKED') {
+  if (isPausedImplementerDisposition(output.disposition)) {
     return { consumed: true, ok: true, disposition: output.disposition };
   }
-  const findings = await selectedRoundFindings(slug, options.missionStore);
-  const incomplete = checkFindingAnswers(output, selected, findings);
+  const { findings } = await currentFindingSnapshot(slug, options.missionStore);
+  const incomplete = checkFindingAnswers(output, [...selected.requiredFindings, ...findings], selected.tests);
   if (incomplete) { return incomplete; }
   return validateSelectedRevision(output, selected, head);
 }
 
-async function selectedRoundFindings(slug: string, store: MissionStore | null | undefined): Promise<readonly string[]> {
+async function currentFindingSnapshot(slug: string, store: MissionStore | null | undefined) {
   const loaded = await store?.load(missionId(slug));
-  const decision = loaded?.kind === 'found' && loaded.mission.review ? currentReviewRound(loaded.mission.review).decision : null;
-  return decision?.kind === 'changes-requested' ? decision.findings.map(finding => finding.id) : [];
+  if (loaded?.kind !== 'found' || !loaded.mission.review) { return { findings: [], version: undefined }; }
+  const decision = currentReviewRound(loaded.mission.review).decision;
+  return decision?.kind === 'changes-requested'
+    ? { findings: decision.findings.map(finding => finding.id), version: loaded.version }
+    : { findings: [], version: undefined };
 }
 
 async function validateSelectedRevision(output: ImplementerResolutionOutput, selected: SelectedRepairResponse,
@@ -369,16 +371,25 @@ export async function consumeImplementerArtifacts(
   implementer: string,
   options: ImplementerArtifactOptions
 ): Promise<ImplementerArtifactFacts & { pending?: boolean }> {
+  const { output } = options;
+  let expectedVersion = options.expectedVersion;
+  // The CLI submits a list of finding answers. Internal callers also submit prose-only resolutions.
+  if (output?.items.length && !isPausedImplementerDisposition(output.disposition)) {
+    const snapshot = await currentFindingSnapshot(slug, options.missionStore);
+    const incomplete = checkFindingAnswers(output, snapshot.findings);
+    if (incomplete) { return incomplete; }
+    expectedVersion ??= snapshot.version;
+  }
   const worktree = options.executionContext.missionWorktree;
   const responseId = options.configuration?.forwardedEnvironment.PARALLIX_REVIEW_RESPONSE_ID
     ?? inProcessResponseId(slug, worktree);
-  if (options.output && responseId) {
+  if (output && responseId) {
     const revision = (options.headRevisionFn ?? headRevision)(worktree);
     return submitSelectedResolution(slug, worktree, responseId,
-      { actor: implementer, revision, output: options.output, expectedVersion: options.expectedVersion });
+      { actor: implementer, revision, output, expectedVersion: options.expectedVersion });
   }
   if (options.selectedResponse) { return consumeSelectedResolution(slug, implementer, options, options.selectedResponse); }
-  return recordImplementerArtifacts(slug, implementer, options);
+  return recordImplementerArtifacts(slug, implementer, { ...options, expectedVersion });
 }
 
 async function consumeSelectedResolution(slug: string, implementer: string, options: ImplementerArtifactOptions,

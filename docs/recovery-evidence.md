@@ -30,6 +30,9 @@ mission worktree:
   flag
 - whether the streams were truncated, redacted, or otherwise not whole
 
+When an integration gate fails silently, its retained result names the gate,
+records the exit code, and says that the gate produced no diagnostic output.
+
 The incident is grouped by a fingerprint of the command and working directory.
 Revision, exit/signal, and diagnostics may change between attempts without
 splitting the incident. A retry reuses the incident and
@@ -59,9 +62,9 @@ be available and complete for every outstanding gate command (workflow
 labels such as `review-preparation` have no capture and are not read); an
 expired or mismatched capture stops certification. Restart certifies all covered
 checkpoints together only while the committed tree and Mission authority are
-unchanged. A failed public workflow keeps the actionable retained blocker as
-its latest reason; the child process's generic nonzero-exit summary does not
-replace it.
+unchanged. A failed public workflow preserves the actionable blocker as its
+latest reason. A review that exhausts recovery exits with a failure and
+keeps its blocker in the operation history.
 
 Checkpoint snapshots also carry the recorded review round and repaired-gate
 metadata when present. Older rows without these fields remain valid.
@@ -101,6 +104,10 @@ historical related context, not instructions to repair an earlier incident.
 Recency alone does not make a retained record evidence of the current failure.
 When a current capture is available, its incident, attempt and completeness
 remain attached to that capture.
+
+When a review stops during preparation or verification-policy selection, the
+blocked operation records the diagnostic from that step. The Board also keeps
+the reason when the review loop reports a stop and returns control.
 
 Every agent-fixable automatic repair, including the first, starts a new ephemeral
 conversation with the exact diagnostic and retained evidence. It reloads the

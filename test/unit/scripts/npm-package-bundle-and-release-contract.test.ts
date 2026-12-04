@@ -332,7 +332,7 @@ describe("SEA payload never reaches the npm tarball", () => {
     'build/sbom.json',
     'build/config/x',
     'build/migrations/x',
-    'build/prompts/x',
+    'build/prompts/repair.md',
     'build/templates/x',
     'build/web/index.html',
     'build/web/manifest.json',

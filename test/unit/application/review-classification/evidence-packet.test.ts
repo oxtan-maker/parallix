@@ -360,7 +360,7 @@ test('production admits large packets solely by tokenizer budget (TASK-2732)', a
 test('production drops whole files largest-token-first and retains mandatory hunks (TASK-2732)', async () => {
   const { buildArchivedEvidencePacket } = await import('../../../../src/application/review-classification/archived-packing.js');
   const port = { ...repository, tree: async () => ['lib/x.java', 'short.rs', 'long.ts'],
-    diff: async () => '+++ b/short.rs\n@@ -1 +1 @@\n+short-repair\n+++ b/long.ts\n@@ -1 +1 @@\n+long-repair',
+    diff: async () => 'diff --git a/short.rs b/short.rs\n--- a/short.rs\n+++ b/short.rs\n@@ -1 +1 @@\n+short-repair\ndiff --git a/long.ts b/long.ts\n--- a/long.ts\n+++ b/long.ts\n@@ -1 +1 @@\n+long-repair',
     source: async (_revision: string, path: string) => path === 'short.rs' ? 'costly' : path === 'long.ts' ? 'cheap'.repeat(300) : 'cited',
   } satisfies NonNullable<Parameters<typeof buildArchivedEvidencePacket>[1]>;
   const measure: MeasureBudget = request => {

@@ -129,6 +129,25 @@ test('an overlong configured state root uses a stable private compact socket nam
   assert.match(path.basename(first), /^[a-f0-9]{32}\.sock$/);
 });
 
+test('compact socket fallback refuses an unusable configured terminal state directory (PX-0095.11)', t => {
+  const root = mkdtemp('px-tmux-blocked-root-');
+  const blocked = path.join(root, 'x'.repeat(120));
+  fs.writeFileSync(blocked, 'this is a file');
+  const configuration = resolveConfiguration({ PARALLIX_TERMINAL_STATE_DIR: blocked,
+    PARALLIX_TERMINAL_TRANSCRIPT_DIR: path.join(root, 'transcripts') });
+  let launch: TmuxLaunch | undefined;
+  t.after(() => {
+    launch?.cleanup();
+    fs.rmSync(terminalSocketFallbackRoot(configuration), { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  assert.throws(() => {
+    launch = prepareTmuxLaunch({ identity: identity(), spawnIndex: 0, command: 'sh', args: [], cwd: root, env: {} },
+      { configuration, spawnSyncFn: fakeSpawnSync('').fn });
+  }, /not a directory|EEXIST|ENOTDIR/i);
+  assert.equal(fs.existsSync(terminalSocketFallbackRoot(configuration)), false);
+});
+
 test('a symlinked state directory is refused (TASK-2643)', () => {
   const root = mkdtemp('px-tmux-link-');
   fs.mkdirSync(path.join(root, 'elsewhere'));
@@ -213,14 +232,14 @@ test('a hosted px command keeps decision keys in its private pane environment on
   launch.cleanup();
 });
 
-test('agent and coordinator tmux preparation reserve a pipe without persisting the DeepInfra key (px-0097.09)', () => {
+test('tmux relays provider output and privately carries coordinator credentials (px-0097.10)', () => {
   const { fn } = fakeSpawnSync('');
   const value = randomUUID();
   const configuration = resolveConfiguration({ ...environment, DEEPINFRA_API_KEY: value,
     PARALLIX_TERMINAL_STATE_DIR: path.join(mkdtemp('px-tmux-credential-'), 'state') });
-  for (const credentialInput of [undefined, 'provider', 'coordinator'] as const) {
+  for (const streamInput of [undefined, 'output', 'coordinator'] as const) {
     const launch = prepareTmuxLaunch({ identity: identity(), spawnIndex: 0, command: 'fixture', args: [], cwd: '/w',
-      credentialInput, env: { DEEPINFRA_API_KEY: value, OTHER: 'preserved' } }, { configuration, spawnSyncFn: fn });
+      streamInput, env: { DEEPINFRA_API_KEY: value, OTHER: 'preserved' } }, { configuration, spawnSyncFn: fn });
     try {
       const scratch = path.dirname(launch.args[0]);
       const read = (file: string) => fs.readFileSync(path.join(scratch, file), 'utf8');
@@ -229,9 +248,22 @@ test('agent and coordinator tmux preparation reserve a pipe without persisting t
       assert.doesNotMatch(read('pane.env'), /DEEPINFRA/);
       assert.match(read('pane.env'), /OTHER='preserved'/);
       assert.match(read('pane.sh'), /unset DEEPINFRA_API_KEY/);
-      assert.equal(read('host.sh').includes('mkfifo -m 600'), credentialInput !== undefined);
-      assert.equal(read('command.sh').includes('export DEEPINFRA_API_KEY'), credentialInput === 'provider');
-      assert.equal(read('command.sh').includes('export PARALLIX_DEEPINFRA_CREDENTIAL_FD'), credentialInput === 'coordinator');
+      assert.equal(read('host.sh').includes('mkfifo -m 600'), streamInput !== undefined);
+      assert.doesNotMatch(read('command.sh'), /DEEPINFRA_API_KEY/);
+      assert.equal(read('command.sh').includes('export PARALLIX_DEEPINFRA_CREDENTIAL_FD'), streamInput === 'coordinator');
+      assert.equal(read('command.sh').includes("exec 'fixture'"), streamInput !== 'output');
+      assert.equal(Boolean(launch.handoff), streamInput === 'output');
+      if (launch.handoff) {
+        assert.ok(read('host.sh').includes(`list-panes -t ${shellQuote(`=${launch.sessionName}:=${launch.windowName}`)}`), 'the pane probe must fail once the exact agent window closes (F28)');
+        assert.match(read('host.sh'), /wait "\$completion"\n\[ -z "\$input_writer" \] \|\| kill "\$input_writer" 2>\/dev\/null\nwait "\$input_writer"/, 'pane completion must stop a writer waiting on idle supervisor stdin (F28)');
+        assert.match(read('command.sh'), /@px_relay_pid "\$\$"/);
+        assert.doesNotMatch(read('command.sh'), /@px_command_pid/);
+        assert.match(read('command.sh'), /cat <&4 4<&- \|\| exit 70\n: > '[^']*\/output\.drained'/);
+        launch.handoff.complete(0);
+        assert.equal(launch.handoff.drained(), false);
+        fs.writeFileSync(path.join(scratch, 'output.drained'), '');
+        assert.equal(launch.handoff.drained(), true);
+      }
     } finally { launch.cleanup(); }
   }
 });
@@ -516,12 +548,13 @@ test('terminal observation compares recorded execution identity and keeps missin
   });
   const startIdentity = process.platform === 'linux' ? '123' : '2026-01-01T00:00:00.000Z';
   let recorded: { pid: number; processIdentity: string | null } | null = { pid: 12, processIdentity: startIdentity };
+  let window = 'native-window\t11\t12\texecute-claude-a1-abc\t\n';
   const host = createTmuxMissionTerminalHost({ configuration, repositoryKey: 'abc123', recordedExecution: (scope, runId) => {
     assert.equal(scope.missionId, owned.missionId);
     assert.equal(runId, 'execute-claude-a1-abc');
     return recorded;
   }, spawnSyncFn: ((_command: string, args: string[]) => ({ status: 0,
-    stdout: args.includes('list-sessions') ? 'task-1\n' : 'native-window\t11\t12\texecute-claude-a1-abc\n',
+    stdout: args.includes('list-sessions') ? 'task-1\n' : window,
   })) as never });
   const observation = () => { const result = host.sessions(owned); assert.ok(result.ok && result.sessions); return result.sessions.operations[0]; };
   assert.equal(observation().runId, 'execute-claude-a1-abc');
@@ -536,6 +569,14 @@ test('terminal observation compares recorded execution identity and keeps missin
   assert.equal(observation().execution, null);
   recorded = null;
   assert.equal(observation().execution, null, 'unknown liveness remains unknown');
+  window = 'native-window\t11\t\texecute-claude-a1-abc\t13\n';
+  assert.equal(observation().started, false, 'a relay alone is still starting (F29)');
+  recorded = { pid: 12, processIdentity: startIdentity };
+  current = '123';
+  assert.equal(observation().started, true);
+  assert.equal(observation().execution, true, 'the relayed window follows the recorded provider rather than the relay PID (F29)');
+  current = '456';
+  assert.equal(observation().execution, false, 'a reused relayed provider PID still fails the identity check');
 });
 
 test('probe failures remain unavailable at session and window boundaries (TASK-2764)', () => {

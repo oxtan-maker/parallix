@@ -175,7 +175,7 @@ test('active borrows the title graph for execution and drains it once (PX-0090.0
 
 // Exercise the production exit adapter inside the same activity/owner nesting
 // as the executor. Only storage, process launch and integration effects are doubled.
-async function integrationCompletion(t: TestContext, control: { code?: 0 | 1; error?: Error; cleanup?: Error } = {}) {
+async function integrationCompletion(t: TestContext, control: { code?: 0 | 1; error?: Error; cleanup?: Error; resolutionFailure?: string } = {}) {
   const activity = memoryExecutionActivity();
   const f = fixture(t, false, new ExecutionActivityRecorder(activity));
   const diagnostics: string[] = [];
@@ -210,7 +210,9 @@ async function integrationCompletion(t: TestContext, control: { code?: 0 | 1; er
   const ports = {
     ...productionPorts,
     missionContext: {
-      resolve: () => ({ ok: true as const, context: missionExecutionContext({ missionId: mission.id, missionWorktree: `/fixture/${mission.id}`, baseWorktree: '/fixture', baseBranch: 'main' }) }),
+      resolve: () => control.resolutionFailure
+        ? { ok: false as const, reason: control.resolutionFailure }
+        : { ok: true as const, context: missionExecutionContext({ missionId: mission.id, missionWorktree: `/fixture/${mission.id}`, baseWorktree: '/fixture', baseBranch: 'main' }) },
     },
   };
   let released = false;
@@ -251,6 +253,8 @@ test('successful CLI integration exit ends its activity without a false blocker 
 
 for (const control of [
   { name: 'nonzero exit', code: 1 as const, reason: 'px integrate task-nested exited with status 1' },
+  { name: 'missing checkout', resolutionFailure: 'Mission checkout is missing. Restore the recorded worktree.',
+    reason: 'px integrate task-nested exited with status 1: Mission checkout is missing. Restore the recorded worktree.' },
   { name: 'workflow exception', error: new Error('landing failed'), reason: 'px integrate task-nested exited with status 1: Integration failed: landing failed' },
   { name: 'cleanup', cleanup: new Error('release failed'), reason: 'release failed' },
 ]) {

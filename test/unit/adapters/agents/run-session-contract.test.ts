@@ -11,6 +11,7 @@ import { openRunSession, TerminalHostUnavailableError } from '../../../../src/ad
 import { missionRunsDir } from '../../../../src/adapters/filesystem/run-history-store.js';
 import { claudeProjectDir } from '../../../../src/adapters/config/state-homes.js';
 import { bulkStorageProbe } from '../../../../src/adapters/process/bulk-storage.js';
+import { FLOW_LAUNCH_CANCELLED_EVENT, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_PREPARED_EVENT } from '../../../../src/application/run-launch-history.js';
 
 // Doubles for the tmux probe, config and repository key; no real tmux or git.
 
@@ -142,6 +143,21 @@ test('available tmux hosts the launch and records the attach target (TASK-2643)'
   }
 });
 
+test('a relayed custom OpenCode launch records the supervised provider identity (px-0097.10 F29)', t => {
+  t.mock.method(bulkStorageProbe, 'statfs', () => ({ type: 0xef53 }));
+  t.mock.method(bulkStorageProbe, 'writable', () => true);
+  const { worktree, deps, input } = setup('tmux', 'fail', true);
+  const configuration = resolveConfiguration(deps.env);
+  const session = openRunSession({ ...input, family: 'custom', runner: 'opencode' }, { ...deps, configuration })!;
+  const hosted = session.teeOptions.terminalHost!.host({ command: 'opencode', args: [] }, { cwd: worktree, env: {}, streamInput: 'output' });
+  try {
+    session.observeExecution(process.pid);
+    assert.equal(record(worktree, session.runId).execution.pid, process.pid);
+    session.finish({ status: 0 });
+    assert.match(record(worktree, session.runId).sources[0].covers, /stdout and stderr/);
+  } finally { hosted.cleanup(); }
+});
+
 test('a provider-native transcript named by the session id is retained with its source (TASK-2643)', () => {
   const { worktree, deps, input } = setup('pipe');
   const sessionId = '0199a1b2-c3d4-7e8f-9a0b-c1d2e3f4a5b6';
@@ -220,6 +236,18 @@ test('automatic hosting silently keeps pipes when tmux is absent (TASK-2643)', (
   const session = openRunSession(input, { ...deps, interactive: true, config: () => ({ host: 'auto', whenUnavailable: 'fail' }) })!;
   assert.equal(session.teeOptions.terminalHost, undefined);
   assert.deepEqual(logs, []);
+});
+
+test('discarded provider pipe bytes make successful capture partial (px-0097.10 F22)', () => {
+  const { worktree, deps, input } = setup('pipe');
+  const session = openRunSession({ ...input, family: 'opencode' }, deps)!;
+  session.teeOptions.capture?.write('stdout', Buffer.from('retained\n'));
+  session.teeOptions.capture?.noteOutputLoss?.('provider-pipe');
+  session.finish({ status: 0 });
+  const run = record(worktree, session.runId);
+  assert.equal(run.exitCode, 0);
+  assert.equal(run.sources[0].complete, false);
+  assert.ok(run.omissions.includes('Provider output pipes stopped draining before EOF.'));
 });
 
 test('automatic headless launches keep attributable pipe capture without probing tmux (TASK-2643)', () => {
@@ -401,6 +429,48 @@ function captureTreeSignals(t: TestContext): NodeJS.Signals[] {
   }) as typeof process.kill;
   t.after(() => { process.kill = original; });
   return signals;
+}
+
+for (const workerStarted of [false, true]) {
+  test(`a provisional Pi launch requires worker IPC evidence (started: ${workerStarted}, px-0097.07 F42)`, async t => {
+    const { launchPrepared } = await import('../../../../src/adapters/agents/agent-launch-process.js');
+    const { startPiWorker } = await import('../../../../src/adapters/agents/pi-worker-client.js');
+    const { worktree } = setup('pipe');
+    const configuration = resolveConfiguration({ PARALLIX_HOME: path.join(worktree, '.home'), PARALLIX_NO_BUBBLEWRAP: '1' });
+    const worker = piWorkerDouble(t, false);
+    const events: string[] = [];
+    const send = worker.child.send.bind(worker.child);
+    t.mock.method(worker.child, 'send', (message: Parameters<typeof send>[0]) => {
+      if (message.kind === 'run') {
+        queueMicrotask(() => {
+          if (workerStarted) { worker.publish({ kind: 'started' }); }
+          worker.settle(1, null);
+        });
+      }
+      return send(message);
+    });
+    const onLaunch = t.mock.fn();
+    const launched = await launchPrepared({
+      launcher: options => {
+        const resultPromise = startPiWorker({ configuration, prompt: options.prompt, worktree, teeOptions: options.teeOptions },
+          { command: 'pi', args: [], options: { env: {} } }, async () => {}, { command: 'px', args: [] },
+          { spawn: () => worker.child });
+        return { resultPromise };
+      },
+      agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null, sessionRouteKey: undefined,
+      recheckRouteFallback: async () => true,
+      actualPrompt: '', model: 'configured-model', watchdogConfig: null,
+      customReservation: null, effectiveProfile: null, nativeSandbox: false, runner: 'pi',
+    }, { configuration, step: 'active', slug: 'task-7', worktree, role: 'execute', stdinPolicy: 'ignore',
+      onLaunch, unrefChild: false, log: () => {}, authoritativeCompletion: undefined, launchAdmission: undefined,
+      launchHistory: async () => ({ async append(event) { events.push(event.eventType); } }),
+    }, 'pi', 1);
+    assert.equal(launched?.started, workerStarted);
+    assert.equal(onLaunch.mock.callCount(), workerStarted ? 1 : 0);
+    assert.deepEqual(events, [FLOW_LAUNCH_PREPARED_EVENT, workerStarted ? FLOW_LAUNCH_EVENT : FLOW_LAUNCH_CANCELLED_EVENT]);
+    const runsDir = missionRunsDir(worktree, 'task-7');
+    assert.equal(fs.existsSync(runsDir) ? fs.readdirSync(runsDir).length : 0, workerStarted ? 1 : 0);
+  });
 }
 
 test('verdict-first Pi shutdown retains the observed model, session and telemetry (px-0036.01)', async t => {
@@ -588,6 +658,7 @@ test('operator cancellation finalizes observed run metadata before re-raising th
   assert.equal(finished.providerSessionId, 'worker-session');
   assert.equal(finished.resources.provider?.provider, 'pi');
   assert.equal(finished.resources.provider?.model, 'fixture-model');
+  assert.ok(launched);
   assert.equal(launched.result.runId, observedRunId, 'the production launch result carries the retained run identity into stage recording');
   assert.deepEqual(launched.result.providerResources, finished.resources.provider,
     'run history and stage recording receive the same named provider observation (TASK-2846.03)');

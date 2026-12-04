@@ -34,15 +34,15 @@ export interface DraftImplementerRecordingRequest {
 }
 
 /**
- * A draft workflow step signalled exit (its exit function was called).
+ * A draft workflow step exited or the final transition refused refinement.
  *
  * The CLI entry treats an exited context as a normal return; the typed board
  * entry converts it into this error so a duplicate worktree, an unresolvable
  * task, or any other abort can never surface as a completed move.
  */
 export class DraftWorkflowAbortedError extends Error {
-  constructor(readonly slug: string) {
-    super(`draft workflow for ${slug} aborted before completion`);
+  constructor(readonly slug: string, reason?: string) {
+    super(reason ?? `draft workflow for ${slug} aborted before completion`);
     this.name = 'DraftWorkflowAbortedError';
   }
 }
@@ -121,7 +121,8 @@ export class DraftCommandUseCase {
       if (ctx.exited) { abort(ctx); return; }
 
       // Step 9: Final transition to 'ready'
-      await this._workflow.finalTransition(ctx);
+      const failure = await this._workflow.finalTransition(ctx);
+      if (failure) { throw new DraftWorkflowAbortedError(ctx.slug, failure.reason); }
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'draft operation cannot continue autonomously';
       if (publication) { await bestEffort(() => this._currentWork.blocked(publication, reason)); }

@@ -1,3 +1,5 @@
+import type { PreReviewGateFacts, PreReviewRebaseFacts } from '../../application/ports/review-round.js';
+import type { rebaseBeforeReviewRound } from './rebase.js';
 import { failureReasonFromCause } from '../../domain/failure-reason.js';
 import { gateFailureReasonFromProcess } from '../../domain/failure-classification.js';
 import { usesAdmittedVerification } from '../config/product-config.js';
@@ -13,7 +15,7 @@ import { runConfiguredVerification } from '../verification/configured-verificati
 
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import * as fmt from '../../application/presentation/cli-format.js';
-import type { GateFailureReason, HookFailureReason } from '../../application/rebound-kernel.js';
+import type { GateFailureReason, HookFailureReason, ReboundReason } from '../../application/rebound-kernel.js';
 import { isOutputLimitFailure, runToExit, type CommandRunner } from '../git/git.js';
 import { findMissionDir, findMissionArea } from '../filesystem/mission-utils.js';
 import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea } from '../verification/verification.js';
@@ -183,4 +185,52 @@ function preReviewGateBindings(opts: NonNullable<Parameters<typeof runPreReviewG
     error = fmt.log.plainError,
   } = opts;
   return { resolveEffectiveAreaFn, findMissionAreaFn, runFnOverride, log, error };
+}
+
+function rebaseDiagnostic(result: Awaited<ReturnType<typeof rebaseBeforeReviewRound>>): string {
+  if (result.hookOutput) { return result.hookOutput; }
+  const failure = result.failure;
+  if (failure?.kind === 'other') { return failure.output; }
+  if (failure?.kind === 'conflict') { return `Unresolved shared-file rebase conflicts: ${failure.sharedFiles.join(', ')}`; }
+  return '';
+}
+
+/** Map the pre-review rebase result onto the facts the review loop interprets. */
+export function preReviewRebaseFacts(result: Awaited<ReturnType<typeof rebaseBeforeReviewRound>>): PreReviewRebaseFacts {
+  if (result.ok) { return { ok: true }; }
+  const failure = result.failure;
+  const gate = failure?.kind === 'gate'
+    ? { area: failure.gate.area, exitCode: failure.gate.exitCode, command: failure.gate.command, operation: failure.operation, reason: gateFailureReason({ ok: false, area: failure.gate.area, command: failure.gate.command, failureReason: failure.gate.failureReason, signal: failure.gate.signal, exitCode: failure.gate.exitCode, stdout: failure.gate.stdout, stderr: failure.gate.stderr, error: failure.gate.error }) }
+    : undefined;
+  // Typed hook evidence (TASK-2377.02) is preferred; hookOutput is the fallback.
+  const hook = preReviewHookFacts(result);
+  return {
+    ok: false, gate, hook,
+    diagnostic: rebaseDiagnostic(result),
+    verifyReason: gate?.reason ?? hook ?? unclassifiedRebaseReason(result),
+  };
+}
+
+function preReviewHookFacts(result: Awaited<ReturnType<typeof rebaseBeforeReviewRound>>) {
+  const failure = result.failure;
+  return result.hookFailure
+    ? hookFailureReason(
+      failure?.kind === 'hook' ? failure.hook.output : (result.hookOutput || ''),
+      failure?.kind === 'hook' && failure.operation !== 'commit' ? `git ${failure.operation} (pre-review rebase, ${failure.hook.hook})` : 'git commit (pre-review safety commit)',
+      failure?.kind === 'hook' ? failure.hook.hook : 'pre-commit',
+    )
+    : undefined;
+}
+
+function unclassifiedRebaseReason(result: Awaited<ReturnType<typeof rebaseBeforeReviewRound>>): ReboundReason {
+  const failure = result.failure;
+  if (failure?.kind === 'conflict') { return { kind: 'rebase-conflict', files: failure.sharedFiles, diagnostic: rebaseDiagnostic(result) }; }
+  if (failure?.kind === 'hook') { return hookFailureReason(failure.hook.output, `git ${failure.operation}`, failure.hook.hook); }
+  return { kind: "review-preparation-verification", error: rebaseDiagnostic(result) || 'Pre-review rebase command failed', failureReason: failure?.kind === 'other' ? failure.failureReason : undefined };
+}
+
+export function gateFacts(result: Awaited<ReturnType<typeof runPreReviewGate>>): PreReviewGateFacts {
+  return result.ok
+    ? { ok: true, command: result.command }
+    : { ok: false, area: result.area, exitCode: result.exitCode, diagnostic: [result.stdout, result.stderr, result.error].filter(Boolean).join('\n'), reason: gateFailureReason(result) };
 }

@@ -122,6 +122,8 @@ describe("active invocation overlap", () => {
       workspace: {
         preflight: async () => true,
         resolveWorktree: async () => `/tmp/wt-${SLUG}`,
+        finalizedRevision: () => null,
+        sameReviewedChange: () => false,
         resolveTaskFile: async () => ({ ok: false as const }),
         readTaskStatus: async () => null,
         enforceCommitSafety: async () => {},
@@ -335,6 +337,8 @@ describe("active persisted Mission", () => {
     const ports: ExecuteMissionPorts = {
       workspace: {
         async preflight() { return true; }, async resolveWorktree() { return '/worktree'; },
+        finalizedRevision() { return null; },
+        sameReviewedChange() { return false; },
         async resolveTaskFile() { return { ok: false as const }; },
         async readTaskStatus() { return 'active'; }, async enforceCommitSafety() {},
       },
@@ -431,6 +435,8 @@ describe("active persisted Mission", () => {
     const outcome = await new ExecuteMissionService({
       workspace: {
         async preflight() { return true; }, async resolveWorktree() { return '/worktree'; },
+        finalizedRevision() { return null; },
+        sameReviewedChange() { return false; },
         async resolveTaskFile() { return { ok: false as const }; }, async readTaskStatus() { return null; }, async enforceCommitSafety() {},
       },
       agentExecution: {
@@ -463,6 +469,8 @@ describe("active persisted Mission", () => {
     const outcome = await new ExecuteMissionService({
       workspace: {
         async preflight() { return true; }, async resolveWorktree() { return '/worktree'; },
+        finalizedRevision() { return null; },
+        sameReviewedChange() { return false; },
         async resolveTaskFile() { return { ok: false as const }; }, async readTaskStatus() { return null; }, async enforceCommitSafety() {},
       },
       agentExecution: {

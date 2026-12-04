@@ -1,9 +1,11 @@
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { missionId } from '../../../src/domain/mission.js';
-import { agentFamily } from '../../../src/domain/agents.js';
+import { agentFamily, agentRouteKey } from '../../../src/domain/agents.js';
 import { makeExecutePorts } from '../../fixtures/execute-mission-ports.js';
-import { fixtureMission } from '../../fixtures/mission-builders.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../fixtures/mission-builders.js';
+import { applyImplementerCommand, applyReviewerCommand, changeRevision, requestReviewIntervention, reviewFindingId } from '../../../src/domain/review.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
+import { recordTestsRepair } from '../../helpers/completed-repair-review.js';
 // Mission execute service contract: ExecuteMission use case ordering and rollback against in-memory
 // mechanism ports.
 //
@@ -122,6 +124,75 @@ test("execute mission use case activates before launch, then records telemetry a
   assert.equal(outcome.durableEvidence.length, 2);
 });
 
+test('active execution preserves approval and leaves retained recovery to direct review (PX-0095.11)', async () => {
+  const mission = fixtureMission('task-1', { status: 'active', assignee: agentFamily('codex'),
+    review: approvedReview('task-1'), declaredGates: ['npm test'], successCriteria: ['repair works'],
+    checkpoints: [{ missionId: missionId('task-1'), name: 'CP-2', goalCheck: [], nextActionText: 'repair',
+      repair: { incidentId: 'incident-2', command: 'npm test', attempt: 1, authorizedGates: ['npm test'],
+        authorizedCriteria: ['repair works'], evidenceRecorded: false, verified: false } }],
+  });
+  const store = inMemoryTransitionStore(mission);
+  const { ports, calls } = strictPorts({ missionTransitions: store });
+  const outcome = await new ExecuteMissionService(ports).execute(request({ operatorInvocation: true }));
+  assert.equal(outcome.status, 'failed');
+  assert.match(outcome.error?.message ?? '', /Run px review task-1 directly as the operator/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(store.mission(), mission);
+});
+
+for (const head of ['repaired-head', 'newer-head', null] as const) {
+  test(`Active resumes a completed tests repair only at its finalized revision (${head ?? 'dirty'}, TASK-2873)`, async () => {
+    const slug = 'task-1';
+    const original = approvedReview(slug);
+    const round = original.rounds[0];
+    assert.equal(round.decision?.kind, 'approved');
+    const previous = changeRevision('approved-head');
+    const review = { ...original, rounds: [{ ...round, decision: { ...round.decision, revision: previous } }] } as const;
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', assignee: round.implementer, review,
+      brief: { goal: 'Review the repair', why: 'Tests failed', scope: 'Fix the tests', outOfScope: [] },
+      declaredGates: ['npm test'], successCriteria: ['repair works'], completedSuccessCriteria: [0], predictedNelBucket: 'Small' }));
+    await recordTestsRepair(store, slug, '/worktree', previous, 'repaired-head');
+    const { ports, calls } = strictPorts({ missionTransitions: store });
+    Object.assign(ports.workspace, { finalizedRevision: () => head });
+    const starts: { status: string; isContinue?: boolean }[] = [];
+    ports.autonomousReview.start = async input => { starts.push({ status: store.mission().status, isContinue: input.isContinue }); };
+
+    const outcome = await new ExecuteMissionService(ports).execute(request());
+
+    assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Execute did not complete');
+    if (head === 'repaired-head') {
+      assert.deepEqual(starts, [{ status: 'active', isContinue: true }]);
+      assert.ok(outcome.durableEvidence.some(evidence => evidence.id === 'failed-tests'));
+      assert.deepEqual(calls, ['worktree:task-1']);
+    } else {
+      assert.ok(calls.includes('launch:codex'), 'unverified workspace state stays with the ordinary execute path');
+      assert.deepEqual(starts, [{ status: 'review', isContinue: undefined }]);
+    }
+  });
+}
+
+test('Active worker preserves a stopped, answered review before launching (PX-0055.02)', async () => {
+  const slug = 'task-1';
+  const findingId = reviewFindingId('F11');
+  const requested = applyReviewerCommand(pendingReview(slug), { type: 'request-changes', decidedAt: '2026-11-11T11:08:57Z',
+    comment: null, findings: [{ id: findingId, summary: 'Repair the recorded finding', location: null }] });
+  const resolved = applyImplementerCommand(requested, { type: 'submit-resolution', respondedAt: '2026-11-11T15:23:28Z',
+    resultingRevision: changeRevision('repaired-candidate'), resolutions: [{ findingId, kind: 'fixed', evidence: 'Recorded repair' }] });
+  const review = requestReviewIntervention(resolved, { requestedBy: 'workflow', requestedAt: '2026-11-11T10:39:34Z',
+    reason: 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED' });
+  const mission = fixtureMission(slug, { status: 'active', assignee: agentFamily('codex'), review });
+  const store = inMemoryTransitionStore(mission);
+  const { ports, calls } = strictPorts({ missionTransitions: store });
+
+  const outcome = await new ExecuteMissionService(ports).execute(request({ operatorInvocation: true }));
+
+  assert.equal(outcome.status, 'failed');
+  assert.match(outcome.error?.message ?? '', /REVIEWER_ARTIFACT_RETRY_EXHAUSTED.*Run px review task-1/);
+  assert.deepEqual(calls, [], 'refuse before preparing or launching another implementer');
+  assert.deepEqual(store.events, []);
+  assert.deepEqual(store.mission(), mission);
+});
+
 test("execute mission use case sequences typed checkpoint, review preparation, and review ports instead of the legacy delegation", async () => {
   const { ports, calls } = strictPorts({
     checkpointValidation: {
@@ -148,6 +219,74 @@ test("execute mission use case sequences typed checkpoint, review preparation, a
   assert.equal(outcome.status, 'completed');
   assert.ok(calls.indexOf('checkpoints') < calls.indexOf("typed-review preparation"));
   assert.ok(calls.indexOf("typed-review preparation") < calls.indexOf('review'));
+});
+
+test('execution hands unanswered findings to the existing review round (PX-0087)', async () => {
+  const slug = 'task-1';
+  const review = applyReviewerCommand(pendingReview(slug), { type: 'request-changes',
+    decidedAt: '2026-12-03T10:52:00Z', comment: null,
+    findings: [{ id: reviewFindingId('F1'), summary: 'Repair the recorded finding', location: null }] });
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', assignee: agentFamily('codex'), review }));
+  const continued: Array<boolean | undefined> = [];
+  const { ports, calls } = strictPorts({
+    missionTransitions: store,
+    reviewPreparationExecution: { async run() {
+      calls.push('prepared a replacement round');
+      return { ok: false, error: 'Review findings for task-1 are awaiting an implementer resolution' };
+    } },
+    autonomousReview: { async start(input) {
+      assert.equal(store.mission().status, 'active');
+      assert.deepEqual(store.mission().review, review);
+      continued.push(input.isContinue);
+    } },
+  });
+
+  const outcome = await new ExecuteMissionService(ports).execute(request());
+
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? '');
+  assert.deepEqual(continued, [true]);
+  assert.equal(calls.includes('prepared a replacement round'), false);
+  assert.equal(calls.includes('checkpoints'), false);
+});
+
+test('execution prepares the successor when its agent recorded the finding response (PX-0036.01, PX-0059.01)', async () => {
+  const slug = 'task-1';
+  const findingId = reviewFindingId('F1');
+  const requested = applyReviewerCommand(pendingReview(slug), { type: 'request-changes',
+    decidedAt: '2026-11-08T22:36:59Z', comment: null,
+    findings: [{ id: findingId, summary: 'Repair the recorded finding', location: null }] });
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', assignee: agentFamily('codex'), review: requested }));
+  const candidate = changeRevision('repaired-candidate');
+  const { ports, calls } = strictPorts({ missionTransitions: store });
+  const launch = ports.agentExecution.launch;
+  ports.agentExecution.launch = async input => {
+    const outcome = await launch(input);
+    const loaded = await store.load();
+    assert.ok(loaded.mission.review);
+    const review = applyImplementerCommand(loaded.mission.review, { type: 'submit-resolution',
+      respondedAt: '2026-11-08T22:49:04Z', resultingRevision: candidate,
+      resolutions: [{ findingId, kind: 'fixed', evidence: 'Repair proof' }] });
+    await store.save({ ...loaded.mission, review }, loaded.version);
+    return outcome;
+  };
+  ports.reviewPreparationExecution.run = async () => {
+    calls.push('prepare-next-round');
+    const mission = store.mission();
+    assert.equal(mission.status, 'review');
+    assert.equal(mission.review?.rounds[0].response?.resultingRevision, candidate);
+    return { ok: true };
+  };
+  ports.autonomousReview.start = async input => {
+    assert.equal(input.isContinue, undefined, 'use the new-review path after preparation');
+    calls.push('start-next-round');
+  };
+
+  const outcome = await new ExecuteMissionService(ports).execute(request());
+
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Execute did not complete');
+  assert.deepEqual(calls.filter(call => call === 'checkpoints' || call.endsWith('-next-round')),
+    ['checkpoints', 'prepare-next-round', 'start-next-round']);
+  assert.deepEqual(calls.filter(call => call.startsWith('launch:')), ['launch:codex']);
 });
 
 test("execute mission use case hands the explicit reviewer to review and to every review preparation attempt (TASK-2723)", async () => {
@@ -359,36 +498,102 @@ test('execute mission use case carries run state per call instead of holding it 
 import { ExecuteReviewPreparationService } from '../../../src/application/execute-review-preparation-service.js';
 import { validateCheckpointsBeforeReviewPreparation } from '../../../src/adapters/mission/checkpoint-validation.js';
 
-test('execute threads its exact route through checkpoint repair and keeps review family-based (px-0097.05)', async () => {
+for (const selection of ['structured pin', 'named pin', 'policy selection'] as const) {
+  test(`execute carries a ${selection} through checkpoint repair and keeps review family-based (px-0097.06)`, async () => {
+    const { ports } = strictPorts();
+    const route = { agent: 'opencode', provider: 'provider', model: 'vendor/model' };
+    const automatic = selection === 'policy selection';
+    const actualRoute = automatic ? { ...route, model: 'sibling' } : route;
+    ports.agentExecution.select = async () => agentRouteKey(route);
+    const choice = selection === 'structured pin' ? { agent: route.agent, agentRoute: route }
+      : { agent: automatic ? null : agentRouteKey(route) };
+    let repaired = false;
+    const baseLaunch = ports.agentExecution.launch;
+    ports.agentExecution.launch = async input => {
+      assert.deepEqual(input.agentRoute, route);
+      assert.equal(input.preselectedAgent, route.agent);
+      assert.equal(input.pinnedAgent, selection === 'structured pin' ? undefined : !automatic);
+      return { ...await baseLaunch(input), agent: route.agent, agentRoute: actualRoute };
+    };
+    ports.checkpointValidation.validateBeforeReviewPreparation = async () => repaired
+      ? { ok: true }
+      : { ok: false, nextCheckpoint: 'CP-2', source: 'recorded', error: 'missing checkpoint' };
+    ports.repairLaunch.launch = async input => {
+      assert.deepEqual(input.agentRoute, actualRoute);
+      assert.equal(input.pinnedAgent, automatic ? false : undefined);
+      assert.equal(input.agent, route.agent);
+      repaired = true;
+      return { agent: route.agent, agentRoute: actualRoute, result: { status: 0 } };
+    };
+    ports.reviewPreparationExecution.run = async input => {
+      assert.deepEqual(input.agentRoute, actualRoute);
+      assert.equal(input.pinnedAgent, !automatic);
+      return { ok: true };
+    };
+    ports.autonomousReview.start = async input => {
+      assert.equal(input.implementer, route.agent);
+      assert.equal(input.reviewer, 'claude');
+    };
+    const outcome = await new ExecuteMissionService(ports).execute(request({ ...choice, reviewer: 'claude' }));
+    assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Exact route execution did not complete');
+    assert.equal(repaired, true);
+  });
+}
+
+test('execute hands first review the actual same-family model and retains the requested primary (px-0097.07 F5)', async () => {
   const { ports } = strictPorts();
-  const route = { agent: 'opencode', provider: 'provider', model: 'vendor/model' };
-  let repaired = false;
+  const primary = { agent: 'opencode', provider: 'local', model: 'primary' };
+  const target = { ...primary, model: 'fallback' };
   const baseLaunch = ports.agentExecution.launch;
   ports.agentExecution.launch = async input => {
-    assert.deepEqual(input.agentRoute, route);
-    assert.equal(input.preselectedAgent, route.agent);
-    return { ...await baseLaunch(input), agent: route.agent };
+    assert.deepEqual(input.agentRoute, primary);
+    return { ...await baseLaunch(input), agent: target.agent, agentRoute: target, mappedPrimary: primary };
   };
-  ports.checkpointValidation.validateBeforeReviewPreparation = async () => repaired
-    ? { ok: true }
-    : { ok: false, nextCheckpoint: 'CP-2', source: 'recorded', error: 'missing checkpoint' };
-  ports.repairLaunch.launch = async input => {
-    assert.deepEqual(input.agentRoute, route);
-    assert.equal(input.agent, route.agent);
-    repaired = true;
-    return { agent: route.agent, result: { status: 0 } };
+  ports.autonomousReview.start = async review => {
+    assert.equal(review.implementer, target.agent);
+    assert.deepEqual(review.lastImplementerRoute, target);
+    assert.deepEqual(review.mappedPrimary, primary);
   };
+  const outcome = await new ExecuteMissionService(ports).execute(request({ agent: agentRouteKey(primary) }));
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Mapped execute did not complete');
+});
+
+test('execute preserves explicit pin intent independently of the fallback family in preparation (px-0097.07 F16)', async () => {
+  const { ports } = strictPorts();
+  const primary = { agent: 'codex', provider: 'openai', model: 'primary' };
+  const target = { agent: 'opencode', provider: 'local', model: 'fallback' };
+  const baseLaunch = ports.agentExecution.launch;
+  ports.agentExecution.launch = async input => ({
+    ...await baseLaunch(input), agent: target.agent, agentRoute: target, mappedPrimary: primary,
+  });
+  let prepared = false;
   ports.reviewPreparationExecution.run = async input => {
-    assert.deepEqual(input.agentRoute, route);
+    assert.equal(input.agent, target.agent);
+    assert.equal(input.pinnedAgent, true);
+    assert.deepEqual(input.mappedPrimary, primary);
+    prepared = true;
     return { ok: true };
   };
-  ports.autonomousReview.start = async input => {
-    assert.equal(input.implementer, route.agent);
-    assert.equal(input.reviewer, 'claude');
+  const outcome = await new ExecuteMissionService(ports).execute(request({ agent: agentRouteKey(primary) }));
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Mapped execute did not complete');
+  assert.ok(prepared);
+});
+
+test('execute starts review with the implementer launched by an inline preparation repair (px-0097.07 F6)', async () => {
+  const { ports } = strictPorts();
+  const primary = { agent: 'codex', provider: 'openai', model: 'primary' };
+  const target = { agent: 'opencode', provider: 'local', model: 'fallback' };
+  ports.reviewPreparationExecution.run = async input => {
+    assert.equal(input.agent, primary.agent);
+    return { ok: true, implementerLaunch: { agent: target.agent, agentRoute: target, mappedPrimary: primary } };
   };
-  const outcome = await new ExecuteMissionService(ports).execute(request({ agent: route.agent, agentRoute: route, reviewer: 'claude' }));
-  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Exact route execution did not complete');
-  assert.equal(repaired, true);
+  ports.autonomousReview.start = async review => {
+    assert.equal(review.implementer, target.agent);
+    assert.deepEqual(review.lastImplementerRoute, target);
+    assert.deepEqual(review.mappedPrimary, primary);
+  };
+  const outcome = await new ExecuteMissionService(ports).execute(request());
+  assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Review preparation repair did not complete');
 });
 
 for (const callback of [true, false]) {
@@ -547,7 +752,40 @@ test('execute persists override and launched fallback for the next invocation (T
 
 import { BoardCommandController } from '../../../src/application/controller/board-controller.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
-import { inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
+
+test('Board execution reports the operator blocker discovered during checkpoint repair (TASK-2887.04)', async () => {
+  const { ports } = strictPorts();
+  const missingEvidence = 'Planned checkpoint evidence is missing before review preparation: CP-1, CP-2, CP-3.';
+  const authorityReason = 'The locked scope requires the prerequisite to land or be dropped before execution.';
+  let launches = 0;
+  ports.checkpointValidation.validateBeforeReviewPreparation = async () => ({
+    ok: false, source: 'recorded', nextCheckpoint: 'CP-1', error: missingEvidence,
+    failureReason: { version: 1, code: 'incomplete-evidence', source: 'review-preparation' },
+  });
+  ports.repairLaunch.launch = async () => {
+    launches++;
+    return { agent: 'codex', result: { status: 1, invalidContract: {
+      command: 'review-preparation', diagnostic: missingEvidence, authorityReason,
+      proposedCorrection: 'Have the operator resolve the prerequisite.',
+    } } };
+  };
+  ports.reviewPreparationExecution.run = async () => assert.fail('review preparation needs operator resolution');
+  const reasons: string[] = [];
+  const activity = { running: async () => {}, ended: async () => {},
+    blocked: async (_publication: unknown, reason: string) => { reasons.push(reason); } };
+
+  const outcome = await new BoardCommandController(ports, undefined, {}, activity).dispatch({
+    operationId: 'checkpoint-blocker', missionId: 'task-1', kind: 'active:execute',
+    agent: 'codex', capabilities: new Set(['active:execute']), actor: 'board',
+  });
+
+  assert.equal(outcome.status, 'failed');
+  assert.ok(outcome.error);
+  assert.ok(outcome.error.message.includes(authorityReason), outcome.error.message);
+  assert.ok(reasons.length > 0);
+  assert.ok(reasons.every(reason => reason.includes(authorityReason)), JSON.stringify(reasons));
+  assert.equal(launches, 1);
+});
 
 for (const surface of ['service', 'controller'] as const) {
   for (const operatorInvocation of [false, true]) {

@@ -41,16 +41,19 @@ export function readGuardFingerprints(dbPath: string): DefaultDbSnapshot {
     return empty;
   }
   try {
-    const table = <T extends Record<string, import('node:sqlite').SQLOutputValue>[]>(sql: string, fallback: T): T => {
-      try { return db.prepare(sql).all() as T; } catch { return fallback; }
+    // Every isolated worker takes two snapshots. Transfer one JSON array per
+    // table instead of allocating a JavaScript row object for each fingerprint.
+    const fingerprints = (sql: string): string[] => {
+      try {
+        const row = db.prepare(`SELECT json_group_array(fingerprint) AS fingerprints FROM (${sql})`).get();
+        return typeof row?.fingerprints === 'string' ? JSON.parse(row.fingerprints) as string[] : [];
+      } catch { return []; }
     };
     return {
-      missionIds: table<{ id: string }[]>('SELECT id FROM missions ORDER BY id', []).map(row => row.id),
-      laneEventIds: table<{ id: number | string }[]>('SELECT id FROM board_lane_events ORDER BY id', []).map(row => String(row.id)),
-      markerKeys: table<{ repository_id: string; mission_id: string | null; session_id: string | null }[]>(
-        'SELECT repository_id, mission_id, session_id FROM session_markers ORDER BY repository_id',
-        []
-      ).map(row => `${row.repository_id}|${row.mission_id ?? ''}|${row.session_id ?? ''}`),
+      missionIds: fingerprints('SELECT id AS fingerprint FROM missions ORDER BY id'),
+      laneEventIds: fingerprints('SELECT CAST(id AS TEXT) AS fingerprint FROM board_lane_events ORDER BY id'),
+      markerKeys: fingerprints(`SELECT repository_id || '|' || COALESCE(mission_id, '') || '|' || COALESCE(session_id, '') AS fingerprint
+        FROM session_markers ORDER BY repository_id`),
     };
   } finally {
     db.close();

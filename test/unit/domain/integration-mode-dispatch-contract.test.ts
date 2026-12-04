@@ -4,17 +4,12 @@ import { fixtureMission as completeMissionFixture } from '../../fixtures/mission
 import { integrationContext } from '../../fixtures/integration-context.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 // Historical regression provenance: TASK-2500.
-// Behavior-owned suite (TASK-2622.09): integration mode capability dispatch (local, github-publish,
-// github-pr), mode reporting in config, the recorded-brief contract, the Mission integration
-// service, and mode dispatch through `px integrate` (task-2500). Legacy case names unchanged.
+// Covers the recorded-brief contract, Mission integration service, and
+// configuration admission through the integration command.
 import test, { mock, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import type { IntegrationOperation } from '../../../src/application/ports/integration-strategy.js';
-import type { IntegrationStrategyPort } from '../../../src/application/ports/integration-strategy.js';
-import type { IntegrationMode } from '../../../src/domain/integration.js';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 import type { IntegrateWorkflowPorts } from '../../../src/application/ports/integrate-workflow.js';
@@ -26,19 +21,14 @@ import { approvedReview, inMemoryTransitionStore, integrateCommandMission } from
 
 // Declaration order is load-bearing: installModuleMocks relinks modules in this order, so a
 // module must be declared after the modules it depends on (merged from every section below).
-mockModule('../../../src/adapters/cli/commands/config.js', import.meta.url);
 mockModule('../../../src/adapters/git/git.js', import.meta.url);
 mockModule('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
 mockModule('../../../src/adapters/backlog/backlog.js', import.meta.url);
 mockModule('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-mockModule('../../../src/adapters/github/github-pr.js', import.meta.url);
 mockModule('../../../src/adapters/verification/verification.js', import.meta.url);
 mockModule('../../../src/adapters/cli/commands/integrate.js', import.meta.url);
 mockModule('../../../src/adapters/git/mission-execution-context.js', import.meta.url);
 await installModuleMocks();
-const { INTEGRATION_OPERATIONS } = await import('../../../src/application/ports/integration-strategy.js');
-const { createIntegrationStrategy } = await import('../../../src/application/services/integration-dispatch.js');
-const { NO_INTEGRATION_EVIDENCE } = await import('../../../src/domain/integration.js');
 const { createIntegrationPreflight } = await import('../../../src/application/integrate/preflight.js');
 const { createIntegrationContextBuilder } = await import('../../../src/application/integrate/context.js');
 const { MissionIntegrationService } = await import('../../../src/application/mission-integration-service.js');
@@ -47,160 +37,6 @@ const { agentFamily } = await import('../../../src/domain/agents.js');
 const { missionId, missionLabels } = await import('../../../src/domain/mission.js');
 const { repositoryId } = await import('../../../src/domain/repository.js');
 const { MissionLifecycleService } = await import('../../../src/application/mission-lifecycle-service.js');
-
-// ---- integration strategy dispatch (consolidated from test/integration-dispatch.test.ts, TASK-2622.09) ----
-describe("integration strategy dispatch", () => {
-  // task-2500.01 CP-2: the integration-mode dispatcher centralizes the per-mode
-  // capability table so callers never branch on the mode themselves. Every mode
-  // other than the one under test fails closed on an operation it does not own.
-
-  function strategy(mode: IntegrationMode): IntegrationStrategyPort {
-    return createIntegrationStrategy(mode);
-  }
-
-  test('local owns every operation it performs itself', () => {
-    const s = strategy('local');
-    const localOps = [
-      'prepare-integration', 'run-required-local-gates', 'produce-integration-candidate',
-      'publish', 'close-mission',
-    ] as const;
-    for (const op of localOps) {
-      assert.equal(s.supportFor(op), 'local', `local should own ${op}`);
-      assert.equal(s.refusalFor(op), null, `local should not refuse ${op}`);
-    }
-  });
-
-  test('local refuses to submit for external verification (no external provider)', () => {
-    const s = strategy('local');
-    const refusal = s.refusalFor('submit-for-external-verification');
-    assert.ok(refusal, 'local must refuse submit-for-external-verification');
-    assert.equal(refusal!.support, 'unsupported');
-    assert.equal(refusal!.mode, 'local');
-  });
-
-  test('local run executes the supplied local implementation', async () => {
-    const s = strategy('local');
-    let ran = false;
-    const result = await s.run('produce-integration-candidate', () => { ran = true; return 'candidate-sha'; });
-    assert.equal(result, 'candidate-sha');
-    assert.ok(ran);
-  });
-
-  test('local run fails closed on an operation it does not own', async () => {
-    const s = strategy('local');
-    await assert.rejects(
-      () => s.run('submit-for-external-verification', () => 'nope'),
-      /the "local" integration mode .* does not submit for external verification\./,
-    );
-  });
-
-  test('github-publish owns the local preparation steps and fails closed on the provider steps', async () => {
-    const s = strategy('github-publish');
-    for (const op of ['prepare-integration', 'run-required-local-gates', 'produce-integration-candidate', 'close-mission'] as const) {
-      assert.equal(s.supportFor(op), 'local', `github-publish should own ${op}`);
-    }
-    for (const op of ['submit-for-external-verification', 'publish', 'observe-external-integration'] as const) {
-      assert.equal(s.supportFor(op), 'external-pending', `github-publish declares ${op}`);
-      const refusal = s.refusalFor(op);
-      assert.ok(refusal, `github-publish must refuse to run ${op} without the provider adapter`);
-      assert.equal(refusal!.support, 'external-pending');
-      await assert.rejects(() => s.run(op as IntegrationOperation, () => 'nope'), /not shipped in this release/);
-    }
-  });
-
-  test('github-pr owns the branch-push verification step and refuses the local primary merge', () => {
-    const s = strategy('github-pr');
-    assert.equal(s.supportFor('submit-for-external-verification'), 'local', 'github-pr pushes its own reviewable branch');
-    assert.equal(s.supportFor('produce-integration-candidate'), 'local');
-    const publish = s.refusalFor('publish');
-    assert.ok(publish, 'github-pr must never merge into the protected primary branch itself');
-    assert.equal(publish!.support, 'unsupported');
-    assert.match(publish!.message, /GitHub\/PR/);
-  });
-
-  test('github-pr run fails closed on publish', async () => {
-    const s = strategy('github-pr');
-    await assert.rejects(() => s.run('publish', () => 'nope'), /does not publish/);
-  });
-
-  test('closure blocker enforces each mode\'s evidence requirement', () => {
-    assert.equal(strategy('local').closureBlocker({ ...NO_INTEGRATION_EVIDENCE, candidateSha: 'abc123' }), null);
-    assert.match(
-      strategy('local').closureBlocker(NO_INTEGRATION_EVIDENCE) ?? '',
-      /no integration candidate commit was produced/,
-    );
-    assert.match(
-      strategy('github-publish').closureBlocker({ ...NO_INTEGRATION_EVIDENCE, candidateSha: 'abc123' }) ?? '',
-      /no external verification/,
-    );
-    assert.match(
-      strategy('github-publish').closureBlocker({ candidateSha: 'abc123', verifiedSha: 'def456', externalIntegrationObserved: false }) ?? '',
-      /external verification covers def456, not the integration candidate abc123/,
-    );
-    assert.equal(
-      strategy('github-publish').closureBlocker({ candidateSha: 'abc123', verifiedSha: 'abc123', externalIntegrationObserved: false }),
-      null,
-    );
-    assert.match(
-      strategy('github-pr').closureBlocker(NO_INTEGRATION_EVIDENCE) ?? '',
-      /no external integration into the primary branch was observed/,
-    );
-    assert.equal(
-      strategy('github-pr').closureBlocker({ ...NO_INTEGRATION_EVIDENCE, externalIntegrationObserved: true }),
-      null,
-    );
-  });
-});
-
-// ---- integration mode CLI reporting (consolidated from test/integration-mode-cli.test.ts, TASK-2622.09) ----
-describe("integration mode CLI reporting", () => {
-  // task-2500.01 CP-3: `px config` surfaces the active integration
-  // mode. `local` (the default) and a configured mode both print a stable line.
-
-  const config = mockModule<typeof import('../../../src/adapters/cli/commands/config.js')>('../../../src/adapters/cli/commands/config.js', import.meta.url);
-
-  test.afterEach(() => mock.restoreAll());
-
-  function withTempConfig(config: unknown, run: (_root: string) => void): void {
-    const root = registeredMkdtemp('task-2500.01-cli-');
-    try {
-      if (config !== null) {
-        fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify(config));
-      }
-      run(root);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-
-  function runConfig(root: string, args: string[] = []) {
-    const logs: string[] = [];
-    const errors: string[] = [];
-    let exitCode: { value: number | null } = { value: null };
-    return config.default(args, {
-      rootDir: root,
-      logFn: message => logs.push(message),
-      errorFn: message => errors.push(message),
-      exitFn: code => { exitCode.value = code; },
-    }).then(() => ({ logs, errors, exitCode: exitCode.value }));
-  }
-
-  test('config prints an explicit active integration mode line', async () => {
-    await withTempConfig({ integration: { mode: 'github-publish' } }, async root => {
-      const result = await runConfig(root);
-      assert.equal(result.exitCode, null);
-      assert.match(result.logs.join('\n'), /Integration mode: github-publish/);
-    });
-    await withTempConfig(null, async root => {
-      const result = await runConfig(root);
-      assert.match(result.logs.join('\n'), /Integration mode: local/);
-    });
-  });
-
-  // Retired status-only assertion removed (TASK-2782): the composed public
-  // status has no integration-mode line. Config remains the owning surface.
-
-});
 
 // ---- integration recorded contract (consolidated from test/integration-recorded-contract.test.ts, TASK-2622.09) ----
 describe("integration recorded contract", () => {
@@ -228,11 +64,47 @@ describe("integration recorded contract", () => {
       },
       checkout: { getUnresolvedIndexConflicts: () => ({ ok: true as const, files: [] }) },
       fileSystem: { existsSync: () => false },
-      forgejo: {}, review: { readReviewState: async () => null }, landing: {},
+      forgejo: {}, review: { readReviewState: async () => null }, landing: { createAbort: reason => new Error(reason) },
       stateMap: { toVirtual: () => 'ready-for-integration' },
     });
     return { ports, searches: () => searches };
   }
+
+  test('receiving checkout blocks before stashing an unstaged payload path (PX-0095.11)', async () => {
+    const slug = 'task-2543';
+    const executionContext = missionExecutionContext({ missionId: slug, baseBranch: 'main', baseWorktree: '/base', missionWorktree: '/mission' });
+    const { ports } = fixture();
+    for (const file of ['docs/config.md', 'docs/operator notes ø.md ']) {
+      const context = await createIntegrationContextBuilder(ports).buildIntegrationContext(slug, {
+        executionContext,
+        gitFn: args => ({
+          signal: null, status: 0, stderr: '',
+          stdout: args.includes('branch') ? 'main\n' : ` M ${file}${args.includes('-z') ? '\0' : '\n'}`,
+        }),
+      });
+      assert.deepEqual(context.mainDirtyEntries, [` M ${file}`]);
+      const result = createIntegrationPreflight(ports).printIntegrationPreflight(integrationContext({
+        ...context, missionStatus: 'integration',
+        missionBrief: { goal: 'repair', why: 'unblock integration', scope: null, outOfScope: [] },
+      }), {
+        gitFn: args => ({ signal: null, status: 0, stderr: '', stdout: args.includes('diff') ? `${file}\0` : '' }),
+        log: () => {},
+      });
+      assert.deepEqual(result.failures, ['main-dirty-overlap']);
+      assert.equal(result.warnings.includes('main-dirty'), false);
+    }
+  });
+
+  test('unreadable receiving checkout status blocks integration (PX-0095.11)', async () => {
+    const slug = 'task-2543';
+    const { ports } = fixture();
+    await assert.rejects(createIntegrationContextBuilder(ports).buildIntegrationContext(slug, {
+      executionContext: missionExecutionContext({ missionId: slug, baseBranch: 'main', baseWorktree: '/base', missionWorktree: '/mission' }),
+      gitFn: args => args.includes('branch')
+        ? { signal: null, status: 0, stdout: 'main', stderr: '' }
+        : { signal: null, status: 128, stdout: '', stderr: 'fatal: cannot read the index' },
+    }), /Could not inspect uncommitted changes in \/base \(fatal: cannot read the index\)/);
+  });
 
   for (const recorded of [true, false]) {
     test(`integration ${recorded ? 'accepts a recorded brief without files' : 'explains how to recover a missing historical contract'}`, async () => {
@@ -386,29 +258,11 @@ describe("Mission integration service", () => {
   });
 });
 
-// ---- task-2500 integrate mode dispatch (consolidated from test/task-2500-integrate-mode-dispatch.test.ts, TASK-2622.09) ----
-describe("integrate mode dispatch", () => {
-  // ---------------------------------------------------------------------------
-  // task-2500.01 CP-4 / F1 — the `px integrate` entrypoint routes the real merge
-  // operations through the integration capability boundary (integration-dispatch),
-  // not a scattered `if (mode)` in integrate.ts.
-  //
-  // This entrypoint-level test drives the production `integrate.default`
-  // orchestration end to end over a doubled Git boundary only; no agent, LLM, or
-  // network is involved. The repository's `integration.mode` is the only thing
-  // that changes between the two scenarios:
-  //
-  //   local     owns the local primary merge -> the squash/merge git call runs.
-  //   github-pr never publishes to the primary -> `px integrate` fails closed on
-  //             the `publish` operation before any merge is issued, so the local
-  //             squash/merge path is unreachable in that mode.
-  // ---------------------------------------------------------------------------
-
+describe("integration mode admission", () => {
   const git = mockModule<typeof import('../../../src/adapters/git/git.js')>('../../../src/adapters/git/git.js', import.meta.url);
   const missionUtils = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
   const backlog = mockModule<typeof import('../../../src/adapters/backlog/backlog.js')>('../../../src/adapters/backlog/backlog.js', import.meta.url);
   const forgejo = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-  const github = mockModule<typeof import('../../../src/adapters/github/github-pr.js')>('../../../src/adapters/github/github-pr.js', import.meta.url);
   const verification = mockModule<typeof import('../../../src/adapters/verification/verification.js')>('../../../src/adapters/verification/verification.js', import.meta.url);
   const integrate = mockModule<typeof import('../../../src/adapters/cli/commands/integrate.js')>('../../../src/adapters/cli/commands/integrate.js', import.meta.url);
   const executionContext = mockModule<typeof import('../../../src/adapters/git/mission-execution-context.js')>('../../../src/adapters/git/mission-execution-context.js', import.meta.url);
@@ -424,10 +278,6 @@ describe("integrate mode dispatch", () => {
   }
 
   function servicesFor() {
-    // The landing guard sees the lane AFTER the production flow restores an
-    // approved `review` lane to `integration` (integrate-workflow SC1), so the
-    // dispatcher dispatches on the restored `integration` lane. SC2 (task-2517)
-    // rejects the rebounded `active` lane, not this restored one.
     const store = createFakeStore('integration');
     return {
       store,
@@ -440,16 +290,16 @@ describe("integrate mode dispatch", () => {
   const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
 
   interface RunResult {
-    error: Error | undefined;
     exitCode: number | undefined;
-    logs: string;
+    reason: string | null | undefined;
+    closeCalls: number;
     gitCalls: string[][];
   }
 
-  async function runIntegrate(mode: 'local' | 'github-pr'): Promise<RunResult> {
+  async function runIntegrate(mode: string): Promise<RunResult> {
     const root = registeredMkdtemp('parallix-2500-mode-');
     fs.mkdirSync(path.join(root, 'backlog', 'tasks'), { recursive: true });
-    // The only thing the scenario changes: the repository's configured mode.
+    // Exercise each setting through the same admission path.
     fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
       adapters: { verification: { command: 'true' } },
       integration: { mode },
@@ -457,12 +307,14 @@ describe("integrate mode dispatch", () => {
     const taskFile = path.join(root, 'backlog', 'tasks', 'task.md');
     fs.writeFileSync(taskFile, 'status: approved\n');
     const services = servicesFor();
-    const logs: string[] = [];
+    let closeCalls = 0;
+    const close = services.integration.close.bind(services.integration);
+    mock.method(services.integration, 'close', (...args: Parameters<typeof close>) => { closeCalls++; return close(...args); });
     const gitCalls: string[][] = [];
 
     // fmt.log writes through the default logger (console.log/console.error).
-    mock.method(console, 'log', (chunk: unknown) => { logs.push(String(chunk)); return true; });
-    mock.method(console, 'error', (chunk: unknown) => { logs.push(String(chunk)); return true; });
+    mock.method(console, 'log', () => {});
+    mock.method(console, 'error', () => {});
     mock.method(missionUtils, 'inferSlug', () => SLUG);
     mock.method(missionUtils, 'getPrimaryBranch', () => 'main');
     mock.method(missionUtils, 'getPrimaryWorktree', () => root);
@@ -497,7 +349,6 @@ describe("integrate mode dispatch", () => {
     mock.method(backlog, 'completeTask', () => true);
     mock.method(backlog, 'setTaskStatus', () => true);
     mock.method(forgejo, 'getPrStatus', () => ({ exists: true as const, state: 'open', merged: false, number: 1 }));
-    mock.method(github, 'submitOrObserveGithubPr', () => ({ kind: 'pending' as const, number: 1, base: 'main' }));
     mock.method(verification, 'captureVerifiedTreeProof', () => ({ ok: true as const, proof: { rootDir: root } }));
     mock.method(verification, 'assertVerifiedTreeProof', () => ({ ok: true as const }));
     // The fixture root is a stand-in repository, not a registered git worktree, so
@@ -508,38 +359,31 @@ describe("integrate mode dispatch", () => {
     }));
     mock.method(process, 'cwd', () => root);
     let exitCode: number | undefined;
-    mock.method(process, 'exit', (code?: number) => { exitCode = code; });
-
+    let reason: string | null | undefined;
     try {
-      await integrate.default([SLUG], { missionServicesFn: async () => services });
-    } catch {
-      // fall through; assertions below inspect exitCode/logs/gitCalls
+      await integrate.default([SLUG], {
+        missionServicesFn: async () => services,
+        exitFn: (code, diagnostic) => { exitCode = code; reason = diagnostic; },
+      });
     } finally {
       mock.reset();
       fs.rmSync(root, { recursive: true, force: true });
     }
-    return { error: undefined, exitCode, logs: logs.join('\n'), gitCalls };
+    return { exitCode, reason, closeCalls, gitCalls };
   }
 
-  // Detect the merge subcommand as a standalone token, not the `merge-base`
-  // probe or the `merge.autoedit` rebase config that the integration-time rebase
-  // path (task-2506) issues on every run. The previous `includes('merge')`
-  // substring heuristic mistook those for a local merge; github-pr mode correctly
-  // still issues no local merge while awaiting GitHub evidence.
-  const gitMerged = (calls: string[][]) => calls.some(c => c.includes('merge'));
-
-  test('local mode dispatches through the capability boundary and reaches the local squash/merge', async () => {
+  test('local integration reaches the squash merge', async () => {
     const result = await runIntegrate('local');
-    // local owns the local primary merge, so it must NOT fail closed on publish
-    // and must issue the local merge through the dispatcher.
-    assert.doesNotMatch(result.logs, /"local" integration mode .*publish/, 'local mode does not refuse its own publish');
-    assert.ok(gitMerged(result.gitCalls), 'local mode issues the local merge through the dispatcher');
+    assert.ok(result.gitCalls.some(args => args.includes('merge') && args.includes('--squash')));
   });
 
-  test('github-pr mode waits for GitHub evidence and never reaches the local squash/merge path', async () => {
-    const result = await runIntegrate('github-pr');
-    assert.equal(result.exitCode, 1, 'github-pr remains incomplete while the external PR is pending');
-    assert.match(result.logs, /GitHub PR integration is pending/, 'the pending external state is explicit');
-    assert.ok(!gitMerged(result.gitCalls), 'github-pr must not issue a local merge while awaiting GitHub evidence');
+  test('integrate refuses former external modes before landing or publication (PX-0095.11)', async () => {
+    for (const mode of ['github-pr', 'github-publish']) {
+      const result = await runIntegrate(mode);
+      assert.equal(result.exitCode, 1);
+      assert.ok(result.reason?.includes(`integration.mode "${mode}" is not a supported integration mode`));
+      assert.equal(result.closeCalls, 0);
+      assert.ok(result.gitCalls.every(args => !['rebase', 'merge', 'push', 'commit'].some(operation => args.includes(operation))));
+    }
   });
 });

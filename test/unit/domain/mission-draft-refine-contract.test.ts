@@ -39,6 +39,7 @@ import { createStatusAgentAdapter } from '../../../src/adapters/cli/commands/sta
 import type { DraftWorkflowContext } from '../../../src/application/ports/cli-workflows.js';
 import type { AgentBlocklistRepository } from '../../../src/application/ports/agent-blocklist.js';
 import { agentFamily } from '../../../src/domain/agents.js';
+import { DEFAULT_CONFIGURATION } from '../../../src/application/ports/configuration.js';
 import { createGateCommand } from '../../../src/interfaces/cli/mission-writes.js';
 import { SLUG, makePorts, makeRecorder, runOptions } from "../../helpers/review-preparation-ports.js";
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
@@ -94,14 +95,15 @@ test('a contract the agent never completes fails after the bounded budget, namin
     repairMessages.push(refusal);
     return true;
   });
-  await quietly(async () => draftAdapter(record).finalTransition({
+  const failure = await quietly(async () => draftAdapter(record).finalTransition({
     ...ctx,
     missionServicesFn: async () => draftMissionServicesFixture({ store, lifecycle }),
   }));
 
   assert.equal(repairMessages.length, DRAFT_CONTRACT_REPAIR_ATTEMPTS);
   for (const message of repairMessages) { assert.match(message, /mission contract is incomplete.*px gate add/s); }
-  assert.deepEqual(record.exits, [1]);
+  assert.match(failure?.reason ?? '', /Recording refinement for task-x failed:.*px gate add/);
+  assert.deepEqual(record.exits, [], 'refinement returns the blocker so the workflow owner can settle it');
   assert.ok(record.errors.some((line) => line.includes('px gate add')), 'the failure names the missing part');
   assert.deepEqual(await store.load(), before, 'failed refinement leaves the recorded backlog Mission and version intact');
   assert.deepEqual(store.events, [], 'failed refinement records no lane transition');
@@ -113,13 +115,14 @@ test('a contract the agent never completes fails after the bounded budget, namin
 test('an infrastructure failure at refine is not sent to the agent and keeps the database repair', async () => {
   const record = { logs: [] as string[], errors: [] as string[], exits: [] as number[] };
   let repairs = 0;
-  await quietly(async () => draftAdapter(record).finalTransition(draftContext(
+  const failure = await quietly(async () => draftAdapter(record).finalTransition(draftContext(
     async () => ({ status: 'failed', durableEvidence: [], error: { kind: 'execution', message: 'database is locked' } }),
     async () => { repairs += 1; return true; },
   )));
 
   assert.equal(repairs, 0);
-  assert.deepEqual(record.exits, [1]);
+  assert.match(failure?.reason ?? '', /Recording refinement for task-x failed: database is locked/);
+  assert.deepEqual(record.exits, []);
   assert.ok(record.logs.some((line) => /operator-local database is reachable/.test(line)));
 });
 
@@ -431,16 +434,29 @@ test('a branch with no PR scans only the open pull requests, never every closed 
   assert.ok(!calls.some((call) => call.includes('state=all')), calls.join(', '));
 });
 
-test('the status agent view reports configured families with their database blocks, and unknown without a database', async () => {
+test('the status agent view reports configured families with their database blocks, and unknown without a database', async t => {
+  const rootDir = registeredMkdtemp('px-status-agent-policy-');
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const policyDir = path.join(rootDir, 'config');
+  fs.mkdirSync(policyDir);
+  fs.writeFileSync(path.join(policyDir, 'agents.json'), JSON.stringify({
+    steps: { active: { eligible: ['codex', 'qwen', 'opencode:opencode/deepseek-v4.1-flash-free'] } },
+  }));
+  fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), JSON.stringify({
+    adapters: { agents: { routes: [{ agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' }] } },
+  }));
+  fs.writeFileSync(path.join(rootDir, 'agents.local.json'), '{}');
+  const configuration = { ...DEFAULT_CONFIGURATION, storage: { ...DEFAULT_CONFIGURATION.storage, parallixHome: rootDir } };
   const blocklist: AgentBlocklistRepository = {
     async findAll() { return [{ agent: 'qwen', blocked: true, reason: 'quota', until: undefined }]; },
     async findByAgent() { return undefined; },
     async save() {}, async deleteByAgent() {}, async clear() {},
   };
-  const families = [agentFamily('codex'), agentFamily('qwen')];
-  const agents = await createStatusAgentAdapter({ rootDir: REPO_ROOT, blocklistRepo: blocklist, knownAgentFamilies: families }).getAgents();
-  assert.deepEqual(agents?.map((entry) => [entry.agent, entry.block.kind]), [['codex', 'none'], ['qwen', 'indefinite']]);
-  assert.equal(await createStatusAgentAdapter({ rootDir: REPO_ROOT, blocklistRepo: null, knownAgentFamilies: families }).getAgents(), null);
+  const agents = await createStatusAgentAdapter({ configuration, rootDir, blocklistRepo: blocklist }).getAgents();
+  assert.deepEqual(agents?.map((entry) => [entry.agent, entry.block.kind]), [
+    ['codex', 'none'], ['qwen', 'indefinite'], ['opencode', 'none'],
+  ]);
+  assert.equal(await createStatusAgentAdapter({ configuration, rootDir, blocklistRepo: null }).getAgents(), null);
 });
 
 // --- px gate add refuses what handoff would refuse ------------------------------------

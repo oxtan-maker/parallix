@@ -1,5 +1,5 @@
 import { authorizedOperationGeneration, authorizedOperationId } from '../../application/ports/mission-write-authorization.js';
-import { processStartIdentity } from '../process/process-liveness.js';
+import { processLivenessObservation, processStartIdentity } from '../process/process-liveness.js';
 import { observeRepositoryIdentity } from '../git/repository-identity.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
@@ -17,7 +17,7 @@ import { terminalHostConfig } from '../config/terminal-host-config.js';
 import type { TerminalHostConfig } from '../config/terminal-host-config.js';
 import { openRunCapture } from '../filesystem/run-history-store.js';
 import type { RunCapture } from '../filesystem/run-history-store.js';
-import type { OutputCapture, TerminalHost } from '../process/spawn-tee.js';
+import type { OutputCapture, OutputLossSource, TerminalHost } from '../process/spawn-tee.js';
 import { prepareTmuxLaunch, probeTmux, reconcileOrphanSessions, missionSocketPath, tmuxSessionName } from '../process/tmux-host.js';
 import type { TmuxProbe, SpawnSyncFn } from '../process/tmux-host.js';
 import { selectTerminalHost } from '../../application/ports/terminal-host-selection.js';
@@ -49,6 +49,7 @@ export interface RunSessionInput {
   readonly attempt: number;
   readonly model?: string | null;
   readonly configuredProvider?: string;
+  readonly deferUntilExecution?: boolean;
   readonly dependencies?: readonly string[] | null;
   readonly log: (_line: string) => void;
 }
@@ -74,6 +75,8 @@ function presenterInvocation(cli: CliInvocation = cliInvocation(process.argv[1])
 export interface RunSession {
   readonly runId: string;
   readonly identity: AgentRunIdentity;
+  confirm(_startedAt?: string): void;
+  cancelBeforeSpawn(): void;
   observeExecution(_pid: number): void;
   /** Options merged into the launcher's spawn-tee options. */
   readonly teeOptions: { terminalHost?: TerminalHost; capture?: OutputCapture; stdoutSink?: { write(_chunk: Buffer | string): unknown; isTTY?: boolean };
@@ -168,8 +171,9 @@ export function openRunSession(input: RunSessionInput, deps: RunSessionDeps = {}
   const capture = captureRunSession(input, worktree, repositoryRoot, terminal, runId, choice, now, configuration);
   if (inheritedTerminal) { capture?.addTmuxSession(tmuxSessionName(identity)); }
   let localCpu: ProcessTreeCpuObservation | null = null;
+  const outputLosses = new Set<OutputLossSource>();
   let spawned = false;
-  const teeOptions = runTeeOptions(input, terminal, deps, configuration, choice, capture, observation => {
+  const teeOptions = runTeeOptions(input, terminal, deps, configuration, choice, capture, source => outputLosses.add(source), observation => {
     const boundary = teeOptions.resourceBoundary;
     if (!boundary || !matchingAgentCpuReceipt(observation, boundary.boundary, boundary)) { return; }
     localCpu = localCpu ? { ...localCpu, userUs: localCpu.userUs + observation.userUs,
@@ -178,17 +182,29 @@ export function openRunSession(input: RunSessionInput, deps: RunSessionDeps = {}
   return {
     runId,
     identity,
+    confirm: startedAt => {
+      try { capture?.confirm(startedAt); }
+      catch (err) { input.log(fmt.status('WARN', `Could not publish run history ${runId}: ${(err as Error).message}`)); }
+    },
+    cancelBeforeSpawn: () => {
+      if (!capture || spawned) { return; }
+      try { capture.discard(); }
+      catch (err) { input.log(fmt.status('WARN', `Could not discard unstarted run ${runId}: ${(err as Error).message}`)); }
+    },
     observeExecution: pid => {
       spawned = true;
-      if (choice.useTmux && !inheritedTerminal) { return; }
-      try { capture?.observeExecution(pid, processStartIdentity(pid)); } catch { /* Observation cannot block launch. */ }
+      const capturePid = choice.useTmux && !inheritedTerminal && !choice.relayed && !input.deferUntilExecution ? null : pid;
+      try { capture?.observeExecution(capturePid, capturePid === null ? null : processStartIdentity(capturePid)); }
+      catch { /* Observation cannot block launch. */ }
     },
     teeOptions,
-    finish: result => finishRunCapture(input, worktree, runId, configuration, choice, capture, result, localCpu, spawned),
+    finish: result => {
+      finishRunCapture(input, worktree, runId, configuration, choice, capture, result, localCpu, spawned, outputLosses);
+    },
   };
 }
 
-interface TerminalChoice { useTmux: boolean; inheritedTerminal: boolean; fallbackReason: string | null; }
+interface TerminalChoice { useTmux: boolean; inheritedTerminal: boolean; fallbackReason: string | null; relayed?: boolean; }
 
 function chooseTerminalHost(input: RunSessionInput, identity: AgentRunIdentity & { repositoryKey: string }, config: TerminalHostConfig, deps: RunSessionDeps, configuration: ParallixConfiguration): TerminalChoice {
   const selection = selectTerminalHost({
@@ -219,11 +235,14 @@ function captureRunSession(input: RunSessionInput, worktree: string, repositoryR
       revision: git(['-C', worktree, 'rev-parse', 'HEAD']).stdout.trim() || null,
       configuredModel: input.model ?? null,
       configuredProvider: input.configuredProvider,
+      deferUntilExecution: input.deferUntilExecution,
+      supervisorLiveness: processLivenessObservation,
       dependencies: input.dependencies ?? [],
       terminalHost: useTmux ? 'tmux' : 'pipe',
       hostFallbackReason: fallbackReason,
       tmuxSocketPath: inheritedTerminal ? configuration.terminal.missionSocket! : useTmux ? missionSocketPath(identity, configuration) : null,
       redactor: resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor),
+      onStorageError: err => input.log(fmt.status('WARN', `Run history capture is unavailable for this launch: ${(err as Error).message}`)),
       now,
     });
   } catch (err) {
@@ -235,20 +254,22 @@ function captureRunSession(input: RunSessionInput, worktree: string, repositoryR
 }
 
 function runTeeOptions(input: RunSessionInput, identity: AgentRunIdentity & { repositoryKey: string }, deps: RunSessionDeps, configuration: ParallixConfiguration, choice: TerminalChoice, capture: RunCapture | null,
+  noteOutputLoss: NonNullable<OutputCapture['noteOutputLoss']>,
   onProcessTreeCpu: (_observation: ProcessTreeCpuObservation) => void): RunSession['teeOptions'] {
   const { useTmux, inheritedTerminal } = choice;
   let spawnIndex = 0;
   const terminalHost: TerminalHost | undefined = useTmux && !inheritedTerminal ? {
     host: (launch, context) => {
       const presenter = context.presentation === 'claude-stream' ? presenterInvocation(deps.cli) : undefined;
-      const hosted = prepareTmuxLaunch({ identity, runId: agentRunId(identity), spawnIndex: spawnIndex++, command: launch.command, args: launch.args, ...(launch.input ? { input: launch.input } : {}), cwd: context.cwd, env: context.env, credentialInput: context.credentialInput, ...(presenter ? { presenter } : {}) }, { configuration, ...(deps.spawnSyncFn ? { spawnSyncFn: deps.spawnSyncFn } : {}) });
+      const hosted = prepareTmuxLaunch({ identity, runId: agentRunId(identity), spawnIndex: spawnIndex++, command: launch.command, args: launch.args, ...(launch.input ? { input: launch.input } : {}), cwd: context.cwd, env: context.env, streamInput: context.streamInput, ...(presenter ? { presenter } : {}) }, { configuration, ...(deps.spawnSyncFn ? { spawnSyncFn: deps.spawnSyncFn } : {}) });
+      choice.relayed = context.streamInput === 'output';
       capture?.addTmuxSession(hosted.sessionName);
       input.log(fmt.status('INFO', `Agent terminal: attach with ${fmt.command(`px attach ${input.slug}`)} (detach with Ctrl-b d).`));
       return hosted;
     },
   } : undefined;
   const sink = capture;
-  const outputCapture: OutputCapture | undefined = sink ? { write: (stream, chunk) => sink.write(stream, chunk) } : undefined;
+  const outputCapture: OutputCapture | undefined = sink ? { write: (stream, chunk) => sink.write(stream, chunk), noteOutputLoss } : undefined;
   // In-process launchers render to a sink instead of a child's pipes: capture what they render.
   const stdoutSink = sink && IN_PROCESS_FAMILIES.has(input.family)
     ? { isTTY: process.stdout.isTTY, write: (chunk: Buffer | string) => { sink.write('stdout', Buffer.from(chunk)); return process.stdout.write(chunk); } }
@@ -287,15 +308,24 @@ function providerProcessExit(result: RunFinishResult): { exitCode: number | null
   };
 }
 
-function finishRunCapture(input: RunSessionInput, worktree: string, runId: string, configuration: ParallixConfiguration, choice: TerminalChoice, capture: RunCapture | null, result: RunFinishResult, localCpu: ProcessTreeCpuObservation | null, spawned: boolean): void {
+function finishRunCapture(input: RunSessionInput, worktree: string, runId: string, configuration: ParallixConfiguration, choice: TerminalChoice, capture: RunCapture | null, result: RunFinishResult, localCpu: ProcessTreeCpuObservation | null, spawned: boolean,
+  outputLosses: ReadonlySet<OutputLossSource>): void {
   const { useTmux, inheritedTerminal } = choice;
 
   if (!capture) { return; }
   try {
     const sessionId = result?.sessionId ?? null;
-    const provider = providerSources(capture, input.family, worktree, sessionId, useTmux && !inheritedTerminal, configuration);
+    const paneOwnsCommand = useTmux && !inheritedTerminal && !choice.relayed && !input.deferUntilExecution;
+    const provider = providerSources(capture, input.family, worktree, sessionId, paneOwnsCommand, configuration);
     if (IN_PROCESS_FAMILIES.has(input.family)) {
       provider.sources[0] = { kind: 'terminal-bytes', path: 'stdout', covers: `text the in-process ${input.family} session rendered`, complete: true };
+    }
+    if (outputLosses.has('provider-pipe')) {
+      provider.sources[0] = { ...provider.sources[0], complete: false };
+      provider.omissions.push('Provider output pipes stopped draining before EOF.');
+    }
+    if (outputLosses.has('terminal-relay')) {
+      provider.omissions.push('The tmux pane received partial output because its relay could not drain.');
     }
     const boundary = openCpuMeasurement(runId, configuration);
     const receipt = matchingAgentCpuReceipt(localCpu ?? result?.processTreeCpu, boundary.boundary, boundary);

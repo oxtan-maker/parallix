@@ -27,7 +27,7 @@ const HANDOFF_LANES = ['active>review'];
 const PARITY: ReadonlyArray<{ scenario: ParityScenario; rounds: number; launches: string[]; lanes: string[]; code: number; status: string; returns: number | null }> = [
   { scenario: "first-review preparation", rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
   { scenario: 'interrupted-pending-review', rounds: 1, launches: ['review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 0 },
-  { scenario: 'findings-request', rounds: 1, launches: ['review'], lanes: ['active>review', 'review>active'], code: 0, status: 'active', returns: 1 },
+  { scenario: 'findings-request', rounds: 1, launches: ['review'], lanes: ['active>review', 'review>active'], code: 1, status: 'active', returns: 1 },
   { scenario: 'findings-resolution', rounds: 2, launches: ['implement', 'review'], lanes: HANDOFF_LANES, code: 0, status: 'review', returns: 1 },
   { scenario: 'human-intervention', rounds: 1, launches: [], lanes: [], code: 1, status: 'active', returns: null },
 ];
@@ -49,6 +49,7 @@ for (const expected of PARITY) {
       assert.equal(reviewStatistics(outcome.mission.review!).total, entryExpected.returns,
         'the public entry preserves the fixed-sequence statistics trace (TASK-2859.11)');
       if (expected.scenario === 'findings-request') {
+        assert.match(outcome.messages, /(?:\[FAIL\]|failed:) action limit 4 reached/);
         assert.equal(outcome.mission.review!.rounds[0].decision?.kind, 'changes-requested');
         assert.notEqual(outcome.mission.review!.intervention ?? null, null, 'the action limit leaves the recorded finding available for resumption');
       } else if (expected.scenario === 'human-intervention' && entry === 'cli') {
@@ -96,7 +97,8 @@ it('public px review runs the pinned rule-(a) starts concurrently before either 
 
 it('public px review withdraws a red round and sends both automated findings to one repair (TASK-2867.08)', { timeout: 10000 }, async t => {
   const outcome = await concurrentPolicyCase(t, true);
-  assert.equal(outcome.code, 0, outcome.messages);
+  assert.equal(outcome.code, 1, outcome.messages);
+  assert.match(outcome.messages, /\[FAIL\] action limit 5 reached/);
   assert.equal(outcome.gateRunStatus, 'failed', `the red-round evidence remains attached to the repaired revision\n${outcome.messages.slice(-5000)}`);
   assert.equal(outcome.withdrawals, 1, 'the failed round withdraws its human request exactly once');
   assert.deepEqual(outcome.launches, ['review', 'implement'],

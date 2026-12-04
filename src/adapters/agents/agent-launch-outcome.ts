@@ -61,15 +61,13 @@ function reportSpawnFailure(chosen: string, result: AgentProcessResult, log: Age
  * spawn failures, and launch failures (reroute, or return for the caller to
  * report when pinned). Returns kind 'return' when the loop ends.
  */
-export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult, route?: AgentBlockRoute): Promise<LaunchVerdict> {
+export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult, route: AgentBlockRoute | undefined, canUseMappedFallback: () => Promise<boolean>): Promise<LaunchVerdict> {
   const { log } = deps;
   const errorCode = launchErrorCode(result.error);
   if (errorCode === 'NO_OUTPUT_TIMEOUT') {
     deps.refuseFallbackWhenPinned('reviewer produced no output before configured liveness deadline');
     log(fmt.status('WARN', `No output from ${fmt.agent(chosen)} before the configured liveness deadline; rerouting without block.`));
-    state.agentErrors.set(chosen, { exitInfo: 'stalled', stderr: result.stderr, stdout: result.stdout });
-    state.tried.add(chosen);
-    state.launched.add(chosen);
+    state.agentErrors.set(state.chosen ?? chosen, { exitInfo: 'stalled', stderr: result.stderr, stdout: result.stdout });
     state.chosen = undefined;
     return { kind: 'continue' };
   }
@@ -85,13 +83,12 @@ export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: St
     error: result.error,
   };
   const limitHit = deps.detectLimitHitFn(input);
-  if (limitHit) { return handleLimitHit(state, deps, chosen, limitHit, route); }
+  if (limitHit) { return handleLimitHit(state, deps, chosen, limitHit, route, canUseMappedFallback); }
 
   // Reroute if the launcher binary could not be started (ENOENT = not found, EACCES = not executable).
   if (errorCode === 'ENOENT' || errorCode === 'EACCES') {
     deps.refuseFallbackWhenPinned(`launcher could not be started (${errorCode})`);
     log(fmt.status('WARN', `Launcher for "${chosen}" could not be started (${errorCode}); rerouting.`));
-    state.tried.add(chosen);
     state.chosen = undefined;
     return { kind: 'continue' };
   }
@@ -117,7 +114,7 @@ export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: St
     // When an injected detector declines a failed launch, give the canonical
     // classifier a chance to recognize the same provider or signal facts.
     const canonicalHit = deps.detectLimitHitFn !== detectLimitHit ? detectLimitHit(input) : null;
-    if (canonicalHit && !canonicalHit.reroute) { return handleLimitHit(state, deps, chosen, canonicalHit, route); }
+    if (canonicalHit && !canonicalHit.reroute) { return handleLimitHit(state, deps, chosen, canonicalHit, route, canUseMappedFallback); }
     return handleFailedLaunch(state, deps, chosen, invocation, result);
   }
   return { kind: 'return', invocation, result };
@@ -128,7 +125,7 @@ function blockWriteOptions(hit: DetectedLimitHit, route: AgentBlockRoute | undef
   return route && isProviderBlock ? { reason: hit.reason, route } : { reason: hit.reason };
 }
 
-async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, limitHit: DetectedLimitHit, route?: AgentBlockRoute): Promise<LaunchVerdict> {
+async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, limitHit: DetectedLimitHit, route: AgentBlockRoute | undefined, canUseMappedFallback: () => Promise<boolean>): Promise<LaunchVerdict> {
   const { log } = deps;
     // Reroute signal: transient limit (e.g. qwen rate-limit) — exclude from
     // current retry cycle without persisting a long block to blocklist.
@@ -138,7 +135,6 @@ async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDe
         ? `Check the configured Qwen model and account entitlement, then retry.`
         : 'Rerouting without block.';
       log(fmt.status('WARN', `${label} for ${fmt.agent(chosen)}; ${limitHit.reason}. ${action}`));
-      state.tried.add(chosen);
       state.chosen = undefined;
       return { kind: 'continue' };
     }
@@ -153,6 +149,7 @@ async function handleLimitHit(state: StartAgentLoopState, deps: StartAgentLoopDe
     if (typeof deps.onLimitHit === 'function') {
       deps.onLimitHit({ agent: chosen, until: limitHit.until, source: limitHit.source });
     }
+    if (await canUseMappedFallback()) { return { kind: 'continue' }; }
     if (limitHit.reason === 'typed: provider-unavailable') {
       deps.refuseFallbackWhenPinned(`provider unavailable; blocked until ${limitHit.until}`,
         { version: 1, code: 'provider-unavailable', source: 'provider' }, state.lastLaunchSignal);
@@ -196,15 +193,13 @@ function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps
       return { kind: 'return', invocation, result };
     }
     log(fmt.status('WARN', `Agent ${fmt.agent(chosen)} failed to complete (${exitInfo}${stderrSnippet}); retrying with next eligible agent.`));
-    state.agentErrors.set(chosen, {
+    state.agentErrors.set(state.chosen ?? chosen, {
       exitInfo,
       stderr: result.stderr,
       stdout: result.stdout,
       signal: result.signal,
       status: result.status,
     });
-    state.tried.add(chosen);
-    state.launched.add(chosen);
     state.chosen = undefined;
     return { kind: 'continue' };
 }

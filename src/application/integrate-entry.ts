@@ -84,26 +84,27 @@ async function runResolvedIntegration(slug: string, request: IntegrateRequest, o
 
 export async function runIntegrateEntry(args: string[], options: IntegrateOptions, ports: IntegrateWorkflowPorts, steps: IntegrateEntrySteps) {
     const exitFn = options.exitFn ?? ports.process.terminate;
+    const rejectEntry = (reason: string) => {
+      fmt.log.fail(reason);
+      exitFn(1, reason);
+    };
     let request: IntegrateRequest;
     let exitCode = 0;
     let failureReason: string | null = null;
     try {
       request = parseIntegrateArgs(args);
     } catch (error) {
-      fmt.log.fail((error as Error).message);
-      exitFn(1);
+      rejectEntry((error as Error).message);
       return;
     }
     const slug = ports.missionPaths.inferSlug(request.explicitSlug);
 
     if (options.configuration?.forgejo.user === 'gemini' || options.configuration?.agents.override === 'gemini') {
-      fmt.log.fail("Gemini is not authorized to run integrate. Post a review preparation comment on the PR and stop.");
-      exitFn(1);
+      rejectEntry('Gemini is not authorized to run integrate. Post a review preparation comment on the PR and stop.');
       return;
     }
     if (!slug) {
-      fmt.log.fail('Usage: px integrate [<slug>] [--dry-run]');
-      exitFn(1);
+      rejectEntry('Usage: px integrate [<slug>] [--dry-run]');
       return;
     }
     if (request.noGate) {
@@ -115,8 +116,7 @@ export async function runIntegrateEntry(args: string[], options: IntegrateOption
     // mutation. An unresolved context releases the claim and stops the run.
     const releaseIntegration = await ports.process.claimIntegration(slug);
     if (!releaseIntegration) {
-      fmt.log.fail(`Integration of ${slug} is already running in ${claimHolder(ports, slug)}. Wait for it to finish before retrying.`);
-      exitFn(1);
+      rejectEntry(`Integration of ${slug} is already running in ${claimHolder(ports, slug)}. Wait for it to finish before retrying.`);
       return { exitCode: 1 };
     }
 
@@ -127,6 +127,7 @@ export async function runIntegrateEntry(args: string[], options: IntegrateOption
       const execution: MissionExecutionContextResolution = ports.missionContext.resolve(slug, options.executionRoot ?? ports.process.cwd());
       if (!execution.ok) {
         fmt.log.fail(execution.reason);
+        failureReason = execution.reason;
         exitCode = 1;
       } else {
         ({ exitCode, failureReason } = await runResolvedIntegration(slug, request, { ...options, executionContext: execution.context }, ports, steps));

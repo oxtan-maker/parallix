@@ -745,6 +745,8 @@ describe('Lifecycle ordering', () => {
       workspace: {
         async preflight() { return true; },
         async resolveWorktree() { return '/worktree'; },
+        finalizedRevision() { return null; },
+        sameReviewedChange() { return false; },
         async resolveTaskFile() { return { ok: false as const }; },
         async readTaskStatus() { return null; },
         async enforceCommitSafety() {},

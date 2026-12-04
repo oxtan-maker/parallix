@@ -21,9 +21,10 @@ import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { recordApproval } from '../../src/adapters/review/review-round.js';
 import { reviewerResultAttribution } from '../../src/adapters/review/reviewer-result-attribution.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
+import { createGitChangeIdentity } from '../../src/adapters/git/change-identity.js';
 import { repairOccurrence as testRepairOccurrence, verifiedPolicyTestsReceipt } from '../../src/domain/repair-coverage.js';
 import { REVIEW_ACTION_STARTED_EVENT, type ReviewActionStarted } from '../../src/application/ports/review-action-history.js';
-import { agentRepairPolicyArtifact, ALL_ACTIONS, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { ALL_ACTIONS, reviewJoinPolicyArtifact, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 
 const keyedResume = process.argv.includes('--keyed-retained');
 const equivalent = keyedResume || process.argv.includes('--equivalent');
@@ -31,7 +32,8 @@ const failingCheck = process.argv.includes('--failing-check');
 // The retained review resume scenario runs in its own disposable home before the approved-continuation scenario.
 const resumeScenario = keyedResume || equivalent && process.argv.includes('--resume-scenario');
 const retryTestsHandoff = process.argv.includes('--retry-retained-tests-handoff');
-const retainedPolicyRepair = retryTestsHandoff || process.argv.includes('--retained-policy-tests-repair');
+const verboseTestsRepair = process.argv.includes('--verbose-retained-tests-repair');
+const retainedPolicyRepair = retryTestsHandoff || verboseTestsRepair || process.argv.includes('--retained-policy-tests-repair');
 const undecidedTestsRepair = process.argv.includes('--undecided-policy-tests-repair');
 const undecidedReview = undecidedTestsRepair || resumeScenario;
 const aggregateMode = process.argv.includes('--aggregate-review') || process.argv.includes('--aggregate-execute');
@@ -47,7 +49,8 @@ const retainedGates = ['check-one', 'check-two', 'check-three'].map((key, index)
 // The policy rehearsal's integration gate stays red until the launched repair actor writes this marker.
 const caseOutput = 'FAIL invoice preview totals: expected 12, received 10';
 const gateCountPath = path.join(temporary, 'gate-runs');
-const gateCommand = `echo gate >> '${gateCountPath}'; test -f '${temporary}/gate-green' || { echo '${caseOutput}' >&2; exit 7; }`;
+const verboseOutput = verboseTestsRepair ? `printf 'full gate output starts\\n'; yes 'coverage row' | head -n 90000; ` : '';
+const gateCommand = `echo gate >> '${gateCountPath}'; test -f '${temporary}/gate-green' || { ${verboseOutput}echo '${caseOutput}' >&2; exit 7; }`;
 const gateKey = 'integration-ci';
 const testRepairGates = [{ key: gateKey, command: gateCommand, order: 1 },
   { key: 'workflow', command: `${gateCommand}; : workflow`, order: 2 }];
@@ -63,8 +66,8 @@ const testsFirstArtifact = () => {
 };
 const aggregateCommands = [`test -f ${temporary}/allow-static`, `test -f ${temporary}/allow-integration`];
 const repo = path.join(temporary, 'repo');
-const worktree = path.join(temporary, 'repo-task-manual-repair');
-const slug = 'task-manual-repair';
+const slug = keyedResume ? 'px-9959' : 'task-manual-repair';
+const worktree = `${repo}-${slug}`;
 const lane = process.argv.includes('--review-lane') ? 'review' : 'active';
 const previousCwd = process.cwd();
 const previousEnv = { ...process.env };
@@ -100,17 +103,19 @@ try {
   } }));
   fs.writeFileSync(path.join(repo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
   fs.writeFileSync(path.join(repo, 'README.md'), '# Disposable repair exercise\n');
-  if (policyTestsRepair) { fs.writeFileSync(path.join(repo, '.gitignore'), '.workflow/\n'); }
+  if (policyTestsRepair || keyedResume) { fs.writeFileSync(path.join(repo, '.gitignore'), '.workflow/\n'); }
   if (policyTestsRepair) { fs.writeFileSync(path.join(repo, 'policy.json'), `${JSON.stringify(testsFirstArtifact(), null, 2)}\n`); }
   if (keyedResume) {
-    fs.writeFileSync(path.join(repo, 'policy.json'), JSON.stringify(agentRepairPolicyArtifact()));
+    fs.writeFileSync(path.join(repo, 'policy.json'), JSON.stringify(reviewJoinPolicyArtifact()));
     fs.writeFileSync(path.join(repo, 'retained-gate.sh'), `phase=declared
 case ":$2:" in *:login_shell:*) phase=retained ;; esac
 printf '%s %s\n' "$phase" "$1" >> '${retainedGateTrace}'
 ${exactCommand}
 `);
   }
-  fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Manual repair.md`), `---\nid: ${slug}\ntitle: Manual repair\nstatus: review\nassignee: [codex]\nlabels: [ai_sdlc]\n---\n\nRead the recorded Mission.\n`);
+  if (!keyedResume) {
+    fs.writeFileSync(path.join(repo, 'backlog', 'tasks', `${slug} - Manual repair.md`), `---\nid: ${slug}\ntitle: Manual repair\nstatus: review\nassignee: [codex]\nlabels: [ai_sdlc]\n---\n\nRead the recorded Mission.\n`);
+  }
   git(repo, 'init', '-b', 'main');
   git(repo, 'config', 'user.email', 'probe@example.invalid');
   git(repo, 'config', 'user.name', 'Disposable repair observer');
@@ -135,7 +140,7 @@ ${exactCommand}
   process.chdir(worktree);
   await clearOperatorStateCache();
   const services = await createMissionApplicationServices(worktree);
-  const observesPolicy = policyTestsRepair || (!equivalent && !aggregateMode);
+  const observesPolicy = keyedResume || policyTestsRepair || (!equivalent && !aggregateMode);
   configureMissionWriteAuthorization({ operationId: 'disposable-manual-review', ...(observesPolicy ? { generation: 1 } : {}),
     async assert(id) { assert.equal(id, slug); } });
   const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: reviewFamilies.map(agentFamily), strategy: 'random' });
@@ -304,24 +309,29 @@ ${exactCommand}
       error(message) { cliMessages.push(String(message)); console.error(message); },
     });
     let code: number;
+    let statusStart: number;
     try {
       console.log(`COMMAND: px review ${slug} --reviewer custom`);
       code = await run(['review', slug, '--reviewer', 'custom'], { baseCwd: worktree });
+      assert.equal(code, 0, cliMessages.join('\n'));
+      statusStart = cliMessages.length;
+      assert.equal(await run(['status', slug, '--json'], { baseCwd: worktree }), 0);
     } finally { setLogger(logger); }
     const after = await load();
     assert.ok(cliMessages.some(message => message.includes('Implementation is ready for independent review.')));
     assert.equal(after.reviewPreparationPending, undefined);
-    const policyStop = cliMessages.find(message => message.includes('POMDP could not select verification'));
-    if (code === 0) {
-      assert.deepEqual(launches, ['reviewer']);
-      assert.equal(currentReviewRound(after.review!).decision?.kind, 'approved');
-    } else {
-      assert.equal(code, 1);
-      assert.ok(policyStop, 'the only expected nonzero exit is the downstream verification-policy decision');
-      assert.deepEqual(launches, []);
-    }
+    assert.deepEqual(launches, ['reviewer']);
+    const approval = currentReviewRound(after.review!).decision;
+    assert.equal(approval?.kind, 'approved');
+    const tested = readIntegrationGateRun(worktree);
+    assert.equal(tested?.status, 'passed');
+    assert.equal(tested.revision, approval.revision);
+    assert.equal(tested.revision, git(worktree, 'rev-parse', 'HEAD'));
+    const { humanReviewDue } = JSON.parse(cliMessages.slice(statusStart).join('\n')) as { humanReviewDue: { reason: string } | null };
+    assert.equal(humanReviewDue?.reason, 'integrate-shortcut-eligible');
     const trace = fs.readFileSync(retainedGateTrace, 'utf8').trim().split('\n');
-    assert.deepEqual(trace, ['retained check-three', 'retained check-two', 'declared check-one']);
+    assert.deepEqual(trace, ['retained check-three', 'retained check-two', 'declared check-one',
+      ...retainedGates.map(gate => `declared ${gate.key}`)]);
     assert.equal(fs.readFileSync(path.join(worktree, 'workflow.config.json'), 'utf8'), lockedConfiguration);
     assert.deepEqual(after.declaredGates, before.declaredGates);
     assert.deepEqual(after.checkpoints.find(cp => cp.name === legacy.name), originalReceipt);
@@ -339,7 +349,7 @@ ${exactCommand}
     });
     console.log(JSON.stringify({ observation: 'keyed retained review resume', code, trace, receipts, reviewPrepared: true,
       declaredGates: after.declaredGates, configuredGates: retainedGates, launches, implementerLaunches: 0,
-      nextReviewAction: currentReviewRound(after.review!).decision?.kind ?? policyStop }));
+      approval: approval.kind, tests: tested.status, revision: tested.revision, gateRun: tested.gateRunId, humanReviewDue }));
   } else if (resumeScenario) {
     // Retained review resume: the identical failure occurrence already carries recorded evidence, so the exact
     // check runs before any implementer launch and only its pass certifies the existing checkpoint.
@@ -452,6 +462,7 @@ ${exactCommand}
     let originalOccurrences: ReturnType<typeof testRepairOccurrence>[];
     let retryDiagnostic: string | undefined;
     let failedRunId: string | null | undefined;
+    let repairPromptCharacters: number | undefined;
     setCommandPathProbe(() => '/disposable-review-or-repair-actor');
     setLauncherHealthProbe(() => ({ ok: true }));
     setWorkflowLaunchPort(input => ({
@@ -469,7 +480,16 @@ ${exactCommand}
           const retained = readIntegrationGateRun(worktree);
           assert.equal(retained?.status, 'failed');
           assert.equal(retained.revision, approvedRevision);
-          assert.equal(retained.outcomes[0]?.diagnostics, caseOutput);
+          if (verboseTestsRepair) {
+            repairPromptCharacters = input.prompt.length;
+            assert.ok(repairPromptCharacters < 32_000, `repair prompt is ${repairPromptCharacters} characters`);
+            assert.equal(retained.outcomes.length, 2);
+            for (const { key, diagnostics } of retained.outcomes) {
+              assert.ok(diagnostics, `${key} has retained diagnostics`);
+              assert.ok(diagnostics.endsWith(caseOutput), `${key} retains its final failure`);
+              assert.ok(diagnostics.length <= 4_000, `${key} retained ${diagnostics.length} diagnostic characters`);
+            }
+          } else { assert.equal(retained.outcomes[0]?.diagnostics, caseOutput); }
           const loaded = await services.store.load(missionId(slug));
           assert.equal(loaded.kind, 'found');
           const checkpoints = loaded.mission.checkpoints.filter(cp => cp.repair?.testsAction);
@@ -563,8 +583,27 @@ ${exactCommand}
         checkpoints: repairedCheckpoints.map(cp => cp.name), failedRunId, settledRunId: rerun.gateRunId,
         settledLane: settled.mission.status, attempts }));
     }
+    const approval = currentReviewRound(settled.mission.review!).decision;
+    let humanHandoff: { checkoutHead: string; reason: string } | undefined;
+    if (verboseTestsRepair) {
+      assert.equal(reviewers, 1);
+      assert.equal(approval?.kind, 'approved');
+      assert.equal(approval.revision, rerun.revision);
+      const currentHead = git(worktree, 'rev-parse', 'HEAD');
+      assert.equal(createGitChangeIdentity(worktree).sameVerificationInputs?.(rerun.revision, currentHead), true,
+        'the Backlog status mirror must preserve the tested inputs');
+      const status: string[] = [];
+      const logger = setLogger({ log: message => { status.push(String(message)); }, error: message => { status.push(String(message)); } });
+      try { assert.equal(await run(['status', slug, '--json'], { baseCwd: worktree }), 0); }
+      finally { setLogger(logger); }
+      const { humanReviewDue } = JSON.parse(status.join('\n')) as { humanReviewDue: { reason: string } | null };
+      assert.equal(humanReviewDue?.reason, 'integrate-shortcut-eligible');
+      humanHandoff = { checkoutHead: currentHead, reason: humanReviewDue.reason };
+    }
     console.log(JSON.stringify({ observation: retainedPolicyRepair ? 'resumed policy tests repair' : 'undecided policy tests repair', priorGates: 2, gatesAtRepair, totalGates: countGates(),
-      implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction, certificates }));
+      implementers, reviewers, retainedCase: caseOutput, nextPolicyAction: next?.recommendedAction, certificates,
+      ...(verboseTestsRepair ? { repairPromptCharacters, testedRevision: rerun.revision, gateRun: rerun.gateRunId,
+        reviewApproval: approval, humanHandoff } : {}) }));
 
   } else {
   console.log(JSON.stringify({ observation: 'seeded repaired Mission', lane, approvedRevision, repairedRevision }));

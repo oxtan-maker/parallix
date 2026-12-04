@@ -6,7 +6,12 @@ import { bindWorkflowObservability } from '../composition/workflow-observability
 
 if (process.argv[2] === '--process-exit-observer') {
   const { runProcessExitObserver } = await import('../composition/process-exit-observer.js');
-  process.exit(await runProcessExitObserver(process.argv[3], process.argv[4], process.argv.slice(5)));
+  process.exit(await runProcessExitObserver(process.argv[3], process.argv[4], process.argv[5], process.argv.slice(6)));
+}
+if (process.argv[2] === '--deepinfra-dispatch-observer') {
+  const { runDeepInfraDispatchObserver } = await import('../composition/process-exit-observer.js');
+  const [, , , step, dbPath, localPath, report, mode, command, ...args] = process.argv;
+  process.exit(await runDeepInfraDispatchObserver(step, dbPath, localPath, report, mode, command, args));
 }
 
 const configuration = resolveProcessConfiguration();

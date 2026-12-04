@@ -4,6 +4,9 @@ import type { InvalidContractBlocker } from '../../domain/rebound-policy.js';
 export interface AgentLaunchResult {
   /** The family the launcher actually ran (differs after a capacity fallback). */
   readonly agent?: string | null;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+  /** Primary route retained for reassessment after an authorized substitution. */
+  readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
   readonly result?: {
     status?: number | null;
     signal?: string | null;

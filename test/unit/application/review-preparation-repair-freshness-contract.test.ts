@@ -1,7 +1,7 @@
 import { repairedCandidateFixture } from '../../helpers/completed-repair-review.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import { runReviewLoop } from '../../../src/application/review-loop/review-loop.js';
-import { fixtureMission } from '../../fixtures/mission-builders.js';
+import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import type { MissionLoadResult } from '../../../src/application/domain-ports.js';
 /**
@@ -21,6 +21,9 @@ import { missionId, type Mission } from '../../../src/domain/mission.js';
 import { classifyError } from '../../../src/application/failure-classification.js';
 import { reviewFindingId, applyImplementerCommand, applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, revokeApprovedDecision, startReview, type Review } from '../../../src/domain/review.js';
 import { agentFamily } from '../../../src/domain/agents.js';
+import { ReviewPreparationGateRecovery } from '../../../src/application/review-preparation-gate-recovery.js';
+import { DeclaredGateRunner } from '../../../src/application/review-preparation-declared-gates.js';
+import { preparationFailure } from '../../../src/application/review-preparation-failure.js';
 
 function contractServices(load: () => Promise<MissionLoadResult>) {
   return {
@@ -41,6 +44,39 @@ const DRAFTED_BRIEF = { goal: 'g', why: 'w', scope: 's', outOfScope: [] };
 // it was recorded in; proof from an earlier round is valid for coverage but stale
 // as repair evidence, so a repair that wrote nothing fresh is refused.
 const REPAIR_REF = 'test/unit/application/review-preparation-repair-freshness-contract.test.ts';
+
+test('review preparation retains the mapped primary across verification retries (px-0097.07 F3)', async () => {
+  const primary = { agent: 'opencode', provider: 'one', model: 'main' };
+  const target = { agent: 'pi', provider: 'two', model: 'alternate' };
+  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'active', assignee: agentFamily(primary.agent) }));
+  const recorder = makeRecorder();
+  const ports = makePorts(recorder);
+  const recovery = new ReviewPreparationGateRecovery(ports, new DeclaredGateRunner(ports));
+  const failure = preparationFailure('missing checkpoint evidence', 'incomplete-evidence');
+  const launched: string[] = [];
+  const verified: (string | null)[] = [];
+  const result = await recovery.repairPreparationFailure(SLUG, failure, {
+    root: ROOT, attempts: 2, log: () => {}, error: () => {},
+    services: { ...await ports.missionServices!(ROOT, { missionDir: ROOT }), store, lifecycle: new MissionLifecycleService(store) },
+    async startAgent(_step, options) {
+      launched.push(options.agent!);
+      assert.equal(options.sessionPolicy, 'fresh-ephemeral');
+      if (launched.length === 1) {
+        assert.equal(options.agentRoute, undefined);
+        return { agent: target.agent, agentRoute: target, mappedPrimary: primary, result: { status: 0 } };
+      }
+      assert.deepEqual(options.agentRoute, primary);
+      return { agent: primary.agent, agentRoute: primary, result: { status: 0 } };
+    },
+    async verify() {
+      verified.push(store.mission().assignee);
+      return verified.length === 1 ? failure : { ok: true };
+    },
+  });
+  assert.equal(result.ok, true, result.error ?? recorder.errors.join('\n'));
+  assert.deepEqual(launched, [primary.agent, primary.agent]);
+  assert.deepEqual(verified, [target.agent, primary.agent]);
+});
 
 async function handOffRepair(
   kind: 'finding-F4' | 'finding-F4-criterion-1' | 'classifier-criterion-1' | 'bounceback' | 'bounceback-gate',

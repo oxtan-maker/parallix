@@ -10,7 +10,7 @@ import { agentRunId } from '../../domain/agent-run.js';
 import { missionTerminalIdentity } from './mission-terminal-identity.js';
 import { ensurePrivateDir, terminalSocketFallbackRoot, terminalStateRoot } from './terminal-state-root.js';
 import { prepareMissionTranscript, type MissionTranscript } from './terminal-transcript.js';
-import { commandScript, paneScript, shellQuote, type TmuxCredentialInput } from './tmux-launch-scripts.js';
+import { commandScript, consolePxScript, paneScript, outputHandoff, shellQuote, type TmuxStreamInput } from './tmux-launch-scripts.js';
 import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 export { shellQuote } from './tmux-launch-scripts.js';
@@ -84,8 +84,8 @@ export type TmuxLaunchInput = {
   readonly presenter?: { readonly command: string; readonly args: readonly string[] };
   /** Bytes the command reads from stdin, followed by EOF, instead of the pane terminal. */
   readonly input?: Buffer;
-  /** The supervisor supplies credential bytes over its private stdin pipe. */
-  readonly credentialInput?: TmuxCredentialInput;
+  /** Relay provider output or a coordinator credential over private stdin. */
+  readonly streamInput?: TmuxStreamInput;
 } & ({ readonly identity: NativeMissionTerminalIdentity; readonly runId: string }
   | { readonly identity: NativeTerminalRun; readonly runId?: undefined });
 
@@ -95,6 +95,7 @@ export interface TmuxLaunch {
   readonly socketPath: string;
   readonly sessionName: string;
   readonly windowName: string;
+  readonly handoff?: ReturnType<typeof outputHandoff>;
   started(): boolean;
   /** Stop unfinished work and remove launch transport; retain the mission terminal. */
   cleanup(): void;
@@ -116,34 +117,21 @@ function operationWindowName(runId: string, spawnIndex: number): string {
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function consolePxScript(command: string | undefined, mission: string): string {
-  if (!command) { return '#!/bin/sh\nexit 127\n'; }
-  // A px child starts an interactive Bash that reads the operator's rc files
-  // before exec. Those files may run px themselves (`eval "$(px shell-init)"`),
-  // which would re-enter this wrapper without end: the marker makes the nested
-  // call exec the CLI directly, and is dropped before the real command runs.
-  const quoted = shellQuote(command);
-  return ['#!/bin/sh',
-    `export PARALLIX_MISSION_TERMINAL=${shellQuote(mission)}`,
-    `if [ -n "$PARALLIX_CONSOLE_PX" ]; then exec ${quoted} "$@"; fi`,
-    `PARALLIX_CONSOLE_PX=1 exec /bin/bash -ic 'unset PARALLIX_CONSOLE_PX; exec "$@"' bash ${quoted} "$@"`, ''].join('\n');
-}
-
-function hostCredentialTransport(scratch: string, credentialInput?: TmuxCredentialInput) {
-  if (!credentialInput) { return { create: [], start: [], cleanup: [], finish: [] }; }
-  const credential = shellQuote(path.join(scratch, 'credential'));
-  // The pane unlinks the FIFO on open. Before that, the writer can block on redirection.
-  const stop = `[ ! -p ${credential} ] || [ -z "$credential_writer" ] || kill "$credential_writer" 2>/dev/null`;
+function hostInputTransport(scratch: string, streamInput?: TmuxStreamInput) {
+  if (!streamInput) { return { create: [], start: [], cleanup: [], finish: [] }; }
+  const transport = shellQuote(path.join(scratch, 'transport'));
+  // After the pane exits, the writer may still be waiting for supervisor stdin.
+  const stop = '[ -z "$input_writer" ] || kill "$input_writer" 2>/dev/null';
   return {
-    create: [`mkfifo -m 600 ${credential} || exit 70`],
+    create: [`mkfifo -m 600 ${transport} || exit 70`],
     // POSIX shells redirect background stdin to /dev/null unless explicitly preserved.
-    start: ['exec 4<&0', `cat <&4 4<&- > ${credential} &`, 'credential_writer=$!', 'exec 4<&-'],
+    start: ['exec 4<&0', `cat <&4 4<&- > ${transport} &`, 'input_writer=$!', 'exec 4<&-'],
     cleanup: [`  ${stop}`],
-    finish: [stop, 'wait "$credential_writer" 2>/dev/null'],
+    finish: [stop, 'wait "$input_writer" 2>/dev/null'],
   };
 }
 
-function hostScript(socketPath: string, sessionName: string, windowName: string, scratch: string, cwd: string, supervisorPid: number, consoleBin: string, transcript: MissionTranscript, terminalStateDir: string, configuration: ParallixConfiguration, presented: boolean, runId: string, credentialInput?: TmuxCredentialInput): string {
+function hostScript(socketPath: string, sessionName: string, windowName: string, scratch: string, cwd: string, supervisorPid: number, consoleBin: string, transcript: MissionTranscript, terminalStateDir: string, configuration: ParallixConfiguration, presented: boolean, runId: string, streamInput?: TmuxStreamInput): string {
   // The tmux server, and every window it later launches, must not inherit operation credentials.
   // The retained console is the operator's own interactive shell and reads their rc files like any terminal.
   const cleanEnv = Object.entries(withoutDeepInfraCredential(configuration.terminal.hostEnvironment)).filter(([, value]) => value !== undefined && value !== '')
@@ -151,7 +139,7 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
   const stateRoot = path.dirname(path.dirname(socketPath));
   const t = `env -i ${cleanEnv} PARALLIX_TERMINAL_STATE_DIR=${shellQuote(stateRoot)} tmux -S ${shellQuote(socketPath)}`;
   const fifo = shellQuote(path.join(scratch, 'out'));
-  const credential = hostCredentialTransport(scratch, credentialInput);
+  const input = hostInputTransport(scratch, streamInput);
   const raw = shellQuote(path.join(scratch, 'raw'));
   const status = shellQuote(path.join(scratch, 'status'));
   const paneExit = shellQuote(path.join(scratch, 'pane-exit'));
@@ -165,9 +153,11 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
   const target = shellQuote(`=${sessionName}:${windowName}`);
   const capturePaneExit = shellQuote(`run-shell ${shellQuote(`printf '%s\\n%s\\n' '#{pane_dead_status}' '#{pane_dead_signal}' > ${paneExit}.tmp; mv ${paneExit}.tmp ${paneExit}`)}`);
   const retainDeadPane = presented ? '' : ` \\; set-option -w -t ${target} remain-on-exit on \\; set-hook -w -t ${target} pane-died ${capturePaneExit}`;
+  // display-message falls back to the console when the requested window disappears.
+  const paneExists = `${t} list-panes -t ${shellQuote(`=${sessionName}:=${windowName}`)} >/dev/null 2>&1`;
   const completionWait = presented
-    ? [`while [ ! -s ${status} ] && ${t} display-message -p -t ${target} '#{pane_id}' >/dev/null 2>&1; do sleep 0.1; done`]
-    : [`while [ ! -s ${paneExit} ] && ${t} display-message -p -t ${target} '#{pane_id}' >/dev/null 2>&1; do sleep 0.1; done`];
+    ? [`while [ ! -s ${status} ] && ${paneExists}; do sleep 0.1; done`]
+    : [`while [ ! -s ${paneExit} ] && ${paneExists}; do sleep 0.1; done`];
   const resultRead = presented
     ? [`result=$(cat ${status})`, "signal=''"]
     : [`result=$(sed -n '1p' ${paneExit})`, `signal=$(sed -n '2p' ${paneExit})`,
@@ -185,7 +175,7 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
     '  [ -z "$relay" ] || kill "$relay" 2>/dev/null',
     '  [ -z "$rawrelay" ] || kill "$rawrelay" 2>/dev/null',
     '  [ -z "$writer" ] || kill "$writer" 2>/dev/null',
-    ...credential.cleanup,
+    ...input.cleanup,
     '}',
 
     'terminate() {',
@@ -204,7 +194,7 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
     "trap ':' PIPE",
     `rm -f ${fifo} ${transcriptFifo} ${status} ${paneExit}`,
     `mkfifo ${fifo} || exit 70`,
-    ...credential.create,
+    ...input.create,
     ...(presented ? [] : [`mkfifo ${transcriptFifo} || exit 70`]),
     // Presented launches relay the raw stream to the supervisor separately from the pane's readable view.
     ...(presented ? [`mkfifo ${raw} || exit 70`, `cat ${raw} &`, 'rawrelay=$!'] : []),
@@ -222,12 +212,12 @@ function hostScript(socketPath: string, sessionName: string, windowName: string,
       : [`${writer(shellQuote(windowName))} < ${transcriptFifo} &`, 'writer=$!', `cat ${fifo} | tee ${transcriptFifo} &`]),
     'relay=$!',
     `${t} select-window -t ${target}`,
-    ...credential.start,
+    ...input.start,
     `${t} wait-for -S ${shellQuote(`${windowName}-go`)}`,
     ...completionWait.map(line => `${line} &`),
     'completion=$!',
     'wait "$completion"',
-    ...credential.finish,
+    ...input.finish,
     ...(presented ? [`${t} pipe-pane -t ${target}`] : [`${t} kill-window -t ${target} 2>/dev/null`]),
     'wait "$relay"',
     '[ -z "$writer" ] || wait "$writer"',
@@ -268,6 +258,9 @@ export function prepareTmuxLaunch(input: TmuxLaunchInput, options: { configurati
   const sessionName = tmuxSessionName(input.identity, input.spawnIndex);
   const runId = input.runId ?? ('family' in input.identity ? agentRunId(input.identity) : null);
   if (!runId || !isRunHistoryId(runId)) { throw new Error('A terminal launch needs a valid retained capture id'); }
+  const stateRoot = terminalStateRoot(configuration);
+  // Compacting the socket name does not make an invalid configured state usable.
+  ensurePrivateDir(stateRoot);
   const windowName = operationWindowName(runId, input.spawnIndex);
   const scratch = path.join(path.dirname(socketPath), sessionName, windowName);
   ensurePrivateDir(path.dirname(socketPath));
@@ -281,9 +274,9 @@ export function prepareTmuxLaunch(input: TmuxLaunchInput, options: { configurati
   fs.writeFileSync(path.join(consoleBin, 'px'), consolePxScript(commandPath, input.identity.missionId), { mode: 0o700 });
   writeEnvFile(path.join(scratch, 'pane.env'), { ...withoutDeepInfraCredential(input.env), PWD: input.cwd, PARALLIX_MISSION_TERMINAL: input.identity.missionId, PARALLIX_MISSION_SOCKET: socketPath });
   if (input.input) { fs.writeFileSync(path.join(scratch, 'stdin'), input.input, { mode: 0o600 }); }
-  fs.writeFileSync(path.join(scratch, 'command.sh'), commandScript(socketPath, scratch, input.command, input.args, Boolean(input.input), input.credentialInput), { mode: 0o700 });
+  fs.writeFileSync(path.join(scratch, 'command.sh'), commandScript(socketPath, scratch, input.cwd, input.command, input.args, Boolean(input.input), input.streamInput), { mode: 0o700 });
   fs.writeFileSync(path.join(scratch, 'pane.sh'), paneScript(socketPath, windowName, scratch, input.presenter), { mode: 0o700 });
-  fs.writeFileSync(path.join(scratch, 'host.sh'), hostScript(socketPath, sessionName, windowName, scratch, input.cwd, input.supervisorPid ?? process.pid, consoleBin, transcript, terminalStateRoot(configuration), configuration, Boolean(input.presenter), runId, input.credentialInput), { mode: 0o700 });
+  fs.writeFileSync(path.join(scratch, 'host.sh'), hostScript(socketPath, sessionName, windowName, scratch, input.cwd, input.supervisorPid ?? process.pid, consoleBin, transcript, stateRoot, configuration, Boolean(input.presenter), runId, input.streamInput), { mode: 0o700 });
   const spawnSyncFn = options.spawnSyncFn ?? spawnTmuxCommand;
   let started = false;
   return {
@@ -292,6 +285,7 @@ export function prepareTmuxLaunch(input: TmuxLaunchInput, options: { configurati
     socketPath,
     sessionName,
     windowName,
+    handoff: input.streamInput === 'output' ? outputHandoff(scratch) : undefined,
     started: () => started || fs.existsSync(path.join(scratch, 'command.pid')),
     cleanup: () => {
       started ||= fs.existsSync(path.join(scratch, 'command.pid'));
@@ -354,16 +348,16 @@ export function reconcileOrphanSessions(
   const spawnSyncFn = options.spawnSyncFn ?? spawnTmuxCommand;
   const isAlive = options.isAlive ?? pidAlive;
   if (!fs.existsSync(socketPath)) { return []; }
-  const listed = spawnSyncFn('tmux', ['-S', socketPath, 'list-windows', '-t', `=${session}`, '-F', '#{window_name}\t#{@px_host_pid}\t#{@px_supervisor_pid}\t#{@px_command_pid}'], { encoding: 'utf8', timeout: 5000 });
+  const listed = spawnSyncFn('tmux', ['-S', socketPath, 'list-windows', '-t', `=${session}`, '-F', '#{window_name}\t#{@px_host_pid}\t#{@px_supervisor_pid}\t#{@px_command_pid}\t#{@px_relay_pid}'], { encoding: 'utf8', timeout: 5000 });
   if (listed.status !== 0) { return []; }
   const killed: string[] = [];
   for (const line of String(listed.stdout).split('\n').filter(Boolean)) {
-    const [name, host, supervisor, command] = line.split('\t');
+    const [name, host, supervisor, command, relay] = line.split('\t');
     if (!isReconciledOperationWindow(name, host, supervisor, identity.role, Boolean(options.allRoles))) { continue; }
     const hostPid = positivePid(host);
     const supervisorPid = positivePid(supervisor);
     if (hostPid !== null && isAlive(hostPid) && supervisorPid !== null && isAlive(supervisorPid)) { continue; }
-    const commandPid = positivePid(command);
+    const commandPid = positivePid(command) ?? positivePid(relay);
     if (commandPid !== null) {
       spawnSyncFn('tmux', ['-S', socketPath, 'run-shell', '-t', `=${session}:${name}`, `kill -s TERM ${commandPid} 2>/dev/null; sleep 0.25`], { stdio: 'ignore', timeout: 5000 });
     }

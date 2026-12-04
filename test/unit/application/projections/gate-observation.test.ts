@@ -4,6 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { VerificationGateObserver, combineGateStates } from '../../../../src/application/projections/gate-observation.js';
+import { projectMissionCard } from '../../../../src/application/projections/mission-board.js';
+import { attentionAction, attentionReason } from '../../../../src/application/projections/board.js';
 import type {
   DeclaredGateEvidence,
   GateEvidenceReader,
@@ -12,8 +14,10 @@ import type {
 } from '../../../../src/application/ports/gate-evidence.js';
 import type { Mission, MissionStatus } from '../../../../src/domain/mission.js';
 import { missionId } from '../../../../src/domain/mission.js';
+import { currentReviewRound } from '../../../../src/domain/review.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import type { WorkflowCommand, WorkflowOperation, WorkflowPhase } from '../../../../src/domain/workflow-operation.js';
+import { approvedReview } from '../../../fixtures/mission-builders.js';
 
 const GATE = './scripts/verify-local.sh all';
 const LINT = 'npm run lint';
@@ -126,6 +130,36 @@ test('no workflow phase alone implies declared gate execution (TASK-2775)', asyn
 test('a current proof for every declared gate reports passed (TASK-2775)', async () => {
   const evidence = reader({ checkout: present, gates: [gate(GATE, { proof: proof('current') }), gate(LINT, { proof: proof('current') })] });
   assert.equal(await observe(evidence, mission('review', [GATE, LINT])), 'passed');
+});
+
+test('approved review keeps tests actionable and enables Integrate only after the current receipt passes (PX-0095.11)', async () => {
+  const review = approvedReview('task-2775-gate');
+  const subject = { ...mission('review'), review };
+  const declared = { checkout: present, gates: [gate(GATE, { proof: proof('current') })] };
+  const configured = ['unit'];
+  const receipt = { id: 'run-1', revision: HEAD, observedAt: '2026-10-18T09:00:00.000Z', passed: true };
+  const approval = currentReviewRound(review).subject;
+  const outcomes = [
+    { proof: proof('stale'), failure: null, receipt: null, gate: 'stale', humanDue: false },
+    { proof: proof('current'), failure: null, receipt: null, gate: 'not-run', humanDue: false },
+    { proof: proof('current'), failure: failure('current', '2026-10-18T09:30:00.000Z'), receipt, gate: 'failed', humanDue: false },
+    { proof: proof('current'), failure: null, receipt, gate: 'passed', humanDue: true },
+  ];
+  for (const outcome of outcomes) {
+    const latestGate = await observe(reader(declared, {
+      checkout: present, configured, gates: [{ key: 'unit', proof: outcome.proof, failure: outcome.failure }],
+      running: null, receipt: outcome.receipt,
+    }), subject);
+    const card = projectMissionCard(subject, {
+      latestGate, reviewApproval: { subject: approval, approvedAt: receipt.observedAt },
+      currentWork: null, blockingReason: null, flags: [],
+      approvalCoverage: { kind: 'covers', round: 1, approvedRevision: approval.revision },
+    });
+    assert.equal(card.gate, outcome.gate);
+    assert.equal(Boolean(card.humanReviewDue), outcome.humanDue);
+    assert.equal(attentionAction(card, attentionReason(card))?.kind ?? null, outcome.humanDue ? null : 'review:submit');
+    assert.equal(card.commands.find(action => action.command === 'integrate')?.enabled, outcome.humanDue, outcome.gate);
+  }
 });
 
 test('a current failure reports failed and outranks every other gate (TASK-2775)', async () => {

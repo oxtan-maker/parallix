@@ -80,7 +80,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
   });
 
   /** The real Review authority behind the runner; only agent processes are faked. */
-  function serializedRun(options: { eligible: string[]; blocked?: string[]; unsupported?: string[]; launchFails?: string[]; launchErrors?: Record<string, Error>; failAfterStart?: string[]; verdicts?: Record<string, 'approve' | 'request-changes'>; skipApprovalFor?: string[]; operatorApproves?: boolean; reroute?: Record<string, string>; spawnedReroute?: Record<string, string>; polled?: boolean; verdictDuringLaunch?: boolean; providerEnabled?: boolean; nativePublication?: boolean; observeStarts?: boolean; progressUnavailableAfterStart?: boolean; launchWait?: (_reviewer: string) => Promise<void>; outputLimited?: string[]; verdictOnRetry?: string }) {
+  function serializedRun(options: { eligible: string[]; blocked?: string[]; unsupported?: string[]; launchFails?: string[]; launchErrors?: Record<string, Error>; onLaunchError?: (_reviewer: string) => void; failAfterStart?: string[]; verdicts?: Record<string, 'approve' | 'request-changes'>; skipApprovalFor?: string[]; operatorApproves?: boolean; reroute?: Record<string, string>; spawnedReroute?: Record<string, string>; polled?: boolean; verdictDuringLaunch?: boolean; providerEnabled?: boolean; nativePublication?: boolean; observeStarts?: boolean; progressUnavailableAfterStart?: boolean; launchWait?: (_reviewer: string) => Promise<void>; outputLimited?: string[]; verdictOnRetry?: string }) {
     const slug = 'task-px-0046-03';
     const review = startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' }, revision: changeRevision('head-1') },
       agentFamily('claude'), implementer, '2026-11-09T10:00:00.000Z', ConfiguredReviewerEligibility.fromReviewStep({ eligible: options.eligible.map(agentFamily), strategy: 'random' }));
@@ -162,7 +162,10 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       } } } : {}),
       agents: { launch: async launch => {
         if (launch.role !== 'reviewer') { return { agent: launch.agent, result: { status: 0, sessionId: `${launch.agent}-native-1` } }; }
-        if (options.launchErrors?.[launch.agent]) { throw options.launchErrors[launch.agent]; }
+        if (options.launchErrors?.[launch.agent]) {
+          options.onLaunchError?.(launch.agent);
+          throw options.launchErrors[launch.agent];
+        }
         if (options.launchFails?.includes(launch.agent)) { throw new Error(`${launch.agent} cannot start`); }
         const actual = options.spawnedReroute?.[launch.agent] ?? options.reroute?.[launch.agent] ?? launch.agent;
         reviewers.push(actual);
@@ -927,7 +930,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
   });
 
   test('provider and auth launch failures retain the requirement and completed peer result without fabricating unavailability (PX-0046.05)', async () => {
-    for (const code of ['provider-auth', 'agent-quota'] as const) {
+    for (const code of ['provider-auth', 'agent-quota', 'provider-unavailable'] as const) {
       const harness = serializedRun({ eligible: ['codex', 'claude', 'vibe', 'qwen'], launchErrors: {
         claude: new StructuredFailure(`${code} rejected launch`, failureReason(code, 'provider')),
       } });
@@ -939,5 +942,37 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       assert.deepEqual(round.reviewerResults?.map(result => result.agentFamily), ['vibe'], `${code} preserves the completed peer`);
       assert.notEqual(reviewStatus(harness.store.mission().review!), 'approved', code);
     }
+  });
+
+  test('a reviewer route blocked during launch is replaced before human handoff (TASK-2882.01)', async () => {
+    const blocked: string[] = [];
+    const unavailable = new StructuredFailure('Provider connection failed', failureReason('provider-unavailable', 'provider'));
+    const harness = serializedRun({
+      eligible: ['codex', 'claude', 'vibe', 'qwen'], blocked,
+      launchErrors: { claude: unavailable }, onLaunchError: reviewer => blocked.push(reviewer),
+    });
+
+    await harness.run();
+
+    const round = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual(round.reviewerPolicy?.selected, ['vibe', 'qwen']);
+    assert.equal(round.reviewerPolicy?.requiredApprovals, 2);
+    assert.deepEqual(round.reviewerPolicy?.unavailable.map(entry => entry.family), ['claude']);
+    assert.deepEqual([...harness.reviewers].sort(), ['qwen', 'vibe']);
+    assert.equal(reviewStatus(harness.store.mission().review!), 'approved');
+  });
+
+  test('invalid admission configuration retains the reviewer requirement (PX-0049)', async () => {
+    const invalid = new StructuredFailure('Invalid canonical workflow configuration',
+      failureReason('infrastructure', 'lifecycle', { admissionSetting: 'adapters.agents.maxConcurrentCustom' }));
+    const harness = serializedRun({ eligible: ['codex', 'claude', 'vibe', 'qwen'], launchErrors: { claude: invalid } });
+
+    await harness.run();
+
+    const round = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual(round.reviewerPolicy?.selected, ['claude', 'vibe']);
+    assert.deepEqual(round.reviewerPolicy?.unavailable, []);
+    assert.deepEqual(harness.reviewers, ['vibe']);
+    assert.notEqual(round.decision?.kind, 'approved');
   });
 });

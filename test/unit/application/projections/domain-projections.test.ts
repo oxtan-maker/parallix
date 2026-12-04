@@ -402,11 +402,14 @@ test('approved review exposes integrate without inventing another lifecycle stat
     netEngineeringLines: null,
   } satisfies Partial<NonNullable<Parameters<typeof availableBoardCommands>[0]>>;
   const approval = { subject: reviewedSubject, approvedAt: 'now' } satisfies { readonly subject: import("../../../../src/domain/review.js").ReviewedRevision; readonly approvedAt: string | null; };
-  assert.equal(availableBoardCommands(review, { reviewApproval: approval }).find(({ command }) => command === 'integrate')?.enabled, true);
+  assert.equal(availableBoardCommands(review, { reviewApproval: approval, latestGate: 'passed' }).find(({ command }) => command === 'integrate')?.enabled, true);
+  assert.equal(availableBoardCommands(review, { reviewApproval: approval, latestGate: 'unconfigured' })
+    .find(({ command }) => command === 'integrate')?.enabled, false);
   assert.equal(availableBoardCommands({ ...review, status: 'active' }, { reviewApproval: approval })
     .find(({ command }) => command === 'integrate')?.enabled, true,
   );
   assert.equal(availableBoardCommands(review, {
+    latestGate: 'passed',
     reviewApproval: {
       ...approval,
       subject: {

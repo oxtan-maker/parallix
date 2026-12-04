@@ -1,4 +1,4 @@
-import { agentPolicyStep } from '../../domain/agents.js';
+import { agentPolicyStep, parseAgentRoute } from '../../domain/agents.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 /**
  * Cohesive runtime-block selection logic for the workflow launch loop.
@@ -9,10 +9,10 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
  * default SQLite/config data sources so the launch loop stays small and the
  * block rules have one home.
  */
-import { AgentBlockService } from '../../application/services/agent-block-service.js';
-import { CONFIG_PATH, readAgentConfig } from './agent-config.js';
-import { resolveAgentBlockAuthority } from './agent-block-authority.js';
+import { CONFIG_PATH, configuredAgentPolicy, readAgentConfig } from './agent-config.js';
+import { resolvePersistedAgentBlock } from './agent-block-authority.js';
 import { WORKFLOW_AGENT_NAMES } from './agent-family-names.js';
+import { materializeBlocklistSnapshot, type OperatorBlocklistOverlay } from '../sqlite/blocklist-snapshot.js';
 
 export interface BlockContext {
   /** Families to exclude from selection: already-tried plus runtime-blocked. */
@@ -25,6 +25,8 @@ export interface BlockContext {
   readonly eligible: readonly string[];
   /** The full runtime-blocked set, used to gate the last-resort fallback. */
   readonly blocked: ReadonlySet<string>;
+  /** null means the authoritative read failed. An empty object is a successful read. */
+  readonly runtimeBlocklist?: OperatorBlocklistOverlay | null;
 }
 
 /**
@@ -70,10 +72,19 @@ export async function defaultBlockContext(
   step: string,
   tried: ReadonlySet<string>,
   configuration?: ParallixConfiguration,
+  worktree?: string,
 ): Promise<BlockContext> {
-  const eligible = defaultStepEligibleFamilies(step, configuration);
-  const blocked = await defaultRuntimeBlockedFamilies(configuration);
-  return resolveBlockContext(eligible, tried, blocked);
+  const config = readAgentConfig(CONFIG_PATH, { configuration, worktree });
+  const policyStep = agentPolicyStep(step);
+  const eligible = policyStep === 'active' ? configuredAgentPolicy(config, step, WORKFLOW_AGENT_NAMES).eligible
+    : config?.steps?.[policyStep]?.eligible ?? WORKFLOW_AGENT_NAMES;
+  const runtimeBlocklist = await readRuntimeBlocklist(configuration).catch(() => null);
+  const nowMs = Date.now();
+  const blocked = new Set([...WORKFLOW_AGENT_NAMES, ...eligible, ...tried].filter(key => {
+    const route = parseAgentRoute(key);
+    return resolvePersistedAgentBlock(route?.agent ?? key, runtimeBlocklist ?? {}, config, nowMs, route).blocked;
+  }));
+  return { ...resolveBlockContext(eligible, tried, blocked), runtimeBlocklist };
 }
 
 /**
@@ -89,22 +100,20 @@ export function defaultStepEligibleFamilies(step: string, configuration?: Parall
 }
 
 /**
- * Runtime-block authority for workflow selection. SQLite supplies the
- * authoritative blocklist; a family blocked here (for example month-end rate
- * limits) is excluded from selection before any launch is attempted. Reads fail
- * soft so a missing database never poisons selection — the per-agent
- * `isAgentBlockedFn` remains the launch-time backstop.
+ * Read the authoritative SQLite blocklist in one query so related route
+ * decisions can use the same snapshot.
  */
-export async function defaultRuntimeBlockedFamilies(configuration?: ParallixConfiguration): Promise<ReadonlySet<string>> {
-  try {
-    const { initOperatorState } = await import('../sqlite/adapter-factory.js');
-    const { SqliteBlocklistRepository } = await import('../sqlite/blocklist-repository.js');
-    const state = await initOperatorState({ configuration });
-    const now = Date.now();
-    const results = await new AgentBlockService(new SqliteBlocklistRepository(state.db)).queryAll(WORKFLOW_AGENT_NAMES, now);
-    const config = readAgentConfig(CONFIG_PATH, { configuration });
-    return new Set(results.filter((result) => resolveAgentBlockAuthority(result.agent, result, config, now).blocked).map((result) => result.agent));
-  } catch (_err) {
-    return new Set();
-  }
+async function readRuntimeBlocklist(configuration?: ParallixConfiguration): Promise<OperatorBlocklistOverlay> {
+  const { initOperatorState } = await import('../sqlite/adapter-factory.js');
+  const { SqliteBlocklistRepository } = await import('../sqlite/blocklist-repository.js');
+  const state = await initOperatorState({ configuration });
+  return materializeBlocklistSnapshot(await new SqliteBlocklistRepository(state.db).findAll());
+}
+
+export async function readAgentBlockSnapshot(configuration?: ParallixConfiguration, worktree?: string) {
+  const persisted = await readRuntimeBlocklist(configuration);
+  const config = readAgentConfig(CONFIG_PATH, { configuration, worktree });
+  const nowMs = Date.now();
+  return (agent: string, route?: import('../../domain/agents.js').AgentBlockRoute) =>
+    resolvePersistedAgentBlock(agent, persisted, config, nowMs, route).blocked;
 }

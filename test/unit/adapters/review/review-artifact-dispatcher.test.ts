@@ -17,6 +17,8 @@ import type { MissionStore } from '../../../../src/application/domain-ports.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { parseReviewFindings, recordImplementerResolution, recordRequestedChanges } from '../../../../src/adapters/review/review-round.js';
+import { applyReviewerCommand, currentReviewRound, reviewFindingId } from '../../../../src/domain/review.js';
 
 const ARTIFACT_REBOUND_ATTEMPTS = DEFAULT_REBOUND_ATTEMPTS;
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
@@ -186,6 +188,33 @@ test('typed approval records a verdict and leaves promotion to POMDP (PX-0079)',
   }
 });
 
+test('answered request replay skips provider publication and keeps the recorded response (PX-0041.02)', async () => {
+  const slug = 'test-answered-request';
+  const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review: pendingReview(slug) }));
+  const lifecycleService = new MissionLifecycleService(store);
+  const ports = { missionStore: store, lifecycleService };
+  const findings = parseReviewFindings('## F1 (blocking): fix the import');
+  assert.equal((await recordRequestedChanges(slug, { findings, comment: null, decidedAt: '2026-08-21T07:01:00Z' }, ports)).outcome, 'recorded');
+  assert.equal((await recordImplementerResolution(slug, { itemDispositions: [], evidence: 'Import fixed',
+    resultingRevision: 'repaired-revision', respondedAt: '2026-08-21T07:02:00Z' }, ports)).outcome, 'recorded');
+  const active = await store.load(store.mission().id);
+  assert.equal(active.kind, 'found');
+  assert.equal(active.mission.status, 'active');
+  await store.save({ ...active.mission, status: 'review', rawStatus: 'review' }, active.version);
+  const before = await store.load(store.mission().id);
+
+  const result = await consumeReviewerArtifacts(slug, 'claude', {
+    ...ports, executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/isolated/mission' }),
+    providerEnabled: true, revision: 'repaired-revision',
+    output: { findings, comment: 'fix the import', verdict: 'request-changes', authority: 'reviewer' },
+    readTokenFn: () => assert.fail('an answered request cannot start provider publication'),
+    log: () => {}, error: assert.fail,
+  });
+
+  assert.deepEqual(result, { consumed: true, ok: true, reviewState: 'REQUEST_CHANGES' });
+  assert.deepEqual(await store.load(store.mission().id), before);
+});
+
 test('consumeReviewerArtifacts retains composed configuration through provider consumers (px-0042.02 F7)', async () => {
   const configuration = resolveConfiguration({ FORGEJO_HOME: '/isolated/forgejo' });
   const missionStore = inMemoryTransitionStore(fixtureMission('test-slug', { review: pendingReview('test-slug') }));
@@ -315,6 +344,52 @@ test('consumeImplementerArtifacts rejects unchanged fixes before publishing a su
   assert.match(result.diagnostic ?? '', /resulting revision did not change/);
   assert.deepEqual(effects, [], 'a refused resolution cannot publish success events');
 });
+
+for (const submission of ['direct', 'selected'] as const) {
+  test(`typed ${submission} resolution rejects a partial answer before accepting the whole round (PX-0087)`, async t => {
+    const slug = 'test-slug';
+    const worktree = registeredMkdtemp('test-review-response-');
+    t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+    const findings = ['F10', 'F11', 'F12', 'F13', 'F14'].map(id => ({ id: reviewFindingId(id), summary: `Review finding ${id}`, location: null }));
+    const review = applyReviewerCommand(pendingReview(slug), {
+      type: 'request-changes', findings, comment: null, decidedAt: '2026-08-04T10:01:00Z',
+    });
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', review }));
+    const responseId = 'c128bf1e-23d3-4f20-a069-3901a43030ae';
+    const revision = 'repaired-revision';
+    const items = findings.map(({ id }) => ({ findingId: id, kind: 'fixed' as const }));
+    const output = { items, evidence: ['Tested the repaired revision'], disposition: 'CHANGES_MADE' };
+    const options = {
+      executionContext: missionExecutionContext({ missionId: slug, missionWorktree: worktree }),
+      missionStore: store, providerEnabled: false, headRevisionFn: () => revision,
+      readReviewStateFn: () => ({ round: 1, phase: 'fixing' as const }),
+      log: () => {}, error: (message: string) => assert.fail(message),
+    };
+    const configuration = resolveConfiguration(submission === 'selected' ? { PARALLIX_REVIEW_RESPONSE_ID: responseId } : {});
+    const before = await store.load();
+    const partial = await consumeImplementerArtifacts(slug, 'codex', {
+      ...options, configuration, output: { ...output, items: items.slice(0, 1) },
+    });
+    assert.equal(partial.ok, false);
+    assert.match(partial.diagnostic ?? '', /Missing resolutions for F11, F12, F13, F14/);
+    assert.deepEqual(await store.load(), before);
+    assert.equal(fs.existsSync(path.join(worktree, '.workflow', 'review-responses')), false);
+
+    const complete = await consumeImplementerArtifacts(slug, 'codex', { ...options, configuration, output });
+    assert.equal(complete.ok, true);
+    if (submission === 'selected') {
+      assert.equal(complete.pending, true);
+      assert.deepEqual(await store.load(), before);
+      const recorded = await consumeImplementerArtifacts(slug, 'codex', {
+        ...options, selectedResponse: { id: responseId, originalRevision: 'fixture-revision', requiredFindings: findings.map(({ id }) => id), tests: false, approved: false },
+      });
+      assert.equal(recorded.ok, true);
+    }
+    const response = currentReviewRound(store.mission().review!).response;
+    assert.equal(response?.resultingRevision, revision);
+    assert.deepEqual(response?.resolutions.map(({ findingId }) => findingId), findings.map(({ id }) => id));
+  });
+}
 
 test('consumeImplementerArtifacts forwards a prose-only PUSHBACK_ALL as the global disposition (TASK-2867.03)', async () => {
   const seen: Array<{ disposition?: string; itemDispositions: readonly unknown[] }> = [];

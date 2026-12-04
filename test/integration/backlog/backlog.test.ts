@@ -668,15 +668,27 @@ test('parseAssigneeFamilies reports unmatched content with no assignees', () => 
   assert.deepEqual(parseAssigneeFamilies('status: active\n'), { matched: false, families: [] });
 });
 
-test('transitionTask updates status and implementer and commits the change in a git repo', async () => {
+test('transitionTask commits the status and implementer after a refused mirror commit is retried (TASK-2833)', async () => {
   await withTempGitRepo(async (root: string) => {
     const taskPath = path.join(root, 'backlog', 'tasks', 'task-128 - transition.md');
     fs.writeFileSync(taskPath, 'id: TASK-128\nstatus: backlog\nassignee: [gemini]\n');
     childProcess.spawnSync('git', ['add', '.'], { cwd: root, encoding: 'utf8' });
     childProcess.spawnSync('git', ['commit', '-m', 'seed task'], { cwd: root, encoding: 'utf8' });
+    const seed = childProcess.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
+    const hooks = path.join(root, '.git', 'test-mirror-hooks');
+    fs.mkdirSync(hooks);
+    const hook = path.join(hooks, 'commit-msg');
+    fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    childProcess.execFileSync('git', ['config', 'core.hooksPath', hooks], { cwd: root });
 
     const logs: string[] = [];
-    const ok = await transitionTask('task-128', 'active', { implementer: 'codex', rootDir: root, log: msg => logs.push(msg) });
+    const options = { implementer: 'codex', rootDir: root, log: (msg: string) => logs.push(msg) };
+    assert.equal(await transitionTask('task-128', 'active', options), false);
+    assert.equal(childProcess.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }), seed);
+    assert.ok(!logs.some(msg => msg.includes('transitioned to active')));
+
+    fs.writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+    const ok = await transitionTask('task-128', 'active', options);
     assert.equal(ok, true);
     assert.equal(getTaskStatus(taskPath), 'active');
     assert.equal(getTaskImplementer(taskPath), 'codex');

@@ -1,4 +1,4 @@
-import { DraftCommandUseCase } from '../../../application/draft-command-use-case.js';
+import { DraftCommandUseCase, DraftWorkflowAbortedError } from '../../../application/draft-command-use-case.js';
 import type { DraftWorkflowPort } from '../../../application/ports/cli-workflows.js';
 import { ensureMissionBranch, ensureWorktree, ensureGraphifyWorkspace, ensureGraphifyIgnore, ensureMissionFile, ensureDraftRepoConfigCommitted, ensureRepoExists, bootstrapBacklogTask } from './draft-setup.js';
 import { buildDraftPrompt, buildRestartPrompt, fallbackDraftCommitMessage, validateDraftClassification, normalizeDraftClassification } from './draft-prompts.js';
@@ -9,7 +9,12 @@ type DraftDependencies = NonNullable<Parameters<typeof createDraftWorkflowAdapte
 
 async function runDraftCommand(args: string[], deps: DraftDependencies = {}): Promise<void> {
   const adapter: DraftWorkflowPort = createDraftWorkflowAdapter(deps);
-  return new DraftCommandUseCase(adapter).execute(args, deps);
+  try {
+    await new DraftCommandUseCase(adapter).execute(args, deps);
+  } catch (error) {
+    if (!(error instanceof DraftWorkflowAbortedError)) { throw error; }
+    (deps.exitFn ?? process.exit)(1);
+  }
 }
 
 async function draft(args: string[], deps: DraftDependencies = {}): Promise<void> {

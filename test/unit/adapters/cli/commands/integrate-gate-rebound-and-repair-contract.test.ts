@@ -240,7 +240,7 @@ describe("relaunchable repair", () => {
 
     // Verify RESUME_CAPABLE matches the current resume-capable families
     assert.deepEqual(RESUME_CAPABLE, new Set(['claude', 'codex', 'custom', 'opencode', 'pi', 'qwen']));
-    assert.ok(agentsSource.includes('await prepareLaunch(state, deps)'), 'startAgent delegates session preparation');
+    assert.ok(agentsSource.includes('await prepareLaunch(state, deps, selection,'), 'startAgent delegates session preparation');
     assert.ok(preparationSource.includes('await launchSessionMarkerPort.findResumable('), 'launch preparation should query the checked session-marker port');
 
     // Verify the kernel's launch port calls startAgent, which handles resume

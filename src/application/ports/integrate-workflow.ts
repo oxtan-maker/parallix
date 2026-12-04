@@ -15,7 +15,6 @@
  * | `backlog`          | `adapters/backlog/backlog` — task files, status, classification             |
  * | `stateMap`         | `adapters/config/state-map` — virtual/actual lifecycle names                |
  * | `forgejo`          | `adapters/forgejo/forgejo` — PR status, review decision, tokens, sync-merged |
- * | `github`           | `adapters/github/github-pr` — GitHub PR submission/observation              |
  * | `missionPaths`     | `adapters/filesystem/mission-utils` — mission dirs, worktrees, branches     |
  * | `verification`     | `adapters/verification/verification` — command naming      |
  * | `agents`           | `adapters/agents/*`, `review-loop` — launch, selection, fallback, matrix     |
@@ -27,7 +26,7 @@
  * | `missionContext`   | `adapters/git/mission-execution-context` — mission/base checkout identity  |
  * | `landing`          | `integrate-post` — abort signal, hooks, stats, closeout, worktree cleanup   |
  */
-import type { IntegrationPullRequest, IntegrationApproval, IntegrationReviewSnapshot, GithubIntegrationObservation, IntegrationMissionServices, IntegrationMissionServicesFactory, IntegrationGateDefinition, IntegrationFailedGate, IntegrationStash } from './integration-records.js';
+import type { IntegrationPullRequest, IntegrationApproval, IntegrationReviewSnapshot, IntegrationMissionServices, IntegrationMissionServicesFactory, IntegrationGateDefinition, IntegrationFailedGate, IntegrationStash } from './integration-records.js';
 import type { IntegrationMode } from '../../domain/integration.js';
 import type { MissionStore } from '../domain-ports.js';
 import type { ReboundContext } from '../rebound-kernel.js';
@@ -101,10 +100,6 @@ export interface IntegrateForgejoPort {
   readToken(_user: string): string | null;
   resolveTokenFile(_user: string): string | null;
   listOpenPrsForSlug(_baseSlug: string, _token: string): Array<{ head: string; number?: number; html_url?: string }>;
-}
-
-export interface IntegrateGithubPort {
-  submitOrObserveGithubPr(_expected: { head: string; base: string; candidateSha: string }, _rootDir: string): GithubIntegrationObservation;
 }
 
 export interface IntegrateMissionPathsPort {
@@ -303,7 +298,6 @@ export interface IntegrateWorkflowPorts {
   readonly backlog: IntegrateBacklogPort;
   readonly stateMap: IntegrateStateMapPort;
   readonly forgejo: IntegrateForgejoPort;
-  readonly github: IntegrateGithubPort;
   readonly missionPaths: IntegrateMissionPathsPort;
   readonly verification: IntegrateVerificationPort;
   readonly agents: IntegrateAgentsPort;

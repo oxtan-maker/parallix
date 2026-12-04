@@ -23,6 +23,7 @@ import { setCommandPathProbe, setLauncherHealthProbe } from '../../../../src/ada
 import { createDefaultExecuteMissionRuntime, createExecuteMissionPorts, MissionWorkspaceAdapter, AgentExecutionAdapter, ExecuteTelemetryAdapter } from '../../../../src/adapters/mission/execute-mission-adapters.js';
 import { ExecuteMissionService } from '../../../../src/application/execute-mission-service.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
+import { agentRouteKey } from '../../../../src/domain/agents.js';
 
 // no task ID in the legacy file (was test/execute-mission-adapters.test.ts)
 describe('Execute Mission adapters', () => {
@@ -245,6 +246,31 @@ describe('Execute Mission adapters', () => {
     }
   });
 
+  test('family-only active preselection uses mission worktree mappings and blocks (px-0097.07 F28, F29)', async t => {
+    const root = mkdtemp('execute-mapped-preselection-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const worktree = path.join(root, 'mission');
+    fs.mkdirSync(worktree);
+    const primary = { agent: 'opencode', provider: 'one', model: 'main' };
+    const target = { agent: 'pi', provider: 'two', model: 'alternate' };
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+      routes: [primary, target], models: { opencode: 'one/main' },
+      routeFallbacks: { [agentRouteKey(primary)]: agentRouteKey(target) },
+    } } }));
+    setCommandPathProbe(() => '/bin/true');
+    setLauncherHealthProbe(() => ({ ok: true }));
+    t.after(() => { setCommandPathProbe(null); setLauncherHealthProbe(null); });
+    const ports = createExecuteMissionPorts(root, {
+      missionTransitionStore: transitionStore, operatorBlocklist: { opencode: { agent: 'opencode', blocked: true } },
+    }, runtimeStub({
+      resolveWorktree() { return worktree; },
+      readAgentConfig(_file, options) {
+        return { steps: { active: { eligible: ['opencode'] } }, blocklist: { pi: options?.worktree !== worktree } };
+      },
+    }));
+    assert.equal(await ports.agentExecution.select?.('task-1'), primary.agent);
+  });
+
   test('active retention honors configured operator override (TASK-2793)', async () => {
     const ports = createExecuteMissionPorts('/repo', {
       missionTransitionStore: transitionStore,
@@ -317,6 +343,39 @@ describe('Execute Mission adapters', () => {
     }
   });
 
+  test('review preparation forwards explicit pin intent independently of the actual family (px-0097.07 F16)', async () => {
+    const primary = { agent: 'opencode', provider: 'local', model: 'primary' };
+    const ports = createExecuteMissionPorts('/repo', { missionTransitionStore: transitionStore }, runtimeStub({
+      async performReviewPreparation(_slug, options) {
+        assert.equal(options.forgejoUser, 'pi');
+        assert.equal(options.pinnedAgent, true);
+        assert.deepEqual(options.mappedPrimary, primary);
+        return { ok: true };
+      },
+    }));
+    assert.equal((await ports.reviewPreparationExecution.run({
+      slug: 'task-1', worktree: '/worktree', agent: 'pi', pinnedAgent: true, mappedPrimary: primary,
+    })).ok, true);
+  });
+
+  test('execute preselection uses the normalized policy family for mappings (px-0097.07 F18)', async t => {
+    const worktree = mkdtemp('mapped-execute-policy-');
+    const primary = { agent: 'opencode', provider: 'local', model: 'primary' };
+    const target = { agent: 'pi', provider: 'local', model: 'fallback' };
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+      models: { opencode: 'local/primary' }, routes: [primary, target],
+      routeFallbacks: { [agentRouteKey(primary)]: agentRouteKey(target) },
+    } } }));
+    setCommandPathProbe(name => name);
+    setLauncherHealthProbe(() => ({ ok: true }));
+    t.after(() => { setCommandPathProbe(null); setLauncherHealthProbe(null); });
+    const adapter = new AgentExecutionAdapter(runtimeStub({
+      resolveWorktree: () => worktree,
+      readAgentConfig: () => ({ steps: { active: { eligible: [' opencode '] } } }),
+    }), transitionStore, { opencode: { agent: 'opencode', blocked: true } }, null, DEFAULT_CONFIGURATION, worktree);
+    assert.equal(await adapter.select('task-1'), primary.agent);
+  });
+
   test('review preparation rejects an inconsistent mutation context before the pipeline', async () => {
     let called = false;
     const ports = createExecuteMissionPorts('/repo', { missionTransitionStore: transitionStore }, runtimeStub({
@@ -327,6 +386,30 @@ describe('Execute Mission adapters', () => {
     assert.equal(verdict.ok, false);
     assert.equal(verdict.reason, 'mutation-context-unavailable');
     assert.equal(called, false);
+  });
+
+  test('nested review returns its blocker to execute and releases the review controller (PX-0095.11)', async () => {
+    const slug = 'task-1';
+    const reason = `Review entry for ${slug} is waiting for a completed rebase. Run px rebase ${slug} before retrying.`;
+    const stops: string[] = [];
+    let releases = 0;
+    const ports = createExecuteMissionPorts('/repo', { missionTransitionStore: transitionStore }, runtimeStub({
+      reviewLoopMechanisms: (_slug, _target, bindings) => fakeReviewLoopPorts({
+        slug,
+        lock: { tryAcquire: () => true, release: () => { releases++; } },
+        preReview: { isRebasePaused: () => true },
+        output: {
+          onAutonomousStop: bindings?.onAutonomousStop,
+          exit: bindings?.exit ?? (() => { throw new Error('Review attempted to exit the execute process'); }),
+        },
+      }).ports,
+    }));
+
+    await assert.rejects(ports.autonomousReview.start({ slug, worktree: '/worktree', implementer: 'codex',
+      onAutonomousStop: async diagnostic => { stops.push(diagnostic); },
+    }), { message: reason });
+    assert.deepEqual(stops, [reason]);
+    assert.equal(releases, 1);
   });
 });
 

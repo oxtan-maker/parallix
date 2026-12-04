@@ -1,3 +1,4 @@
+import { evidenceOutcomes } from '../../../../src/adapters/config/phase-gate-outcomes.js';
 import { repairedCandidateFixture } from '../../../helpers/completed-repair-review.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -45,10 +46,10 @@ const defaultGates = [
 ];
 const gateCommands = defaultGates.map(gate => gate.command);
 
-function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchanged = false, approved = false, gates = defaultGates, firstResponse, approvedRecheck }:
+function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchanged = false, approved = false, gates = defaultGates, firstResponse, approvedRecheck, passingAfterSubmission = true }:
   { incomplete?: boolean; omittedGate?: string; leaveHeadUnchanged?: boolean; approved?: boolean; gates?: typeof defaultGates;
     firstResponse?: 'missing' | 'incomplete' | 'superseded' | 'infrastructure' | 'timeout';
-    approvedRecheck?: 'corrected' | 'stale-run' | 'stale-approval' } = {}) {
+    approvedRecheck?: 'corrected' | 'stale-run' | 'stale-approval'; passingAfterSubmission?: boolean } = {}) {
   const pending = pendingReview(slug);
   const review = approved ? applyReviewerCommand(pending, { type: 'approve', revision: changeRevision(failedHead),
     decidedAt: '2026-08-04T10:30:00Z', comment: null, source: { kind: 'local' } }) : pending;
@@ -71,6 +72,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
   let failedKeys = gates.map(gate => gate.key);
   let savedRun: IntegrationGateRunRecord | null = null;
   let runNumber = 0;
+  let nextRebasedHead: string | null = null;
   const testsRuns: SettledTestsRun[] = [];
   const rewrites = new Map<string, string>();
   const context = integrationContext({ slug, missionWorktree: worktree });
@@ -114,7 +116,9 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
   const gateStep = createIntegrationGateStep(integration);
   const executor = createTestsActionExecutor(integration, {
     buildIntegrationContext: async () => context,
-    runIntegrationRebase: async () => {},
+    runIntegrationRebase: async () => {
+      if (nextRebasedHead) { head = nextRebasedHead; nextRebasedHead = null; }
+    },
     runRequiredLocalGates: request => gateStep.runRequiredLocalGates(request),
   });
   const gateWriter = () => gateStep.runRequiredLocalGates({
@@ -219,7 +223,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
           order.push('implementer');
           // The Git boundary sees a new committed revision after the stubbed implementer returns.
           if (!leaveHeadUnchanged) { head = repairedHead; }
-          if (approvedRecheck) { failedKeys = []; }
+          if (approvedRecheck && passingAfterSubmission) { failedKeys = []; }
           if (approvedRecheck === 'stale-run') { savedRun = { ...savedRun!, gateRunId: 'replacement-run' }; }
           if (!launch.recovery && firstResponse === 'superseded') {
             const mission = store.mission(), review = mission.review!, round = currentReviewRound(review);
@@ -301,6 +305,7 @@ function policyRepairFixture({ incomplete = false, omittedGate, leaveHeadUnchang
   return { store, run, runWithShippedPolicy, testRepairs, commandTrace, order, blocked, gateWriter, record,
     moveHead: (revision: string) => { head = revision; },
     rewrite: (original: string, mapped: string, revision = mapped) => { head = revision; rewrites.set(`${original}:${revision}`, mapped); },
+    rebaseDuringTests: (original: string, mapped: string) => { nextRebasedHead = mapped; rewrites.set(`${original}:${mapped}`, mapped); },
     failGates: (...keys: string[]) => { failedKeys = keys; } };
 }
 
@@ -566,6 +571,25 @@ async function interruptedApprovedTestsRepair() {
   return { fixture, command, approval, original };
 }
 
+test('a submitted unchanged approved tests repair rechecks in the same workflow (PX-0088.01)', async () => {
+  const command = 'PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt';
+  for (const passingAfterSubmission of [true, false]) {
+    const fixture = policyRepairFixture({ approved: true, leaveHeadUnchanged: true, approvedRecheck: 'corrected',
+      passingAfterSubmission, gates: [{ key: 'integration-ci', command, order: 0 }] });
+    const approval = currentReviewRound(fixture.store.mission().review!).decision;
+    await fixture.gateWriter();
+    await fixture.gateWriter();
+    const result = await fixture.runWithShippedPolicy();
+    assert.ok(fixture.order.includes('recheck:run-2'), [...fixture.order, ...result.errors].join('\n'));
+    assert.deepEqual(result.launches.map(launch => launch.role), ['implementer']);
+    assert.deepEqual(fixture.commandTrace, [command, command, command]);
+    assert.deepEqual(currentReviewRound(fixture.store.mission().review!).decision, approval);
+    const receipt = verifiedPolicyTestsReceipt(fixture.testRepairs()[0]);
+    assert.equal(receipt?.executionRevision, passingAfterSubmission ? failedHead : undefined);
+    assert.deepEqual(result.exits, passingAfterSubmission ? [] : [1]);
+  }
+});
+
 test('a corrected TESTS handoff rechecks the approved revision before the next policy action (px-0098)', async () => {
   const fixture = policyRepairFixture({ approved: true, leaveHeadUnchanged: true, approvedRecheck: 'corrected', omittedGate: 'workflow' });
   const original = currentReviewRound(fixture.store.mission().review!);
@@ -644,8 +668,26 @@ test('a red approved recheck leaves the original repair open and ends the entry 
   assert.deepEqual(resumed.launches, []);
   assert.deepEqual(resumed.exits, [1]);
   assert.match(resumed.errors.join('\n'), /recheck for repair run-2 did not pass/);
+  assert.match(resumed.stops.join('\n'), /recheck for repair run-2 did not pass/);
   assert.deepEqual(fixture.commandTrace, [command, command, command]);
   assert.deepEqual(fixture.testRepairs(), [original]);
+  assert.deepEqual(currentReviewRound(fixture.store.mission().review!).decision, approval);
+});
+
+test('a clean rebase during an approved recheck schedules fresh tests for the rebased candidate (PX-0088.01)', async () => {
+  const { fixture, command, approval, original } = await interruptedApprovedTestsRepair();
+  fixture.failGates();
+  fixture.rebaseDuringTests(failedHead, rebasedHead);
+
+  const resumed = await fixture.run('repair-tests', 'tests', 'tests', 'tests', 'human');
+
+  assert.deepEqual(resumed.exits, [], resumed.errors.join('\n'));
+  assert.deepEqual(resumed.launches, []);
+  assert.deepEqual(fixture.commandTrace, [command, command, command]);
+  assert.ok(!fixture.order.includes('recheck:run-2'), 'the run on the rebased head uses fresh gate results');
+  const receipt = verifiedPolicyTestsReceipt(fixture.testRepairs()[0]);
+  assert.equal(receipt?.executionRevision, rebasedHead);
+  assert.deepEqual(receipt?.verifiedOccurrence, repairOccurrence(original));
   assert.deepEqual(currentReviewRound(fixture.store.mission().review!).decision, approval);
 });
 
@@ -688,3 +730,37 @@ for (const completion of ['reported', 'undecided-round resume'] as const) {
     assert.ok(action.completedAt);
   });
 }
+
+test('a silent failed integration gate supplies its recorded outcome to repair', async () => {
+  const gate = { key: 'unit', command: 'test -f repaired.txt', order: 1 };
+  const outcomes = evidenceOutcomes([gate], [{ ...gate, exitCode: 1, stdout: '', stderr: '' }], [], new Set());
+  const run = { status: 'failed' as const, gateRunId: 'silent-run', revision: 'head-1', outcomes };
+  const failure = readRetainedTestsFailure({
+    readGateResult: () => run,
+    loadPhaseGates: () => [gate],
+  }, '/fixture', run.revision);
+
+  assert.equal(failure.kind, 'ready');
+  assert.equal(failure.runId, run.gateRunId);
+  assert.equal(failure.failedGate.exitCode, 1);
+  assert.match(failure.brief, /unit: test -f repaired\.txt \(exit 1\)\nThe gate produced no diagnostic output\./);
+});
+
+test('selected test repair receives bounded diagnostics for every failed gate (PX-0082.06, PX-0082.08)', () => {
+  const gates = ['unit', 'integration-ci'].map((key, index) => ({ key, command: `verify ${key}`, order: index + 1 }));
+  const outcomes = evidenceOutcomes(gates, gates.map(gate => ({ ...gate, exitCode: 1,
+    stdout: `obsolete prompt context\n${'coverage output\n'.repeat(65_000)}`, stderr: `${gate.key} final error`,
+  })), [], new Set());
+  const run = { status: 'failed' as const, gateRunId: 'verbose-run', revision: 'head-1', outcomes };
+  const failure = readRetainedTestsFailure({ readGateResult: () => run, loadPhaseGates: () => gates }, '/fixture', run.revision);
+
+  assert.equal(failure.kind, 'ready');
+  assert.equal(failure.runId, run.gateRunId);
+  assert.deepEqual(failure.failedGates.map(gate => gate.key), ['unit', 'integration-ci']);
+  assert.ok(failure.brief.length < 9_000, `repair brief is ${failure.brief.length} characters`);
+  assert.ok(!failure.brief.includes('obsolete prompt context'));
+  for (const { key, command } of gates) {
+    assert.ok(failure.brief.includes(`${key}: ${command} (exit 1)`));
+    assert.ok(failure.brief.includes(`${key} final error`));
+  }
+});

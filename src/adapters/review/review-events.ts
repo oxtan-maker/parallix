@@ -20,7 +20,7 @@ import { readReviewState, ReviewState } from './review-state.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { isStaleWrite, type MissionStore } from '../../application/domain-ports.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
-import { sameReviewPublication } from './review-publication.js';
+import { parseReviewPublication, REVIEW_PUBLICATION_WRITE_ATTEMPTS, sameReviewPublication } from './review-publication.js';
 
 /**
  * Resolve the Mission authority supplied through the application port.
@@ -277,16 +277,14 @@ async function persistEventInStore(
     return { ok: false, path: null, reason: 'no-store' };
   }
 
-  try {
-    return await appendReviewEvent(store, slug, event, opts);
-  } catch (error) {
-    // Retry exactly once when another Mission write advanced the version.
-    if (!(isStaleWrite(error))) {
-      return { ok: false, path: null, reason: 'write-failed' };
-    }
+  const maxAttempts = parseReviewPublication(event.followUpReference) ? REVIEW_PUBLICATION_WRITE_ATTEMPTS : 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try { return await appendReviewEvent(store, slug, event, opts); }
-    catch { return { ok: false, path: null, reason: 'write-failed' }; }
+    catch (error) {
+      if (!isStaleWrite(error)) { break; }
+    }
   }
+  return { ok: false, path: null, reason: 'write-failed' };
 }
 
 async function appendReviewEvent(store: MissionStore, slug: string, event: NormalizedEvent, opts: { log?: (message: string) => void }): Promise<PersistEventResult> {

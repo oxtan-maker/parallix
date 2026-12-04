@@ -121,12 +121,14 @@ export async function establishReviewerPolicy(context: LoopContext, round: Revie
   return true;
 }
 
-/** Provider, quota and uncertain execution failures do not prove a family unavailable. */
-export function launchFailureAllowsReplacement(error: unknown): boolean {
+/** A provider outage requires a current availability observation for this route. */
+export async function recoverReviewerLaunchFailure(context: LoopContext, round: ReviewRound, error: unknown): Promise<'retry' | 'approved' | false> {
   const code = recognizedFailureReason((error as { failureReason?: unknown } | null)?.failureReason)?.code;
-  if (!code) { return true; }
-  return !['agent-quota', 'infrastructure', 'process-terminated', 'resource-exhausted', 'unexpected'].includes(code)
-    && !code.startsWith('provider-');
+  const providerUnavailable = code === 'provider-unavailable';
+  if (code && !providerUnavailable && (code.startsWith('provider-')
+    || ['agent-quota', 'infrastructure', 'process-terminated', 'resource-exhausted', 'unexpected'].includes(code))) { return false; }
+  const reason = error instanceof Error ? error.message : String(error);
+  return await replaceFailedReviewer(context, round, context.identities.reviewer, reason, providerUnavailable);
 }
 
 /** A typed quota result has no artifact to recover and retains the reviewer requirement. */
@@ -245,10 +247,16 @@ async function recoverMissingReviewer(context: LoopContext, round: ReviewRound,
  * lowered requirement is already met by a recorded approval; `false` means the
  * existing launch-failure escalation applies.
  */
-export async function replaceFailedReviewer(context: LoopContext, round: ReviewRound, failed: string, reason: string, rerouted?: string): Promise<'retry' | 'approved' | false> {
+async function replaceFailedReviewer(context: LoopContext, round: ReviewRound, failed: string, reason: string, requireUnavailable = false): Promise<'retry' | 'approved' | false> {
   const revision = revisionOf(context, round);
   if (!revision || !await context.ports.state.reviewerProgress(context.state, revision)) { return false; }
-  const policy = await context.ports.state.replaceReviewer(context.state, revision, failed, reason, await routingProbe(context.ports.routing), rerouted);
+  const probe = await routingProbe(context.ports.routing, [failed]);
+  if (requireUnavailable) {
+    const availability = probe.runnable(failed);
+    if (availability.supported) { return false; }
+    reason = availability.detail;
+  }
+  const policy = await context.ports.state.replaceReviewer(context.state, revision, failed, reason, probe);
   if (!policy) { return false; }
   announce(context, policy);
   const progress = await context.ports.state.reviewerProgress(context.state, revision);

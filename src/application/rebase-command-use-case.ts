@@ -18,7 +18,10 @@ function withOverrides(port: RebaseWorkflowPort, overrides: Partial<RebaseWorkfl
 
 /** CLI-independent application entry point for the rebase workflow (TASK-2332.12). */
 export class RebaseCommandUseCase {
-  constructor(private readonly _workflow: RebaseWorkflowPort) {}
+  constructor(
+    private readonly _workflow: RebaseWorkflowPort,
+    private readonly _recordBlocked?: (_diagnostic: string) => Promise<void>,
+  ) {}
 
   /**
    * Run the rebase workflow for the given argv tail. The exit port terminates the
@@ -29,13 +32,23 @@ export class RebaseCommandUseCase {
   async execute(args: string[]): Promise<void> {
     const workflow = this._workflow;
     let status: number | undefined;
+    let diagnostic: string | undefined;
     const port = withOverrides(workflow, {
       exit: code => { status ??= code; },
+      onFailure: failure => {
+        diagnostic = failure.output;
+        workflow.onFailure?.(failure);
+      },
     });
     try {
       await runRebaseWorkflow(args, port);
     } finally {
-      if (status !== undefined) { workflow.exit(status); }
+      if (status !== undefined) {
+        if (status !== 0 && diagnostic) {
+          try { await this._recordBlocked?.(diagnostic); } catch { /* Preserve the original rebase exit. */ }
+        }
+        workflow.exit(status);
+      }
     }
   }
 }

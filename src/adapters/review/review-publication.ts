@@ -1,7 +1,9 @@
+import { setTimeout as timerPause } from 'node:timers/promises';
+import { waitForAdmission, type AdmissionWaitOptions } from '../../application/admission-wait.js';
 import type { MissionStore } from '../../application/domain-ports.js';
 import { isStaleWrite } from '../../application/domain-ports.js';
 import { missionId, type Mission } from '../../domain/mission.js';
-import type { Review, ReviewEventRecord, ReviewEventType, ReviewRound } from '../../domain/review.js';
+import { currentReviewRound, type Review, type ReviewEventRecord, type ReviewEventType, type ReviewRound } from '../../domain/review.js';
 import { integrationGateWithdrawals } from '../../domain/integration-repair-policy.js';
 import { isRoundReviewer, reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
 
@@ -278,15 +280,50 @@ export async function governReviewPublication(
 }
 
 const CLAIM_LEASE_MS = 120_000;
+// Settling a provider result can race both claim and result writes for a peer's
+// findings and verdict, followed by its local decision. Re-read the same claim
+// on each stale version and keep a finite bound on unrelated writers.
+export const REVIEW_PUBLICATION_WRITE_ATTEMPTS = 6;
 
-function activeForeignClaim(publication: ReviewPublication, token: string, now: Date): boolean {
-  const claimedAt = publication.claimedAt ? Date.parse(publication.claimedAt) : Number.NaN;
-  return [
-    publication.state === 'publishing',
-    publication.claim !== token,
-    Number.isFinite(claimedAt),
-    now.getTime() - claimedAt < CLAIM_LEASE_MS,
-  ].every(Boolean);
+function activePublicationClaim(publication: ReviewPublication, now: number): boolean {
+  const claimedAt = Date.parse(publication.claimedAt ?? '');
+  return publication.state === 'publishing' && Number.isFinite(claimedAt) && now - claimedAt < CLAIM_LEASE_MS;
+}
+
+type PublicationRecovery = { event: ReviewEventRecord; publication: ReviewPublication; round: ReviewRound };
+
+/** Recover the same stored event once its publisher settles. Recheck the round before provider effects. */
+export async function recoverReviewPublicationEvent(store: MissionStore, slug: string, position: number,
+  expected: ReviewPublicationIdentity, recover: (_current: PublicationRecovery) => Promise<boolean | null>,
+  options: AdmissionWaitOptions): Promise<boolean> {
+  const id = missionId(slug);
+  const now = options.now ?? Date.now;
+  const read = async (): Promise<PublicationRecovery | null> => {
+    const loaded = await store.load(id);
+    const review = loaded.kind === 'found' ? loaded.mission.review : null;
+    const event = review?.reviewEvents.find(candidate => candidate.position === position);
+    const publication = parseReviewPublication(event?.followUpReference);
+    return review && event && publication && sameCoordinates(publication, expected)
+      ? { event, publication, round: currentReviewRound(review) } : null;
+  };
+  const result = await waitForAdmission(async () => {
+    const current = await read();
+    if (!current) { return { ok: false }; }
+    if (current.publication.state === 'completed') { return { ok: true }; }
+    if (activePublicationClaim(current.publication, now())) { return null; }
+    const recovered = await recover(current);
+    if (recovered === true) { return { ok: true }; }
+    if (recovered === null) { return null; }
+    // Another publisher can acquire the same claim between our read and the write.
+    const latest = await read();
+    if (latest && activePublicationClaim(latest.publication, now())) { return null; }
+    return { ok: latest?.publication.state === 'completed' };
+  }, { resource: 'review publication', initialDelayMs: 25, maxDelayMs: 500,
+    maxWaitMs: CLAIM_LEASE_MS, progressEveryMs: 5000 }, {
+    ...options,
+    pause: options.pause ?? ((ms, signal) => timerPause(ms, undefined, { signal })),
+  });
+  return result.value?.ok ?? false;
 }
 
 /** Compare-and-swap one durable provider mutation claim. */
@@ -307,7 +344,7 @@ export async function claimReviewPublication(
     const publication = parseReviewPublication(event.followUpReference)!;
     if (publication.state === 'completed') { return 'completed'; }
     if (publication.state === 'publishing' && publication.claim === token) { return 'acquired'; }
-    if (activeForeignClaim(publication, token, now)) { return 'busy'; }
+    if (activePublicationClaim(publication, now.getTime())) { return 'busy'; }
     const reviewEvents = [...loaded.mission.review.reviewEvents];
     reviewEvents[index] = changedReference(event, 'publishing', null, { token, claimedAt: now.toISOString() }, identity);
     try {
@@ -329,7 +366,7 @@ export async function markReviewPublication(
   claimToken?: string,
   retainClaim = false,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < REVIEW_PUBLICATION_WRITE_ATTEMPTS; attempt += 1) {
     const loaded = await store.load(missionId(slug));
     if (loaded.kind !== 'found' || !loaded.mission.review) { return false; }
     let found = false;
@@ -349,7 +386,7 @@ export async function markReviewPublication(
       await store.save({ ...loaded.mission, review: { ...loaded.mission.review, reviewEvents } }, loaded.version);
       return true;
     } catch (writeError) {
-      if (!isStaleWrite(writeError) || attempt === 1) { throw writeError; }
+      if (!isStaleWrite(writeError) || attempt === REVIEW_PUBLICATION_WRITE_ATTEMPTS - 1) { throw writeError; }
     }
   }
   return false;

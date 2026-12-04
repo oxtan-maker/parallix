@@ -75,6 +75,32 @@ test('agent menu keyboard navigation and Escape restore action focus without a c
   } finally { await page.close(); }
 });
 
+test('implementation menu shows each route’s availability and dispatches only family choices (px-0097.06)', async () => {
+  const board = familyBoard();
+  const codex = board.agentAvailability[0];
+  const page = await renderBoard({ board: { ...board, agentAvailability: [{
+    ...codex, implementationRoutes: [
+      { ...codex, route: { model: 'one', provider: 'openai' }, available: false, blockedFor: { kind: 'indefinite' }, reason: 'usage blocked' },
+      { ...codex, route: { model: 'vendor/two', provider: 'openai' } },
+    ],
+  }] } });
+  try {
+    const button = page.mount.querySelector<DomButton>('button[data-action-kind="active:execute"]')!;
+    await act(async () => { button.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    const menu = page.window.document.querySelector('[aria-label="Choose implementer"]')!;
+    const items = [...menu.querySelectorAll<DomButton>('[role="menuitem"]')];
+    assert.match(items[1].textContent, /codex:openai\/one — usage blocked/);
+    assert.equal(items[1].disabled, true);
+    assert.match(items[2].textContent, /codex:openai\/vendor\/two — available/);
+    assert.equal(items[2].disabled, true);
+    await act(async () => { items[1].click(); items[2].click(); });
+    assert.equal(page.calls.length, 0);
+    await act(async () => { items[0].click(); });
+    assert.equal(page.calls.length, 1);
+    assert.equal(payload(page.calls).agent, 'codex');
+  } finally { await page.close(); }
+});
+
 test('agent menu cancels leaving, pointer cancellation and movement; short click retains default', async (t) => {
   const page = await renderBoard({ board: familyBoard() });
   t.mock.timers.enable({ apis: ['setTimeout'] });

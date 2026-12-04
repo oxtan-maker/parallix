@@ -3,7 +3,7 @@ import { providerEvents } from '../process/failure-normalization.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import type { AgentProcessResult, AgentProcessSpawn } from './agent-process-types.js';
-import { spawnAndTee, type SpawnTeeOptions } from '../process/spawn-tee.js';
+import { spawnAndTee, SpawnAdmissionRefusedError, type SpawnTeeOptions } from '../process/spawn-tee.js';
 import { extractOpencodeTelemetryFromExport } from './opencode-telemetry.js';
 import { captureOpencodeExport } from './opencode-export.js';
 import childProcess from 'node:child_process';
@@ -12,7 +12,7 @@ import type { SessionMarkerPort } from '../../application/domain-ports.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { SessionRole } from '../../domain/session.js';
 import { buildSubagentLimitPrefix } from './subagent-limit.js';
-import { DEEPINFRA_API_KEY, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
+import { requireDeepInfraKey, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
 
 interface BuildOpencodeInvocationOptions {
   configuration?: ParallixConfiguration;
@@ -222,38 +222,39 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   const subagentPrefix = buildSubagentLimitPrefix(undefined);
   const injectedPrompt = subagentPrefix + prompt;
 
-  function isStaleSessionResult(result: AgentProcessResult) {
-    // Adapter-owned parsing of OpenCode CLI diagnostics; never exposed as a workflow signal.
-    if (!result) {return false;}
-    return recognizedFailureReason(result.failureReason)?.code === 'provider-session-missing';
-  }
-
+  let lastInvocationResult: AgentProcessResult | undefined;
   function runInvocation(invocation: ReturnType<typeof buildOpencodeInvocation>) {
-    const deepInfraKey = readDeepInfraKey?.();
-    if (readDeepInfraKey && !deepInfraKey?.trim()) { throw new Error(`Missing ${DEEPINFRA_API_KEY}`); }
+    const deepInfraKey = requireDeepInfraKey(readDeepInfraKey);
     const spawnOptions = { ...invocation.options, ...teeOptions, configuration, deepInfraKey,
       env: withoutDeepInfraCredential(teeOptions.env ?? invocation.options.env) };
-    return _spawnAndTee(invocation.command, invocation.args, spawnOptions);
+    return _spawnAndTee(invocation.command, invocation.args, spawnOptions).then(result => {
+      lastInvocationResult = result;
+      return result;
+    });
   }
 
-  async function runInvocationWithRetry(invocation: ReturnType<typeof buildOpencodeInvocation>) {
+  let retryAllowed = true;
+  async function retryInvocation(invocation: ReturnType<typeof buildOpencodeInvocation>) {
+    if (!retryAllowed || teeOptions.launchSignal?.aborted) { return; }
+    try { return await runInvocation(invocation); }
+    catch (error) {
+      if (!(error instanceof SpawnAdmissionRefusedError)) { throw error; }
+      retryAllowed = false;
+    }
+  }
+
+  async function runInvocationWithRetry(invocation: ReturnType<typeof buildOpencodeInvocation>,
+    pending: AgentProcessResult | Promise<AgentProcessResult> = runInvocation(invocation)) {
     let attempts = 0;
-    let result = await runInvocation(invocation);
+    let result = await pending;
     while (attempts < maxTransientRetries && shouldRetryOpencodeFailure(result)) {
+      const retry = await retryInvocation(invocation);
+      if (!retry) { break; }
       attempts += 1;
-      result = await runInvocation(invocation);
+      result = retry;
     }
     if (result) {result.transientRetries = attempts;}
     return result;
-  }
-
-  // Detect whether `--format json` was rejected at runtime (e.g. older opencode
-  // that wasn't caught by the feature-detect).  If so, retry the invocation
-  // without the flag so the prompt still runs (telemetry will be lost but the
-  // agent won't fail outright).
-  function isJsonFlagError(result: AgentProcessResult) {
-    if (!result) {return false;}
-    return recognizedFailureReason(result.failureReason)?.code === 'provider-config';
   }
 
   async function processResult(result: AgentProcessResult) {
@@ -275,24 +276,26 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
     } catch { /* telemetry is best-effort */ }
   }
 
-  async function runWithJsonFallback(invocation: ReturnType<typeof buildOpencodeInvocation>) {
-    let result = await runInvocationWithRetry(invocation);
+  async function runWithJsonFallback(invocation: ReturnType<typeof buildOpencodeInvocation>, pending: AgentProcessResult | Promise<AgentProcessResult>) {
+    let result = await runInvocationWithRetry(invocation, pending);
     // Runtime fallback: if the first invocation used --format json but the
     // binary rejected it, retry without the flag so the prompt still executes.
-    if (isJsonFlagError(result) && invocation.args.includes('--format')) {
+    if (recognizedFailureReason(result?.failureReason)?.code === 'provider-config' && invocation.args.includes('--format')) {
       const legacyInv = buildOpencodeInvocation({ configuration,
         prompt: injectedPrompt, worktree, env, resume, sessionId, model, preferJson: false,
       });
-      result = await runInvocationWithRetry(legacyInv);
+      const retry = await retryInvocation(legacyInv);
+      if (!retry) { return result; }
+      result = await runInvocationWithRetry(legacyInv, retry);
       // Mark that we fell back so callers know telemetry may be absent.
       if (result) {result._jsonFallback = true;}
     }
     return result;
   }
 
-  async function staleSessionHandler(invocation: ReturnType<typeof buildOpencodeInvocation>) {
-    let result = await runWithJsonFallback(invocation);
-    if (isStaleSessionResult(result) && worktree && resume) {
+  async function staleSessionHandler(invocation: ReturnType<typeof buildOpencodeInvocation>, pending: Promise<AgentProcessResult>) {
+    let result = await runWithJsonFallback(invocation, pending);
+    if (recognizedFailureReason(result?.failureReason)?.code === 'provider-session-missing' && worktree && resume) {
       try {
         const port = sessionMarkerPort || _sessionPort;
         if (!port || !slug || !role) {
@@ -301,15 +304,17 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
         await port.delete(slug, role);
       } catch (error) { throw error; }
       const freshInv = buildOpencodeInvocation({ configuration, prompt: injectedPrompt, worktree, env, resume: false, sessionId: null, model });
-      result = await runWithJsonFallback(freshInv);
+      const retry = await retryInvocation(freshInv);
+      if (!retry) { return processResult(result); }
+      result = await runWithJsonFallback(freshInv, retry);
     }
     return processResult(result);
   }
 
   const invocation = buildOpencodeInvocation({ configuration, prompt: injectedPrompt, worktree, env, resume, sessionId, model });
-  const resultPromise = staleSessionHandler(invocation);
+  const resultPromise = staleSessionHandler(invocation, runInvocation(invocation));
 
-  return { invocation, resultPromise };
+  return { invocation, resultPromise, lastInvocationResult: () => lastInvocationResult };
 }
 
 export {

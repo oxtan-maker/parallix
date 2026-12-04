@@ -110,7 +110,8 @@ export function evidenceOutcomes(gates: readonly RepositoryGate[], outcomes: rea
     const base = { key: ran.key, command: ran.command, exitCode: ran.exitCode };
     if (cancelledKeys.has(ran.key)) { return [{ ...base, result: 'cancelled', signal: ran.signal ?? null }]; }
     if (ran.exitCode === 0) { return [{ ...base, result: 'passed', ...(ran.reusedFrom ? { reusedFrom: ran.reusedFrom } : {}) }]; }
-    const diagnostics = [ran.stdout, ran.stderr].filter(text => text?.trim()).join('\n').trim().slice(-DIAGNOSTIC_TAIL);
+    const tail = [ran.stdout, ran.stderr].filter(text => text?.trim()).join('\n').trim().slice(-DIAGNOSTIC_TAIL);
+    const diagnostics = tail || (ran.exitCode === null ? '' : 'The gate produced no diagnostic output.');
     return [{ ...base, result: 'failed', signal: ran.signal ?? null, diagnostics,
       ...(ran.failureReason ? { failureReason: ran.failureReason } : {}) }];
   });

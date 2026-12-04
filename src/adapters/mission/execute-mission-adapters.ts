@@ -1,8 +1,12 @@
+import { agentRouteKey } from '../../domain/agents.js';
 import { commandErrorMessage } from '../cli/commands/agent-result.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import { readAgentConfig } from '../agents/agents.js';
 import { selectAgent, eligibleAgentsForStep } from '../agents/agents.js';
+import { configuredAgentPolicy } from '../agents/agent-config.js';
+import { mappedRouteChoices, resolveBlockedRouteFallback } from '../agents/agent-route-fallback.js';
+import { resolvePersistedAgentBlock } from '../agents/agent-block-authority.js';
 import { resolveWorktree } from '../filesystem/mission-utils.js';
 import startupPreflight from '../cli/startup-preflight.js';
 import { buildCheckpointContext, buildExecutePrompt, enforceExecuteCommitSafety, selectLaunchAndRecord } from '../cli/commands/active.js';
@@ -11,6 +15,8 @@ import { getTaskStatus, resolveTaskFile } from '../backlog/backlog.js';
 import * as stats from '../cli/commands/stats.js';
 import { resolveStageTelemetry } from '../agents/stage-telemetry.js';
 import { git as awaitableGit } from '../git/git.js';
+import { createGitChangeIdentity } from '../git/change-identity.js';
+import { captureFinalIntegrationTree } from '../cli/commands/integrate-gates.js';
 import * as agents from '../agents/agents.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { performReviewPreparation } from "../cli/commands/review-preparation.js";
@@ -47,7 +53,7 @@ import type { MissionLaunchContext } from '../../application/mission-brief-servi
 import { renderLaunchContext } from '../../application/mission-brief-service.js';
 import { liveMissionExecutionContext, type MissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
 import { resolveMissionExecutionContext } from '../git/mission-execution-context.js';
-import { resolveReviewActionLimit } from '../config/product-config.js';
+import { resolveAgentRouteFallbacks, resolveReviewActionLimit } from '../config/product-config.js';
 
 export type { OperatorBlocklistOverlay };
 
@@ -74,7 +80,7 @@ export interface ExecuteMissionRuntime {
   readonly resolveMutationContext: (_slug: string, _root: string) => MissionExecutionContextResolution;
   readonly readAgentConfig: typeof readAgentConfig;
   readonly buildExecutePrompt: typeof buildExecutePrompt;
-  readonly selectLaunchAndRecord: (...args: Parameters<typeof selectLaunchAndRecord>) => Promise<Pick<Awaited<ReturnType<typeof selectLaunchAndRecord>>, 'agent' | 'result' | 'rebaseDeferred'>>;
+  readonly selectLaunchAndRecord: (...args: Parameters<typeof selectLaunchAndRecord>) => Promise<Pick<Awaited<ReturnType<typeof selectLaunchAndRecord>>, 'agent' | 'agentRoute' | 'result' | 'rebaseDeferred' | 'mappedPrimary'>>;
   readonly enforceExecuteCommitSafety: (...args: Parameters<typeof enforceExecuteCommitSafety>) => void;
   readonly getTaskStatus: typeof getTaskStatus;
   readonly recordActiveStats: (options: NonNullable<Parameters<typeof stats.recordActiveStats>[0]> & { slug: string; rootDir: string; implementer: string }) => void;
@@ -127,6 +133,15 @@ export class MissionWorkspaceAdapter implements MissionWorkspacePort {
     return this._runtime.resolveWorktree(slug, { cwd: this._rootDir }) || null;
   }
 
+  finalizedRevision(worktree: string): string | null {
+    const tree = captureFinalIntegrationTree(worktree);
+    return tree.ok ? tree.commit ?? null : null;
+  }
+
+  sameReviewedChange(worktree: string, from: string, to: string, targetBranch: string, sourceBranch?: string): boolean {
+    return createGitChangeIdentity(worktree).sameReviewedChange(from, to, targetBranch, sourceBranch);
+  }
+
   async resolveTaskFile(slug: string, worktree: string): Promise<TaskFileResolution> {
     return this._runtime.resolveTaskFile(slug, worktree);
   }
@@ -148,17 +163,32 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
     private readonly _operatorBlocklist: OperatorBlocklistOverlay | null = null,
     private readonly _sessionMarkerPort: SessionMarkerPort | null = null,
     private readonly _configuration: ParallixConfiguration = DEFAULT_CONFIGURATION,
+    private readonly _rootDir: string = process.cwd(),
   ) {}
 
   async eligible(agent: string): Promise<boolean> {
-    const eligible = eligibleAgentsForStep('active', { config: this.readAgentConfig(), runtimeBlocklist: this._operatorBlocklist, configuration: this._configuration });
+    const eligible = eligibleAgentsForStep('active', await this.selectionOptions());
     const override = this._configuration.agents.override;
     if (override && eligible.includes(override) && override !== agent) { return false; }
     return eligible.includes(agent);
   }
 
-  async select(_slug: string): Promise<string | null> {
-    return selectAgent('active', { config: this.readAgentConfig(), runtimeBlocklist: this._operatorBlocklist, checkAvailability: false, configuration: this._configuration });
+  async select(slug: string): Promise<string | null> {
+    const config = this.readAgentConfig();
+    const worktree = this._runtime.resolveWorktree(slug, { cwd: this._rootDir }) || this._rootDir;
+    return selectAgent('active', { ...await this.selectionOptions(worktree, config), checkFamilyAvailability: false });
+  }
+
+  private async selectionOptions(worktree = this._rootDir, config = this.readAgentConfig()) {
+    const configuration = this._configuration;
+    const runtimeBlocklist = this._operatorBlocklist;
+    const { eligible } = configuredAgentPolicy(config, 'active', agents.WORKFLOW_AGENT_NAMES);
+    const blockConfig = worktree === this._rootDir ? config : this.readAgentConfig(worktree);
+    const mappedRoutes = await mappedRouteChoices('active', eligible, {
+      worktree, configuration, isAgentBlockedFn: (agent, route) =>
+        resolvePersistedAgentBlock(agent, runtimeBlocklist ?? {}, blockConfig, Date.now(), route).blocked,
+    });
+    return { config, runtimeBlocklist, configuration, worktree, mappedRoutes };
   }
 
   async prepare(request: { readonly slug: string; readonly worktree: string }): Promise<AgentLaunchPlan> {
@@ -202,6 +232,8 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
     const result = launch.result;
     return {
       agent: launch.agent,
+      ...(launch.agentRoute ? { agentRoute: launch.agentRoute } : {}),
+      ...(launch.mappedPrimary ? { mappedPrimary: launch.mappedPrimary } : {}),
       rebaseDeferred: Boolean(launch.rebaseDeferred),
       errored: Boolean(result?.error),
       errorMessage: result?.error ? (commandErrorMessage(result.error) ?? String(result.error)) : null,
@@ -215,8 +247,8 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
    * Selection interprets the once-materialized SQLite rows beneath those
    * entries at each synchronous call, so no block decision is frozen here.
    */
-  private readAgentConfig(): object {
-    return this._runtime.readAgentConfig() as object;
+  private readAgentConfig(worktree = this._rootDir) {
+    return this._runtime.readAgentConfig(undefined, { configuration: this._configuration, worktree });
   }
 }
 
@@ -267,6 +299,9 @@ class ReviewPreparationExecutionAdapter implements ReviewPreparationExecutionPor
     if (!live.ok) { return { ok: false, reason: 'mutation-context-unavailable', error: live.reason, recoveryAttempted: true }; }
     const result = await this._runtime.performReviewPreparation(request.slug, {
       forgejoUser: request.agent, agentRoute: request.agentRoute, executionContext: live.context, force: request.force,
+      ...(request.lastImplementerRoute !== undefined ? { lastImplementerRoute: request.lastImplementerRoute } : {}),
+      ...(request.mappedPrimary ? { mappedPrimary: request.mappedPrimary } : {}),
+      ...(request.pinnedAgent !== undefined ? { pinnedAgent: request.pinnedAgent } : {}),
     });
     const { gateFailure, ...reviewPreparation } = result;
     return gateFailure
@@ -285,16 +320,30 @@ class AutonomousReviewAdapter implements AutonomousReviewPort {
   async start(request: AutonomousReviewRequest): Promise<void> {
     const live = liveMissionExecutionContext(request.slug, this._runtime.resolveMutationContext(request.slug, request.worktree));
     if (!live.ok) { throw new Error(live.reason); }
+    const primary = request.mappedPrimary ?? request.agentRoute;
+    let exitCode = 0;
+    let blocker: string | undefined;
     const mechanisms = this._runtime.reviewLoopMechanisms(request.slug, { executionContext: live.context }, {
-      onAgentLaunched: request.onAgentLaunched, onAutonomousStop: request.onAutonomousStop,
+      onAgentLaunched: request.onAgentLaunched,
+      onAutonomousStop: async reason => {
+        blocker = reason;
+        await request.onAutonomousStop?.(reason);
+      },
+      // Execute owns the process and must settle its operation after the nested loop releases its lock.
+      exit: code => { exitCode = code; },
+      ...(primary && Object.hasOwn(resolveAgentRouteFallbacks(live.context.missionWorktree), agentRouteKey(primary))
+        ? { implementerRoute: primary, lastImplementerRoute: request.lastImplementerRoute === undefined
+          ? request.agentRoute : request.lastImplementerRoute ?? undefined } : {}),
     });
     await runReviewLoop({
       slug: request.slug,
       implementer: request.implementer,
       reviewer: request.reviewer,
+      ...(request.isContinue ? { isContinue: true } : {}),
       actionLimit: this._runtime.resolveReviewActionLimit(live.context.missionWorktree),
       skipReviewPreparation: true,
     }, mechanisms);
+    if (exitCode !== 0) { throw new Error(blocker ?? `Autonomous review stopped for ${request.slug} (exit ${exitCode})`); }
   }
 }
 
@@ -308,11 +357,18 @@ class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
   async launch(request: Parameters<ExecuteRepairLaunchPort['launch']>[0]) {
     if (!request.agentRoute) {
       const status = this.available(request.agent, request.worktree);
-      if (!status.supported) { throw new Error(`Agent ${request.agent} is not available for relaunch: ${status.detail || status.reason || 'unknown'}`); }
+      if (!status.supported) {
+        const { agent, worktree } = request;
+        const mapping = await resolveBlockedRouteFallback(agent, resolveAgentRouteFallbacks(worktree), {
+          worktree, configuration: this._configuration,
+        });
+        if (!mapping?.target) { throw new Error(`Agent ${agent} is not available for relaunch: ${status.detail || status.reason || 'unknown'}`); }
+      }
     }
     return agents.startAgent('active', { configuration: this._configuration,
-      prompt: request.prompt, worktree: request.worktree, agent: request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
+      prompt: request.prompt, worktree: request.worktree, agent: request.agentRoute?.agent ?? request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
       agentRoute: request.agentRoute,
+      pinnedAgent: request.pinnedAgent,
       onLaunch: async ({ agent, model }: { agent: string; model: string | null }) => {
         await request.onAgentChanged?.(agent, model);
         fmt.log.plain(`Relaunched ${fmt.agent(agent)} for repair. Session persistence will be used if available.`);
@@ -352,6 +408,7 @@ export function createExecuteMissionPorts(
       options.operatorBlocklist ?? null,
       options.sessionMarkerPort ?? null,
       options.configuration,
+      rootDir,
     ),
     missionTransitions: options.missionTransitionStore,
     telemetry: new ExecuteTelemetryAdapter(resolved),

@@ -112,6 +112,11 @@ reason, and name the family the provider observation saw in the same header
 label a flight card uses. The assigned family never stands in for the executing
 worker, and no card header carries a work badge or an execution count row.
 
+When Draft cannot record refinement, the operation retains the refusal on the
+board and in `px draft` output. If the repair attempts leave the contract
+incomplete, the refusal names the missing parts. Correct them in the mission
+worktree and retry Draft.
+
 A web flight card with an unresolved retained repair shows its usage below the
 existing progression row, for example `repair attempts spent (2/2)`. Its tooltip
 keeps the repair usage and recovery cue together. A web flight card also shows

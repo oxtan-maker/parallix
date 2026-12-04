@@ -19,15 +19,12 @@ import { DEFAULT_CONFIGURATION } from '../../../application/ports/configuration.
  */
 import { createIntegrateWorkflow } from '../../../application/integrate-workflow.js';
 import fs from 'node:fs';
-import crypto from 'node:crypto';
 import * as git from '../../git/git.js';
 import * as backlog from '../../backlog/backlog.js';
 import * as stateMap from '../../config/state-map.js';
 import * as forgejo from '../../forgejo/forgejo.js';
-import * as github from '../../github/github-pr.js';
 import * as missionUtils from '../../filesystem/mission-utils.js';
 import { getPrimaryWorktree } from '../../filesystem/mission-utils.js';
-import { claimHolderPid, claimRecoveryLock } from '../../filesystem/recovery-claim.js';
 import * as verification from '../../verification/verification.js';
 import * as agents from '../../agents/agents.js';
 import * as runtimeMatrix from '../../agents/runtime-matrix.js';
@@ -44,6 +41,7 @@ import { invalidateApprovedPrReview } from '../../review/integration-approval-in
 import * as conflict from './integrate-conflict.js';
 import * as execution from '../../git/mission-execution-context.js';
 import * as post from './integrate-post.js';
+import { composeIntegrationProcess } from './integrate-process.js';
 import type { IntegrateWorkflowPorts } from '../../../application/ports/integrate-workflow.js';
 
 function createIntegrationGateRunner(configuration: ParallixConfiguration | undefined,
@@ -132,9 +130,6 @@ export function createIntegratePorts(configuration?: ParallixConfiguration,
       resolveTokenFile: user => forgejo.resolveTokenFile(user, undefined, configuration),
       listOpenPrsForSlug: (baseSlug, token) => forgejo.listOpenPrsForSlug(baseSlug, token),
     },
-    github: {
-      submitOrObserveGithubPr: (expected, rootDir) => github.submitOrObserveGithubPr(expected, rootDir),
-    },
     missionPaths: {
       inferSlug: explicitSlug => missionUtils.inferSlug(explicitSlug),
       findMissionDir: slug => missionUtils.findMissionDir(slug),
@@ -194,28 +189,6 @@ function composeIntegrationFileSystem(): IntegrateWorkflowPorts['fileSystem'] {
   return {
     existsSync: target => fs.existsSync(target),
     isSymbolicLink: target => fs.lstatSync(target).isSymbolicLink(),
-  };
-}
-
-function integrationClaimKey(configuration: ParallixConfiguration | undefined, slug: string): string {
-  const rootKey = crypto.createHash('sha256').update(getPrimaryWorktree(configuration)).digest('hex').slice(0, 16);
-  return `integrate-${rootKey}-${slug}`;
-}
-
-function composeIntegrationProcess(configuration: ParallixConfiguration | undefined): IntegrateWorkflowPorts['process'] {
-  return {
-    terminate: code => process.exit(code),
-    cwd: () => process.cwd(),
-    chdir: directory => process.chdir(directory),
-    claimBaseMutation: async (base, branch) => {
-      const key = crypto.createHash('sha256').update(`${base}\0${branch}`).digest('hex');
-      return claimRecoveryLock(`integration-base-${key}`);
-    },
-    claimIntegration: async slug => claimRecoveryLock(integrationClaimKey(configuration, slug)),
-    integrationClaimHolder: slug => {
-      const pid = claimHolderPid(integrationClaimKey(configuration, slug));
-      return pid === null ? null : `process ${pid}`;
-    },
   };
 }
 

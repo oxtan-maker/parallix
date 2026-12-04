@@ -74,12 +74,75 @@ import { MissionCheckpointService } from '../../../src/application/mission-check
 import { MissionNelService } from '../../../src/application/mission-nel-service.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../../src/domain/board-event.js';
 import { beginReviewPreparation, recordReviewPreparationFailure } from '../../../src/application/review-submission-service.js';
-import { currentReviewRound, applyReviewerCommand, applyImplementerCommand, reviewFindingId } from '../../../src/domain/review.js';
+import { currentReviewRound, applyReviewerCommand, applyImplementerCommand, requestReviewIntervention, reviewFindingId } from '../../../src/domain/review.js';
 
 function recordedServices() {
   const store = inMemoryTransitionStore({ ...RECORDED_MISSION_LOAD.mission, predictedNelBucket: 'Small' });
   return { store, lifecycle: new MissionLifecycleService(store), checkpoints: new MissionCheckpointService(store), nel: new MissionNelService(store) };
 }
+
+test('review admission leaves an unanswered request for changes in active (PX-0068.02)', async () => {
+  const services = recordedServices();
+  const reviewer = agentFamily('codex');
+  const implementer = agentFamily('claude');
+  const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+  const initial = startReview({ change: { kind: 'local-branch', sourceBranch: BRANCH, targetBranch: 'main' },
+    revision: changeRevision('rejected-candidate') }, reviewer, implementer, '2026-10-26T10:00:00Z', eligibility);
+  const findingId = reviewFindingId('F5');
+  const requested = applyReviewerCommand(initial, {
+    type: 'request-changes', decidedAt: '2026-10-26T10:01:00Z', comment: null,
+    findings: [{ id: findingId, summary: 'Repair the candidate', location: null }],
+  });
+  await services.store.save({ ...services.store.mission(), review: requested });
+
+  const before = await services.store.load();
+  assert.deepEqual(await beginReviewPreparation(SLUG, services), { version: before.version, resumeReview: true });
+  assert.equal(services.store.mission().status, 'active');
+  assert.equal(services.store.events.length, 0);
+
+  const resolved = applyImplementerCommand(requested, {
+    type: 'submit-resolution', respondedAt: '2026-10-26T10:02:00Z', resultingRevision: changeRevision('repair'),
+    resolutions: [{ findingId, kind: 'fixed', evidence: 'Existing repair evidence' }],
+  });
+  await services.store.save({ ...services.store.mission(), review: resolved }, before.version);
+  await beginReviewPreparation(SLUG, services);
+  assert.equal(services.store.mission().status, 'review');
+  assert.deepEqual(services.store.events.map(event => [event.from, event.to]), [['active', 'review']]);
+});
+
+test('preparation preserves a round stopped at the review action limit (PX-0066)', async () => {
+  const reviewer = agentFamily('codex');
+  const implementer = agentFamily('claude');
+  const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+  const initial = startReview({ change: { kind: 'local-branch', sourceBranch: BRANCH, targetBranch: 'main' },
+    revision: changeRevision('rejected-candidate') }, reviewer, implementer, '2026-11-24T12:00:00Z', eligibility);
+  const findingId = reviewFindingId('F1');
+  const requested = applyReviewerCommand(initial, { type: 'request-changes', decidedAt: '2026-11-24T12:24:00Z',
+    comment: null, findings: [{ id: findingId, summary: 'Repair the candidate', location: null }] });
+  const resolved = applyImplementerCommand(requested, { type: 'submit-resolution', respondedAt: '2026-11-24T12:54:00Z',
+    resultingRevision: changeRevision('repaired-candidate'), resolutions: [{ findingId, kind: 'fixed', evidence: 'Existing repair evidence' }] });
+  for (const round of [requested, resolved]) {
+    const services = recordedServices();
+    const review = requestReviewIntervention(round, { requestedBy: 'workflow', requestedAt: '2026-11-24T13:00:15Z',
+      reason: 'action limit 52 reached' });
+    await services.store.save({ ...services.store.mission(), review });
+    const before = await services.store.load();
+    const recorder = makeRecorder();
+    let gateRuns = 0;
+    const ports = makePorts(recorder, { missionServices: async () => services,
+      verification: { runVerificationGate: () => { gateRuns++; return { status: 0 }; } },
+    });
+    const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
+
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? '', new RegExp(`action limit 52 reached.*px review ${SLUG}`));
+    assert.equal(result.failureReason?.code, 'workflow-stopped');
+    assert.equal(gateRuns, 0);
+    assert.deepEqual(await services.store.load(), before);
+    assert.deepEqual(services.store.events, []);
+    await assert.rejects(beginReviewPreparation(SLUG, services), /action limit 52 reached/);
+  }
+});
 
 test('first review enters review before expensive verification without fabricating a round (TASK-2822)', async () => {
   const services = recordedServices();
@@ -100,6 +163,52 @@ test('first review enters review before expensive verification without fabricati
   assert.deepEqual(services.store.events.map(event => [event.from, event.to]), [['active', 'review']]);
 });
 
+test('review preparation preserves effective approval when a retained gate is unresolved (PX-0077)', async () => {
+  const services = recordedServices();
+  const implementer = agentFamily('claude');
+  const reviewer = agentFamily('codex');
+  const revision = changeRevision('approved-candidate');
+  const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+  const pending = startReview({ change: { kind: 'local-branch', sourceBranch: BRANCH, targetBranch: 'main' }, revision },
+    reviewer, implementer, '2026-11-24T12:00:00Z', eligibility);
+  const review = applyReviewerCommand(pending, { type: 'approve', revision, decidedAt: '2026-11-24T12:24:00Z',
+    comment: null, source: { kind: 'local' } });
+  const current = services.store.mission();
+  await services.store.save({ ...current, review, checkpoints: [...current.checkpoints,
+    { missionId: current.id, name: 'CP-2', goalCheck: [], nextActionText: 'resume retained gate',
+      repair: { incidentId: 'incident-2', command: 'npm test', attempt: 1, authorizedGates: current.declaredGates ?? [],
+        authorizedCriteria: current.successCriteria ?? [], evidenceRecorded: false, verified: false } },
+  ] });
+  const before = await services.store.load();
+  const recorder = makeRecorder();
+  let gateRuns = 0;
+  const ports = makePorts(recorder, { missionServices: async () => services,
+    verification: { runVerificationGate: () => { gateRuns++; return { status: 0 }; } },
+  });
+
+  await assert.rejects(beginReviewPreparation(SLUG, services), new RegExp(`Run px review ${SLUG}`));
+  const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', new RegExp(`Run px review ${SLUG}`));
+  assert.deepEqual(await services.store.load(), before);
+  assert.deepEqual(services.store.events, []);
+  assert.equal(gateRuns, 0);
+});
+
+test('review preparation reports the paused rebase before opening a round (PX-0046.03)', async () => {
+  const services = recordedServices();
+  const before = await services.store.load();
+  const recorder = makeRecorder();
+  const ports = makePorts(recorder, { rebase: { isPaused: () => true }, missionServices: async () => services });
+  const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(SLUG, runOptions(recorder));
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', new RegExp(`waiting for a completed rebase.*Run px rebase ${SLUG}`));
+  assert.deepEqual(recorder.errors, [result.error]);
+  assert.deepEqual(await services.store.load(), before);
+  assert.deepEqual(services.store.events, []);
+});
+
 test('actionable first-review failure reuses planned checkpoint work; infrastructure adds none (TASK-2822)', async () => {
   const services = recordedServices();
   await beginReviewPreparation(SLUG, services);
@@ -118,6 +227,27 @@ test('actionable first-review failure reuses planned checkpoint work; infrastruc
   await beginReviewPreparation(SLUG, services);
   await recordReviewPreparationFailure(SLUG, failure, services, { kind: 'review-preparation-verification', error: failure, failureReason: { version: 1, code: 'incomplete-evidence' } }, DECLARED_GATES_RETURN_STAGE);
   assert.equal(services.store.mission().checkpoints.length, 2);
+});
+
+test('a late preparation gate failure retains the intervening Review stop (PX-0078.01)', async () => {
+  const services = recordedServices();
+  await beginReviewPreparation(SLUG, services);
+  const reviewer = agentFamily('codex');
+  const implementer = agentFamily('claude');
+  const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+  const prior = startReview({ change: { kind: 'local-branch', sourceBranch: BRANCH, targetBranch: 'main' }, revision: changeRevision('candidate') },
+    reviewer, implementer, '2026-11-27T07:15:28Z', eligibility);
+  const review = requestReviewIntervention(prior, { requestedBy: 'workflow', requestedAt: '2026-11-27T08:07:22Z',
+    reason: 'IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED' });
+  await services.store.save({ ...services.store.mission(), review, assignee: implementer });
+  const before = await services.store.load();
+  const gate = { kind: 'gate-failure', area: 'workflow', command: 'npm test', exitCode: 1, stdout: '', stderr: '',
+    failureReason: { version: 1, code: 'gate-failed', source: 'verification' } } as const;
+
+  await assert.rejects(() => recordReviewPreparationFailure(SLUG, 'Declared gate did not pass', services, gate, DECLARED_GATES_RETURN_STAGE),
+    new RegExp(`IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED.*Run px review ${SLUG}`));
+  assert.deepEqual(await services.store.load(), before);
+  assert.deepEqual(services.store.events.map(event => [event.from, event.to]), [['active', 'review']]);
 });
 
 for (const scenario of [

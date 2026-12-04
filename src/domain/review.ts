@@ -2,7 +2,7 @@ import { isStaleApprovalCause, operatorDecisionSource, revocationSuccessorRevisi
 export { operatorDecisionSource } from './review-decision-source.js';
 export type { OperatorReviewSource, ReviewApprovalSource, ReviewDecisionRevocation, ReviewDecisionSupersession, ReviewRevocationCause } from './review-decision-source.js';
 import { assertReviewPhaseTransition, type ReviewPhase } from './review-phase-policy.js';
-import type { AgentFamily, StepSelectionPolicy } from './agents.js';
+import { agentFamily, type AgentFamily, type StepSelectionPolicy } from './agents.js';
 import type { RepairEvidenceObligation } from './checkpoint.js';
 
 export type ReviewFindingId = string & { readonly __brand: 'ReviewFindingId' };
@@ -432,7 +432,7 @@ export class ConfiguredReviewerEligibility {
     if (new Set(policy.eligible).size !== policy.eligible.length) {
       throw new Error('Configured review step contains duplicate eligible reviewers');
     }
-    return new ConfiguredReviewerEligibility([...policy.eligible]);
+    return new ConfiguredReviewerEligibility(policy.eligible.map(agentFamily));
   }
 
   includes(reviewer: AgentFamily): boolean {

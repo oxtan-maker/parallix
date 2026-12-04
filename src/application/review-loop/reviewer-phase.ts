@@ -10,7 +10,7 @@ import { missionIntegrationRepairReviewBrief } from '../integration-repair-revie
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isArtifactInfraFailure, isPollTimeout, POLL_TIMEOUT, type ReviewerArtifactFacts } from '../ports/review-round.js';
 import { pinReviewBaseline } from './pin-baseline.js';
-import { emitReviewerProgress, establishReviewerPolicy, launchFailureAllowsReplacement, nextOutstandingReviewer, reconcileReroutedReviewer, recordedApprovalReady, recordObservedApproval, replaceFailedReviewer } from './reviewer-policy.js';
+import { emitReviewerProgress, establishReviewerPolicy, nextOutstandingReviewer, reconcileReroutedReviewer, recordedApprovalReady, recordObservedApproval, recoverReviewerLaunchFailure } from './reviewer-policy.js';
 import { runDeclaredPreReviewGate, runPreReviewRebase } from './pre-review.js';
 import { runPreparedPolicyRound } from './policy-action.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound, type RoundStep } from './round.js';
@@ -95,7 +95,7 @@ async function launchReviewer(context: LoopContext, round: ReviewRound): Promise
     await emitReviewerProgress(context, round, 'failed', { blocker: (err as Error).message, nextAction: `Run px review ${context.slug}.` });
     context.emit({ kind: 'agent-selection', outcome: 'launch-failed', fields: { agent: identities.reviewer, step: 'review', error: (err as Error).message } });
     context.emit({ kind: 'reviewer-launch-failed', reviewer: identities.reviewer, message: (err as Error).message });
-    const replacement = launchFailureAllowsReplacement(err) && await replaceFailedReviewer(context, round, identities.reviewer, (err as Error).message);
+    const replacement = await recoverReviewerLaunchFailure(context, round, err);
     if (replacement) { return replacement === 'retry' ? 'replaced' : 'approved'; }
     await context.escalateToHumanReview('REVIEWER_LAUNCH_FAILURE');
     return 'stop';

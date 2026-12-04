@@ -28,6 +28,7 @@ import { captureRecoveryEvidence } from '../../src/application/recovery-evidence
 import { shellQuote } from '../../src/adapters/process/tmux-launch-scripts.js';
 import { registerFixtureCleanup } from '../helpers/fixture-cleanup.js';
 import { mkdtemp } from '../helpers/temp-dir.js';
+import { reuseFixtureGitReads } from './git-repository.js';
 
 // Keep acknowledgment and verified recovery as separate contracts. Each owns a
 // fresh Git/SQLite fixture; neither depends on a preceding test's mutations.
@@ -177,6 +178,7 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
   withoutReview = false, entry: 'cli' | 'board' = 'cli', slug?: string): Promise<void> {
   const descendant = phase === 'settled-descendant' ? settledDescendantCommand(t) : null;
   const { fixture, store, repair, opened, blocker, command } = await seedRetainedRepair(phase, t, withoutReview, descendant?.command, slug);
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
   const before = await fixture.load();
   const prompts: string[] = [];
   const launches: string[] = [];
@@ -298,11 +300,14 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
     t.diagnostic('Exact false check failed despite agent exit 0: two repair launches, active/awaiting-review, no reviewer or approval.');
     return;
   }
-  assert.deepEqual(launches, ['act-on-review']);
+  assert.deepEqual(launches, ['act-on-review', 'act-on-review'], messages.join('\n'));
   assert.match(prompts[0], /original gate failure/);
-  assert.match(prompts[0], /REPAIR AUTHORITY/);
-  assert.match(messages.join('\n'), /fresh authorized evidence/);
-  assert.equal((await fixture.load()).checkpoints.at(-1)?.repair?.verified, false);
+  assert.ok(prompts.every(prompt => prompt.includes('REPAIR AUTHORITY')));
+  assert.ok(messages.join('\n').includes(`Record fix evidence for ${opened.name} before rerunning its authorized gate.`));
+  const noOp = await fixture.load();
+  assert.equal(noOp.checkpoints.at(-1)?.name, opened.name);
+  assert.equal(noOp.checkpoints.at(-1)?.repair?.verified, false);
+  assert.notEqual(reviewStatus(noOp.review!), 'approved');
   setWorkflowLaunchPort(({ prompt, worktree }: { prompt: string; worktree?: string }) => ({
     invocation: { command: 'fixture-reviewer', args: [], options: { cwd: worktree } },
     resultPromise: (async () => {
@@ -323,7 +328,7 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
   }));
   assert.equal(await enterReview(), 0, messages.join('\n'));
   assert.equal((await fixture.load()).checkpoints.at(-1)?.repair?.verified, true);
-  assert.deepEqual(launches, ['act-on-review', 'repair', 'review']);
+  assert.deepEqual(launches, ['act-on-review', 'act-on-review', 'repair', 'review']);
   assert.equal(reviewStatus((await fixture.load()).review!), 'approved');
   t.diagnostic("After valid evidence, inferred review passed review preparation and launched the independent reviewer; approval came only from its explicit verdict.");
 }

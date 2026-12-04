@@ -23,6 +23,7 @@ const VALID_PACKAGE_FILES = [
   'build/prompts/act-on-review.md',
   'build/prompts/draft.md',
   'build/prompts/execute.md',
+  'build/prompts/repair.md',
   'build/prompts/review.md',
   'build/px.mjs',
   'build/px.mjs.map',
@@ -74,6 +75,12 @@ test('package-content audit requires the release-metadata artifacts', () => {
       `${required} must be a required package file`,
     );
   }
+});
+
+test('package-content audit rejects an omitted repair prompt (PX-0054.02)', () => {
+  const repair = 'build/prompts/repair.md';
+  assert.ok(violationsFor(VALID_PACKAGE_FILES.filter(file => file !== repair))
+    .includes(`missing required package file: ${repair}`));
 });
 
 test('package-content audit rejects payload files outside build/ and the metadata allowlist', () => {

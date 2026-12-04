@@ -27,18 +27,19 @@
     },
     "integration": {
       "type": "object",
-      "description": "Repository integration authority. Omit the section to keep the default local mode, in which Parallix owns the merge into the primary branch.",
+      "description": "Optional local integration setting. Parallix lands changes into the configured primary branch.",
       "additionalProperties": true,
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["local", "github-publish", "github-pr"],
-          "description": "local: Parallix integrates into the configured primary branch (default, GitHub-unaware). github-publish: Parallix integrates locally and GitHub independently verifies the exact resulting commit before it publishes to the protected primary branch. github-pr: Parallix pushes a reviewable mission branch and GitHub/PR policy owns the final merge. Any other value is a configuration error."
+          "enum": ["local"],
+          "description": "Local integration is the default and only supported mode."
         }
       }
     },
     "adapters": {
       "type": "object",
+      "not": { "required": ["githubPublish"] },
       "additionalProperties": true,
       "properties": {
         "tasks": {
@@ -196,19 +197,6 @@
             }
           }
         },
-        "githubPublish": {
-          "type": "object",
-          "description": "Optional github-publish mode. Opt-in publication engine that publishes the exact locally-generated integration commit unchanged to a per-commit verification ref and advances origin/main only through the highest contiguous run of externally verified commits. Additive to the squash-merge integration path; unset keeps today's default behavior byte for byte.",
-          "additionalProperties": true,
-          "properties": {
-            "enabled": { "type": "boolean", "description": "Enable github-publish mode. When false or unset, the default squash-merge integration path runs unchanged and the publication engine is never invoked." },
-            "mainBranch": { "type": "string", "description": "Protected main branch the publication engine advances via fast-forward. Defaults to the repository's primary branch." },
-            "verificationRemote": { "type": "string", "description": "Git remote the exact integration commit is pushed to for external verification. Defaults to 'origin'." },
-            "verificationRefPrefix": { "type": "string", "description": "Ref path prefix under refs/ for the per-commit verification ref. Encodes the commit SHA, so each ref is unique. Defaults to 'github-publish'." },
-            "pollIntervalMs": { "type": "integer", "minimum": 1, "description": "Base interval between verification polls in milliseconds. Defaults to 30000." },
-            "maxPollAttempts": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum verification polls before giving up. null means poll indefinitely while GitHub is pending. Defaults to null." }
-          }
-        },
         "draft": {
           "type": "object",
           "description": "Optional draft hooks. When preDraftCommand is unset, `px draft` behaves exactly as it does without this section.",
@@ -289,6 +277,12 @@
                 "if": { "properties": { "agent": { "const": "codex" } } },
                 "then": { "properties": { "provider": { "const": "openai" } } }
               }
+            },
+            "routeFallbacks": {
+              "description": "Map a registered primary pin to a distinct registered target pin. The target is considered while the primary has an active effective block.",
+              "type": "object",
+              "propertyNames": { "pattern": "^[a-z][a-z0-9-]*:[A-Za-z0-9_.-]+/.+$" },
+              "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9-]*:[A-Za-z0-9_.-]+/.+$" }
             },
             "subagents": {
               "type": "object",

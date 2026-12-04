@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
 import { resolveConfiguration, resolveProcessConfiguration } from '../../../src/composition/config.js';
 import { randomUUID } from 'node:crypto';
@@ -98,6 +99,17 @@ test('composes explicit shared admission separately from disposable operator sto
   assert.equal(config.storage.parallixHome, '/fixture/operator');
   assert.equal(config.agents.customAdmissionHome, '/shared/leases');
   assert.equal(config.agents.customAdmissionRepository, '/canonical/repo');
+});
+
+test('relative operator state stays anchored to the caller across workflow checkouts (PX-0095.11)', () => {
+  const source = { PARALLIX_HOME: '../operator-state' };
+  const expected = path.resolve(source.PARALLIX_HOME);
+  const configuration = resolveConfiguration(source);
+
+  assert.equal(configuration.storage.parallixHome, expected);
+  assert.equal(configuration.forwardedEnvironment.PARALLIX_HOME, expected);
+  assert.equal(configuration.terminal.hostEnvironment.PARALLIX_HOME, expected);
+  assert.equal(source.PARALLIX_HOME, '../operator-state');
 });
 
 

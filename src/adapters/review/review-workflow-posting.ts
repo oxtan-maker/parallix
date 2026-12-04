@@ -16,13 +16,14 @@ import type { CreateEventFn } from './review-events.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
 import { missionId } from '../../domain/mission.js';
-import { currentReviewRound } from '../../domain/review.js';
+import type { AdmissionWaitOptions } from '../../application/admission-wait.js';
 import {
   claimReviewPublication,
   currentReviewPublication,
   governReviewPublication,
   markReviewPublication,
   parseReviewPublication,
+  recoverReviewPublicationEvent,
   reviewPublicationBody,
   reviewPublicationKey,
   reviewPublicationMarker,
@@ -72,9 +73,10 @@ async function recordPublicationResult(
 
 const CLAIM_CHANGED_ERROR = 'Review publication claim changed before its durable result could be recorded.';
 
+type PublicationResult = { ok: boolean; error?: string; claimBusy?: true };
 type PreparedPublication =
   | { ok: true; body: string; published: boolean; publication?: ReviewPublicationIdentity; claimToken?: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; claimBusy?: true };
 
 async function failedPreparation(
   slug: string,
@@ -134,7 +136,7 @@ async function preparePublication(
     return { ok: true, body: tagged, published: true, publication: governed };
   }
   if (claim === 'busy') {
-    return { ok: false, error: 'Review publication is already in progress.' };
+    return { ok: false, error: 'Review publication is already in progress.', claimBusy: true };
   }
   if (claim === 'missing') { return { ok: false, error: 'Durable review publication obligation disappeared before provider delivery.' }; }
   // A failed predecessor may have been accepted by the provider before its
@@ -195,7 +197,7 @@ export async function postWorkflowComment(
     missionStore?: MissionStore | null;
     configuration?: ParallixConfiguration;
   } & PublicationPostingOptions
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<PublicationResult> {
   const { log, error, readTokenFn, postCommentFn, buildMetadataFooterFn, readReviewStateFn } = postWorkflowCommentBindings(options);
   const rootDir = options.executionContext.missionWorktree;
   const branch = missionBranchName(slug, rootDir);
@@ -267,7 +269,7 @@ export async function postWorkflowReview(
     recordApprovalFn?: typeof recordApproval;
     configuration?: ParallixConfiguration;
   } & PublicationPostingOptions
-): Promise<{ ok: boolean; error?: string; skipped?: boolean; reason?: string; prAuthor?: unknown }> {
+): Promise<PublicationResult & { skipped?: boolean; reason?: string; prAuthor?: unknown }> {
   const { log, error, readTokenFn, postReviewFn, buildMetadataFooterFn, readReviewStateFn } = postWorkflowReviewBindings(options);
   const worktree = options.executionContext.missionWorktree;
   const branch = missionBranchName(slug, worktree);
@@ -312,7 +314,7 @@ async function postPreparedWorkflowReview(
     postReviewFn: typeof postReview; buildMetadataFooterFn: NonNullable<Parameters<typeof postWorkflowReview>[3]['buildMetadataFooterFn']>;
     log: (_message: string) => void; error: (_message: string) => void;
   },
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<PublicationResult> {
   const { options, missionStore, branch, token, reviewIdentity, worktree, postReviewFn, buildMetadataFooterFn, log, error } = context;
   const storedBody = options.publicationStoredBody ? message
     : message + await Promise.resolve(buildMetadataFooterFn(slug, worktree, missionStore));
@@ -374,10 +376,11 @@ async function retireSupersededPublication(
   slug: string,
   identity: ReviewPublicationIdentity,
   store: MissionStore,
-): Promise<boolean> {
+): Promise<boolean | null> {
   const claimToken = randomUUID();
   const claim = await claimReviewPublication(store, slug, identity, claimToken);
   if (claim === 'completed') { return true; }
+  if (claim === 'busy') { return null; }
   if (claim !== 'acquired') { return false; }
   return markReviewPublication(store, slug, reviewPublicationKey(identity), 'completed', null, claimToken);
 }
@@ -410,57 +413,63 @@ export async function recoverReviewPublications(
     postCommentFn?: typeof postComment;
     postReviewFn?: typeof postReview;
     getPrAuthorFn?: typeof getPrAuthor;
+    claimWait?: Pick<AdmissionWaitOptions, 'now' | 'pause' | 'signal'>;
     log?: (_message: string) => void;
     error?: (_message: string) => void;
   },
 ): Promise<{ ok: boolean; pending: number }> {
   const loaded = await options.missionStore.load(missionId(slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) { return { ok: true, pending: 0 }; }
-  const round = currentReviewRound(loaded.mission.review);
   const pending = loaded.mission.review.reviewEvents.filter(event => {
     const publication = parseReviewPublication(event.followUpReference);
     return publication && publication.eventType !== 'blocked_publication' && publication.state !== 'completed';
   });
   for (const event of pending) {
     const publication = parseReviewPublication(event.followUpReference)!;
-    const identity: ReviewPublicationIdentity = {
-      slug,
-      round: publication.round,
-      actor: publication.actor,
-      revision: publication.revision,
-      ...(publication.attempt ? { attempt: publication.attempt } : {}),
-      eventType: publication.eventType,
-      target: publication.target,
-    };
-    if (!currentReviewPublication(slug, publication, event, round)) {
-      if (!await retireSupersededPublication(slug, identity, options.missionStore)) {
-        options.error?.(`Could not retire superseded review publication: ${CLAIM_CHANGED_ERROR}`);
-        return { ok: false, pending: pending.length };
-      }
-      options.log?.(`Ignoring superseded review publication for round ${publication.round}; current round is ${round.number}.`);
-      continue;
-    }
-    const common = {
-      executionContext: options.executionContext,
-      missionStore: options.missionStore,
-      configuration: options.configuration,
-      reviewIdentity: publication.actor,
-      readTokenFn: options.readTokenFn,
-      getCommentsFn: options.getCommentsFn,
-      publication: identity,
-      publicationStoredBody: true,
-      log: options.log,
-      error: options.error,
-    };
-    const result = publication.target === 'review'
-      ? await postWorkflowReview(slug, event.verdict ?? 'comment', event.content, {
-        ...common,
-        postReviewFn: options.postReviewFn,
-        postCommentFn: options.postCommentFn,
-        getPrAuthorFn: options.getPrAuthorFn,
-      })
-      : await postWorkflowComment(slug, event.content, { ...common, postCommentFn: options.postCommentFn });
-    if (!result.ok) { return { ok: false, pending: pending.length }; }
+    const settled = await recoverReviewPublicationEvent(options.missionStore, slug, event.position, publication,
+      async ({ event, publication, round }) => {
+        const identity: ReviewPublicationIdentity = {
+          slug,
+          round: publication.round,
+          actor: publication.actor,
+          revision: publication.revision,
+          ...(publication.attempt ? { attempt: publication.attempt } : {}),
+          eventType: publication.eventType,
+          target: publication.target,
+        };
+        if (!currentReviewPublication(slug, publication, event, round)) {
+          const retired = await retireSupersededPublication(slug, identity, options.missionStore);
+          if (retired === null) { return null; }
+          if (!retired) {
+            options.error?.(`Could not retire superseded review publication: ${CLAIM_CHANGED_ERROR}`);
+            return false;
+          }
+          options.log?.(`Ignoring superseded review publication for round ${publication.round}; current round is ${round.number}.`);
+          return true;
+        }
+        const common = {
+          executionContext: options.executionContext,
+          missionStore: options.missionStore,
+          configuration: options.configuration,
+          reviewIdentity: publication.actor,
+          readTokenFn: options.readTokenFn,
+          getCommentsFn: options.getCommentsFn,
+          publication: identity,
+          publicationStoredBody: true,
+          log: options.log,
+          error: options.error,
+        };
+        const result = publication.target === 'review'
+          ? await postWorkflowReview(slug, event.verdict ?? 'comment', event.content, {
+            ...common,
+            postReviewFn: options.postReviewFn,
+            postCommentFn: options.postCommentFn,
+            getPrAuthorFn: options.getPrAuthorFn,
+          })
+          : await postWorkflowComment(slug, event.content, { ...common, postCommentFn: options.postCommentFn });
+        return result.claimBusy ? null : result.ok;
+      }, { ...options.claimWait, onWaiting: () => options.log?.(`Waiting for review publication in round ${publication.round} to settle.`) });
+    if (!settled) { return { ok: false, pending: pending.length }; }
   }
   return { ok: true, pending: pending.length };
 }

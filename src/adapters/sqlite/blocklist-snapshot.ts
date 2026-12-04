@@ -10,21 +10,25 @@
  * tested without opening a database.
  */
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
+import { agentRouteKey } from '../../domain/agents.js';
 
 /** A blocklist row as stored in SQLite (`agent_blocklist`). */
 export type StoredBlockEntry = AgentBlockEntry;
 
 /**
- * Persisted blocklist rows keyed by lower-case agent family, unchanged. The
+ * Persisted blocklist rows keyed by family or exact route. The
  * rows are interpreted at each selection, not here, so a timed block expires as
  * the clock advances without rematerializing. `null` (not this type) is used
  * elsewhere to signal the adapter is disabled and file readers should be used.
  */
 export type OperatorBlocklistOverlay = Readonly<Record<string, StoredBlockEntry>>;
 
-/** Key SQLite blocklist rows by family for synchronous lookup. */
+/** Key SQLite blocklist rows for synchronous selection. */
 export function materializeBlocklistSnapshot(
   entries: readonly StoredBlockEntry[],
 ): OperatorBlocklistOverlay {
-  return Object.fromEntries(entries.filter((entry) => !entry.route).map((entry) => [entry.agent.toLowerCase(), { ...entry }]));
+  return Object.fromEntries(entries.map(entry => {
+    const agent = entry.agent.toLowerCase();
+    return [entry.route ? agentRouteKey({ agent, ...entry.route }) : agent, { ...entry }];
+  }));
 }

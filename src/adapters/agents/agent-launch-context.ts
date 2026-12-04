@@ -33,8 +33,12 @@ export interface StartAgentOptions {
   worktree?: string;
   agent?: string;
   agentRoute?: AgentRoute;
+  /** Review recovery context to retain even when normal selection chooses another route. */
+  retainedMappedPrimary?: AgentRoute;
   env?: {[key: string]: string};
   exclude?: string[] | Set<string>;
+  /** Skip the last-resort draw from excluded families when separation is required. */
+  allowExcludedFallback?: boolean;
   onLimitHit?: (event: { agent: string; until: string; source?: string }) => unknown;
   launchAdmission?: import('../../application/ports/repair-agent-launch.js').AgentLaunchAdmission;
   launchHistory?: Pick<import('../../application/ports/operation-history.js').OperationalHistoryRepository, 'append'>;
@@ -54,6 +58,7 @@ export interface StartAgentOptions {
   selectAgentFn?: typeof selectAgent;
   resolveAgentModelFn?: typeof resolveAgentModel;
   isAgentBlockedFn?: (agent: string, route?: AgentBlockRoute) => boolean | Promise<boolean>;
+  readAgentBlockSnapshot?: () => Promise<(_agent: string, _route?: AgentBlockRoute) => boolean>;
   /** Checked application port for session markers (architecture migration cutover). */
   sessionMarkerPort?: SessionMarkerPort;
   /** Whether this launch may resume its normal session or requires fresh context. */
@@ -71,11 +76,9 @@ export interface StartAgentOptions {
    */
   unrefChild?: boolean;
   /**
-   * Refuse every fallback for the pinned `agent`. Used by work that a specific
-   * actor owns outright — conflict resolution belongs to the mission
-   * implementer (TASK-2294.01), so a blocked, saturated, unavailable,
-   * limit-hit or failed implementer must surface as an error instead of
-   * silently rerouting through `selectAgent`.
+   * Keep the pinned agent out of ordinary rerouting. A configured route
+   * mapping can still substitute a target for an actively blocked primary on
+   * implementation steps.
    */
   pinnedAgent?: boolean;
   /**
@@ -104,6 +107,7 @@ export type StartAgentLoopDeps = {
   log: AgentLog;
   selectAgentFn: typeof selectAgent;
   isAgentBlockedFn: NonNullable<StartAgentOptions['isAgentBlockedFn']>;
+  readAgentBlockSnapshot?: StartAgentOptions['readAgentBlockSnapshot'];
   assertAgentSupportedFn: typeof assertAgentSupported;
   resolveAgentModelFn: typeof resolveAgentModel;
   detectLimitHitFn: typeof detectLimitHit;
@@ -133,6 +137,8 @@ export type StartAgentLoopDeps = {
 export type StartAgentLoopState = {
   chosen: string | undefined;
   tried: Set<string>;
+  attemptedRoutes: Set<string>;
+  rejectedMappedTargets: Set<string>;
   launched: Set<string>;
   blocked: Set<string>;
   agentErrors: Map<string, AgentFailureDetails>;
@@ -142,7 +148,11 @@ export type StartAgentLoopState = {
 
 
 export type PreparedLaunch = {
+  readonly mappedRoutes?: import('../../application/run-launch-history.js').RunLaunch['mappedRoutes'];
   readonly readDeepInfraKey?: () => string | undefined;
+  readonly admitSpawn?: () => Promise<boolean>;
+  readonly dispatchObserver?: import('../process/spawn-tee.js').SpawnTeeOptions['dispatchObserver'];
+  readonly recheckRouteFallback?: () => Promise<boolean>;
   launcher: AgentLauncher;
   /** The runner the launcher actually implements; `chosen` can be a configured alias such as `custom`. */
   runner: string | null;

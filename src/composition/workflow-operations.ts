@@ -26,6 +26,7 @@ import { resolveWorktree } from '../adapters/git/worktree.js';
 import { observeMissionCheckout } from '../adapters/git/mission-execution-context.js';
 import { findLandedSquashOnBaseBranch } from '../adapters/cli/commands/landed-squash.js';
 import { openRunCapture } from '../adapters/filesystem/run-history-store.js';
+import { processLivenessObservation } from '../adapters/process/process-liveness.js';
 import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
 import type { createProductionApplicationServices } from './application-services.js';
 import { createMissionStore } from './mission-persistence.js';
@@ -36,7 +37,7 @@ import { workflowExecutionConfiguration } from './config.js';
 
 /** Admission owns a dedicated connection, never the HTTP graph's shared handle. */
 export async function composeWorkflowOperations(root: string, configuration: ParallixConfiguration, dispatcher: BoardCommandDispatcher,
-  dbPath: string, select: () => Promise<string>, cli: CliInvocation = cliInvocation(process.argv[1]), observe?: Parameters<typeof workflowCliObserver>[1] | false, eligible?: (_agent: string) => Promise<boolean>,
+  dbPath: string, select: (_slug: string) => Promise<string>, cli: CliInvocation = cliInvocation(process.argv[1]), observe?: Parameters<typeof workflowCliObserver>[1] | false, eligible?: (_agent: string) => Promise<boolean>,
   missionRepository: ResolvedMissionRepository = resolveMissionRepository(root)) {
   const db = new SqliteDatabaseAdapter(configuration);
   // Do not block the HTTP loop behind a worker's SQLite writer.
@@ -144,6 +145,7 @@ async function superviseWorkflow(id: string, operation: import('../application/p
     worktree: (dependencies.worktree ?? resolveWorktree)(operation.missionId) ?? root,
     identity: { repositoryId: operation.repositoryId, missionId: operation.missionId, role: operation.command.split(':')[0], family: null, attempt: null },
     runId, captureKind: 'coordinator', terminalHost: 'pipe',
+    supervisorLiveness: processLivenessObservation,
     redactor: resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor),
   });
   capture.correlateOperation(operation.id);
@@ -163,9 +165,13 @@ async function superviseWorkflow(id: string, operation: import('../application/p
     capture.finish({ exitCode: 1, signal: null, omissions: ['Workflow host failed before execution'] });
     throw error;
   }
-  await service.startupFailed(id, `Workflow executor exited before claiming ownership (exit ${result.exitCode ?? result.signal ?? 'unknown'})`);
-  await service.recover(id);
-  capture.finish({ ...result, sources: [{ kind: 'terminal-bytes', path: 'stdout', covers: 'complete workflow process output, including inherited child stdio', complete: true }], omissions: [] });
+  try {
+    // The failure report reads the retained transcript as soon as the operation settles.
+    capture.finish({ ...result, sources: [{ kind: 'terminal-bytes', path: 'stdout', covers: 'complete workflow process output, including inherited child stdio', complete: true }], omissions: [] });
+  } finally {
+    await service.startupFailed(id, `Workflow executor exited before claiming ownership (exit ${result.exitCode ?? result.signal ?? 'unknown'})`);
+    await service.recover(id);
+  }
   return result.exitCode ?? 1;
 }
 
@@ -232,8 +238,8 @@ export async function attachWorkflowOperations(root: string, configuration: Para
   const capabilities = graph.presentationCapabilities;
   const dbPath = (graph.operatorState.db as SqliteDatabaseAdapter | null)?.getPath();
   if (!capabilities || !dbPath) { return graph; }
-  const owned = await workflowAttachmentSystem.composeWorkflowOperations(root, configuration, capabilities.commandController, dbPath, async () => {
-    const selected = await graph.executePorts.agentExecution.select?.('');
+  const owned = await workflowAttachmentSystem.composeWorkflowOperations(root, configuration, capabilities.commandController, dbPath, async slug => {
+    const selected = await graph.executePorts.agentExecution.select?.(slug);
     if (!selected) { throw new Error('No configured execute agent'); } return selected;
   }, undefined, progress, agent => graph.executePorts.agentExecution.eligible(agent), graph.missionRepository);
   const { workflowFailureController } = await import('./workflow-cli.js');

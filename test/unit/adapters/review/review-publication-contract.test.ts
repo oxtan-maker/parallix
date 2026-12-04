@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
-import { postWorkflowComment, recoverReviewPublications } from '../../../../src/adapters/review/review-workflow-posting.js';
+import { postWorkflowComment, postWorkflowReview, recoverReviewPublications } from '../../../../src/adapters/review/review-workflow-posting.js';
 import { createEvent } from '../../../../src/adapters/review/review-events.js';
 import {
   claimReviewPublication,
+  markReviewPublication,
   parseReviewPublication,
   parseReviewPublicationBody,
   reviewPublicationBody,
@@ -137,6 +138,50 @@ test('accepted-then-interrupted publication recovers once from the provider mark
   assert.equal(posts, 1);
 });
 
+test('an accepted provider review settles across a second reviewer’s publication writes (PX-0095.11)', async () => {
+  const store = compareAndSwapPublicationStore();
+  const initial = await store.load();
+  const review = initial.mission.review!;
+  const identity = { ...publication, eventType: 'reviewer_outcome', target: 'review' } as const;
+  const sibling = { ...identity, actor: 'claude' };
+  const event = { ...review.reviewEvents[0]!, eventType: 'reviewer_outcome' as const, verdict: 'approve', content: 'Accepted' };
+  await store.save({ ...initial.mission, review: { ...review, reviewEvents: [
+    { ...event, followUpReference: reviewPublicationReference(identity) },
+    { ...event, position: 1, actor: sibling.actor, followUpReference: reviewPublicationReference(sibling) },
+  ] } }, initial.version);
+
+  let siblingWrites = 0;
+  const racingStore = {
+    ...store,
+    async save(next: Parameters<typeof store.save>[0], version: Parameters<typeof store.save>[1]) {
+      const state = parseReviewPublication(next.review?.reviewEvents[0]?.followUpReference)?.state;
+      if (state === 'completed' && siblingWrites < 2) {
+        const latest = await store.load();
+        const current = latest.mission.review!;
+        const firstWrite = siblingWrites++ === 0;
+        const claim = firstWrite ? { token: 'sibling-claim', claimedAt: new Date().toISOString() } : null;
+        await store.save({ ...latest.mission, review: { ...current, reviewEvents: [current.reviewEvents[0]!, {
+          ...current.reviewEvents[1]!, followUpReference: reviewPublicationReference(sibling, firstWrite ? 'publishing' : 'completed', null, claim),
+        }] } }, latest.version);
+      }
+      return await store.save(next, version);
+    },
+  };
+  const posts: { body: string }[] = [];
+  const options = { ...postingOptions(racingStore, posts), publication: identity, getPrAuthorFn: () => 'implementer',
+    postReviewFn: (_branch: string, _token: string, _outcome: string, body: string) => {
+      posts.push({ body });
+      return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+    },
+  };
+
+  assert.deepEqual(await postWorkflowReview(slug, 'approve', 'Accepted', options), { ok: true });
+  assert.equal(siblingWrites, 2);
+  assert.deepEqual(store.mission().review!.reviewEvents.map(row => parseReviewPublication(row.followUpReference)?.state), ['completed', 'completed']);
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 0 });
+  assert.equal(posts.length, 1, 'settlement retries never repeat the provider POST');
+});
+
 test('recovery settles the exact obligation when an earlier revision shares its coordinates (TASK-2870.02 F1)', async () => {
   const store = publicationStore();
   const loaded = await store.load();
@@ -192,12 +237,72 @@ test('overlapping initial and recovery publishers share one durable claim after 
   ]);
 
   assert.equal(initial.ok, false, 'a lost acknowledgement is not reported as provider success');
-  assert.equal(overlappingRecovery.ok, false, 'a busy claim is pending, not provider success');
+  assert.deepEqual(overlappingRecovery, { ok: true, pending: 1 }, 'recovery waits and reconciles the accepted event');
   assert.equal(posts, 1, 'overlap cannot pass the provider marker check twice');
   assert.equal(comments.length, 1, 'the accepted event has one visible provider entry');
 
-  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 1 });
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 0 });
   assert.equal(posts, 1, 'the marker reconciles the lost acknowledgement without another post');
+  assert.equal(parseReviewPublication(store.mission().review!.reviewEvents[0]!.followUpReference)?.state, 'completed');
+});
+
+test('review recovery waits for a live publisher and delivers the second obligation (PX-0095.07)', async () => {
+  const store = publicationStore();
+  const { mission, version } = await store.load();
+  const review = mission.review!;
+  const first = review.reviewEvents[0]!;
+  const second = { ...publication, eventType: 'reviewer_outcome' } as const;
+  await store.save({ ...mission, review: { ...review, reviewEvents: [first,
+    { ...first, position: 1, eventType: second.eventType, followUpReference: reviewPublicationReference(second) },
+  ] } }, version);
+  const token = 'live-first-publisher';
+  assert.equal(await claimReviewPublication(store, slug, publication, token), 'acquired');
+  const comments: { body: string }[] = [];
+  const options = { ...postingOptions(store, comments), claimWait: {
+    pause: async () => {
+      assert.equal(comments.length, 0, 'recovery does not post while the live owner holds its claim');
+      comments.push({ body: reviewPublicationBody('first publication', publication) });
+      assert.equal(await markReviewPublication(store, slug, reviewPublicationKey(publication), 'completed', null, token), true);
+    },
+  }, postCommentFn: (_branch: string, _token: string, body: string) => {
+    comments.push({ body });
+    return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+  } };
+
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 2 });
+  assert.deepEqual(comments.map(comment => parseReviewPublicationBody(comment.body)?.eventType), ['reviewer_findings', 'reviewer_outcome']);
+  assert.deepEqual(store.mission().review!.reviewEvents.map(event => parseReviewPublication(event.followUpReference)?.state), ['completed', 'completed']);
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 0 });
+});
+
+test('review recovery reconciles a claim that settled between the refusal and the next read (PX-0095.07)', async () => {
+  const store = publicationStore();
+  const comments: { body: string }[] = [];
+  const token = 'racing-publisher';
+  let started = false;
+  let settlement: Promise<boolean> | undefined;
+  const racingStore = { ...store, async load() {
+    if (settlement) { assert.equal(await settlement, true); }
+    return store.load();
+  } };
+  const result = await recoverReviewPublications(slug, {
+    ...postingOptions(racingStore, comments), claimWait: { pause: async () => {} },
+    getCommentsFn: async () => {
+      if (!started) {
+        started = true;
+        assert.equal(await claimReviewPublication(store, slug, publication, token), 'acquired');
+      }
+      return [...comments];
+    },
+    error: message => {
+      assert.match(message, /Review publication is already in progress/);
+      comments.push({ body: reviewPublicationBody('first publication', publication) });
+      settlement = markReviewPublication(store, slug, reviewPublicationKey(publication), 'failed', 'Lost acknowledgement', token, true);
+    },
+    postCommentFn: () => assert.fail('the provider already accepted the event'),
+  });
+  assert.deepEqual(result, { ok: true, pending: 1 });
+  assert.equal(comments.length, 1);
   assert.equal(parseReviewPublication(store.mission().review!.reviewEvents[0]!.followUpReference)?.state, 'completed');
 });
 
@@ -281,14 +386,17 @@ test('publication recovery retires a superseded round without another provider m
 
 test('publication recovery cannot retire a superseded event under another live claim (TASK-2870.02 F1)', async () => {
   const store = publicationStore();
-  assert.equal(await claimReviewPublication(store, slug, publication, 'claim-owner'), 'acquired');
+  let now = Date.now();
+  assert.equal(await claimReviewPublication(store, slug, publication, 'claim-owner', new Date(now + 1000)), 'acquired');
   const loaded = await store.load();
   const review = loaded.mission.review!;
   await store.save({ ...loaded.mission, review: { ...review, rounds: [{ ...review.rounds[0]!,
     number: 12, subject: { ...review.rounds[0]!.subject, revision: changeRevision('new-head') },
   }] as typeof review.rounds } }, loaded.version);
 
-  assert.deepEqual(await recoverReviewPublications(slug, postingOptions(store, [])), { ok: false, pending: 1 });
+  assert.deepEqual(await recoverReviewPublications(slug, { ...postingOptions(store, []), claimWait: {
+    now: () => now, pause: async delay => { now += delay; },
+  } }), { ok: false, pending: 1 });
   const durable = parseReviewPublication(store.mission().review!.reviewEvents[0]!.followUpReference)!;
   assert.equal(durable.state, 'publishing');
   assert.equal(durable.claim, 'claim-owner');
@@ -559,4 +667,32 @@ test('repeated local persistence keeps one event for the publication identity (P
     assert.equal(result.ok, true);
   }
   assert.equal(store.mission().review!.reviewEvents.length, before, 'the publication key is the local idempotency key');
+});
+
+test('a reviewer’s findings are appended once across two concurrent Mission writes (PX-0095.11)', async () => {
+  const store = compareAndSwapPublicationStore();
+  const sibling = { ...publication, actor: 'claude' };
+  let concurrentWrites = 0;
+  const racingStore = {
+    ...store,
+    async save(next: Parameters<typeof store.save>[0], version: Parameters<typeof store.save>[1]) {
+      if (concurrentWrites < 2) {
+        const latest = await store.load();
+        const review = latest.mission.review!;
+        const event = { ...review.reviewEvents[0]!, position: review.reviewEvents.length,
+          followUpReference: reviewPublicationReference({ ...publication, attempt: `first-reviewer-${++concurrentWrites}` }) };
+        await store.save({ ...latest.mission, review: { ...review, reviewEvents: [...review.reviewEvents, event] } }, latest.version);
+      }
+      return await store.save(next, version);
+    },
+  };
+  const spec = { content: '## F1: Independent findings', round: sibling.round, phase: 'reviewing' as const,
+    actor: sibling.actor, followUpReference: reviewPublicationReference(sibling) };
+  const options = postingOptions(racingStore, []);
+
+  assert.equal((await createEvent(slug, 'reviewer_findings', spec, options)).ok, true);
+  assert.equal((await createEvent(slug, 'reviewer_findings', spec, options)).ok, true);
+  const events = store.mission().review!.reviewEvents;
+  assert.equal(events.length, 4, 'both concurrent writes and the original event are retained');
+  assert.deepEqual(events.filter(row => row.actor === sibling.actor).map(row => row.position), [3]);
 });

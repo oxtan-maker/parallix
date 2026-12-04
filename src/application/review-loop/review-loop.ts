@@ -21,11 +21,12 @@ import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
 import { reconciledHumanFeedback, runPolicyTestsAction, runSelectedTestsRepair, type PolicyTestsStep } from './policy-action.js';
 import { DEFAULT_REBOUNDS_PER_ROUND, operatorOverridesRound, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
-import { entryHasHumanEscalation, recoverApprovalAfterPreparation, reviewRequestAfterPreparation, routeVerificationAction, type Start } from './entry-route.js';
+import { recoverApprovalAfterPreparation, reviewRequestAfterPreparation, routeVerificationAction, settleResumedApproval, stopIfReviewEscalated, stopIfReviewRebasePaused, type Start } from './entry-route.js';
 import { abortConcurrentPolicyRound, settleConcurrentPolicyRound, type ConcurrentAgentVerdict } from './concurrent-policy-round.js';
 import { effectiveReviewActionLimit, isReviewActionLimitReached, loadReviewActionCount, reserveOperatorFreshRound } from './action-limit.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../ports/review-action-history.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
+import { resumeRecordedRejection } from './provider-observations.js';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 type RoundResult = 'stop' | 'next-round' | 'revoked' | 'replan' | 'approved' | 'repaired';
@@ -120,6 +121,8 @@ async function performStartReviewPreparation(start: Start, implementer: string, 
   }
   if (!reviewPreparation?.ok) {
     await reportFailedStartReviewPreparation(start, implementer, reviewPreparation || {}, ports, out);
+    const diagnostic = reviewPreparation?.error;
+    if (typeof diagnostic === 'string' && diagnostic) { await ports.output.onAutonomousStop?.(diagnostic); }
     out.exit(1);
     return null;
   }
@@ -170,22 +173,6 @@ async function startState(persisted: ReviewLoopState | null, identity: { reviewe
     out.emit({ kind: 'review-resumed', round: state.round, phase: state.phase });
   }
   return state;
-}
-
-/** Replay a recorded judgment before bookkeeping checks its completed lane. */
-async function settleResumedApproval(state: ReviewLoopState, ports: ReviewLoopPorts): Promise<void> {
-  if (state.phase !== 'approved' || !ports.missionStore) { return; }
-  // The replay also asks the lifecycle owner for the review → integration boundary. While a policy
-  // scheduler owns this entry, that boundary is its request to make, so the replay only re-attests the
-  // verdict here; moving the lane on entry would schedule a candidate the policy never selected.
-  if (ports.policyActions) { return; }
-  const loaded = await ports.missionStore.load(missionId(state.slug));
-  if (loaded.kind !== 'found' || !loaded.mission.review) { return; }
-  const round = currentReviewRound(loaded.mission.review);
-  if (round.number !== state.round || round.startedAt !== state.startedAt || round.decision?.kind !== 'approved') { return; }
-  const decision = round.decision;
-  await ports.state.recordApproval(state, { disposition: 'APPROVED', revision: decision.revision ?? null,
-    decidedAt: decision.decidedAt, comment: decision.comment });
 }
 
 /**
@@ -280,6 +267,7 @@ async function runRound(context: LoopContext, attempt: number, selected: PolicyT
   context.emit({ kind: 'round-started', attempt: attempt, actionLimit: effectiveReviewActionLimit(context) });
   if (attempt > context.state.round) { context.state.advanceRound(); }
   const round = new ReviewRound(attempt, context);
+  await resumeRecordedRejection(context);
   const humanFeedback = await reconciledHumanFeedback(context);
   // Human correction is newer authority than a provider approval; enter fixing directly.
   const corrected = await handleHumanCorrection(context, round, humanFeedback);
@@ -321,11 +309,8 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   const start = reviewStart(request);
   const actionLimit = request.actionLimit ?? DEFAULT_REVIEW_ACTION_LIMIT;
   let persisted = await ports.state.read();
-  if (entryHasHumanEscalation(persisted)) {
-    ports.output.error(`Review entry blocked for ${slug}: ${persisted.metadata.humanEscalationReason}. Operator recovery: px review ${slug}.`);
-    out.exit(1);
-    return;
-  }
+  if (await stopIfReviewEscalated(start, persisted, ports, out)) { return; }
+  if (await stopIfReviewRebasePaused(start, ports, out)) { return; }
   persisted = await resetAtEntry(request, persisted, ports, out);
   const implementer = await resolveImplementer(slug, request.implementer, persisted, ports, out, start.dryRun);
   if (await stopsOnMissingTaskFile(slug, ports, out)) { return; }
@@ -356,12 +341,12 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
     ...(request.operatorInvocation ? { recoverApprovalAfterPreparation: () => recoverApprovalAfterPreparation(request, start, state, ports, out) } : {}),
     ...loopSettings(request),
     initialRound: state.round,
-    escalateToHumanReview: async reason => {
+    escalateToHumanReview: async (reason, diagnostic = reason) => {
       state.disposition = state.disposition || reason;
       state.metadata = { ...state.metadata, humanEscalationReason: reason, humanEscalatedAt: new Date().toISOString() };
       await ports.state.persist(state);
       // The mission now waits on a human; publish why (TASK-2373 SC10).
-      await ports.output.onAutonomousStop?.(reason);
+      await ports.output.onAutonomousStop?.(diagnostic);
       out.emit({ kind: 'reviewer-escalated', reason: reason });
     },
   };
@@ -469,9 +454,13 @@ async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' |
   if (loaded.kind !== 'found') { return false; }
   const { mission } = loaded;
   const { review } = mission;
-  if (!review?.rounds?.length || !reviewPreparationNeeded(mission)) { return false; }
+  if (!review?.rounds?.length) { return false; }
+  // Verification resumed from active must submit its recorded approval under the Review lane first.
+  const status = reviewStatus(review);
+  if (mission.status === 'active' && status === 'approved') { return true; }
+  if (!reviewPreparationNeeded(mission)) { return false; }
   return isContinue || mission.status === 'review' && !skipReviewPreparation
-    || reviewStatus(review) === 'ready-for-next-round'
+    || status === 'ready-for-next-round'
     || pendingTestsRepairHandoff(mission, ports.worktree, ports.preReview.sameReviewedChange) !== null;
 }
 

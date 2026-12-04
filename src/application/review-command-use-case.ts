@@ -8,7 +8,9 @@ import {
   NO_EXECUTION_ACTIVITY,
   isNestedWorkPublisher,
   reviewLoopPublisher,
+  type ExecutionActivityIntent,
   type ExecutionActivityPort,
+  type NestedWorkPublisher,
 } from './recording/execution-activity-recorder.js';
 
 /** CLI-independent orchestration of the domain-selected review lifecycle operation. */
@@ -91,37 +93,59 @@ export class ReviewCommandUseCase {
     if (nested) { await nested.running(phase, `${summary} (inside ${nested.parent.summary})`); }
     else { await bestEffort(() => this._currentWork.running(publication)); }
     const exits = observeCommandExits(context.options);
+    const publisher = reviewLoopPublisher(this._currentWork, {
+      slug: context.slug, operationId: publication.operationId,
+    });
+    let blocker: string | null = null;
+    const exitBlocker = (code: number) => exits.reason() ?? blocker ?? `${summary} exited with status ${code}`;
     const options = {
       ...context.options,
       ...exits.options,
-      ...reviewLoopPublisher(this._currentWork, {
-        slug: context.slug,
-        operationId: publication.operationId,
-      }),
+      ...publisher,
+      onAutonomousStop: async (reason: string) => {
+        blocker = reason;
+        await publisher.onAutonomousStop(reason);
+      },
     };
     try {
       await this.invoke({ ...context, options }, operation);
+      if (blocker && exits.failure() === null) { throw new Error(blocker); }
     } catch (error) {
-      if (nested) { await nested.resume(); throw error; }
-      if (exits.terminatedWith(error)) {
-        const failed = exits.failure();
-        if (failed === null) { await bestEffort(() => this._currentWork.ended(publication)); }
-        else { await bestEffort(() => this._currentWork.blocked(publication, `${summary} exited with status ${failed}`)); }
-        throw error;
-      }
-      const reason = error instanceof Error ? error.message : 'review operation cannot continue autonomously';
-      await bestEffort(() => this._currentWork.blocked(publication, reason));
-      throw error;
+      throw await this.settleReviewException(error, publication, nested, exits, blocker, exitBlocker);
     }
-    if (nested) { await nested.resume(); return; }
+    if (nested) {
+      await nested.resume();
+      const reason = exits.reason() ?? blocker;
+      if (reason && exits.failure() !== null) { throw new Error(reason); }
+      return;
+    }
     // An injected exit that does not terminate the process still reports a
     // failure: it is published as one, never as a finished review.
     const failed = exits.failure();
     if (failed !== null) {
-      await bestEffort(() => this._currentWork.blocked(publication, `${summary} exited with status ${failed}`));
+      await bestEffort(() => this._currentWork.blocked(publication, exitBlocker(failed)));
       return;
     }
     await bestEffort(() => this._currentWork.ended(publication));
+  }
+
+  private async settleReviewException(error: unknown, publication: ExecutionActivityIntent, nested: NestedWorkPublisher | null,
+    exits: ReturnType<typeof observeCommandExits>, blocker: string | null, exitBlocker: (_code: number) => string): Promise<unknown> {
+    if (nested) {
+      await nested.resume();
+      const reason = exits.reason() ?? blocker;
+      // The integration owner needs the blocker before the nested exit becomes a code.
+      return reason && exits.failure() !== null && exits.terminatedWith(error) ? new Error(reason) : error;
+    }
+    if (exits.terminatedWith(error)) {
+      const failed = exits.failure();
+      if (failed === null) { await bestEffort(() => this._currentWork.ended(publication)); }
+      else { await bestEffort(() => this._currentWork.blocked(publication, exitBlocker(failed))); }
+      return error;
+    }
+    const reason = error instanceof Error ? error.message : 'review operation cannot continue autonomously';
+    await bestEffort(() => this._currentWork.blocked(publication, reason));
+    return error;
   }
 }
 

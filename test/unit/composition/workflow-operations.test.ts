@@ -36,7 +36,7 @@ function fixture(reserved = true, claimed = false, settled = true, liveness: fal
   return { events, dependencies, service };
 }
 
-test('executor exit before claim settles accepted intent instead of relaunching (TASK-2750 F1)', async () => {
+test('executor exit before claim retains diagnostics before settling the accepted intent (TASK-2750 F1)', async () => {
   const f = fixture();
   const code = await runWorkflowWorker('operation', '/unused', resolveConfiguration({}), false,
     async () => { throw new Error('Supervisor must not build the application graph'); }, f.dependencies);
@@ -45,7 +45,20 @@ test('executor exit before claim settles accepted intent instead of relaunching 
   assert.equal(operation.phase, 'blocked');
   assert.equal(operation.generation, 0);
   assert.match(operation.reason!, /before claiming.*17/);
-  assert.deepEqual(f.events, ['blocked', 'capture-ended', 'closed']);
+  assert.deepEqual(f.events, ['capture-ended', 'blocked', 'closed']);
+});
+
+test('failure to finish the transcript still settles the unclaimed intent (PX-0095.11)', async () => {
+  const f = fixture();
+  await assert.rejects(runWorkflowWorker('operation', '/unused', resolveConfiguration({}), false,
+    async () => { throw new Error('Supervisor must not build the application graph'); }, {
+      ...f.dependencies,
+      capture: (() => ({ correlateOperation() {}, finish() { throw new Error('Capture storage unavailable'); } })) as never,
+    }), /Capture storage unavailable/);
+  const operation = await f.service.operation();
+  assert.equal(operation.phase, 'blocked');
+  assert.match(operation.reason!, /before claiming.*17/);
+  assert.deepEqual(f.events, ['blocked', 'closed']);
 });
 
 test('losing supervisors build no graph, capture or executor (TASK-2750 F3)', async () => {
@@ -71,7 +84,7 @@ for (const settled of [true, false]) {
     assert.equal(operation.phase, settled ? 'interrupted' : 'stopping');
     assert.equal(operation.generation, 1);
     assert.match(operation.reason!, settled ? /owner exited at generation 1.*resum/i : /ownership is uncertain/i);
-    assert.deepEqual(f.events, [settled ? 'interrupted' : 'stopping', 'capture-ended', 'closed']);
+    assert.deepEqual(f.events, ['capture-ended', settled ? 'interrupted' : 'stopping', 'closed']);
   });
 }
 

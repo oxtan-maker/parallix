@@ -14,6 +14,7 @@ import { loadWebAssets } from '../../src/adapters/web/asset-store.js';
 import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
+import { SqliteWorkflowOperationStore } from '../../src/adapters/sqlite/workflow-operation-store.js';
 import { fixtureMission } from './mission-builders.js';
 import { resolveCanonicalRepositoryId } from '../../src/adapters/git/repository-identity.js';
 import { applyReviewerCommand, startReview, changeRevision, ConfiguredReviewerEligibility } from '../../src/domain/review.js';
@@ -89,7 +90,8 @@ if (process.argv[2]?.startsWith('--workflow-')) {
     await database.open({ path: path.join(home, 'parallix.db') });
     await new SqliteMigrationRunner(database).applyPending(loadDefaultMigrations());
     const store = new SqliteMissionStore(database);
-    await store.save(fixtureMission(slug, { repositoryId: resolveCanonicalRepositoryId(root), status: 'review', labels: missionLabels(['user_value']), assignee: agentFamily('codex'),
+    const repositoryId = resolveCanonicalRepositoryId(root);
+    await store.save(fixtureMission(slug, { repositoryId, status: 'review', labels: missionLabels(['user_value']), assignee: agentFamily('codex'),
       brief: { goal: 'Land disposable payload', why: 'Observe public web integration', scope: 'payload', outOfScope: ['operator state'] }, review }), null);
     child = fork(source, ['--host', path.resolve('build/web')], { cwd: root, execArgv: ['--import', tsx],
       env: { PATH: process.env.PATH, HOME: parent, PARALLIX_HOME: home, PRIMARY_WORKTREE: root, PARALLIX_NO_TUI: '1', DEBUG: '1' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
@@ -117,6 +119,8 @@ if (process.argv[2]?.startsWith('--workflow-')) {
       console.error(history);
     }
     assert.equal(operation!.phase, 'completed');
+    const operationRecord = await new SqliteWorkflowOperationStore(database, repositoryId).get(admitted.body.value.operationId);
+    assert.equal(operationRecord?.actor, 'board', 'the authenticated Board actor survives durable admission');
     const after = await new Promise<{ cwd: string }>(resolve => { child!.once('message', message => resolve(message as never)); child!.send('cwd'); });
     assert.equal(after.cwd, info.cwd);
     assert.equal(fs.readFileSync(path.join(root, 'payload.txt'), 'utf8'), 'landed from the web\n');

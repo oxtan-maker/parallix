@@ -276,5 +276,10 @@ export async function assertBundleShell(t: test.TestContext): Promise<void> {
     await stopHost(host);
   }
   await assert.rejects(() => get(`${host.origin}/`), 'the host and session must be unreachable once the px process has exited');
+  const coverageDir = process.env.NODE_V8_COVERAGE;
+  if (coverageDir) {
+    assert.equal(fs.readdirSync(coverageDir).some(file => file.startsWith(`coverage-${host.child.pid}-`)), false,
+      'the source-free host does not write discarded V8 ranges');
+  }
 }
 

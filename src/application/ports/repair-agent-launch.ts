@@ -4,6 +4,7 @@ import type { AgentLaunchResult } from './agent-launch-result.js';
 export interface ReboundLaunchOptions extends Record<string, unknown> {
   prompt: string | ((agent: string) => string);
   agent?: string;
+  agentRoute?: import('../../domain/agents.js').AgentRoute;
   worktree?: string;
   slug?: string;
   role?: string;

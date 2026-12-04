@@ -83,11 +83,11 @@ async function runPreReviewApproveGates(slug: string, worktree: string, configur
   return false;
 }
 
-/** Record the request-changes decision on the Review aggregate. Returns true when the outcome must stop. */
-async function recordRequestChangesDecision(slug: string, outcome: string, message: string, options: SubmitReviewOptions, log: (_msg: string) => void, error: (_msg: string) => void): Promise<boolean> {
+/** Record the request before publishing or mirroring it. */
+async function recordRequestChangesDecision(slug: string, outcome: string, message: string, options: SubmitReviewOptions, log: (_msg: string) => void, error: (_msg: string) => void): Promise<'publish' | 'answered' | 'failed'> {
   if (!options.missionStore) {
     error(fmt.status('FAIL', `No Mission authority bound for ${slug}; the review decision cannot be recorded.`));
-    return true;
+    return 'failed';
   }
   const recordRequestedChangesFn = options.recordRequestedChangesFn || recordRequestedChanges;
   const decision = await recordRequestedChangesFn(slug, {
@@ -98,12 +98,13 @@ async function recordRequestChangesDecision(slug: string, outcome: string, messa
   }, { missionStore: options.missionStore, lifecycleService: options.lifecycleService });
   if (decision.outcome === 'failed') {
     error(fmt.status('FAIL', `Review outcome "${outcome}" could not be recorded for ${slug}: ${decision.diagnostic}`));
-    return true;
+    return 'failed';
   }
   if (decision.outcome === 'unchanged') {
     log(fmt.status('INFO', `Review outcome "${outcome}" for ${slug} already recorded (${decision.reason}).`));
+    if (decision.requestAlreadyAnswered) { return 'answered'; }
   }
-  return false;
+  return 'publish';
 }
 
 type ApprovalDecisionResult = { stop: boolean; awaitingApprovals: number };
@@ -197,9 +198,7 @@ export async function submitReviewRound(
   }
 
   const worktree = options.executionContext.missionWorktree;
-  if (outcome === 'approve' && options.recordHumanPass && !options.revision) {
-    options = { ...options, revision: headRevision(worktree) };
-  }
+  options = bindHumanPassRevision(outcome, options, worktree);
   const providerEnabled = isReviewProviderEnabledFn(worktree);
 
   // Repository-configured pre-review gates (TASK-2457). A gate that exits
@@ -214,9 +213,10 @@ export async function submitReviewRound(
   // is what returns the mission to the implementer and leaves the round able to
   // be resolved and advanced; the flat review-state write below cannot express
   // it, because it carries no findings.
-  if (outcome === 'request-changes' && await recordRequestChangesDecision(slug, outcome, message, options, log, error)) {
-    exit(1);
-    return;
+  if (outcome === 'request-changes') {
+    const decision = await recordRequestChangesDecision(slug, outcome, message, options, log, error);
+    if (decision === 'failed') { exit(1); return; }
+    if (decision === 'answered') { return; }
   }
 
   // Provider-backed approval is recorded only after a successful publication.
@@ -230,6 +230,13 @@ export async function submitReviewRound(
   }
 
   await submitProviderReview(slug, outcome, message, worktree, options, log, error, exit);
+}
+
+function bindHumanPassRevision(outcome: string, options: SubmitReviewOptions, worktree: string): SubmitReviewOptions {
+  if (outcome === 'approve' && options.recordHumanPass && !options.revision) {
+    return { ...options, revision: headRevision(worktree) };
+  }
+  return options;
 }
 
 async function submitLocalReview(slug: string, outcome: string, message: string, worktree: string, options: SubmitReviewOptions, log: (_msg: string) => void, error: (_msg: string) => void, exit: (_code: number) => void): Promise<void> {

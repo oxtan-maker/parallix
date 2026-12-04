@@ -5,7 +5,7 @@
  */
 import type { IntegrationReviewSnapshot, IntegrationPullRequest, IntegrationApproval, IntegrationMissionFacts } from '../ports/integration-records.js';
 import { backlogMirrorOwnership, missionId, type BacklogMirrorOwnership } from '../../domain/mission.js';
-import { baseTaskSlug } from './support.js';
+import { abortWith, baseTaskSlug } from './support.js';
 import type { MissionStore } from '../domain-ports.js';
 import type { LiveMissionExecutionContext } from '../ports/mission-execution-context.js';
 import type { IntegrateGitRunner, IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
@@ -51,6 +51,13 @@ function composeIntegrationContextBuilderDependencies(ports: IntegrateWorkflowPo
 
   const { missionPaths, backlog, forgejo, landing } = ports;
   return { ports, missionPaths, backlog, forgejo, landing };
+}
+
+function integrationApproval(providerEnabled: boolean, approval: IntegrationApproval, state: IntegrationReviewSnapshot | null): IntegrationApproval {
+  if (!providerEnabled || approval.ok) { return approval; }
+  return state?.phase === 'approved' && state.disposition === 'APPROVED'
+    ? { ok: true, reviewState: 'APPROVED', source: 'local-review-state' }
+    : approval;
 }
 
 export function createIntegrationContextBuilder(ports: IntegrateWorkflowPorts) {
@@ -139,14 +146,16 @@ class IntegrationContextBuilder {
       ? await Promise.resolve(readReviewStateFn(slug, resolvedBaseWorktree, missionStore))
       : null;
     const forgejoState = await this.forgejoContext(forgejoEnabled, taskAssignee, slug, branch, reviewState, readTokenFn, getPrStatusFn, getLatestReviewDecisionFn, checkout);
-    const approval = !forgejoEnabled || forgejoState.approval.ok
-      ? forgejoState.approval
-      : reviewState?.phase === 'approved' && reviewState.disposition === 'APPROVED'
-        ? { ok: true, reviewState: 'APPROVED', source: 'local-review-state' }
-        : forgejoState.approval;
+    const approval = integrationApproval(forgejoEnabled, forgejoState.approval, reviewState);
 
     const mainBranch = gitFn(['-C', resolvedBaseWorktree, 'branch', '--show-current']).stdout.trim();
-    const mainStatus = gitFn(['-C', resolvedBaseWorktree, 'status', '--short']).stdout.trim();
+    const mainStatus = gitFn(['-C', resolvedBaseWorktree, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
+    if (mainStatus.status !== 0) {
+      const cause = mainStatus.stderr.trim().split('\n')[0] || 'git status failed';
+      throw abortWith(this.dependencies.landing, `Could not inspect uncommitted changes in ${resolvedBaseWorktree} (${cause}). Resolve the Git error before retrying integration.`);
+    }
+    // Keep the leading index-status column and preserve whitespace in file names.
+    const mainDirtyEntries = mainStatus.stdout.split('\0').filter(Boolean);
 
     return {
       slug,
@@ -174,8 +183,8 @@ class IntegrationContextBuilder {
       baseBranch: resolvedBaseBranch,
       baseWorktree: resolvedBaseWorktree,
       mainBranch,
-      mainDirtyEntries: mainStatus.length > 0 ? mainStatus.split('\n').filter(Boolean) : [],
-      mainDirty: mainStatus.length > 0,
+      mainDirtyEntries,
+      mainDirty: mainDirtyEntries.length > 0,
     };
   }
 

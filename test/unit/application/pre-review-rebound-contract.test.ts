@@ -402,10 +402,12 @@ describe("Declared gate rebounce and review-loop resume —", () => {
   });
 });
 
-for (const scenario of ['same entry', 'restart', 'gate moves checkout'] as const) {
-  test(`pre-review repair respects the submitted handoff round (${scenario}, TASK-2878 F15)`, async () => {
+for (const scenario of ['same entry', 'restart', 'gate moves checkout', 'repair fallback to reviewer'] as const) {
+  const provenance = scenario === 'repair fallback to reviewer' ? 'PX-0036.02' : 'TASK-2878 F15';
+  test(`pre-review repair respects the submitted handoff round (${scenario}, ${provenance})`, async () => {
     const slug = 'review-start-pre-review-repair';
     const { store, fake, branch, repaired, order } = await repairedCandidateFixture(slug);
+    const originalRoles = currentReviewRound(store.mission().review!);
     const gateRepairRevision = 'verified-gate-repair';
     const command = 'npm test';
     const reason = gateFailureReason({ ok: false, area: 'all', command, exitCode: 1, stdout: 'regression', stderr: '' });
@@ -431,9 +433,17 @@ for (const scenario of ['same entry', 'restart', 'gate moves checkout'] as const
       if (input.role === 'implementer') {
         assert.equal(store.mission().status, 'active');
         branch.head = gateRepairRevision;
+        if (scenario === 'repair fallback to reviewer') {
+          await launch(input);
+          return { agent: originalRoles.reviewer, result: { status: 0 } };
+        }
       } else {
         assert.equal(store.mission().status, 'review');
         assert.equal(currentReviewRound(store.mission().review!).subject.revision, gateRepairRevision);
+        if (scenario === 'repair fallback to reviewer') {
+          assert.equal(input.agent, originalRoles.implementer);
+          assert.equal(currentReviewRound(store.mission().review!).reviewer, originalRoles.implementer);
+        }
       }
       return launch(input);
     };
@@ -463,6 +473,10 @@ for (const scenario of ['same entry', 'restart', 'gate moves checkout'] as const
     const review = store.mission().review!;
     assert.equal(review.rounds.length, 2);
     assert.equal(currentReviewRound(review).subject.revision, gateRepairRevision);
+    if (scenario === 'repair fallback to reviewer') {
+      assert.equal(store.mission().assignee, originalRoles.reviewer);
+      assert.equal(currentReviewRound(review).implementer, originalRoles.reviewer);
+    }
     const previous = review.rounds[0].decision;
     assert.equal(previous?.kind === 'approved' && previous.revocation?.cause?.kind, 'completed-tests-repair');
   });

@@ -191,7 +191,7 @@ test('same-phase test gates run one command tree at a time at capacity one (TASK
 
 test('resource waiters leave phase capacity to producers and reserve nothing across dependencies (TASK-2840)', async t => {
   const { root, run } = await resourceFixture(t, { resources: { test: 1 } });
-  const awaitFile = (file: string) => `for i in $(seq 100); do test -f ${file} && exit 0; sleep 0.01; done; exit 1`;
+  const awaitFile = (file: string) => `for ((i = 0; i < 100; i++)); do test -f ${file} && exit 0; sleep 0.01; done; exit 1`;
   const parallel = await run([
     { key: 'unit', command: awaitFile('build-done'), order: 0, resource: 'test' },
     { key: 'integration-ci', command: 'true', order: 1, resource: 'test' },

@@ -20,6 +20,7 @@ const reviewPreparation = mockModule<typeof import('../../../src/adapters/cli/co
 const repair = mockModule<typeof import('../../../src/adapters/cli/commands/repair-review-preparation.js')>('../../../src/adapters/cli/commands/repair-review-preparation.js', import.meta.url);
 const execution = mockModule<typeof import('../../../src/adapters/git/mission-execution-context.js')>('../../../src/adapters/git/mission-execution-context.js', import.meta.url);
 const integration = mockModule<typeof import('../../../src/adapters/cli/commands/integrate.js')>('../../../src/adapters/cli/commands/integrate.js', import.meta.url);
+const registry = mockModule<typeof import('../../../src/composition/cli-command-registry.js')>('../../../src/composition/cli-command-registry.js', import.meta.url);
 const execute = mockModule<typeof import('../../../src/adapters/mission/execute-mission-adapters.js')>('../../../src/adapters/mission/execute-mission-adapters.js', import.meta.url);
 const reviewPersistence = mockModule<typeof import('../../../src/composition/review-persistence.js')>('../../../src/composition/review-persistence.js', import.meta.url);
 await installModuleMocks();
@@ -169,6 +170,46 @@ test('board integration observation and nested adapter retain configuration', as
   await service.execute(['task-fixture']);
   assert.equal(observations, 1);
   assert.equal(integrations, 1);
+});
+
+test('board integration returns the workflow’s concrete exit reason (PX-0095.11)', async t => {
+  boundaries(t);
+  const reason = 'Mission checkout is missing. Restore the recorded worktree.';
+  t.mock.method(integration, 'default', async (_args: string[], options: { exitFn: (_status: number, _reason: string) => void }) => {
+    options.exitFn(1, reason);
+  });
+  const mission = {} as Parameters<typeof createBoardIntegrateService>[0];
+  const service = createBoardIntegrateService(mission, NO_EXECUTION_ACTIVITY, configuration, '/fixture',
+    () => ({ ok: true, missionWorktree: '/fixture', baseBranch: 'main' }));
+  await assert.rejects(service.executeForSlug('task-fixture'), new Error(reason));
+});
+
+test('Board Integrate continues Review under its claim when verification is missing (TASK-2876, PX-0082.01)', async t => {
+  boundaries(t);
+  const slug = 'task-fixture';
+  let reviewRuns = 0;
+  t.mock.method(registry, 'createRuntimeOptions', (root: string, resolved: unknown) => {
+    assert.equal(root, '/fixture');
+    assert.equal(resolved, configuration);
+    return { commandFns: { review: async (args: string[], options: Record<string, unknown>) => {
+      assert.deepEqual(args, [slug]);
+      assert.equal(options.integrationOwnsReview, true);
+      assert.equal(options.operatorInvocation, false);
+      reviewRuns++;
+    } } };
+  });
+  t.mock.method(integration, 'default', async (_args: string[], options: Parameters<typeof integration.default>[1]) => {
+    assert.equal(options?.operatorInvocation, true);
+    assert.ok(options?.continueVerification);
+    await options.continueVerification(slug);
+  });
+  const mission = {} as Parameters<typeof createBoardIntegrateService>[0];
+  const service = createBoardIntegrateService(mission, NO_EXECUTION_ACTIVITY, configuration, '/fixture',
+    () => ({ ok: true, missionWorktree: '/fixture', baseBranch: 'main' }));
+
+  await service.executeForSlug(slug, true);
+
+  assert.equal(reviewRuns, 1);
 });
 
 test('production graph resolves execute factories from its supplied configuration', async t => {

@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
-import { recordApproval, parseReviewFindings, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
+import { recordApproval, parseReviewFindings, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
 import { postWorkflowReview } from '../../../src/adapters/review/review-artifacts.js';
 import { installModuleMocks, mockModule } from '../../lib/module-mock.js';
 import { hasNegativeResult } from '../../../src/domain/reviewer-policy.js';
@@ -292,6 +292,29 @@ describe("an approved round stranded in review finishes its transition", () => {
 });
 
 describe("SC2: approve on a fixing round fails loudly", () => {
+  it('replays an answered request without sending the Mission back to implementation (PX-0041.02)', async () => {
+    const { store, lifecycle } = await awaitingReview();
+    const ports = { missionStore: store, lifecycleService: lifecycle };
+    const request = { findings: parseReviewFindings('## F1 (blocking): fix the import'), comment: null,
+      revision: 'rev-1', decidedAt: '2026-08-21T07:01:00.000Z' };
+    assert.equal((await recordRequestedChanges('task-2398', request, ports)).outcome, 'recorded');
+    assert.equal((await recordImplementerResolution('task-2398', {
+      itemDispositions: [], evidence: 'Import fixed', resultingRevision: 'rev-2',
+      respondedAt: '2026-08-21T07:02:00.000Z',
+    }, ports)).outcome, 'recorded');
+    const active = await store.load(MISSION);
+    assert.equal(active.kind, 'found');
+    assert.equal(active.mission.status, 'active');
+    await store.save({ ...active.mission, status: 'review', rawStatus: 'review' }, active.version);
+    const before = await store.load(MISSION);
+    const eventCount = store.events.length;
+
+    assert.deepEqual(await recordRequestedChanges('task-2398', request, ports),
+      { outcome: 'unchanged', reason: 'the implementer has already answered this request', requestAlreadyAnswered: true });
+    assert.deepEqual(await store.load(MISSION), before);
+    assert.equal(store.events.length, eventCount);
+  });
+
   it('rejects approve after request-changes and leaves the changes-requested decision', async () => {
     const { store } = await awaitingReview();
     // The reviewer requested changes: round -> fixing, awaiting-implementation.

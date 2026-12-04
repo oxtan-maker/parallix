@@ -62,11 +62,9 @@ import stats from '../../../src/adapters/cli/commands/stats.js';
 function createRepoFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2347.10-'));
   fs.mkdirSync(path.join(root, 'missions'), { recursive: true });
-  spawnSync('git', ['init'], { cwd: root });
-  spawnSync('git', ['config', 'user.email', 'test@test.com'], { cwd: root });
-  spawnSync('git', ['config', 'user.name', 'Test'], { cwd: root });
-  spawnSync('git', ['checkout', '-b', 'main'], { cwd: root });
-  spawnSync('git', ['commit', '-m', 'init', '--allow-empty'], { cwd: root });
+  spawnSync('git', ['init', '--initial-branch=main'], { cwd: root });
+  spawnSync('git', ['-c', 'user.email=test@test.com', '-c', 'user.name=Test',
+    'commit', '-m', 'init', '--allow-empty'], { cwd: root });
   return root;
 }
 

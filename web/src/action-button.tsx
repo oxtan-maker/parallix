@@ -50,7 +50,7 @@ export function ActionButton({ action, style, label, pending, working = false, o
   const enabled = reason === null;
   const ownPending = pendingCommand?.kind === action.kind;
   const agentMenu = useAgentMenu(enabled && ['draft:create', 'active:execute', 'review:submit'].includes(action.kind),
-    (family, control) => onInvoke?.(action, control, family));
+    (agent, control) => onInvoke?.(action, control, agent), action.kind === 'active:execute');
   return (
     <>
     <button

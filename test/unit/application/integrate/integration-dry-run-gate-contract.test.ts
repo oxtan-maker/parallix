@@ -10,7 +10,7 @@ import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass, type ReviewStartPolicyPo
 import { reviewEntryPin, selectPolicyAction } from '../../../../src/application/verification-policy/review-start-decision.js';
 import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
 import { verificationHistoryRecord, type VerificationHistoryEntry } from '../../../../src/application/verification-policy/belief.js';
-import { missionVersion } from '../../../../src/application/domain-ports.js';
+import { missionVersion, type MissionLoadResult } from '../../../../src/application/domain-ports.js';
 import type { OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
 import { OperationalHistoryService } from '../../../../src/application/services/operational-history-service.js';
 import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
@@ -82,7 +82,7 @@ async function quiet<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { setLogger(previous); }
 }
 
-test('integration asks POMDP only while evidence is missing, including after Git carries a passing run (PX-0079)', async () => {
+test('integration delegates missing tests and records human approval only with current evidence (PX-0079, PX-0095.11)', async () => {
   const slug = 'task-policy-admission';
   const revision = '9'.repeat(40);
   const finalized = 'a'.repeat(40);
@@ -101,7 +101,7 @@ test('integration asks POMDP only while evidence is missing, including after Git
     }] : [],
     recordHumanReviewPass: async (pass: HumanReviewPass) => {
       assert.deepEqual({ ...pass, comment: null }, { missionId: mission.id, repositoryId: mission.repositoryId,
-        round: 1, revision, comment: null });
+        round: 1, revision: head, comment: null });
       humanPass = pass;
       calls.push('record');
     },
@@ -137,6 +137,7 @@ test('integration asks POMDP only while evidence is missing, including after Git
     { kind: 'found', mission, version: missionVersion(1) }, ports, history, factory, options));
   assert.equal(await select({ record: true, dryRun: false, continueReview: async next => {
     assert.equal(next, slug);
+    assert.equal(humanPass, undefined, 'verification starts before the command can record human approval');
     calls.push('review');
   } }), null);
   await assert.rejects(select({ dryRun: false }), /POMDP selected tests.*Run px review task-policy-admission to continue/);
@@ -150,28 +151,35 @@ test('integration asks POMDP only while evidence is missing, including after Git
   head = finalized;
   run = { gateRunId: 'green', revision, status: 'passed', current: false,
     carried: [{ from: revision, to: finalized }], gates, outcomes: passedGateOutcomes };
-  assert.match((await select({ dryRun: false }))?.tests ?? '', /recorded run green/,
+  assert.match((await select({ record: true, dryRun: false }))?.tests ?? '', /recorded run green/,
     'Git-backed evidence admits landing even without a merge vector');
-  assert.deepEqual(calls, ['record', 'select', 'review', 'select', 'select', 'select']);
+  assert.match((await select({ dryRun: false }))?.tests ?? '', /recorded run green/);
+  assert.deepEqual(calls, ['select', 'review', 'select', 'select', 'select', 'record']);
 });
 
-test('integration identifies a dirty candidate before writing approval or starting verification', async () => {
-  const slug = 'task-dirty-candidate';
-  const detail = 'selected execution root is not finalized (dirty tree): /fixture/mission';
-  const loaded = { kind: 'found' as const, version: missionVersion(1), mission: fixtureMission(slug, { status: 'review' }) };
-  const ports = stubIntegrateWorkflowPorts({
-    gates: { captureFinalIntegrationTree: () => ({ ok: false, error: detail }) },
-    landing: { createAbort: reason => new Error(reason) },
+for (const [failure, detail] of [
+  ['a dirty candidate', 'selected execution root is not finalized (dirty tree): /fixture/mission'],
+  ['a missing checkout', 'selected execution root does not exist: /fixture/mission'],
+  ['a Git status failure', 'could not inspect selected execution root: index file is unreadable'],
+  ['an unreadable commit and tree', 'could not resolve final commit/tree for selected execution root: /fixture/mission'],
+] as const) {
+  test(`integration identifies ${failure} before writing approval or starting verification`, async () => {
+    const slug = 'task-unreadable-candidate';
+    const loaded = { kind: 'found' as const, version: missionVersion(1), mission: fixtureMission(slug, { status: 'review' }) };
+    const ports = stubIntegrateWorkflowPorts({
+      gates: { captureFinalIntegrationTree: () => ({ ok: false, error: detail }) },
+      landing: { createAbort: reason => new Error(reason) },
+    });
+    const history = {
+      recordIntegrationValidation: async () => assert.fail('unreadable candidate recorded validation'),
+      loadAllByTypeForMission: async () => assert.fail('unreadable candidate looked up approval'),
+      recordHumanReviewPass: async () => assert.fail('unreadable candidate recorded approval'),
+    };
+    await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }), loaded, ports, history,
+      () => assert.fail('unreadable candidate invoked policy'), { record: true, dryRun: false })),
+    { message: `Cannot read the integration candidate for ${slug}: ${detail}` });
   });
-  const history = {
-    recordIntegrationValidation: async () => assert.fail('dirty candidate recorded validation'),
-    loadAllByTypeForMission: async () => assert.fail('dirty candidate looked up approval'),
-    recordHumanReviewPass: async () => assert.fail('dirty candidate recorded approval'),
-  };
-  await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }), loaded, ports, history,
-    () => assert.fail('dirty candidate invoked policy'), { record: true, dryRun: false })),
-  { message: `Cannot read the integration candidate for ${slug}: ${detail}` });
-});
+}
 
 test('operator integration consumes a stopped review without dispatching more automated work (PX-0095.10)', async () => {
   const slug = 'task-stopped-integration';
@@ -209,6 +217,74 @@ test('operator integration consumes a stopped review without dispatching more au
   passed = true;
   assert.match((await integrate())?.tests ?? '', /recorded run stopped-review-green/);
   assert.equal(rows.length, 0, 'admission leaves the pass to the approval publication owner');
+});
+
+test('integrate cannot record operator approval ahead of a stopped tests repair (TASK-2887.03)', async () => {
+  const slug = 'task-stopped-tests-repair';
+  const revision = '9'.repeat(40);
+  const review = requestReviewIntervention(approvedReview(slug), {
+    requestedBy: 'workflow', requestedAt: '2026-12-03T10:00:00Z', reason: 'IMPLEMENTER_NO_CHANGE',
+  });
+  const mission = fixtureMission(slug, { status: 'integration', review });
+  const approvals: HumanReviewPass[] = [];
+  const ports = stubIntegrateWorkflowPorts({
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: revision }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(revision) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => null,
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const history = {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => [],
+    recordHumanReviewPass: async (pass: HumanReviewPass) => { approvals.push(pass); },
+  };
+  await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }), {
+    kind: 'found', version: missionVersion(1), mission,
+  }, ports, history, () => assert.fail('an outstanding stop entered policy selection'), {
+    record: true, dryRun: false, continueReview: async () => assert.fail('an outstanding stop entered review'),
+  })), /passing tests.*IMPLEMENTER_NO_CHANGE.*Run px review/);
+  assert.deepEqual(approvals, []);
+});
+
+test('a current passing receipt cannot override an unresolved integration contract (PX-0066)', async () => {
+  const slug = 'task-blocked-integration-contract';
+  const revision = '9'.repeat(40);
+  const command = gates[0].command;
+  const baseline = fixtureMission(slug, { status: 'integration', review: approvedReview(slug), declaredGates: [command] });
+  const blocked = { ...baseline, checkpoints: [{ missionId: baseline.id, name: 'CP-2', goalCheck: [], nextActionText: 'Wait for operator correction',
+    repair: { incidentId: 'incident-locked-gate', command, attempt: 1, authorizedGates: [command], authorizedCriteria: [], evidenceRecorded: false,
+      verified: false, blocker: { command, diagnostic: 'The exact gate requires a human decision',
+        authorityReason: 'The repository owns this gate', proposedCorrection: 'Have the operator resolve the gate prerequisite' } } }] };
+  const approvals: OperationalHistoryEntry[] = [];
+  const history = {
+    recordIntegrationValidation: async () => {},
+    loadAllByTypeForMission: async () => approvals,
+    recordHumanReviewPass: async (pass: HumanReviewPass) => {
+      approvals.push({ eventType: HUMAN_REVIEW_PASS_EVENT, eventData: JSON.stringify(pass), createdAt: '2026-12-03T10:01:00Z' });
+    },
+  };
+  const ports = stubIntegrateWorkflowPorts({
+    gates: {
+      captureFinalIntegrationTree: () => ({ ok: true, commit: revision }),
+      approvalCoverage: () => ({ kind: 'covers', round: 1, approvedRevision: changeRevision(revision) }),
+      loadPhaseGates: () => gates,
+      readGateRun: () => ({ gateRunId: 'locked-green', current: true, carried: null, revision, status: 'passed', gates, outcomes: passedGateOutcomes }),
+    },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const admit = (mission: Mission, withHistory: boolean) => quiet(() => checkIntegrationVerification(integrationContext({ slug }), {
+    kind: 'found', version: missionVersion(1), mission,
+  }, ports, withHistory ? history : null, undefined, { record: true, dryRun: false }));
+
+  for (const withHistory of [true, false]) {
+    await assert.rejects(admit(blocked, withHistory), /Invalid locked contract requires human review.*The exact gate requires a human decision/);
+  }
+  assert.deepEqual(approvals, []);
+  assert.equal((await admit(baseline, true))?.revision, revision);
+  assert.equal(approvals.length, 1);
 });
 
 test('a dry run on an unpinned Mission appends no review-entry assignment (TASK-2887.02)', async () => {
@@ -299,6 +375,23 @@ test('approval head movement still refuses a changed patch or a stale tests rece
   }), services);
   await assert.rejects(quiet(() => recheck(false)), /verified revision.*moved before landing/);
   await assert.rejects(quiet(() => recheck(true)), /needs current passing tests/);
+});
+
+test('landing recheck preserves the Mission authority failure after approval (PX-0068.05)', async () => {
+  const slug = 'task-approval-recheck';
+  const context = integrationContext({ slug });
+  const ports = stubIntegrateWorkflowPorts({
+    git: { git: () => ({ status: 0, stdout: 'b'.repeat(40), stderr: '' }), sameReviewedChange: () => true },
+    gates: { captureFinalIntegrationTree: () => assert.fail('an unreadable Mission cannot reach Git or gate checks') },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const recheck = (loaded: MissionLoadResult) => quiet(() =>
+    recheckIntegrationAfterApproval(context, { revision: 'a'.repeat(40) }, ports,
+      integrationServices({ store: { load: async () => loaded } })));
+
+  await assert.rejects(recheck({ kind: 'unavailable', reason: 'review rows could not be decoded' }),
+    /Mission store unavailable.*review rows could not be decoded/);
+  await assert.rejects(recheck({ kind: 'missing' }), /Mission task-approval-recheck not found in SQLite/);
 });
 
 test('gate step executes the complete selected plan through the live runner (PX-0031)', async () => {

@@ -4,12 +4,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
+import { runImplementerPhase } from '../../../../src/application/review-loop/implementer-phase.js';
+import { ReviewRound } from '../../../../src/application/review-loop/round.js';
+import { POLL_TIMEOUT } from '../../../../src/application/ports/review-round.js';
 import { createReviewLoopPorts } from '../../../../src/adapters/review/review-loop.js';
 import { persistReviewStateOrThrow, readReviewState, ReviewState, writeReviewState } from '../../../../src/adapters/review/review-state.js';
 import { recordImplementerResolution } from '../../../../src/adapters/review/review-round.js';
 import { changeRevision, currentReviewRound, replaceCurrentRound } from '../../../../src/domain/review.js';
 import { fixtureMission, inMemoryTransitionStore, requestedChangesReview } from '../../../fixtures/mission-builders.js';
-import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
+import { fakeLoopContext, fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
 import fs from 'node:fs';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
@@ -80,6 +83,76 @@ test('TASK-2600 repro: delayed outer fallback leaves a concurrent round-3 approv
   assert.ok(fake.logs.some(line => line.includes('was superseded before reviewer-launch fallback by authoritative round 3')), fake.logs.join('\n'));
 });
 
+for (const mode of ['missing artifacts', 'provider timeout'] as const) {
+  test(`late implementer recovery after ${mode} preserves the newer approved round (PX-0054.03)`, async () => {
+    const initial = new ReviewState(SLUG, {
+      reviewer: 'codex', implementer: 'claude', phase: 'fixing', disposition: 'REQUEST_CHANGES',
+    });
+    let authoritative = initial;
+    const approval = new ReviewState(SLUG, {
+      reviewer: 'codex', implementer: 'claude', round: 2, phase: 'approved', disposition: 'APPROVED',
+    });
+    let implementerLaunches = 0;
+    const fake = fakeReviewLoopPorts({
+      slug: SLUG,
+      state: initial,
+      ...(mode === 'provider timeout' ? { provider: { pollDisposition: async () => POLL_TIMEOUT } } : {}),
+      stateport: {
+        read: async () => authoritative,
+        persist: async state => {
+          assert.ok(state.round >= authoritative.round, 'recovery must never write an obsolete round');
+          authoritative = state as ReviewState;
+        },
+      },
+      agents: { launch: async launch => {
+        if (launch.role === 'implementer' && ++implementerLaunches === 2) { authoritative = approval; }
+        return { agent: launch.agent, result: { status: mode === 'provider timeout' && implementerLaunches === 1 ? null : 0 } };
+      } },
+      artifacts: { consumeImplementer: async () => ({ consumed: false }) },
+      preReview: { head: () => 'unchanged-head' },
+    });
+    const context = fakeLoopContext(fake, { slug: SLUG, state: initial });
+    assert.equal(await runImplementerPhase(context, new ReviewRound(initial.round, context), 'REQUEST_CHANGES'), 'stop');
+
+    assert.equal(implementerLaunches, 2, [...fake.logs, ...fake.errors].join('\n'));
+    assert.equal(authoritative, approval);
+    assert.deepEqual(fake.stops, []);
+    assert.match(fake.logs.join('\n'), /was superseded before implementer response by authoritative round 2/);
+  });
+}
+
+test('a late blocked implementer response leaves the successor round intact (PX-0062.02)', async () => {
+  const initial = new ReviewState(SLUG, {
+    reviewer: 'codex', implementer: 'claude', phase: 'fixing', disposition: 'REQUEST_CHANGES',
+  });
+  const successor = new ReviewState(SLUG, {
+    reviewer: 'codex', implementer: 'claude', round: 2, phase: 'reviewing',
+  });
+  let authoritative = initial;
+  const fake = fakeReviewLoopPorts({
+    slug: SLUG, state: initial,
+    provider: { pollDisposition: async () => {
+      authoritative = successor;
+      return 'BLOCKED';
+    } },
+    stateport: {
+      read: async () => authoritative,
+      persist: async state => {
+        assert.ok(state.round >= authoritative.round, 'a late response cannot write over the successor');
+        authoritative = state as ReviewState;
+      },
+    },
+    agents: { launch: async launch => ({ agent: launch.agent, result: { status: null } }) },
+    artifacts: { consumeImplementer: async () => ({ consumed: false }) },
+  });
+  const context = fakeLoopContext(fake, { slug: SLUG, state: initial });
+
+  assert.equal(await runImplementerPhase(context, new ReviewRound(initial.round, context), 'REQUEST_CHANGES'), 'stop');
+  assert.equal(authoritative, successor);
+  assert.deepEqual(fake.stops, []);
+  assert.match(fake.logs.join('\n'), /was superseded before implementer disposition by authoritative round 2/);
+});
+
 test('policy-selected repair stops when the durable round advances during selection (px-0082.07)', async () => {
   const initial = new ReviewState(SLUG, { reviewer: 'codex', implementer: 'claude', round: 1, phase: 'reviewing' });
   const newer = new ReviewState(SLUG, { reviewer: 'codex', implementer: 'claude', round: 2,
@@ -121,44 +194,60 @@ test('policy-selected repair stops when the durable round advances during select
   assert.deepEqual(fake.stops, []);
 });
 
-test('a resolution saved during review repair selection survives continuation (TASK-2881)', async () => {
-  const review = requestedChangesReview(SLUG, {
-    startedAt: '2026-08-04T10:00:00Z', decidedAt: '2026-08-04T10:10:00Z',
-  });
-  const worktree = '/fixture/review-repair';
-  const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'active', review, assignee: review.rounds[0].implementer }));
-  const repaired = 'repaired-revision';
-  let head = String(currentReviewRound(review).subject.revision);
-  let selections = 0;
-  const fake = fakeReviewLoopPorts({
-    slug: SLUG, worktree, missionStore: store,
-    preReview: { head: () => head },
-    stateport: {
-      read: () => readReviewState(SLUG, worktree, store),
-      persist: async next => { await persistReviewStateOrThrow(writeReviewState, SLUG, next, worktree, store); },
-    },
-    policyActions: {
-      select: async () => {
-        assert.equal(++selections, 1);
-        head = repaired;
-        assert.deepEqual(await recordImplementerResolution(SLUG, {
-          itemDispositions: [], evidence: 'Fixed the fixture finding',
-          resultingRevision: head, respondedAt: '2026-08-04T10:20:00Z',
-        }, { missionStore: store }), { outcome: 'recorded' });
-        assert.equal(currentReviewRound(store.mission().review!).phase, 'pending-approval');
-        return { action: 'repair-agent', failure: null };
+for (const checkout of ['matching', 'moved'] as const) {
+  test(`a resolution saved during repair selection is checked against the ${checkout} checkout (TASK-2881)`, async () => {
+    const review = requestedChangesReview(SLUG, {
+      startedAt: '2026-08-04T10:00:00Z', decidedAt: '2026-08-04T10:10:00Z',
+    });
+    const worktree = '/fixture/review-repair';
+    const store = inMemoryTransitionStore(fixtureMission(SLUG, { status: 'active', review, assignee: review.rounds[0].implementer }));
+    const repaired = 'repaired-revision';
+    let head = String(currentReviewRound(review).subject.revision);
+    let selections = 0;
+    let preparations = 0;
+    const fake = fakeReviewLoopPorts({
+      slug: SLUG, worktree, missionStore: store,
+      preReview: { head: () => head },
+      stateport: {
+        read: () => readReviewState(SLUG, worktree, store),
+        persist: async next => { await persistReviewStateOrThrow(writeReviewState, SLUG, next, worktree, store); },
       },
-      rebaseInProgress: () => false,
-      runTests: async () => assert.fail('no tests selected'),
-    },
-  });
+      reviewPreparation: { reviewPreparation: async () => {
+        preparations++;
+        assert.equal(head, repaired);
+        assert.equal(currentReviewRound(store.mission().review!).response?.resultingRevision, repaired);
+        return { ok: false, error: 'Fixture stops at ordinary next-round preparation' };
+      } },
+      policyActions: {
+        select: async () => {
+          assert.equal(++selections, 1);
+          head = repaired;
+          assert.deepEqual(await recordImplementerResolution(SLUG, {
+            itemDispositions: [], evidence: 'Fixed the fixture finding',
+            resultingRevision: head, respondedAt: '2026-08-04T10:20:00Z',
+          }, { missionStore: store }), { outcome: 'recorded' });
+          assert.equal(currentReviewRound(store.mission().review!).phase, 'pending-approval');
+          if (checkout === 'moved') { head = 'unreviewed-revision'; }
+          return { action: 'repair-agent', failure: null };
+        },
+        rebaseInProgress: () => false,
+        runTests: async () => assert.fail('no tests selected'),
+      },
+    });
 
-  await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true }, fake.ports);
-  assert.equal(currentReviewRound(store.mission().review!).response?.resultingRevision, repaired);
-  assert.equal(currentReviewRound(store.mission().review!).phase, 'pending-approval');
-  assert.match(fake.errors.join('\n'), /round 1 already recorded a repair at repaired-revision and is pending-approval/);
-  assert.deepEqual(fake.launches, []);
-});
+    await runReviewLoop({ slug: SLUG, isContinue: true, skipReviewPreparation: true }, fake.ports);
+    assert.equal(currentReviewRound(store.mission().review!).response?.resultingRevision, repaired);
+    assert.equal(currentReviewRound(store.mission().review!).phase, 'pending-approval');
+    if (checkout === 'matching') {
+      assert.equal(preparations, 1, 'the recorded resolution immediately reaches next-round preparation');
+    } else {
+      assert.equal(preparations, 0);
+      assert.deepEqual(fake.exits, [1]);
+      assert.match(fake.stops.join('\n'), /round 1 already recorded a repair at repaired-revision/);
+    }
+    assert.deepEqual(fake.launches, []);
+  });
+}
 
 for (const movement of ['current', 'newer round', 'same-round revision', 'checkout revision', 'revision between phase writes'] as const) {
   test(`pending-approval repair dispatch uses the durable candidate when it is ${movement} (TASK-2881)`, async () => {
@@ -243,6 +332,10 @@ for (const movement of ['current', 'newer round', 'same-round revision', 'checko
       assert.equal(current.number, movement === 'newer round' ? 2 : 1);
       assert.deepEqual(phases, movement === 'revision between phase writes' ? ['pending-approval', 'reviewing'] : ['pending-approval']);
       assert.match([...fake.errors, ...fake.logs].join('\n'), /superseded|revision moved-revision, phase reviewing|checkout revision changed to moved-checkout/);
+      if (movement === 'checkout revision' || movement === 'revision between phase writes') {
+        assert.match(fake.stops.join('\n'), /Review repair for .* stopped: .*revision/);
+        assert.deepEqual(fake.exits, [1]);
+      }
       assert.equal(consumed, 0);
       assert.deepEqual(fake.launches, []);
     }

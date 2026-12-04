@@ -170,6 +170,8 @@ export interface ReviewPreparationRebaseOptions {
 }
 
 export interface ReviewPreparationRebasePort {
+  /** Git has retained a rebase sequencer for this checkout. */
+  isPaused?(_rootDir: string): boolean;
   /**
    * Runs the pre-review rebase in-process and returns typed failure evidence
    * (TASK-2377.02). `ok` and `sharedFileConflicts` keep their meaning for

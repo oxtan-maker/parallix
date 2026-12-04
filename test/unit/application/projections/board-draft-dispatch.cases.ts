@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { BoardCommandController } from '../../../../src/application/controller/board-controller.js';
+import { createDraftCommand } from '../../../../src/interfaces/cli/draft.js';
 import {
   DraftCommandUseCase,
   DraftWorkflowAbortedError,
@@ -59,7 +60,7 @@ interface WorkflowOverrides {
   readonly launchAgent?: AsyncStep;
   readonly postProcess?: AsyncStep;
   readonly commitSafety?: SyncStep;
-  readonly finalTransition?: (ctx: DraftWorkflowContext) => Promise<void>;
+  readonly finalTransition?: DraftWorkflowPort['finalTransition'];
 }
 
 function makeMockWorkflow(overrides: WorkflowOverrides = {}): MockWorkflow {
@@ -272,6 +273,21 @@ test('a thrown workflow abort (exit function throwing) maps to failure with bloc
   assert.equal(result.status, 'failed');
   assert.ok(result.error?.message.includes('draft workflow aborted (exit 1)'));
   assert.equal(currentWork.events[1], `blocked:task-2427:draft workflow aborted (exit 1)`);
+});
+
+test('a refused final refinement blocks both Board and CLI with the domain reason (TASK-2846)', async () => {
+  const reason = 'Recording refinement for task-2427 failed: Missing a valid Mission wave (`px split`).';
+  const workflow = makeMockWorkflow({ finalTransition: async () => ({ reason }) });
+  const { controller, currentWork } = makeController({ workflow });
+  const result = await controller.dispatch(makeRequest());
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error?.message, `draft:create for task-2427 aborted: ${reason}`);
+  assert.deepEqual(currentWork.events, ['running:task-2427', `blocked:task-2427:${reason}`]);
+
+  const cliWork = makeExecutionActivityRecorder();
+  const cli = createDraftCommand(new DraftCommandUseCase(workflow.port, cliWork.port));
+  await assert.rejects(() => Promise.resolve(cli(['task-2427'])), { message: reason });
+  assert.deepEqual(cliWork.events, currentWork.events);
 });
 
 test('DraftWorkflowAbortedError is the typed abort the use case throws', async () => {

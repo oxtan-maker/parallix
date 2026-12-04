@@ -2,6 +2,7 @@ import { piSdkFixture } from '../../../helpers/pi-sdk-fixture.js';
 import type { PiSession, PiStreamEvent } from '../../../../src/adapters/agents/pi-sdk-types.js';
 type PiTeeOptions = NonNullable<NonNullable<Parameters<typeof pi.startPiAgent>[0]>['teeOptions']>;
 import { resolveConfiguration } from '../../../../src/composition/config.js';
+import { detectLimitHit } from '../../../../src/application/services/agent-limit.js';
 const environment: NodeJS.ProcessEnv = { ...process.env };
 
 
@@ -785,11 +786,13 @@ test('startPiAgent result.model is undefined when session.model is absent (task-
   }
 });
 
-test('startPiAgent fails when the session settles on a provider error instead of a response', async () => {
+test('Pi connection failure after SDK retries activates provider cooldown (TASK-2882.01)', async () => {
   // The SDK resolves prompt() normally after exhausting its own retries, with
   // an errored assistant message and zero tokens. Reporting status 0 there let
   // a stage commit phantom work (an unfilled MISSION.md scaffold).
+  let sessions = 0;
   pi.__setCreateAgentSessionForTest(async () => {
+    sessions += 1;
     const sdkEvents: PiStreamEvent[] = [
       { type: 'agent_start' },
       { type: 'agent_end', messages: [{ role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.' }], willRetry: false },
@@ -808,11 +811,18 @@ test('startPiAgent fails when the session settles on a provider error instead of
     return { session, extensionsResult: { extensions: [], diagnostics: [] } };
   });
 
-  const { resultPromise } = pi.startPiAgent({ configuration: resolveConfiguration(environment), prompt: 'Say hello', worktree: '/tmp/test', maxTransientRetries: 0 });
+  const { resultPromise } = pi.startPiAgent({ configuration: resolveConfiguration(environment), prompt: 'Say hello', worktree: '/tmp/test' });
   const result = await resultPromise;
 
   assert.notEqual(result.status, 0, 'an unanswered session must not report success');
   assert.match(result.stderr, /Connection error/);
+  assert.equal(result.failureReason?.code, 'provider-unavailable');
+  assert.equal(sessions, 1, 'Pi already exhausted its provider retries');
+  assert.deepEqual(detectLimitHit({ ...result, agent: 'custom', now: new Date('2026-12-04T10:57:30.000Z') }), {
+    until: '2026-12-04T11:02:30.000Z',
+    reason: 'typed: provider-unavailable',
+    source: 'structured',
+  });
 });
 
 test('first and later fresh SDK repairs create independent sessions (TASK-2700)', async () => {

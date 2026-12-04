@@ -23,6 +23,8 @@ export function makeExecutePorts(overrides: ExecuteOverrides = {}) {
     workspace: {
       async preflight(slug: string) { calls.push(`validate:${slug}`); return true; },
       async resolveWorktree() { return '/worktree'; },
+      finalizedRevision() { return null; },
+      sameReviewedChange() { return false; },
       async resolveTaskFile() { return { ok: true as const, taskFile: '/worktree/task.md' }; },
       async readTaskStatus() { return 'active'; },
       async enforceCommitSafety() { /* traced by the adapter suites, not here */ },

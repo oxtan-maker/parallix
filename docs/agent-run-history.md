@@ -224,6 +224,10 @@ omissions. Provider-native session transcripts and tool results are retained
 only when that provider exposes a supported source; their source label and
 completeness are reported rather than inferred from terminal output.
 
+For launches that relay provider output to tmux, a stalled pane can receive
+partial output while history continues capturing both provider streams. The
+run's omissions report a partial pane relay or an interrupted history stream.
+
 A run whose provider session Parallix stopped after the workflow had already
 recorded the assignment outcome still reports what that provider had resolved:
 its provider identity, model, provider session, and any usage it had reported
@@ -247,6 +251,8 @@ runs; copy stable references into mission evidence before that happens.
 
 FLOW records new agent launch identity and available model attribution in
 operational history, so they survive transcript expiration and rotation. For
+routes covered by a fallback mapping, the observed command start dates the
+launch or its coverage gap, including when tmux hosts the command. For
 launches predating the first recorded launch or coverage gap across repositories
 in the operator database, FLOW can still attribute verified retained transcripts.
 Incomplete history yields a lower bound when verified launches remain and

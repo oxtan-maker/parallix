@@ -32,13 +32,6 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
         repositoryId: services.mission.repositoryId,
       })(args, options);
     }),
-    'github-publish-status': async (args, options) => {
-      const [{ createGithubPublishStatusUseCase }, { createGithubPublishStatusCommand }] = await Promise.all([
-        import('./github-publish-status.js'), import('../interfaces/cli/github-publish-status.js'),
-      ]);
-      const useCase = createGithubPublishStatusUseCase();
-      return createGithubPublishStatusCommand(useCase)(args, options);
-    },
     status: (args, options) => withGraph(async services => {
       const [{ createStatusReadBoard }, { StatusCommandUseCase }, { createStatusCommand }, {
         createStatusGitAdapter, createStatusPrAdapter, createStatusAgentAdapter, createStatusStaleWorktreesAdapter,

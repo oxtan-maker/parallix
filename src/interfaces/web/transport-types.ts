@@ -230,6 +230,8 @@ export interface WebOperationLogEntry {
 
 export interface WebAgentAvailability {
   readonly family: string;
+  readonly route?: { readonly provider: string; readonly model: string };
+  readonly implementationRoutes?: readonly (WebAgentAvailability & { readonly route: NonNullable<WebAgentAvailability['route']> })[];
   readonly available: boolean;
   readonly blockedFor: WebDurationMs;
   readonly reason: string | null;

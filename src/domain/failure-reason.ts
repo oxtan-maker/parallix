@@ -1,7 +1,7 @@
 /** Machine evidence is versioned independently of diagnostic wording. */
 export const FAILURE_REASON_VERSION = 1;
 export const FAILURE_REASON_CODES = [
-  'gate-failed', 'cpu-budget-exceeded', 'process-terminated', 'agent-quota',
+  'gate-failed', 'cpu-budget-exceeded', 'process-terminated', 'agent-quota', 'agent-blocked',
   'infrastructure', 'state-machine', 'workflow-stopped',
   'mission-contract-incomplete', 'classification-missing', 'incomplete-evidence', 'incomplete-success-criteria', 'missing-artifacts',
   'unverifiable-claims', 'malformed-gates', 'git-hook-failed', 'git-conflict', 'git-no-merge', 'git-remote-missing', 'git-dirty', 'git-behind', 'git-failed',

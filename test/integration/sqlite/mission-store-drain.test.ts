@@ -8,17 +8,20 @@ import { fixtureMission as completeMissionFixture } from '../../fixtures/mission
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
-import { mkdtemp } from '../../helpers/temp-dir.js';
 
 import { missionId, type Mission } from '../../../src/domain/mission.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
-import { loadDefaultMigrations, SqliteMigrationRunner } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { runReviewLoop } from '../../../src/application/review-loop/review-loop.js';
+import { copyMigratedSchema, prepareMigratedSchema } from '../../fixtures/migrated-database.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 import { fakeReviewLoopPorts } from '../../helpers/review-loop-ports.js';
+
+test.before(prepareMigratedSchema);
 
 function minimalMission(): Mission {
   return (completeMissionFixture(String(missionId('task-9003')), {
@@ -36,12 +39,17 @@ function minimalMission(): Mission {
   }));
 }
 
-test('drain resolves only after an in-flight aggregate write has settled', async () => {
+test('drain resolves only after an in-flight aggregate write has settled', async t => {
   const dir = mkdtemp('task-2339-drain-');
-  const db = new SqliteDatabaseAdapter();
-  await db.open({ path: path.join(dir, 'parallix.db') });
-  await new SqliteMigrationRunner(db).applyPending(loadDefaultMigrations());
-  const store = new SqliteMissionStore(db);
+  const database = new SqliteDatabaseAdapter();
+  const store = new SqliteMissionStore(database);
+  t.after(async () => {
+    try { await store.drain(); await database.close(); }
+    finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  const databasePath = path.join(dir, 'parallix.db');
+  copyMigratedSchema(databasePath);
+  await database.open({ path: databasePath });
 
   const order: string[] = [];
   const writing = store.save(minimalMission(), null).then(() => order.push('write'));
@@ -50,9 +58,8 @@ test('drain resolves only after an in-flight aggregate write has settled', async
   await Promise.all([writing, drained]);
   assert.deepEqual(order, ['write', 'drain'], 'drain must not resolve before the write settles');
 
-  // Draining a quiet store is a no-op, and closing after it is safe.
+  // Draining a quiet store is a no-op. Teardown closes it after draining.
   await store.drain();
-  await db.close();
 });
 
 test('the review loop awaits its stage-stats write before moving on', async () => {

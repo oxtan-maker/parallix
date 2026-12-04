@@ -292,10 +292,11 @@ export function checkLogEntry(object: unknown, path: string, problems: string[])
   checkOptString(object, 'agent', path, problems);
 }
 
-export function checkAgentAvailability(object: unknown, path: string, problems: string[]): void {
+export function checkAgentAvailability(object: unknown, path: string, problems: string[], exact = false): void {
   if (!isPlainObject(object)) { problems.push(`${path} must be an object`); return; }
-  checkKeys(object, ['family', 'available', 'blockedFor', 'reason', 'runningSessions', 'runtimeBlocked', 'blockRoute'],
-    ['family', 'available', 'blockedFor', 'reason'], path, problems);
+  const fields = ['family', 'available', 'blockedFor', 'reason', 'runtimeBlocked', 'blockRoute'];
+  checkKeys(object, [...fields, ...(exact ? ['route'] : ['runningSessions', 'implementationRoutes'])],
+    ['family', 'available', 'blockedFor', 'reason', ...(exact ? ['route'] : [])], path, problems);
   checkString(object, 'family', path, problems);
   checkBoolean(object, 'available', path, problems);
   checkDuration(object.blockedFor, `${path}.blockedFor`, problems);
@@ -307,6 +308,18 @@ export function checkAgentAvailability(object: unknown, path: string, problems: 
     problems.push(`${path}.runtimeBlocked requires an active block`);
   }
   if (object.blockRoute !== undefined) { checkBlockRoute(object.blockRoute, `${path}.blockRoute`, problems); }
+  if (exact) { checkBlockRoute(object.route, `${path}.route`, problems); }
+  else { checkImplementationRoutes(object, path, problems); }
+}
+
+function checkImplementationRoutes(object: Record<string, unknown>, path: string, problems: string[]): void {
+  if (object.implementationRoutes === undefined) { return; }
+  if (!Array.isArray(object.implementationRoutes)) { problems.push(`${path}.implementationRoutes must be an array`); return; }
+  object.implementationRoutes.forEach((route, index) => {
+    const routePath = `${path}.implementationRoutes[${index}]`;
+    checkAgentAvailability(route, routePath, problems, true);
+    if (isPlainObject(route) && route.family !== object.family) { problems.push(`${routePath}.family must match ${path}.family`); }
+  });
 }
 
 function checkBlockRoute(route: unknown, path: string, problems: string[]): void {

@@ -199,6 +199,10 @@ function toLogEntry(entry: OperationLogEntry): WebOperationLogEntry {
 function toAgentAvailability(metric: AgentAvailabilityMetric): WebAgentAvailability {
   return {
     family: metric.family,
+    ...(metric.route ? { route: metric.route } : {}),
+    ...(metric.implementationRoutes ? { implementationRoutes: metric.implementationRoutes.map(route => ({
+      ...toAgentAvailability(route), route: route.route,
+    })) } : {}),
     available: metric.available,
     blockedFor: toWireDuration(metric.blockedForMs, `agentAvailability[${metric.family}]`),
     reason: metric.reason ?? null,

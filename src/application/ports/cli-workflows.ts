@@ -383,6 +383,10 @@ export interface DraftMissionServices {
   readonly lifecycle: Pick<import('../mission-lifecycle-service.js').MissionLifecycleService, 'transition'>;
 }
 
+export interface DraftFinalTransitionFailure {
+  readonly reason: string;
+}
+
 export interface DraftWorkflowPort {
   /** Resolve slug, validate repo, baseline, config, task resolution, classification.
    * Async so it can probe the operator store for an existing DB-owned mission
@@ -402,6 +406,6 @@ export interface DraftWorkflowPort {
   postProcess(_context: DraftWorkflowContext): Promise<DraftWorkflowContext> | DraftWorkflowContext;
   /** Enforce draft commit safety — capture uncommitted changes. */
   commitSafety(_context: DraftWorkflowContext): DraftWorkflowContext;
-  /** Final transition to 'ready' status. */
-  finalTransition(_context: DraftWorkflowContext): Promise<void> | void;
+  /** Final transition to 'ready', or the blocker the workflow must retain. */
+  finalTransition(_context: DraftWorkflowContext): Promise<DraftFinalTransitionFailure | void> | DraftFinalTransitionFailure | void;
 }

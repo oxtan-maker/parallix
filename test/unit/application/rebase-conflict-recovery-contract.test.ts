@@ -3,7 +3,7 @@ import { agentFamily } from '../../../src/domain/agents.js';
 import { resumeRebaseReview, transitionRebaseRepair } from '../../../src/application/rebase-repair-lifecycle.js';
 import type { StartAgentOptions } from '../../../src/adapters/agents/agent-launch-context.js';
 import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
-import { startReview, changeRevision, ConfiguredReviewerEligibility, applyReviewerCommand, applyImplementerCommand, reviewFindingId } from '../../../src/domain/review.js';
+import { startReview, changeRevision, ConfiguredReviewerEligibility, applyReviewerCommand, applyImplementerCommand, requestReviewIntervention, reviewFindingId, revokeApprovedDecision } from '../../../src/domain/review.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { rebaseWorkflowFixture } from '../../helpers/rebase-workflow-fixture.js';
 import { rebaseHookRecoveryEligible, replacementImplementer, preContinueAction, postContinueAction, continueBudgetExceeded } from '../../../src/domain/rebase-policy.js';
@@ -140,24 +140,35 @@ describe("pinned conflict agent", () => {
     assert.match(h.lines.join('\n'), /Cannot activate mission for conflict resolution.*database locked/);
     assert.doesNotMatch(h.lines.join('\n'), /Cannot construct conflict-resolution task|cannot run conflict resolution|No eligible replacement/);
   });
-  for (const status of ['review', 'active'] as const) {
-    test(`shared rebase conflicts resolve with an approved round in ${status} (TASK-2872.03)`, async () => {
+  for (const scenario of [
+    { status: 'review', title: 'with an approved round in review (TASK-2872.03)' },
+    { status: 'active', title: 'with an approved round in active (TASK-2872.03)' },
+    { status: 'integration', title: 'with an approved round in integration (TASK-2872.03)' },
+    { status: 'review', intervention: true, title: 'with an undecided round awaiting intervention (PX-0046.03)' },
+  ] as const) {
+    test(`shared rebase conflicts resolve ${scenario.title}`, async () => {
+      const { status } = scenario;
       const slug = 'task-2503';
       const implementer = agentFamily('codex');
       const reviewer = agentFamily('custom');
       const open = startReview({ change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' },
         revision: changeRevision('approved-head') }, reviewer, implementer, '2026-11-26T10:00:00Z',
       ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' }));
-      const review = applyReviewerCommand(open, {
+      const approved = applyReviewerCommand(open, {
         type: 'approve', revision: changeRevision('approved-head'), decidedAt: '2026-11-26T11:00:00Z', comment: null, source: { kind: 'local' },
       });
+      const review = 'intervention' in scenario ? requestReviewIntervention(revokeApprovedDecision(approved, 1, {
+        revokedAt: '2026-11-26T12:00:00Z', revokedBy: 'workflow', reason: 'Gate failed',
+        cause: { kind: 'integration-gate-failure', gate: 'unit' },
+      }), { requestedAt: '2026-11-26T13:00:00Z', requestedBy: 'workflow', reason: 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED' }) : approved;
       const store = inMemoryTransitionStore(fixtureMission(slug, { status, assignee: implementer, review }));
       const lifecycle = new MissionLifecycleService(store);
+      const mirrored: string[] = [];
       const bindings = {
         missionServices: async () => ({ store, lifecycle }),
         cwd: () => '/worktree',
-        transitionTask: () => assert.fail('rebase must leave the Backlog lane intact'),
-        reviewerEligibility: () => assert.fail('rebase must not consult reviewer eligibility for a decided round'),
+        transitionTask: (_id: string, lane: string) => { mirrored.push(lane); return true; },
+        reviewerEligibility: () => assert.fail('rebase must preserve the existing review round'),
       };
       const h = sharedConflictHarness({ missionServices: bindings.missionServices,
         transitionTask: (id, lane, options) => transitionRebaseRepair(id, lane, options, bindings),
@@ -173,6 +184,8 @@ describe("pinned conflict agent", () => {
       assert.equal(store.mission().status, status);
       assert.equal(store.mission().assignee, implementer);
       assert.deepEqual(store.mission().review, review);
+      assert.deepEqual(store.events, []);
+      assert.deepEqual(mirrored, status === 'integration' ? ['ready-for-integration'] : []);
     });
   }
   test('first resolver preserves merge-failed ownership for mission paths in the index (px-0021 F11)', async () => {

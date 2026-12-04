@@ -15,6 +15,8 @@ export interface DatabaseConfig {
   readonly busyTimeoutMs?: number;
   /** Enable WAL mode when supported (default true). */
   readonly enableWal?: boolean;
+  /** Open an existing database without directory setup, migrations or journal changes. */
+  readonly readOnly?: boolean;
 }
 
 /**
@@ -132,16 +134,16 @@ export class SqliteDatabaseAdapter {
     const enableWal = config.enableWal !== false;
 
     const parentDir = path.dirname(config.path);
-    if (!fs.existsSync(parentDir)) {
+    if (!config.readOnly && !fs.existsSync(parentDir)) {
       fs.mkdirSync(parentDir, { recursive: true });
     }
-
-    this.db = new DatabaseSync(config.path);
+    this.db = new DatabaseSync(config.path, { readOnly: config.readOnly });
+    this.db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
+    if (config.readOnly) { return; }
     // Let migrations replace persisted inputs with their digest in one transaction.
     this.db.function('sha256', { deterministic: true, directOnly: true },
       value => typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null);
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
     if (enableWal) {
       try {
         this.db.exec('PRAGMA journal_mode = WAL;');

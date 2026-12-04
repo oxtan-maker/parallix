@@ -270,14 +270,15 @@ async function admitReviewerArtifacts(
 }
 
 type ReviewerArtifactFailure = { consumed: true; ok: false; failureReason?: FailureReason; diagnostic: string };
+type ReviewerPublicationStop = ReviewerArtifactFailure | { consumed: true; ok: true; reviewState: 'REQUEST_CHANGES' };
 
 async function completeReviewerPublication(flow: {
   slug: string; providerEnabled: boolean; approval: boolean; durable: boolean;
   persist: (_state: ReviewPublicationState) => Promise<ReviewerArtifactFailure | null>;
   mirror: () => Promise<string | null>;
   legal: () => Promise<string | null>;
-  decide: () => Promise<ReviewerArtifactFailure | null>;
-}): Promise<ReviewerArtifactFailure | null> {
+  decide: () => Promise<ReviewerPublicationStop | null>;
+}): Promise<ReviewerPublicationStop | null> {
   if (!flow.durable) { const failed = await flow.persist('completed'); if (failed) { return failed; } }
   const providerFirst = flow.providerEnabled && flow.approval;
   if (flow.durable && providerFirst) { const failed = await flow.persist('pending'); if (failed) { return failed; } }
@@ -350,13 +351,13 @@ export async function consumeReviewerArtifacts(
   // must exist before the provider mutation. The controller ignores this
   // pending outcome, so an interrupted post is recoverable without granting a
   // local approval.
-  const publicationFailure = await completeReviewerPublication({
+  const publicationStop = await completeReviewerPublication({
     slug, providerEnabled: Boolean(providerEnabled), approval: reviewVerdict === 'approve',
     durable: Boolean(options.missionStore), persist: persistEvents, mirror,
     legal: () => approvalLegalDiagnostic(slug, { missionStore: options.missionStore }),
     decide: () => recordReviewerArtifactDecision(slug, reviewer, reviewVerdict, typedFindings, reviewOutcome, atomicEvents, options, log, error),
   });
-  if (publicationFailure) { return publicationFailure; }
+  if (publicationStop?.ok === false) { return publicationStop; }
   if (!providerEnabled && options.verbose) {
     log(fmt.status('INFO', `Review provider disabled; skipping PR mirroring for ${slug}`));
   }
@@ -364,7 +365,7 @@ export async function consumeReviewerArtifacts(
     for (const artifactPath of [artifacts.findingsPath, artifacts.outcomePath, artifacts.verdictPath]) { deleteArtifactFn(artifactPath); }
   }
 
-  return reviewerConsumeOutcome(reviewVerdict, typedFindings, reviewer, Boolean(providerEnabled), Boolean(options.verbose), log);
+  return publicationStop ?? reviewerConsumeOutcome(reviewVerdict, typedFindings, reviewer, Boolean(providerEnabled), Boolean(options.verbose), log);
 }
 
 /**

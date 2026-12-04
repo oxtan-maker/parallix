@@ -228,9 +228,8 @@ function selectReplacementFamily(ctx: RebaseContext, implementer: string): strin
 
 /**
  * Conflict resolution is implementation work owned by the mission's recorded
- * implementer (TASK-2294.01), so the family is pinned. A usage block on that
- * family may substitute an eligible replacement; it is never reported as an
- * infrastructure or Forgejo failure.
+ * implementer (TASK-2294.01), so the family is pinned. A capacity refusal on
+ * that family can select an eligible replacement through the Active policy.
  */
 async function launchConflictResolver(ctx: RebaseContext, implementer: string, prompt: () => Promise<string>): Promise<import('./ports/rebase-workflow.js').AgentLaunchResult | null> {
   const { port, executionRoot, slug } = ctx;
@@ -271,8 +270,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
       port.exit(1);
       return null;
     }
-    // `startAgent` recorded the block via updateAgentBlock and refused a family
-    // fallback, because pinned work has no fallback.
+    // The pinned launch leaves replacement selection to the workflow.
     const replacement = selectReplacementFamily(ctx, implementer);
     if (replacement) {
       fmt.log.info(`${capacityFailure.substitution}; substituting ${fmt.agent(replacement)} for conflict resolution.`);
@@ -289,8 +287,10 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
         return null;
       }
     }
+    const unavailable = 'No eligible replacement family is available under the current mission policy, so the rebase cannot continue automatically.';
+    port.onFailure?.({ kind: 'other', operation: 'rebase', output: `${capacityFailure.unavailable} ${unavailable}`, failureReason: capacityFailure.reason });
     fmt.log.fail(capacityFailure.unavailable);
-    fmt.log.info('No eligible replacement family is available under the current mission policy, so the rebase cannot continue automatically.');
+    fmt.log.info(unavailable);
     fmt.log.info(`Recovery: ${fmt.command('git rebase --abort')}`);
     port.exit(1);
     return null;

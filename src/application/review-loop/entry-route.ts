@@ -20,14 +20,43 @@ import type { ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../por
 import { revokeForHumanCorrection } from './human-correction.js';
 import { causeText } from '../rebound-kernel.js';
 import { completedApprovalRepair } from '../integrate/test-repair-checkpoints.js';
+import { reviewWaitingForRebase } from '../review-preparation-failure.js';
 
 export type Start = Required<Pick<ReviewLoopRequest, 'dryRun' | 'isContinue' | 'verbose'>> & { slug: string };
 export type ReviewEntryRoute = 'continue' | 'recovered' | 'stop';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 
-export function entryHasHumanEscalation(persisted: ReviewLoopState | null): persisted is ReviewLoopState {
-  return Boolean(persisted?.metadata.humanEscalationReason);
+/** Replay a recorded judgment before bookkeeping checks its completed lane. */
+export async function settleResumedApproval(state: ReviewLoopState, ports: ReviewLoopPorts): Promise<void> {
+  if (state.phase !== 'approved' || !ports.missionStore) { return; }
+  // The replay also asks the lifecycle owner for the review → integration boundary. While a policy
+  // scheduler owns this entry, that boundary is its request to make, so the replay only re-attests the
+  // verdict here; moving the lane on entry would schedule a candidate the policy never selected.
+  if (ports.policyActions) { return; }
+  const loaded = await ports.missionStore.load(missionId(state.slug));
+  if (loaded.kind !== 'found' || !loaded.mission.review) { return; }
+  const round = currentReviewRound(loaded.mission.review);
+  if (round.number !== state.round || round.startedAt !== state.startedAt || round.decision?.kind !== 'approved') { return; }
+  const decision = round.decision;
+  await ports.state.recordApproval(state, { disposition: 'APPROVED', revision: decision.revision ?? null,
+    decidedAt: decision.decidedAt, comment: decision.comment });
+}
+
+export async function stopIfReviewEscalated(start: Start, persisted: ReviewLoopState | null, ports: ReviewLoopPorts, out: Output): Promise<boolean> {
+  const reason = persisted?.metadata.humanEscalationReason;
+  if (!reason) { return false; }
+  const blocker = `Review entry blocked for ${start.slug}: ${reason}. Operator recovery: px review ${start.slug}.`;
+  ports.output.error(blocker);
+  if (!start.dryRun) { await ports.output.onAutonomousStop?.(blocker); }
+  out.exit(1);
+  return true;
+}
+
+export async function stopIfReviewRebasePaused(start: Start, ports: ReviewLoopPorts, out: Output): Promise<boolean> {
+  if (!ports.preReview.isRebasePaused?.()) { return false; }
+  await stopEntry(start.slug, reviewWaitingForRebase(start.slug), ports, out, start.dryRun);
+  return true;
 }
 
 /** Keep an operator's request on the round they entered when preparation opens a successor. */
@@ -51,7 +80,7 @@ export async function routeVerificationAction(request: ReviewLoopRequest, start:
   const loaded = await ports.missionStore?.load(missionId(start.slug));
   let mission = loaded?.kind === 'found' ? loaded.mission : null;
   const blocked = mission && durableHumanHandoff(mission);
-  if (blocked) { return stopEntry(start.slug, `requires human intervention: ${blocked}. Inspect px status ${start.slug} for the recorded blocker`, ports, out); }
+  if (blocked) { return stopEntry(start.slug, `requires human intervention: ${blocked}. Inspect px status ${start.slug} for the recorded blocker`, ports, out, start.dryRun); }
   try {
     mission = await reconcileTestCheckpoints(start, mission, ports);
   } catch (error) {
@@ -85,7 +114,7 @@ async function reconcileApprovedEntry(request: ReviewLoopRequest, start: Start, 
   ports: ReviewLoopPorts, out: Output): Promise<ReviewEntryRoute> {
   if (start.dryRun || mission.status === 'done' || !mission.review || reviewStatus(mission.review) !== 'approved') { return 'continue'; }
   if (ports.policyActions?.rebaseInProgress()) {
-    return stopEntry(start.slug, `is waiting for a completed rebase. Resolve the rebase before running px review ${start.slug}`, ports, out);
+    return stopEntry(start.slug, reviewWaitingForRebase(start.slug), ports, out);
   }
   const round = currentReviewRound(mission.review);
   const retainedRepair = retainedGateRepairIsActionable(mission) && Boolean(pendingRetainedRepair(mission, ports.worktree));
@@ -99,24 +128,28 @@ async function reconcileApprovedEntry(request: ReviewLoopRequest, start: Start, 
   }
 }
 
-function backgroundApprovalEntry(slug: string, round: number, coverage: ApprovalCoverage | null,
-  retainedRepair: boolean, ports: ReviewLoopPorts, out: Output): ReviewEntryRoute {
+async function backgroundApprovalEntry(slug: string, round: number, coverage: ApprovalCoverage | null,
+  retainedRepair: boolean, ports: ReviewLoopPorts, out: Output): Promise<ReviewEntryRoute> {
   const requirement = approvalRecoveryRequirement(coverage, retainedRepair);
   if (!requirement) { return 'continue'; }
   if (requirement.kind === 'approval-evidence') { return stopUnknownCoverage(slug, requirement, ports, out); }
   const blocker = requirement.kind === 'retained-verification' ? 'Retained verification' : 'Stale approval recovery';
-  ports.output.error(`${blocker} for ${slug} is waiting for a direct operator review of approved round ${round}. Run px review ${slug}.`);
+  const reason = `${blocker} for ${slug} is waiting for a direct operator review of approved round ${round}. Run px review ${slug}.`;
+  ports.output.error(reason);
+  await ports.output.onAutonomousStop?.(reason);
   out.exit(1);
   return 'stop';
 }
 
-function stopEntry(slug: string, diagnostic: string, ports: ReviewLoopPorts, out: Output): 'stop' {
-  ports.output.error(`Review entry for ${slug} ${diagnostic}.`);
+async function stopEntry(slug: string, diagnostic: string, ports: ReviewLoopPorts, out: Output, dryRun = false): Promise<'stop'> {
+  const reason = `Review entry for ${slug} ${diagnostic}.`;
+  ports.output.error(reason);
+  if (!dryRun) { await ports.output.onAutonomousStop?.(reason); }
   out.exit(1);
   return 'stop';
 }
 
-function stopUnknownCoverage(slug: string, coverage: { readonly round: number; readonly reason: string }, ports: ReviewLoopPorts, out: Output): 'stop' {
+function stopUnknownCoverage(slug: string, coverage: { readonly round: number; readonly reason: string }, ports: ReviewLoopPorts, out: Output): Promise<'stop'> {
   return stopEntry(slug, `cannot verify approval coverage for round ${coverage.round}: ${coverage.reason}. Restore the revision evidence and retry px review ${slug}`, ports, out);
 }
 

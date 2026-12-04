@@ -1,3 +1,4 @@
+import type { AgentRouteKey } from '../domain/agents.js';
 import { isAgentRunId } from '../domain/agent-run.js';
 import { legacyMissionTokens } from './mission-terminal-compat.js';
 import type { MissionHistoryStorePort, MissionTerminalScope } from './ports/mission-terminal.js';
@@ -8,14 +9,18 @@ import { agentRunModel, runCaptureKind, type RunRecord } from './run-history-typ
 export const FLOW_LAUNCH_EVENT = 'flow.launch';
 export const FLOW_LAUNCH_MODEL_EVENT = 'flow.launch-model';
 export const FLOW_LAUNCH_GAP_EVENT = 'flow.launch-gap';
-export const FLOW_LAUNCH_EVENT_TYPES = [FLOW_LAUNCH_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_GAP_EVENT] as const;
+export const FLOW_LAUNCH_CANCELLED_EVENT = 'flow.launch-cancelled';
+export const FLOW_LAUNCH_PREPARED_EVENT = 'flow.launch-prepared';
+export const FLOW_LAUNCH_EVENT_TYPES = [FLOW_LAUNCH_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_CANCELLED_EVENT, FLOW_LAUNCH_PREPARED_EVENT] as const;
 export const FLOW_LAUNCH_BOUNDARY_TYPES = [FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT] as const;
 
 /** Compact attribution for one launch, independent of transcript retention. */
 export type RunLaunch = MissionTerminalScope
   & Pick<RunRecord, 'runId' | 'role' | 'startedAt'>
   & Required<Pick<RunRecord, 'operationId' | 'operationGeneration' | 'sourceId'>>
-  & { readonly family: NonNullable<RunRecord['family']>; readonly attempt: number; readonly model: string | null };
+  & { readonly family: NonNullable<RunRecord['family']>; readonly attempt: number; readonly model: string | null;
+    /** Actual records the exact route when selected explicitly and the family for a default choice. */
+    readonly mappedRoutes?: { readonly primary: AgentRouteKey; readonly actual: string } };
 
 export interface RunLaunchHistory {
   readonly launches: readonly RunLaunch[];
@@ -51,21 +56,32 @@ export function createRunLaunch(scope: MissionTerminalScope, observation: Launch
 
 /** Fold append-only events once per Mission. A model observation only enriches an existing launch. */
 export function recordedLaunches(rows: readonly OperationalHistoryEntry[], repositoryId: string): ReadonlyMap<string, RunLaunchHistory> {
-  const histories = new Map<string, { launches: Map<string, RunLaunch>; incomplete: boolean }>();
+  const histories = new Map<string, { launches: Map<string, RunLaunch>; incomplete: boolean; pending: Set<string> }>();
+  const cancelled = new Set(rows.filter(row => row.eventType === FLOW_LAUNCH_CANCELLED_EVENT).flatMap(row => {
+    const event = decodeLaunchEvent(row.eventData);
+    return event?.repositoryId === repositoryId && isAgentRunId(event.runId) ? [`${event.missionId}:${event.runId}`] : [];
+  }));
   for (const row of rows) {
     const event = decodeLaunchEvent(row.eventData);
-    if (!event || event.repositoryId !== repositoryId) { continue; }
-    const mission = histories.get(event.missionId) ?? { launches: new Map<string, RunLaunch>(), incomplete: false };
+    if (!event || event.repositoryId !== repositoryId || row.eventType === FLOW_LAUNCH_CANCELLED_EVENT
+      || cancelled.has(`${event.missionId}:${event.runId}`)) { continue; }
+    // Older preparations had no cancellation record and establish no coverage evidence.
+    const prepared = row.eventType === FLOW_LAUNCH_PREPARED_EVENT;
+    if (prepared && (event.awaitingOutcome !== true || !isAgentRunId(event.runId))) { continue; }
+    const mission = histories.get(event.missionId) ?? { launches: new Map<string, RunLaunch>(), incomplete: false, pending: new Set<string>() };
     histories.set(event.missionId, mission);
-    foldLaunchEvent(mission, row.eventType, event);
+    if (prepared) { mission.pending.add(event.runId); }
+    else { foldLaunchEvent(mission, row.eventType, event); }
   }
+  // An unresolved preparation bounds coverage without asserting that a provider started.
   return new Map([...histories].map(([mission, history]) =>
-    [mission, { launches: [...history.launches.values()], incomplete: history.incomplete }]));
+    [mission, { launches: [...history.launches.values()],
+      incomplete: history.incomplete || [...history.pending].some(runId => !history.launches.has(runId)) }]));
 }
 
-function decodeLaunchEvent(data: string): RunLaunch | null {
+function decodeLaunchEvent(data: string): (RunLaunch & { readonly awaitingOutcome?: boolean }) | null {
   try {
-    const event = JSON.parse(data) as RunLaunch | null;
+    const event = JSON.parse(data) as ReturnType<typeof decodeLaunchEvent>;
     return event && typeof event.missionId === 'string' ? event : null;
   } catch { return null; }
 }

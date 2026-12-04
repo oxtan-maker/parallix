@@ -21,13 +21,11 @@ import { liveMissionExecutionContext } from './ports/mission-execution-context.j
  * module is imported here (ADR 0037, ADR 0051).
  */
 import * as fmt from './presentation/cli-format.js';
-import { createIntegrationStrategy } from './services/integration-dispatch.js';
 import { backlogMirrorOwnership, missionId } from '../domain/mission.js';
 import { integrationRepairNeedsReview } from './integration-repair-review.js';
 import { publishIntegrationApproval, evaluateTaskStatusForIntegration, recoveryEstablishesApproval, resolveAuthoritativeApprovalAt } from './integrate/approval.js';
 import { createIntegrationContextBuilder } from './integrate/context.js';
 import { createIntegrationGateStep, type IntegrateSeams } from './integrate/gates.js';
-import { createGithubPrLanding } from './integrate/github-pr.js';
 import { createMissionLanding } from './integrate/landing.js';
 import { createIntegrationPreflight } from './integrate/preflight.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
@@ -84,12 +82,11 @@ function composeIntegrateWorkflowDependencies(ports: IntegrateWorkflowPorts) {
 
   // Only the policy tests action starts gates; integrate itself reads their recorded result.
   const { runRequiredLocalGates } = createIntegrationGateStep(ports);
-  const { landThroughGithubPr } = createGithubPrLanding(ports);
 
   const { publishMission } = createMissionLanding(ports, { promoteTaskForIntegrationIfNeeded });
   return { ports, landing, missionPaths, buildIntegrationContext, recoverMissionForIntegration, promoteTaskForIntegrationIfNeeded,
     runIntegrationRebase, predictIntegrationRebase, recordIntegrationRebaseInapplicable,
-    printIntegrationPreflight, runRequiredLocalGates, landThroughGithubPr, publishMission };
+    printIntegrationPreflight, runRequiredLocalGates, publishMission };
 }
 
 export function createIntegrateWorkflow(ports: IntegrateWorkflowPorts) {
@@ -227,8 +224,7 @@ class IntegrateWorkflow {
       // Repo-owned metadata such as a version bump is committed onto the
       // rebased mission branch here, so it is computed from the current base,
       // read against the recorded tests below, and squashed into the one mission commit.
-      // Amending after landing is not an option: Forgejo sync, closeout, and
-      // github-publish all bind to the landed commit SHA.
+      // Forgejo sync and closeout bind to the landed commit SHA.
       this.dependencies.landing.runPreCommitHookOrAbort(slug, {
         missionWorktree: this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree }),
         baseWorktree,
@@ -357,11 +353,12 @@ class IntegrateWorkflow {
     }
   }
 
-  async runIntegration(slug: string, request: IntegrateRequest, options: ResolvedIntegrateOptions, seams: IntegrateSeams, state: IntegrateRunState): Promise<0 | 1> {
+  async runIntegration(slug: string, request: IntegrateRequest, options: ResolvedIntegrateOptions, seams: IntegrateSeams, state: IntegrateRunState): Promise<0> {
     const { dryRun } = request;
     const { missionServicesFn, executionContext } = options;
     if (typeof missionServicesFn !== 'function') { throw new Error('integrate command requires injected mission services'); }
     const execution = this.validatedExecutionContext(slug, executionContext);
+    this.dependencies.ports.productConfig.resolveIntegrationMode(execution.baseWorktree);
     // TASK-2420: the context builder reads review from this Mission store.
     const missionServices = await missionServicesFn(this.dependencies.ports.process.cwd());
     const resumed = await this.tryResumeIntegration(slug, request, missionServices, seams, execution);
@@ -391,16 +388,14 @@ class IntegrateWorkflow {
 
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
 
-    // Select the configured mode before landing. Non-local modes cannot publish a local squash.
-    const strategy = createIntegrationStrategy(this.dependencies.ports.productConfig.resolveIntegrationMode(context.baseWorktree));
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
-    const readRecordedTests = (verified: { readonly tests?: string }) => strategy.run('run-required-local-gates', () =>
-      verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview));
+    const readRecordedTests = (verified: VerifiedIntegrationCandidate) =>
+      verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview);
     let finalized = await this.loadMissionAuthority(slug, context, missionServices);
     let verified = await verify(finalized);
     if (!verified) { return 0; }
-    let verificationEvidence = await readRecordedTests(verified);
+    let verificationEvidence = readRecordedTests(verified);
     // A recorded run certifies a particular landing candidate. If the primary
     // advanced since, rebase again and re-read it; never squash a comparison
     // tree the recorded tests did not see.
@@ -410,7 +405,7 @@ class IntegrateWorkflow {
       finalized = await this.loadMissionAuthority(slug, context, missionServices);
       verified = await verify(finalized);
       if (!verified) { return 0; }
-      verificationEvidence = await readRecordedTests(verified);
+      verificationEvidence = readRecordedTests(verified);
     }
     printIntegrationReadiness(buildIntegrationReadiness(context, { verification: verificationEvidence }, this.dependencies.missionPaths.getPrimaryBranch));
 
@@ -428,18 +423,14 @@ class IntegrateWorkflow {
         throw abortWith(this.dependencies.landing, `The verified revision for ${slug} moved before landing. Retry px integrate ${slug}.`);
       }
     };
-    if (strategy.mode === 'github-pr') {
-      requireVerifiedHead();
-      return (await this.dependencies.landThroughGithubPr({ slug, context, missionServices, strategy })) ? 0 : 1;
-    }
     for (let attempt = 0; attempt < 3; attempt++) {
       const landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
         if (this.landingNeedsRebase(slug, context)) { return false; }
         requireVerifiedHead();
-        await strategy.run('publish', () => this.dependencies.publishMission({
+        await this.dependencies.publishMission({
           slug, context, missionServices, missionServicesFn,
           ...landingBase, seams, state, configuration: options.configuration,
-        }));
+        });
         return true;
       });
       if (landed) { return 0; }
@@ -449,7 +440,7 @@ class IntegrateWorkflow {
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
       verified = await verify(await this.loadMissionAuthority(slug, context, missionServices));
       if (!verified) { return 0; }
-      await readRecordedTests(verified);
+      readRecordedTests(verified);
       await this.dependencies.recoverMissionForIntegration(context, { missionServices });
     }
     throw abortWith(this.dependencies.landing, 'The base kept advancing during three landing attempts; retry when concurrent integration settles.');

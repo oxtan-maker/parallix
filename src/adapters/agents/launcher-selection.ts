@@ -3,6 +3,7 @@ import type { ParallixConfiguration } from "../../application/ports/configuratio
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { KNOWN_AGENT_NAMES, WORKFLOW_AGENT_NAMES } from './agent-family-names.js';
 import { commandInPath, probeLauncherHealth, setCommandPathProbe, setLauncherHealthProbe } from './launcher-probes.js';
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -12,13 +13,16 @@ import { startVibeAgent, resolveVibeCommand } from './vibe.js';
 import { startOpencodeAgent, resolveOpencodeCommand } from './opencode.js';
 import { startPiAgent, resolvePiCommand } from './pi.js';
 import { startQwenAgent, resolveQwenCommand } from './qwen.js';
-import { CONFIG_PATH, readAgentConfig, isAgentBlocked, type AgentConfig, type ReadAgentConfigOptions } from './agent-config.js';
+import { CONFIG_PATH, DEEPINFRA_STANDARD_KEY, DEEPINFRA_STANDARD_ROUTE, configuredAgentPolicy, readAgentConfig, type AgentConfig, type ReadAgentConfigOptions } from './agent-config.js';
 import { isRegisteredAgentRoute, PROVIDER_QUALIFIED_RUNNERS, resolveAgentModel, resolveCustomRunner } from '../config/product-config.js';
+import type { LauncherProbeResult } from './launcher-availability.js';
 import { PinnedAgentUnavailableError } from './agent-launch-context.js';
 import { originatingCodexStateRoot } from '../config/state-homes.js';
-import { isPersistedAgentBlocked } from './agent-block-authority.js';
+import { isPersistedAgentBlocked, resolvePersistedAgentBlock } from './agent-block-authority.js';
+import type { RouteFallbackChoice } from './agent-route-fallback.js';
+import { agentBlockOf } from '../../application/services/agent-block-service.js';
 import type { AgentBlockEntry } from '../../application/ports/agent-blocklist.js';
-import { agentPolicyStep, agentFamily, selectAgent as selectFromSnapshot, selectionPolicy, splitProviderModel, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentBlockRoute, type AgentRoute, type AgentSelectionSnapshot } from '../../domain/agents.js';
+import { agentPolicyStep, agentFamily, agentRouteKey, availabilityKey, blockedForMs, parseAgentRoute, selectAgent as selectFromSnapshot, selectionPolicy, splitProviderModel, AgentPoolExhaustedError, AgentSelectionPolicyError, type AgentAvailability, type AgentBlockRoute, type AgentFamily, type AgentRoute, type AgentSelectionSnapshot } from '../../domain/agents.js';
 
 interface LauncherStatus {
   agent: string;
@@ -35,8 +39,12 @@ type AgentSelectionOptions = ReadAgentConfigOptions & {
   runtimeBlocklist?: Readonly<Record<string, AgentBlockEntry>> | null;
   configPath?: string;
   exclude?: readonly string[] | ReadonlySet<string>;
+  /** Launch retries can exclude a default choice without excluding its whole family. */
+  excludeFamilies?: ReadonlySet<string>;
   worktree?: string;
   checkAvailability?: boolean;
+  checkFamilyAvailability?: boolean;
+  mappedRoutes?: ReadonlyMap<string, Omit<RouteFallbackChoice, 'mappedTarget'>>;
 };
 
 const LAUNCHERS: Record<string, AgentLauncher> = {
@@ -78,7 +86,7 @@ export function resolveConfiguredAgentRoute(
 }
 
 function assertExactAgentRoute(agent: string, worktree: string, exact: AgentRoute, blockRoute: AgentBlockRoute | undefined) {
-  const identity = `${exact.agent}:${exact.provider}/${exact.model}`;
+  const identity = agentRouteKey(exact);
   if (agent !== exact.agent || !isRegisteredAgentRoute(worktree, exact)) {
     throw new PinnedAgentUnavailableError(agent, `route ${identity} is not registered in workflow.config.json`);
   }
@@ -130,7 +138,17 @@ const DEFAULT_NO_OUTPUT_INTERVAL_MS = 60_000;
 const DRAFT_NO_OUTPUT_INITIAL_DELAY_MS = 15_000;
 const DRAFT_NO_OUTPUT_INTERVAL_MS = 30_000;
 
+function launcherCommand(runner: string, configuration = DEFAULT_CONFIGURATION): string {
+  return RESOLVERS[runner]?.(configuration) ?? runner;
+}
 
+function launcherProbeArgs(runner: string): string[] {
+  return HEALTH_PROBE_ARGS[runner] ?? ['--help'];
+}
+
+export function launcherProbeKey(runner: string, configuration?: ParallixConfiguration): string {
+  return JSON.stringify([launcherCommand(runner, configuration), launcherProbeArgs(runner)]);
+}
 
 function workflowLauncherStatus(agent: string, worktree?: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION): LauncherStatus {
   // For custom agent, resolve to the actual runner. resolveCustomRunner
@@ -145,14 +163,13 @@ function workflowLauncherStatus(agent: string, worktree?: string, configuration:
   // Agent eligibility is configuration-driven.  A configured family without
   // a built-in adapter can still be a usable reviewer when its CLI is on PATH;
   // probe its family name rather than silently removing it from the pool.
-  const resolver = RESOLVERS[effectiveAgent] || (() => effectiveAgent);
-  const command = resolver(configuration);
+  const command = launcherCommand(effectiveAgent, configuration);
   const exists = command.includes('/') ? fs.existsSync(command) : commandInPath(command, configuration);
   if (!exists) {
     return { agent: effectiveAgent, supported: false, detail: command, health: 'missing' };
   }
 
-  const probeArgs = HEALTH_PROBE_ARGS[effectiveAgent] || ['--help'];
+  const probeArgs = launcherProbeArgs(effectiveAgent);
   const health = probeLauncherHealth(command, probeArgs, configuration);
   const detail = `${command} ${probeArgs.join(' ')}`.trim();
   // A loaded workstation can delay even --help. The executable is present;
@@ -181,78 +198,169 @@ function eligibleAgentsForStep(step: string, options: AgentSelectionOptions = {}
   if (agentPolicyStep(step) === 'review' && !config?.steps?.review?.eligible?.length) {
     throw new AgentSelectionPolicyError(step, 'review requires explicit nonempty eligible families');
   }
-  let eligible: string[];
-  if (!config || !config.steps || !config.steps[agentPolicyStep(step)]) {
-    eligible = WORKFLOW_AGENT_NAMES.slice(); // Use the public workflow agent names
-  } else {
-    eligible = config.steps[agentPolicyStep(step)].eligible || WORKFLOW_AGENT_NAMES.slice();
-  }
-  const runtime = options.runtimeBlocklist;
+  const { eligible } = configuredAgentPolicy(config, step, WORKFLOW_AGENT_NAMES);
   const nowMs = Date.now();
-  return eligible.filter((agent) => !(runtime ? isPersistedAgentBlocked(agent, runtime, config, nowMs) : isAgentBlocked(agent, config)));
+  return eligible.filter(agent => !parseAgentRoute(agent) && (options.mappedRoutes?.has(agent)
+    ? Boolean(options.mappedRoutes.get(agent)?.target) : !isPersistedAgentBlocked(agent, options.runtimeBlocklist ?? {}, config, nowMs))) as string[];
 }
 
-function availableLaunchers(pool: string[], step: string, options: AgentSelectionOptions, allowEmpty = false): string[] {
-  let available = pool;
-  if (options.checkAvailability !== false) {
-    const { worktree } = options;
-    const statuses = new Map(
-      pool
-        .map((agent) => [agent, workflowLauncherStatus(agent, worktree, options.configuration)] as [string, LauncherStatus])
-    );
-    available = pool.filter((agent) => {
-      const status = statuses.get(agent);
-      return Boolean(status && status.supported);
-    });
-    if (available.length === 0 && !allowEmpty) {
-      const blockers = pool.map((agent) => {
-        const status = statuses.get(agent) || { detail: agent, reason: 'unsupported-agent' };
-        const suffix = status.reason ? `; ${status.reason}` : '';
-        return `${agent} (looked for: ${status.detail}${suffix})`;
-      });
-      const message = `No eligible agents have a working launcher for step "${step}". ` +
-        `Eligible but blocked: ${blockers.join(', ')}. ` +
-        `Set WORKFLOW_AGENT=<name> to override or install a supported agent.`;
-      // No independent reviewer can run: that is reviewer-pool exhaustion, so review preparation takes the
-      // same-agent fallback instead of failing. Other steps keep the plain configuration error.
-      throw agentPolicyStep(step) === 'review' ? new AgentPoolExhaustedError(step, message) : new Error(message);
-    }
-  }
-
-  return available;
-}
-
-function materializeSelection(step: string, config: AgentConfig | null, eligible: string[]): AgentSelectionSnapshot {
-  const stepConfig = config?.steps?.[agentPolicyStep(step)];
-  const configured = stepConfig?.eligible ?? (agentPolicyStep(step) === 'review' ? [] : WORKFLOW_AGENT_NAMES);
-  const policy = { eligible: configured.map(agentFamily), strategy: stepConfig?.selection ?? 'random', weights: stepConfig?.weights };
-  return {
-    capturedAtMs: Date.now(), defaultPolicy: policy, steps: { [agentPolicyStep(step)]: policy },
-    agents: configured.map(name => ({ family: agentFamily(name), launcherAvailable: true,
-      block: eligible.includes(name) ? { kind: 'none' } : { kind: 'indefinite', reason: 'operator block' } })),
+function probeLaunchers(pool: readonly AgentAvailability[], options: AgentSelectionOptions): AgentAvailability[] {
+  if (options.checkAvailability === false) { return [...pool]; }
+  const probe = (family: string) => {
+    const status = workflowLauncherStatus(family, options.worktree, options.configuration);
+    return { available: status.supported, detail: `${status.detail}${status.reason ? `; ${status.reason}` : ''}` };
   };
+  return probeAgentAvailability(pool, probe, options.checkFamilyAvailability,
+    agent => Boolean(options.mappedRoutes?.get(availabilityKey(agent))?.target));
+}
+
+export function isDeepInfraStandardRoute(runner: string, route: AgentBlockRoute | undefined): boolean {
+  return runner === 'opencode' && route?.provider === DEEPINFRA_STANDARD_ROUTE.provider
+    && route.model === DEEPINFRA_STANDARD_ROUTE.model;
+}
+
+export function materializeNormalAgentAvailability(keys: readonly string[], config: AgentConfig | null, options: AgentSelectionOptions,
+  nowMs: number, includeDefaultRouteBlocks = false): AgentAvailability[] {
+  return materializeAgentAvailability(keys, config, options, nowMs, includeDefaultRouteBlocks).filter(({ family, route }) => {
+    const runner = family === 'custom' ? resolveCustomRunner(options.worktree) : family;
+    return runner !== 'opencode' || !isDeepInfraStandardRoute(runner, route ?? splitProviderModel(resolveAgentModel(family, options.worktree)));
+  });
+}
+
+export function probeAgentAvailability(agents: readonly AgentAvailability[], probe: (_family: AgentFamily) => LauncherProbeResult,
+  checkFamilies = true, skip?: (_agent: AgentAvailability) => boolean): AgentAvailability[] {
+  const statuses = new Map<AgentFamily, LauncherProbeResult>();
+  return agents.map(agent => {
+    if (!agent.launcherAvailable || (!agent.route && !checkFamilies) || skip?.(agent)) { return agent; }
+    const status = statuses.get(agent.family) ?? probe(agent.family);
+    statuses.set(agent.family, status);
+    return { ...agent, launcherAvailable: status.available, launcherDetail: status.detail };
+  });
+}
+
+/** Resolve registered choices through the same route and block authorities as launch. */
+export function materializeAgentAvailability(keys: readonly string[], config: AgentConfig | null, options: AgentSelectionOptions,
+  nowMs: number, includeDefaultRouteBlocks = false): AgentAvailability[] {
+  const blocks = options.runtimeBlocklist ?? {};
+  return [...new Set(keys)].map(key => {
+    const exact = parseAgentRoute(key);
+    const family = agentFamily(exact?.agent ?? key);
+    const route = exact && { model: exact.model, provider: exact.provider };
+    const defaultRoute = !exact && includeDefaultRouteBlocks
+      && (Object.values(blocks).some(entry => entry.agent.toLowerCase() === family && entry.route)
+        || (Array.isArray(config?.routeBlocklist) && config.routeBlocklist.some(entry => entry?.agent === family)))
+      ? resolveConfiguredAgentRoute(family, options.worktree, options.configuration).blockRoute : undefined;
+    const state = resolvePersistedAgentBlock(family, blocks, config, nowMs, route ?? defaultRoute);
+    let launcherDetail: string | null = null;
+    if (exact) {
+      try {
+        resolveConfiguredAgentRoute(family, options.worktree, options.configuration, resolveAgentModel, exact);
+      } catch (error) {
+        if (!(error instanceof PinnedAgentUnavailableError)) { throw error; }
+        launcherDetail = error.detail;
+      }
+    }
+    return { family, route, launcherAvailable: launcherDetail === null, launcherDetail, block: agentBlockOf(state),
+      blockRoute: state.route, runtimeBlocked: state.runtimeBlocked || undefined };
+  });
+}
+
+function findOverride(pool: readonly AgentAvailability[], override: string | undefined) {
+  if (!override) { return undefined; }
+  const choices = pool.filter(agent => agent.launcherAvailable);
+  return choices.find(agent => availabilityKey(agent) === override)
+    ?? choices.find(agent => agent.family === override);
+}
+
+const FREE_DEEPSEEK_ROUTE = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' } as const;
+const FREE_DEEPSEEK_KEY = agentRouteKey(FREE_DEEPSEEK_ROUTE);
+
+function selectionConfig(options: AgentSelectionOptions): AgentConfig | null {
+  return options.config !== undefined ? options.config : readAgentConfig(options.configPath || CONFIG_PATH, options);
+}
+
+/** Recovery can use Standard only while the free route has an effective exact block. */
+export function selectDeepInfraFallback(step: string, options: AgentSelectionOptions): string | undefined {
+  if (!options.configuration?.agents.readDeepInfraKey || !options.runtimeBlocklist) { return; }
+  const { agent } = FREE_DEEPSEEK_ROUTE;
+  const excluded = new Set(options.exclude);
+  if (excluded.has(DEEPINFRA_STANDARD_KEY) || (options.excludeFamilies ?? excluded).has(agent)) { return; }
+  return hasDeepInfraRecoveryBlock(step, options, () => options.runtimeBlocklist) ? DEEPINFRA_STANDARD_KEY : undefined;
+}
+
+/** Re-read the same route policy in the process about to spawn OpenCode. */
+export function hasDeepInfraRecoveryBlock(step: string, options: AgentSelectionOptions,
+  readBlocks: () => AgentSelectionOptions['runtimeBlocklist']): boolean {
+  if (agentPolicyStep(step) !== 'active') { return false; }
+  const worktree = options.worktree ?? process.cwd();
+  if (!isRegisteredAgentRoute(worktree, FREE_DEEPSEEK_ROUTE) || !isRegisteredAgentRoute(worktree, DEEPINFRA_STANDARD_ROUTE)) { return false; }
+  const { agent } = FREE_DEEPSEEK_ROUTE;
+  if (options.checkAvailability !== false && !workflowLauncherStatus(agent, worktree, options.configuration).supported) { return false; }
+  const blocks = readBlocks();
+  if (!blocks) { return false; }
+  // Read local overrides after the runtime snapshot and refuse admission if the rows changed during the policy read.
+  const config = selectionConfig(options);
+  if (!configuredAgentPolicy(config, step, WORKFLOW_AGENT_NAMES).eligible.includes(FREE_DEEPSEEK_KEY)) { return false; }
+  if (!isDeepStrictEqual(blocks, readBlocks())) { return false; }
+  const nowMs = Date.now();
+  const primary = resolvePersistedAgentBlock(agent, blocks, config, nowMs, FREE_DEEPSEEK_ROUTE);
+  const target = resolvePersistedAgentBlock(agent, blocks, config, nowMs, DEEPINFRA_STANDARD_ROUTE);
+  return primary.blocked && Boolean(primary.route) && !target.blocked;
 }
 
 function selectAgent(step: string, options: AgentSelectionOptions = {}): string {
-  const config = options.config !== undefined ? options.config : readAgentConfig(options.configPath || CONFIG_PATH, options);
-  const eligible = eligibleAgentsForStep(step, { ...options, config });
-  const excluded = new Set([...(options.exclude ?? [])].map(agentFamily));
-  const snapshot = materializeSelection(step, config, eligible);
-  const policy = snapshot.defaultPolicy;
+  const config = selectionConfig(options);
+  const capturedAtMs = Date.now();
+  const recover = (error: Error): string => {
+    const fallback = selectDeepInfraFallback(step, { ...options, config });
+    if (fallback) { return fallback; }
+    throw error;
+  };
+  return selectNormalAgent(step, options, config, capturedAtMs, recover);
+}
+
+function selectNormalAgent(step: string, options: AgentSelectionOptions, config: AgentConfig | null, capturedAtMs: number,
+  recover: (_error: Error) => string): string {
+  const policy = configuredAgentPolicy(config, step, WORKFLOW_AGENT_NAMES);
+  const snapshot: AgentSelectionSnapshot = { capturedAtMs, defaultPolicy: policy, steps: { [agentPolicyStep(step)]: policy }, agents: [] };
   // Validate the complete configured policy before availability or exclusions can hide an entry.
   selectionPolicy(snapshot, step);
-  const override = options.configuration?.agents.override;
-  if (override && eligible.includes(override) && !excluded.has(agentFamily(override))) {
-    return selectFromSnapshot(snapshot, step, { override: agentFamily(override), excluded });
+  const excluded = new Set(options.exclude);
+  const agents = materializeNormalAgentAvailability(policy.eligible, config, options, capturedAtMs).map((agent): AgentAvailability => {
+    const mapping = options.mappedRoutes?.get(availabilityKey(agent));
+    if (!mapping) { return agent; }
+    return mapping.target
+      ? { ...agent, launcherAvailable: true, block: { kind: 'none' } }
+      : { ...agent, block: { kind: 'indefinite', reason: null } };
+  });
+  const eligible = agents.filter(agent => blockedForMs(agent.block, capturedAtMs) === 0);
+  if (eligible.length === 0 && policy.strategy !== 'weighted') {
+    return recover(new Error(`No agents are eligible for workflow step: ${step}`));
   }
-  if (eligible.length === 0 && policy.strategy !== 'weighted') { throw new Error(`No agents are eligible for workflow step: ${step}`); }
-  const pool = eligible.filter(name => !excluded.has(agentFamily(name)));
+  const excludedFamilies = options.excludeFamilies ?? excluded;
+  const pool = eligible.filter(agent => !excludedFamilies.has(agent.family) && !excluded.has(availabilityKey(agent)));
+  const override = findOverride(pool, options.configuration?.agents.override);
+  if (override) {
+    return selectFromSnapshot({ ...snapshot, agents: pool }, step, { override: availabilityKey(override) });
+  }
   if (pool.length === 0 && policy.strategy !== 'weighted') {
-    throw new AgentPoolExhaustedError(step, `All eligible agents for step "${step}" are exhausted (limit-hit or excluded). Tried: ${[...excluded].join(', ')}.`);
+    return recover(new AgentPoolExhaustedError(step, `All eligible agents for step "${step}" are exhausted (limit-hit or excluded). Tried: ${[...excluded].join(', ')}.`));
   }
-  const available = new Set(availableLaunchers(pool, step, options, policy.strategy === 'weighted'));
-  return selectFromSnapshot({ ...snapshot, agents: snapshot.agents.map(agent => ({ ...agent,
-    launcherAvailable: available.has(agent.family) })) }, step, { excluded });
+  const available = probeLaunchers(pool, options);
+  if (policy.strategy !== 'weighted' && pool.every(agent => agent.launcherAvailable)
+    && available.every(agent => !agent.launcherAvailable)) {
+    const blockers = available.map(agent => `${availabilityKey(agent)} (looked for: ${agent.launcherDetail})`);
+    const message = `No eligible agents have a working launcher for step "${step}". ` +
+      `Eligible but blocked: ${blockers.join(', ')}. ` +
+      `Set WORKFLOW_AGENT=<name> to override or install a supported agent.`;
+    return recover(agentPolicyStep(step) === 'review' ? new AgentPoolExhaustedError(step, message) : new Error(message));
+  }
+  try {
+    return selectFromSnapshot({ ...snapshot, agents: available }, step);
+  } catch (error) {
+    if (error instanceof AgentPoolExhaustedError) { return recover(error); }
+    throw error;
+  }
 }
 
 function assertAgentSupported(agent: string, worktree?: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION) {

@@ -4,6 +4,7 @@ import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { classifyReboundReason, type ReboundReason } from '../domain/rebound-policy.js';
 import { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
 import { pendingTestsRepairHandoff, repairHandoffCandidateError, resolvedCandidateError, resolvedReviewSuccessor, transitionReviewRepair } from './review-repair-lifecycle.js';
+import { assessReviewOperatorResume, retainedVerificationApprovalStop, type ReviewOperatorResumePermit } from './review-recovery.js';
 import type { ReviewPreparationMissionServices } from "./ports/review-preparation-workflow.js";
 /**
  * Review submission for review preparation: choose the reviewer, record legacy checkpoint
@@ -143,6 +144,11 @@ export class ReviewSubmissionService {
     // branch"); the change identity (pull request or branch) is preserved by
     // advancing the existing aggregate instead.
     const priorReview = priorReviewPreparationReview(existing);
+    const stopped = stoppedPreparation(slug, priorReview);
+    if (stopped) {
+      error(stopped.message);
+      return { ok: false, error: stopped.message, failureReason: stopped.failureReason };
+    }
     const drift = submissionRefusal(ports, slug, context, existing, priorReview, reviewHeadSha);
     if (drift) {
       error(drift);
@@ -179,26 +185,48 @@ export class ReviewSubmissionService {
       // a retried review preparation instead of recording a second entry per attempt.
       idempotencyKey: priorReview ? `review-preparation-${slug}:round-${currentReviewRound(review).number}` : `review-preparation-${slug}`,
     });
-    if (transitionResult.status !== 'completed') {
-      if (transitionResult.error?.kind === 'conflict' && await matchingSubmission(missionServices.store, slug, review)) { return null; }
-      const msg = `Mission state transition failed: ${transitionResult.error?.message || 'unknown'}.`;
-      error(msg);
-      const reason = transitionResult.error?.failureReason ?? failureReason('state-machine', 'lifecycle', { operation: 'submit-for-review' });
-      return { ok: false, error: msg, failureReason: reason, recoveryFailure: { kind: 'review-preparation-verification', error: msg, failureReason: reason } };
-    }
-    return null;
+    return await finishReviewSubmission(transitionResult, missionServices.store, slug, review, error);
   }
 }
 
+async function finishReviewSubmission(result: Awaited<ReturnType<MissionServices['lifecycle']['transition']>>,
+  store: MissionServices['store'], slug: string, review: Review, error: ReviewPreparationLog): Promise<ReviewPreparationResult | null> {
+  if (result.status === 'completed') { return null; }
+  if (result.error?.kind === 'conflict' && await matchingSubmission(store, slug, review)) { return null; }
+  const msg = `Mission state transition failed: ${result.error?.message || 'unknown'}.`;
+  error(msg);
+  const reason = result.error?.failureReason ?? failureReason('state-machine', 'lifecycle', { operation: 'submit-for-review' });
+  return { ok: false, error: msg, failureReason: reason, recoveryFailure: { kind: 'review-preparation-verification', error: msg, failureReason: reason } };
+}
+
 /** Stage entry records intent, without inventing a Review subject or verification. */
-export async function beginReviewPreparation(slug: string, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>): Promise<MissionVersion> {
-  return beginLoadedPreparation(slug, services.lifecycle, await services.store.load(missionId(slug)));
+export async function beginReviewPreparation(slug: string, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>,
+  permit?: ReviewOperatorResumePermit): Promise<{ version: MissionVersion; resumeReview: boolean }> {
+  return beginLoadedPreparation(slug, services.lifecycle, await services.store.load(missionId(slug)), permit);
+}
+
+/** Begin preparation on admission only when Review does not already own the handoff. */
+export async function beginAdmittedReviewPreparation(mission: Mission, services: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'>,
+  permit: ReviewOperatorResumePermit | null): Promise<MissionVersion | null> {
+  const approvedIntegration = mission.status === 'integration' && !mission.reviewPreparationPending
+    && mission.review && reviewStatus(mission.review) === 'approved';
+  if (approvedIntegration || retainedVerificationApprovalStop(mission)) { return null; }
+  const { version } = await beginReviewPreparation(mission.id, services, permit ?? undefined);
+  return version;
 }
 
 async function beginLoadedPreparation(slug: string, lifecycle: ReviewPreparationMissionServices['lifecycle'],
-  loaded: Awaited<ReturnType<MissionServices['store']['load']>>): Promise<MissionVersion> {
+  loaded: Awaited<ReturnType<MissionServices['store']['load']>>, permit?: ReviewOperatorResumePermit): Promise<{ version: MissionVersion; resumeReview: boolean }> {
   if (loaded.kind !== 'found') { throw new Error(`The operator database holds no Mission ${slug}; review preparation cannot read its recorded contract.`); }
-  if (loaded.mission.status === 'review') { return loaded.version; }
+  const { status } = loaded.mission;
+  const review = priorReviewPreparationReview(loaded);
+  await assertPreparationResume(slug, loaded, review, permit);
+  // Review entry may be resuming implementation. Only its resolved
+  // successor belongs in review preparation.
+  const resumeReview = review !== null && reviewStatus(review) === 'awaiting-implementation';
+  if (status === 'review' || (status === 'active' && resumeReview)) {
+    return { version: loaded.version, resumeReview };
+  }
   const result = await lifecycle.transition({
     operationId: `review-preparation:${slug}`, missionId: loaded.mission.id, expectedVersion: loaded.version,
     capabilities: new Set(['mission:transition']), command: { type: 'begin-review-preparation' },
@@ -206,7 +234,25 @@ async function beginLoadedPreparation(slug: string, lifecycle: ReviewPreparation
     idempotencyKey: `review-preparation:${slug}:${loaded.version}`,
   });
   if (result.status !== 'completed' || !result.value) { throw new StructuredFailure(result.error?.message ?? 'Cannot enter review preparation', result.error?.failureReason ?? failureReason('state-machine', 'lifecycle', { operation: 'begin-review-preparation' })); }
-  return result.value.version;
+  return { version: result.value.version, resumeReview: false };
+}
+
+async function assertPreparationResume(slug: string, loaded: Extract<MissionLoadResult, { kind: 'found' }>,
+  review: Review | null, permit?: ReviewOperatorResumePermit): Promise<void> {
+  const stopped = stoppedPreparation(slug, review);
+  if (stopped && (!permit || (await assessReviewOperatorResume(slug, async () => loaded, undefined, permit)).outcome !== 'permitted')) {
+    throw stopped;
+  }
+  const approvalStop = retainedVerificationApprovalStop(loaded.mission);
+  if (approvalStop) {
+    throw new StructuredFailure(approvalStop, failureReason('state-machine', 'lifecycle', { operation: 'review-preparation' }));
+  }
+}
+
+function stoppedPreparation(slug: string, review: Review | null): StructuredFailure | null {
+  if (!review?.intervention || reviewStatus(review) !== 'human-intervention') { return null; }
+  return new StructuredFailure(`Review for ${slug} stopped (${review.intervention.reason}). Run px review ${slug} to resume verification`,
+    failureReason('workflow-stopped', 'lifecycle', { operation: 'review-preparation' }));
 }
 
 /** Reuse the planned checkpoint owner for concrete implementation/evidence repairs. */
@@ -217,8 +263,10 @@ export async function recordReviewPreparationFailure(slug: string, diagnostic: s
   if (action !== 'AutoSendBack') { return; }
   const loaded = await services.store.load(missionId(slug));
   if (loaded.kind !== 'found' || !loaded.mission.assignee) { return; }
+  const stopped = stoppedPreparation(slug, priorReviewPreparationReview(loaded));
+  if (stopped) { throw stopped; }
   await transitionReviewRepair(slug,
-    { destination: 'active', sourceStage: returnStage }, loaded.mission.assignee, services.store, services.lifecycle);
+    { destination: 'active', sourceStage: returnStage, expectedVersion: loaded.version }, loaded.mission.assignee, services.store, services.lifecycle);
   if (reason?.kind === 'gate-failure') { return; } // The gate incident already has its own checkpoint owner.
   const current = await services.store.load(missionId(slug));
   if (current.kind !== 'found' || !services.checkpoints.plan) { return; }

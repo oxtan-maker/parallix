@@ -53,8 +53,8 @@ export const adapterPackageDependencies: Readonly<Record<string, readonly string
   assets: ['filesystem'],
   // mechanism: configuration, filesystem, Git, and SQLite task storage.
   backlog: ['config', 'filesystem', 'git', 'sqlite'],
-  // mechanism: assets, configuration, filesystem, Git, GitHub, and process execution.
-  cli: ['assets', 'config', 'filesystem', 'git', 'github', 'process'],
+  // mechanism: assets, configuration, filesystem, Git, and process execution.
+  cli: ['assets', 'config', 'filesystem', 'git', 'process'],
   // mechanism: state-map configuration reads packaged runtime assets; the
   // sandbox state-home catalog resolves Parallix state via durable storage paths.
   config: ['assets', 'storage'],
@@ -66,8 +66,6 @@ export const adapterPackageDependencies: Readonly<Record<string, readonly string
   forgejo: ['backlog', 'config', 'filesystem', 'git', 'verification'],
   // mechanism: Git helpers use configuration/filesystem facts and shared process admission effects.
   git: ['config', 'filesystem', 'process'],
-  // mechanism: GitHub CLI transport owns no sibling mechanism dependency.
-  github: [],
   // mechanism: configuration, filesystem, and SQLite mission persistence.
   mission: ['config', 'filesystem', 'sqlite'],
   // mechanism: post-integrate hook reads product configuration.

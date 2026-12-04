@@ -1,6 +1,5 @@
-import type { AgentAvailability, AgentBlock, AgentFamily } from '../../domain/agents.js';
+import type { AgentAvailability, AgentFamily } from '../../domain/agents.js';
 import { agentFamily } from '../../domain/agents.js';
-import { AgentBlockService, agentBlockOf } from '../../application/services/agent-block-service.js';
 import type { AgentReadAdapter, RunningAgentSession } from '../../application/projections/board-readers.js';
 import type { SessionMarkerRepository } from '../../application/ports/mission-store.js';
 import { detectRunningMissionSessions, type RunningMissionSession } from '../agents/running-sessions.js';
@@ -15,10 +14,9 @@ import {
 } from '../../domain/execution-activity.js';
 import type { ExecutionActivityReadPort } from '../../application/ports/execution-activity.js';
 import { getTaskAssignee, resolveTaskFile } from './backlog.js';
-import { readAgentConfig, type AgentConfig } from '../agents/agent-config.js';
-import { resolveAgentBlockAuthority } from '../agents/agent-block-authority.js';
-import { DEFAULT_CONFIGURATION, type ParallixConfiguration } from '../../application/ports/configuration.js';
-import { resolveConfiguredAgentRoute } from '../agents/launcher-selection.js';
+import type { AgentConfig } from '../agents/agent-config.js';
+import type { ParallixConfiguration } from '../../application/ports/configuration.js';
+import { SqliteAgentSelectionSnapshotAdapter } from '../agents/agent-selection-snapshot.js';
 
 // ---------------------------------------------------------------------------
 // Parse-primitive types
@@ -95,11 +93,7 @@ export interface ConcreteAgentReadAdapterOptions {
  */
 export class ConcreteAgentReadAdapter implements AgentReadAdapter {
   private readonly rootDir: string;
-  private readonly configuration: ParallixConfiguration;
-  private readonly blocklistRepo: AgentBlocklistRepository;
-  private readonly knownAgentFamilies: readonly AgentFamily[];
-  private readonly readAgentConfig: () => AgentConfig | null;
-  private readonly launcherAvailable: (_family: AgentFamily) => LauncherProbeResult;
+  private readonly availability: SqliteAgentSelectionSnapshotAdapter;
   private readonly resolveTaskFile: ResolveTaskFileFn;
   private readonly getTaskAssignee: GetTaskAssigneeFn;
   private readonly sessionMarkers: SessionMarkerRepository | null;
@@ -109,11 +103,13 @@ export class ConcreteAgentReadAdapter implements AgentReadAdapter {
 
   constructor(options: ConcreteAgentReadAdapterOptions) {
     this.rootDir = options.rootDir;
-    this.configuration = options.configuration ?? DEFAULT_CONFIGURATION;
-    this.blocklistRepo = options.blocklistRepo;
-    this.knownAgentFamilies = options.knownAgentFamilies;
-    this.readAgentConfig = options.readAgentConfig ?? (() => readAgentConfig(undefined, { configuration: this.configuration }));
-    this.launcherAvailable = options.launcherAvailable ?? (() => ({ available: true, detail: null }));
+    this.availability = new SqliteAgentSelectionSnapshotAdapter({
+      ...options, worktree: options.rootDir, readConfig: options.readAgentConfig,
+      launcherStatus: family => {
+        const status = options.launcherAvailable?.(family);
+        return { supported: status?.available ?? true, detail: status?.detail ?? undefined };
+      },
+    });
     this.resolveTaskFile = options.resolveTaskFile ?? defaultResolveTaskFile();
     this.getTaskAssignee = options.getTaskAssignee ?? defaultGetTaskAssignee();
     this.sessionMarkers = options.sessionMarkers ?? null;
@@ -128,31 +124,7 @@ export class ConcreteAgentReadAdapter implements AgentReadAdapter {
   // -----------------------------------------------------------------------
 
   async loadAgentAvailability(): Promise<readonly AgentAvailability[]> {
-    const nowMs = Date.now();
-    const blocks = new AgentBlockService(this.blocklistRepo);
-    const states = await blocks.queryAll(this.knownAgentFamilies, nowMs, { includeExact: true });
-    const familyStates = new Map(states.filter(state => !state.route).map(state => [state.agent, state]));
-    const routeStates = states.filter(state => state.route);
-    const config = this.readAgentConfig();
-    return this.knownAgentFamilies.map((family): AgentAvailability => {
-      const familyRoutes = routeStates.filter(state => state.agent === family);
-      const localRoutes = Array.isArray(config?.routeBlocklist) && config.routeBlocklist.some(entry => entry?.agent === family);
-      const route = familyRoutes.length || localRoutes
-        ? resolveConfiguredAgentRoute(family, this.rootDir, this.configuration).blockRoute : undefined;
-      const routeState = route && familyRoutes.findLast(state =>
-        state.route?.model === route.model && state.route.provider === route.provider);
-      const state = resolveAgentBlockAuthority(family, familyStates.get(family)!, config, nowMs, routeState, route);
-      const block: AgentBlock = agentBlockOf(state);
-      const launcher = this.launcherAvailable(family);
-      return {
-        family,
-        launcherAvailable: launcher.available,
-        launcherDetail: launcher.detail,
-        block,
-        ...(state.route ? { blockRoute: state.route } : {}),
-        ...(state.runtimeBlocked ? { runtimeBlocked: true } : {}),
-      };
-    });
+    return this.availability.loadAvailability();
   }
 
   /**

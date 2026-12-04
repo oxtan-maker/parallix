@@ -6,6 +6,7 @@ import * as storage from '../storage/storage.js';
 import { migrateAgentBlocklists } from '../storage/persistent-data-migration.js';
 import { getMainWorktreePath } from '../git/agent-worktree.js';
 import { runtimeAssetStore } from '../assets/runtime-assets.js';
+import { agentFamily, agentPolicyStep, agentRouteKey, parseAgentRoute, type StepSelectionPolicy } from '../../domain/agents.js';
 
 export type AgentStepConfig = { eligible?: string[]; selection?: string; weights?: Record<string, number> };
 interface AgentRouteOverride {
@@ -26,13 +27,34 @@ type ConfigWarning = (message: string) => unknown;
 
 type ReadAgentConfigOptions = {
   configuration?: ParallixConfiguration;
+  worktree?: string;
   mergeLocal?: boolean;
+  migrateLocal?: boolean;
   mainWorktreePath?: string | null;
   warn?: ConfigWarning;
   targetPath?: string;
 };
 
 const CONFIG_PATH = 'config/agents.json';
+
+export const DEEPINFRA_STANDARD_ROUTE = {
+  agent: 'opencode', provider: 'deepinfra', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+} as const;
+export const DEEPINFRA_STANDARD_KEY = agentRouteKey(DEEPINFRA_STANDARD_ROUTE);
+
+export function configuredAgentPolicy(config: AgentConfig | null, step: string, fallback: readonly string[]): StepSelectionPolicy {
+  const policyStep = agentPolicyStep(step);
+  const value = config?.steps?.[policyStep];
+  const eligible = Array.isArray(value?.eligible) ? value.eligible : policyStep === 'review' ? [] : fallback;
+  return {
+    eligible: eligible.filter(name => policyStep !== 'active' || name !== DEEPINFRA_STANDARD_KEY).map(name => {
+      const route = parseAgentRoute(name);
+      return route ? agentRouteKey(route) : agentFamily(name);
+    }),
+    strategy: value?.selection ?? 'random',
+    ...(value?.weights && typeof value.weights === 'object' ? { weights: value.weights } : {}),
+  };
+}
 
 function buildInvalidAgentConfigError(configPath: string, scope: string, originalError: unknown) {
   const location = path.resolve(configPath);
@@ -60,26 +82,14 @@ function readAgentConfigOrExit(configPath: string = CONFIG_PATH, options: ReadAg
   }
 }
 
-function parseAgentConfigFile(configPath: string, scope: string) {
+function parseAgentConfigFile(configPath: string, scope: string, bundledFallback = configPath === CONFIG_PATH): AgentConfig {
   try {
-    let content: string;
-    if (configPath === CONFIG_PATH) {
-      // ponytail: working-tree config/agents.json is authoritative so an
-      // operator can steer per-step eligibility in an installed/published
-      // build without a rebuild. The bundled copy under packageRoot (ADR 0044)
-      // remains the fallback when no working-tree file exists. readAgentConfig
-      // passes an absolute path for any non-default config, so this branch is
-      // only the shipped default and never touches a caller-supplied path.
-      const workingTree = path.resolve(process.cwd(), CONFIG_PATH);
-      content = fs.existsSync(workingTree)
-        ? fs.readFileSync(workingTree, 'utf8')
-        : runtimeAssetStore.readText(CONFIG_PATH);
-    } else {
-      content = fs.readFileSync(configPath, 'utf8');
-    }
+    const content = bundledFallback && !fs.existsSync(configPath)
+      ? runtimeAssetStore.readText(CONFIG_PATH)
+      : fs.readFileSync(configPath, 'utf8');
     return JSON.parse(content) as AgentConfig;
-  } catch (err) {
-    throw buildInvalidAgentConfigError(configPath, scope, (err as {message?: string}));
+  } catch (error) {
+    throw buildInvalidAgentConfigError(configPath, scope, error);
   }
 }
 
@@ -87,18 +97,13 @@ function readAgentConfig(configPath: string = CONFIG_PATH, options: ReadAgentCon
   const {
     mergeLocal = path.resolve(configPath) === path.resolve(CONFIG_PATH),
     mainWorktreePath,
-    warn = fmt.log.warn
+    warn = fmt.log.warn,
   } = options;
-  let config: AgentConfig = {};
-  if (configPath === CONFIG_PATH || fs.existsSync(configPath)) {
-    config = parseAgentConfigFile(configPath, 'workflow');
-  }
-
-  if (mergeLocal) {
-    config = mergeLocalAgentConfig(config, configPath, mainWorktreePath, options.targetPath, warn, options.configuration);
-  }
-
-  return config;
+  // A working-tree policy takes precedence over the bundled default (ADR 0044).
+  const bundledFallback = configPath === CONFIG_PATH;
+  const file = bundledFallback ? path.resolve(options.worktree ?? process.cwd(), configPath) : configPath;
+  const config = bundledFallback || fs.existsSync(file) ? parseAgentConfigFile(file, 'workflow', bundledFallback) : {};
+  return mergeLocal ? mergeLocalAgentConfig(config, file, mainWorktreePath, options.targetPath, warn, options.configuration, bundledFallback, options.migrateLocal !== false) : config;
 }
 
 function mergeLocalAgentConfig(
@@ -107,16 +112,19 @@ function mergeLocalAgentConfig(
   mainWorktreePath: string | null | undefined,
   targetPathOption: string | undefined,
   warn: ConfigWarning,
-  configuration?: ParallixConfiguration,
+  configuration: ParallixConfiguration | undefined,
+  bundledFallback: boolean,
+  migrateLocal: boolean,
 ): AgentConfig {
-  const targetPath = targetPathOption || storage.resolveAgentsLocalPath({ ensureDir: true, configuration });
+  const targetPath = targetPathOption || storage.resolveAgentsLocalPath({ ensureDir: migrateLocal, configuration });
   // The operator-local file is authoritative after migration. Discover legacy
   // worktree locations only while it is absent, as migrateLocalBlocklist does.
-  if (!fs.existsSync(targetPath)) {
-    const projectRoot = configPath === CONFIG_PATH ? process.cwd() : path.resolve(path.dirname(configPath), '..', '..');
+  if (migrateLocal && !fs.existsSync(targetPath)) {
+    const configDir = path.dirname(configPath);
+    const projectRoot = path.resolve(configDir, bundledFallback ? '..' : '../..');
     const mainWorktree = mainWorktreePath ?? getMainWorktreePath({ cwd: projectRoot, warn });
     const sourcePaths = [
-      path.join(path.dirname(configPath), 'agents.local.json'),
+      path.join(configDir, 'agents.local.json'),
       path.join(projectRoot, 'agents.local.json'),
       mainWorktree ? path.join(mainWorktree, 'agents.local.json') : '',
     ].filter((candidate): candidate is string => Boolean(candidate));
@@ -169,27 +177,6 @@ function parseBlockUntil(value: unknown) {
   return parsed.getTime();
 }
 
-function isAgentBlocked(agent: string, config: AgentConfig | null) {
-  if (!config || !config.blocklist || config.blocklist[agent] === undefined) {
-    return false;
-  }
-  const entry = config.blocklist[agent];
-  if (entry === true) {return true;}
-  if (entry === false) {return false;}
-  if (entry && typeof entry === 'object') {
-    const block = entry as { blocked?: unknown; until?: unknown };
-    if (block.blocked === true) {return true;}
-    if (block.blocked === false) {return false;}
-    if (block.until) {
-      const until = parseBlockUntil(block.until);
-      if (!isNaN(until) && until > Date.now()) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 function resolveBlocklistTargetPath(options: {targetPath?: string; configuration?: ParallixConfiguration} = {}) {
   if (options.targetPath) {return options.targetPath;}
   return storage.resolveAgentsLocalPath({ ensureDir: true, configuration: options.configuration });
@@ -238,7 +225,6 @@ export {
   parseAgentConfigFile,
   readAgentConfig,
   parseBlockUntil,
-  isAgentBlocked,
   resolveBlocklistTargetPath,
   updateAgentBlock
 };

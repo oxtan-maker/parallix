@@ -13,7 +13,6 @@ import { RebaseCommandUseCase } from '../src/application/rebase-command-use-case
 import { createRebaseWorkflowPort } from '../src/adapters/rebase/rebase-workflow-adapter.js';
 import { commitDirtyFiles } from '../src/adapters/git/commit-dirty-files.js';
 import { ensureReviewRemote } from '../src/adapters/review/setup-review-repository.js';
-import { GitRepositoryPort } from '../src/adapters/git/github-publish-git.js';
 import { fetchReviewBranch } from '../src/adapters/forgejo/forgejo-git.js';
 
 const script = import.meta.filename;
@@ -91,7 +90,7 @@ async function worker(operation: string, root: string, argument: string) {
     assert.equal(raw(root, ['rev-parse', 'refs/remotes/review/main']), raw(argument, ['rev-parse', 'main']));
   } else if (operation === 'publish') {
     const sha = raw(root, ['rev-parse', 'HEAD']);
-    assert.equal(new GitRepositoryPort(root, runner).push(argument, sha, 'refs/heads/exercise').ok, true);
+    assert.equal(runner(['-C', root, 'push', argument, `${sha}:refs/heads/exercise`]).status, 0);
     assert.equal(raw(argument, ['rev-parse', 'refs/heads/exercise']), sha);
   } else if (operation === 'bootstrap') {
     fs.writeFileSync(path.join(root, 'workflow'), 'fixture');

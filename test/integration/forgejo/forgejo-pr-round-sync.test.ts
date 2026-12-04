@@ -287,17 +287,30 @@ function realGitLoop(slug: string, worktree: string, branch: string, reviews: st
   return { ...fake.ports, provider };
 }
 
-test('Forgejo PR round sync: PR ref publishes round-one commit before round two and accumulates both round commits (real Git)', async () => {
+test('Forgejo PR round sync: authenticated stale lease refresh publishes both round commits to one PR (PX-0036.02, real Git)', async () => {
   const slug = `${TEST_SLUG}-real-git`;
   const { tmpDir, branch, sh, remoteDir, worktree } = realGitWorktree(slug, 'forgejo-sync-', true);
   try {
+    const previousHead = sh('git rev-parse HEAD', worktree);
+    sh('git commit --allow-empty -m "Competing publication"', worktree);
     const initialHead = sh('git rev-parse HEAD', worktree);
+    sh(`git push review ${branch}`, worktree);
+    sh(`git update-ref refs/remotes/review/${branch} ${previousHead}`, worktree);
+    const reviewUrl = 'http://127.0.0.1:1/parallix/fixture.git';
+    sh(`git remote set-url review ${reviewUrl}`, worktree);
+    sh(`git config --add url.file://${remoteDir}.insteadOf ${reviewUrl}`, worktree);
+    sh(`git config --add url.file://${remoteDir}.insteadOf http://human:token@127.0.0.1:1/parallix/fixture.git`, worktree);
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
+      adapters: { review: { provider: 'forgejo', baseUrl: 'http://127.0.0.1:1', repo: 'parallix/fixture' } },
+    }));
     const pushed: string[] = [];
-    mock.method(forgejo, 'pushReviewRef', (sourceRef: string, destinationRef: string, rootDir: string) => {
-      // Push to the real review remote so the ref reflects the PR branch state.
-      sh(`git -C ${rootDir} push review ${sourceRef}:${destinationRef} --force-with-lease`, rootDir);
-      pushed.push(destinationRef);
-      return { status: 0, stdout: '', stderr: '' };
+    const rejected: string[] = [];
+    const pushReviewRef = forgejo.pushReviewRef;
+    mock.method(forgejo, 'pushReviewRef', (...args: Parameters<typeof pushReviewRef>) => {
+      const result = pushReviewRef(...args);
+      if (result.status === 0) { pushed.push(args[1]); }
+      else { rejected.push(result.stderr); }
+      return result;
     });
     // Reviewer launches observe the remote ref at each round boundary; the
     // implementer launches create distinct per-round commits.
@@ -319,6 +332,8 @@ test('Forgejo PR round sync: PR ref publishes round-one commit before round two 
 
     await runReviewLoop({ slug, implementer: 'claude', reviewer: 'codex', actionLimit: 40 }, ports);
 
+    assert.ok(rejected.length >= 1 && rejected.length <= 2, rejected.join('\n'));
+    for (const diagnostic of rejected) { assert.match(diagnostic, /stale info/); }
     assert.deepEqual(pushed, [branch, branch], 'two CHANGES_MADE rounds publish to the same PR ref (one PR identity)');
     const round1Commit = sh(`git -C ${worktree} rev-parse -q --verify round1^{commit}`, worktree);
     assert.notEqual(remoteRefAtRoundStart[2], initialHead, 'At round-two start the remote PR ref must have advanced past the initial commit');

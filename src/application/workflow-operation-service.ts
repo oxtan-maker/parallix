@@ -1,9 +1,10 @@
 import { executionActivity } from './workflow-execution-activity.js';
-import { automaticWorkflowRefusal, workflowEligible } from '../domain/workflow-command-policy.js';
+import { workflowEligible, workflowStopRefusal } from '../domain/workflow-command-policy.js';
 import { failureReason } from '../domain/failure-reason.js';
 import type { ExecutionActivity, ExecutionActivitySnapshot } from '../domain/execution-activity.js';
 import { reviewOperation } from '../domain/review-command-policy.js';
 import { missionId } from '../domain/mission.js';
+import { parseAgentRoute } from '../domain/agents.js';
 import type { RepositoryId } from '../domain/repository.js';
 import { isOpenWorkflow, isWorkflowCommand, requireWorkflowOwner, workflowOperation, claimWorkflow, settleWorkflowStop, finishWorkflow, requestWorkflowStop, loseWorkflowOwner, type WorkflowCommand } from '../domain/workflow-operation.js';
 import { completed, failure, rejected, type ApplicationError, type ApplicationOutcome } from './contracts.js';
@@ -11,12 +12,12 @@ import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } 
 import type { MissionTransitionStore, MissionLoadResult } from './domain-ports.js';
 import { ExecutionStartService, ExecutionStartRefusal } from './execution-start-service.js';
 import { MissionLifecycleService } from './mission-lifecycle-service.js';
-import { beginReviewPreparation } from './review-submission-service.js';
+import { beginAdmittedReviewPreparation } from './review-submission-service.js';
 import { MissionIntakeService } from './mission-intake-service.js';
 import type { MissionLabel } from '../domain/mission.js';
 import type { WorkflowOperationStore, WorkflowProcessPort, WorkflowOperationRecord as WorkflowOperation } from './ports/workflow-operation.js';
 import { WORKFLOW_ACTORS, workflowOperationActor } from './ports/workflow-operation.js';
-import { assessReviewOperatorResume, type ReviewOperatorResumePermit } from './review-recovery.js';
+import { assessReviewOperatorResume, workflowApprovalRecoveryRefusal, type ReviewOperatorResumePermit } from './review-recovery.js';
 import type { ReviewLivenessReader } from './projections/review-liveness.js';
 
 export interface WorkflowAcceptance {
@@ -29,6 +30,11 @@ type DraftInput = { title: string; labels: readonly MissionLabel[]; status: stri
 interface AdmissionPreparation { readonly agent: string | null; readonly draft: DraftInput | null; }
 interface OperatorReviewRequest { readonly request: BoardCommandRequest; readonly permit: ReviewOperatorResumePermit | null; }
 
+function needsOperatorReviewAssessment(request: BoardCommandRequest): boolean {
+  if (request.kind !== 'review:submit' || request.actor === 'automation') { return false; }
+  return request.invocation?.command !== 'review' || reviewOperation(request.invocation.args) === 'enter';
+}
+
 /** Admission and execution share policy. Transactions end before external work starts. */
 export class WorkflowOperationService implements BoardCommandDispatcher {
   constructor(
@@ -37,7 +43,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     private readonly _dispatcher: BoardCommandDispatcher,
     private readonly _processes: WorkflowProcessPort,
     private readonly _repository: RepositoryId,
-    private readonly _selectAgent: () => Promise<string>,
+    private readonly _selectAgent: (_slug: string) => Promise<string>,
     private readonly _pause: () => Promise<void>,
     private readonly _draftInput?: (_mission: string) => Promise<{ title: string; labels: readonly MissionLabel[]; status: string } | null>,
     private readonly _observe?: (_operation: WorkflowOperation) => Promise<boolean | void> | boolean | void,
@@ -141,7 +147,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
         const command = request.kind as WorkflowCommand;
         if (request.actor === 'automation' && (command === 'active:execute' || command === 'review:submit')) {
           const stopped = (await this._operations.latest(id))?.phase === 'stopped';
-          const refusal = automaticWorkflowRefusal(command, loaded.mission, stopped);
+          const refusal = workflowStopRefusal(command, loaded.mission, stopped);
           if (refusal) {
             return failure('conflict', refusal.message, [], refusal.kind === 'workflow-stopped'
               ? failureReason('workflow-stopped', 'lifecycle') : undefined);
@@ -163,7 +169,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
   /** Observe recovery before browser or direct CLI admission claims ownership. */
   private async operatorReviewRequest(request: BoardCommandRequest): Promise<OperatorReviewRequest | ApplicationOutcome<unknown>> {
     const { actor } = request;
-    if (request.kind !== 'review:submit' || actor === 'automation') { return { request, permit: null }; }
+    if (!needsOperatorReviewAssessment(request)) { return { request, permit: null }; }
     const loaded = await this._operations.readOnly(() => this._missions.load(missionId(request.missionId)));
     if (loaded.kind === 'unavailable') { return failure('unavailable', loaded.reason); }
     if (loaded.kind !== 'found' || loaded.mission.repositoryId !== this._repository) {
@@ -226,7 +232,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     if (request.agent) { return request.agent; }
     const owner = loaded.kind === 'found' && loaded.mission.status === 'active' ? loaded.mission.assignee : null;
     if (owner && await this._eligibleAgent(owner)) { return owner; }
-    return this._selectAgent();
+    return this._selectAgent(request.missionId);
   }
 
   private admissionEligibility(request: BoardCommandRequest, loaded: Extract<MissionLoadResult, { kind: 'found' }>): ApplicationOutcome<unknown> | null {
@@ -238,6 +244,13 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     }
     const command = request.kind as WorkflowCommand;
     const reviewMode = request.invocation?.command === 'review' ? reviewOperation(request.invocation.args) : 'enter';
+    const { mission } = loaded;
+    if (command === 'active:execute') {
+      const stopped = workflowStopRefusal(command, mission, false);
+      if (stopped) { return failure('conflict', stopped.message, [], failureReason('workflow-stopped', 'lifecycle')); }
+    }
+    const approvalStop = workflowApprovalRecoveryRefusal(command, mission, reviewMode, request.actor === 'operator');
+    if (approvalStop) { return failure('conflict', approvalStop); }
     return workflowEligible(command, loaded.mission, reviewMode, request.actor === 'operator') ? null : rejected('validation', `${command} is not eligible in ${loaded.mission.status}`);
   }
   private async loadForAdmission(request: BoardCommandRequest, id: ReturnType<typeof missionId>, input: DraftInput | null): Promise<MissionLoadResult | ApplicationOutcome<unknown>> {
@@ -253,24 +266,27 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
         }
     return loaded;
   }
-  private async accept(request: BoardCommandRequest, loaded: Extract<Awaited<ReturnType<MissionTransitionStore['load']>>, { kind: 'found' }>, key: string, command: WorkflowCommand, agent: string | null, reviewOperatorResume: ReviewOperatorResumePermit | null): Promise<WorkflowAdmission> {
+  private async accept(request: BoardCommandRequest, loaded: Extract<Awaited<ReturnType<MissionTransitionStore['load']>>, { kind: 'found' }>, key: string, command: WorkflowCommand, selection: string | null, reviewOperatorResume: ReviewOperatorResumePermit | null): Promise<WorkflowAdmission> {
         const now = new Date().toISOString();
+        const selectedRoute = selection && !request.agent ? parseAgentRoute(selection) : undefined;
+        const agent = selectedRoute?.agent ?? selection;
         let operation: WorkflowOperation = { ...workflowOperation({
           id: request.operationId, repositoryId: this._repository, missionId: loaded.mission.id,
           requestKey: key, command, generation: 0, phase: 'accepted', providerStarted: false, agent,
           reviewer: request.reviewer ?? null, originalStatus: loaded.mission.status,
           previousAssignee: loaded.mission.assignee, owner: null, createdAt: now, updatedAt: now, reason: null,
-        }), actor: request.actor, invocation: request.invocation, requestedAgent: request.agent, pinnedAgent: request.pinnedAgent,
-          agentRoute: request.agentRoute, activityActor: request.activityActor, reviewOperatorResume: reviewOperatorResume ?? undefined };
+        }), actor: request.actor, invocation: request.invocation, requestedAgent: request.agent, pinnedAgent: selectedRoute ? false : request.pinnedAgent,
+          agentRoute: request.agentRoute ?? selectedRoute, activityActor: request.activityActor, reviewOperatorResume: reviewOperatorResume ?? undefined };
         if (command === 'active:execute' && agent) {
           const activation = await new ExecutionStartService(this._missions).start(loaded.mission.id, agent, operation.id, loaded.version);
           operation = { ...operation, activationVersion: activation.version };
         }
         if (command === 'review:submit') {
-          const preparedVersion = await beginReviewPreparation(loaded.mission.id, { store: this._missions, lifecycle: new MissionLifecycleService(this._missions) });
+          const version = await beginAdmittedReviewPreparation(loaded.mission,
+            { store: this._missions, lifecycle: new MissionLifecycleService(this._missions) }, reviewOperatorResume);
           // Admission's own atomic lane transition preserves the checked recovery facts.
-          if (reviewOperatorResume) { operation = { ...operation,
-            reviewOperatorResume: { ...reviewOperatorResume, missionVersion: preparedVersion } }; }
+          if (reviewOperatorResume && version !== null) { operation = { ...operation,
+            reviewOperatorResume: { ...reviewOperatorResume, missionVersion: version } }; }
         }
         await this._operations.insert(operation);
         await this._operations.activity.publish(executionActivity(operation, 'running', 'preparing workflow', operation.owner, this._revision()), operation.id);

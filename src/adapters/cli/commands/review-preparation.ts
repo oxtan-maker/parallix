@@ -4,6 +4,7 @@ import { resolveVerificationResource, usesAdmittedVerification } from '../../con
 import { assertIndependentGateInvocation } from '../../../application/ports/gate-admission.js';
 import { runConfiguredVerification } from '../../verification/configured-verification.js';
 import { createGitChangeIdentity } from '../../git/change-identity.js';
+import { rebaseInProgress } from '../../git/rebase-completion-recorder.js';
 import { commitDirtyFiles } from '../../git/commit-dirty-files.js';
 import { verificationEnvironment } from '../../config/verification-environment.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
@@ -149,8 +150,13 @@ function createVerificationPorts(configuration?: ParallixConfiguration): ReviewP
   };
 }
 
+type ImplementerLaunch = NonNullable<import('../../../application/ports/execute-mission.js').ReviewPreparationRunResult['implementerLaunch']>;
+
 export function createReviewPreparationPorts(configuration?: ParallixConfiguration, missionServices?: ReviewPreparationMissionServicesPort,
-  executionContext?: LiveMissionExecutionContext, agentRoute?: import('../../../domain/agents.js').AgentRoute): ReviewPreparationWorkflowPorts {
+  executionContext?: LiveMissionExecutionContext, agentRoute?: import('../../../domain/agents.js').AgentRoute, pinnedAgent?: boolean,
+  mappedPrimary?: import('../../../domain/agents.js').AgentRoute, observeImplementer?: (_launch: ImplementerLaunch) => void,
+  lastImplementerRoute: import('../../../domain/agents.js').AgentRoute | null | undefined = agentRoute): ReviewPreparationWorkflowPorts {
+  const routeFor = (agent?: string) => pinnedAgent === false && agent !== agentRoute?.agent ? undefined : agentRoute;
   return {
     declaredGateExecution: createDeclaredGateExecution(configuration),
     fileSystem: createReviewPreparationFileSystemPorts(),
@@ -190,13 +196,15 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
       get apiRequest() { return setupReview.apiRequest; },
     },
     rebase: {
+      isPaused: rootDir => rebaseInProgress(rootDir, args => git.git(args)),
       rebaseBeforeReviewRound: (slug, options) => {
         const rebaseOptions = options as Parameters<typeof rebaseBeforeReviewRound>[1];
+        const resolverRoute = rebaseOptions.rebaseWorkflowOptions?.resolverRoute ?? lastImplementerRoute;
         return rebaseBeforeReviewRound(slug, {
           ...rebaseOptions,
           rebaseWorkflowOptions: {
             ...rebaseOptions.rebaseWorkflowOptions, configuration,
-            ...(agentRoute ? { startAgentFn: (step, options) => startAgent(step, { ...options, configuration, agentRoute }) } : {}),
+            ...(resolverRoute ? { resolverRoute } : {}),
           },
         });
       },
@@ -219,16 +227,24 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
       isForgejoReviewEnabled: (rootDir) => isForgejoReviewEnabled(rootDir),
     },
     agents: {
-      startAgent: (step, options) => startAgent(step, { ...options, configuration, agentRoute,
-        onLaunch: async event => {
-          if (missionServices && executionContext) {
-            const root = executionContext.missionWorktree;
-            const services = await missionServices(root, { missionDir: root });
-            await recordImplementerLaunch(String(options.slug), event.agent, services.store, services.lifecycle);
-          }
-          if (typeof options.onLaunch === 'function') { await options.onLaunch(event); }
-        },
-      }),
+      startAgent: async (step, options) => {
+        const repairRoute = options.agentRoute ?? mappedPrimary ?? routeFor(options.agent);
+        const launch = await startAgent(step, { ...options, configuration, agent: repairRoute?.agent ?? options.agent,
+          agentRoute: repairRoute, pinnedAgent: pinnedAgent ?? (repairRoute ? agentRoute !== undefined : undefined),
+          onLaunch: async event => {
+            if (missionServices && executionContext) {
+              const root = executionContext.missionWorktree;
+              const services = await missionServices(root, { missionDir: root });
+              await recordImplementerLaunch(String(options.slug), event.agent, services.store, services.lifecycle);
+            }
+            if (typeof options.onLaunch === 'function') { await options.onLaunch(event); }
+          },
+        });
+        mappedPrimary = launch.mappedPrimary ?? mappedPrimary;
+        lastImplementerRoute = launch.agentRoute;
+        observeImplementer?.(launch);
+        return launch;
+      },
     },
     agentSelection: {
       eligibleAgentsForStep: (step, options) => eligibleAgentsForStep(step, { ...options, configuration }),
@@ -255,13 +271,21 @@ function verifyReviewPreparation(...args: UseCaseArgs<"verifyReviewPreparation">
 export type ReviewPreparationAdapterOptions = PerformReviewPreparationOptions & {
   configuration?: ParallixConfiguration;
   agentRoute?: import('../../../domain/agents.js').AgentRoute;
+  lastImplementerRoute?: import('../../../domain/agents.js').AgentRoute | null;
+  mappedPrimary?: import('../../../domain/agents.js').AgentRoute;
+  pinnedAgent?: boolean;
   /** Caller metadata retained for bound review preparation mechanisms; the use case resolves its own authority. */
   forgejoUser?: string | null;
   reviewIdentity?: string | null;
 };
-function performReviewPreparation(slug: string, options: ReviewPreparationAdapterOptions) {
-  const ports = createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext, options.agentRoute);
-  return new ReviewPreparationCommandUseCase(ports).performReviewPreparation(slug, options);
+async function performReviewPreparation(slug: string, options: ReviewPreparationAdapterOptions) {
+  let implementerLaunch: ImplementerLaunch | undefined;
+  const ports = createReviewPreparationPorts(options.configuration, options.missionServicesFn, options.executionContext,
+    options.agentRoute, options.pinnedAgent, options.mappedPrimary, launch => {
+      implementerLaunch = { agent: launch.agent, agentRoute: launch.agentRoute, mappedPrimary: launch.mappedPrimary };
+    }, options.lastImplementerRoute);
+  const result = await new ReviewPreparationCommandUseCase(ports).performReviewPreparation(slug, options);
+  return implementerLaunch ? { ...result, implementerLaunch } : result;
 }
 
 /** @see ReviewPreparationCommandUseCase.resolveReviewPreparationReviewAssignment */

@@ -690,8 +690,33 @@ exec "$@"
     const result = await launchWritingRollout([
       { type: 'session_meta', payload: { id: 'sess-2834', model_provider: 'openai' } }, retainedTokenCount, usageLimitComplete,
     ]);
+    const until = formatBlockUntil(ceilToNextHour(new Date(1793804950 * 1000)));
     assert.deepEqual(result.failureReason, { version: 1, code: 'agent-quota', source: 'provider', context: { providerCode: 'usage_limit_exceeded', resetAt: '2026-11-04T15:09:10.000Z' } });
-    assert.deepEqual(blockAt(result), { until: formatBlockUntil(ceilToNextHour(new Date(1793804950 * 1000))), source: 'structured', reason: 'typed: agent-quota' });
+    assert.deepEqual(blockAt(result), { until, source: 'structured', reason: 'typed: agent-quota' });
+    const launched: string[] = [];
+    const blocks: Array<{ agent: string; until: string }> = [];
+    const fallback = await startAgent('review', {
+      configuration: resolveConfiguration(environment), prompt: 'Review.', agent: 'codex', preferredAgent: true,
+      isAgentBlockedFn: agent => blocks.some(block => block.agent === agent),
+      assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
+      detectLimitHitFn: input => detectLimitHit({ ...input, agent: input?.agent ?? 'codex', now: quotaStopped }),
+      updateAgentBlockFn: (agent, reset, options) => {
+        blocks.push({ agent, until: reset });
+        return { reason: options?.reason };
+      },
+      selectAgentFn: (_step, options) => {
+        assert.ok(new Set(options?.exclude).has('codex'));
+        assert.deepEqual(blocks, [{ agent: 'codex', until }]);
+        return 'claude';
+      },
+      launchAgentFn: ({ env }) => {
+        const family = env!.FORGEJO_USER!;
+        launched.push(family);
+        return { invocation: { command: family, args: [] }, result: family === 'codex' ? result : { status: 0, stdout: '', stderr: '' } };
+      },
+    });
+    assert.equal(fallback.agent, 'claude');
+    assert.deepEqual(launched, ['codex', 'claude']);
   });
 
   test('rollout reset selection uses the latest exhausted primary or secondary window (TASK-2868)', async () => {

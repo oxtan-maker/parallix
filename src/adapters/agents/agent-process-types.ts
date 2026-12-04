@@ -41,7 +41,11 @@ export type AgentLauncherInput = {
   teeOptions?: import('../process/spawn-tee.js').SpawnTeeOptions;
 };
 
-export type AgentLauncherResult = { invocation?: AgentInvocation | null } & (
+export type AgentLauncherResult = {
+  invocation?: AgentInvocation | null;
+  /** Preserve a completed process result when a follow-up invocation rejects. */
+  lastInvocationResult?: () => AgentProcessResult | undefined;
+} & (
   | { resultPromise: Promise<AgentProcessResult>; result?: AgentProcessResult }
   | { result: AgentProcessResult; resultPromise?: never }
 );

@@ -1,0 +1,637 @@
+{
+  "selection": "Answered-findings re-reviews with both commits resolvable, retained findings and a retained implementer response (corpus rows with synthetic 54-57 character responses excluded). Sources in order of baseline completeness (jev-10-10/review-records.json, px-0010/inputs.json, jev-10-10/generalization/corpus.json); within a source newest mission id first; one round per mission, the lowest qualifying; first 20 distinct missions. No recorded classifier answer or route is read for selection. expected is the historical disposition, a report comparator never sent to the provider.",
+  "frozenAt": "2026-12-01T09:15:49.809Z",
+  "eligibleMissions": 27,
+  "cases": [
+    {
+      "id": "task-2711-r2",
+      "mission": "task-2711",
+      "source": "jev-10-10/review-records.json",
+      "round": 2,
+      "baselines": {
+        "prior": "e0d5e88a8cf9899be269b214873aec967282c30d",
+        "candidate": "e0d5e88a8cf9899be269b214873aec967282c30d"
+      },
+      "expected": "approved",
+      "worktree": "/mnt/data/code/parallix-task-2711",
+      "input": {
+        "priorRevision": "6e10b35e4b9da42ee789ca823f9ca4d769835857",
+        "candidateRevision": "a5479ecf779f7e8de4708dbc37b0afe72511de0e",
+        "missionRange": {
+          "approved": {
+            "baseline": "e0d5e88a8cf9899be269b214873aec967282c30d",
+            "revision": "6e10b35e4b9da42ee789ca823f9ca4d769835857"
+          },
+          "candidate": {
+            "baseline": "e0d5e88a8cf9899be269b214873aec967282c30d",
+            "revision": "a5479ecf779f7e8de4708dbc37b0afe72511de0e"
+          }
+        },
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "The baseline-CI repair deletes the sole TASK-2668 parent backlog record, including its goal, acceptance criteria and completion obligations. Unlike TASK-2691, TASK-2668 has no surviving canonical parent copy in backlog/tasks or backlog/completed. Preserve that record in the supported backlog location while removing the retired archive root; making the retired-directory assertion green must not discard unique task content.",
+            "location": "backlog/archive/tasks/task-2668 - Code-cleanup-wave-—-close-gaps-between-stated-architecture-and-enforced-code-quality.md"
+          },
+          {
+            "id": "F2",
+            "summary": "Success criteria 1, 2, 3, 4: latest checkpoint CP-6 records a Goal Check row only for criterion 4, whereas the review contract requires the latest checkpoint to evidence every success criterion. Record a consolidated final checkpoint with one durable evidence row per criterion, carrying forward the focused test names/paths and commands from CP-1 through CP-4 and identifying their applicability to the reviewed tree. No verification rerun is needed solely to consolidate existing valid evidence.",
+            "location": null
+          }
+        ],
+        "priorReviewComment": "Reviewed the full baseline-to-eb59904987035921da7c9ab7198b93c7c4685718 diff, mission scope, all recorded checkpoints and round-1 history. Configuration propagation uses the intended seams and retains assertions; the prompt snapshot update matches the shipped prompt. Checkpoint claims report local focused-suite, static-analysis and test:ci passes, with no hosted GitHub/Sonar claim; only backlog status changed since their cited revision. No broad gates rerun. Request changes for loss of the unique TASK-2668 parent record and incomplete latest-checkpoint criterion coverage.",
+        "implementerResponse": "fixed_items: [\"x\"]\npushed_back_items: []\nparked_items: []\n\nx: fixed — y\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2710-r3",
+      "mission": "task-2710",
+      "source": "jev-10-10/review-records.json",
+      "round": 3,
+      "baselines": {
+        "prior": "e0d5e88a8cf9899be269b214873aec967282c30d",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "expected": null,
+      "worktree": "/mnt/data/code/parallix-task-2710",
+      "input": {
+        "priorRevision": "414d3ee749d5179665ae79c5dc806e9a3cdd67ec",
+        "candidateRevision": "7adb1f9b093283c06955f2370c5aa9dd4c6f2341",
+        "missionRange": {
+          "approved": {
+            "baseline": "e0d5e88a8cf9899be269b214873aec967282c30d",
+            "revision": "414d3ee749d5179665ae79c5dc806e9a3cdd67ec"
+          },
+          "candidate": {
+            "baseline": "2c3c141d5b898fe11689eee0e2809cf05e04cbae",
+            "revision": "7adb1f9b093283c06955f2370c5aa9dd4c6f2341"
+          }
+        },
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "P1 — Success criterion 2: flag-free review revocation loses concurrent review writes. RevokeReviewDecisionUseCase builds the revoked review from its first load, then passes undefined expectedVersion to MissionLifecycleService, which loads again and saves against the newer version. A focused isolated reproduction inserted recordApprovalSuperseded between those reads: revocation completed, erased the supersession, opened the new round on the old revision, and invoked the provider. With expectedVersion 1 the same race failed without writes or effects. Pin the lifecycle transition to the first loaded version when the caller omits the flag, preserve explicit-version refusal, and retain a regression covering this race.",
+            "location": "src/application/revoke-review-decision-use-case.ts:15"
+          },
+          {
+            "id": "F2",
+            "summary": "P2 — Success criterion 2: malformed explicit version pins now silently become automatic writes. The flag helpers return null both for an absent flag and for a trailing --expected-version without a value; the new optional branches therefore accept an invalid invocation. Focused injected-port probes confirmed goal set and verdict approve with a trailing --expected-version reach mutation ports with undefined. Distinguish absence from presence without a value and reject malformed pins before mutation for mission, review, and revocation commands; retain invalid-value tests.",
+            "location": "src/interfaces/cli/mission-writes.ts:88"
+          },
+          {
+            "id": "F3",
+            "summary": "P2 — Success criteria 1, 2, 4: retained contract coverage and recorded checkpoint claims do not match. The changed CLI integration case only adds flag-free goal/nel/assign calls and still reads statusJson between each write; planning, checkpoint and dependency calls keep explicit versions. The lifecycle fixture helper test/fixtures/mission-contract-agent-writes.ts injects --slug and --expected-version into every call, so it does not prove inferred-slug flag-free writes. review-cli-dispatch-contract only checks forwarding undefined to a stub, not store conflict refusal, and the unchanged review-approval-revocation-contract has no flag-free revocation case despite CP-3 claiming it does. Extend owning suites to exercise actual flag-free mutations in both slug modes, genuinely sequential writes without readback between them, and injected competing writes with no overwrite or duplicate effects; correct checkpoint claims to cite those actual cases and their results.",
+            "location": "test/integration/cli/mission-adhoc-and-context-cli-contract.test.ts:526"
+          }
+        ],
+        "priorReviewComment": "Reviewed the full mission diff against e0d5e88a8cf9899be269b214873aec967282c30d at HEAD 0d3bc4b4d9372941912bbc31ec82e64705ee0e6b, mission version 34, round 1; no prior settled findings. Loaded all checkpoint evidence and review history. CP-4 reports harness-verified repair; broad gates were not rerun. Two focused read-only diagnostic probes under /tmp confirmed the revocation lost-update regression and malformed-pin acceptance. Existing CAS paths for ordinary mission writes remain intact, but these defects and missing claimed contract coverage prevent approval. No repository files or history were changed.",
+        "implementerResponse": "fixed_items: [\"F1\",\"F2\",\"F3\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — src/application/revoke-review-decision-use-case.ts pins lifecycle transition to first loaded version (request.expectedVersion ?? loaded.version); a concurrent review write between the use case load and the lifecycle save now conflicts. Regression: test/unit/domain/review-approval-revocation-contract.test.ts test 'a concurrent review write between the use case load and the lifecycle save is refused' passes through the real MissionLifecycleService.\nF2: fixed — Malformed explicit pins rejected before mutation: src/interfaces/cli/mission-writes.ts request(), review-verbs.ts expectedVersion(), and revoke-review.ts all refuse a present --expected-version with no value. Test: test/unit/interfaces/cli/review-cli-dispatch-contract.test.ts rejects a trailing --expected-version with no value for both verdict and resolve.\nF3: fixed — Owning suites now prove flag-free mutations in both slug modes with genuine sequential writes and injected competing writes. test/integration/cli/mission-adhoc-and-context-cli-contract.test.ts test 'flag-free writes resolve the inferred worktree slug and a competing write conflicts' (inferred-slug sequential writes + exactly-one-wins competing write, no overwrite); review-cli-dispatch-contract covers store conflict refusal; review-approval-revocation-contract has a flag-free revocation case. CP-3 claim corrected.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2709-r3",
+      "mission": "task-2709",
+      "source": "jev-10-10/review-records.json",
+      "round": 3,
+      "baselines": {
+        "prior": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "expected": "approved",
+      "worktree": "/mnt/data/code/parallix-task-2709",
+      "input": {
+        "priorRevision": "bd33f7e3fc1c13b5967efd51d3f4548d1903d4b0",
+        "candidateRevision": "f61b6ead59e3ec9025ad719be8280095bb381837",
+        "missionRange": {
+          "approved": {
+            "baseline": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+            "revision": "bd33f7e3fc1c13b5967efd51d3f4548d1903d4b0"
+          },
+          "candidate": {
+            "baseline": "2c3c141d5b898fe11689eee0e2809cf05e04cbae",
+            "revision": "f61b6ead59e3ec9025ad719be8280095bb381837"
+          }
+        },
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 3 is not evidenced: CP-4 explicitly stops at publication before final verification, and the cited regression invokes only ports.preReview.rebase(), without running the declared verification gate or observing renewed independent review. Provide a disposable, isolated end-to-end demonstration that completes verification and records its ordering before reviewer launch, then record durable command/test evidence in the checkpoint.",
+            "location": "test/integration/rebase/pre-review-launcher-configuration.test.ts:61"
+          }
+        ],
+        "priorReviewComment": "Reviewed full mission diff at 3038f4348ee46b3923399389b67807d9946dadf0, mission brief, all checkpoint Goal Checks, and round-1 history. Configuration propagation through pre-review and integration adapters appears correct, with focused launcher/conflict regression coverage and recorded static-analysis evidence. Request changes solely for the unfulfilled verification-before-renewed-review demonstration required by success criterion 3. No repository files changed; no broad test gates rerun.",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Added test 'conflict rebase completes and the verification gate runs before the renewed reviewer launches (TASK-2709)' in test/integration/rebase/pre-review-launcher-configuration.test.ts: disposable isolated repo, real composed pre-review rebase reaches the implementer, real verification gate runs, then runReviewLoop launches the reviewer; asserts that order. Recorded in CP-6.\n\n---\n`[workflow-round:1, workflow-phase:pending-approval]`"
+      }
+    },
+    {
+      "id": "task-2707-r3",
+      "mission": "task-2707",
+      "source": "jev-10-10/review-records.json",
+      "round": 3,
+      "baselines": {
+        "prior": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "expected": "approved",
+      "worktree": "/mnt/data/code/parallix-task-2707",
+      "input": {
+        "priorRevision": "e8e06ed28339c5368aacceb4d104c60112d1acc4",
+        "candidateRevision": "60942aaa51ab624d43cf168bfd65ff809ff04c1e",
+        "missionRange": {
+          "approved": {
+            "baseline": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+            "revision": "e8e06ed28339c5368aacceb4d104c60112d1acc4"
+          },
+          "candidate": {
+            "baseline": "2c3c141d5b898fe11689eee0e2809cf05e04cbae",
+            "revision": "60942aaa51ab624d43cf168bfd65ff809ff04c1e"
+          }
+        },
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "[P1] Success criteria 2, 8: deleting package-lock.json breaks the retained npm publication lifecycle. package.json prepublishOnly still runs npm audit --omit=dev, and publishTrustedRelease invokes that hook before publishing. Focused reproduction npm audit --omit=dev --offline --cache /tmp/task2707-review-audit exits 1 with ENOLOCK, which occurs before any network audit. Make the release audit consume the authoritative pnpm lockfile while retaining npm pack/publish and the audit security contract; retain a focused release regression proving the audit works without package-lock.json.",
+            "location": "package-lock.json (deleted); package.json:58; scripts/release-publish.ts:80"
+          },
+          {
+            "id": "F2",
+            "summary": "[P2] Success criterion 15: checkout-versus-install timing is hidden during ordinary drafts. draft-stats.ts sends the only worktreeMs report through debugFn, which emits nothing unless runtime.debug is true. The added success test explicitly enables debug, concealing the default behavior; the hook end log reports only install duration. Emit bounded preparation timing through the normal operator log and test the default non-debug configuration.",
+            "location": "src/adapters/cli/commands/draft-stats.ts:533; test/unit/domain/mission-draft-refine-contract.test.ts:204"
+          },
+          {
+            "id": "F3",
+            "summary": "[P2] Success criteria 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16: the latest checkpoint CP-5 contains only the criterion 13 Goal Check row, despite its plan requiring final evidence for every criterion. Earlier checkpoint records provide useful evidence but the mandatory final criterion-by-criterion check is absent. Record a consolidated final Goal Check with durable commands/test paths for all 16 criteria, incorporating fresh repair evidence and distinguishing hosted CI still pending from checks actually completed.",
+            "location": "Mission status latestCheckpoint CP-5 goalCheck"
+          }
+        ],
+        "priorReviewComment": "Reviewed full mission diff at 20e9cf869cb03936ab40eb24cc82849e5c5257d8 against 8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7, Graphify scope, all checkpoint records and round-1 history. Dependency identities/integrities match the parent except the two documented deduplications. Recorded checkpoint verification was inspected; broad gates were not rerun. Focused offline npm audit reproduction confirms the publication blocker. Request changes for release compatibility, default observability and final evidence coverage. No repository files changed.",
+        "implementerResponse": "fixed_items: [\"x\"]\npushed_back_items: []\nparked_items: []\n\nx: fixed — y\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2706-r3",
+      "mission": "task-2706",
+      "source": "jev-10-10/review-records.json",
+      "round": 3,
+      "baselines": {
+        "prior": "89e11b9b7802ddf727aee008cbfcf63adeb36a23",
+        "candidate": "c1f9de9447b1dba3600393d34ca05af43c3bd725"
+      },
+      "expected": "changes-requested",
+      "worktree": "/mnt/data/code/parallix-task-2706",
+      "input": {
+        "priorRevision": "d03ae209bd2f6e7f6c1b3a93525affe9dc57b8cf",
+        "candidateRevision": "3418472e80c490d5908ce4a1f029316dc43db938",
+        "missionRange": {
+          "approved": {
+            "baseline": "89e11b9b7802ddf727aee008cbfcf63adeb36a23",
+            "revision": "d03ae209bd2f6e7f6c1b3a93525affe9dc57b8cf"
+          },
+          "candidate": {
+            "baseline": "c1f9de9447b1dba3600393d34ca05af43c3bd725",
+            "revision": "3418472e80c490d5908ce4a1f029316dc43db938"
+          }
+        },
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 1, 3: isDbOwnedMission in draft-stats.ts treats ANY mission present in the store (store.load kind==='found') as DB-owned, not only px-XXXX with no Backlog file. A Backlog-backed task-NNNN mission already in the store (imported or previously drafted) now skips resolveTaskFile/backlog-integrity validation and bootstrapBacklogTask, and tolerates failed Backlog transitions, so the existing Backlog-backed draft contract is weakened. Restrict to isDbAdhocIdentity(slug) and/or no resolvable task file, and add a negative test.",
+            "location": "src/adapters/cli/commands/draft-stats.ts"
+          },
+          {
+            "id": "F2",
+            "summary": "Success criterion 4: migration rewrites only mission_id columns and mission_dependencies. usage_statistics.mission and operational_history.event_data $.missionId (indexed for board current-work reads, migration 0015) still hold the legacy parallix-adhoc id after rewrite, orphaning history/statistics. Either rewrite these references repository-scoped in the same transaction or document and test why they are excluded; add fixture assertions.",
+            "location": "src/adapters/sqlite/legacy-adhoc-migration.ts"
+          }
+        ],
+        "priorReviewComment": "Core migration (atomic, global collision check, FK defer, rollback) looks sound. Two gaps: over-broad dbOwned classification regressing Backlog-backed draft, and incomplete reference inventory (usage_statistics, operational_history).",
+        "implementerResponse": "fixed_items: [\"F2\"]\npushed_back_items: []\nparked_items: []\n\nF2: fixed — reassignMission rewrites usage_statistics.mission and operational_history.event_data $\\.missionId repo-scoped in same transaction; fixtures + assertions added, test/integration/sqlite/legacy-adhoc-migration.integration.test.ts 6 pass 0 fail\n\n---\n`[workflow-round:1, workflow-phase:pending-approval]`"
+      }
+    },
+    {
+      "id": "task-2730-r2",
+      "mission": "task-2730",
+      "source": "px-0010/inputs.json",
+      "round": 2,
+      "baselines": {
+        "prior": "daf6a7f1a39b1583ef09d9b4f82fc76800c554a7",
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2730",
+      "input": {
+        "priorRevision": "890805de39547a166af2f1d975343d6d78ccb365",
+        "candidateRevision": "18f7749d21920d9484008dd35dc4e3232bd0d106",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 5 is not established by the CP-3 Goal Check evidence: the manual exercise plans CP-1 through CP-5 and directly records CP-3/CP-5, but records no public recovery invocation, harness-created CP-5, or observed generated recovery guidance. Direct checkpoint recording already worked before this prompt-only fix and cannot validate the recovery authorization path. Exercise the public recovery workflow with disposable state containing missing original CP-3 and harness repair CP-5; record the actual commands, observed guidance authorizing both checkpoints, evidence completion results, and cleanup in fresh checkpoint evidence.",
+            "location": null
+          }
+        ],
+        "priorReviewComment": "Reviewed full baseline diff at e64388850758bfc0f973ff70183a8022c411c8b4 and round-1 mission history. Prompt and typed-advice changes preserve locked-contract, freshness, gate, operator escalation and independent-review safeguards; regression cases and documentation references exist. Checkpoint evidence reports focused checks, unit headroom, static analysis and docs passing. No broad gates rerun. Request changes solely for the missing required public recovery workflow evidence in success criterion 5.",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Exercised the public recovery workflow (real CLI run(): px draft + px active with in-process stub agent, disposable repo/PARALLIX_HOME): execute left CP-3 unrecorded, handoff bounced to repair with harness CP-4, generated repair prompt authorized evidence for both, stub recorded CP-3+CP-4, handoff passed, review approved; cleanup confirmed. Recorded in fresh CP-3 evidence (version 36).\n\n---\n`[workflow-round:1, workflow-phase:pending-approval]`"
+      }
+    },
+    {
+      "id": "task-2729-r2",
+      "mission": "task-2729",
+      "source": "px-0010/inputs.json",
+      "round": 2,
+      "baselines": {
+        "prior": "daf6a7f1a39b1583ef09d9b4f82fc76800c554a7",
+        "candidate": null
+      },
+      "expected": "classifier-REQUEST_CHANGES",
+      "worktree": "/mnt/data/code/parallix-task-2729",
+      "input": {
+        "priorRevision": "fcc408ad484c7294c2f479da70af061079346e42",
+        "candidateRevision": "fc04973d5c2dee7a9317039c61c77c7fba3428bb",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 4: operator cancellation still launches fallback for custom runner pi. startPiWorker installs SIGINT/SIGTERM handlers that only stop the worker (pi-worker-client.ts:53-56), leaving the parent alive; close returns status 1, signal SIGTERM, error null. The changed detector now returns null, and classifyLaunchOutcome retries this result. A focused isolated worker diagnostic sending real SIGTERM to its parent confirmed parent survival and that exact result. Preserve cancellation intent through this boundary or terminate the parent appropriately, and retain a focused cancellation/shutdown regression proving no fallback.",
+            "location": "src/application/services/agent-limit.ts:281"
+          },
+          {
+            "id": "F2",
+            "summary": "Success criterion 6: CP-3 explicitly records that public CLI exhaustion and operator cancellation/shutdown were not exercised, although the criterion requires those scenarios. The single smoke description also does not distinguish deliberate startup and mid-execution termination. Complete the isolated public CLI scenario matrix with cleanup and durable observed results; refresh the final checkpoint with one Goal Check row per success criterion and file:line/test references. Existing spawn-tee watchdog tests do not establish no-fallback cancellation behavior across supported adapters.",
+            "location": "Mission checkpoint CP-3"
+          }
+        ],
+        "priorReviewComment": "Reviewed full mission diff at f8718c72847b2ed8c0ac490ff6c5abe30a41b46a against daf6a7f1a39b1583ef09d9b4f82fc76800c554a7. Bare SIGTERM block classification and retained startup/execution regressions are coherent; checkpoint reports 66 focused tests plus static-analysis and docs checks passing. Request changes: supported Pi cancellation violates criterion 4, confirmed by an isolated process diagnostic, and required public CLI evidence for criterion 6 is explicitly incomplete. No repository edits or broad verification gates were run.",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — x\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2722-r2",
+      "mission": "task-2722",
+      "source": "px-0010/inputs.json",
+      "round": 2,
+      "baselines": {
+        "prior": "6e3083f44081fe7ca34926e6182a9e7939f4e597",
+        "candidate": null
+      },
+      "expected": "REQUEST_CHANGES",
+      "worktree": "/mnt/data/code/parallix-task-2722",
+      "input": {
+        "priorRevision": "e048600e8869e7d0ca2d486def9039d4944eb4c4",
+        "candidateRevision": "a7bb11f803be17b8601c5fde8bc53557fd95fd30",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "[P2] Success criterion 2: isMemoryBreach treats any failed run at >=97% of its limit as proven memory exhaustion, even when oom_kill=0. A bounded diagnostic using the actual scope adapter at 320 MiB deliberately exited 7 with peakBytes=326991872, oomKills=0 and breached=false; isMemoryBreach returned true. Assertions, timeouts and signals near the cap therefore become exit 137 with a false memory cause. Require authoritative breach evidence; retain distinct failure causes when evidence is unavailable, and add a near-cap assertion-failure regression.",
+            "location": "src/adapters/process/test-memory-policy.ts:114"
+          },
+          {
+            "id": "F2",
+            "summary": "[P1] Success criteria 1, 2: wrapInScope always creates a scope in the user manager's app.slice. When a contained test invokes the runner again (as runner-memory-containment.test.ts does), its workload moves into a sibling scope rather than a descendant of the outer scope. A bounded systemd-run diagnostic confirmed outer and inner paths were sibling /app.slice/run-*.scope cgroups. Concurrent nested runs each receive their own limit and their sum is unbounded by the outer test-tree limit; killing the outer scope also does not reclaim those sibling workloads. Preserve an enclosing aggregate cgroup for nested supported runner invocations and prove aggregate accounting and whole-tree cleanup with concurrent nested runs.",
+            "location": "src/adapters/process/test-memory-cgroup.ts:45"
+          },
+          {
+            "id": "F3",
+            "summary": "[P2] Success criterion 5: the growing-descendant fixture writes its PID only after allocating the entire 900 MiB GROW payload, but the case enforces a 320 MiB limit. The descendant is killed before its PID is recorded, so assertAllGone(recordedPids(...)) checks only the worker and does not prove descendant cleanup. Record the child PID before allocation or from child.pid in the spawning worker, require it to be present in the asserted set, and ensure cleanup runs on failed assertions as well as success.",
+            "location": "test/integration/test-harness/runner-memory-containment.test.ts:49"
+          },
+          {
+            "id": "F4",
+            "summary": "[P2] Success criteria 1, 2, 3, 4, 5, 6, 7: the latest authoritative checkpoint CP-5 contains only criterion 4, with generic 'focused suite 9/9 pass via npm test' evidence and no exact selector or named suite. It does not provide the required final Goal Check coverage of every success criterion. Record a complete latest Goal Check that cites durable test paths/names and exact commands, carrying forward applicable CP-2/CP-4 profile and manual evidence and incorporating fresh evidence for repaired criteria; no redundant full-gate rerun is requested.",
+            "location": "Mission checkpoint CP-5 (px status task-2722)"
+          }
+        ],
+        "priorReviewComment": "Reviewed the full mission diff against 6e3083f44081fe7ca34926e6182a9e7939f4e597 at HEAD 10d1cf68ba1ac3718eae59f6defae9945b682900, AGENTS.md, Graphify scope, authoritative mission/checkpoint evidence and round-1 history. Recorded focused/static/docs and manual evidence were inspected; no full gates were rerun. Two bounded read-only diagnostics confirmed false breach classification and nested sibling cgroups. Request changes for aggregate containment, cause accuracy, descendant regression evidence and final checkpoint completeness. Repository files and Git state were not changed.",
+        "implementerResponse": "fixed_items: [\"F1\",\"F2\",\"F3\",\"F4\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Removed near-cap inference (isMemoryBreach deleted); breach is reported only when a kernel OOM kill was sampled (test/run-default-tests.ts). Added 'a failure after heavy allocation keeps its own cause and is not reported as a memory breach (TASK-2722)' in test/integration/test-harness/runner-memory-containment.test.ts.\nF2: fixed — A nested runner that verifies PARALLIX_TEST_MEMORY_SCOPE stays in the enclosing cgroup instead of creating a sibling scope. New cases 'a nested runner stays inside the enclosing scope instead of a sibling scope (TASK-2722)' and 'concurrent nested runners share one enclosing limit and are killed together (TASK-2722)' are red when forced back to sibling scopes and green with the fix.\nF3: fixed — Descendant PID is recorded by the spawning worker from child.pid before allocation; the case asserts >=2 pids recorded and kills leftovers in t.after.\nF4: fixed — Recorded a fresh CP-3 Goal Check in this round covering all 7 criteria with exact tests/commands, carried-forward profile (CP-2) and manual (CP-4) evidence.\n\n---\n`[workflow-round:1, workflow-phase:pending-approval]`"
+      }
+    },
+    {
+      "id": "task-2717-r4",
+      "mission": "task-2717",
+      "source": "px-0010/inputs.json",
+      "round": 4,
+      "baselines": {
+        "prior": "d15fe6fb874dac3cc45937d81adf01c9ffa0cb70",
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2717",
+      "input": {
+        "priorRevision": "d430401c0d2ef70a34aca5fffd331a645d2f062a",
+        "candidateRevision": "1a13e2a9556f628bbc156f67cb9c8241f609a8bb",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 5: the mission orphaned test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts (344 lines) when it renamed mission-adhoc-and-context-cli-contract.test.ts to mission-context-cli-contract.test.ts and deleted the 'Ad hoc lifecycle' describe that was its only importer. Confirmed orphaned at HEAD: no test imports the fixture (rg and git grep find zero references; the sole importer was removed in the mission diff d15fe6fb..HEAD). This is dead code introduced by the mission's removal of the journey, not a main change. Per criterion 5 the mission must resolve renamed/moved suites and their executable references; the orphaned fixture should be deleted. Core fix (draft/publication isolation) is otherwise byte-identical to the round-1 approved tree.",
+            "location": "test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts"
+          }
+        ],
+        "priorReviewComment": "Round 3, all focus. Core mission fix verified intact: draft-launch seams (initial/classification-restart/contract-repair all carry configuration + injected launcher), publication-failure classification (credential/gate/other-with-actual-cause, gate evidence from createPr gateFailure), and public rebase CLI exit preservation (performPush boolean, finishRebase stops before exit 0) are all present and unchanged vs the round-1 approved revision. CP-6 help fix is consistent with main TASK-2710 making --expected-version optional. Journey suite removal (human forgejo inline comment 16816) confirmed complete: no e2e file, no category registration, no CPU-budget key, no lingering references. However, removing the journey describe orphaned the 344-line shared fixture test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts — its only importer (the renamed suite) no longer imports it. This is a maintainability regression introduced by this mission; delete the orphaned fixture before integration.",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Commit 1a7451ca09 deletes the orphaned 344-line lifecycle fixture; no importers remained. Retained Context CLI and discovery/layout suites pass 28/28 with no skips under PARALLIX_NO_BUBBLEWRAP=1; static-analysis passes all four stages. Manual disposable HTTP create/draft and resolved-rebase CLI probes pass with isolated launches and actual publication diagnostics. Fresh criterion-5 evidence recorded in CP-3 for round 3; production code and runnable coverage unchanged.\n\n---\n`[workflow-round:3, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2607-r2",
+      "mission": "task-2607",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2607",
+      "input": {
+        "priorRevision": "714f8bc5964713c46cadb30920eabcc0aa6b02b8",
+        "candidateRevision": "0faad3f132d0059f52abd0c596afed02329d01da",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 4 is unmet: recorded post-change integration-local wall time is 55,814/62,162 ms, above the 53,337 ms baseline.",
+            "location": "Mission checkpoint CP-5"
+          }
+        ],
+        "priorReviewComment": "Request changes: CP-5 explicitly records that integration-local wall time did not improve over baseline, so the locked success criterion is not satisfied. The resolver/migrations and recorded full verification otherwise appear sound.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Re-measured integration-local under paired, alternating conditions (pre-change base bf1036da2 vs mission head 40fe822a5, same machine, one run at a time) because the 55814/62162 ms runs overlapped other missions' gates at load average up to 38. Paired `npx tsx scripts/pre-integration-profile.ts --skip quality-gate` integration-local gate: 54181->52449 ms and 59306->57176 ms, lower in both pairs. Paired lane-only runs over 3 rounds: wall 49191->47532, 44442->43309, 44180->43444 ms; test/task-2557-sandbox-px-write.test.ts 18474->5161 ms; lane per-file sum 90508->73395 ms. integration-ci stays lower (319215 -> 269574/274936 ms). Corrected CP-5 evidence recorded (mission version 35). No code change needed.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2601-r2",
+      "mission": "task-2601",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2601",
+      "input": {
+        "priorRevision": "f5038919b95b93edac1bc241473d64858cd90ea0",
+        "candidateRevision": "eebc6b20d39bcbb5fac5f41ef66aad7dcf0408f7",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "New test file test/task-2601-repro.test.ts fails the declared gate's test typecheck sub-gate: callbacks return void/number but LogFunc requires string|null. Lines 81,85,129 (errorFn: () => {} and log: (line) => draftLog.push(line)). src/ typecheck is clean; only the new repro test violates LogFunc. Fix the test callback signatures so ./scripts/verify-local.sh all passes.",
+            "location": "test/task-2601-repro.test.ts"
+          }
+        ],
+        "priorReviewComment": "src/ code (resolveMissionClassification, mission-classification-reader, startup-preflight, integrate/preflight, stats-backfill) is correct and consistent: stored Mission classification is authoritative, empty/invalid stored labels fail clearly, legacy backlog fallback retained only when no stored aggregate. Reader queries the correct post-migration schema (mission_labels.mission_id/position/label via SqliteDatabaseAdapter openSync/querySync/closeSync). All 7 repro tests, 18 startup-preflight, 49 stats, 12 integrate tests pass at runtime. Single blocker: the new repro test has 3 LogFunc return-type violations that make the declared ./scripts/verify-local.sh all gate fail on the test typecheck sub-gate, contradicting the checkpoint's EXIT=0 claim. Fix test callback return types, then re-run the gate.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Commit eebc6b20d: test/task-2601-repro.test.ts errorFn doubles return null and the draft log double pushes then returns null, satisfying LogFunc. npx tsc --noEmit --project tsconfig.test.json is clean; ./scripts/verify-local.sh static-analysis reports ALL STAGES PASSED (ESLint, tsc, test-hygiene, test typecheck); the 7 tests in test/task-2601-repro.test.ts pass.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2599-r4",
+      "mission": "task-2599",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 4,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "REQUEST_CHANGES",
+      "worktree": "/mnt/data/code/parallix-task-2599",
+      "input": {
+        "priorRevision": "5d17b978a76e626ceb62819369f2a3771c4b30b7",
+        "candidateRevision": "3f4632c76bfeda51175b2278abb9aef19b9f1936",
+        "findings": [
+          {
+            "id": "F3",
+            "summary": "Unconditional process.exit() truncates CLI output when stdout or stderr is piped",
+            "location": "src/entry/px.ts:18"
+          }
+        ],
+        "priorReviewComment": "REQUEST_CHANGES: The lifecycle fix forces process.exit(code) immediately after run() resolves. Node writes to pipes asynchronously, so this discards queued terminal output: a local diagnostic retained 131072 of 10485760 bytes with process.exit(), while process.exitCode retained all bytes. This violates the success criterion that successful development operations preserve terminal output (and equally risks dropping the final failure line). The regression test only asserts a tiny version line, which happens to flush. Release owned loop anchors or otherwise coordinate exit after output drains, and add pipe-output coverage. The CP-3 evidence is otherwise durable: both SC paths are in the self-contained fixture and the focused test passes; prior F1/F2 fixes remain verified.\n\n---\n`[workflow-round:3, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F3\"]\npushed_back_items: []\nparked_items: []\n\nF3: fixed — src/entry/px.ts now drains buffered stdout/stderr before process.exit(). terminate() filters streams with writableLength>0 and waits for 'finish'/'error'/'close', then exits with the operation status; when stdout is a TTY there is nothing buffered so it exits immediately, and when piped pending async writes flush first so CLI output is no longer truncated. SC1/SC2 test asserts @magnusekdahl/parallix appears in piped stdout and passes; static-analysis clean. Committed 96823a98f.\n\n---\n`[workflow-round:3, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2598-r2",
+      "mission": "task-2598",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2598",
+      "input": {
+        "priorRevision": "0db4c403eb1d9206490ffcaf9ed91f92d87a995b",
+        "candidateRevision": "dac94631d34d9ad6e43cd641c64b016770a872e9",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "The config cell grants writable shadow paths for any absent ~/.claude entry, including settings, hooks, skills, CLAUDE.md, and memory, violating the required minimal credential-only boundary.",
+            "location": "src/adapters/process/config-cell.ts:73"
+          }
+        ],
+        "priorReviewComment": "Request changes: the credential rotation and lifecycle evidence are credible, but the config-cell mount exposes a writable ~/.claude overlay for arbitrary paths that do not already exist on the host. The boundary test seeds protected entries first and therefore misses this case; it explicitly accepts writes to other cell paths. This violates the mission scope and security success criterion.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — dac94631d: the config cell now covers every name the Claude CLI reads as configuration (settings.json, settings.local.json, CLAUDE.md, CLAUDE.local.md, keybindings.json, agents, commands, hooks, output-styles, plugins, projects, rules, skills; CLAUDE_GUARDED in src/adapters/process/bubblewrap.ts) with a read-only placeholder when the host has none (/dev/null bind or read-only tmpfs, configCellArgs in src/adapters/process/config-cell.ts), and an absent project memory dir is created empty and mounted read-only. Placeholder stubs survive pruning so concurrent sandboxes keep them. Test \"task-2598: Claude configuration absent on the host stays read-only in the sandbox\" in test/task-2598-claude-credential-cell.test.ts proves none is writable across relaunch and nothing lands on the host. The only creatable names left are those the verified CLI needs for the refresh lock and atomic save plus names Claude never reads, which are pruned at the next launch.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2596-r2",
+      "mission": "task-2596",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2596",
+      "input": {
+        "priorRevision": "9ccf11fc0ee9fa6f672a244651083a514b7f5c4f",
+        "candidateRevision": "decc41ff0bcf8134e2d28f976aad5bd6aa659e1a",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Normalize enumerated source paths to POSIX separators before matching exceptions",
+            "location": "test/file-size-cap.test.ts:112"
+          }
+        ],
+        "priorReviewComment": "The cap, inventory, default-suite selection, focused headroom run, and static analysis are otherwise sound. However, Windows builds relative paths with backslashes while the explicit exception list uses forward slashes, so all 30 existing exceptions fail to match and the default unit suite fails on Windows. Normalize the enumerated repo-relative path (or use a platform-independent relative path) before exception matching.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Fixed in decc41ff0: test/file-size-cap.test.ts collectSourceFiles() now builds every tracked repo-relative path with path.posix.join, so the '/'-separated EXCEPTIONS literals match on every platform; native separators are used only for absolute filesystem paths (path.join(ROOT, relative)), and the vacuity test's root prefix check uses '/' to match the POSIX-normalized enumeration. Verified: full simulated win32 walk (win32 path.join + fake tree) yields pure POSIX relative paths matching the exception literals; node --test --import tsx test/file-size-cap.test.ts passes 3/3 and ./scripts/verify-local.sh static-analysis is clean.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2595-r2",
+      "mission": "task-2595",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2595",
+      "input": {
+        "priorRevision": "38affcd2baab0669ecb0c74a0e75bdd2a12ace1b",
+        "candidateRevision": "2a9c04eed754f10f47644aabdeac55a21d2ab079",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "The reportStashPopFailure unit test was not updated for the added full-message Git lookup, so the suite fails.",
+            "location": "test/integrate.test.ts"
+          }
+        ],
+        "priorReviewComment": "Request changes: the new landed-message detection correctly queries the full commit body, but its existing unit-test double asserts that every Git call is the old --oneline form. Running the targeted test with the repository's required --experimental-test-module-mocks flag fails on the new --format=%x00%H%x00%B invocation. Update the test stub and assert the new Task-body detection path; then rerun the affected suite/gate.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Fixed in commit 2a9c04eed. The reportStashPopFailure landed match now reads the full commit message (subject + body) via 'git log -1 --format=%x00%H%x00%B', which --oneline cannot show. Both unit tests in test/integrate.test.ts now model that second call with its real NUL-delimited output: 'reportStashPopFailure confirms landed integration and prints merge-conflict recovery steps' asserts the exact full-message invocation and returns the landed record, and 'reportStashPopFailure prints file-collision recovery steps when no merge entries remain' returns a non-matching full message. Declared gate ./scripts/verify-local.sh all passes with exit 0 on the committed tree: 3100/3100 tests, verify-docs and build green; ./scripts/verify-local.sh static-analysis clean.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2594-r2",
+      "mission": "task-2594",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2594",
+      "input": {
+        "priorRevision": "8b512c79967bb7de170935c0f22fb2fdc9af8461",
+        "candidateRevision": "64cb84724e3a008372b1a9c49fda734d9608f2e0",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Draft-completion classification gate still resolves from the provider task file, not the Mission aggregate. normalizeDraftClassification (draft-stats.ts postProcess) -> stats.resolveMissionClassification reads only task-file labels, while this mission's new draft prompt and restart prompt direct the agent to record classification via 'px classification set' (aggregate-only) and explicitly forbid repairing by editing the provider task. Empirically verified by driving the real helper: task file labels [bug, migration] (no classification) returns {ok:false, reason:'missing-classification'} and emits a FAIL instructing the agent to add a label to the task file. A compliant agent on a native task-* mission dead-ends: normalize -> restart -> normalize -> exit(1). Inverse false positive also present: classified task file + unclassified aggregate passes the gate, so stale provider state masks an unclassified aggregate. Violates success criteria 1 (accept side) and 2. Fix direction: resolve the draft-completion gate from the authoritative Mission store (already loaded in the draft flow via missionServicesFn), retaining the task file only as a legacy fallback, matching the preflight/stats precedence this mission already established.",
+            "location": "src/adapters/cli/commands/draft-prompts.ts"
+          },
+          {
+            "id": "F2",
+            "summary": "Stale JSDoc on resolveAdhocClassification (stats.ts): the comment still describes 'DB-owned adhoc identity' and 'Returns null when the store has no readable classification', but the function now serves every identity and returns '' (populated aggregate without exactly one classification) or undefined (legacy empty labels). Rewrite the comment to the new contract.",
+            "location": "src/adapters/cli/commands/stats.ts"
+          }
+        ],
+        "priorReviewComment": "Round 1. Verified green: repro test 2/2 within unit headroom (904ms); red-on-parent holds (parent code skipped the store for non-adhoc slugs, so the stale-store case succeeded via the task file). static-analysis all stages pass. ADR 0059 satisfied (new repro is hermetic unit tier; test-categories guard passes). 79 focused unit tests pass (stats, draft-extraction, task-2560, file-size-cap, test-categories). setClassification validates values, preserves unrelated labels, enforces expected-version. No lifecycle path re-reads labels from provider files, so criterion 3 holds structurally. recordIntegrationStats is aggregate-authoritative, rejects populated-but-unclassified/multi-classified aggregates, idempotent, and works after provider-file deletion; preflight mirrors the same precedence. Checkpoint Goal Check evidence is real and durable. F1 is the blocker: the draft-completion gate contradicts this mission's own prompt/command and empirically rejects aggregate-only classification on the native path; existing draft integration tests stub normalizeDraftClassificationFn, which is why the suite did not catch it. F2 is a stale doc comment. No recorded './scripts/verify-local.sh all' result; focused verification credible for this diff's risk level.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\",\"F2\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — src/adapters/cli/commands/draft-stats.ts now loads the Mission aggregate through missionServicesFn and validates exactly one classification before legacy task fallback; npm test -- --unit-test-headroom test/draft.test.ts test/draft-command.test.ts test/task-2594-repro.test.ts passes.\nF2: fixed — src/adapters/cli/commands/stats.ts resolveAdhocClassification JSDoc now documents all-identity aggregate resolution and its string/empty-string/undefined contract.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2590-r2",
+      "mission": "task-2590",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2590",
+      "input": {
+        "priorRevision": "1ba9772d90ca31b90fb3d45cab2d967c46bfd773",
+        "candidateRevision": "5a289fcf9fd2d0e29f9dde2919af1d9ec063ea71",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "Success criterion 6 unsatisfied: CP-4 requires a bounded worker-count experiment reporting workers, wall time, user CPU, system CPU, and failure/flakiness, but the recorded evidence contains a single data point (4 workers, 95.9 s wall). No repository-level concurrency change was adopted, so the experiment itself is still owed. Run the bounded matrix on integration-ci, record the results, and record the decision not to change (or a change proven on the critical path) in corrected checkpoint evidence.",
+            "location": null
+          },
+          {
+            "id": "F2",
+            "summary": "Success criterion 7 unsatisfied: CP-5's own text requires before/after isolated, contended, and full pre-integration wall time against the 205.5 s / 297.8 s baselines, but the recorded evidence is pre-change only (158.2 s contended via scripts/pre-integration-profile.ts). No post-change isolated, contended, or full pre-integration run exists, so the critical-path effect of the two adopted optimizations is unproven. Record final-tree measurements with the already-built profiling tooling and identify the next bottleneck against them.",
+            "location": null
+          },
+          {
+            "id": "F3",
+            "summary": "Success criterion 4's 3-5 cluster bound not met: CP-2 selected three optimization clusters but only two were changed; test/verify-local-integrate.test.ts (23.4 s, repeated child shells) was left unchanged with no per-cluster record (before/after, reduced operation, retained defence, mutation proof) and no documented evidence-based reason for exclusion. Either optimize it with the required record or record the concrete evidence that no safe optimization exists and route that cost through criterion 7's necessary-boundary-work clause.",
+            "location": null
+          }
+        ],
+        "priorReviewComment": "Review round 1. Verified: opt-in profiling is correct and tested (new unit tests + prompt-split pass 23/23; disabled runs keep byte-identical argv); integration-ci population unchanged (test/lib/test-categories.ts not in diff); task-2363 transaction batching is safe (bare db.execute inserts, no internal commits, adapter supports nesting) and passes at 20.8 s; task-2468 fixture reuse passes at 32.9 s; full --integration population 2485 tests, 0 failures, all 26 skips pre-existing and annotated; pre-integration-profile.ts API usage matches repository-gates.ts; retired-root prompt/CLAUDE.md/fixture repair is justified and fixture-synced. Blocking: the mission's own CP-5 next action concedes the gaps - criterion 6 has no worker-count matrix (F1), criterion 7 has no post-change timing against the baselines (F2), criterion 4 changed 2 of 3 selected clusters with the third unaccounted (F3). The core goal - proving the reduction improves the real pre-integration critical path without weakening defences - is not yet evidenced. Requesting the three evidence deliveries; no code defects found.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"1\",\"2\",\"3\"]\npushed_back_items: []\nparked_items: []\n\n1: fixed — Worker matrix recorded in CP-4.\n2: fixed — Final timing recorded in CP-5.\n3: fixed — verify-local concurrency regression documented in CP-5.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2586-r2",
+      "mission": "task-2586",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "REQUEST_CHANGES",
+      "worktree": "/mnt/data/code/parallix-task-2586",
+      "input": {
+        "priorRevision": "4a85ccac33adf0d9b7efde4f6eb761fdead3a414",
+        "candidateRevision": "33c2ce1d3a2d0fc6b42007bd24faf886c00d17fe",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "unit gate lacks after:[build] while unit-tier tests tui-rollback-proof.test.ts:52 and task-2279-assets-and-rollback-shim.test.ts:45-47 read build/px.mjs off disk; build/ is gitignored, so the concurrent unit+build run races in clean worktrees and can verify a stale bundle. Old plan ran the unit population after build. Add after:[build] to the unit gate (build ~3.4s, no material cost).",
+            "location": "workflow.config.json"
+          },
+          {
+            "id": "F2",
+            "summary": "Coverage mode in test/run-default-tests.ts filters out --test-reporter* args, dropping the unit-test-budget reporter — the only enforcer of the 500ms headroom — so the unit gate command 'PARALLIX_TEST_COVERAGE=1 npm test -- --unit-test-headroom' silently does not enforce headroom. Reproduced: 700ms test passes in coverage mode with no marker; plain mode emits [unit-test-budget:headroom]. Keep the budget reporter alongside lcov (Node supports multiple --test-reporter flags) or drop the no-op flag from the gate command.",
+            "location": "test/run-default-tests.ts"
+          },
+          {
+            "id": "F3",
+            "summary": "assertShortBranch lost its bounded retry for transient 5xx when sonarGet was deleted; the pre-mission code documented 'a single transient 5xx or network blip must not fail the gate' for this provider read. One provider hiccup during final SHORT confirmation now fails local integration after the ~2.5min scan. Restore bounded retry on the branch-list read or record the tolerance change in ADR 0060.",
+            "location": "scripts/sonar-local.ts"
+          }
+        ],
+        "priorReviewComment": "Round 1: diff is small, focused, and mostly sound. Re-verified: npm test 3028/3028 pass in 103.9s (matches CP-5 evidence), verify-local.sh static-analysis pass, docs pass. Gate plans consistent across workflow.config.json, integration-pipelines.json, and tests; Sonar path is exactly one waited SHORT candidate/mission/<slug> vs main with fail-closed confirmation and no LONG/total-code/polling remnants; GitHub ci-required untouched; concurrent coverage scratch ownership correct; c8 removed from package.json and lockfile; coverage-gate.ts retention justified by concrete test callers; ADR 0060 updated. Three request-changes findings: F1 unit/build gate race (unit gate needs after:[build]; two unit-tier tests read build/px.mjs, build/ is gitignored), F2 --unit-test-headroom is a no-op in the coverage unit gate because the budget reporter is filtered out (reproduced empirically), F3 SHORT confirmation lost documented transient-5xx retry tolerance. Checkpoint Goal Check evidence cites real durable artifacts.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\",\"F2\",\"F3\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — `workflow.config.json` gives unit `after: [\"build\"]`; `test/repository-gates.test.ts` asserts unit and all build-dependent test gates wait for build; `./scripts/verify-local.sh all` passed (3,029 tests).\nF2: fixed — `test/run-default-tests.ts` retains the unit budget reporter and adds the LCOV reporter/destinations in coverage mode; `PARALLIX_TEST_COVERAGE=1 npm test -- test/task-2566-sonar-boundary-repro.test.ts` and `./scripts/verify-local.sh all` passed.\nF3: fixed — `scripts/sonar-local.ts` restores bounded 5xx/network retries for `assertShortBranch`; `test/task-2566-sonar-boundary-repro.test.ts` verifies a transient 502 followed by a SHORT branch succeeds, while a permanent 502 fails closed.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2579-r2",
+      "mission": "task-2579",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "APPROVED",
+      "worktree": "/mnt/data/code/parallix-task-2579",
+      "input": {
+        "priorRevision": "42e0911ef6302a5499f8f71f51c0d1079ccdaa88",
+        "candidateRevision": "0f38388ee5d1e2f405f24e42a64821b82b5b4bf3",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "tool_execution_end handler renders String(event.result), but the Pi SDK (0.87.1 in repo node_modules) always emits result as a {content: [{type:'text', text}], details} object (pi-agent-core agent-loop.js emitToolExecutionEnd; bash tool returns {content, details}; agent-session.js passes raw events to session.subscribe). Live runs therefore print '✓ bash [object Object]' for every tool completion, so success criterion 1's 'tool completion or result activity' is not actually delivered to the terminal. The focused test in test/pi-runner.test.ts mocks result: 'OK' (a string shape the SDK never emits), so the suite cannot detect this. Fix: render the first text content of result.content (e.g. result?.content?.[0]?.text, truncated), and change the test mock to the real object shape so the test evidences actual SDK behavior.",
+            "location": "src/adapters/agents/pi.ts"
+          },
+          {
+            "id": "F2",
+            "summary": "tool_execution_end handler prints the '✓' success marker even when event.isError is true, so a failed tool call renders as success to the operator. Use a distinct marker (e.g. '✗') when isError is set.",
+            "location": "src/adapters/agents/pi.ts"
+          }
+        ],
+        "priorReviewComment": "Round 1 review. Focused tests pass with headroom (max 103ms), declared gate ./scripts/verify-local.sh all passes (3008/3008, within budget), static-analysis clean, docs/agents.md updated to match the new streaming semantics, and the launch result contract (assistant-text stdout, session ID, telemetry, retry, provider-error failure) is preserved. Event-order rendering of text, thinking, and tool starts is correct. Requesting changes on the tool-completion render: F1 — result renders as [object Object] because the handler assumes a string but the SDK always emits a {content,details} object, and the focused test mocks a string result the SDK never emits, so the CP-1 evidence for 'tool completion or result activity' is not credible for live runs; F2 — success marker shown for errored tool calls. The one-line npm run build addition to gate_all is accepted as gate maintenance supporting the mission's declared gate. Re-review after F1/F2 fixes with the test mock corrected to the real SDK event shape.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\",\"F2\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — src/adapters/agents/pi.ts renders the first text block from Pi’s result.content and caps it at 200 characters; test/pi-runner.test.ts uses the SDK result object and asserts `✓ bash OK`; `npm test -- --unit-test-headroom test/pi-runner.test.ts` and `./scripts/verify-local.sh all` pass.\nF2: fixed — src/adapters/agents/pi.ts selects `✗` when tool_execution_end.isError is true; test/pi-runner.test.ts asserts `✗ read Permission denied`; `npm test -- --unit-test-headroom test/pi-runner.test.ts` and `./scripts/verify-local.sh all` pass.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    },
+    {
+      "id": "task-2577-r2",
+      "mission": "task-2577",
+      "source": "jev-10-10/generalization/corpus.json",
+      "round": 2,
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "expected": "REQUEST_CHANGES",
+      "worktree": "/mnt/data/code/parallix-task-2577",
+      "input": {
+        "priorRevision": "a9a4eac0c07f8373c917537d347b7706bd619272",
+        "candidateRevision": "4e9f1c3b300861fccd2c7856b793ccbcb99ccd9f",
+        "findings": [
+          {
+            "id": "F1",
+            "summary": "The task-2521.04 fixture family is still not cleaned at every creator boundary: the board-path and legacy-trace tests create raw task-2521.04-* roots, so normal runs still leak that confirmed prefix.",
+            "location": "test/task-2521.04-imported-mission-board-path.test.ts"
+          }
+        ],
+        "priorReviewComment": "Request changes: the recorded success criterion requires every confirmed task-2521.04-* fixture creator to clean up; two unchanged sibling creators remain raw mkdtempSync calls without teardown. The focused TASK-2577 repro passed locally; recorded checkpoint evidence covers the declared final gate.\n\n---\n`[workflow-round:1, workflow-phase:fixing]`",
+        "implementerResponse": "fixed_items: [\"F1\"]\npushed_back_items: []\nparked_items: []\n\nF1: fixed — Fixed at commit 4e9f1c3b3. Both raw creators now route through the shared registered mkdtemp in test/helpers/temp-dir.ts: workspace() in test/task-2521.04-imported-mission-board-path.test.ts (task-2521.04-board-) and the root creation in test/task-2521.04-legacy-trace-commit.integration.test.ts (task-2521.04-commit-), joining the already-routed workspace() in test/task-2521.04-legacy-mission-import.test.ts. All three task-2521.04-* creators are registered with the worker manifest: self-clean on normal exit and SIGTERM (bootstrap exit handler), manifest reclaim on SIGKILL (runner cleanupRunnerTempRoots) - cleanup on success and failure at the shared creator boundary. Verified: pre-fix focused run of the two files leaked 4 new dirs (3000+ accumulated in /tmp); post-fix focused run of the full family (33 tests, 0 fail) leaves zero new task-2521.04-* dirs, touching only fixtures the tests create. The repro test gains a focused family check 'a focused run of the task-2521.04 family leaves no new task-2521.04-* dirs' that is red at the pre-fix state (AssertionError names the offending dirs: task-2521.04-board-*, task-2521.04-commit-*) and green after the fix; the header inventory now names all three family creators. Gates: ./scripts/verify-local.sh static-analysis ALL STAGES PASSED; ./scripts/verify-local.sh all passes (3008/3008, 94s, within budget).\n\n---\n`[workflow-round:1, workflow-phase:fixing]`"
+      }
+    }
+  ]
+}

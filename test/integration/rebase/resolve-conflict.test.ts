@@ -3,9 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 const missionUtils = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
 const resolveConflictsForMissionModule = mockModule<typeof import('../../../src/adapters/cli/commands/integrate.js')>('../../../src/adapters/cli/commands/integrate.js', import.meta.url);
 const resolveConflictModule = mockModule<typeof import('../../../src/adapters/cli/commands/resolve-conflict.js')>('../../../src/adapters/cli/commands/resolve-conflict.js', import.meta.url);
@@ -257,9 +257,11 @@ test('resolveConflictsForMission returns merge-failed when getConflictFilesFn th
 // buildConflictResolutionPrompt — agent-assisted path present
 // ---------------------------------------------------------------------------
 
-test('buildConflictResolutionPrompt includes agent-assisted resolve-conflict entrypoint', () => {
-  const primaryBranch = getPrimaryBranch();
-  const prompt = buildConflictResolutionPrompt('task-097', 'docs').join('\n');
+test('buildConflictResolutionPrompt includes agent-assisted resolve-conflict entrypoint', t => {
+  const rootDir = mkdtemp('px-conflict-prompt-');
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const worktreePath = path.join(rootDir, 'task-097');
+  const prompt = buildConflictResolutionPrompt('task-097', 'docs', { rootDir, worktreePath, baseBranch: PRIMARY }).join('\n');
   assert.match(prompt, /Copy\/paste from the mission worktree:/);
   assert.match(prompt, /stage every resolved file before each git rebase --continue/);
   assert.match(prompt, /Repeat through successive conflict pauses/);

@@ -17,6 +17,7 @@ import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview 
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { showReviewStatus } from '../../../../src/adapters/review/review-commands.js';
+import { submitReviewRound } from '../../../../src/adapters/review/review-submit-round.js';
 import { reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 import { requestReviewIntervention } from '../../../../src/domain/review.js';
 import { missionVersion } from '../../../../src/application/domain-ports.js';
@@ -67,6 +68,22 @@ test('review status does not treat a live REQUEST_CHANGES disposition as a human
   const output = lines.join('\n');
   assert.match(output, /Disposition: REQUEST_CHANGES/);
   assert.doesNotMatch(output, /Review stopped for human review|Review recovery|px stop/);
+});
+
+test('submitting an answered request skips provider and Backlog writes (PX-0041.02)', async () => {
+  const slug = 'test-answered-request';
+  const messages: string[] = [];
+  await submitReviewRound(slug, 'request-changes', '## F1: fix the import', {
+    executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/isolated/mission' }),
+    revision: 'repaired-revision',
+    missionStore: inMemoryTransitionStore(fixtureMission(slug)),
+    recordRequestedChangesFn: async () => ({ outcome: 'unchanged', reason: 'already answered', requestAlreadyAnswered: true }),
+    isReviewProviderEnabledFn: () => true,
+    readReviewStateFn: () => assert.fail('the provider submission cannot be started'),
+    transitionTaskFn: () => assert.fail('the Backlog mirror must not move'),
+    log: message => messages.push(message), error: assert.fail, exit: code => assert.fail(`exit ${code}`),
+  });
+  assert.match(messages.join('\n'), /already recorded \(already answered\)/);
 });
 
 /** Bound loop mechanisms whose held controller fence declines the run. */

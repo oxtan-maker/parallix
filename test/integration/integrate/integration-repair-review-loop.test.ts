@@ -63,6 +63,8 @@ import { recordHumanReviewPass } from '../../../src/application/verification-pol
 import { recordApprovalSuperseded } from '../../../src/domain/approval-coverage.js';
 import { missionApprovalCoverage, recordBranchMove } from '../../../src/application/approval-coverage.js';
 import { createGitChangeIdentity } from '../../../src/adapters/git/change-identity.js';
+import { ensureRebaseCompletionRecorder } from '../../../src/adapters/git/rebase-completion-recorder.js';
+import { writeJson } from '../../../src/adapters/storage/storage.js';
 import { recordTestsRepair } from '../../helpers/completed-repair-review.js';
 import { reuseFixtureGitReads } from '../../fixtures/git-repository.js';
 
@@ -570,7 +572,7 @@ test('public integrate dry-run reports readiness from recorded facts and records
   assert.equal(fixture.git(fixture.repo, ['rev-parse', 'main']), baseBefore, 'dry-run does not land');
 });
 
-test('repeat review retains approval and green tests before integrate dry-run (PX-0079, PX-0081)', async t => {
+test('plain review supplies missing tests and repeat review retains approval and green tests before integrate dry-run (wr-green-approval-no-test-record, PX-0079, PX-0081)', async t => {
   const slug = 'px-9902';
   const artifact = reviewJoinPolicyArtifact();
   artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 9) });
@@ -587,23 +589,22 @@ test('repeat review retains approval and green tests before integrate dry-run (P
   fixture.git(fixture.repo, ['config', `branch.mission/${slug}.parallixBase`, 'feature/dry-run-base']);
   const refs = ['rev-parse', 'main', 'feature/dry-run-base'];
   const before = fixture.git(fixture.repo, refs);
-  const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(fixture.database));
   const mission = await fixture.load();
   const rounds = mission.review!.rounds;
   assert.equal(reviewStatus(mission.review!), 'approved');
-  const configuration = resolveConfiguration(process.env);
-  const receipt = await createIntegrationVerificationEvidencePort(configuration).start(fixture.worktree, [gate], { missionId: mission.id, operatorInvocation: false });
-  assert.ok(receipt);
-  receipt.complete([{ ...gate, exitCode: 0 }], 'passed');
-  const recorded = readIntegrationGateResult(fixture.worktree);
-  assert.equal(recorded?.status, 'passed');
-  await history.recordIntegrationValidation({ missionId: mission.id, sha: fixture.approvedRevision, hooks: [gate.key] });
+  assert.equal(readIntegrationGateResult(fixture.worktree), null);
 
   const output: string[] = [];
   const log = (...args: unknown[]) => { output.push(format(...args)); return ''; };
   const previousLogger = setLogger({ log, error: log });
   t.after(() => setLogger(previousLogger));
   const runCommand = (args: string[]) => run(args, { baseCwd: fixture.worktree, log, error: log });
+  assert.equal(await runCommand(['review', slug]), 0, output.join('\n'));
+  const recorded = readIntegrationGateResult(fixture.worktree);
+  assert.equal(recorded?.status, 'passed', output.join('\n'));
+  assert.equal(recorded?.revision, fixture.approvedRevision);
+  assert.ok(recorded?.gateRunId);
+  output.length = 0;
   assert.equal(await runCommand(['review', slug]), 0, output.join('\n'));
   assert.doesNotMatch(output.join('\n'),
     /stood down the approval|Reviewer approval recorded|Repository gate \(integration\): .* started/);
@@ -676,7 +677,7 @@ test('public integrate lands with the original tests after a clean rebase and ve
   assert.deepEqual(lock, { version: '1.0.1', packages: { '': { version: '1.0.1' } } });
 });
 
-test('public integrate retains the tested receipt through approval and Backlog closeout', async t => {
+test('public integrate retains the tested receipt through approval and Backlog closeout despite obsolete retention debt (wr-approval-retention-shadow-authority)', async t => {
   const fixture = await openRepairFixture({ slug: 'task-97777', state: 'approved-review',
     gateCommand: 'test -f feature.txt && echo unit >> ../gate-runs', verificationPolicy: fixturePolicyBinding() });
   t.after(() => fixture.close());
@@ -699,6 +700,11 @@ test('public integrate retains the tested receipt through approval and Backlog c
   const before = await fixture.load();
   assert.equal(before.status, 'review');
   assert.equal(reviewStatus(before.review!), 'approved');
+  await fixture.database.execute(
+    'UPDATE mission_review_rounds SET integration_repair_assessment = ? WHERE mission_id = ? AND position = 0',
+    [JSON.stringify({ assessedAt: '2026-11-23T23:43:27.666Z', approvedRevision,
+      candidateRevision: approvedRevision, failedGate: 'unit', outcome: 'pending' }), before.id],
+  );
 
   const code = await run(['integrate', slug], { baseCwd: worktree, log: capture, error: capture });
   assert.equal(code, 0, output.join('\n'));
@@ -716,11 +722,27 @@ test('public integrate retains the tested receipt through approval and Backlog c
   assert.equal(git(repo, ['show', 'main:feature.txt']), 'approved feature');
 });
 
-test('policy replay and integration admit the same evidence after completed conflict rebase and no-op retry (TASK-2879)', async t => {
-  const slug = 'task-2879';
-  const fixture = await openRepairFixture({ slug, recordBaseline: true,
+function openConflictRebaseFixture(slug: string): ReturnType<typeof openRepairFixture> {
+  return openRepairFixture({ slug, recordBaseline: true,
     gateCommand: 'test -f feature.txt && echo unit >> ../gate-runs', verificationPolicy: fixturePolicyBinding(),
     baseFiles: { 'contract.txt': 'base contract\n' }, featureFiles: { 'contract.txt': 'mission contract\n' } });
+}
+
+function stageResolvedConflict({ repo, worktree, slug, git }: Awaited<ReturnType<typeof openRepairFixture>>): void {
+  fs.appendFileSync(path.join(worktree, 'backlog', 'tasks', `${slug} - Fixture.md`), '\nReady for integration.\n');
+  git(worktree, ['commit', '-qam', 'backlog transition']);
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'approved feature\n');
+  fs.writeFileSync(path.join(repo, 'contract.txt'), 'upstream contract\n');
+  seedGit(repo, [['add', '.'], ['commit', '-qm', 'upstream absorbs feature and changes contract']]);
+  assert.throws(() => git(worktree, ['rebase', 'main']));
+  assert.equal(git(worktree, ['diff', '--name-only', '--diff-filter=U']), 'contract.txt');
+  fs.writeFileSync(path.join(worktree, 'contract.txt'), 'resolved contract\n');
+  git(worktree, ['add', 'contract.txt']);
+}
+
+test('policy replay and integration admit the same evidence after completed conflict rebase and no-op retry (TASK-2879)', async t => {
+  const slug = 'task-2879';
+  const fixture = await openConflictRebaseFixture(slug);
   t.after(() => fixture.close());
   const { repo, worktree, git, approvedRevision, database } = fixture;
   reuseFixtureGitReads(t, worktree, repo);
@@ -740,15 +762,7 @@ test('policy replay and integration admit the same evidence after completed conf
   const originalHuman = await humanRows();
   assert.equal(originalHuman.length, 1);
 
-  fs.appendFileSync(path.join(worktree, 'backlog', 'tasks', `${slug} - Fixture.md`), '\nReady for integration.\n');
-  git(worktree, ['commit', '-qam', 'backlog transition']);
-  fs.writeFileSync(path.join(repo, 'feature.txt'), 'approved feature\n');
-  fs.writeFileSync(path.join(repo, 'contract.txt'), 'upstream contract\n');
-  seedGit(repo, [['add', '.'], ['commit', '-qm', 'upstream absorbs feature and changes contract']]);
-  assert.throws(() => git(worktree, ['rebase', 'main']));
-  assert.equal(git(worktree, ['diff', '--name-only', '--diff-filter=U']), 'contract.txt');
-  fs.writeFileSync(path.join(worktree, 'contract.txt'), 'resolved contract\n');
-  git(worktree, ['add', 'contract.txt']);
+  stageResolvedConflict(fixture);
   assert.equal(await runCommand(['rebase', slug]), 0, output.join('\n'));
   const candidate = git(worktree, ['rev-parse', 'HEAD']);
   assert.notEqual(candidate, approvedRevision);
@@ -780,6 +794,35 @@ test('policy replay and integration admit the same evidence after completed conf
   assert.deepEqual(await humanRows(), originalHuman);
   assert.deepEqual(readIntegrationGateResult(worktree), originalReceipt);
   assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'unit\n');
+});
+
+test('an edit after a completed conflict rebase records approval staleness once (TASK-2879)', async t => {
+  const slug = 'task-2879';
+  const fixture = await openConflictRebaseFixture(slug);
+  t.after(() => fixture.close());
+  const { worktree, git, approvedRevision, database } = fixture;
+  const output: string[] = [];
+  const capture = (value: unknown) => { output.push(String(value)); return ''; };
+  const previousLogger = setLogger({ log: capture, error: capture });
+  t.after(() => setLogger(previousLogger));
+  const mission = await fixture.load();
+  // The direct identity check below reads the receipt produced by the post-rewrite recorder.
+  ensureRebaseCompletionRecorder(worktree, { writeJson });
+  stageResolvedConflict(fixture);
+  assert.equal(await run(['rebase', slug], { baseCwd: worktree, log: capture, error: capture }), 0, output.join('\n'));
+  const candidate = git(worktree, ['rev-parse', 'HEAD']);
+  assert.notEqual(candidate, approvedRevision);
+
+  const store = new SqliteMissionStore(database);
+  const loaded = await store.load(mission.id);
+  assert.equal(loaded.kind, 'found');
+  const legacyReview = recordApprovalSuperseded(mission.review!, {
+    supersedingRevision: candidate, supersededAt: new Date().toISOString(), recordedBy: 'px rebase',
+  });
+  await store.save({ ...loaded.mission, review: legacyReview }, loaded.version);
+  assert.deepEqual(missionApprovalCoverage(legacyReview, createGitChangeIdentity(worktree)), {
+    kind: 'covers', round: 1, approvedRevision,
+  });
 
   fs.appendFileSync(path.join(worktree, 'contract.txt'), 'substantive edit outside rebase\n');
   const edited = seedGit(worktree, [['commit', '-qam', 'substantive edit'], ['rev-parse', 'HEAD']]);

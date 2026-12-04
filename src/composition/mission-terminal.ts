@@ -25,6 +25,8 @@ import type { TmuxLaunch, TmuxLaunchExit } from '../adapters/process/tmux-host.j
 import type { CliInvocation } from '../adapters/process/cli-invocation.js';
 import { observeTmuxLaunchExecution } from '../adapters/process/tmux-launch-execution.js';
 import { spawnWorkflowCoordinator } from '../adapters/process/workflow-process.js';
+import { processLivenessObservation } from '../adapters/process/process-liveness.js';
+import { resolveParallixHome } from '../adapters/storage/storage.js';
 
 /** The mission and identity of a mission operation command, or `null` when it is not one. */
 function operationIdentity(command: string, args: string[], target: string) {
@@ -51,6 +53,7 @@ function openOperationCapture(operation: NonNullable<ReturnType<typeof operation
   try {
     return openRunCapture({
       worktree, repositoryRoot, identity, runId, captureKind: 'coordinator', terminalHost: tmuxSocketPath ? 'tmux' : 'pipe', hostFallbackReason, tmuxSocketPath,
+      supervisorLiveness: processLivenessObservation,
       redactor: resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor),
     });
   } catch (error) {
@@ -170,8 +173,16 @@ async function runHostedOperation(operation: HostedOperation): Promise<TmuxLaunc
   try {
     launch = prepareTmuxLaunch({
       identity, runId, spawnIndex: 0, command: operation.command, args: [...operation.args], cwd: operation.cwd,
-      env: { ...configuration.forwardedEnvironment, PARALLIX_MISSION_TERMINAL: identity.missionId, PARALLIX_MISSION_SOCKET: socketPath, PARALLIX_OPERATION_CAPTURE: runId, ...operation.extraEnv },
-      ...(deepInfraKey ? { credentialInput: 'coordinator' } : {}),
+      env: {
+        ...configuration.forwardedEnvironment,
+        ...operation.extraEnv,
+        // A retained tmux server may have been started with a different operator home.
+        PARALLIX_HOME: resolveParallixHome({ configuration }),
+        PARALLIX_MISSION_TERMINAL: identity.missionId,
+        PARALLIX_MISSION_SOCKET: socketPath,
+        PARALLIX_OPERATION_CAPTURE: runId,
+      },
+      ...(deepInfraKey ? { streamInput: 'coordinator' } : {}),
     }, { configuration });
   } catch (error) {
     const failed = selectionAfterLaunchFailure(config, (error as Error).message);

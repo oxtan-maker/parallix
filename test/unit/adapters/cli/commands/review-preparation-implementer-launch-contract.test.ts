@@ -13,9 +13,11 @@ import type { MissionTransitionRequest } from '../../../../../src/application/mi
 import type { AgentRoute } from '../../../../../src/domain/agents.js';
 
 const agents = mockModule<typeof import('../../../../../src/adapters/agents/agents.js')>('../../../../../src/adapters/agents/agents.js', import.meta.url);
+const rebase = mockModule<typeof import('../../../../../src/adapters/review/rebase.js')>('../../../../../src/adapters/review/rebase.js', import.meta.url);
 await installModuleMocks();
 const { createReviewPreparationPorts } = await importFresh<typeof import('../../../../../src/adapters/cli/commands/review-preparation.js')>(
   '../../../../../src/adapters/cli/commands/review-preparation.js', import.meta.url);
+const { createRebaseWorkflowPort } = await import('../../../../../src/adapters/rebase/rebase-workflow-adapter.js');
 
 const SLUG = 'task-2850-launch';
 
@@ -75,4 +77,25 @@ test('review preparation repair forwards the exact pin and records only its fami
   assert.deepEqual(transitions.map(({ command }) => [command.type, 'agent' in command ? command.agent : null]), [
     ['record-implementer', agentFamily('opencode')],
   ]);
+});
+
+test('review preparation leaves the conflict resolver and its retry under rebase ownership (px-0097.07 F7)', async t => {
+  const primary = { agent: 'codex', provider: 'openai', model: 'primary' };
+  const target = { agent: 'opencode', provider: 'local', model: 'fallback' };
+  const worktree = '/work/mission-checkout';
+  const executionContext = missionExecutionContext({ missionId: SLUG, missionWorktree: worktree });
+  const launches: Array<[string | undefined, AgentRoute | undefined, boolean | undefined]> = [];
+  t.mock.method(agents, 'startAgent', async (_step: string, options: NonNullable<Parameters<typeof agents.startAgent>[1]>) => {
+    launches.push([options.agent, options.agentRoute, options.pinnedAgent]);
+    return { agent: options.agent, result: { status: 0 } };
+  });
+  t.mock.method(rebase, 'rebaseBeforeReviewRound', async (_slug: string, options: Parameters<typeof rebase.rebaseBeforeReviewRound>[1]) => {
+    const launch = createRebaseWorkflowPort({ ...options.rebaseWorkflowOptions, cwd: worktree, executionContext }).startAgent;
+    await launch('conflict-resolution', { agent: target.agent, pinnedAgent: true, prompt: 'resolve conflict' });
+    await launch('conflict-resolution', { agent: 'pi', prompt: 'retry conflict resolution' });
+    return { ok: true, sharedFileConflicts: false, hookFailure: false };
+  });
+  const ports = createReviewPreparationPorts(resolveConfiguration({}), undefined, executionContext, primary, true, primary, undefined, target);
+  await ports.rebase.rebaseBeforeReviewRound(SLUG, { executionContext, log: () => {}, error: () => {}, isForgejoReviewEnabledFn: () => true });
+  assert.deepEqual(launches, [[target.agent, target, true], ['pi', undefined, undefined]]);
 });

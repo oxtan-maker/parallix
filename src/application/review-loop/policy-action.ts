@@ -127,12 +127,14 @@ async function runSelectedTests(context: LoopContext, revision: string,
     const selected = await selectForCandidate(context, head, context.state.round, async () => {
       const again = await actions.select({ missionId: missionId(slug), revision: head });
       context.selectionFailure ??= again.failure;
-      if (recheckRunId) {
-        return head === revision && again.action === 'repair-tests'
+      if (recheckRunId && head === revision) {
+        return again.action === 'repair-tests'
           && !await stopIfControllerSuperseded(context, 'test repair recheck')
           && await approvedTestsRecheck(context, head) === recheckRunId;
       }
-      if (again.action === 'tests') { return true; }
+      if (!recheckRunId && again.action === 'tests') { return true; }
+      // A retained recheck belongs to the old revision. Replan on the new
+      // head so a fresh tests action never inherits that recheck's receipts.
       replannedRevision = head;
       return false;
     });
@@ -302,10 +304,8 @@ async function humanCorrectionPending(context: LoopContext, round: number): Prom
 }
 
 /** No policy services means no automatic work: say so instead of ending the entry silently. */
-function policyUnavailable(context: LoopContext): PolicyTestsStep {
-  context.ports.output.error(`POMDP scheduling is unavailable for ${context.slug}: verification policy services could not be composed.`);
-  context.exit(1);
-  return 'stop';
+function policyUnavailable(context: LoopContext): Promise<'stop'> {
+  return stopPolicyAction(context, `POMDP scheduling is unavailable for ${context.slug}: verification policy services could not be composed.`);
 }
 
 /** One eligibility boundary for every policy-controlled scheduling decision. */
@@ -325,9 +325,7 @@ async function routeSelectedAction(context: LoopContext, action: PolicyActionNam
   if (action === null) {
     const failure = context.selectionFailure;
     const detail = failure ? ` (${failure.kind}). ${failure.message}` : '.';
-    context.ports.output.error(`POMDP could not select verification for ${context.slug}${detail}`);
-    context.exit(1);
-    return 'stop';
+    return stopPolicyAction(context, `POMDP could not select verification for ${context.slug}${detail}`);
   }
   if (action === 'agent') { return 'agent'; }
   if (action === 'tests') { return 'none'; }
@@ -388,8 +386,13 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
   }
 }
 
-function stopTestsRecheck(context: LoopContext, runId: string): 'stop' {
-  context.ports.output.error(`The integration recheck for repair ${runId} did not pass for ${context.slug}. Inspect px status ${context.slug}.`);
+function stopTestsRecheck(context: LoopContext, runId: string): Promise<'stop'> {
+  return stopPolicyAction(context, `The integration recheck for repair ${runId} did not pass for ${context.slug}. Inspect px status ${context.slug}.`);
+}
+
+async function stopPolicyAction(context: LoopContext, reason: string): Promise<'stop'> {
+  context.ports.output.error(reason);
+  await context.ports.output.onAutonomousStop?.(reason);
   context.exit(1);
   return 'stop';
 }

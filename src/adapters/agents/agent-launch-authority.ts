@@ -91,12 +91,12 @@ export function fingerprintSessionRoute(runner: string, model: string | null, pr
 }
 
 
-export async function defaultIsAgentBlockedNow(agent: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION, route?: AgentBlockRoute) {
+export async function defaultIsAgentBlockedNow(agent: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION, route?: AgentBlockRoute, worktree?: string) {
   try {
     const { initOperatorState } = await import('../sqlite/adapter-factory.js');
     const { SqliteBlocklistRepository } = await import('../sqlite/blocklist-repository.js');
     const { AgentBlockService } = await import('../../application/services/agent-block-service.js');
-    const config = readAgentConfig(CONFIG_PATH, { configuration });
+    const config = readAgentConfig(CONFIG_PATH, { configuration, worktree });
     const state = await initOperatorState({ configuration });
     const blocks = new AgentBlockService(new SqliteBlocklistRepository(state.db));
     const nowMs = Date.now();

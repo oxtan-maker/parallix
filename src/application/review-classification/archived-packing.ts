@@ -3,6 +3,7 @@ import { EvidencePreparationError, EvidenceReadError, type ReviewEvidencePort, t
 import { RESOLUTION_QUESTION, resolveEvidencePath, type EvidencePacket } from './evidence-packet.js';
 import { type MeasureBudget } from './repair-evidence-packet.js';
 
+import { gitPatchSections, gitSectionComparedPaths } from '../../domain/git-path.js';
 import { fitPacket } from './fit-packet.js';
 
 export { ARCHIVED_PACKING_VERSION } from '../../domain/classifier-review.js';
@@ -26,7 +27,7 @@ export async function packArchivedState(input: ReviewFindingEvidence, repository
   const range = input.missionRange;
   const interdiff = range ? await repository.missionInterdiff(range.approved, range.candidate) : null;
   const diff = interdiff ? interdiff.diff : await repository.diff(input.priorRevision, input.candidateRevision, []);
-  const changedPaths = interdiff ? [...interdiff.paths] : [...new Set([...diff.matchAll(/^(?:--- a\/|\+\+\+ b\/)(.*)$/gm)].map(m => m[1].replace(/\t$/, '')))];
+  const changedPaths = interdiff ? [...interdiff.paths] : [...new Set(gitPatchSections(diff).flatMap(gitSectionComparedPaths))];
   const mainCommits = range ? await repository.mainCommits(range.approved.baseline, range.candidate.baseline, failurePaths) : [];
   const paths = [...new Set([...references, ...changedPaths])].filter(path => tree.includes(path));
   const excerpts: Record<string, Excerpt[]> = {};

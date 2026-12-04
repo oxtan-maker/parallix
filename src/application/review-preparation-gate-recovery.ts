@@ -19,6 +19,7 @@ import { rebound, type ReboundReason } from './rebound-kernel.js';
 import { transitionReviewRepair } from './review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE, type WorkflowReturnStage } from '../domain/board-event.js';
 import { pendingRetainedRepair } from './review-loop/retained-repair.js';
+import type { AgentRoute } from '../domain/agents.js';
 
 /** Facts both gate stages share with the surrounding review preparation run. */
 interface GateStageContext {
@@ -55,16 +56,19 @@ export class ReviewPreparationGateRecovery {
     // A first-review --submit cannot open a second generic repair and new budget.
     if (pendingRetainedRepair(loaded.mission, context.root)) { return failure; }
     let result = failure;
+    let primaryRoute: AgentRoute | undefined;
     const outcome = await rebound(preparationRecoveryReason(failure), {
       slug, worktree: context.root, implementer: loaded.mission.assignee, maxAttempts: context.attempts,
       returnStage: DECLARED_GATES_RETURN_STAGE,
       startAgent: context.startAgent,
+      get agentRoute() { return primaryRoute; },
       transitionToImplementer: async (missionSlug, returnStage) => {
         await transitionReviewRepair(missionSlug, { destination: 'active', sourceStage: returnStage },
           loaded.mission.assignee!, context.services.store, context.services.lifecycle);
       },
       applyAgentFallback: async ({ launchResult, original }) => {
         const actual = launchResult?.agent ?? original;
+        primaryRoute = launchResult?.mappedPrimary ?? primaryRoute;
         await recordImplementerLaunch(slug, actual, context.services.store, context.services.lifecycle);
         return actual;
       },

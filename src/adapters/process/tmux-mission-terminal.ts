@@ -66,16 +66,23 @@ export function createTmuxMissionTerminalHost(options: { readonly configuration:
       const owned = names.includes(native) ? native : null;
       const others = names.filter(name => name !== native);
       if (owned === null) { return { ok: true, sessions: { owned, others, operations: [] } }; }
-      const windows = run(['-S', socket, 'list-windows', '-t', `=${owned}`, '-F', '#{window_name}\t#{@px_host_pid}\t#{@px_command_pid}\t#{@px_run_id}']);
+      const windows = run(['-S', socket, 'list-windows', '-t', `=${owned}`, '-F', '#{window_name}\t#{@px_host_pid}\t#{@px_command_pid}\t#{@px_run_id}\t#{@px_relay_pid}']);
       if (windows.error || windows.status !== 0) {
         const failed = failure(windows);
         return failed === 'no-server' ? { ok: true, sessions: null } : failed;
       }
       const operations = String(windows.stdout).split('\n').filter(Boolean).map(line => line.split('\t'))
-        // Finished windows clear both PIDs while their output relay drains.
-        .filter(([name, host, command]) => name !== 'console' && (positivePid(host) || positivePid(command)))
-        .map(([name, , command, runId]) => ({ name, started: positivePid(command), runId: runId && isRunHistoryId(runId) ? runId : null,
-          ...(runId && isRunHistoryId(runId) ? { execution: positivePid(command) ? probeMissionExecution(Number(command), options.recordedExecution?.(identity, runId) ?? null) : false } : {}) }));
+        .filter(([name, host, command, , relay]) => name !== 'console' && [host, command, relay].some(positivePid))
+        .map(([name, , command, id, relay]) => {
+          const runId = id && isRunHistoryId(id) ? id : null;
+          const relayed = positivePid(relay);
+          const commandPid = positivePid(command) ? Number(command) : null;
+          const recorded = runId && (relayed || commandPid !== null) ? options.recordedExecution?.(identity, runId) ?? null : null;
+          // A relay's provider runs under the supervisor, outside the pane.
+          const pid = relayed ? recorded?.pid ?? null : commandPid;
+          return { name, started: pid !== null, runId,
+            ...(runId ? { execution: pid !== null && probeMissionExecution(pid, recorded) } : {}) };
+        });
       return { ok: true, sessions: { owned, others, operations } };
     },
     capture(identity, session, window) {

@@ -4,23 +4,12 @@ import { createReviewPreparationPorts } from '../../../../src/adapters/cli/comma
 import { ReviewSubmissionService } from '../../../../src/application/review-submission-service.js';
 import { AgentExecutionAdapter, createDefaultExecuteMissionRuntime } from '../../../../src/adapters/mission/execute-mission-adapters.js';
 import { resolveAgentsLocalPath } from '../../../../src/adapters/storage/storage.js';
-// Historical regression provenance: TASK-2626, TASK-2351.
-// Agent selection contract: pure selection over a materialized snapshot, the SQLite snapshot
-// adapter, selection telemetry, launcher availability probing, and known-family resolution.
-//
-// Behavior-owned suite (TASK-2622.11). Legacy case names are unchanged; each section keeps its
-// historical task provenance.
-//   Domain agent selection: no task ID in the legacy file
-//   SQLite snapshot adapter / reviewer nomination / selection telemetry: TASK-2351
-//   Launcher availability: no task ID in the legacy file
-//   Known agent family resolution: no task ID in the legacy file
-
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentSelectionPolicyError, AgentPoolExhaustedError, blockedForMs, selectAgent, selectableAgents, type AgentSelectionSnapshot, agentFamily } from '../../../../src/domain/agents.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import type { AgentStepConfig } from '../../../../src/adapters/agents/agent-config.js';
-import { selectAgent as selectLauncherAgent } from '../../../../src/adapters/agents/launcher-selection.js';
+import { resolveConfiguredAgentRoute, selectAgent as selectLauncherAgent } from '../../../../src/adapters/agents/launcher-selection.js';
 import { startAgent } from '../../../../src/adapters/agents/agents.js';
 import { defaultStepEligibleFamilies, resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { SqliteAgentSelectionSnapshotAdapter } from '../../../../src/adapters/agents/agent-selection-snapshot.js';
@@ -34,11 +23,31 @@ import { ConcreteAgentReadAdapter } from '../../../../src/adapters/backlog/concr
 import type { AgentBlockEntry, AgentBlocklistRepository } from '../../../../src/application/ports/agent-blocklist.js';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveKnownAgentFamilies } from '../../../../src/adapters/agents/known-agent-families.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 import { setCommandPathProbe, setLauncherHealthProbe } from '../../../../src/adapters/agents/launcher-probes.js';
 import { projectAgentAvailability } from '../../../../src/application/projections/agent-status.js';
+
+test('repository active and repair policy keeps the free DeepSeek route and existing choices selectable (px-0097.08)', () => {
+  const worktree = fileURLToPath(new URL('../../../..', import.meta.url));
+  const route = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  const key = 'opencode:opencode/deepseek-v4.1-flash-free';
+  const choices = ['codex', 'claude', 'custom', key];
+  const options = { worktree, configPath: path.join(worktree, 'config/agents.json'), mergeLocal: false, checkAvailability: false };
+  for (const choice of choices) {
+    const configuration = resolveConfiguration({ WORKFLOW_AGENT: choice });
+    for (const step of ['active', 'act-on-review']) {
+      assert.equal(selectLauncherAgent(step, { ...options, configuration }), choice);
+    }
+  }
+  const selected = resolveConfiguredAgentRoute(route.agent, worktree, undefined, undefined, route);
+  assert.equal(selected.runner, 'opencode');
+  assert.equal(selected.provider, route.provider);
+  assert.equal(selected.model, `${route.provider}/${route.model}`);
+  assert.equal(resolveConfiguredAgentRoute('custom', worktree).runner, 'pi');
+});
 
 test('act-on-review excludes healthy qwen outside active policy (TASK-2779)', () => {
   const originalRandom = Math.random;
@@ -243,16 +252,8 @@ describe('Domain agent selection', () => {
 });
 
 describe("Workflow selection excludes runtime-blocked families", () => {
-  // The production startAgent loop is the workflow launch path (draft/active).
-  // Its selection must consult the authoritative runtime blocklist, not just the
-  // static config blocklist, so a family blocked at runtime (e.g. month-end rate
-  // limits) is never selected or launched when another eligible family is
-  // available. Injected doubles keep the loop hermetic: selectAgentFn observes
-  // the exclude set the loop builds and deterministically picks the first
-  // non-excluded family; launchAgentFn records which family was actually launched.
-  // Records the family each launchAgentFn call was invoked with via the
-  // ForgeJO_USER env the launcher receives, so the tests prove which family was
-  // actually launched rather than what the selection double returned.
+  // Exercise the production startAgent loop with doubles that capture its exclusions
+  // and record each launch's family from the FORGEJO_USER environment variable.
   function runLoop(opts: {
     blocked: readonly string[];
     candidates: readonly string[];
@@ -428,11 +429,11 @@ describe("SQLite agent selection snapshot adapter", () => {
     assert.deepEqual(selectableAgents(snapshot, 'review'), []);
   });
 
-  test('SQLite snapshot adapter treats expired SQLite block as selectable without reading JSON blocklist', async () => {
+  test('SQLite snapshot adapter treats expired SQLite block as selectable', async () => {
     const adapter = new SqliteAgentSelectionSnapshotAdapter({
       knownAgentFamilies: families,
       blocklistRepo: { async findAll() { return [{ agent: 'codex', blocked: true, until: '2000-01-01 00' }]; }, async findByAgent() { return undefined; }, async save() {}, async deleteByAgent() {}, async clear() {} },
-      readConfig: () => ({ blocklist: { codex: { blocked: true } }, steps: { review: { eligible: ['codex'] } } }),
+      readConfig: () => ({ steps: { review: { eligible: ['codex'] } } }),
       launcherStatus: () => ({ supported: true }),
       now: () => Date.parse('2001-01-01T00:00:00'),
     });
@@ -962,6 +963,14 @@ test('explicit override bypasses a launcher probe but never operator blocks (TAS
   try {
     assert.equal(selectLauncherAgent('active', { config, configuration }), 'codex');
     assert.equal(selectLauncherAgent('active', { config: { ...config, blocklist: { codex: true } }, configuration, checkAvailability: false }), 'claude');
+    const primary = { agent: 'codex', provider: 'openai', model: 'gpt-test' };
+    const target = { agent: 'pi', provider: 'test', model: 'stub' };
+    const mappedRoutes = new Map([['codex', { primary, blocked: true, target }]]);
+    const blockedPrimary = { ...config, blocklist: { codex: true } };
+    assert.equal(selectLauncherAgent('active', { config: blockedPrimary, configuration, mappedRoutes }), 'codex');
+    assert.equal(selectLauncherAgent('active', {
+      config: blockedPrimary, configuration, mappedRoutes, exclude: ['codex'], checkAvailability: false,
+    }), 'claude');
   } finally { setCommandPathProbe(null); }
 });
 
@@ -976,7 +985,6 @@ test('snapshot materialization retains unknown strategy for actionable rejection
   assert.throws(() => selectAgent(snapshot, 'review'), /unknown selection strategy/);
 });
 
-// A PARALLIX_HOME env override alone did not isolate TASK-2789's direct tests.
 test('runtime block writer rejects missing configuration before opening operator storage (TASK-2789)', async (t) => {
   let opened = false;
   t.mock.module('../../../../src/adapters/sqlite/adapter-factory.js', {

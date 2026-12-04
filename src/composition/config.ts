@@ -54,12 +54,21 @@ function deepInfraCapability(source: Source, readDeepInfraKey: () => string | un
   return source.PARALLIX_ENABLE_DEEPINFRA === '1' && source.PARALLIX_AGENT_LAUNCH !== '1' ? { readDeepInfraKey } : {};
 }
 
+function resolveOperatorEnvironment(environment: Source): Source {
+  const configuredHome = environment.PARALLIX_HOME;
+  // Workers can start in a different checkout.
+  return configuredHome?.trim()
+    ? { ...environment, PARALLIX_HOME: path.resolve(configuredHome) }
+    : environment;
+}
+
 /**
  * The only place that interprets host environment variables. Callers supply
  * the source so production and tests share one contract without touching
  * global state.
  */
-export function resolveConfiguration(source: Source, readDeepInfraKey = () => source[DEEPINFRA_API_KEY]): ParallixConfiguration {
+export function resolveConfiguration(environment: Source, readDeepInfraKey = () => environment[DEEPINFRA_API_KEY]): ParallixConfiguration {
+  const source = resolveOperatorEnvironment(environment);
   const e = (name: string): string | undefined => source[name];
   const workflowOperation = e('PARALLIX_WORKFLOW_OPERATION');
   const workflowGeneration = e('PARALLIX_WORKFLOW_GENERATION');

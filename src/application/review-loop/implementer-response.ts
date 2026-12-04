@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { agentFamily } from '../../domain/agents.js';
 import { missionId, type Mission } from '../../domain/mission.js';
 import { currentReviewRound, isPausedImplementerDisposition } from '../../domain/review.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
@@ -27,7 +28,7 @@ export interface Disposition {
  * runs. Accept it only for this exact implementer turn: same round, same
  * implementer, CHANGES_MADE, and a resulting revision equal to the branch tip.
  */
-async function storedImplementerResolution(context: LoopContext): Promise<string | null> {
+export async function storedImplementerResolution(context: LoopContext, expectedHead?: string | null): Promise<string | null> {
   const store = context.ports.missionStore;
   if (!store) { return null; }
   try {
@@ -38,7 +39,8 @@ async function storedImplementerResolution(context: LoopContext): Promise<string
       return null;
     }
     const revision = context.ports.preReview.head();
-    return revision && round.response.resultingRevision === revision ? 'CHANGES_MADE' : null;
+    return revision && (expectedHead === undefined || revision === expectedHead)
+      && round.response.resultingRevision === revision ? 'CHANGES_MADE' : null;
   } catch {
     return null;
   }
@@ -140,8 +142,7 @@ async function readSelectedResponse(context: LoopContext, round: ReviewRound, di
   // Only the stored code-resolution fallback needs HEAD before reading the handoff.
   const canUseStoredResolution = !response.tests && (relaunch || disposition.implementerExited);
   const head = canUseStoredResolution ? ports.preReview.head() : null;
-  const stored = canUseStoredResolution && head !== response.originalRevision
-    ? await storedImplementerResolution(context) : null;
+  const stored = head ? await storedImplementerResolution(context, head) : null;
   if (await selectedResponseStopped(context, disposition, Boolean(stored))) { return 'stop'; }
   if (stored) {
     disposition.validatedRevision = head ?? undefined;
@@ -157,6 +158,7 @@ async function readSelectedResponse(context: LoopContext, round: ReviewRound, di
 async function readImplementerResponse(context: LoopContext, round: ReviewRound, disposition: Disposition,
   relaunch = false): Promise<ImplementerArtifactFacts | 'stop'> {
   if (disposition.response) { return readSelectedResponse(context, round, disposition, disposition.response, relaunch); }
+  if (await stopIfControllerSuperseded(context, 'implementer response')) { return 'stop'; }
   const { ports, state, identities } = context;
   const artifacts = await ports.artifacts.consumeImplementer(identities.implementer, relaunch ? undefined : state);
   if (artifacts.consumed || (!relaunch && !disposition.implementerExited)) { return artifacts; }
@@ -209,6 +211,14 @@ export async function recoverImplementerResponse(context: LoopContext, round: Re
   }, Boolean(selected));
   const recovery = await rebound(reason, {
     ...collaborators,
+    applyAgentFallback: async input => {
+      const actual = await collaborators.applyAgentFallback?.(input) ?? input.original;
+      if (input.launchResult?.mappedPrimary && actual !== input.original && disposition.responseAuthority) {
+        disposition.responseAuthority.assignee = agentFamily(actual);
+        disposition.responseAuthority.implementer = agentFamily(actual);
+      }
+      return actual;
+    },
     // Both artifact rejections and selected timeouts keep the same repair authority.
     ...(selected ? { repairPrompt: async () => {
       if (await selectedResponseStopped(context, disposition) || ports.preReview.head() !== retryHead) {
@@ -237,8 +247,8 @@ Resume this repair at ${retryHead}. Record any missing evidence on the original 
       return { ok: false, diagnostic: latestDiagnostic, reason: { kind: 'artifact-incomplete', role: 'implementer', diagnostic: latestDiagnostic, failureReason: artifacts.failureReason } };
     },
   });
+  if (stopped || (recovery.outcome !== 'fixed' && await stopIfControllerSuperseded(context, 'implementer response'))) { return 'stop'; }
   round.used += recovery.attempts ?? 0;
-  if (stopped) { return 'stop'; }
   identities.implementer = recovery.implementer || identities.implementer;
   if (recovery.outcome !== 'fixed') {
     return await failedImplementerRecovery(context, round, recovery, maxAttempts, reason.kind === 'agent-timeout');

@@ -2,17 +2,24 @@
 // Related scenarios share imports; each contract keeps its own fixtures.
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { settleResumedApproval } from '../../../../src/application/review-loop/entry-route.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { POLL_TIMEOUT, isPollTimeout, type ImplementerArtifactFacts, type ProviderPoll } from '../../../../src/application/ports/review-round.js';
-import { readReviewState, ReviewState, writeReviewState } from '../../../../src/adapters/review/review-state.js';
+import { assertReviewStatePersisted, readReviewState, ReviewState, writeReviewState } from '../../../../src/adapters/review/review-state.js';
 import { createReviewWorkflowAdapter } from '../../../../src/adapters/review/review-workflow-adapter.js';
+import { beginReviewPreparation } from '../../../../src/application/review-submission-service.js';
 import type { AgentLaunchResult } from '../../../../src/application/ports/agent-launch-result.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
-import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
+import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
+import { persistReviewingRound } from '../../../../src/adapters/review/review-round-open.js';
+import { parseReviewFindings, recordApproval, recordRequestedChanges } from '../../../../src/adapters/review/review-round.js';
+import { reviewerResultAttribution } from '../../../../src/adapters/review/reviewer-result-attribution.js';
+import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
+import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { bindReviewOperatorResume } from '../../../../src/composition/review-operator-resume.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
-import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, reviewFindingId, startReview } from '../../../../src/domain/review.js';
+import { applyReviewerCommand, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, replaceCurrentRound, reviewFindingId, startReview } from '../../../../src/domain/review.js';
 
 test('repair bookkeeping cannot approve a recovered active Mission (TASK-2579)', async () => {
   const slug = 'task-2579';
@@ -29,6 +36,142 @@ test('repair bookkeeping cannot approve a recovered active Mission (TASK-2579)',
   assert.deepEqual(await store.load(), before);
   assert.equal(store.mission().status, 'active');
   assert.equal(currentReviewRound(store.mission().review!).decision, null);
+});
+
+describe('interrupted review handoff', () => {
+  test('continued review prepares an active approved round before resuming verification (PX-0095.11)', async () => {
+    const slug = 'px-active-approved-review';
+    const review = approvedReview(slug);
+    const round = currentReviewRound(review);
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', review, assignee: round.implementer }));
+    const worktree = '/fixture/active-approved-review';
+    const lifecycle = new MissionLifecycleService(store);
+    const persistedLanes: string[] = [];
+    let preparations = 0;
+    const fake = fakeReviewLoopPorts({ slug, worktree, missionStore: store, lifecycle,
+      stateport: {
+        read: () => readReviewState(slug, worktree, store),
+        persist: async state => {
+          persistedLanes.push(store.mission().status);
+          assertReviewStatePersisted(await writeReviewState(slug, state, worktree, { missionStore: store }), { slug });
+        },
+      },
+      reviewPreparation: { reviewPreparation: async () => {
+        preparations++;
+        await beginReviewPreparation(slug, { store, lifecycle });
+        return { ok: true };
+      } },
+    });
+
+    await runReviewLoop({ slug, isContinue: true }, fake.ports);
+
+    assert.equal(preparations, 1);
+    assert.equal(store.mission().status, 'review');
+    assert.ok(persistedLanes.length > 0);
+    assert.ok(persistedLanes.every(lane => lane === 'review'));
+    assert.equal(currentReviewRound(store.mission().review!).number, round.number);
+    assert.deepEqual(currentReviewRound(store.mission().review!).decision, round.decision);
+    assert.deepEqual(fake.launches, []);
+  });
+
+  test('replays an active round approval without issuing an integration transition (PX-0095.11)', async () => {
+    const slug = 'px-active-review-replay';
+    const review = approvedReview(slug);
+    const round = currentReviewRound(review);
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'active', review, assignee: round.implementer }));
+    const lifecycle = new MissionLifecycleService(store);
+    const recorder = createReviewObservationRecorder(slug, () => round.subject.revision, true,
+      { missionStore: store, lifecycleService: lifecycle });
+    const state = await readReviewState(slug, '/fixture', store);
+    assert.ok(state);
+    assert.equal(state.phase, 'approved');
+    let replayed = 0;
+    const fake = fakeReviewLoopPorts({ slug, missionStore: store, lifecycle, stateport: {
+      ...recorder,
+      recordApproval: async (...args) => { replayed++; return recorder.recordApproval(...args); },
+    } });
+    const before = await store.load();
+    await settleResumedApproval(state, fake.ports);
+    assert.equal(replayed, 0, 'scheduled review leaves the boundary to the scheduler');
+
+    await settleResumedApproval(state, { ...fake.ports, policyActions: undefined });
+
+    assert.equal(replayed, 1);
+    assert.deepEqual(await store.load(), before);
+    assert.deepEqual(store.events, []);
+  });
+
+  const slug = 'px-review-handoff';
+  const reviewer = agentFamily('claude');
+  const implementer = agentFamily('codex');
+  for (const withCorrection of [false, true]) {
+    test(`resumes the recorded repair before reviewer setup, operator correction=${withCorrection} (PX-0068.02)`, async () => {
+      const change = {
+        kind: 'pull-request' as const, provider: 'forgejo', id: '996', url: null,
+        sourceBranch: `mission/${slug}`, targetBranch: 'main',
+      };
+      const eligibility = ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' });
+      const pending = startReview({ revision: changeRevision('reviewed'), change },
+        reviewer, implementer, '2026-08-16T13:20:32.869Z', eligibility);
+      const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', assignee: implementer, review: pending }));
+      const lifecycle = new MissionLifecycleService(store);
+      const findings = parseReviewFindings('## F5: Review finding');
+      const verdict = await recordRequestedChanges(slug, {
+        findings, comment: null, decidedAt: '2026-08-16T13:51:30.650Z',
+      }, { missionStore: store, lifecycleService: lifecycle });
+      assert.equal(verdict.outcome, 'recorded');
+      const before = await store.load();
+      const review = before.mission.review!;
+      // The interrupted handoff re-entered review, but no implementer
+      // response was persisted for its existing request for changes.
+      const rounds = replaceCurrentRound(review, { ...currentReviewRound(review), phase: 'reviewing' });
+      await store.save({ ...before.mission, status: 'review', closedAt: null, reviewPreparationPending: true, review: { ...review, rounds } },
+        before.version);
+
+      const corrected = { id: 'human-inline-comment-26254', summary: 'Operator correction' };
+      const recorder = createReviewObservationRecorder(slug, () => 'candidate', true,
+        { missionStore: store, lifecycleService: lifecycle });
+      let repairFindings: string[] = [];
+      let acknowledged = false;
+      const worktree = '/fixture/interrupted-review-handoff';
+      const fake = fakeReviewLoopPorts({
+        slug, worktree, missionStore: store, lifecycle, provider: {},
+        preReview: { head: () => 'candidate' },
+        stateport: {
+          ...recorder,
+          read: () => readReviewState(slug, worktree, store),
+          persist: async state => {
+            assertReviewStatePersisted(await writeReviewState(slug, state, worktree, { missionStore: store }), { slug });
+          },
+          openRound: async state => (await persistReviewingRound(slug, state, {
+            worktree, missionStore: store, log: () => {}, error: () => {},
+          })).ok,
+        },
+        ...(withCorrection ? { humanFeedback: {
+          reconcile: async () => acknowledged ? null : {
+            state: 'current' as const, disposition: 'REQUEST_CHANGES' as const, approval: false,
+            source: 'forgejo:inline-comment:26254', author: 'operator', reason: corrected.summary, findings: [corrected],
+          },
+          acknowledge: async () => { acknowledged = true; },
+        } } : {}),
+        agents: { launch: async () => {
+          assert.equal(store.mission().status, 'active');
+          const decision = currentReviewRound(store.mission().review!).decision;
+          assert.equal(decision?.kind, 'changes-requested');
+          repairFindings = decision.findings.map(finding => finding.id);
+          return { agent: implementer, result: { status: 0 } };
+        } },
+        artifacts: { consumeImplementer: async () => ({ consumed: true, ok: true, disposition: 'BLOCKED' }) },
+      });
+
+      await runReviewLoop({ slug, isContinue: true, operatorInvocation: true }, fake.ports);
+
+      assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
+      assert.deepEqual(repairFindings, withCorrection ? ['F5', corrected.id] : ['F5']);
+      assert.equal(acknowledged, withCorrection);
+      assert.equal(currentReviewRound(store.mission().review!).response, null);
+    });
+  }
 });
 
 // Regression provenance: TASK-1221.
@@ -64,6 +207,17 @@ describe("stale blocked relaunch", { concurrency: false }, () => {
     return { fake, state };
   }
   const actOnReview = (fake: ReturnType<typeof fakeReviewLoopPorts>) => fake.launches.filter(launch => launch.role === 'implementer');
+
+  test('a terminal missing implementer disposition retains the blocker for the owning operation (PX-0095.11)', async () => {
+    const slug = 'task-missing-disposition';
+    const { fake } = continueFixing(slug, {
+      pollDisposition: () => null,
+      consumeImplementer: async () => ({ consumed: false }),
+    });
+    await runReviewLoop({ slug, isContinue: true, actionLimit: 40 }, fake.ports);
+    assert.deepEqual(fake.exits, [1]);
+    assert.deepEqual(fake.stops, ['Implementer custom did not produce an autonomous review disposition.']);
+  });
 
   test('--continue on a round already fixing treats a current human correction as the fixing round (TASK-2675)', async () => {
     const { fake } = continueFixing('task-2675-human-correction', { pollDisposition: () => 'BLOCKED' });
@@ -616,41 +770,58 @@ describe('preferred reviewer runtime fallback authority', () => {
     assert.equal(fake.current()?.reviewer, 'vibe');
   });
 
-  test('verdict recorded before process exit is retained without duplicate consumption or decision', async () => {
-    const slug = 'task-2837-verdict-before-exit';
-    const local = new ReviewState(slug, { reviewer: 'codex', implementer: 'custom', round: 1, phase: 'reviewing' });
-    let authoritative = new ReviewState(slug, { ...local });
+  test('fallback verdict recorded before process exit survives real review-state persistence (TASK-2845)', async () => {
+    const slug = 'task-2845';
+    const preferred = agentFamily('custom');
+    const actual = agentFamily('codex');
+    const implementer = agentFamily('claude');
+    const revision = changeRevision('repaired-candidate');
+    const decidedAt = '2026-11-09T20:52:40.905Z';
+    const review = startReview({ revision, change: { kind: 'local-branch', sourceBranch: `mission/${slug}`, targetBranch: 'main' } },
+      preferred, implementer, '2026-11-09T20:35:00Z', ConfiguredReviewerEligibility.fromReviewStep({ eligible: [preferred, actual], strategy: 'random' }));
+    const store = inMemoryTransitionStore(fixtureMission(slug, { status: 'review', review, assignee: implementer }));
+    const lifecycle = new MissionLifecycleService(store);
     let artifactConsumes = 0;
     let providerPolls = 0;
     let approvalWrites = 0;
     const fallbackPersists: Array<{ phase: string; reviewer?: string }> = [];
+    const worktree = '/fixture/verdict-before-exit';
     const fake = fakeReviewLoopPorts({
-      slug,
-      state: local,
+      slug, worktree, missionStore: store, lifecycle,
       stateport: {
-        read: async () => authoritative,
-        openRound: async next => { authoritative = new ReviewState(slug, { ...next }); return true; },
+        read: () => readReviewState(slug, worktree, store),
+        openRound: async state => (await persistReviewingRound(slug, state, { worktree, missionStore: store, log: () => {}, error: assert.fail })).ok,
         persist: async next => {
           fallbackPersists.push({ phase: next.phase, reviewer: next.reviewer });
-          authoritative = new ReviewState(slug, { ...next });
+          assertReviewStatePersisted(await writeReviewState(slug, next, worktree, { missionStore: store }), { slug });
         },
         recordApproval: async () => { approvalWrites++; return 'recorded'; },
       },
-      routing: { eligibleFamilies: () => ['codex', 'vibe', 'custom'], nominate: () => 'codex' },
+      routing: { eligibleFamilies: () => [preferred, actual], nominate: () => preferred },
+      preReview: { head: () => revision },
       agents: {
-        launch: async () => {
-          authoritative = new ReviewState(slug, { ...authoritative, reviewer: 'vibe', phase: 'approved', disposition: 'APPROVED' });
-          return { agent: 'vibe', result: { status: 1 } };
+        launch: async launch => {
+          assert.equal(launch.agent, preferred);
+          const result = await recordApproval(slug, { promotion: 'verdict', revision, decidedAt, comment: 'Approved the repaired candidate',
+            result: reviewerResultAttribution(actual, { status: 0, sessionId: 'codex-review-fallback' }) }, { missionStore: store, lifecycleService: lifecycle });
+          assert.equal(result.outcome, 'recorded');
+          return { agent: actual, result: { status: 1 } };
         },
       },
       provider: { pollReview: async () => { providerPolls++; return POLL_TIMEOUT; } },
       artifacts: { consumeReviewer: async () => { artifactConsumes++; return { consumed: false }; } },
     });
 
-    await runReviewLoop({ slug, implementer: 'custom', reviewer: 'codex', actionLimit: 40, skipReviewPreparation: true }, fake.ports);
+    await runReviewLoop({ slug, implementer, reviewer: preferred, actionLimit: 40, skipReviewPreparation: true }, fake.ports);
+    const authoritative = currentReviewRound(store.mission().review!);
     assert.equal(authoritative.phase, 'approved');
-    assert.equal(authoritative.reviewer, 'vibe');
-    assert.deepEqual(fallbackPersists.at(-1), { phase: 'approved', reviewer: 'vibe' }, 'fallback identity merges into the decided round without stale state');
+    assert.equal(authoritative.reviewer, actual);
+    assert.equal(authoritative.decision?.revision, revision);
+    assert.equal(authoritative.decision?.decidedAt, decidedAt);
+    assert.deepEqual(authoritative.reviewerResults?.map(result => result.agentFamily), [actual]);
+    assert.deepEqual(fallbackPersists.at(-1), { phase: 'approved', reviewer: actual }, 'the fallback updates the already decided round');
+    assert.equal(store.mission().status, 'review');
+    assert.deepEqual(store.events, []);
     assert.equal(artifactConsumes, 0, 'the accepted verdict is not consumed a second time');
     assert.equal(providerPolls, 0, 'the accepted verdict cannot produce a duplicate provider decision');
     assert.equal(approvalWrites, 0, 'the already-recorded approval is not written twice');

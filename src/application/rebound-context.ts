@@ -8,9 +8,11 @@ import type { WorkflowReturnStage } from '../domain/board-event.js';
 
 export type RepairStrategy = 'targeted' | 'fresh-diagnostic';
 
-/** Result of re-running the failing check after a fix attempt. */
+/** Outcome of preparing and running an exact check after a fix attempt. */
 export interface VerifyResult {
   ok: boolean;
+  /** Evidence still owed before the check can run. */
+  checkpointEvidenceMissing?: string;
   /** Supplied only by an adapter that just executed this exact command successfully. */
   exactExecution?: { readonly command: string; readonly worktree: string; readonly exitCode: 0 };
   /** Receipts from one authoritative aggregate rerun, one per repaired gate. */
@@ -45,6 +47,8 @@ interface ReboundContextBase {
   slug: string;
   worktree: string;
   implementer: string;
+  /** Retained selection route for the next attempt, when a mapping has substituted the implementer. */
+  readonly agentRoute?: import('../domain/agents.js').AgentRoute;
   /** Re-runs the failing check and returns pass/fail with a fresh diagnostic. */
   verify: (_attempt: number) => Promise<VerifyResult> | VerifyResult;
   /** Launch port (the agents adapter's `startAgent`, injected). */

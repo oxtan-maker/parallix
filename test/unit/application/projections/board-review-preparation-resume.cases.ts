@@ -150,7 +150,7 @@ function activeMissionUnderReview(): Mission {
 }
 
 /** Compose only what the handoff workflow needs; every other port stays unused. */
-function composeWithRecordedLoop(store: FakeMissionStore) {
+function composeWithRecordedLoop(store: FakeMissionStore, stop?: { reason: string; exit: boolean }) {
   const launches: { slug: string; options: Record<string, unknown> }[] = [];
   const repos = emptyBoardRepositories();
   const capabilities = composeProductionCapabilities(
@@ -167,6 +167,10 @@ function composeWithRecordedLoop(store: FakeMissionStore) {
       resolveMissionContext: slug => ({ ok: true, context: missionExecutionContext({ missionId: slug, missionWorktree: '/external/mission' }) }),
       reviewPreparationReviewLoop: (async (request, mechanisms) => {
         launches.push({ slug: request.slug, options: { ...request, worktree: mechanisms.worktree } as Record<string, unknown> });
+        if (stop) {
+          await mechanisms.output.onAutonomousStop?.(stop.reason);
+          if (stop.exit) { mechanisms.output.exit(1); }
+        }
       }),
     },
   );
@@ -219,6 +223,21 @@ test("board review preparation resume launches the loop again without inventing 
   assert.equal(store.events.length, 0, 'composition records no transition');
   assert.equal(store.mission!.review!.rounds.length, 1, 'a repeated resume does not open a round');
   assert.equal(launches.length, 2, 'each resume hands the loop the mission');
+});
+
+test('Board review settles the known blocker whether the review loop exits or returns (PX-0095.11)', async () => {
+  const reason = `POMDP could not select verification for ${SLUG} (belief-unmodelled-history). repair has no preceding failed verdict`;
+  for (const exit of [true, false]) {
+    const store = new FakeMissionStore(activeMissionUnderReview(), 3);
+    const { capabilities, launches } = composeWithRecordedLoop(store, { reason, exit });
+
+    const result = await resumeVia(capabilities, 'active');
+
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.message, `review:submit for ${SLUG} failed: ${reason}`);
+    assert.equal(launches.length, 1);
+    assert.equal(store.events.length, 0);
+  }
 });
 
 test('board review preparation without operator admission preserves a human-intervention stop (PX-0095.10)', async () => {

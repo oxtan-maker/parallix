@@ -1,8 +1,11 @@
 # ADR 0058: github-publish mode decouples verification from publication
 
-- Status: **Accepted**
+- Status: **Superseded for product integration**
 - Date: 2026-09-08
 - Related: ADR 0041 (integration pipeline gates), ADR 0045 (parallix branch model), ADR 0048 (fail-closed harness defense)
+
+Parallix lands missions on local branches. This ADR records the former product
+modes and the rationale for this repository’s separate publication checks.
 
 ## Context
 

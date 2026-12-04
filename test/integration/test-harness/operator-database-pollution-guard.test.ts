@@ -122,13 +122,16 @@ test('default-db guard fails the run when the operator database gains mission ro
     db.exec("INSERT INTO missions (id, repository_id, title, status, version) VALUES ('task-guard-leak', 'guard-leak-repo', 'leak', 'active', 1)");
     db.exec("INSERT INTO board_lane_events (repository_id, mission_id) VALUES ('guard-leak-repo', 'task-guard-leak')");
     db.exec("INSERT INTO session_markers (repository_id, mission_id, session_id) VALUES ('guard-leak-repo', 'task-guard-leak', 's1')");
+    db.exec("INSERT INTO session_markers (repository_id, mission_id, session_id) VALUES ('guard-null-repo', NULL, NULL)");
     db.close();
     process.stdout.write("leaked");
   `);
   assert.equal(leak.status, 1, `leaking probe must exit 1; stderr: ${leak.stderr}`);
   assert.match(leak.stderr, /default-db-guard/);
-  assert.match(leak.stderr, /task-guard-leak/);
-  assert.match(leak.stderr, /guard-leak-repo/);
+  assert.match(leak.stderr, /wrote 4 row\(s\)/);
+  assert.match(leak.stderr, /missions: task-guard-leak/);
+  assert.match(leak.stderr, /board_lane_events: 1/);
+  assert.match(leak.stderr, /session_markers: guard-leak-repo\|task-guard-leak\|s1, guard-null-repo\|\|/);
 });
 
 test('default-db guard warns, not fails, when the shared default database gains rows (task-2554)', (t) => {

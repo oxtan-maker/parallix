@@ -667,7 +667,11 @@ test('a selected repair receives the checkpoint rejection before policy selects 
       if (!order.includes('retry')) { throw new TestsRepairEvidenceMissing('CP-2', 'gate-42'); }
       order.push('validated');
     },
-    completeApprovedTestsRepair: async () => {},
+    completeApprovedTestsRepair: async (_repair, revision) => {
+      assert.equal(state.phase, 'approved', 'the original approval is never moved back to reviewing');
+      assert.equal(revision, 'head-2', 'the handoff receives the committed repair');
+      order.push('handoff');
+    },
   };
   const { fake, run } = repairing(['APPROVED'], base, {
     state, missionStore: liveStore(state), lifecycle: laneOwner(), policyActions: actions,
@@ -687,7 +691,8 @@ test('a selected repair receives the checkpoint rejection before policy selects 
   assert.match(prompt, /px resolve[^\n]*--finding TESTS/);
   assert.deepEqual(stages, ['run-1', 'run-2']);
   assert.equal(retry?.pinnedAgent, true);
-  assert.deepEqual(order, ['select repair-tests', 'implementer', 'retry', 'validated', 'select human']);
+  assert.deepEqual(fake.exits, []);
+  assert.deepEqual(order, ['select repair-tests', 'implementer', 'retry', 'validated', 'handoff', 'select human']);
 });
 
 test('missing, incomplete or stale retained test results start no work (TASK-2877.01)', async () => {
@@ -703,7 +708,12 @@ test('missing, incomplete or stale retained test results start no work (TASK-287
     }, '/fixture', head) };
     const { fake, run } = repairing(['APPROVED'], base, { state, missionStore: liveStore(state), policyActions: actions });
     await run();
-    assert.deepEqual(fake.stops, [`REPAIR_TESTS_${stop}`]);
+    const detail = stop === 'STALE'
+      ? 'Retained integration failure old-run does not match head-1 and its gate plan.'
+      : 'No retained integration failure with case output for head-1.';
+    assert.deepEqual(fake.stops, [`REPAIR_TESTS_${stop}: ${detail}`], 'workflow retains the cause of the refused repair (PX-0068.05)');
+    assert.equal(state.metadata.humanEscalationReason, `REPAIR_TESTS_${stop}`);
+    assert.deepEqual(fake.exits, [1], 'a retained repair refusal must fail the workflow command');
     assert.equal(base.calls.tests, 0);
     assert.deepEqual(fake.launches, []);
   }

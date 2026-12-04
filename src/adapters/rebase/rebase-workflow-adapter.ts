@@ -34,7 +34,7 @@ import { transitionRebaseRepair, resumeRebaseReview } from '../../application/re
 import { describeBranchMove, recordBranchMove } from '../../application/approval-coverage.js';
 import { recordCompletedFastForward } from '../git/rebase-completion-recorder.js';
 import { createGitChangeIdentity } from '../git/change-identity.js';
-import { agentFamily } from '../../domain/agents.js';
+import { agentFamily, type AgentRoute } from '../../domain/agents.js';
 import { ConfiguredReviewerEligibility } from '../../domain/review.js';
 import { CONFIG_PATH } from '../agents/agent-config.js';
 import { rebaseObservation } from '../../application/ports/rebase-workflow.js';
@@ -47,6 +47,8 @@ export interface RebaseCommandOptions {
   /** Required mutation identity resolved by the direct or enclosing workflow entry. */
   executionContext: LiveMissionExecutionContext;
   configuration?: ParallixConfiguration;
+  /** Last launched route, reusable when the workflow chooses its family as resolver. */
+  resolverRoute?: AgentRoute;
   inferSlugFn?: typeof inferSlug;
   findMissionDirFn?: typeof findMissionDir;
   findMissionAreaFn?: typeof findMissionArea;
@@ -106,7 +108,9 @@ function missionConflictPathPrefix(slug: string, worktreePath: string): string {
 
 /** Bind the rebase workflow to the concrete adapters, honoring the legacy seams. */
 function launchIdentityOptions(options: RebaseCommandOptions, launch: NonNullable<Parameters<typeof startAgent>[1]>) {
+  const { resolverRoute } = options;
   return { ...launch, configuration: options.configuration,
+    agentRoute: launch.agentRoute ?? (resolverRoute?.agent === launch.agent ? resolverRoute : undefined),
     onLaunch: async (event: Parameters<NonNullable<typeof launch.onLaunch>>[0]) => {
     const services = options.missionIdentityServices ?? options.missionServicesFn;
     if (services) {

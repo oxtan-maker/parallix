@@ -9,7 +9,11 @@
  *
  * Usage: px rebase [<slug>] [--push]
  */
+import { randomUUID } from 'node:crypto';
 import { RebaseCommandUseCase } from '../../../application/rebase-command-use-case.js';
+import { authorizedOperationId } from '../../../application/ports/mission-write-authorization.js';
+import { executionActivityIntent, type ExecutionActivityPort } from '../../../application/recording/execution-activity-recorder.js';
+import { resolveConfiguredCredentialRedactor } from '../../../application/recovery-evidence.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 import { liveMissionExecutionContext, type MissionExecutionContextResolution } from '../../../application/ports/mission-execution-context.js';
 import { inferSlug } from '../../filesystem/mission-utils.js';
@@ -26,6 +30,7 @@ import {
 
 export type RebaseEntryOptions = Omit<RebaseCommandOptions, 'cwd' | 'executionContext'> & {
   rootDir?: string;
+  currentWork?: ExecutionActivityPort;
   resolveExecutionContextFn?: (_slug: string, _root: string) => MissionExecutionContextResolution;
 };
 
@@ -49,12 +54,19 @@ async function rebase(args: string[], options: RebaseEntryOptions = {}): Promise
     (options.exitFn ?? process.exit)(1);
     return;
   }
-  const { rootDir: _rootDir, resolveExecutionContextFn: _resolveExecutionContextFn, ...mutationOptions } = options;
+  const { rootDir: _rootDir, resolveExecutionContextFn: _resolveExecutionContextFn, currentWork, ...mutationOptions } = options;
+  const publication = currentWork ? executionActivityIntent({
+    slug, operationId: authorizedOperationId() ?? `rebase:${slug}:${randomUUID()}`, phase: 'rebase', summary: `px rebase ${slug}`,
+  }) : null;
+  const redact = resolveConfiguredCredentialRedactor(options.configuration?.runtime.credentialRedactor);
   return new RebaseCommandUseCase(createRebaseWorkflowPort({
     ...mutationOptions,
     cwd: launchRoot,
     executionContext: live.context,
-  })).execute(args);
+  }), currentWork && publication ? diagnostic => {
+    const reason = (redact?.(diagnostic) ?? diagnostic).trim().slice(0, 1000);
+    return currentWork.blocked(publication, reason);
+  } : undefined).execute(args);
 }
 
 const rebaseWithHelpers = Object.assign(rebase, { buildRebasePrompt, parseConflictFilesFromGitStatus, classifyHookFailure });

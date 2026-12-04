@@ -5,14 +5,15 @@ import * as fmt from "../../application/presentation/cli-format.js";
 import { DEFAULT_NO_OUTPUT_INITIAL_DELAY_MS, DRAFT_NO_OUTPUT_INITIAL_DELAY_MS } from "./launcher-selection.js";
 import { withSandboxProfile } from "../process/bubblewrap.js";
 import { openRunSession } from "./run-session.js";
-import { createRunLaunch, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, launchEvent } from '../../application/run-launch-history.js';
+import { createRunLaunch, FLOW_LAUNCH_CANCELLED_EVENT, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_PREPARED_EVENT, launchEvent } from '../../application/run-launch-history.js';
 import type { OperationalHistoryEntry } from '../../application/ports/operation-history.js';
 import type { RunSession } from './run-session.js';
 import { providerResourceObservation } from '../../application/run-history-types.js';
-import type { SupervisedChild } from '../process/spawn-tee.js';
+import { SpawnAdmissionRefusedError, type SupervisedChild } from '../process/spawn-tee.js';
 import type { NoOutputWatchdog } from '../process/output-watchdog.js';
 import type { PreparedLaunch, StartAgentLoopDeps } from './agent-launch-context.js';
 import { sessionMissionId } from './agent-launch-authority.js';
+import { requireDeepInfraKey } from '../config/deepinfra-environment.js';
 
 
 // A watchdog tick is only news once the agent's output has been silent this long.
@@ -31,7 +32,7 @@ export function formatElapsed(elapsedMs: number) {
 
 
 /**
- * Stop an already-spawned agent child after a launch callback rejects.
+ * Stop an already-spawned agent child when launch confirmation or publication fails.
  * SIGTERM first, then SIGKILL escalation once the grace poll runs out. A
  * Bubblewrap-wrapped agent dies with its wrapper (--die-with-parent), so
  * signalling the direct child covers both wrapped and unwrapped launches.
@@ -54,10 +55,11 @@ export async function stopLaunchedChild(child: ({ pid?: number } & Pick<Supervis
 }
 
 async function stopRejectedLaunch(runner: PreparedLaunch['runner'], child: SupervisedChild | null,
-  result: Promise<AgentProcessResult> | undefined): Promise<AgentProcessResult | undefined> {
+  resultPromise: Promise<AgentProcessResult> | undefined, settled: AgentProcessResult | undefined): Promise<AgentProcessResult | undefined> {
   await stopLaunchedChild(child);
   // Pi's client reports the terminal and CPU together when the worker closes.
-  if (runner === 'pi' && child?.pid && result) { return await result.catch(() => undefined); }
+  if (runner === 'pi' && child?.pid && resultPromise) { return await resultPromise.catch(() => settled); }
+  return settled;
 }
 
 export async function awaitAgentResult(
@@ -65,7 +67,7 @@ export async function awaitAgentResult(
   authoritativeCompletion: StartAgentLoopDeps['authoritativeCompletion'],
   child: { pid?: number } | null,
   log: StartAgentLoopDeps['log'],
-  stopChild: typeof stopLaunchedChild = stopLaunchedChild,
+  stopChild: (child: Parameters<typeof stopLaunchedChild>[0]) => Promise<AgentProcessResult | void> = stopLaunchedChild,
 ): Promise<AgentProcessResult> {
   if (!authoritativeCompletion || typeof child?.pid !== 'number') { return await resultPromise; }
   let polling = true;
@@ -84,23 +86,23 @@ export async function awaitAgentResult(
   const observed = await Promise.race([
     resultPromise.then(result => ({ kind: 'provider' as const, result })),
     completion.then(done => ({ kind: 'workflow' as const, done })),
-  ]);
-  polling = false;
+  ]).finally(() => { polling = false; });
   if (observed.kind === 'provider' || !observed.done) { return observed.kind === 'provider' ? observed.result : await resultPromise; }
   log(fmt.status('INFO', 'The workflow recorded the agent assignment outcome; stopping the provider session after authoritative completion.'));
-  await stopChild(child);
-  const stopped = await resultPromise;
+  const terminal = await stopChild(child) ?? await resultPromise;
   // The persisted workflow outcome owns completion, but the provider session was
   // stopped by us. Keep its real exit state so durable run history cannot report
   // an interrupted provider process as a clean provider exit (px-0036.01).
-  return { ...stopped, status: 0, signal: null, error: null, failureReason: undefined, completedAuthoritatively: true,
-    providerExit: stopped.providerExit ?? { status: stopped.status ?? null, signal: stopped.signal ?? null } };
+  return { ...terminal, status: 0, signal: null, error: null, failureReason: undefined, completedAuthoritatively: true,
+    providerExit: terminal.providerExit ?? { status: terminal.status ?? null, signal: terminal.signal ?? null } };
 }
 
 
-async function authorizeLaunch(slug: string | null, admission: StartAgentLoopDeps['launchAdmission']): Promise<void> {
-  await authorizeMissionWrite(slug ?? '');
-  await admission?.assert();
+async function admitPreparedLaunch(prepared: PreparedLaunch, deps: LaunchPreparedDeps): Promise<boolean> {
+  await authorizeMissionWrite(deps.slug ?? '');
+  await deps.launchAdmission?.assert();
+  if (prepared.recheckRouteFallback && !await prepared.recheckRouteFallback()) { return false; }
+  return prepared.admitSpawn ? await prepared.admitSpawn() : true;
 }
 
 function watchdogTeeOptions(
@@ -148,11 +150,12 @@ function openLaunchRunSession(prepared: PreparedLaunch, deps: LaunchPreparedDeps
     attempt,
     model,
     configuredProvider: prepared.configuredProvider,
+    deferUntilExecution: Boolean(prepared.admitSpawn || prepared.recheckRouteFallback || prepared.mappedRoutes),
     log: (line) => log(line)
   }, { configuration: deps.configuration });
 }
 
-async function recordRunLaunch(session: RunSession | null, model: string | null, deps: LaunchPreparedDeps) {
+async function recordRunLaunch(session: RunSession | null, { model, mappedRoutes }: PreparedLaunch, deps: LaunchPreparedDeps, provisional: boolean) {
   const loadHistory = deps.launchHistory;
   if (!session || !loadHistory) { return null; }
   const { repositoryId, missionId, role, family, attempt, startedAtMs } = session.identity;
@@ -171,17 +174,33 @@ async function recordRunLaunch(session: RunSession | null, model: string | null,
   };
   const write = (event: OperationalHistoryEntry) => appendLaunchEvent(append, event, deps.log);
   const markGap = (at: string) => write(launchEvent(FLOW_LAUNCH_GAP_EVENT, { ...scope, runId }, at));
-  if (!await write(launchEvent(FLOW_LAUNCH_EVENT, launch, launch.startedAt))) {
-    if (!await markGap(launch.startedAt)) {
-      throw new Error(`Could not record launch ${runId} or its coverage gap in operational history`);
-    }
-    return null;
+  const confirmed = launchEvent(FLOW_LAUNCH_EVENT, launch, launch.startedAt);
+  const prepared = provisional ? launchEvent(FLOW_LAUNCH_PREPARED_EVENT, { ...scope, runId, awaitingOutcome: true }, launch.startedAt) : confirmed;
+  const written = await write(prepared);
+  if (provisional && !written) {
+    throw new Error(`Could not record pending launch ${runId} in operational history`);
   }
-  return async (result: AgentProcessResult | undefined) => {
-    const observedModel = result?.providerResources?.model ?? result?.model;
-    if (model !== null || !observedModel) { return; }
-    const at = new Date().toISOString();
-    if (!await write(launchEvent(FLOW_LAUNCH_MODEL_EVENT, { ...scope, runId, model: observedModel }, at))) { await markGap(at); }
+  if (!written && !await markGap(launch.startedAt)) {
+    throw new Error(`Could not record launch ${runId} or its coverage gap in operational history`);
+  }
+  let recorded = !provisional && written;
+  return {
+    async confirm(startedAt: string) {
+      if (!provisional) { return; }
+      recorded = await write(launchEvent(FLOW_LAUNCH_EVENT, { ...launch, startedAt, ...(mappedRoutes ? { mappedRoutes } : {}) }, startedAt));
+      if (!recorded && !await markGap(startedAt)) {
+        throw new Error(`Could not record launch ${runId} or its coverage gap in operational history`);
+      }
+    },
+    async cancel() {
+      if (provisional) { await write(launchEvent(FLOW_LAUNCH_CANCELLED_EVENT, { ...scope, runId }, new Date().toISOString())); }
+    },
+    async recordModel(result: AgentProcessResult | undefined) {
+      const observedModel = result?.providerResources?.model ?? result?.model;
+      if (!recorded || model !== null || !observedModel) { return; }
+      const at = new Date().toISOString();
+      if (!await write(launchEvent(FLOW_LAUNCH_MODEL_EVENT, { ...scope, runId, model: observedModel }, at))) { await markGap(at); }
+    },
   };
 }
 
@@ -194,8 +213,27 @@ async function appendLaunchEvent(append: (_entry: OperationalHistoryEntry) => Pr
   }
 }
 
-function logAgentInvocation(invocation: AgentInvocation | null | undefined, { log, configuration }: LaunchPreparedDeps): void {
+async function prepareLaunchRecording(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string, attempt: number) {
+  if (!await admitPreparedLaunch(prepared, deps)) { return null; }
+  requireDeepInfraKey(prepared.readDeepInfraKey);
+  const session = openLaunchRunSession(prepared, deps, chosen, attempt);
+  if (prepared.admitSpawn) {
+    // A replacement launcher may return synchronously without spawnAndTee.
+    if (prepared.runner !== 'opencode' && !await admitPreparedLaunch(prepared, deps)) { return null; }
+    return { session, recordModel: null };
+  }
+  if (!session) { return { session, recordModel: null }; }
+  try {
+    return { session, recordModel: await recordRunLaunch(session, prepared, deps, Boolean(prepared.recheckRouteFallback || prepared.mappedRoutes)) };
+  } catch (error) {
+    session.cancelBeforeSpawn();
+    throw error;
+  }
+}
+
+function logAgentInvocation(invocation: AgentInvocation | null | undefined, { log, configuration }: LaunchPreparedDeps, childPid?: number): void {
   if (!invocation) { return; }
+  if (childPid !== undefined) { invocation.childPid = childPid; }
   // Print a short prompt summary. The full command is available in debug output.
   const args = invocation.args.map(arg => !configuration.runtime.debug && String(arg).includes('\n')
     ? `<prompt: ${String(arg).length} chars>` : arg).join(' ');
@@ -205,91 +243,157 @@ function logAgentInvocation(invocation: AgentInvocation | null | undefined, { lo
   }
 }
 
-/** Run the launcher, announce the invocation, and await the result. */
-export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string, attempt: number): Promise<{ invocation: AgentInvocation | null | undefined; result: AgentProcessResult }> {
-  const { step, log, slug, unrefChild } = deps;
-  const { launcher, agentEnv, resume, sessionId, model, watchdogConfig, customReservation, effectiveProfile, nativeSandbox, launchSessionMarkerPort, sessionRole, actualPrompt } = prepared;
-  let invocation: AgentInvocation | null | undefined;
-  let result: AgentProcessResult | undefined;
-  let launchedChild: SupervisedChild | null = null;
-  // The lifecycle persistence deadline (TASK-2582 SC8) is measured from
-  // destination-work start to successful persistence. Destination work starts
-  // when the agent's child process actually spawns, so the clock begins at the
-  // real spawn (onSpawn), not before the launcher: pre-spawn launch prep is
-  // environment-dependent and must not count against the persistence budget
-  // (e.g. the custom family's synchronous CLI feature-detect, which shells out
-  // to the agent's own binary and can take hundreds of ms on a loaded host).
-  // The pre-launcher instant is the fallback for launchers that never report a
-  // spawn, keeping the deadline conservative there rather than resetting it at
-  // onLaunch.
-  let startedAtMs = monotonicNowMs();
-  // Durable run history and the optional tmux terminal host (TASK-2643).
-  const runSession = openLaunchRunSession(prepared, deps, chosen, attempt);
-  let recordModel: Awaited<ReturnType<typeof recordRunLaunch>> = null;
+function dispatchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string, runSession: RunSession | null) {
+  const { slug, step, log, unrefChild } = deps;
+  const firstSpawn = Promise.withResolvers<void>();
+  const guarded = Boolean(prepared.admitSpawn || prepared.recheckRouteFallback || prepared.mappedRoutes);
+  const cancellation = guarded ? new AbortController() : null;
+  const execution = { child: null as SupervisedChild | null, startedAtMs: monotonicNowMs(), observedAt: undefined as string | undefined, spawned: false };
+  const launch = withSandboxProfile(prepared.effectiveProfile, () => prepared.launcher({
+    configuration: deps.configuration,
+    prompt: prepared.actualPrompt,
+    worktree: deps.worktree!,
+    env: prepared.agentEnv,
+    readDeepInfraKey: prepared.readDeepInfraKey,
+    resume: prepared.resume,
+    sessionId: prepared.sessionId,
+    model: prepared.model,
+    sandbox: prepared.nativeSandbox,
+    slug: slug === null ? null : sessionMissionId(slug),
+    role: prepared.sessionRole,
+    sessionMarkerPort: prepared.launchSessionMarkerPort,
+    teeOptions: {
+      ...runSession?.teeOptions,
+      stdinPolicy: deps.stdinPolicy,
+      ...(guarded ? { admitSpawn: () => execution.spawned && !prepared.admitSpawn
+        ? Promise.resolve(true) : admitPreparedLaunch(prepared, deps) } : {}),
+      ...(prepared.dispatchObserver ? { dispatchObserver: prepared.dispatchObserver } : {}),
+      ...(cancellation ? {
+        launchSignal: cancellation.signal,
+        onHostSpawn: (child: SupervisedChild) => { execution.child = child; },
+      } : {}),
+      onSpawn: (child: SupervisedChild) => {
+        // The lifecycle persistence deadline starts at actual spawn (TASK-2582).
+        execution.startedAtMs = monotonicNowMs();
+        execution.child = child;
+        if (child.pid) {
+          execution.spawned = true;
+          execution.observedAt = new Date().toISOString();
+          runSession?.observeExecution(child.pid);
+          firstSpawn.resolve();
+        }
+        prepared.customReservation?.bindChild(child.pid);
+      },
+      ...(unrefChild ? { unrefChild: true } : {}),
+      ...watchdogTeeOptions(prepared.watchdogConfig, step, chosen, log)
+    }
+  }));
+  // Recording and callbacks can outlast a failed retry. Observe the result
+  // now, then await the original promise to propagate its failure.
+  void launch.resultPromise?.catch(() => undefined);
+  return { ...launch, execution, cancellation, firstSpawn: firstSpawn.promise };
+}
+
+async function observeDispatch(launch: ReturnType<typeof dispatchPrepared>, guarded: boolean) {
+  if (!guarded || !launch.resultPromise || launch.execution.spawned) { return {}; }
   try {
-    await authorizeLaunch(slug, deps.launchAdmission);
-    recordModel = await recordRunLaunch(runSession, model, deps);
-    const launchResult = withSandboxProfile(effectiveProfile, () => launcher({
-      configuration: deps.configuration,
-      prompt: actualPrompt,
-      worktree: deps.worktree!,
-      env: agentEnv,
-      readDeepInfraKey: prepared.readDeepInfraKey,
-      resume,
-      sessionId,
-      model,
-      sandbox: nativeSandbox,
-      slug: slug === null ? null : sessionMissionId(slug),
-      role: sessionRole,
-      sessionMarkerPort: launchSessionMarkerPort,
-      teeOptions: {
-        ...runSession?.teeOptions,
-        stdinPolicy: deps.stdinPolicy,
-        onSpawn: (child: SupervisedChild) => {
-          // The child is spawned now: destination work has started, so the
-          // lifecycle persistence deadline starts here (not pre-spawn).
-          startedAtMs = monotonicNowMs();
-          launchedChild = child;
-          if (child.pid) { runSession?.observeExecution(child.pid); }
-          customReservation?.bindChild(child.pid);
-        },
-        ...(unrefChild ? { unrefChild: true } : {}),
-        ...watchdogTeeOptions(watchdogConfig, step, chosen, log)
-      }
-    }));
-    const { invocation: launchedInvocation, resultPromise } = launchResult;
-    invocation = launchedInvocation;
-    // The spawned child's pid rides on the invocation so a launch callback
-    // (and its diagnostics) can name the process it confirmed.
-    // TypeScript's synchronous control-flow analysis cannot see the callback
-    // assignment above, even though spawnAndTee invokes it before returning.
-    const launchedPid = (launchedChild as { pid?: number } | null)?.pid;
-    if (invocation && typeof launchedPid === 'number') {
-      invocation.childPid = launchedPid;
-    }
-    logAgentInvocation(invocation, deps);
-
-    if (deps.onLaunch) {
-      try {
-        await deps.onLaunch({ agent: chosen, model: prepared.model, invocation, startedAtMs, runId: runSession?.runId ?? null });
-      } catch (err) {
-        // A rejecting launch callback (a refused authoritative boundary, a
-        // failed current-work publication) must not leave the already-spawned
-        // agent running: stop it, then propagate the failure (TASK-2582 F4).
-        result = await stopRejectedLaunch(prepared.runner, launchedChild, resultPromise);
-        throw err;
-      }
-    }
-
-    result = resultPromise
-      ? await awaitAgentResult(resultPromise, deps.authoritativeCompletion, launchedChild, log)
-      : launchResult.result!;
-    const providerResources = providerResourceObservation(result.telemetry, { provider: result.provider, model: result.model });
-    result = { ...result, ...(runSession ? { runId: runSession.runId } : {}), providerResources };
-  } finally {
-    customReservation?.release();
-    runSession?.finish(result);
-    await recordModel?.(result);
+    const settled = await Promise.race([launch.firstSpawn.then(() => undefined), launch.resultPromise]);
+    return { settled };
+  } catch (error) {
+    if (error instanceof SpawnAdmissionRefusedError && !launch.execution.spawned) { return { refused: true }; }
+    throw error;
   }
-  return { invocation, result: result! };
+}
+
+type LaunchRecording = NonNullable<Awaited<ReturnType<typeof prepareLaunchRecording>>>;
+
+async function stopRejectedDispatch(launch: ReturnType<typeof dispatchPrepared>, runner: PreparedLaunch['runner']) {
+  const { cancellation, execution, resultPromise } = launch;
+  cancellation?.abort();
+  const stopped = await stopRejectedLaunch(runner, execution.child, resultPromise, launch.result);
+  return cancellation && resultPromise ? await resultPromise.catch(() => launch.lastInvocationResult?.()) : stopped;
+}
+
+async function reportDispatch(launch: ReturnType<typeof dispatchPrepared>, prepared: PreparedLaunch, deps: LaunchPreparedDeps,
+  chosen: string, recording: LaunchRecording, started: boolean): Promise<string | undefined> {
+  const { invocation, execution } = launch;
+  logAgentInvocation(invocation, deps, execution.child?.pid);
+  if (!started || (prepared.admitSpawn && !execution.spawned)) { return; }
+  const observedAt = execution.observedAt ?? new Date().toISOString();
+  if (prepared.recheckRouteFallback || prepared.mappedRoutes) { recording.session?.confirm(observedAt); }
+  await recording.recordModel?.confirm(observedAt);
+  if (prepared.admitSpawn) { recording.recordModel = await recordRunLaunch(recording.session, prepared, deps, false); }
+  const runId = recording.session?.runId;
+  await deps.onLaunch?.({ agent: chosen, model: prepared.model, invocation, startedAtMs: execution.startedAtMs, runId: runId ?? null });
+  return runId;
+}
+
+function startedInProcess(result: AgentProcessResult | undefined): boolean {
+  return Boolean(result && (result.sessionId || !result.error));
+}
+
+async function awaitDispatchResult(launch: ReturnType<typeof dispatchPrepared>, prepared: PreparedLaunch,
+  deps: LaunchPreparedDeps, settled: AgentProcessResult | undefined): Promise<AgentProcessResult> {
+  if (settled) { return settled; }
+  if (!launch.resultPromise) { return launch.result!; }
+  return await awaitAgentResult(launch.resultPromise, deps.authoritativeCompletion, launch.execution.child, deps.log,
+    launch.cancellation ? () => stopRejectedDispatch(launch, prepared.runner) : undefined);
+}
+
+async function finishLaunchRecording(recording: LaunchRecording | null, started: boolean, result: AgentProcessResult | undefined) {
+  if (!recording) { return; }
+  if (started) { recording.session?.finish(result); }
+  else {
+    recording.session?.cancelBeforeSpawn();
+    await recording.recordModel?.cancel();
+  }
+  await recording.recordModel?.recordModel(result);
+}
+
+function attributeDispatchResult(result: AgentProcessResult, runId: string | undefined): AgentProcessResult {
+  const providerResources = providerResourceObservation(result.telemetry, { provider: result.provider, model: result.model });
+  return { ...result, ...(runId ? { runId } : {}), providerResources };
+}
+
+/** Run the launcher, announce the invocation, and await the result. */
+export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string, attempt: number): Promise<{ invocation: AgentInvocation | null | undefined; result: AgentProcessResult; started: boolean } | null> {
+  let result: AgentProcessResult | undefined;
+  let recording: LaunchRecording | null = null;
+  const mapped = Boolean(prepared.recheckRouteFallback || prepared.mappedRoutes);
+  let started = !mapped;
+  try {
+    recording = await prepareLaunchRecording(prepared, deps, chosen, attempt);
+    if (!recording) { return null; }
+    if (prepared.recheckRouteFallback && !await prepared.recheckRouteFallback()) {
+      return null;
+    }
+    const launch = dispatchPrepared(prepared, deps, chosen, recording.session);
+    const { invocation, execution, resultPromise } = launch;
+    const { refused, settled } = await observeDispatch(launch, mapped || Boolean(prepared.admitSpawn));
+    if (refused) { return null; }
+    const evidence = resultPromise ? settled : launch.result;
+    started = !mapped || execution.spawned || startedInProcess(evidence);
+    let runId: string | undefined;
+    try {
+      runId = await reportDispatch(launch, prepared, deps, chosen, recording, started);
+    } catch (err) {
+      // A rejecting launch callback (a refused authoritative boundary, a
+      // failed current-work publication) must not leave the already-spawned
+      // agent running: stop it, then propagate the failure (TASK-2582 F4).
+      result = await stopRejectedDispatch(launch, prepared.runner);
+      throw err;
+    }
+
+    try {
+      result = await awaitDispatchResult(launch, prepared, deps, settled);
+    } catch (error) {
+      result = launch.lastInvocationResult?.();
+      throw error;
+    }
+    result = attributeDispatchResult(result, runId);
+    return { invocation, result, started };
+  } finally {
+    prepared.customReservation?.release();
+    await finishLaunchRecording(recording, started, result);
+  }
 }

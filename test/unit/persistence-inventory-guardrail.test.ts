@@ -574,6 +574,8 @@ test('SC1 reverse: all durable-IO files under src/ are present in the inventory'
     // Waited-tree CPU accounting uses a private temporary report that is read
     // once and removed at process settlement; it is not durable state.
     'src/adapters/process/spawn-tee.ts',
+    // The exit observer's cancellation receipt has the same one-launch lifetime.
+    'src/adapters/process/process-exit-observer.ts',
     // Red-green reproduction test tracking — reads mission docs for test markers
     'src/adapters/verification/redgreen.ts',
     // Gate planning reads pipeline configuration and observes worktrees; it

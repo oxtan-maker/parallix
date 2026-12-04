@@ -1,5 +1,6 @@
 import { reviewVerdictFixture } from '../../helpers/review-verdict-fixture.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 import type { Mission } from '../../../src/domain/mission.js';
 import { missionId, missionLabels } from '../../../src/domain/mission.js';
 import { integrationContext } from '../../fixtures/integration-context.js';
@@ -2664,7 +2665,7 @@ test('printIntegrationPreflight provides recovery commands when mission doc is m
   }
 });
 
-test('maybeDropStashAfterCollision drops the stash on a benign file-collision', async () => {
+test('maybeDropStashAfterCollision drops only after the colliding bytes match the verified stash', async () => {
   const { maybeDropStashAfterCollision } = await import('../../../src/adapters/cli/commands/integrate-conflict.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stash-collision-benign-'));
   try {
@@ -2673,23 +2674,26 @@ test('maybeDropStashAfterCollision drops the stash on a benign file-collision', 
     fs.writeFileSync(path.join(root, 'config', 'agents.json'), '{"filtered":true}');
     const gitCalls: string[][] = [];
     const marker = 'integrate:task-1: temporary integration checkout stash';
+    const savedBlob = 'a'.repeat(40);
+    let checkoutBlob = 'b'.repeat(40);
     const gitRunner: NonNullable<NonNullable<Parameters<typeof maybeDropStashAfterCollision>[2]>["gitRunner"]> = (args) => {
       gitCalls.push(args);
       const cmd = args.join(' ');
       if (cmd.includes('ls-files')) {return { status: 0, stdout: '', stderr: '' };}
       if (cmd.includes('stash list')) {return { status: 0, stdout: `stash@{0}\0recordedobject\0On main: ${marker}\n`, stderr: '' };}
       if (args.includes('diff')) {return { status: 0, stdout: '', stderr: '' };}
-      if (args.includes('ls-tree')) {return { status: 0, stdout: `100644 blob ${'a'.repeat(40)}\tconfig/agents.json\0`, stderr: '' };}
-      if (args.includes('hash-object')) {return { status: 0, stdout: `${'a'.repeat(40)}\n`, stderr: '' };}
+      if (args.includes('ls-tree')) {return { status: 0, stdout: `100644 blob ${savedBlob}\tconfig/agents.json\0`, stderr: '' };}
+      if (args.includes('hash-object')) {return { status: 0, stdout: `${checkoutBlob}\n`, stderr: '' };}
       if (cmd.includes('rev-parse')) {return { status: 0, stdout: 'recordedobject\n', stderr: '' };}
       if (cmd.includes('stash') && cmd.includes('drop')) {return { status: 0, stdout: '', stderr: '' };}
       return { status: 1, stdout: '', stderr: '' };
     };
-    const result = maybeDropStashAfterCollision(
-      { status: 1, stdout: '', stderr: 'config/agents.json already exists, no checkout\n' },
-      root,
-      { gitRunner, expectedObjectId: 'recordedobject', marker }
-    );
+    const restore = { status: 1, stdout: '', stderr: 'config/agents.json already exists, no checkout\n' };
+    const identity = { gitRunner, expectedObjectId: 'recordedobject', marker };
+    assert.equal(maybeDropStashAfterCollision(restore, root, identity), null);
+    assert.ok(!gitCalls.some(call => call.includes('stash') && call.includes('drop')));
+    checkoutBlob = savedBlob;
+    const result = maybeDropStashAfterCollision(restore, root, identity);
     assert.deepEqual(result, { ok: true, ref: 'stash@{0}' });
     const dropCall = gitCalls.find((call) => call.includes('stash') && call.includes('drop'));
     assert.ok(dropCall, 'a stash drop should have been issued');
@@ -2817,12 +2821,17 @@ test('restoring the integration stash leaves an unrelated stash above it untouch
 });
 
 test('a benign collision drops the verified integration stash below an unrelated stash in real Git (TASK-2862)', () => {
-  const rootDir = task2862RealRepo();
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'integrate-conflict-git-'));
   try {
     fs.writeFileSync(path.join(rootDir, 'tracked.txt'), 'base\n');
     fs.writeFileSync(path.join(rootDir, 'operator.txt'), 'base\n');
-    task2862RealGit(rootDir, 'add', '-A');
-    task2862RealGit(rootDir, 'commit', '-qm', 'base');
+    seedGit(rootDir, [
+      ['init', '-qb', 'main'],
+      ['config', 'user.name', 't'],
+      ['config', 'user.email', 't@example.invalid'],
+      ['add', '-A'],
+      ['commit', '-qm', 'base'],
+    ]);
     fs.writeFileSync(path.join(rootDir, 'tracked.txt'), 'integration-local\n');
     fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'landed\n');
     const gitRunner = task2862GitRunner(rootDir);
@@ -2835,8 +2844,7 @@ test('a benign collision drops the verified integration stash below an unrelated
     assert.ok(stash.objectId && stash.message, 'the integration stash is identified');
 
     fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'landed\n');
-    task2862RealGit(rootDir, 'add', 'collision.txt');
-    task2862RealGit(rootDir, 'commit', '-qm', 'land collision');
+    seedGit(rootDir, [['add', 'collision.txt'], ['commit', '-qm', 'land collision']]);
     fs.writeFileSync(path.join(rootDir, 'operator.txt'), 'operator\n');
     task2862RealGit(rootDir, 'stash', 'push', '-m', 'operator work');
 
@@ -2852,10 +2860,7 @@ test('a benign collision drops the verified integration stash below an unrelated
       expectedObjectId: stash.objectId,
       marker: stash.message,
     };
-    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'different checkout bytes\n');
-    assert.equal(maybeDropStashAfterCollision(restore, rootDir, identity), null);
     assert.equal(task2862RealGit(rootDir, 'rev-parse', 'stash@{1}').stdout.trim(), stash.objectId);
-    fs.writeFileSync(path.join(rootDir, 'collision.txt'), 'landed\n');
     const dropped = maybeDropStashAfterCollision(restore, rootDir, identity);
     assert.deepEqual(dropped, { ok: true, ref: 'stash@{1}' });
     const remaining = task2862RealGit(rootDir, 'stash', 'list').stdout;

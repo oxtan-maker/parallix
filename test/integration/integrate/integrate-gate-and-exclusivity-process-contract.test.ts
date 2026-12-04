@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import child_process from 'node:child_process';
 import childProcess, { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createIntegrateWorkflow } from '../../../src/application/integrate-workflow.js';
 import { createIntegratePorts } from '../../../src/adapters/cli/commands/integrate.js';
@@ -565,5 +566,33 @@ describe("exclusive integrate process claim", () => {
 
     child.stdin.end();
     await new Promise<void>(resolve => child.once('exit', () => resolve()));
+  });
+
+  test('a landing waits for a live peer to release the receiving checkout (PX-0095.11)', { timeout: 10000 }, async t => {
+    const base = registeredMkdtemp('integration-base-admission-');
+    const child = spawn(process.execPath, ['--v8-pool-size=1', '--import', 'tsx', '--input-type=module', '-e', `
+      import { createIntegratePorts } from './src/adapters/cli/commands/integrate.ts';
+      const release = await createIntegratePorts().process.claimBaseMutation(process.argv[1], 'main');
+      if (!release) throw new Error('fixture could not claim the base');
+      const ended = new Promise(resolve => process.stdin.once('end', resolve));
+      process.stdin.resume();
+      process.stdout.write('CLAIMED');
+      try { await ended; } finally { await release(); }
+    `, base], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    let errors = '';
+    const exited = once(child, 'close');
+    child.stderr.on('data', chunk => { errors += String(chunk); });
+    registerFixtureCleanup(t, () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+    const ready = await Promise.race([once(child.stdout, 'data').then(([chunk]) => String(chunk)), exited.then(() => '')]);
+    assert.equal(ready, 'CLAIMED', errors);
+
+    const claim = createIntegratePorts().process.claimBaseMutation!;
+    const contender = claim(base, 'main');
+    t.after(async () => { await (await contender)?.(); });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    child.stdin.end();
+    assert.ok(await contender, 'the waiting integration acquires the checkout without a new invocation');
+    assert.deepEqual(await exited, [0, null], errors);
+    assert.equal(await claim(base, 'main'), null, 'the owner refuses to wait for itself');
   });
 });

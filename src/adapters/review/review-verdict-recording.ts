@@ -38,6 +38,9 @@ async function recordReviewerChangeRequest(slug: string, reviewer: string, findi
   }
   if (decision.outcome === 'unchanged') {
     log(fmt.status('INFO', `Reviewer decision for ${slug} already recorded (${decision.reason}).`));
+    if (decision.requestAlreadyAnswered) {
+      return { consumed: true as const, ok: true as const, reviewState: 'REQUEST_CHANGES' as const };
+    }
   }
   return null;
 }

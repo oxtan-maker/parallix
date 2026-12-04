@@ -16,13 +16,15 @@ import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isPollTimeout } from '../ports/review-round.js';
 import { persistReviewRepairPhases, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
-import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, type Disposition } from './implementer-response.js';
+import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, storedImplementerResolution, type Disposition } from './implementer-response.js';
 
 type Step = 'stop' | 'next-round' | 'repaired';
 
 export async function stopTestsRepair(context: LoopContext, reason: 'MISSING' | 'STALE' | 'REFUSED', detail: string): Promise<'stop'> {
   context.ports.output.error(detail);
-  await context.escalateToHumanReview(`REPAIR_TESTS_${reason}`);
+  const blocker = `REPAIR_TESTS_${reason}`;
+  await context.escalateToHumanReview(blocker, `${blocker}: ${detail}`);
+  context.exit(1);
   return 'stop';
 }
 
@@ -149,6 +151,7 @@ async function pollDisposition(context: LoopContext, round: ReviewRound, reviewS
   if (!isPollTimeout(disposition.value)) {
     if (disposition.value) { return acceptPolledDisposition(context, round, reviewState, disposition); }
     context.emit({ kind: 'missing-disposition', implementer: identities.implementer });
+    await ports.output.onAutonomousStop?.(`Implementer ${identities.implementer} did not produce an autonomous review disposition.`);
     context.exit(1);
     return 'stop';
   }
@@ -176,11 +179,17 @@ function acceptPolledDisposition(context: LoopContext, round: ReviewRound, revie
 async function recoverProviderTimeout(context: LoopContext, round: ReviewRound, reviewState: unknown,
   disposition: Disposition, timeout: Extract<Parameters<typeof rebound>[0], { kind: 'agent-timeout' }>): Promise<'stop' | null> {
   const { ports, state, identities } = context;
+  let superseded = false;
   const recovery = await rebound(timeout, {
     ...reboundCollaborators(context, 'implementer', () => round.promptFacts(reviewState)),
     implementer: identities.implementer, step: 'act-on-review', role: 'implementer', exclude: [identities.reviewer],
     maxAttempts: round.occurrenceBudget(DEFAULT_REBOUND_ATTEMPTS),
     verify: async () => {
+      if (await stopIfControllerSuperseded(context, 'implementer response')) {
+        superseded = true;
+        return { ok: false, workflowBlock: { cause: 'repair-handoff-stopped',
+          diagnostic: 'A newer round superseded this implementer recovery.', nextAction: `Inspect px status ${context.slug}.` } };
+      }
       const retry = await ports.artifacts.consumeImplementer(identities.implementer);
       const retryArtifactDiagnostic = retry.diagnostic || `Implementer disposition still missing for ${ports.branch}`;
       const diagnostic = retryArtifactDiagnostic;
@@ -195,6 +204,7 @@ async function recoverProviderTimeout(context: LoopContext, round: ReviewRound, 
         : { ok: false, diagnostic, reason: { kind: 'artifact-incomplete', role: 'implementer', diagnostic, failureReason: retry.failureReason } };
     },
   });
+  if (superseded || (recovery.outcome !== 'fixed' && await stopIfControllerSuperseded(context, 'implementer response'))) { return 'stop'; }
   round.used += recovery.attempts;
   identities.implementer = recovery.implementer || identities.implementer;
   if (recovery.outcome === 'fixed') { return null; }
@@ -236,6 +246,7 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     return refuseRepair(context, `the checkout changed after the implementer submitted ${disposition.validatedRevision}`);
   }
   if (round.testsRecheckAccepted) { return 'repaired'; }
+  if (await stopIfControllerSuperseded(context, 'implementer disposition')) { return 'stop'; }
   const value = disposition.value as string;
   context.emit({ kind: 'implementer-disposition', attempt: round.attempt, value: value });
   state.disposition = value;
@@ -254,8 +265,7 @@ async function applyDisposition(context: LoopContext, round: ReviewRound, dispos
     return 'stop';
   }
   const postFixHead = ports.preReview.head();
-  const hasCommittedChange = committedImplementation(disposition, preFixHead, postFixHead);
-  if (!hasCommittedChange) {
+  if (!await committedImplementation(context, round, disposition, preFixHead, postFixHead)) {
     state.disposition = 'IMPLEMENTER_NO_CHANGE';
     state.metadata = { ...state.metadata, humanEscalationReason: 'IMPLEMENTER_NO_CHANGE', humanEscalatedAt: new Date().toISOString() };
     await ports.state.persist(state);
@@ -309,7 +319,7 @@ export async function runImplementerPhase(context: LoopContext, round: ReviewRou
       approved: Boolean(round.approvedTestsRepair), requiredFindings: round.blockingFindings.map(finding => finding.id) };
   }
   const candidate = await selectRepairDispatch(context, round, disposition);
-  if (!candidate) { return 'stop'; }
+  if (typeof candidate === 'string') { return candidate; }
   if (disposition.value) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;
@@ -323,12 +333,12 @@ export async function runImplementerPhase(context: LoopContext, round: ReviewRou
 }
 
 async function selectRepairDispatch(context: LoopContext, round: ReviewRound, disposition: Disposition) {
-  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return null; }
+  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
   const candidate = await repairDispatchCandidate(context, round);
-  if (!candidate || round.testsRepairRevision) { return candidate; }
+  if (typeof candidate === 'string' || round.testsRepairRevision) { return candidate; }
   await existingDispositionOnContinue(context, round, disposition);
   if (!context.isContinue || round.attempt !== context.state.round || !context.ports.provider) { return candidate; }
-  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return null; }
+  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
   return repairDispatchCandidate(context, round);
 }
 
@@ -337,8 +347,11 @@ interface RepairDispatchCandidate {
   readonly version?: MissionVersion;
 }
 
-function refuseRepair(context: LoopContext, reason: string): 'stop' {
-  context.ports.output.error(`Review repair for ${context.slug} stopped: ${reason}. Run px review ${context.slug}.`);
+async function refuseRepair(context: LoopContext, reason: string): Promise<'stop'> {
+  const detail = `Review repair for ${context.slug} stopped: ${reason}. Run px review ${context.slug}.`;
+  context.ports.output.error(detail);
+  await context.ports.output.onAutonomousStop?.(detail);
+  context.exit(1);
   return 'stop';
 }
 
@@ -350,30 +363,32 @@ async function persistImplementerStart(context: LoopContext, round: ReviewRound,
       return null;
     }
     const refusal = await persistReviewRepairPhases(state, ports.state, candidate.phase, candidate.version, Boolean(round.approvedTestsRepair));
-    return refusal ? refuseRepair(context, refusal) : null;
+    return refusal ? await refuseRepair(context, refusal) : null;
   } catch (error) {
     if (!isStaleWrite(error)) { throw error; }
     const loaded = await ports.missionStore?.load(missionId(context.slug));
     const current = loaded?.kind === 'found' ? loaded.mission.review?.rounds.at(-1) : undefined;
     const blocker = loaded?.kind === 'found' ? durableHumanHandoff(loaded.mission) : null;
-    return refuseRepair(context, blocker ?? (current
+    return await refuseRepair(context, blocker ?? (current
       ? `the Mission changed to round ${current.number}, revision ${current.subject.revision}, phase ${current.phase}`
       : 'the current review could not be reloaded after a concurrent write'));
   }
 }
 
 /** Re-read repair authority after policy selection and before consulting implementer output. */
-async function repairDispatchCandidate(context: LoopContext, round: ReviewRound): Promise<RepairDispatchCandidate | null> {
+async function repairDispatchCandidate(context: LoopContext, round: ReviewRound): Promise<RepairDispatchCandidate | 'stop' | 'next-round'> {
   const { ports, state } = context;
   if (!ports.missionStore || context.dryRun) { return { phase: state.phase }; }
   const loaded = await ports.missionStore.load(missionId(context.slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) {
-    refuseRepair(context, 'the current review is unavailable');
-    return null;
+    return await refuseRepair(context, 'the current review is unavailable');
   }
   const current = currentReviewRound(loaded.mission.review);
   const blocker = repairDispatchBlocker(context, round, loaded.mission, current);
-  if (blocker) { refuseRepair(context, blocker); return null; }
+  if (blocker) { return await refuseRepair(context, blocker); }
+  // The resolution owner can finish while policy chooses a repair. Let the
+  // ordinary next-round preparation verify and submit that recorded candidate.
+  if (!round.testsRepairRevision && current.response) { return 'next-round'; }
   return { phase: current.phase, version: loaded.version };
 }
 
@@ -388,6 +403,7 @@ function repairDispatchBlocker(context: LoopContext, round: ReviewRound, mission
     return `current round ${current.number}, revision ${current.subject.revision}, phase ${current.phase} superseded this repair`;
   }
   if (!round.testsRepairRevision && current.response) {
+    if (matchesRecordedRepair(context, mission.status, current, current.response.resultingRevision)) { return null; }
     return `round ${current.number} already recorded a repair at ${current.response.resultingRevision} and is ${current.phase}`;
   }
   if (!selected?.head) { return null; }
@@ -396,6 +412,15 @@ function repairDispatchBlocker(context: LoopContext, round: ReviewRound, mission
     : `checkout revision changed to ${head ?? 'unavailable'} while round ${current.number} was ${current.phase}`;
 }
 
-function committedImplementation(disposition: Disposition, preFixHead: string | null, postFixHead: string | null): boolean {
-  return disposition.skippedLaunch || preFixHead === null || postFixHead === null || postFixHead !== preFixHead;
+function matchesRecordedRepair(context: LoopContext, lane: Mission['status'], round: StoredReviewRound, resultingRevision: string): boolean {
+  return (lane === 'active' || lane === 'review') && round.decision?.kind === 'changes-requested'
+    && round.startedAt === context.state.startedAt && round.implementer === context.identities.implementer
+    && resultingRevision === context.ports.preReview.head();
+}
+
+async function committedImplementation(context: LoopContext, round: ReviewRound, disposition: Disposition,
+  preFixHead: string | null, postFixHead: string | null): Promise<boolean> {
+  if (disposition.skippedLaunch || preFixHead === null || postFixHead === null || postFixHead !== preFixHead) { return true; }
+  return disposition.value === 'CHANGES_MADE' && !round.testsRepairRevision
+    && await storedImplementerResolution(context, postFixHead) === 'CHANGES_MADE';
 }

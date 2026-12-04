@@ -9,6 +9,7 @@ import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 import { missionId } from '../../../../src/domain/mission.js';
 import { missionApprovalCoverage } from '../../../../src/application/approval-coverage.js';
 import { MissionStaleVersion, missionVersion } from '../../../../src/application/domain-ports.js';
+import { MissionCheckpointService } from '../../../../src/application/mission-checkpoint-service.js';
 import { applyReviewerCommand, beginNextReviewRound, ConfiguredReviewerEligibility, currentReviewRound, reviewStatus, startReview } from '../../../../src/domain/review.js';
 import { submitFixtureReview } from '../../../helpers/review-preparation-ports.js';
 import './review-start-completed-tests-repair.cases.js';
@@ -38,6 +39,18 @@ test("start resumes the review-preparation-assigned reviewer instead of reselect
   assert.deepEqual(fake.launches.map(launch => [launch.role, launch.agent, launch.prompt?.attempt, launch.sessionPolicy]), [['reviewer', 'custom', 3, 'fresh-ephemeral']]);
   assert.equal(fake.current()?.reviewer, 'custom');
   assert.deepEqual(fake.exits, []);
+});
+
+test('a paused rebase holds undecided review before reset or provider launch (PX-0046.03)', async () => {
+  const mission = fixtureMission(slug, { status: 'review', review: pendingReview(slug) });
+  const store = inMemoryTransitionStore(mission);
+  const fake = fakeReviewLoopPorts({ slug, missionStore: store, preReview: { isRebasePaused: () => true },
+    stateport: { reset: async () => assert.fail('review must wait before resetting its round') } });
+  await runReviewLoop({ slug, reset: true, operatorInvocation: true }, fake.ports);
+  assert.match(fake.errors.join('\n'), new RegExp(`waiting for a completed rebase.*Run px rebase ${slug}`));
+  assert.deepEqual(fake.exits, [1]);
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(store.mission(), mission);
 });
 
 test('gatekeeper pushback stops before reviewer, gate, or rebase work (TASK-1303, TASK-2647)', async () => {
@@ -95,6 +108,21 @@ test('review preparation launches without a lifecycle Graphify refresh (TASK-272
   await runReviewLoop({ slug, implementer: 'claude', reviewer: 'codex' }, fake.ports);
 
   assert.deepEqual(calls, ['rebase', 'gate', 'launch:reviewer']);
+});
+
+test('review reports the stopped rebase reason before any reviewer launch (PX-0046.02)', async () => {
+  const reason = `The mission checkout /worktree has tracked changes. Commit or stash them there, then retry px review ${slug}.`;
+  const fake = fakeReviewLoopPorts({ slug,
+    reviewPreparation: { reviewPreparation: async () => ({ ok: true }) },
+    preReview: {
+      rebase: async () => ({ ok: false, diagnostic: reason }),
+      runGate: async () => assert.fail('review gates start after rebase'),
+    },
+  });
+  await runReviewLoop({ slug, implementer: 'claude', reviewer: 'codex' }, fake.ports);
+  assert.deepEqual(fake.exits, [1]);
+  assert.deepEqual(fake.launches, []);
+  assert.deepEqual(fake.stops, [reason]);
 });
 
 test('a persisted no-mirror wave child enters the autonomous review loop without a task file (TASK-2847)', async () => {
@@ -314,12 +342,19 @@ for (const failure of ['original check', 'new blocker'] as const) {
         launches += 1;
         if (failure === 'new blocker') {
           await repair.report({ missionId: mission.id, operationId: 'new-stop', capabilities: new Set(['checkpoint:record']), name: 'CP-6', blocker: newBlocker });
+        } else {
+          const recorded = await new MissionCheckpointService(store).record({ missionId: mission.id,
+            operationId: 'record-authorized-repair', capabilities: new Set(['checkpoint:record']), checkpoint: {
+              missionId: mission.id, name: 'CP-6', goalCheck: [{ criterion: 'repair works', evidence: 'npm test' }],
+              nextActionText: 'Rerun the original check',
+            } });
+          assert.equal(recorded.status, 'completed');
         }
         return { result: { status: 0 } };
       } },
     });
     Object.assign(fake.ports, { retainedRepair: {
-      read: async () => ({ evidence: { incidentId: 'retained', command: 'npm test', cwd: fake.ports.worktree,
+      read: async () => ({ evidence: { incidentId: 'retained', attempt: 1, capturedRevision: 'head-0', command: 'npm test', cwd: fake.ports.worktree,
         exitCode: 1, captureComplete: true, stdoutPath: '/retained/out', stderrPath: '/retained/err' }, stdout: 'failed', stderr: '' }),
       verify: async () => { checks += 1; return { ok: false, command: 'npm test', diagnostic: 'AssertionError: original check still fails' }; },
       checkpoints: repair,
@@ -489,6 +524,7 @@ test('continuing pending preparation after a restart re-runs submission before r
   assert.equal(preparations, 1);
   assert.deepEqual(fake.launches, []);
   assert.deepEqual(fake.exits, [1]);
+  assert.deepEqual(fake.stops, ['controlled preparation stop']);
 });
 
 test('resuming after a cleared implementer blocker runs commit-capable preparation before reviewer rebase', async () => {

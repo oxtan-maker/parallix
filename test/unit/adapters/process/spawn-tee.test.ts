@@ -9,13 +9,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import childProcess from 'node:child_process';
-import { Writable } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
+import { mockProviderDispatchSockets, requestProviderDispatch } from '../../../fixtures/provider-dispatch-sockets.js';
+import { runProcessExitObserver } from '../../../../src/adapters/process/process-exit-observer.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 const spawnAndTeeModule = mockModule<typeof import('../../../../src/adapters/process/spawn-tee.js')>('../../../../src/adapters/process/spawn-tee.js', import.meta.url);
 await installModuleMocks();
 test.afterEach(() => mock.restoreAll());
-const { spawnAndTee, DEFAULT_MAX_TAIL_BYTES } = spawnAndTeeModule;
+const { spawnAndTee, DEFAULT_MAX_TAIL_BYTES, SpawnAdmissionRefusedError } = spawnAndTeeModule;
 'use strict';
 
 const { mock } = test;
@@ -674,6 +676,80 @@ test('spawnAndTee isolates concurrent reviewer input by honoring an ignored stdi
   });
 });
 
+test('a dispatch cancelled during admission cannot spawn (px-0097.10)', async t => {
+  const cancellation = new AbortController();
+  const enteredAdmission = Promise.withResolvers<void>();
+  const admit = Promise.withResolvers<boolean>();
+  const spawn = t.mock.method(childProcess, 'spawn', () => assert.fail('Cancelled dispatch must not spawn'));
+  const attempt = assert.rejects(spawnAndTee('agent-cli', [], {
+    launchSignal: cancellation.signal,
+    admitSpawn: () => { enteredAdmission.resolve(); return admit.promise; },
+  }), SpawnAdmissionRefusedError);
+  try {
+    await Promise.race([enteredAdmission.promise, attempt]);
+    cancellation.abort();
+  } finally { admit.resolve(true); }
+  await attempt;
+  assert.equal(spawn.mock.callCount(), 0);
+});
+
+test('a provider pipe still open at the exit drain limit reports partial output (px-0097.10 F22)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stdout = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout, stderr: null });
+  t.mock.method(childProcess, 'spawn', () => child);
+  const losses: string[] = [];
+  const output: string[] = [];
+  const result = spawnAndTee('fixture-provider', [], {
+    stdoutSink: noopSink(),
+    capture: { write: (_stream, chunk) => output.push(chunk.toString()), noteOutputLoss: source => losses.push(source) },
+  });
+  stdout.write('already received');
+  child.emit('exit', 0, null);
+  t.mock.timers.tick(500);
+  assert.equal((await result).status, 0);
+  assert.equal(stdout.destroyed, true);
+  assert.deepEqual(output, ['already received']);
+  assert.deepEqual(losses, ['provider-pipe']);
+});
+
+test('provider start survives a failed filesystem receipt (px-0097.10 F21)', async t => {
+  mockProviderDispatchSockets(t.mock);
+  const writeFile = fs.writeFileSync;
+  const failedWrites: string[] = [];
+  t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
+    const [file] = args;
+    if (typeof file === 'string' && path.basename(path.dirname(file)).startsWith('px-process-exit-')) {
+      failedWrites.push(path.basename(file));
+      throw Object.assign(new Error('Fixture exhausted inodes'), { code: 'ENOSPC' });
+    }
+    return writeFile(...args);
+  });
+  let actualStart = false;
+  const observed: number[] = [];
+  t.mock.method(childProcess, 'spawn', (command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    const child = Object.assign(new EventEmitter(), { pid: 1234 });
+    if (command === 'fixture-provider') {
+      assert.equal(options.env.DEEPINFRA_API_KEY, 'fixture-credential');
+      queueMicrotask(() => { actualStart = true; child.emit('spawn'); child.emit('close', 0, null); });
+    } else {
+      assert.equal(options.env.DEEPINFRA_API_KEY, undefined);
+      const marker = args.indexOf('--');
+      queueMicrotask(async () => {
+        const status = await runProcessExitObserver(args[marker + 1], args[marker + 2], args[marker + 3], args.slice(marker + 4));
+        child.emit('close', status, null);
+      });
+    }
+    return child;
+  });
+  const result = await spawnAndTee('fixture-provider', [], {
+    deepInfraKey: 'fixture-credential', admitSpawn: async () => true,
+    onSpawn: child => { assert.ok(actualStart); observed.push(child.pid!); },
+  });
+  assert.equal(result.status, 0);
+  assert.deepEqual(failedWrites, ['signal.tmp']);
+  assert.deepEqual(observed, [1234]);
+});
 
 test('failure normalization preserves protocol identity despite rewritten diagnostics (TASK-2829)', async () => {
   const { normalizeProviderFailure, normalizeProcessFailure } = await import('../../../../src/adapters/process/failure-normalization.js');

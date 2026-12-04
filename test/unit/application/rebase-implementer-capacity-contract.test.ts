@@ -186,6 +186,39 @@ describe("usage-blocked implementer", () => {
     assert.equal(exited.length, 1);
     assert.ok(exited[0] !== 0);
   });
+  for (const replacement of ['mistral', null] as const) {
+    test(`already-blocked rebase implementer uses the eligible replacement, available=${Boolean(replacement)} (PX-0068.02)`, async () => {
+      const launches: unknown[] = [];
+      const exited: number[] = [];
+      const failures: Parameters<NonNullable<RebaseWorkflowPort['onFailure']>>[0][] = [];
+      const port = makePort({
+        startAgent: async (_step, options) => {
+          launches.push(options.agent);
+          if (options.pinnedAgent) {
+            throw Object.assign(new Error('family currently blocked by the block authority'), {
+              failureReason: { version: 1, code: 'agent-blocked', source: 'lifecycle' },
+            });
+          }
+          return { agent: String(options.agent), result: { status: 0 } };
+        },
+        selectAgent: (step, options) => {
+          assert.equal(step, 'active');
+          assert.equal(options?.exclude?.has('codex'), true);
+          return replacement;
+        },
+        onFailure: failure => { failures.push(failure); },
+        exit: code => { exited.push(code); },
+      });
+      const output = (await captured(() => runRebaseWorkflow(['task-2494'], port))).join('\n');
+      assert.deepEqual(launches, replacement ? ['codex', replacement] : ['codex']);
+      assert.deepEqual(exited, [replacement ? 0 : 1]);
+      assert.match(output, /blocked by the block authority/);
+      assert.match(output, replacement ? /substituting mistral/ : /No eligible replacement family is available/);
+      assert.deepEqual(failures.map(failure => failure.failureReason?.code), replacement ? [] : ['agent-blocked']);
+      if (!replacement) { assert.match(failures[0].output, /No eligible replacement family is available/); }
+    });
+  }
+
   test('TASK-2494 repro: selector never returns the excluded pinned implementer', async () => {
     const launches: Array<{ step: string; options: Record<string, unknown> }> = [];
     const selectionCalls: Array<{ step: string; exclude: Set<string> }> = [];

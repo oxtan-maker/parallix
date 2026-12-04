@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import { incidentDirName } from '../../application/recovery-evidence.js';
 import { effectiveRunState, readRunRecord } from '../../application/run-history.js';
 import { attributeRunRecord, legacyMissionTokens, retainedRunRecord } from '../../application/mission-terminal-compat.js';
 import { missionId } from '../../domain/mission.js';
 import { resolveCanonicalRepositoryId } from '../git/repository-identity.js';
+import { StreamWriter } from './run-history-stream.js';
 import { missionRepositoryKey } from './mission-repository-key.js';
 import { resolveCanonicalRepositoryRoot } from '../config/product-config.js';
+import type { ProcessLivenessObservation } from '../../application/ports/process-identity.js';
 import {
   isRunHistoryId,
   runCaptureKind,
@@ -18,29 +19,12 @@ import {
   RUN_HISTORY_VERSION,
   RUN_RECORD_FILE,
   RUN_SEGMENT_BYTES,
-  runSegmentName,
 } from '../../application/run-history-types.js';
 import type { RunHistoryFileSystem, RunRecord, RunSource, RunStreamName, RunTerminalHost } from '../../application/run-history-types.js';
 import type { MissionHistoryStorePort, MissionTerminalScope } from '../../application/ports/mission-terminal.js';
 
-/**
- * Durable agent-run capture (TASK-2643): the writer half of the run-history
- * store. Every output chunk is appended to segment files as it arrives, so the
- * history survives scrollback limits, process exit and a harness crash. A run
- * is never held only in memory: a crash leaves the bytes written so far and a
- * `running` record the reader reports as interrupted.
- *
- * Layout: `<repository>/.workflow/run-history/<mission>/<runId>/` with
- * `run.json`, `stdout/<offset>.log` and `stderr/<offset>.log` segments, and
- * `provider/` for retained provider-native transcripts. `<repository>` is the
- * canonical repository root, never a Mission worktree (TASK-2749): history is
- * discovered by repository and Mission and survives worktree removal and host
- * restart. Earlier releases wrote into the Mission worktree; those stores are
- * read in place and moved here before the worktree is removed.
- */
-
-/** Pending text kept back for line-wise redaction before it is forced out. */
-const MAX_PENDING_REDACTION_CHARS = 64 * 1024;
+// Capture persists running records and output segments under the canonical
+// repository so history survives a harness crash or worktree removal.
 
 export interface OpenRunCaptureInput extends Pick<RunRecord, 'configuredModel' | 'configuredProvider'> {
   /** Any checkout of the repository; history goes to its canonical root. */
@@ -64,6 +48,9 @@ export interface OpenRunCaptureInput extends Pick<RunRecord, 'configuredModel' |
   readonly now?: () => Date;
   readonly segmentBytes?: number;
   readonly maxStreamBytes?: number;
+  readonly deferUntilExecution?: boolean;
+  readonly supervisorLiveness?: ProcessLivenessObservation;
+  readonly onStorageError?: (_error: unknown) => void;
 }
 
 export interface FinishRunInput {
@@ -81,8 +68,10 @@ export interface RunCapture {
   setTerminalHost?(_host: RunTerminalHost, _socket: string | null): void;
   readonly dir: string;
   readonly runId: string;
+  confirm(_startedAt?: string): void;
+  discard(): void;
   correlateOperation(_operationId: string): void;
-  observeExecution(_pid: number, _processIdentity: string | null): void;
+  observeExecution(_pid: number | null, _processIdentity: string | null): void;
   write(_stream: RunStreamName, _chunk: Buffer): void;
   addTmuxSession(_name: string): void;
   /** Copy a provider-native transcript into the run, capped; returns its store-relative path. */
@@ -130,9 +119,10 @@ export function missionHistoryLocations(repositoryRoot: string, missionId: strin
  * the run ids moved. Anything not moved is removed with the worktree, exactly
  * as before; callers report a failure instead of blocking cleanup.
  */
-export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: string, owner: { readonly repositoryKey: string; readonly missionId: string; readonly repositoryId?: MissionTerminalScope['repositoryId'] }): string[] {
+export function preserveWorktreeRunHistory(worktree: string, repositoryRoot: string, owner: { readonly repositoryKey: string; readonly missionId: string; readonly repositoryId?: MissionTerminalScope['repositoryId'] }, liveness?: ProcessLivenessObservation): string[] {
   if (runHistoryRoot(worktree) === runHistoryRoot(repositoryRoot)) { return []; }
   const identity = { repositoryId: owner.repositoryId ?? resolveCanonicalRepositoryId(repositoryRoot), missionId: missionId(owner.missionId) };
+  if (liveness) { reclaimAbandonedStages(runHistoryRoot(repositoryRoot), liveness); }
   const target = missionRunsDir(repositoryRoot, identity.missionId);
   const moved: string[] = [];
   for (const { runsDir } of missionHistoryLocations(worktree, identity.missionId, null)) {
@@ -192,6 +182,21 @@ function ensureHistoryRoot(repositoryRoot: string): string {
   return root;
 }
 
+function reclaimAbandonedStages(root: string, liveness: ProcessLivenessObservation): void {
+  for (const name of runHistoryFileSystem.listDirs(root)) {
+    const owner = /^\.pending-(\d+)\.([\w-]*)\.[\w-]+$/.exec(name);
+    if (!owner) { continue; }
+    const pid = Number(owner[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) { continue; }
+    const startId = owner[2] ? Buffer.from(owner[2], 'base64url').toString('utf8') : null;
+    if (liveness.alive({ pid, startId }) === false) { removeStage(path.join(root, name)); }
+  }
+}
+
+function removeStage(dir: string): void {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Reclaim on a later capture. */ }
+}
+
 function writeAtomic(target: string, content: string): void {
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, content, { encoding: 'utf8' });
@@ -199,10 +204,11 @@ function writeAtomic(target: string, content: string): void {
 }
 
 /** Retire expired runs and keep at most `MAX_RUNS_PER_MISSION`, oldest first. */
-export function retireOldRuns(runsDir: string, nowMs: number, keep: number = MAX_RUNS_PER_MISSION): void {
+export function retireOldRuns(runsDir: string, nowMs: number, publishedRun?: string): void {
   let names: string[];
   try { names = fs.readdirSync(runsDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name); } catch { return; }
-  const aged = names.map(name => {
+  const keep = MAX_RUNS_PER_MISSION - Number(publishedRun !== undefined);
+  const aged = names.filter(name => name !== publishedRun).map(name => {
     let mtimeMs = nowMs;
     try { mtimeMs = fs.statSync(path.join(runsDir, name)).mtimeMs; } catch { /* keep now */ }
     return { name, mtimeMs };
@@ -212,89 +218,6 @@ export function retireOldRuns(runsDir: string, nowMs: number, keep: number = MAX
       try { fs.rmSync(path.join(runsDir, entry.name), { recursive: true, force: true }); } catch { /* best effort */ }
     }
   });
-}
-
-class StreamWriter {
-  bytes = 0;
-  retained = 0;
-  readonly omitted: Array<{ from: number; to: number }> = [];
-  private readonly segments: Array<{ start: number; size: number }> = [];
-  private fd: number | null = null;
-  private pending = '';
-  private readonly decoder = new StringDecoder('utf8');
-
-  private readonly dir: string;
-  private readonly segmentBytes: number;
-  private readonly maxBytes: number;
-  private readonly redactor: ((_: string) => string) | null;
-  private readonly onSegment: () => void;
-
-  constructor(dir: string, segmentBytes: number, maxBytes: number, redactor: ((_: string) => string) | null, onSegment: () => void) {
-    this.dir = dir;
-    this.segmentBytes = segmentBytes;
-    this.maxBytes = maxBytes;
-    this.redactor = redactor;
-    this.onSegment = onSegment;
-  }
-
-  write(chunk: Buffer): void {
-    if (!this.redactor) { this.append(chunk); return; }
-    // Redact whole lines so a credential split across two chunks is still seen.
-    this.pending += this.decoder.write(chunk);
-    const cut = this.pending.lastIndexOf('\n');
-    if (cut >= 0) {
-      this.append(Buffer.from(this.redactor(this.pending.slice(0, cut + 1)), 'utf8'));
-      this.pending = this.pending.slice(cut + 1);
-    }
-    if (this.pending.length > MAX_PENDING_REDACTION_CHARS) { this.flushPending(); }
-  }
-
-  close(): void {
-    if (this.redactor) {
-      this.pending += this.decoder.end();
-      this.flushPending();
-    }
-    if (this.fd !== null) { fs.closeSync(this.fd); this.fd = null; }
-  }
-
-  private flushPending(): void {
-    if (this.pending && this.redactor) { this.append(Buffer.from(this.redactor(this.pending), 'utf8')); }
-    this.pending = '';
-  }
-
-  private append(data: Buffer): void {
-    let cursor = 0;
-    while (cursor < data.length) {
-      let current = this.segments[this.segments.length - 1];
-      if (!current || current.size >= this.segmentBytes || this.fd === null) {
-        if (this.fd !== null) { fs.closeSync(this.fd); }
-        fs.mkdirSync(this.dir, { recursive: true });
-        current = { start: this.bytes, size: 0 };
-        this.segments.push(current);
-        this.fd = fs.openSync(path.join(this.dir, runSegmentName(current.start)), 'a');
-        this.enforceCap();
-        this.onSegment();
-      }
-      const take = Math.min(data.length - cursor, this.segmentBytes - current.size);
-      fs.writeSync(this.fd, data, cursor, take);
-      cursor += take;
-      current.size += take;
-      this.bytes += take;
-      this.retained += take;
-    }
-  }
-
-  /** Keep the first segment (how the run began) and the newest ones; drop the middle. */
-  private enforceCap(): void {
-    while (this.retained + this.segmentBytes > this.maxBytes && this.segments.length > 2) {
-      const [dropped] = this.segments.splice(1, 1);
-      try { fs.rmSync(path.join(this.dir, runSegmentName(dropped.start)), { force: true }); } catch { /* reported as omitted either way */ }
-      this.retained -= dropped.size;
-      const last = this.omitted[this.omitted.length - 1];
-      if (last && last.to === dropped.start) { last.to = dropped.start + dropped.size; }
-      else { this.omitted.push({ from: dropped.start, to: dropped.start + dropped.size }); }
-    }
-  }
 }
 
 function retainProviderTranscript(dir: string, source: string, name: string, maxBytes: number, redactor: ((_: string) => string) | null): { path: string; complete: boolean } | null {
@@ -322,107 +245,169 @@ function streamCoverage(streams: Record<RunStreamName, StreamWriter>): RunRecord
   return { stdout: coverage(streams.stdout), stderr: coverage(streams.stderr) };
 }
 
-/** Open durable capture for one run; writes the `running` record immediately. */
+function stageCapture(root: string, dir: string, runsDir: string, input: OpenRunCaptureInput) {
+  let pendingDir: string | null = null;
+  return {
+    streamDir(stream: RunStreamName, published: boolean) {
+      // Pre-start bytes stay outside retained runs until the launch is confirmed.
+      if (!published && pendingDir === null) {
+        const pid = input.supervisorPid ?? process.pid;
+        const owner = Buffer.from(input.supervisorLiveness?.identity(pid).startId ?? '').toString('base64url');
+        pendingDir = fs.mkdtempSync(path.join(root, `.pending-${pid}.${owner}.`));
+      }
+      return path.join(pendingDir ?? dir, stream);
+    },
+    publish(recordPath: string, initialRecord: string) {
+      if (pendingDir) {
+        fs.mkdirSync(runsDir, { recursive: true });
+        writeAtomic(path.join(pendingDir, RUN_RECORD_FILE), initialRecord);
+        fs.renameSync(pendingDir, dir);
+        pendingDir = null;
+      } else {
+        fs.mkdirSync(dir, { recursive: true });
+        writeAtomic(recordPath, initialRecord);
+      }
+    },
+    clear() {
+      if (pendingDir) { removeStage(pendingDir); pendingDir = null; }
+    },
+  };
+}
+
+/** Prepare durable capture, publishing immediately unless execution must be observed first. */
 export function openRunCapture(input: OpenRunCaptureInput): RunCapture {
   if (!isRunHistoryId(input.runId)) { throw new Error('Invalid retained capture id'); }
   const now = input.now ?? (() => new Date());
   const repositoryRoot = input.repositoryRoot ?? historyRepositoryRoot(input.worktree);
-  ensureHistoryRoot(repositoryRoot);
   const runsDir = missionRunsDir(repositoryRoot, input.identity.missionId);
-  retireOldRuns(runsDir, now().getTime(), MAX_RUNS_PER_MISSION - 1);
   const dir = path.join(runsDir, input.runId);
-  fs.mkdirSync(dir, { recursive: true });
+  const root = ensureHistoryRoot(repositoryRoot);
+  const liveness = input.supervisorLiveness;
+  if (liveness) { reclaimAbandonedStages(root, liveness); }
   const segmentBytes = input.segmentBytes ?? RUN_SEGMENT_BYTES;
   const maxBytes = Math.max(input.maxStreamBytes ?? MAX_RUN_STREAM_BYTES, segmentBytes * 2);
   const redactor = input.redactor ?? null;
   // A new segment refreshes the record, so a live or interrupted run reports
   // current byte counts and omissions without a write per chunk.
-  const refresh = () => { if (!finished) { writeAtomic(recordPath, JSON.stringify(record({}), null, 2)); } };
+  const refresh = () => { if (published && !finished) { writeAtomic(recordPath, JSON.stringify(record({}), null, 2)); } };
+  const stage = stageCapture(root, dir, runsDir, input);
   const streams = {
-    stdout: new StreamWriter(path.join(dir, 'stdout'), segmentBytes, maxBytes, redactor, refresh),
-    stderr: new StreamWriter(path.join(dir, 'stderr'), segmentBytes, maxBytes, redactor, refresh),
+    stdout: new StreamWriter(() => stage.streamDir('stdout', published), segmentBytes, maxBytes, redactor, refresh),
+    stderr: new StreamWriter(() => stage.streamDir('stderr', published), segmentBytes, maxBytes, redactor, refresh),
   };
   const recordPath = path.join(dir, RUN_RECORD_FILE);
   let finished: RunRecord | null = null;
+  let published = false;
   const sessions: string[] = [];
-  const startedAt = input.startedAt ?? now().toISOString();
+  let startedAt = input.startedAt ?? now().toISOString();
   let operationId: string | null = null;
   let terminalHost = input.terminalHost;
   let tmuxSocketPath = input.tmuxSocketPath ?? null;
   let execution: RunRecord['execution'] = null;
   // A hosted child's CurrentWork publisher may correlate this supervisor-owned capture.
-  const correlation = () => captureOperationId(recordPath) ?? operationId;
+  const correlation = () => (published ? captureOperationId(recordPath) : null) ?? operationId;
   const record = (patch: Partial<RunRecord>): RunRecord => ({
-    ...captureIdentity(input),
-    operationId: correlation(),
-    operationGeneration: input.operationGeneration ?? null,
-    sourceId: input.runId,
-    revision: input.revision ?? null,
-    configuredModel: input.configuredModel ?? null,
-    ...(input.configuredProvider !== undefined ? { configuredProvider: input.configuredProvider } : {}),
-    dependencies: input.dependencies ?? null,
-    execution,
-    cpuMeasurement: input.cpuMeasurement ?? null,
-    resources: { localProcessTreeCpu: null, provider: null },
-    terminalHost,
+    ...initialCaptureRecord(input, startedAt, redactor !== null), operationId: correlation(), execution, terminalHost,
     tmux: tmuxSocketPath ? { socketPath: tmuxSocketPath, sessions: [...sessions] } : null,
-    state: 'running',
-    startedAt,
-    endedAt: null,
-    exitCode: null,
-    signal: null,
-    providerSessionId: null,
-    redacted: redactor !== null,
-    streams: streamCoverage(streams),
-    sources: [],
-    omissions: [],
-    ...patch,
+    streams: streamCoverage(streams), ...patch,
   });
-  writeAtomic(recordPath, JSON.stringify(record({}), null, 2));
+  const publish = () => {
+    stage.publish(recordPath, JSON.stringify(record({}), null, 2));
+    published = true;
+    retireOldRuns(runsDir, now().getTime(), input.runId);
+  };
+  if (!input.deferUntilExecution) { publish(); }
+  let storageFailed = false;
+  let discarded = false;
+  const reportFailure = (error: unknown) => {
+    if (storageFailed) { return; }
+    storageFailed = true;
+    stopCaptureStorage(streams, stage.clear, input.onStorageError, error);
+  };
+  const capture = (action: () => void) => { if (!finished && !storageFailed && !discarded) { bestEffortCapture(action, reportFailure); } };
   return {
     dir,
     runId: input.runId,
+    confirm(observedAt) {
+      if (observedAt) { startedAt = observedAt; }
+      capture(() => { if (!published) { publish(); } else if (observedAt) { refresh(); } });
+    },
+    discard() {
+      if (published || discarded) { return; }
+      discarded = true;
+      try { streams.stdout.discard(); }
+      finally {
+        try { streams.stderr.discard(); }
+        finally { stage.clear(); }
+      }
+    },
     setTerminalHost(host, socket) {
       terminalHost = host; tmuxSocketPath = socket;
-      writeAtomic(recordPath, JSON.stringify(record({}), null, 2));
+      capture(refresh);
     },
     correlateOperation(id) {
       if (finished || correlation()) { return; }
       operationId = id;
-      writeAtomic(recordPath, JSON.stringify(record({ operationId: id }), null, 2));
+      capture(refresh);
     },
     observeExecution(pid, processIdentity) {
       if (finished) { return; }
-      execution = { pid, processIdentity };
-      writeAtomic(recordPath, JSON.stringify(record({}), null, 2));
+      if (pid !== null) { execution = { pid, processIdentity }; }
+      capture(() => { if (!published) { publish(); } else if (pid !== null) { refresh(); } });
     },
     write(stream, chunk) {
-      if (finished) { return; }
-      streams[stream].write(chunk);
+      capture(() => streams[stream].write(chunk));
     },
     addTmuxSession(name) {
       sessions.push(name);
-      writeAtomic(recordPath, JSON.stringify(record({}), null, 2));
+      capture(refresh);
     },
-    retainProviderFile: (source, name) => retainProviderTranscript(dir, source, name, maxBytes, redactor),
+    retainProviderFile: (source, name) => published ? retainProviderTranscript(dir, source, name, maxBytes, redactor) : null,
     finish(result) {
       if (finished) { return finished; }
-      streams.stdout.close();
-      streams.stderr.close();
-      finished = record({
-        state: 'exited',
-        endedAt: now().toISOString(),
-        exitCode: result.exitCode,
-        signal: result.signal,
-        providerSessionId: result.providerSessionId ?? null,
-        sources: [...(result.sources ?? [])],
-        omissions: [...(result.omissions ?? [])],
-        resources: result.resources ?? { localProcessTreeCpu: null, provider: null },
-        ...(result.cpuMeasurement === undefined ? {} : { cpuMeasurement: result.cpuMeasurement }),
-      });
-      writeAtomic(recordPath, JSON.stringify(finished, null, 2));
+      capture(() => Object.values(streams).forEach(stream => stream.close()));
+      stage.clear();
+      finished = record(captureExit(result, now().toISOString(), storageFailed));
+      if (published) { bestEffortCapture(() => writeAtomic(recordPath, JSON.stringify(finished, null, 2)), reportFailure); }
       return finished;
     },
+  };
+}
+
+function bestEffortCapture(action: () => void, onError: (_error: unknown) => void): void {
+  try { action(); } catch (error) { onError(error); }
+}
+function stopCaptureStorage(streams: Record<RunStreamName, StreamWriter>, clearStage: () => void,
+  onError: OpenRunCaptureInput['onStorageError'], error: unknown): void {
+  for (const stream of Object.values(streams)) {
+    try { stream.discard(); } catch { /* Report the original error. */ }
+  }
+  clearStage();
+  try { onError?.(error); } catch { /* Logging cannot block the launch. */ }
+}
+
+function initialCaptureRecord(input: OpenRunCaptureInput, startedAt: string, redacted: boolean) {
+  return {
+    ...captureIdentity(input), startedAt, redacted, cpuMeasurement: input.cpuMeasurement ?? null,
+    resources: { localProcessTreeCpu: null, provider: null }, state: 'running' as const,
+    endedAt: null, exitCode: null, signal: null, providerSessionId: null, sources: [], omissions: [],
+  };
+}
+
+function captureExit(result: FinishRunInput, endedAt: string, storageFailed: boolean): Partial<RunRecord> {
+  const sources = [...(result.sources ?? [])];
+  const omissions = [...(result.omissions ?? [])];
+  if (storageFailed) {
+    for (const [index, source] of sources.entries()) {
+      if (source.kind !== 'provider-transcript') { sources[index] = { ...source, complete: false }; }
+    }
+    omissions.push('Run history storage failed while capturing output.');
+  }
+  return {
+    state: 'exited', endedAt, exitCode: result.exitCode, signal: result.signal,
+    providerSessionId: result.providerSessionId ?? null, sources, omissions,
+    resources: result.resources ?? { localProcessTreeCpu: null, provider: null },
+    ...(result.cpuMeasurement === undefined ? {} : { cpuMeasurement: result.cpuMeasurement }),
   };
 }
 
@@ -494,6 +479,12 @@ function captureIdentity(input: OpenRunCaptureInput) {
     family: input.identity.family,
     runner: input.identity.runner ?? null,
     attempt: input.identity.attempt,
+    operationGeneration: input.operationGeneration ?? null,
+    sourceId: input.runId,
+    revision: input.revision ?? null,
+    configuredModel: input.configuredModel ?? null,
+    ...(input.configuredProvider !== undefined ? { configuredProvider: input.configuredProvider } : {}),
+    dependencies: input.dependencies ?? null,
     hostFallbackReason: input.hostFallbackReason ?? null,
     supervisorPid: input.supervisorPid ?? process.pid,
   } as const;

@@ -1,7 +1,7 @@
 import type { MissionStore, MissionVersion } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
 import type { ReviewLoopState, ReviewStatePort } from './ports/review-round.js';
-import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause } from '../domain/mission-workflow.js';
+import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause, type ReviewRepairTransitionDecision } from '../domain/mission-workflow.js';
 import { agentFamily } from '../domain/agents.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 import { missionId, type Mission } from '../domain/mission.js';
@@ -73,11 +73,15 @@ interface VerifiedRepairCandidate {
   readonly revision: string;
 }
 
+type RepairReviewerAssignment = { reviewer: ReviewRound['reviewer']; eligibility: ConfiguredReviewerEligibility };
+
 export type ReviewRepairTransition =
   | { readonly destination: 'active'; readonly sourceStage: WorkflowReturnStage;
+      readonly expectedVersion?: MissionVersion;
       readonly cause?: Exclude<ReboundCause, { kind: 'integration-gate-failure' }> }
   | { readonly destination: 'review'; readonly reviewerEligibility?: ConfiguredReviewerEligibility;
-      readonly verifiedCandidate?: VerifiedRepairCandidate };
+      readonly verifiedCandidate?: VerifiedRepairCandidate;
+      readonly rerouteReviewer?: (_round: ReviewRound) => RepairReviewerAssignment };
 
 /** Persist review repair boundaries before any repair or resumed review work. */
 export async function transitionReviewRepair(
@@ -86,9 +90,10 @@ export async function transitionReviewRepair(
   implementer: string,
   store: Pick<MissionStore, 'load'>,
   lifecycle: Pick<MissionLifecycleService, 'transition'> | null | undefined,
-): Promise<void> {
+): Promise<ReviewRound['reviewer'] | undefined> {
   const loaded = await store.load(missionId(slug));
   if (loaded.kind !== 'found') { throw new Error(`Mission ${slug} is unavailable for review repair`); }
+  assertReviewRepairVersion(slug, transition, loaded.version);
   const { mission } = loaded;
   const occurredAt = new Date().toISOString();
   const decision = reviewRepairTransitionDecision(mission, transition.destination, agentFamily(implementer), occurredAt,
@@ -101,18 +106,49 @@ export async function transitionReviewRepair(
     return;
   }
   if (!lifecycle) { throw new Error(`Mission ${slug} has no lifecycle service for review repair`); }
+  const { command, actor, reviewer } = prepareRepairTransition(transition, decision);
   const result = await lifecycle.transition({
     operationId: `review-repair:${slug}:${transition.destination}`,
     missionId: mission.id,
     expectedVersion: loaded.version,
     capabilities: new Set(['mission:transition']),
-    command: verified ? bindVerifiedCandidate(decision.command, verified) : decision.command,
-    actor: decision.actor,
+    command,
+    actor,
     occurredAt,
     idempotencyKey: `review-repair:${slug}:${transition.destination}:${loaded.version}`,
     ...(transition.destination === 'active' ? { workflowReturn: transition.sourceStage } : {}),
   });
   if (result.status !== 'completed') { throw new Error(result.error?.message ?? `Mission ${slug} review repair transition failed`); }
+  return reviewer;
+}
+
+function prepareRepairTransition(transition: ReviewRepairTransition,
+  decision: Extract<ReviewRepairTransitionDecision, { kind: 'transition' }>) {
+  if (transition.destination !== 'review') { return { ...decision, reviewer: undefined }; }
+  const { verifiedCandidate, rerouteReviewer } = transition;
+  const command = verifiedCandidate ? bindVerifiedCandidate(decision.command, verifiedCandidate) : decision.command;
+  const rerouted = rerouteReviewer && command.type === 'submit-for-review'
+    ? rerouteRepairSubmission(command, rerouteReviewer) : null;
+  if (rerouted) { return { command: rerouted.command, actor: rerouted.reviewer, reviewer: rerouted.reviewer }; }
+  return { command, actor: decision.actor, reviewer: undefined };
+}
+
+/** A repair can change who authored the candidate before its reviewer has acted. */
+function rerouteRepairSubmission(command: Extract<MissionCommand, { type: 'submit-for-review' }>,
+  reroute: NonNullable<Extract<ReviewRepairTransition, { destination: 'review' }>['rerouteReviewer']>) {
+  const round = currentReviewRound(command.review);
+  if (round.decision || round.reviewer !== round.implementer) { return null; }
+  const { reviewer, eligibility } = reroute(round);
+  const review = bindPreparedReviewRevision(command.review, round.subject.revision, {
+    reviewer, implementer: round.implementer, startedAt: round.startedAt,
+  });
+  return { reviewer, command: { ...command, review, reviewerEligibility: eligibility } };
+}
+
+function assertReviewRepairVersion(slug: string, transition: ReviewRepairTransition, actualVersion: MissionVersion): void {
+  if (transition.destination === 'active' && transition.expectedVersion !== undefined && actualVersion !== transition.expectedVersion) {
+    throw new Error(`Mission ${slug} changed before review repair. Retry px review ${slug}.`);
+  }
 }
 
 /** Rebind only the undecided subject the pre-review repair started from. */

@@ -10,13 +10,16 @@ import type { ProcessTreeCpuObservation } from '../../application/run-history-ty
 import { createOutputWatchdog, type NoOutputWatchdog } from './output-watchdog.js';
 import { wrapWithBubblewrap } from './bubblewrap.js';
 import { settleOnExit } from '../config/child-exit.js';
-import { isSea } from 'node:sea';
 import { DECISION_CREDENTIAL_ENV } from '../../domain/decision-credentials.js';
-import { DEEPINFRA_API_KEY, withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
+import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
+import { assertDispatchAdmission, awaitDispatchAdmission, runTerminalRelay, SpawnAdmissionRefusedError, stopOnAbort, type HostPresentation, type TerminalHost } from './terminal-command-handoff.js';
+import { observeWrappedTermination } from './process-exit-observer.js';
+import { openProviderDispatchChannel, withUnconfirmedStartError } from './provider-dispatch-channel.js';
+import type { CliInvocation } from './cli-invocation.js';
+
+export { SpawnAdmissionRefusedError, type HostPresentation, type TerminalHost } from './terminal-command-handoff.js';
 
 export const DEFAULT_MAX_TAIL_BYTES = 64 * 1024;
-
-type ChunkType = Buffer | string;
 
 export interface SpawnTeeResult {
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
@@ -60,6 +63,13 @@ export interface SpawnTeeOptions {
   env?: NodeJS.ProcessEnv;
   /** Scoped OpenCode credential, resolved by the admitted run immediately before spawning. */
   deepInfraKey?: string;
+  /** Recheck a conditional launch after setup, immediately before dispatch. */
+  admitSpawn?: () => Promise<boolean>;
+  dispatchObserver?: CliInvocation & { onRefusal(): void };
+  /** Cancel any dispatch still waiting for conditional admission. */
+  launchSignal?: AbortSignal;
+  /** Track a host or wrapper before its conditional provider start is confirmed. */
+  onHostSpawn?: (_child: SupervisedChild) => void;
   /**
    * Unref the child and its piped stdio so a long-running child cannot keep
    * the host process alive. Used by board fire-and-forget dispatch, where the
@@ -112,85 +122,15 @@ export function processTreeMeasurement(launch: { command: string; args: string[]
   };
 }
 
-/** Carry a child's actual cancellation signal across wrappers with numeric-only exit status. */
-function observeWrappedTermination(launch: { command: string; args: string[] }, temporaryRoot = os.tmpdir()) {
-  let directory: string;
-  try { directory = fs.mkdtempSync(path.join(temporaryRoot, 'px-process-exit-')); }
-  catch { return null; }
-  const report = path.join(directory, 'signal');
-  const workerArgs = isSea() ? ['--process-exit-observer'] : ['--input-type=module', '-e', OBSERVER_PROGRAM, '--'];
-  return {
-    launch: { command: process.execPath, args: [...workerArgs, report, launch.command, ...launch.args] },
-    finish(status: number | null = null): NodeJS.Signals | null {
-      try {
-        const signal = fs.readFileSync(report, 'utf8');
-        return (signal === 'SIGINT' || signal === 'SIGTERM') && status === 128 + os.constants.signals[signal] ? signal : null;
-      } catch { return null; }
-      finally { try { fs.rmSync(directory, { recursive: true, force: true }); } catch {} }
-    },
-  };
-}
-
-/** Observe the child directly while leaving its streams and wrapper exit status intact. */
-export function runProcessExitObserver(report: string, command: string, args: string[]): Promise<number> {
-  return waitForObservedExit(report, command, args, childProcess.spawn, fs, os.constants.signals);
-}
-
-// Keep this function self-contained. The normal Node launcher runs it directly
-// without loading the CLI or inheriting a source loader from the parent.
-function waitForObservedExit(report: string, command: string, args: string[], spawnChild: typeof childProcess.spawn,
-  files: Pick<typeof fs, 'writeFileSync' | 'renameSync'>, signals: typeof os.constants.signals): Promise<number> {
-  return new Promise(resolve => {
-    const child = spawnChild(command, args, { stdio: 'inherit' });
-    const handlers = {
-      SIGINT() { child.kill('SIGINT'); },
-      SIGTERM() { child.kill('SIGTERM'); },
-    };
-    process.on('SIGINT', handlers.SIGINT);
-    process.on('SIGTERM', handlers.SIGTERM);
-    child.once('close', (status, signal) => {
-      process.off('SIGINT', handlers.SIGINT);
-      process.off('SIGTERM', handlers.SIGTERM);
-      try {
-        const pending = `${report}.tmp`;
-        files.writeFileSync(pending, signal ?? '', { flag: 'wx' });
-        files.renameSync(pending, report);
-      } catch { /* The wrapper may have already stopped. */ }
-      resolve(status ?? (signal ? 128 + signals[signal] : 1));
-    });
-    child.once('error', (error: NodeJS.ErrnoException) => {
-      console.error(error.message);
-      resolve(error.code === 'ENOENT' ? 127 : 126);
-    });
-  });
-}
-
-const OBSERVER_PROGRAM = `
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import { constants } from 'node:os';
-const [, report, command, ...args] = process.argv;
-process.exitCode = await (${waitForObservedExit.toString()})(report, command, args, spawn, fs, constants.signals);
-`;
-
-/** Readable presentation a host should give the launch's stdout inside its visible terminal. */
-export type HostPresentation = 'claude-stream';
-
-export interface TerminalHost {
-  /**
-   * Deliver `input` as the command's stdin followed by EOF. When credentialInput
-   * is set, the host receives the credential through its own stdin separately.
-   */
-  host(_launch: { command: string; args: string[]; input?: Buffer }, _context: { cwd: string; env: NodeJS.ProcessEnv; presentation?: HostPresentation; credentialInput?: 'provider' }): { command: string; args: string[]; cleanup(): void };
-}
-
+export type OutputLossSource = 'provider-pipe' | 'terminal-relay';
 export interface OutputCapture {
   write(_stream: 'stdout' | 'stderr', _chunk: Buffer): void;
+  noteOutputLoss?(_source: OutputLossSource): void;
 }
 
 export class TailBuffer {
   maxBytes: number;
-  chunks: ChunkType[];
+  chunks: (Buffer | string)[];
   size: number;
 
   constructor(maxBytes: number) {
@@ -199,7 +139,7 @@ export class TailBuffer {
     this.size = 0;
   }
 
-  push(chunk: ChunkType): void {
+  push(chunk: Buffer | string): void {
     this.chunks.push(chunk);
     this.size += chunk.length;
     while (this.size > this.maxBytes && this.chunks.length > 0) {
@@ -232,8 +172,6 @@ interface FinishPayload {
   stdout: string;
   stderr: string;
   error: unknown | null;
-  startedAt?: string;
-  endedAt?: string;
 }
 
 function outputDeadlineEnabled(watchdog: NoOutputWatchdog | null) { return Number.isFinite(watchdog?.maxNoOutputMs) && (watchdog?.maxNoOutputMs ?? 0) > 0; }
@@ -302,26 +240,28 @@ function forwardOutput(chunk: Buffer, stream: 'stdout' | 'stderr', tail: TailBuf
   if (sink && typeof sink.write === 'function') { sink.write(chunk); }
 }
 
-function spawnCapturedChild(launch: { command: string; args: string[] }, spawnOptions: SpawnOptions, env: NodeJS.ProcessEnv, detached: boolean, onSpawn: SpawnTeeOptions['onSpawn'], unrefChild: boolean, inputBytes: Buffer | null, stdinPolicy: 'inherit' | 'ignore'): ChildProcess {
+function unrefCapturedChild(child: SupervisedChild): void {
+  child.unref();
+  (child.stdout as { unref?: () => void } | null)?.unref?.();
+  (child.stderr as { unref?: () => void } | null)?.unref?.();
+}
+
+function spawnCapturedChild(launch: { command: string; args: string[] }, spawnOptions: SpawnOptions, env: NodeJS.ProcessEnv, detached: boolean, onSpawn: SpawnTeeOptions['onSpawn'], unrefChild: boolean, input: Buffer | 'relay' | null, stdinPolicy: 'inherit' | 'ignore'): SupervisedChild {
   const child = childProcess.spawn(launch.command, launch.args, {
-    ...spawnOptions, env, ...(detached ? { detached: true } : {}), stdio: [inputBytes ? 'pipe' : stdinPolicy, 'pipe', 'pipe'],
+    ...spawnOptions, env, ...(detached ? { detached: true } : {}), stdio: [input ? 'pipe' : stdinPolicy, 'pipe', 'pipe'],
   }) as SupervisedChild;
   if (detached) {
     child.terminateTree = signal => {
       try { if (child.pid) { process.kill(-child.pid, signal); } } catch { try { child.kill(signal); } catch {} }
     };
   }
-  if (inputBytes) {
+  if (input) {
     // An early child exit can close stdin before the prompt is flushed.
     child.stdin?.on('error', () => { /* reported through the exit status */ });
-    child.stdin?.end(inputBytes);
+    if (input !== 'relay') { child.stdin?.end(input); }
   }
   onSpawn?.(child);
-  if (unrefChild) {
-    child.unref();
-    (child.stdout as { unref?: () => void } | null)?.unref?.();
-    (child.stderr as { unref?: () => void } | null)?.unref?.();
-  }
+  if (unrefChild) { unrefCapturedChild(child); }
   return child;
 }
 
@@ -345,16 +285,17 @@ function childEnvironment(spawnOptions: SpawnOptions, resolvedCwd: string,
 
 function measuredLaunch(command: string, args: string[], resolvedCwd: string,
   configuration: ParallixConfiguration, stdinPath: string | undefined,
-  resourceBoundary: SpawnTeeOptions['resourceBoundary'], terminalHost: TerminalHost | undefined, presentation: HostPresentation | undefined) {
+  resourceBoundary: SpawnTeeOptions['resourceBoundary'], terminalHost: TerminalHost | undefined, presentation: HostPresentation | undefined,
+  confirmStart: boolean, observer: SpawnTeeOptions['dispatchObserver']) {
   const evidence: { termination?: ReturnType<typeof observeWrappedTermination> } = {};
   const confined = wrapWithBubblewrap(command, args, resolvedCwd, configuration, launch => {
     // The sandbox's wait also flattens signals. Observe its child from inside
     // the configured confinement, using the existing writable /tmp bind.
-    evidence.termination = observeWrappedTermination(launch, '/tmp');
+    evidence.termination = observeWrappedTermination(launch, '/tmp', confirmStart, observer);
     return evidence.termination?.launch ?? launch;
   });
-  const wrapped = resourceBoundary || (terminalHost && presentation);
-  const outer = wrapped && !evidence.termination ? observeWrappedTermination(confined) : null;
+  const wrapped = resourceBoundary || (terminalHost && presentation) || confirmStart;
+  const outer = wrapped && !evidence.termination ? observeWrappedTermination(confined, undefined, confirmStart, observer) : null;
   const observed = routeStdin(outer?.launch ?? confined, stdinPath);
   let cpu: ReturnType<typeof processTreeMeasurement> = null;
   try { cpu = processTreeMeasurement(observed, resourceBoundary); }
@@ -362,99 +303,21 @@ function measuredLaunch(command: string, args: string[], resolvedCwd: string,
   return { cpu, termination: evidence.termination ?? outer, launch: cpu?.launch ?? observed };
 }
 
-function hostedLaunch(terminalHost: TerminalHost | undefined, launch: { command: string; args: string[] },
-  inputBytes: Buffer | null, resolvedCwd: string, env: NodeJS.ProcessEnv, hostPresentation: HostPresentation | undefined, deepInfraKey: string | undefined) {
-  if (!terminalHost) { return null; }
-  return terminalHost.host({ ...launch, ...(inputBytes ? { input: inputBytes } : {}) },
-    { cwd: resolvedCwd, env, ...(hostPresentation ? { presentation: hostPresentation } : {}), ...(deepInfraKey ? { credentialInput: 'provider' } : {}) });
-}
-
-function scopedLaunchInput(env: NodeJS.ProcessEnv, hosted: boolean, input: Buffer | null, deepInfraKey: string | undefined): Buffer | null {
-  if (hosted) { return deepInfraKey ? Buffer.from(deepInfraKey) : null; }
-  if (deepInfraKey) { env[DEEPINFRA_API_KEY] = deepInfraKey; }
-  return input;
-}
-
-export function spawnAndTee(command: string, args: string[], options: SpawnTeeOptions = {}): Promise<SpawnTeeResult> {
-  const {
-    configuration = DEFAULT_CONFIGURATION,
-    stdoutSink = process.stdout,
-    stderrSink = process.stderr,
-    maxTailBytes = DEFAULT_MAX_TAIL_BYTES,
-    noOutputWatchdog = null,
-    unrefChild = false,
-    onSpawn,
-    terminalHost,
-    deepInfraKey,
-    capture,
-    hostPresentation,
-    input,
-    stdinPath,
-    stdinPolicy = 'inherit',
-    resourceBoundary,
-    onProcessTreeCpu,
-    ...spawnOptions
-  } = options;
-
-  return new Promise((resolve) => {
-    const stdoutTail = new TailBuffer(maxTailBytes);
-    const stderrTail = new TailBuffer(maxTailBytes);
-    let settled = false;
-    const startTime = Date.now();
-    const resolvedCwd = path.resolve((spawnOptions.cwd as string) || process.cwd());
-    const env = childEnvironment(spawnOptions as SpawnOptions, resolvedCwd, resourceBoundary);
-    // Guard construction errors deliberately reject this launch. An available
-    // but broken Bubblewrap guard must never retry the child unsandboxed.
-    const measured = measuredLaunch(command, args, resolvedCwd, configuration, stdinPath, resourceBoundary,
-      terminalHost, hostPresentation);
-    const cpu = measured.cpu;
-    const inputBytes = input === undefined ? null : Buffer.from(input);
-    let hosted: ReturnType<TerminalHost['host']> | null = null;
-    try {
-      hosted = hostedLaunch(terminalHost, measured.launch, inputBytes, resolvedCwd, env, hostPresentation, deepInfraKey);
-    } catch (err) {
-      cpu?.finish();
-      measured.termination?.finish();
-      const now = new Date().toISOString();
-      resolve({ status: null, signal: null, stdout: '', stderr: '', error: err, startedAt: now, endedAt: now });
-      return;
-    }
-    const launch = hosted ?? measured.launch;
-
-    const hasNoOutputDeadline = outputDeadlineEnabled(noOutputWatchdog);
-    const detached = hasNoOutputDeadline || Boolean(resourceBoundary);
-    let child: ChildProcess;
-    try {
-      const childInput = scopedLaunchInput(env, Boolean(hosted), inputBytes, deepInfraKey);
-      child = spawnCapturedChild(launch, spawnOptions as SpawnOptions, env, detached, onSpawn, unrefChild, childInput, stdinPolicy);
-    } catch (err) {
-      cpu?.finish();
-      measured.termination?.finish();
-      hosted?.cleanup();
-      resolve({
-        status: null, signal: null, stdout: '', stderr: '', error: err,
-        startedAt: new Date(startTime).toISOString(), endedAt: new Date().toISOString()
-      });
-      return;
-    }
-
+function captureChildExit(child: ChildProcess, launch: { command: string; args: string[]; startTime: number; detached: boolean },
+  { stdoutSink = process.stdout, stderrSink = process.stderr, maxTailBytes, noOutputWatchdog = null, capture }: SpawnTeeOptions) {
+  const { command, args, startTime, detached } = launch;
+  const hasNoOutputDeadline = outputDeadlineEnabled(noOutputWatchdog);
+  let settled = false;
+  return new Promise<FinishPayload>(resolve => {
+    const stdoutTail = new TailBuffer(maxTailBytes ?? DEFAULT_MAX_TAIL_BYTES);
+    const stderrTail = new TailBuffer(maxTailBytes ?? DEFAULT_MAX_TAIL_BYTES);
     const supervisor = superviseOutput(child, noOutputWatchdog, hasNoOutputDeadline, detached, command, args, startTime);
 
     const finish = (payload: FinishPayload): void => {
-      if (settled) {return;}
+      if (settled) { return; }
       settled = true;
-      try { hosted?.cleanup(); } catch { /* a failed host cleanup must not mask the launch result */ }
       supervisor.clear();
-      payload.startedAt = new Date(startTime).toISOString();
-      payload.endedAt = new Date().toISOString();
-      const processTreeCpu = cpu?.finish() ?? null;
-      if (processTreeCpu) { try { onProcessTreeCpu?.(processTreeCpu); } catch {} }
-      const completed = { ...payload, ...(resourceBoundary ? { processTreeCpu } : {}) };
-      const observedSignal = measured.termination?.finish(payload.error ? null : payload.status);
-      // Keep wrapper-specific launch classification and expose observed child
-      // cancellation separately. The watchdog still owns a liveness timeout.
-      const restored = !payload.signal && !payload.error ? observedSignal : null;
-      resolve({ ...completed, ...(restored ? { signal: restored } : {}), failureReason: normalizeProviderFailure(completed as SpawnTeeResult) } as SpawnTeeResult);
+      resolve(payload);
     };
 
     child.stdout?.on('data', (chunk: Buffer) => forwardOutput(chunk, 'stdout', stdoutTail, stdoutSink, supervisor, capture));
@@ -481,6 +344,157 @@ export function spawnAndTee(command: string, args: string[], options: SpawnTeeOp
     };
     child.on('close', settle);
     // A liveness timeout keeps its group escalation; only a normal exit settles early.
-    settleOnExit(child, settle, { terminating: () => supervisor.timedOut });
+    settleOnExit(child, settle, { terminating: () => supervisor.timedOut, onTruncated: () => capture?.noteOutputLoss?.('provider-pipe') });
   });
+}
+
+function capturedResult(payload: FinishPayload, startTime: number, termination: ReturnType<typeof observeWrappedTermination>,
+  resourceBoundary: SpawnTeeOptions['resourceBoundary'], processTreeCpu: ProcessTreeCpuObservation | null): SpawnTeeResult {
+  const completed = { ...payload, startedAt: new Date(startTime).toISOString(), endedAt: new Date().toISOString(),
+    ...(resourceBoundary ? { processTreeCpu } : {}) };
+  const observedSignal = termination?.finish(payload.error ? null : payload.status);
+  const restored = !payload.signal && !payload.error ? observedSignal : null;
+  return { ...completed, ...(restored ? { signal: restored } : {}), failureReason: normalizeProviderFailure(completed) };
+}
+
+export async function spawnAndTee(command: string, args: string[], options: SpawnTeeOptions = {}): Promise<SpawnTeeResult> {
+  const prepared = prepareCapturedLaunch(command, args, options);
+  const { measured, launch, relayed } = prepared;
+  const { resourceBoundary, onProcessTreeCpu, admitSpawn } = options;
+  const address = measured.termination?.dispatchAddress;
+  const dispatch = providerDispatch(options);
+  let hosted: ReturnType<TerminalHost['host']> | null = null;
+  const cleanup = () => {
+    dispatch.close();
+    try { hosted?.cleanup(); } catch { /* Cleanup cannot mask the launch outcome. */ }
+    return measured.cpu?.finish() ?? null;
+  };
+  const { startTime } = launch.details;
+  try {
+    hosted = prepareTerminalHost(prepared);
+    if (admitSpawn) { await dispatch.admit(); }
+    if (address) { await dispatch.listen(address); }
+    const payload = relayed ? await captureTerminalRelay(hosted, launch, options, dispatch, measured.launch)
+      : await dispatch.run(hosted ?? measured.launch, hosted ? { ...launch, input: null } : launch).exit;
+    const observed = await dispatch.verifyResult(payload);
+    const processTreeCpu = cleanup();
+    reportProcessTreeCpu(processTreeCpu, onProcessTreeCpu);
+    return capturedResult(observed, startTime, measured.termination, resourceBoundary, processTreeCpu);
+  } catch (error) {
+    cleanup();
+    measured.termination?.finish();
+    if (dispatch.isRefusal(error)) { throw error; }
+    return { status: null, signal: null, stdout: '', stderr: '', error,
+      startedAt: new Date(startTime).toISOString(), endedAt: new Date().toISOString() };
+  }
+}
+
+function reportProcessTreeCpu(receipt: ProcessTreeCpuObservation | null, report: SpawnTeeOptions['onProcessTreeCpu']) {
+  if (receipt) { try { report?.(receipt); } catch {} }
+}
+
+function prepareTerminalHost({ measured, launch, terminalHost, relayed, resolvedCwd, hostPresentation }: ReturnType<typeof prepareCapturedLaunch>) {
+  return terminalHost?.host({ ...measured.launch, ...(launch.input && !relayed ? { input: launch.input } : {}) },
+    { cwd: resolvedCwd, env: launch.env, presentation: hostPresentation, ...(relayed ? { streamInput: 'output' } : {}) }) ?? null;
+}
+
+function prepareCapturedLaunch(command: string, args: string[], options: SpawnTeeOptions) {
+  const {
+    configuration = DEFAULT_CONFIGURATION, stdoutSink, stderrSink, maxTailBytes, capture, noOutputWatchdog = null,
+    unrefChild = false, onSpawn, terminalHost, deepInfraKey, admitSpawn, dispatchObserver, launchSignal: _launchSignal, onHostSpawn,
+    hostPresentation, input, stdinPath, stdinPolicy = 'inherit', resourceBoundary, onProcessTreeCpu: _onProcessTreeCpu,
+    ...spawnOptions
+  } = options;
+
+  const startTime = Date.now();
+  const resolvedCwd = path.resolve((spawnOptions.cwd as string) || process.cwd());
+  const env = childEnvironment(spawnOptions as SpawnOptions, resolvedCwd, resourceBoundary);
+  const confirmStart = Boolean(admitSpawn || deepInfraKey || dispatchObserver);
+  const relayed = Boolean(terminalHost && confirmStart);
+  // Guard construction errors deliberately reject this launch.
+  const measured = measuredLaunch(command, args, resolvedCwd, configuration, stdinPath, resourceBoundary,
+    terminalHost, hostPresentation, confirmStart, dispatchObserver);
+  const detached = outputDeadlineEnabled(noOutputWatchdog) || Boolean(resourceBoundary) || confirmStart;
+  const details = { command, args, startTime, detached };
+  const sinks = { stdoutSink, stderrSink, maxTailBytes, noOutputWatchdog, capture };
+  const inputBytes = input === undefined ? null : Buffer.from(input);
+  const launch = { spawnOptions, env, details, sinks, onSpawn: confirmStart ? onHostSpawn : onSpawn,
+    unrefChild, input: inputBytes, stdinPolicy };
+  return { measured, launch, terminalHost, relayed, resolvedCwd, hostPresentation };
+}
+
+function providerDispatch(options: SpawnTeeOptions) {
+  const { admitSpawn, launchSignal, deepInfraKey, onSpawn, dispatchObserver } = options;
+  const admission: { failure?: { error: unknown } } = {};
+  let channel: Awaited<ReturnType<typeof openProviderDispatchChannel>> | undefined;
+  let provider: SupervisedChild | undefined;
+  let hostRunning = () => true;
+  const admit = async () => {
+    try { await awaitDispatchAdmission(admitSpawn ?? (() => Promise.resolve(true)), launchSignal); }
+    catch (error) { admission.failure = { error }; throw error; }
+  };
+  return {
+    admit,
+    async listen(address: string) {
+      channel = await openProviderDispatchChannel(address, async () => {
+        await admit();
+        assertDispatchAdmission(hostRunning(), launchSignal);
+        return deepInfraKey ?? null;
+      }, () => { if (provider) { onSpawn?.(provider); } }, launchSignal);
+    },
+    run(launch: { command: string; args: string[] }, input: CaptureLaunchOptions, stillHosted?: () => boolean) {
+      if (stillHosted) { hostRunning = stillHosted; }
+      assertDispatchAdmission(true, launchSignal);
+      const { child, exit } = spawnAndCapture(launch, input);
+      provider = child;
+      stopOnAbort(child, exit, channel?.stopSignal ?? launchSignal);
+      return { child, exit: exit.then(async payload => {
+        const outcome = await channel?.outcome();
+        if (outcome === 'refused') {
+          try { dispatchObserver?.onRefusal(); assertDispatchAdmission(false); }
+          catch (error) { admission.failure = { error }; }
+        }
+        if (outcome !== 'started' && admission.failure) { throw admission.failure.error; }
+        return channel?.startFailure ? { ...payload, status: null, error: channel.startFailure.error } : payload;
+      }) };
+    },
+    async verifyResult(payload: FinishPayload) {
+      const outcome = await channel?.outcome();
+      if (channel && outcome !== 'started' && payload.status === 0) { throw new Error('Missing provider start observation'); }
+      return channel && outcome !== 'started' && admitSpawn && !dispatchObserver ? withUnconfirmedStartError(payload) : payload;
+    },
+    isRefusal: (error: unknown) => error instanceof SpawnAdmissionRefusedError || admission.failure?.error === error,
+    close() { channel?.close(); },
+  };
+}
+
+interface CaptureLaunchOptions {
+  spawnOptions: SpawnOptions;
+  env: NodeJS.ProcessEnv;
+  details: Parameters<typeof captureChildExit>[1];
+  sinks: SpawnTeeOptions;
+  onSpawn: SpawnTeeOptions['onSpawn'];
+  unrefChild: boolean;
+  input: Buffer | 'relay' | null;
+  stdinPolicy: 'inherit' | 'ignore';
+}
+
+function spawnAndCapture(launch: { command: string; args: string[] }, options: CaptureLaunchOptions) {
+  const { spawnOptions, env, details, sinks, onSpawn, unrefChild, input, stdinPolicy } = options;
+  const child = spawnCapturedChild(launch, spawnOptions, env, details.detached, onSpawn, unrefChild, input, stdinPolicy);
+  return { child, exit: captureChildExit(child, details, sinks) };
+}
+
+function captureTerminalRelay(hosted: ReturnType<TerminalHost['host']> | null, launch: CaptureLaunchOptions,
+  options: SpawnTeeOptions, dispatch: ReturnType<typeof providerDispatch>, provider: { command: string; args: string[] }) {
+  if (!hosted?.handoff) { throw new Error('Terminal host cannot relay provider output'); }
+  assertDispatchAdmission(true, options.launchSignal);
+  const { sinks } = launch;
+  const { child, exit } = spawnAndCapture(hosted, { ...launch, input: 'relay', stdinPolicy: 'ignore', sinks: { ...sinks, capture: undefined, noOutputWatchdog: null } });
+  return runTerminalRelay(child, exit, hosted.handoff, options.launchSignal, sinks.noOutputWatchdog?.maxNoOutputMs,
+    () => sinks.capture?.noteOutputLoss?.('terminal-relay'), async (hostRunning, pane) => {
+      if (options.admitSpawn) { await dispatch.admit(); }
+      if (!hostRunning()) { return null; }
+      return dispatch.run(provider, { ...launch, sinks: { ...sinks, stdoutSink: pane, stderrSink: pane } }, hostRunning);
+    });
 }

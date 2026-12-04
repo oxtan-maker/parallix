@@ -58,12 +58,11 @@ export const KNOWN_COMMANDS: string[] = [
   'diff',
   'history',
   'attach',
-  'github-publish-status',
   'ui',
   'web',
 ];
 
-const READ_ONLY_COMMANDS = new Set(['config', 'ui', 'web', 'github-publish-status', 'audit-legacy', 'history', 'attach']);
+const READ_ONLY_COMMANDS = new Set(['config', 'ui', 'web', 'audit-legacy', 'history', 'attach']);
 export const MISSION_TERMINAL_COMMANDS = new Set(['active', 'review', 'integrate', 'recover', 'verify']);
 
 export type Command = (_args: string[], _options?: Record<string, unknown>) => unknown;
@@ -310,7 +309,6 @@ ${fmt.bold('Advanced Commands:')}
   verdict approve|request-changes --actor <f> [--finding <id> --summary <t> ...]  Record this round's review decision.
   resolve --actor <f> --finding <id> --fixed <e>|--disputed <r>  Record the implementer's answer to each finding.
         Every write resolves its own current version; pass \`--expected-version <n>\` only to pin it.
-  github-publish-status  Show github-publish publication engine status (local head, published head, awaiting/verified-blocked/failed). No-op when the mode is disabled.
   lead [<slug>...] [--once] [--poll <s>] [--budget <n>] [--dry-run]  Work active, review, and integration missions from the board's needs-attention queue; refined missions stay for operator activation. Press the action each item offers, then give a stuck mission a fresh agent in its worktree. Attempts are per failure; integration landing stays human-owned. Judgment consults the configured decision provider before fresh recovery, with finite budgets and current-state admission. Keeps watching until stopped (default poll 60 seconds); --once takes a single pass and exits.
   import-legacy [--dry-run] [--existing-only] [--reconcile-checkpoints]  Explicit one-way import of the legacy Backlog Markdown tree into the existing Mission aggregate. Use --existing-only to refresh imported missions without ingesting native missions or future backlog inputs. Commit any refreshed task-body archive before status or audit. The reconciliation flag uses committed provenance to replace disputed historical checkpoint rows; normal imports never overwrite them.
   audit-legacy [--json]   Classify retired workflow files and report a fail-closed GO/NO-GO migration audit with eight counters.

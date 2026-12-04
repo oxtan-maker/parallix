@@ -35,6 +35,10 @@ export interface MissionWorkspacePort {
   preflight(_slug: string): Promise<boolean>;
   /** The dedicated execute worktree, or `null` when the mission has none. */
   resolveWorktree(_slug: string): Promise<string | null>;
+  /** Current commit in a clean worktree, or `null` when it cannot be finalized. */
+  finalizedRevision(_worktree: string): string | null;
+  /** Whether the two revisions carry the same reviewed change. */
+  sameReviewedChange(_worktree: string, _from: string, _to: string, _targetBranch: string, _sourceBranch?: string): boolean;
   resolveTaskFile(_slug: string, _worktree: string): Promise<TaskFileResolution>;
   /** Backlog lane recorded for the task file, or `null` when unreadable. */
   readTaskStatus(_taskFile: string): Promise<string | null>;
@@ -96,6 +100,8 @@ export interface AgentLaunchRequest {
 export interface AgentLaunchOutcome {
   /** The family that actually ran — may differ from the preselection after a limit-hit fallback. */
   readonly agent: string;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+  readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
   /** The launch already moved the task to `active` and deferred its rebase. */
   readonly rebaseDeferred: boolean;
   /**
@@ -178,11 +184,19 @@ export interface ReviewPreparationRunRequest {
   readonly worktree: string;
   readonly agent: string;
   readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+  readonly lastImplementerRoute?: import('../../domain/agents.js').AgentRoute | null;
+  readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
+  readonly pinnedAgent?: boolean;
   /** Retry after a repair without creating a second workflow authority. */
   readonly force?: boolean;
 }
 
 export interface ReviewPreparationRunResult {
+  readonly implementerLaunch?: {
+    readonly agent: string;
+    readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+    readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
+  };
   readonly failureReason?: import('../../domain/failure-reason.js').FailureReason;
   readonly recoveryAttempted?: boolean;
   readonly recoveryFailure?: import('../../domain/rebound-policy.js').ReboundReason;
@@ -213,11 +227,15 @@ export interface ReviewPreparationExecutionPort {
 
 }
 
-/** Mechanism request for beginning autonomous review after a successful review preparation. */
+/** Mechanism request for running autonomous review on a prepared or recorded round. */
 export interface AutonomousReviewRequest {
   readonly slug: string;
   readonly worktree: string;
   readonly implementer: string;
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+  readonly lastImplementerRoute?: import('../../domain/agents.js').AgentRoute | null;
+  readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
+  readonly isContinue?: boolean;
   /** Explicit reviewer family; absent means automatic selection. */
   readonly reviewer?: string;
   readonly onAgentLaunched?: (_agent: string, _phase: AgentLaunchPhase, _model?: string | null) => Promise<void>;
@@ -236,6 +254,7 @@ export interface ExecuteRepairLaunchPort {
     readonly worktree: string;
     readonly agent: string;
     readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+    readonly pinnedAgent?: boolean;
     readonly prompt: string;
     readonly sessionPolicy?: import('../../domain/session.js').SessionLaunchPolicy;
     readonly onAgentChanged?: (_agent: string, _model?: string | null) => Promise<void>;

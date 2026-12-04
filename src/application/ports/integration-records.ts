@@ -62,12 +62,6 @@ export type IntegrationDecisionServices = Pick<IntegrationMissionServices, 'inte
 
 export type IntegrationMissionServicesFactory = (rootDir: string) => Promise<IntegrationMissionServices>;
 
-export type GithubIntegrationObservation =
-  | { kind: 'pending' | 'closed-unmerged' | 'unexpected-tree'; number: number; base: string }
-  | { kind: 'merged'; number: number; base: string; resultingSha: string }
-  | { kind: 'target-changed'; expected: string; actual: string }
-  | { kind: 'unavailable'; error: string };
-
 export interface IntegrationMissionFacts {
   missionStatus?: MissionStatus;
   missionBrief?: Mission['brief'];

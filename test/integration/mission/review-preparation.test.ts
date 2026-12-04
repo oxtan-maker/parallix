@@ -93,6 +93,15 @@ function writeReviewState(missionDir: fs.PathLike, reviewer: string, implementer
   mock.method(backlog, 'getTaskAssignee', () => implementer);
 }
 
+function mockGitDirectory(worktree: string) {
+  mock.method(git, 'git', (args: Parameters<typeof git.git>[0], options: Parameters<typeof git.git>[1]) => {
+    if (args[0] === '-C' && args[1] === worktree && args[2] === 'rev-parse' && args[3] === '--absolute-git-dir') {
+      return { signal: null, status: 0, stdout: `${path.join(worktree, '.git')}\n`, stderr: '' };
+    }
+    return realGitModule.git(args, options);
+  });
+}
+
 test("verifyReviewPreparation fails when mission directory is not found", () => {
   const result = verifyReviewPreparation('non-existent-slug-999', { executionContext: missionExecutionContext({ missionId: 'non-existent-slug-999', missionWorktree: '/fixture/missing-checkout' }) });
   assert.strictEqual(result.ok, false);
@@ -214,6 +223,7 @@ test("performReviewPreparation skips commit in Step 4 when Backlog transition al
   const slug = 'task-098';
   const worktree = `${reviewPreparationRoot}/fake-worktree`;
   const cpPath = `${reviewPreparationRoot}/fake-worktree/docs/missions/2026/task-098/CP-1.md`;
+  let headAvailable = true;
 
   mock.method(missionUtils, 'findMissionDir', () => `${reviewPreparationRoot}/fake-worktree/docs/missions/2026/task-098`);
   mock.method(missionUtils, 'findMissionArea', () => 'docs');
@@ -222,7 +232,14 @@ test("performReviewPreparation skips commit in Step 4 when Backlog transition al
   mock.method(git, 'getWorktreeStatus', () => []);
   mock.method(git, 'run', () => ({ signal: null, stdout: '', stderr: '',  status: 0 }));
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
-    if (args.includes('rev-parse') && args.includes('HEAD')) return { signal: null,  status: 0, stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '' };
+    if (args.includes('rev-parse') && args.includes('--absolute-git-dir')) {
+      return { signal: null, status: 0, stdout: `${path.join(worktree, '.git')}\n`, stderr: '' };
+    }
+    if (args.includes('rev-parse') && args.includes('HEAD')) {
+      return headAvailable
+        ? { signal: null, status: 0, stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '' }
+        : { signal: null, status: 1, stdout: '', stderr: '' };
+    }
     if (args.includes('origin')) return assert.fail('Should not push to origin');
     if (args.includes('commit')) return assert.fail('Should not commit when diff --cached shows nothing staged');
     // diff --cached --quiet exits 0 = nothing staged
@@ -246,7 +263,7 @@ test("performReviewPreparation skips commit in Step 4 when Backlog transition al
   const result = await performReviewPreparation(slug, { executionContext: missionExecutionContext({ missionId: slug, missionWorktree: worktree }), skipGate: true, missionServicesFn: stubMissionServices() });
   assert.strictEqual(result.ok, true);
 
-  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => ({ signal: null,  status: args.includes('rev-parse') ? 1 : 0, stdout: '', stderr: '' }));
+  headAvailable = false;
   const missingHead = await performReviewPreparation(slug, { executionContext: missionExecutionContext({ missionId: slug, missionWorktree: worktree }), skipGate: true, missionServicesFn: stubMissionServices() });
   assert.equal(missingHead.ok, false);
   assert.ok(missingHead.error);
@@ -513,6 +530,7 @@ for (const missing of ['contract', 'checkpoint'] as const) {
     mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
     mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
     mock.method(git, 'getWorktreeStatus', () => []);
+    mockGitDirectory(worktree);
     mock.method(backlog, 'resolveTaskFile', () => ({ ok: true as const, taskFile: '/tmp/fake-task' }));
     writeReviewState(missionDir, 'claude', 'claude');
 
@@ -581,6 +599,7 @@ test("performReviewPreparation fails when MISSION.md is uncommitted", async () =
   mock.method(missionUtils, 'findCheckpoints', () => [cpPath]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => [' M docs/missions/2026/task-098/MISSION.md']);
+  mockGitDirectory(worktree);
   mock.method(backlog, 'resolveTaskFile', () => ({ ok: true as const, taskFile: '/tmp/fake-task' }));
 
   fs.mkdirSync(missionDir, { recursive: true });
@@ -608,6 +627,7 @@ test("performReviewPreparation fails when no checkpoint documents exist", async 
   mock.method(missionUtils, 'findCheckpoints', () => []);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
   mock.method(backlog, 'resolveTaskFile', () => ({ ok: true as const, taskFile: '/tmp/fake-task' }));
 
   fs.mkdirSync(missionDir, { recursive: true });
@@ -686,6 +706,7 @@ test("performReviewPreparation fails when the latest checkpoint document is unco
   mock.method(missionUtils, 'findCheckpoints', () => [cp1Path, cp2Path]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => [' M docs/missions/2026/task-098/CP-2.md']);
+  mockGitDirectory(worktree);
   mock.method(backlog, 'resolveTaskFile', () => ({ ok: true as const, taskFile: '/tmp/fake-task' }));
 
   fs.mkdirSync(missionDir, { recursive: true });
@@ -715,6 +736,7 @@ test("performReviewPreparation fails when final checkpoint is missing Goal Check
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   // Create a checkpoint file without a Goal Check section
   const cpPath = `${missionDir}/CP-1.md`;
@@ -745,6 +767,7 @@ test("performReviewPreparation fails when final checkpoint has Goal Check sectio
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   // Create a checkpoint with Goal Check header but no table rows
   const cpPath = `${missionDir}/CP-1.md`;
@@ -775,6 +798,7 @@ test("performReviewPreparation fails when final checkpoint has header-only goal-
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   // Create a checkpoint with Goal Check header and table header row but zero evidence rows
   const cpPath = `${missionDir}/CP-1.md`;
@@ -805,6 +829,7 @@ test("performReviewPreparation fails when final checkpoint has separator-only go
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   // Create a checkpoint with Goal Check header, table header, and separator but no evidence
   const cpPath = `${missionDir}/CP-1.md`;
@@ -835,6 +860,7 @@ test("performReviewPreparation fails when final checkpoint evidence row is place
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   const cpPath = `${missionDir}/CP-1.md`;
   fs.mkdirSync(missionDir, { recursive: true });
@@ -864,6 +890,7 @@ test("performReviewPreparation fails when final checkpoint evidence row is shell
   mock.method(missionUtils, 'findCheckpoints', () => [`${missionDir}/CP-1.md`]);
   mock.method(git, 'getCurrentBranch', () => 'mission/task-098');
   mock.method(git, 'getWorktreeStatus', () => []);
+  mockGitDirectory(worktree);
 
   const cpPath = `${missionDir}/CP-1.md`;
   fs.mkdirSync(missionDir, { recursive: true });
@@ -1488,6 +1515,11 @@ test("performReviewPreparation stops before review transitions when NEL persiste
   t.mock.method(missionUtils, 'findCheckpoints', () => [checkpoint]);
   t.mock.method(git, 'getCurrentBranch', () => `mission/${slug}`);
   t.mock.method(git, 'getWorktreeStatus', () => []);
+  t.mock.method(git, 'git', (args: Parameters<typeof git.git>[0]) => {
+    if (args.includes('add') || args.includes('commit')) assert.fail('The fixture starts with a clean worktree');
+    const stdout = args.includes('--absolute-git-dir') ? `${path.join(worktree, '.git')}\n` : '';
+    return { signal: null, status: 0, stdout, stderr: '' };
+  });
   t.mock.method(backlog, 'resolveTaskFile', () => ({ ok: true as const, taskFile }));
   t.mock.method(backlog, 'transitionTask', () => { transitions++; return true; });
   try {

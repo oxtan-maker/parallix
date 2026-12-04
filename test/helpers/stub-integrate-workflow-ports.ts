@@ -53,10 +53,6 @@ export function stubIntegrateWorkflowPorts(overrides: IntegrateWorkflowPortOverr
       listOpenPrsForSlug: () => { throw new Error('Unexpected integrate boundary: forgejo.listOpenPrsForSlug'); },
       ...overrides.forgejo,
     },
-    github: {
-      submitOrObserveGithubPr: () => { throw new Error('Unexpected integrate boundary: github.submitOrObserveGithubPr'); },
-      ...overrides.github,
-    },
     missionPaths: {
       inferSlug: () => { throw new Error('Unexpected integrate boundary: missionPaths.inferSlug'); },
       findMissionDir: () => { throw new Error('Unexpected integrate boundary: missionPaths.findMissionDir'); },
@@ -88,7 +84,7 @@ export function stubIntegrateWorkflowPorts(overrides: IntegrateWorkflowPortOverr
     },
     productConfig: {
       isForgejoReviewEnabled: () => { throw new Error('Unexpected integrate boundary: productConfig.isForgejoReviewEnabled'); },
-      resolveIntegrationMode: () => { throw new Error('Unexpected integrate boundary: productConfig.resolveIntegrationMode'); },
+      resolveIntegrationMode: () => 'local',
       resolveReviewActionLimit: () => { throw new Error('Unexpected integrate boundary: productConfig.resolveReviewActionLimit'); },
       ...overrides.productConfig,
     },

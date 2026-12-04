@@ -153,6 +153,8 @@ export interface LaneMetricSeries {
 
 export interface AgentAvailabilityMetric {
   readonly family: AgentFamily;
+  readonly route?: AgentBlockRoute;
+  readonly implementationRoutes?: readonly (AgentAvailabilityMetric & { readonly route: AgentBlockRoute })[];
   readonly available: boolean;
   readonly blockedForMs: number;
   readonly reason?: string | null;
@@ -325,6 +327,7 @@ function commandForAttention(card: MissionCard, next: FixedVerificationNextActio
   if (next.kind === 'integration-handoff') { return 'integrate'; }
   if (next.kind === 'repair') { return card.commands.some(action => action.command === 'active' && action.enabled) ? 'active'
     : card.commands.some(action => action.command === 'review' && action.enabled) ? 'review' : null; }
+  if (card.reviewPreparationPending && card.reviewPhase === null) { return 'review'; }
   return card.lane === 'review' || card.lane === 'integration' ? 'review' : 'active';
 }
 

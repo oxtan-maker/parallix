@@ -11,6 +11,7 @@ import { canonicalMissionRepositoryKey } from '../../filesystem/mission-reposito
 import { resolveWorktree } from '../../filesystem/mission-utils.js';
 import { createRunHistoryStore, preserveWorktreeRunHistory } from '../../filesystem/run-history-store.js';
 import { createTmuxMissionTerminalHost, probeMissionExecution } from '../../process/tmux-mission-terminal.js';
+import { processLivenessObservation } from '../../process/process-liveness.js';
 
 /** A repository identity resolved earlier, so a read-only observer needs no Git of its own. */
 export interface ResolvedMissionRepository {
@@ -28,7 +29,7 @@ export function resolveMissionRepository(checkout: string): ResolvedMissionRepos
 /** Retain legacy terminal records under the same identity used to read them. */
 export function preserveMissionTerminalHistory(missionId: string, worktree: string, checkout: string): string[] {
   const { root, id, key } = resolveMissionRepository(checkout);
-  return preserveWorktreeRunHistory(worktree, root, { repositoryKey: key, repositoryId: id, missionId });
+  return preserveWorktreeRunHistory(worktree, root, { repositoryKey: key, repositoryId: id, missionId }, processLivenessObservation);
 }
 
 export interface MissionTerminalResourceOptions {

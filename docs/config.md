@@ -97,18 +97,90 @@ switch accounts. This capability introduces no automatic workflow decisions.
 The boundary and rationale are recorded in
 [ADR 0065](adr/0065-generic-decision-capability-and-operator-provider-discovery.md).
 
-## DeepInfra credentials for OpenCode
+## OpenCode Console free DeepSeek
 
-Parallix supplies `DEEPINFRA_API_KEY` to an OpenCode run when the selected
-configured model is a qualified `deepinfra/…` route and the operator has set
-`PARALLIX_ENABLE_DEEPINFRA=1` in the environment that starts Parallix. Export
-the key in that same environment. If the enabled route has no key, the launch
-reports `DEEPINFRA_API_KEY` as missing.
+Use OpenCode CLI 1.19.6 with its built-in `opencode` provider. Run
+`opencode models opencode` to check that it lists
+`opencode/deepseek-v4.1-flash-free`. If you keep several OpenCode releases
+installed, set `OPENCODE_BIN` to the 1.19.6 executable when running Parallix.
+
+Add this entry to `adapters.agents.routes` in `workflow.config.json`.
+
+```json
+{ "agent": "opencode", "provider": "opencode", "model": "deepseek-v4.1-flash-free" }
+```
+
+Add `opencode:opencode/deepseek-v4.1-flash-free` alongside the existing
+entries in `steps.active.eligible` in `config/agents.json`. For weighted
+selection, assign the same key a positive weight to include it in automatic
+selection. To pin both implementation and review-preparation repair, run
+`px active <slug> --implementer opencode:opencode/deepseek-v4.1-flash-free`.
+
+OpenCode Console offers this route for a limited time and subject to provider
+capacity. This setup uses the free route and works with the paid fallback
+disabled. [OpenCode Console models](https://opencode.ai/docs/console/models/)
+
+## Optional DeepInfra Standard fallback
+
+DeepInfra Standard is a paid fallback for `opencode/deepseek-v4.1-flash-free`.
+Automatic implementation and review-preparation repair use it only after
+the normal pool is exhausted, while the exact free route has an effective
+block, the DeepInfra launcher is available, and the block authority confirms
+the DeepInfra route is unblocked. A repair that
+inherits Standard checks the normal pool again. Parallix rechecks the block
+when dispatching each paid launch or retry, after the launch wrappers are ready.
+Clearing the block or letting it expire returns the free route to normal selection.
+An exact pin to the free route still reports a block and stops.
+
+Set up the free route above, then add this entry to `adapters.agents.routes`
+in `workflow.config.json`.
+
+```json
+{ "agent": "opencode", "provider": "deepinfra", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017" }
+```
+
+Keep the DeepInfra entry out of the active eligibility list. Parallix reserves
+it for recovery.
+
+Add the provider below to the `provider` map in your OpenCode configuration,
+such as `~/.config/opencode/opencode.json`. DeepInfra uses Standard when
+`service_tier` is omitted.
+[DeepInfra model API guide](https://deepinfra.com/blog/deepseek-v4-1-flash-model-overview-integration)
+
+```json
+{
+  "deepinfra": {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "DeepInfra",
+    "options": {
+      "baseURL": "https://api.deepinfra.com/v1/openai",
+      "apiKey": "{env:DEEPINFRA_API_KEY}"
+    },
+    "models": {
+      "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+        "name": "DeepSeek V4.1 Flash 1017",
+        "tool_call": true
+      }
+    }
+  }
+}
+```
+
+Set `PARALLIX_ENABLE_DEEPINFRA=1` and export `DEEPINFRA_API_KEY` in the
+environment that starts Parallix. The fallback is disabled by default.
+If the enabled route has no key, the launch reports `DEEPINFRA_API_KEY` as
+missing.
 
 Parallix takes the key out of its inherited environment at startup. Pre-draft
 hooks, verification, launcher probes, session exports and other providers do
-not receive it. A tmux-hosted launch uses a private pipe for the key so the
-saved pane environment and command contain no credential.
+not receive it. If tmux hosts Parallix itself, Parallix receives the key over
+a private pipe. Parallix supplies the key to the admitted OpenCode process
+and streams its output to any separate agent pane. If that pane does not
+become ready before the launch deadline, Parallix reports a startup error
+before OpenCode runs. The live terminal view shows the agent pane while its
+OpenCode process is running. Closing that pane stops the supervised run. If
+pane delivery is interrupted, run history preserves the provider outcome and
+reports incomplete pane output.
 
 ## Web board
 
@@ -366,9 +438,9 @@ system temporary directory.
 ## Agents
 
 Agent selection follows the effective policy in `config/agents.json`. Random
-selection gives each eligible available family an equal chance. Weighted
+selection gives each eligible, available choice an equal chance. Weighted
 selection requires an explicit finite nonnegative numeric weight for every
-configured eligible family, including currently unavailable families. Zero means
+configured choice, including currently unavailable choices. Zero means
 no chance in a weighted draw. All-zero configuration is invalid. If blocks,
 availability or exclusions exhaust a valid weighted pool, selection reports
 recoverable exhaustion so normal workflow fallback can proceed. Unknown strategies
@@ -378,9 +450,11 @@ an unrepresentable weight range fails with a configuration diagnostic.
 Review requires its own nonempty eligibility policy and cannot inherit a generic
 pool. Board review resume uses the worktree policy when present; otherwise it
 uses the default resolver, including the shipped policy when no local config exists.
-Act-on-review uses the active policy. Explicit operator overrides retain
-precedence over draws, including zero weights, while eligibility, blocks and
-exclusions still apply. Launcher availability is checked before launching.
+Act-on-review uses the active policy. `WORKFLOW_AGENT` takes precedence over
+draws, including zero weights, while eligibility, blocks and exclusions still
+apply. An exact route override must be registered and eligible. A family override
+prefers the family entry when eligible, then the first eligible registered route
+of that family in policy order. Launcher availability is checked before launching.
 
 A runtime usage-limit block stops applying at its recorded expiry, whether that
 is a legacy local `YYYY-MM-DD HH` hour or an ISO timestamp with an offset; an
@@ -419,11 +493,12 @@ Codex account for its structured rate limits. If that lookup cannot provide an
 exhausted-window reset, the one-hour fallback applies. A successful launcher
 presence check does not clear a usage block.
 
-A structured provider signal for server overload, such as HTTP 529 or another
-5xx failure, applies a block until exactly five minutes after detection. The
-block is recorded as an ISO timestamp, and a pinned launch refused during the
-block reports the provider as unavailable. Both usage and overload blocks
-require a structured provider signal.
+A structured provider signal for unavailability applies a five-minute block.
+Examples include HTTP 529 and a terminal Pi connection failure reported by its
+SDK. When the SDK has exhausted its retries, Parallix proceeds to routing
+without opening another Pi session. A pinned launch refused during the block
+reports the provider as unavailable. Both usage and availability blocks require
+a structured provider signal.
 
 `adapters.agents.maxConcurrentCustom` is an optional positive integer enforced
 across local custom-agent processes that share `PARALLIX_HOME`; its default is
@@ -454,12 +529,33 @@ its built-in provider.
 
 Use `px active <slug> --implementer opencode:provider-a/vendor/model` to pin
 the first example below. The exact pin also applies to repair launches during
-review preparation. The pinned family must be in `steps.active.eligible` in
-`config/agents.json` for those repairs. If the route is blocked or unavailable,
-the launch fails without switching routes. Pass a family alone to use its
-configured default and normal fallback. Automatic draws still use the family
-defaults. The selected family's identity is used for Mission assignment and
-reviewer exclusion.
+review preparation. The active policy must admit the pin or its family for
+those repairs. Pass a family alone to use its configured default and normal
+fallback.
+
+`adapters.agents.routeFallbacks` maps a registered primary pin to a distinct
+registered target pin. The target can use a different agent, model, or provider
+and can sit outside the automatic eligibility pool. Parallix considers it only
+when the primary has an active family or exact-route block. The target needs a
+working launcher and must pass its own block and family exclusion checks,
+including the reviewer-family exclusion during repair. A blocked or unavailable
+pin reports a launch error when there is no eligible mapped target.
+If an unpinned launch would wait for a custom-agent slot, Parallix can switch to
+an eligible non-custom route. This also applies when either route was selected
+through a mapping. While waiting for a mapped custom route, Parallix returns to
+selection if the mapping becomes ineligible.
+
+Parallix rechecks the mapping before launch, including before releasing a
+tmux-hosted command. Clearing or expiring the primary block makes the primary
+eligible on subsequent attempts. The running attempt continues on its selected
+route. A repair or retry that changes routes through a mapping starts a fresh
+session in the same worktree, including when a new `px review` process resumes
+a pending repair and returns to the primary after an unrelated route ran while
+the mapped routes were blocked.
+Reviewer-family exclusions apply when a repair reassesses the primary.
+Mission assignment follows the family that actually launches.
+Review preparation uses that assignment for reviewer selection and for
+resolving shared-file rebase conflicts.
 
 ```json
 {
@@ -472,11 +568,20 @@ reviewer exclusion.
         { "agent": "opencode", "provider": "provider-a", "model": "vendor/model" },
         { "agent": "opencode", "provider": "provider-b", "model": "vendor/model" }
       ],
+      "routeFallbacks": {
+        "opencode:provider-a/vendor/model": "opencode:provider-b/vendor/model"
+      },
       "subagents": { "maxParallel": 3 }
     }
   }
 }
 ```
+
+List registered `agent:provider/model` keys alongside family names in
+`steps.active.eligible` to include them in automatic implementation and repair
+selection. In a weighted policy, use those same keys in `weights`. The Board
+implementation picker shows the availability of each route. Use
+`px active <slug> --implementer <route-key>` to pin one.
 
 ## Terminal sessions
 
@@ -486,7 +591,10 @@ for the board or an agent; only an explicit `pipe` host, an unavailable terminal
 a headless foreground command uses pipes. Background executor hosting does not
 require a TTY; foreground hosting and attachment do. No configuration is
 needed. A mission keeps one terminal across commands, agent roles and retries,
-including after work stops.
+including after work stops. Each hosted Parallix command uses the operator
+state directory of the process that launched it, even in a reused terminal.
+If the checkout disappears before the hosted command starts, the operation
+stops and its retained output names the missing checkout.
 
 In `px web`, click a mission card to view its live tmux output. The view
 keeps updating while open, including when the board changes. A stalled read
@@ -596,42 +704,13 @@ its rationale.
 
 ## Integration
 
-`integration.mode` is a top-level key naming who owns the merge into the
-primary branch. It is separate from review approval: a mission can be reviewed
-and approved and still not be integrated, because approval decides whether the
-change is good enough to ship while the mode decides where and by whom it lands.
+Parallix lands changes into the mission's local target branch. `px review`
+and `px active` run the configured checks. `px integrate` checks the required
+approval and recorded test results for the current candidate before landing.
 
-`integration.mode` is one of `local`, `github-publish`, or `github-pr`. Absent
-configuration resolves to `local`, so an unconfigured repository is
-byte-identical to before. Any other value is a configuration error that fails
-closed with a message naming the invalid value and the allowed set — guessing
-the merge authority is treated as worse than refusing to run.
-
-- `local` (default): Parallix owns the merge into the configured primary
-  branch. It runs the local gates, performs the merge, and records completion
-  itself. No external system is asked and no network or credential is required.
-- `github-publish`: Parallix integrates locally and continues developing while
-  GitHub independently verifies the exact resulting commit, then publishes it to
-  the protected primary branch. Publication is GitHub's; it publishes only what
-  it has verified. Free of any human-approval requirement.
-- `github-pr`: Parallix pushes a reviewable mission branch and GitHub with the
-  repository's pull-request policy owns the final merge. Completion is decided
-  by GitHub merge evidence and the repository's human review policy, not by a
-  Parallix agent review or a local merge.
-
-In the GitHub modes the external evidence is observed — a verified commit or an
-observed external integration — never self-asserted by the agent running the
-mission. The active mode is visible without opening any config: `px config`
-prints it, and `px status` prints it alongside the mission's board state.
-
-```json
-{
-  "integration": { "mode": "github-publish" }
-}
-```
-
-The related branch-model and pre-integration-gate boundaries are described in
-[ADR 0045](adr/0045-parallax-branch-model.md) and [ADR 0041](adr/0041-integration-pipeline-gates.md).
+Leave `integration.mode` unset or set it to `local`. Other values are
+configuration errors. See [the branch model](adr/0045-parallax-branch-model.md)
+and [the integration gate policy](adr/0041-integration-pipeline-gates.md).
 
 ## Draft
 
@@ -736,7 +815,9 @@ processes and worktrees sharing Parallix admission state. Like
 `adapters.agents.maxConcurrentCustom`, it accepts a positive integer; omit it for
 unlimited runs. A value of `1` serializes runs. The canonical checkout owns the
 limit, so a mission worktree cannot raise it locally. This is separate from
-`parallel`, which still controls gates within an admitted phase run.
+`parallel`, which still controls gates within an admitted phase run. When the
+canonical `workflow.config.json` is invalid, shared admission reports its path
+and validation errors before starting a process.
 
 For finer control, declare named shared capacities with
 `adapters.gates.resources` (for example `{ "test": 1 }`; values are positive
@@ -1147,7 +1228,7 @@ if retries are exhausted, the output gives the recovery command.
 | `PARALLIX_CLI_COMMAND` | command | unset | shell command | Command used to launch `px` in agents. |
 | `PARALLIX_CLI_ENTRYPOINT` | path | unset | path | Entrypoint recorded for child CLI runs. |
 | `PARALLIX_DEBUG_SQL` | flag | unset | any non-empty value | Logs SQLite statements. |
-| `PARALLIX_HOME` | path | per-user state dir | directory | Operator state directory. |
+| `PARALLIX_HOME` | path | per-user state dir | directory | Operator state directory. Relative paths resolve from the directory where you start `px`. Workflow workers share that resolved path. |
 | `PARALLIX_JEV_REVIEW` | enum | `on` | `on`, `shadow` (case-insensitive); any other value disables | Repeat-review classification mode. |
 | `PARALLIX_KEEP_TEMP_ARTIFACTS` | flag | unset | `1` | Keeps OpenCode export temp files. |
 | `PARALLIX_MISSION_SOCKET` | path | unset | socket path | Set for nested mission terminals. |
@@ -1169,7 +1250,7 @@ if retries are exhausted, the output gives the recovery command.
 | `TYPESAFE_DEFAULT_MODEL` | string | `typesafe/jev-1.13-20260917` (Typesafe/OpenRouter); `typesafe-ai/jev` (Vercel) | model id | Decision model override. Vercel offers only a moving alias; its returned model may differ from the calibrated build. Token budgeting requires a supported tokenizer. |
 | `USER` | string | OS | any | User name for host identity. |
 | `VERIFY_AREA` | string | default area | area name | Default `px verify` area. |
-| `WORKFLOW_AGENT` | enum | config | agent family | Overrides the selected agent. |
+| `WORKFLOW_AGENT` | string | config | agent family or active route key | Overrides the selection draw. |
 | `WORKFLOW_AGENT_NO_OUTPUT_INITIAL_MS` | number ms | `60000` | non-negative number | Initial no-output watchdog delay. |
 | `WORKFLOW_AGENT_NO_OUTPUT_INTERVAL_MS` | number ms | `60000` | non-negative number | No-output watchdog interval. |
 | `WORKFLOW_AGENT_NO_OUTPUT_WATCHDOG` | flag | enabled | `0` disables | No-output watchdog switch. |

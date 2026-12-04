@@ -8,7 +8,7 @@ import path from 'node:path';
 import * as fmt from '../presentation/cli-format.js';
 import { resolveIntegrationTaskPath } from './support.js';
 import type { PreflightReport } from './preflight.js';
-import { pausedRebaseGuidance, receivingCheckoutLine, unresolvedIndexGuidance } from './checkout-recovery-guidance.js';
+import { pausedRebaseGuidance, quoteShellWord, receivingCheckoutLine, unresolvedIndexGuidance } from './checkout-recovery-guidance.js';
 import type {
   IntegrateCheckoutPort,
   IntegrateGitPort,
@@ -71,11 +71,9 @@ function checkRebaseAndIndex(report: PreflightReport, context: IntegrationContex
  * squash payload can collide with writes.
  */
 function closeoutPaths(report: PreflightReport, context: IntegrationContext, { baseWorktree, baseBranch, gitFn }: CheckoutTarget): string[] {
-  const overlapPaths: string[] = [];
-  const payloadResult = gitFn(['-C', baseWorktree, 'diff', '--name-only', '--no-renames', `${baseBranch}...${context.branch}`]);
-  if (payloadResult.status === 0) {
-    payloadResult.stdout.split('\n').map(file => file.trim()).filter(Boolean).forEach(file => overlapPaths.push(file));
-  } else {
+  const payloadResult = gitFn(['-C', baseWorktree, 'diff', '--name-only', '-z', '--no-renames', `${baseBranch}...${context.branch}`]);
+  const overlapPaths = payloadResult.status === 0 ? payloadResult.stdout.split('\0').filter(Boolean) : [];
+  if (payloadResult.status !== 0) {
     report.failures.push('main-dirty-payload');
     const payloadError = String(payloadResult.stderr || 'git diff failed').split('\n')[0];
     fmt.log.fail(`[STASH] Could not determine the integration payload; refusing to stash a dirty checkout (${payloadError}).`);
@@ -89,7 +87,7 @@ function closeoutPaths(report: PreflightReport, context: IntegrationContext, { b
     overlapPaths.push(path.join('backlog/completed', path.basename(taskRelativePath)).split(path.sep).join('/'));
   }
   if (context.missionDir) {
-    overlapPaths.push(path.relative(baseWorktree, context.missionDir));
+    overlapPaths.push(path.relative(baseWorktree, context.missionDir).split(path.sep).join('/'));
   }
   overlapPaths.push(`missions/${context.slug}`);
   return overlapPaths;
@@ -107,13 +105,13 @@ function checkDirtyEntries(report: PreflightReport, context: IntegrationContext,
 
   context.mainDirtyEntries.forEach((entry: string) => {
     // Extract the file path from git status --porcelain format (columns 3+)
-    const filePath = entry.slice(3).trim();
+    const filePath = entry.slice(3);
     if (!filePath) { return; }
     // A first-run config is untracked by design. If the squash lands it,
     // restore drops the stash after confirming the landed file is preserved.
     const isRecoverableFirstRunConfig = entry.startsWith('?? ') && filePath === 'config/agents.json';
     const isOverlap = !isRecoverableFirstRunConfig && overlapPaths.some(missionPath =>
-      missionPath && (filePath === missionPath || filePath.startsWith(missionPath + path.sep) || filePath.startsWith(missionPath + '/')));
+      missionPath && (filePath === missionPath || filePath.startsWith(missionPath + '/') || missionPath.startsWith(filePath + '/')));
     (isOverlap ? overlappingEntries : nonOverlappingEntries).push(entry);
   });
 
@@ -124,7 +122,8 @@ function checkDirtyEntries(report: PreflightReport, context: IntegrationContext,
     overlappingEntries.forEach(entry => report.log(fmt.status('WARN', `  - ${entry}`)));
     fmt.log.fail('Recovery steps:');
     fmt.log.fail(`  1. Commit or discard the overlapping changes in ${baseWorktree}`);
-    fmt.log.fail(`     git -C ${baseWorktree} add ${overlappingEntries.map(entry => `"${entry.slice(3).trim()}"`).join(' ')}`);
+    const paths = overlappingEntries.map(entry => quoteShellWord(entry.slice(3))).join(' ');
+    fmt.log.fail(`     git -C ${quoteShellWord(baseWorktree)} --literal-pathspecs add -- ${paths}`);
     fmt.log.fail(`  2. Retry: px integrate ${context.slug} --dry-run`);
   } else if (nonOverlappingEntries.length > 0) {
     // Non-overlapping dirty paths are safe to stash and restore

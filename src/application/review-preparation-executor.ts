@@ -1,4 +1,4 @@
-import { completePreparationFailure, preparationFailure, preparationGateFailure, preparationRecoveryReason } from './review-preparation-failure.js';
+import { completePreparationFailure, preparationFailure, preparationGateFailure, preparationRecoveryReason, reviewWaitingForRebase } from './review-preparation-failure.js';
 import { failureReasonFromCause } from '../domain/failure-reason.js';
 import { missionId } from '../domain/mission.js';
 import { transitionReviewRepair } from './review-repair-lifecycle.js';
@@ -71,6 +71,11 @@ export class ReviewPreparationExecutor {
     let services: Awaited<ReturnType<NonNullable<ReviewPreparationBindings['missionServicesFn']>>>;
     let checkHandoffCandidate: ReviewPreparationPublicationCheck | undefined;
     try {
+      if (this.ports.rebase.isPaused?.(root)) {
+        const message = `Review preparation for ${slug} ${reviewWaitingForRebase(slug)}.`;
+        bindings.error(message);
+        return preparationFailure(message, 'state-machine', 'git');
+      }
       services = await bindings.missionServicesFn(root, { missionDir: root });
       checkHandoffCandidate = await this.submission.beginPreparation(slug, services, root, options.operatorInvocation);
     } catch (cause) {

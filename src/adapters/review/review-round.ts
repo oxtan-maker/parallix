@@ -51,7 +51,7 @@ export type ReviewRoundResult =
   | { outcome: 'recorded' }
   | { outcome: 'held'; awaitingApprovals: number }
   /** Already recorded, or nothing to record. Replaying a round is not an error. */
-  | { outcome: 'unchanged'; reason: string; noRevisionChange?: boolean }
+  | { outcome: 'unchanged'; reason: string; noRevisionChange?: boolean; requestAlreadyAnswered?: true }
   | { outcome: 'failed'; diagnostic: string; kind?: 'stale-write'; workflowBlock?: VerdictBlock };
 
 const CHANGES_REQUESTED_DISPOSITIONS: readonly ReviewDisposition[] = ['REQUEST_CHANGES', 'COMMENT', 'PUSHBACK_ALL', 'BLOCKED', 'PARKED'];
@@ -98,19 +98,37 @@ export async function recordRequestedChanges(
     if (input.source) {
       return await recordOperatorRequestedChanges(slug, input, input.source, mission, loaded.version, store, ports);
     }
-    const late = await recordLateRequestedChanges(slug, input, mission, loaded.version, store, ports);
-    if (late) { return late; }
-    if (!currentReviewIntervention(mission.review) && currentReviewRound(mission.review).decision?.kind === 'changes-requested') {
-      const review = appendReviewPublicationEvents(mission.review, input.publicationEvents);
-      const version = review === mission.review ? loaded.version : await store.save({ ...mission, review }, loaded.version);
-      return await settleRequestedChanges(slug, { ...mission, review }, version, ports);
-    }
+    const recorded = await settlePriorRequestedChanges(slug, input, mission, loaded.version, store, ports);
+    if (recorded) { return recorded; }
     const rejected = requestedChangesRejection(slug, mission.review, input.findings);
     if (rejected) { return rejected; }
     return await publishRequestedChanges(slug, input, disposition, mission, loaded.version, store, ports);
   } catch (error) {
     return roundWriteFailure(error, 'Reviewer decision write failed');
   }
+}
+
+async function settlePriorRequestedChanges(slug: string, input: RequestedChangesInput, mission: Mission & { review: Review },
+  version: MissionVersion, store: MissionStore, ports: ReviewRoundPorts): Promise<ReviewRoundResult | null> {
+  const round = currentReviewRound(mission.review);
+  if (mission.status === 'review' && round.decision?.kind === 'changes-requested' && round.response) {
+    // Retain a pinned reviewer's late result without reopening answered findings.
+    const review = recordLateReviewerPublication(mission.review, 'changes-requested', input, input.findings) ?? mission.review;
+    return await settleRecordedChangesRequest(slug, mission, review, version, store, ports);
+  }
+  const late = await recordLateRequestedChanges(slug, input, mission, version, store, ports);
+  if (late) { return late; }
+  if (!currentReviewIntervention(mission.review) && round.decision?.kind === 'changes-requested') {
+    const review = appendReviewPublicationEvents(mission.review, input.publicationEvents);
+    return await settleRecordedChangesRequest(slug, mission, review, version, store, ports);
+  }
+  return null;
+}
+
+async function settleRecordedChangesRequest(slug: string, mission: Mission & { review: Review }, review: Review,
+  version: MissionVersion, store: MissionStore, ports: ReviewRoundPorts): Promise<ReviewRoundResult> {
+  const savedVersion = review === mission.review ? version : await store.save({ ...mission, review }, version);
+  return await settleRequestedChanges(slug, { ...mission, review }, savedVersion, ports);
 }
 
 async function recordLateRequestedChanges(slug: string, input: RequestedChangesInput, mission: Mission & { review: Review },

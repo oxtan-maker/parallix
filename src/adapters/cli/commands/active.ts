@@ -137,7 +137,9 @@ function reportActiveFailure(outcome: ApplicationOutcome<unknown>, slug: string,
 
 async function selectLaunchAndRecord(opts: LaunchOptions) {
   const { slug, worktree, preselectedAgent, agentConfig, taskResolution, prompt, startAgentFn, transitionTaskFn, selectAgentFn, log, sessionMarkerPort, onAgentLaunched, unrefChild } = activeLaunchBindings(opts);
-  const preselected = preselectedAgent || selectAgentFn('active', { config: agentConfig, runtimeBlocklist: opts.runtimeBlocklist, configuration: opts.configuration });
+  const choice = preselectedAgent || selectAgentFn('active', { config: agentConfig, runtimeBlocklist: opts.runtimeBlocklist, configuration: opts.configuration, worktree });
+  const selectedRoute = parseAgentRoute(choice);
+  const preselected = selectedRoute?.agent ?? choice;
   const taskResolutionTyped = taskResolution;
   const recorder = new ActiveLaunchRecorder({
     slug, worktree, preselected, taskResolution: taskResolutionTyped,
@@ -145,14 +147,16 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
   });
 
   let actual;
+  let agentRoute;
   let result;
-  ({ agent: actual, result } = await startAgentFn('active', {
+  let mappedPrimary;
+  ({ agent: actual, agentRoute, mappedPrimary, result } = await startAgentFn('active', {
       configuration: opts.configuration,
       prompt,
       worktree,
       agent: preselected,
-      agentRoute: opts.agentRoute,
-      pinnedAgent: opts.pinnedAgent,
+      agentRoute: opts.agentRoute ?? selectedRoute,
+      pinnedAgent: opts.pinnedAgent ?? (opts.agentRoute !== undefined),
       slug: slug,
       role: 'implementer',
       unrefChild,
@@ -170,7 +174,7 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
     throw new Error(`Failed to record task ${fmt.slug(slug)} as active after execute launch.`);
   }
 
-  return { preselected, agent, result, rebaseDeferred: recorder.rebaseDeferred };
+  return { preselected, agent, ...(agentRoute ? { agentRoute } : {}), ...(mappedPrimary ? { mappedPrimary } : {}), result, rebaseDeferred: recorder.rebaseDeferred };
 }
 
 function buildCheckpointContext(slug: string) {

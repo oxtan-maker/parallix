@@ -711,33 +711,6 @@ test('validateWorkflowConfig enforces the closed prompts section (TASK-2737)', (
   );
 });
 
-test('validateWorkflowConfig enforces the githubPublish section types and enums', () => {
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { enabled: true, mainBranch: 'main' } } }),
-    []
-  );
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { enabled: 'yes' } } }),
-    ['adapters.githubPublish.enabled must be a boolean']
-  );
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { pollIntervalMs: 0 } } }),
-    ['adapters.githubPublish.pollIntervalMs must be a positive integer']
-  );
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { pollIntervalMs: 1.5 } } }),
-    ['adapters.githubPublish.pollIntervalMs must be a positive integer']
-  );
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { maxPollAttempts: null } } }),
-    []
-  );
-  assert.deepEqual(
-    validateWorkflowConfig({ adapters: { githubPublish: { maxPollAttempts: -2 } } }),
-    ['adapters.githubPublish.maxPollAttempts must be a positive integer or null']
-  );
-});
-
 test('validateWorkflowConfig enforces the review section string fields and provider enum', () => {
   assert.deepEqual(
     validateWorkflowConfig({ adapters: { review: { remote: 'origin', repo: 'o/r' } } }),

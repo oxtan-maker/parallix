@@ -30,7 +30,7 @@ const repairReviewPreparation = mockModule<typeof import('../../../../../src/ada
 await installModuleMocks();
 test.afterEach(() => mock.restoreAll());
 interface BounceOptions {
-  validateCheckpointsBeforeReviewPreparationFn?: (slug: string, worktree: string, output: Partial<Pick<ExecuteReviewPreparationPorts['output'], 'log' | 'error'>>) => Awaited<ReturnType<ExecuteReviewPreparationPorts['checkpoints']["validateBeforeReviewPreparation"]>>;
+  validateCheckpointsBeforeReviewPreparationFn?: (slug: string, worktree: string, output: Partial<Pick<ExecuteReviewPreparationPorts['output'], 'log' | 'error'>>) => CheckpointVerdict | Promise<CheckpointVerdict>;
   performReviewPreparation?: (slug: string, options: { forgejoUser: string; worktree: string; force?: boolean }) => ReturnType<ExecuteReviewPreparationPorts['reviewPreparation']['run']>;
   repairReviewPreparationFn?: (slug: string, worktree: string, error: string, options: { taskFile: string | null; log: (message: string) => void; error: (message: string) => void }) => Promise<{ repaired: boolean; blocker?: string | null }>;
   startAgentFn?: (step: string, options: Parameters<ExecuteReviewPreparationPorts['repairLaunch']['launch']>[0] & { role: 'implementer' }) => ReturnType<ExecuteReviewPreparationPorts['repairLaunch']['launch']>;
@@ -42,6 +42,7 @@ interface BounceOptions {
   onAgentLaunched?: ExecuteReviewPreparationRequest['onAgentLaunched'];
   onAutonomousStop?: ExecuteReviewPreparationRequest['onAutonomousStop'];
 }
+type CheckpointVerdict = Awaited<ReturnType<ExecuteReviewPreparationPorts['checkpoints']['validateBeforeReviewPreparation']>>;
 const runReviewPreparationAndReview = async (slug: string, worktree: string, agent: string, options: BounceOptions = {}) => {
   const validate = options.validateCheckpointsBeforeReviewPreparationFn ?? (() => ({ ok: true as const }));
   const reviewPreparation = options.performReviewPreparation ?? (async () => ({ ok: true as const }));
@@ -478,8 +479,10 @@ import { MissionCheckpointService } from '../../../../../src/application/mission
 import { RepairCheckpointService, repairCheckpointFailure } from '../../../../../src/application/repair-checkpoint-service.js';
 import { configureRepairCheckpoints } from '../../../../../src/application/ports/repair-checkpoint.js';
 import { missionId } from '../../../../../src/domain/mission.js';
+import { validateCheckpointsBeforeReviewPreparation } from '../../../../../src/adapters/mission/checkpoint-validation.js';
+import { missingCheckpointEvidence } from '../../../../../src/domain/checkpoint.js';
 
-test("missing planned checkpoint repair creates durable incident evidence and completes the original plan before review preparation (TASK-2695)", async (t) => {
+test('checkpoint recovery completes the existing plan without creating additional checkpoints (TASK-2835)', async (t) => {
   const slug = 'typed-checkpoint-gap';
   const id = missionId(slug);
   const store = inMemoryTransitionStore(fixtureMission(slug, { brief: { goal: 'Repair missing checkpoint evidence', why: 'Preserve the planned checkpoint contract', scope: 'Fixture evidence', outOfScope: ['External state'] }, successCriteria: ['implemented'], completedSuccessCriteria: [0],
@@ -489,31 +492,36 @@ test("missing planned checkpoint repair creates durable incident evidence and co
   t.after(() => configureRepairCheckpoints(undefined));
   const service = new MissionCheckpointService(store);
   let launches = 0;
+  const plansAtLaunch: string[][] = [];
   let reviewPreparations = 0;
   let reviews = 0;
   const result = await runReviewPreparationAndReview(slug, '', 'codex', {
-    validateCheckpointsBeforeReviewPreparationFn: () => {
-      const missing = store.mission().checkpoints.filter(cp => !cp.goalCheck.length || (cp.repair && !cp.repair.evidenceRecorded));
-      return missing.length ? { ok: false, error: `Planned checkpoint evidence is missing before review preparation: ${missing.map(cp => cp.name).join(', ')}.`, nextCheckpoint: missing[0].name } : { ok: true };
-    },
+    validateCheckpointsBeforeReviewPreparationFn: (id, worktree) => validateCheckpointsBeforeReviewPreparation(id, worktree, {
+      loadRecordedCheckpointsFn: async () => {
+        const { checkpoints } = store.mission();
+        const missing = new Set(missingCheckpointEvidence(checkpoints));
+        return { planned: checkpoints.map(cp => cp.name), recorded: checkpoints.filter(cp => !missing.has(cp)).map(cp => cp.name) };
+      },
+    }),
     startAgentFn: async (_step: string, options: { prompt: string }) => {
       launches++;
-      assert.match(options.prompt, /Harness-created repair checkpoint: CP-3/);
-      assert.match(options.prompt, /Complete every remaining planned checkpoint before review preparation/);
-      assert.equal(store.mission().checkpoints[2].repair?.command, 'review-preparation');
-      assert.equal(store.mission().checkpoints[0].goalCheck.length, 0, 'harness must not invent implementation proof');
-      for (const name of ['CP-1', 'CP-2', 'CP-3']) {
-        const recorded = await service.record({ operationId: name, missionId: id, expectedVersion: (await store.load()).version,
-          capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: id, name, nextActionText: 'handoff',
-            goalCheck: [{ criterion: 'implemented', evidence: 'npm test -- test/unit/adapters/cli/commands/mission-checkpoint-gate-bounce-contract.test.ts' }] } });
-        assert.equal(recorded.status, 'completed');
-      }
+      const name = `CP-${launches}`;
+      plansAtLaunch.push(store.mission().checkpoints.map(cp => cp.name));
+      assert.equal(store.mission().checkpoints[launches - 1].goalCheck.length, 0, 'harness must not invent implementation proof');
+      assert.doesNotMatch(options.prompt, /Harness-created repair checkpoint/);
+      assert.match(options.prompt, new RegExp(`px checkpoint record --name ${name}`));
+      const recorded = await service.record({ operationId: name, missionId: id, expectedVersion: (await store.load()).version,
+        capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: id, name, nextActionText: 'handoff',
+          goalCheck: [{ criterion: 'implemented', evidence: 'npm test -- test/unit/adapters/cli/commands/mission-checkpoint-gate-bounce-contract.test.ts' }] } });
+      assert.equal(recorded.status, 'completed');
       return { result: { status: 0 } };
     },
     performReviewPreparation: async () => { reviewPreparations++; assert.equal(repairCheckpointFailure(store.mission().checkpoints), null); return { ok: true as const }; },
     startReviewLoop: async () => { reviews++; },
   });
+  assert.deepEqual(plansAtLaunch, [['CP-1', 'CP-2'], ['CP-1', 'CP-2']]);
   assert.equal(result, true);
-  assert.equal(launches, 1); assert.equal(reviewPreparations, 1); assert.equal(reviews, 1);
-  assert.equal(store.mission().checkpoints[2].repair?.verified, true);
+  assert.equal(launches, 2); assert.equal(reviewPreparations, 1); assert.equal(reviews, 1);
+  assert.deepEqual(store.mission().checkpoints.map(cp => cp.name), ['CP-1', 'CP-2']);
+  assert.ok(store.mission().checkpoints.every(cp => cp.goalCheck.length && !cp.repair));
 });

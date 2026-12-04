@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 
 import { IntegrateCommandUseCase } from '../../../src/application/integrate-command-use-case.js';
 import { ReviewCommandUseCase } from '../../../src/application/review-command-use-case.js';
+import { commandInvocation } from '../../../src/composition/command-invocation.js';
 import {
   parseExecutionActivityEntry,
   publishedAgentLaunch,
@@ -115,6 +116,25 @@ test('an integrate that cannot continue shows why, not a silent end', async () =
   assert.equal(board()?.blockingReason, 'Integration gate unit still fails after 2 repair(s)');
 });
 
+test('a nested review failure makes its specific blocker available to the integration owner (PX-0068.05)', async () => {
+  const { port, board } = recorder();
+  const blocker = 'Review entry blocked: the approved revision has no retained test result.';
+  const review = new ReviewCommandUseCase(reviewWorkflow(async context => {
+    await (context.options.onAutonomousStop as (_reason: string) => Promise<void>)(blocker);
+    (context.options.exit as (_code: number) => never)(1);
+  }), port);
+  const integrate = new IntegrateCommandUseCase({
+    async execute(_args, options) {
+      const status = await commandInvocation(exit => review.execute([SLUG], { exit, nestedWork: options?.nestedWork }));
+      if (status !== 0) { throw new Error(`Review verification for ${SLUG} exited with status ${status}.`); }
+      assert.fail('blocked review cannot proceed to landing');
+    },
+  }, port);
+  await assert.rejects(integrate.execute([SLUG]), new Error(blocker));
+  assert.equal(board()?.blockingReason, blocker);
+  assert.equal(board()?.currentWork, null);
+});
+
 test('a review whose injected exit reports failure is published as blocked, not ended', async () => {
   const { port, board } = recorder();
   const review = new ReviewCommandUseCase(reviewWorkflow(async (context) => {
@@ -122,6 +142,38 @@ test('a review whose injected exit reports failure is published as blocked, not 
   }), port);
   await review.execute([SLUG], { exit: () => {} });
   assert.match(board()?.blockingReason ?? '', /px review task-2620 exited with status 1/);
+});
+
+test('a failed review exit keeps the specific autonomous blocker (PX-0095.11)', async () => {
+  const { port, board } = recorder();
+  const blocker = 'Review entry blocked: action limit 47 reached. Operator recovery: px review task-2620.';
+  const review = new ReviewCommandUseCase(reviewWorkflow(async context => {
+    await (context.options.onAutonomousStop as (_reason: string) => Promise<void>)(blocker);
+    (context.options.exit as (_code: number) => void)(1);
+  }), port);
+  await review.execute([SLUG], { exit: () => {} });
+  assert.equal(board()?.blockingReason, blocker);
+});
+
+test('exhausted reviewer recovery returns a blocked outcome instead of completing the command (PX-0095.11)', async () => {
+  const { port, board } = recorder();
+  const review = new ReviewCommandUseCase(reviewWorkflow(async context => {
+    await (context.options.onAutonomousStop as (_reason: string) => Promise<void>)('REVIEWER_ARTIFACT_RETRY_EXHAUSTED');
+  }), port);
+  await assert.rejects(review.execute([SLUG]), /REVIEWER_ARTIFACT_RETRY_EXHAUSTED/);
+  assert.equal(board()?.blockingReason, 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED');
+});
+
+test('direct operator review exhausts its action allowance without reporting completion (PX-0078.02)', async () => {
+  const { port, board } = recorder();
+  const blocker = 'action limit 59 reached';
+  const review = new ReviewCommandUseCase(reviewWorkflow(async context => {
+    assert.equal(context.options.operatorInvocation, true);
+    await (context.options.onAutonomousStop as (_reason: string) => Promise<void>)(blocker);
+  }), port);
+
+  await assert.rejects(review.execute([SLUG], { operatorInvocation: true }), new Error(blocker));
+  assert.equal(board()?.blockingReason, blocker);
 });
 
 for (const status of [0, 23]) {

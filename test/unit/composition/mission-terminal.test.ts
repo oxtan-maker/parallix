@@ -18,6 +18,7 @@ import type { TmuxLaunch } from '../../../src/adapters/process/tmux-host.js';
 import { bulkStorageProbe } from '../../../src/adapters/process/bulk-storage.js';
 import { readProcessStat, runNativeStartIdentity } from '../../../src/adapters/process/process-liveness.js';
 import { resolveCanonicalRepositoryId } from '../../../src/adapters/git/repository-identity.js';
+import { resolveParallixHome } from '../../../src/adapters/storage/storage.js';
 import { openRunCapture, missionRunsDir } from '../../../src/adapters/filesystem/run-history-store.js';
 
 const cli = { command: process.execPath, args: ['-e', 'process.exit(99)'] };
@@ -208,11 +209,14 @@ test('pipe workflow executor inherits one capture and combines observed stream o
 /** Operations recorded before TASK-2861.03 carry interactive=false for board- and agent-initiated workflows; hosting ignores it and follows the terminal-host policy alone. */
 const backgroundOperation = { id: 'owned', missionId: 'task-999999.3', command: 'review:submit', invocation: { command: 'review', args: ['task-999999.3'], interactive: false } } as unknown as import('../../../src/domain/workflow-operation.js').WorkflowOperation;
 
-test('a background workflow executor hosts in the mission terminal when auto selects an available tmux (TASK-2861.03)', async t => {
+test('a background workflow hosts in tmux with the supervising operator home (TASK-2861.03, PX-0095.11)', async t => {
   t.mock.method(bulkStorageProbe, 'statfs', () => ({ type: 0xef53 }));
   t.mock.method(bulkStorageProbe, 'writable', () => true);
   const root = terminalRoot('px-workflow-background-', { host: 'auto' });
-  const configuration = resolveConfiguration({ PARALLIX_TERMINAL_STATE_DIR: path.join(root, 'terminal') });
+  const configuration = resolveConfiguration({
+    HOME: path.join(root, 'operator'),
+    PARALLIX_TERMINAL_STATE_DIR: path.join(root, 'terminal'),
+  });
   const launches: TmuxLaunch[] = [];
   const hosts: unknown[][] = [];
   const output: string[] = [];
@@ -221,6 +225,8 @@ test('a background workflow executor hosts in the mission terminal when auto sel
   const supervise = (async (launch: TmuxLaunch) => { launches.push(launch); paneEnvironments.push(fs.readFileSync(path.join(path.dirname(launch.args[0]), 'pane.env'), 'utf8')); fs.writeFileSync(path.join(path.dirname(launch.args[0]), 'command.pid'), '1'); return { exitCode: 5, signal: null }; }) as never;
   const exit = await hostWorkflowExecutor(cli, backgroundOperation, root, 'workflow-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', capture, configuration, () => ({ available: true, reason: null }), supervise);
   assert.deepEqual([exit, launches.length, hosts.map(host => host[0]), output], [{ exitCode: 5, signal: null }, 1, ['tmux'], []]);
+  // The retained server may already have a different PARALLIX_HOME.
+  assert.ok(paneEnvironments[0].includes(`export PARALLIX_HOME='${resolveParallixHome({ configuration })}'\n`));
   // Agent descendants inherit this terminal through these markers instead of creating another host.
   assert.match(paneEnvironments[0], /export PARALLIX_MISSION_TERMINAL='task-999999\.3'/);
   assert.match(paneEnvironments[0], /export PARALLIX_MISSION_SOCKET='[^']+'/);

@@ -235,20 +235,21 @@ export function createStatusAgentAdapter(options: {
   readonly blocklistRepo: AgentBlocklistRepository | null;
   readonly knownAgentFamilies?: readonly AgentFamily[];
 }): StatusAgentPort {
+  const loadConfig = () => readAgentConfig(undefined, { configuration: options.configuration, worktree: options.rootDir });
   const agents = options.blocklistRepo && new ConcreteAgentReadAdapter({
     rootDir: options.rootDir,
     configuration: options.configuration,
-    readAgentConfig: () => readAgentConfig(undefined, { configuration: options.configuration }),
+    readAgentConfig: loadConfig,
     blocklistRepo: options.blocklistRepo,
     // The effective agent config (the working-tree copy, else the bundled
     // one), so a repository without its own config still reports families.
-    knownAgentFamilies: options.knownAgentFamilies ?? knownAgentFamiliesFromConfig(readAgentConfig(undefined, { configuration: options.configuration })),
+    knownAgentFamilies: options.knownAgentFamilies ?? knownAgentFamiliesFromConfig(loadConfig()),
   });
   return {
     async getAgents(): Promise<readonly StatusAgentEntry[] | null> {
       if (!agents) { return null; }
       const availability = await agents.loadAgentAvailability();
-      return availability.map(({ family, block, blockRoute }) => ({ agent: family, block, ...(blockRoute ? { blockRoute } : {}) }));
+      return availability.filter(agent => !agent.route).map(({ family, block, blockRoute }) => ({ agent: family, block, ...(blockRoute ? { blockRoute } : {}) }));
     },
 
     getAgentOverride(): string | undefined {

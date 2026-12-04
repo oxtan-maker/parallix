@@ -14,7 +14,7 @@ import { attributeRunRecord } from '../../../src/application/mission-terminal-co
 import { MAX_RUNS_PER_MISSION, type RunRecord } from '../../../src/application/run-history-types.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
 import type { OperationalHistoryEntry, OperationalHistoryRepository } from '../../../src/application/ports/operation-history.js';
-import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, launchEvent, type RunLaunch } from '../../../src/application/run-launch-history.js';
+import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_PREPARED_EVENT, launchEvent, type RunLaunch } from '../../../src/application/run-launch-history.js';
 
 interface Fixtures {
   open(_checkout: string, _options?: Partial<Parameters<typeof openRunCapture>[0]>, _mission?: string): ReturnType<typeof openRunCapture>;
@@ -141,6 +141,19 @@ export function launchIdentityCases({ open, service }: Fixtures): void {
     const read = await retainedFlowRunRecords(terminal(), new Set(['task-9']),
       { ...history, earliestCreatedAtForTypes: undefined }, repoId, [], []);
     assert.deepEqual(read.get('task-9'), { launches: [stored], incomplete: true });
+  });
+
+  test('an abandoned preparation does not establish a recording boundary across repositories (px-0097.07 F30)', async () => {
+    const { capture, flow, history } = fixture();
+    const foreign = { repositoryId: repositoryId('other'), missionId: missionId('task-10') };
+    await history.append(launchEvent(FLOW_LAUNCH_PREPARED_EVENT, { ...foreign, runId: 'execute-pi-a1-abandoned' }, legacyAt));
+    done(capture({ configuredModel: 'legacy', now: () => new Date('2026-11-02T00:00:00.000Z') }));
+    assert.deepEqual(await flow(), [[1, true, ['legacy']]]);
+    assert.deepEqual(await flow(['task-11']), [[null, true, []]]);
+
+    await history.append(launchEvent(FLOW_LAUNCH_GAP_EVENT, foreign, currentAt));
+    assert.deepEqual(await flow(), [[1, true, ['legacy']]]);
+    assert.deepEqual(await flow(['task-11']), [[0, false, []]]);
   });
 
   test('foreign Missions leave FLOW coverage intact and unresolved ownership bounds it (px-0068.05)', async () => {

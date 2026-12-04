@@ -54,7 +54,7 @@ export function normalizeTypeScriptCoverage(
     if (!file.startsWith(`${root}${path.sep}`)) { records.push(record); continue; }
     const contents = read(file);
     if (contents === undefined) { records.push(record); continue; }
-    const ast = ts.createSourceFile(file, contents, ts.ScriptTarget.Latest, true);
+    const ast = ts.createSourceFile(file, contents, ts.ScriptTarget.Latest);
     const definitelyEmits = !ast.isDeclarationFile && ast.statements.some(definitelyEmitsStatement);
     if (definitelyEmits || emits(contents, file)) { records.push(normalizeRecord(record, ast)); }
   }
@@ -62,7 +62,7 @@ export function normalizeTypeScriptCoverage(
 }
 
 function normalizeRecord(record: string, ast: import('typescript').SourceFile): string {
-  const tokenLines = new Set<number>();
+  const tokenLines = new Uint8Array(ast.getLineStarts().length + 1);
   function visit(node: import('typescript').Node): void {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) { return; }
     // Mixed modules retain runtime coverage, but type annotations and explicit
@@ -72,11 +72,15 @@ function normalizeRecord(record: string, ast: import('typescript').SourceFile): 
     // another module, so retain those along with imports and runtime code.
     if (ts.isExportDeclaration(node) && !node.moduleSpecifier) { return; }
     const children = node.getChildren(ast);
-    if (children.length) { children.forEach(visit); return; }
+    if (children.length) {
+      for (const child of children) { visit(child); }
+      return;
+    }
     if (node.kind === ts.SyntaxKind.EndOfFileToken || node.kind === ts.SyntaxKind.SyntaxList) { return; }
-    const first = ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1;
-    const last = ast.getLineAndCharacterOfPosition(Math.max(node.getStart(ast), node.end - 1)).line + 1;
-    for (let line = first; line <= last; line += 1) { tokenLines.add(line); }
+    const start = node.getStart(ast);
+    const first = ast.getLineAndCharacterOfPosition(start).line + 1;
+    const last = ast.getLineAndCharacterOfPosition(Math.max(start, node.end - 1)).line + 1;
+    tokenLines.fill(1, first, last + 1);
   }
   visit(ast);
   let found = 0;
@@ -85,7 +89,7 @@ function normalizeRecord(record: string, ast: import('typescript').SourceFile): 
     if (/^(LF|LH):/.test(line)) { return false; }
     const entry = /^DA:(\d+),(\d+)/.exec(line);
     if (!entry) { return true; }
-    if (!tokenLines.has(Number(entry[1]))) { return false; }
+    if (!tokenLines[Number(entry[1])]) { return false; }
     found += 1;
     if (Number(entry[2]) > 0) { hit += 1; }
     return true;

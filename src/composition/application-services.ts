@@ -185,12 +185,20 @@ export function createBoardIntegrateService(mission: import('../application/port
   verificationActionPolicy?: VerificationActionPolicyFactory): IntegrateCommandUseCase {
   return new IntegrateCommandUseCase({
     async execute(args, options) {
-      const observed = observeCheckout(args[0], rootDir, configuration ?? resolveProcessConfiguration());
+      const resolved = configuration ?? resolveProcessConfiguration();
+      const observed = observeCheckout(args[0], rootDir, resolved);
       if (!observed.ok) { throw new Error(observed.reason); }
       await integrate(args, {
-        configuration, executionRoot: rootDir, operatorInvocation: options?.operatorInvocation === true, verificationActionPolicy,
+        configuration: resolved, executionRoot: rootDir, operatorInvocation: options?.operatorInvocation === true, verificationActionPolicy,
         missionServicesFn: async () => mission,
-        exitFn: (code) => { if (code !== 0) { throw new Error(`integration workflow exited with code ${code}`); } },
+        continueVerification: async slug => {
+          const { createRuntimeOptions } = await import('./cli-command-registry.js');
+          const { continueIntegrationVerification } = await import('./cli-lifecycle-commands.js');
+          const review = createRuntimeOptions(rootDir, resolved).commandFns?.review;
+          if (!review) { throw new Error('Review continuation is unavailable'); }
+          await continueIntegrationVerification(slug, review);
+        },
+        exitFn: (code, reason) => { if (code !== 0) { throw new Error(reason ?? `integration workflow exited with code ${code}`); } },
       });
     },
   }, currentWork);

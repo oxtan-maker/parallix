@@ -1,86 +1,18 @@
-import { memoryExecutionActivity } from '../../fixtures/execution-activity.js';
 import { missionId, missionLabels } from '../../../src/domain/mission.js';
 import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { ExecuteMissionService } from '../../../src/application/execute-mission-service.js';
 import { makeExecutePorts } from '../../fixtures/execute-mission-ports.js';
 import { missionBrief } from '../../../src/domain/mission-brief.js';
-import { failureReason } from '../../../src/domain/failure-reason.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkflowOperationService } from '../../../src/application/workflow-operation-service.js';
-import type { WorkflowOperationStore, WorkflowProcessPort } from '../../../src/application/ports/workflow-operation.js';
-import type { LaneTransitionEvent } from '../../../src/domain/board-event.js';
-import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
-import { missionVersion, type MissionTransitionStore } from '../../../src/application/domain-ports.js';
+import { missionVersion } from '../../../src/application/domain-ports.js';
 import type { BoardCommandRequest } from '../../../src/application/controller/board-command.js';
 import { completed, failure } from '../../../src/application/contracts.js';
-import { fixtureMission, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
-import { repositoryId } from '../../../src/domain/repository.js';
+import { approvedReview, fixtureMission, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
 import { requestReviewIntervention, applyReviewerCommand, currentReviewRound, reviewFindingId } from '../../../src/domain/review.js';
 import { bindReviewOperatorResume } from '../../../src/composition/review-operator-resume.js';
-
-function fixture(draftInput = false, wait?: { now(): number; timeoutMs: number }, preparation: {
-  select?: ConstructorParameters<typeof WorkflowOperationService>[5];
-  draft?: ConstructorParameters<typeof WorkflowOperationService>[7];
-  eligible?: (_agent: string) => Promise<boolean>;
-  reviewExecution?: ConstructorParameters<typeof WorkflowOperationService>[12];
-  revision?: () => string | null;
-  landedSquash?: (_mission: string) => string | null;
-} = {}) {
-  const rows = new Map<string, WorkflowOperation>();
-  let tail: Promise<unknown> = Promise.resolve();
-  let writing = false;
-  const activity = memoryExecutionActivity();
-  const operations: WorkflowOperationStore = {
-    activity,
-    readOnly: work => tail.then(work),
-    transaction<T>(work: () => Promise<T>): Promise<T> {
-      const next = tail.then(async () => {
-        writing = true;
-        try { return await work(); } finally { writing = false; }
-      });
-      tail = next.catch(() => {}); return next;
-    },
-    async get(id) { return rows.get(id) ?? null; },
-    async byRequest(mission, key) { return [...rows.values()].find(row => row.missionId === mission && row.requestKey === key) ?? null; },
-    async current(mission) { return [...rows.values()].find(row => row.missionId === mission && ['accepted', 'executing', 'stopping'].includes(row.phase)) ?? null; },
-    async open() { return [...rows.values()].filter(row => ['accepted', 'executing', 'stopping'].includes(row.phase)); },
-    async latest(mission) { return [...rows.values()].filter(row => row.missionId === mission).at(-1) ?? null; },
-    async latestByMission() { return [...rows.values()]; },
-    async insert(row) { rows.set(row.id, row); },
-    async replace(row, generation) { assert.equal(rows.get(row.id)?.generation, generation); rows.set(row.id, row); },
-  };
-  const missions = new Map(['task-one', 'task-two'].map(slug => [slug, fixtureMission(slug, { status: 'refined' })]));
-  const events: string[] = [];
-  const laneEvents: LaneTransitionEvent[] = [];
-  const versions = new Map<string, number>();
-  const store: MissionTransitionStore = {
-    async load(id) { const mission = missions.get(id); return mission ? { kind: 'found', mission, version: missionVersion(versions.get(id) ?? 1) } : { kind: 'missing' }; },
-    async save(mission) { missions.set(mission.id, mission); const version = (versions.get(mission.id) ?? 1) + 1; versions.set(mission.id, version); return missionVersion(version); },
-    async saveWithTransition(mission, _version, event) { const version = await store.save(mission, _version); events.push(`${event.from}:${event.to}`); laneEvents.push(event); return version; },
-  };
-  let live: boolean | null = true;
-  let stopped = true;
-  let failLaunch = false;
-  let effectsSettled = true;
-  const launches: string[] = [];
-  const processes: WorkflowProcessPort = {
-    identity() { return { pid: 100, identity: 'owner-start' }; },
-    async launch(id) { launches.push(id); if (failLaunch) { throw new Error('spawn failed'); } },
-    async alive() { return live; }, async effectsSettled() { return effectsSettled; }, async stop() { return stopped; },
-  };
-  const publications: Array<Parameters<typeof activity.publish>[0] & { sourceId: string }> = [];
-  const publish = activity.publish;
-  activity.publish = async (event, sourceId) => { publications.push({ ...event, sourceId }); await publish(event, sourceId); };
-  const openService = () => new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
-    repositoryId('parallix'), preparation.select ?? (async () => 'codex'), async () => {}, preparation.draft ?? (draftInput ? async () => ({ title: 'Backlog source', labels: [], status: 'backlog' }) : undefined), undefined, wait, preparation.eligible ?? (async () => true), preparation.revision,
-    preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })), preparation.landedSquash);
-  return { service: openService(), openService, store, operations, activity, missions, events, laneEvents, launches, publications, processes, isWriting: () => writing, setLaunchFailure: (value: boolean) => { failLaunch = value; }, setEffectsSettled: (value: boolean) => { effectsSettled = value; }, setLive: (value: boolean | null) => { live = value; }, setStopped: (value: boolean) => { stopped = value; } };
-}
-function request(id = 'request-one', mission = 'task-one'): BoardCommandRequest {
-  return { operationId: id, requestKey: id, actor: 'board', kind: 'active:execute', missionId: mission, missionStatusAtRequest: 'refined', capabilities: new Set(['active:execute']) };
-}
+import { activeWorkflowRequest as request, workflowOperationFixture as fixture } from '../../helpers/workflow-operation-service.js';
 
 test('direct rebase admission owns a durable generation without changing the mission lane (TASK-2835)', async () => {
   const f = fixture();
@@ -194,123 +126,6 @@ test('prelaunch compensation cannot undo a newer Mission write (TASK-2822)', asy
   assert.equal(f.missions.get('task-one')?.title, 'newer work');
 });
 
-test('typed nested activity restores its parent and waiting never becomes provider execution (TASK-2822)', async () => {
-  const f = fixture();
-  await f.service.admit(request());
-  await f.service.run('request-one', async () => {
-    const event = { missionId: missionId('task-one'), operationId: 'request-one', phase: 'review-response' as const,
-      state: 'running' as const, summary: 'answering findings', agent: agentFamily('codex'), processId: 200,
-      blockedReason: null, occurredAt: new Date().toISOString() };
-    await f.service.activity('request-one', 1, event, 'child');
-    assert.equal((await f.operations.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.frames.at(-1)?.event.summary, 'answering findings');
-    await f.service.activity('request-one', 1, { ...event, state: 'ended' }, 'child');
-    assert.equal((await f.operations.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.frames.at(-1)?.event.summary, 'preparing workflow');
-    await f.service.providerStarted('request-one', 1, 'codex');
-    await f.service.activity('request-one', 1, { ...event, phase: 'waiting', summary: 'waiting for capacity', agent: null }, 'request-one');
-    const current = (await f.service.operation('request-one'))!;
-    assert.equal(current.phase, 'executing');
-    assert.equal(current.providerStarted, true);
-    assert.equal((await f.operations.activity.loadMissionCurrentWork(missionId('task-one')))[0]?.frames.at(-1)?.event.phase, 'waiting');
-    return completed({});
-  });
-});
-
-test('a same-parent child ending out of order cannot clear a later live child (TASK-2822)', async () => {
-  const f = fixture();
-  await f.service.admit(request());
-  await f.service.run('request-one', async () => {
-    const event = { missionId: missionId('task-one'), operationId: 'request-one', phase: 'review' as const,
-      state: 'running' as const, summary: 'first child', agent: agentFamily('claude'), processId: 200,
-      blockedReason: null, occurredAt: new Date().toISOString() };
-    await f.service.activity('request-one', 1, event, 'first');
-    await f.service.activity('request-one', 1, { ...event, summary: 'later child', agent: agentFamily('codex') }, 'later');
-    await f.service.activity('request-one', 1, { ...event, state: 'ended' }, 'first');
-    const current = (await f.operations.activity.loadMissionCurrentWork(event.missionId))[0];
-    assert.equal(current.frames.at(-1)?.event.summary, 'later child');
-    assert.equal(current.frames.at(-1)?.event.agent, 'codex');
-    await f.service.activity('request-one', 1, { ...event, state: 'ended' }, 'later');
-    const resumed = (await f.operations.activity.loadMissionCurrentWork(event.missionId))[0];
-    assert.equal(resumed.frames.length, 1);
-    assert.equal(resumed.frames[0].event.summary, 'preparing workflow');
-    return completed({});
-  });
-});
-
-test('failed nested work survives bracket cleanup until supported parent continuation (TASK-2822)', async () => {
-  const f = fixture();
-  await f.service.admit(request());
-  await f.service.run('request-one', async () => {
-    const event = { missionId: missionId('task-one'), operationId: 'request-one', phase: 'review' as const,
-      state: 'running' as const, summary: 'reviewer running', agent: agentFamily('claude'), processId: 200,
-      blockedReason: null, occurredAt: new Date().toISOString() };
-    await f.service.activity('request-one', 1, event, 'reviewer');
-    await f.service.activity('request-one', 1, { ...event, state: 'blocked', blockedReason: 'Review needs a reserved decision' }, 'reviewer');
-    await f.service.activity('request-one', 1, { ...event, state: 'ended' }, 'reviewer');
-    const failed = (await f.operations.activity.loadMissionCurrentWork(event.missionId))[0];
-    assert.equal(failed.frames.at(-1)?.event.blockedReason, 'Review needs a reserved decision');
-    await f.service.activity('request-one', 1, { ...event, summary: 'supported continuation', agent: null }, 'request-one');
-    await f.service.activity('request-one', 1, { ...event, state: 'blocked', blockedReason: 'late child failure' }, 'reviewer');
-    const continued = (await f.operations.activity.loadMissionCurrentWork(event.missionId))[0];
-    assert.equal(continued.frames.length, 1);
-    assert.equal(continued.frames[0].event.summary, 'supported continuation');
-    return completed({});
-  });
-});
-
-test('workflow settlement retains an actionable child blocker over a generic exit status (PX-0063)', async () => {
-  const f = fixture();
-  await f.service.admit(request());
-  await f.service.run('request-one', async () => {
-    await f.service.activity('request-one', 1, {
-      missionId: missionId('task-one'), operationId: 'request-one', phase: 'execute', state: 'blocked',
-      summary: 'repair certification blocked', agent: null, processId: 100,
-      blockedReason: 'Outstanding repair requires its original authorized verifier before integration',
-      occurredAt: new Date().toISOString(),
-    }, 'request-one');
-    return failure('execution', 'Child workflow returned a nonzero status', [],
-      failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: 1 }));
-  });
-  const operation = await f.service.operation('request-one');
-  assert.equal(operation?.phase, 'blocked');
-  assert.equal(operation?.reason, 'Outstanding repair requires its original authorized verifier before integration');
-
-  const unavailable = fixture();
-  await unavailable.service.admit(request());
-  unavailable.activity.loadMissionCurrentWork = async () => { throw new Error('activity unavailable'); };
-  await unavailable.service.run('request-one', async () => failure('execution', 'Workflow exited with status 1', [],
-    failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: 1 })));
-  assert.equal((await unavailable.service.operation('request-one'))?.reason, 'Workflow exited with status 1');
-
-  const stale = fixture();
-  await stale.service.admit(request());
-  const older = {
-    missionId: missionId('task-one'), operationId: 'older-operation', phase: 'recovery' as const,
-    state: 'blocked' as const, summary: 'older blocker', agent: null, processId: 99,
-    blockedReason: 'An older operation was blocked', occurredAt: new Date().toISOString(),
-  };
-  stale.activity.loadMissionCurrentWork = async () => [{
-    missionId: missionId('task-one'), operationId: 'request-one', frames: [], closedSources: [],
-    supersededOperations: [], retainedBlocker: older, terminal: null,
-  }];
-  await stale.service.run('request-one', async () => failure('execution', 'Workflow exited with status 1', [],
-    failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: 1 })));
-  assert.equal((await stale.service.operation('request-one'))?.reason, 'Workflow exited with status 1',
-    'an older recovery blocker cannot replace this operation response');
-
-  const unmarked = fixture();
-  await unmarked.service.admit(request());
-  await unmarked.service.run('request-one', async () => {
-    await unmarked.service.activity('request-one', 1, {
-      missionId: missionId('task-one'), operationId: 'request-one', phase: 'integrate', state: 'blocked',
-      summary: 'current blocker', agent: null, processId: 100,
-      blockedReason: 'A current operation blocker', occurredAt: new Date().toISOString(),
-    }, 'request-one');
-    return failure('execution', 'Workflow exited with status 1');
-  });
-  assert.equal((await unmarked.service.operation('request-one'))?.reason, 'Workflow exited with status 1',
-    'diagnostic wording without the structured wrapper marker cannot substitute a blocker');
-});
-
 test('agent selection occurs outside admission writes and settled retries do not repeat it (TASK-2750)', async () => {
   let f: ReturnType<typeof fixture>;
   let selections = 0;
@@ -389,6 +204,20 @@ test('review continuation is admitted from integration without moving the missio
   assert.deepEqual(f.events, ['integration:review']);
 });
 
+test('approved integration review preserves its lane until the continuation changes it (PX-0095.11)', async () => {
+  const f = fixture();
+  const mission = fixtureMission('task-one', { status: 'integration', review: approvedReview('task-one') });
+  f.missions.set('task-one', mission);
+  const admitted = await f.service.admit({ ...request(), actor: 'operator', kind: 'review:submit',
+    missionStatusAtRequest: 'integration', capabilities: new Set(['review:submit']),
+    invocation: { command: 'review', args: ['task-one'] } });
+  assert.equal(admitted.status, 'accepted');
+  await f.service.run('request-one', async () => failure('execution', 'waiting for a completed rebase'));
+  assert.equal((await f.service.operation('request-one'))?.phase, 'blocked');
+  assert.deepEqual(f.missions.get('task-one'), mission);
+  assert.deepEqual(f.events, []);
+});
+
 test('active admission resumes review findings without ambient workflow authorization (PX-0055.01)', async t => {
   configureMissionWriteAuthorization(null);
   t.after(() => configureMissionWriteAuthorization(null));
@@ -430,6 +259,73 @@ test('active admission places an operator-sent fixing round at human-review (PX-
   assert.deepEqual(f.laneEvents[0]?.returnIdentity,
     { stage: 'human-review', operationId: null, operationGeneration: null },
     'the human who sent the round back owns the stage of its return');
+});
+
+test('only direct operator review is admitted for an approved round with retained gate repair (PX-0077)', async () => {
+  for (const status of ['review', 'active', 'integration'] as const) {
+    const f = fixture();
+    const review = approvedReview('task-one');
+    const id = missionId('task-one');
+    const mission = fixtureMission(id, { status, review, ...(status === 'active' ? {} : { reviewPreparationPending: true }),
+      declaredGates: ['npm test'], successCriteria: ['repair works'],
+      checkpoints: [{ missionId: id, name: 'CP-2',
+        goalCheck: [{ criterion: 'repair works', evidence: 'previous attempt retained for inspection' }], nextActionText: 'repair',
+        repair: { incidentId: 'incident-2', command: 'npm test', attempt: 1, authorizedGates: ['npm test'],
+          authorizedCriteria: ['repair works'], evidenceRecorded: false, verified: false } }],
+    });
+    f.missions.set(id, mission);
+    for (const actor of ['operator', 'board', 'automation'] as const) {
+      const execute = await f.service.admit({ ...request('execute-one'), actor, missionStatusAtRequest: status });
+      assert.equal(execute.status, status === 'integration' ? 'rejected' : 'failed');
+      assert.match(execute.error?.message ?? '', status === 'integration'
+        ? /active:execute is not eligible in integration/
+        : /Retained verification requires an operator decision on the approval.*Run px review task-one/);
+    }
+    const reviewRequest: BoardCommandRequest = { ...request(), kind: 'review:submit',
+      missionStatusAtRequest: status, capabilities: new Set(['review:submit']) };
+
+    for (const [actor, args] of [
+      ['board', null],
+      ['operator', ['task-one', '--submit']],
+      ['automation', ['task-one']],
+    ] as const) {
+      const refused = await f.service.admit({ ...reviewRequest, actor,
+        ...(args ? { invocation: { command: 'review', args: [...args] } } : {}) });
+      assert.equal(refused.status, 'failed');
+      assert.match(refused.error?.message ?? '', /Run px review task-one/);
+    }
+    assert.deepEqual(f.missions.get(id), mission);
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.publications, []);
+
+    const admitted = await f.service.admit({ ...reviewRequest, actor: 'operator',
+      invocation: { command: 'review', args: ['task-one'] } });
+    assert.equal(admitted.status, 'accepted');
+    const started = f.missions.get(id);
+    assert.equal(started?.status, status === 'integration' ? 'review' : status);
+    assert.deepEqual(started?.review, review, 'review entry owns the approval decision before preparation');
+    assert.deepEqual(started?.checkpoints, mission.checkpoints);
+    assert.deepEqual(f.launches, [reviewRequest.operationId]);
+  }
+});
+
+test('Active admission leaves an artifact-stopped review to operator Review (PX-0055.02, PX-0078.01)', async () => {
+  const f = fixture(false, undefined, { select: async () => { throw new Error('must not select an implementer'); } });
+  const review = requestReviewIntervention(requestedChangesReview('task-one', {
+    startedAt: '2026-11-27T07:15:28Z', decidedAt: '2026-11-27T07:21:51Z',
+  }), { requestedAt: '2026-11-27T08:07:22Z', requestedBy: 'workflow', reason: 'IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED' });
+  const mission = fixtureMission('task-one', { status: 'active', review });
+  f.missions.set('task-one', mission);
+
+  for (const actor of ['operator', 'board', 'automation'] as const) {
+    const operationId = `stopped-active:${actor}`;
+    const outcome = await f.service.admit({ ...request(operationId), actor, missionStatusAtRequest: 'active' });
+    assert.equal(outcome.status, 'failed');
+    assert.match(outcome.error?.message ?? '', /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED.*Run px review task-one/);
+    assert.equal(await f.service.operation(operationId), null);
+  }
+  assert.deepEqual(f.launches, []);
+  assert.deepEqual(f.missions.get('task-one'), mission);
 });
 
 test('browser review resumes a retained intervention through the same operator continuation as px review (wr-orphaned-browser-resume, TASK-2839)', async () => {
@@ -963,38 +859,3 @@ async function publishNestedReview(f: ReturnType<typeof fixture>) {
   await assert.rejects(f.service.activity('request-one', 1, { ...event, operationGeneration: 2 }, 'review-child'), /claimed workflow generation/);
   await f.service.activity('request-one', 1, event, 'review-child');
 }
-
-test('every retained workflow activity joins its operation, including admission, stop and a completion after the checkout is gone (TASK-2867.07)', async () => {
-  const { workflowObservationAuthorization } = await import('../../../src/domain/workflow-operation.js');
-  let checkout: string | null = 'abc123';
-  const f = fixture(false, undefined, { revision: () => checkout });
-  await f.service.admit(request());
-  const admitted = (await f.service.operation('request-one'))!;
-  assert.equal(workflowObservationAuthorization(admitted, { ...admitted, operationId: admitted.id, generation: 0 }, f.publications[0]), 'authorized');
-  assert.equal(f.publications[0]?.workflowBoundary, 'admission');
-  await f.service.run('request-one', async () => { checkout = null; return completed({}); });
-  const finished = await f.service.operation('request-one');
-  const join = (event: typeof f.publications[number]) => workflowObservationAuthorization(finished, {
-    repositoryId: finished!.repositoryId, missionId: finished!.missionId, operationId: finished!.id, generation: event.operationGeneration }, event);
-  const completion = f.publications.at(-1)!;
-  assert.equal(completion.summary, 'workflow completed');
-  assert.equal(completion.revision, 'abc123', 'a completion published after the checkout is gone keeps the last revision the workflow observed');
-  assert.equal(join(completion), 'authorized');
-  assert.equal(join(f.publications[0]!), 'authorized', 'the admission activity precedes the claim and stays joinable');
-
-  const g = fixture();
-  await g.service.admit(request());
-  const release = Promise.withResolvers<void>();
-  const run = g.service.run('request-one', async () => { await release.promise; return completed({}); });
-  try {
-    await g.operations.transaction(async () => {});
-    assert.equal((await g.service.stop('task-one')).status, 'completed');
-    const stoppedOperation = await g.service.operation('request-one');
-    const stop = g.publications.at(-1)!;
-    assert.equal(stop.summary, 'workflow stopped; mission retained');
-    assert.equal(workflowObservationAuthorization(stoppedOperation, { repositoryId: stoppedOperation!.repositoryId, missionId: stoppedOperation!.missionId,
-      operationId: stoppedOperation!.id, generation: stop.operationGeneration }, stop), 'authorized', 'the stop retains the fence it revoked');
-  } finally {
-    release.resolve(); await run;
-  }
-});

@@ -12,6 +12,9 @@ import { transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { configuredReviewerEligibility, reboundCollaborators, type LoopContext, type ReviewRound, type RoundStep } from './round.js';
 import { preReviewRepairHandoff } from './completed-repair-handoff.js';
+import { selectReviewer } from './reviewer-selection.js';
+import { agentFamily } from '../../domain/agents.js';
+import { ConfiguredReviewerEligibility } from '../../domain/review.js';
 
 export interface PreReviewRepair {
   /** True when the kernel verified the fix: the failing check re-ran and passed. */
@@ -83,8 +86,30 @@ export async function repairPreReviewFailure(
   if (outcome.outcome === 'fixed') {
     const verifiedCandidate = handoff && verifiedRevision && verifiedRevision !== before && outcome.attempts > 0
       ? { ...handoff, revision: verifiedRevision } : undefined;
-    if (ports.missionStore) { await transitionReviewRepair(slug,
-      { destination: 'review', reviewerEligibility: configuredReviewerEligibility(context), verifiedCandidate }, outcome.implementer, ports.missionStore, ports.lifecycle); }
+    if (ports.missionStore) {
+      const eligibility = configuredReviewerEligibility(context);
+      const reviewer = await transitionReviewRepair(slug, {
+        destination: 'review', reviewerEligibility: eligibility, verifiedCandidate,
+        rerouteReviewer: round => {
+          const selection = selectReviewer({
+            slug, implementer: round.implementer, isContinue: true,
+            persisted: { round: round.number, reviewer: round.reviewer, phase: 'reviewing' },
+            providerEnabled: Boolean(ports.provider), dryRun: false,
+          }, ports.routing, context);
+          if (!selection || !eligibility.includes(agentFamily(selection.reviewer))) {
+            throw new Error(`No eligible reviewer for ${slug} after ${round.implementer} repaired pre-review verification.`);
+          }
+          const reviewer = agentFamily(selection.reviewer);
+          return { reviewer, eligibility: reviewer === round.implementer
+            ? ConfiguredReviewerEligibility.fromReviewStep({ eligible: [reviewer], strategy: 'random' })
+            : eligibility };
+        },
+      }, outcome.implementer, ports.missionStore, ports.lifecycle);
+      if (reviewer) {
+        context.identities.reviewer = reviewer;
+        context.state.reviewer = reviewer;
+      }
+    }
     await ports.task.mirror('review');
   }
   context.identities.implementer = outcome.implementer || context.identities.implementer;
@@ -141,6 +166,7 @@ export async function runPreReviewRebase(context: LoopContext, round: ReviewRoun
       round.preReviewSetupVerified = true;
     } else if (!round.preReviewSetupVerified) {
       // TASK-2415: only an unclassified or unrepaired failure ends the round.
+      if (rebase.diagnostic) { await context.ports.output.onAutonomousStop?.(rebase.diagnostic); }
       context.exit(1);
       return 'stop';
     }

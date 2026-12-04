@@ -12,6 +12,7 @@ import { previewPolicyAction, selectPolicyAction } from '../verification-policy/
 import * as fmt from '../presentation/cli-format.js';
 import type { IntegrationContext } from './context.js';
 import { recordedHumanProviderApproval } from './approval.js';
+import { repairContractFailure } from '../repair-checkpoint-service.js';
 import { abortWith } from './support.js';
 import { readIntegrationTestsForCandidate } from './tests-action.js';
 
@@ -34,17 +35,23 @@ export async function checkIntegrationVerification(context: IntegrationContext, 
   ports: IntegrateWorkflowPorts, history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
   options: IntegrationVerificationOptions)
   : Promise<VerifiedIntegrationCandidate | null> {
-  if (loaded.kind !== 'found') {
-    throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}.`);
+  if (loaded.kind === 'unavailable') {
+    throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}. Mission store unavailable: ${loaded.reason}`);
   }
-  if ((!history?.loadAllByTypeForMission && !factory && (loaded.mission.status !== 'review' && loaded.mission.status !== 'active'))
-    || loaded.mission.status === 'done') { return {}; }
+  if (loaded.kind === 'missing') {
+    throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}. Mission ${context.slug} not found in SQLite.`);
+  }
+  const { mission } = loaded;
+  if (mission.status === 'done') { return {}; }
+  const contractFailure = repairContractFailure(mission.checkpoints ?? [], mission.declaredGates, mission.successCriteria);
+  if (contractFailure) { throw abortWith(ports.landing, contractFailure); }
+  if (!history?.loadAllByTypeForMission && !factory && mission.status !== 'review' && mission.status !== 'active') { return {}; }
   const tree = ports.gates.captureFinalIntegrationTree(context.missionWorktree);
   if (!tree.ok || !tree.commit) {
     const detail = tree.error ?? 'the checkout has no readable HEAD commit';
     throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}: ${detail}`);
   }
-  return await admitCandidate(context, loaded.mission, tree.commit, ports, history, factory, options);
+  return await admitCandidate(context, mission, tree.commit, ports, history, factory, options);
 }
 
 async function admitCandidate(context: IntegrationContext, mission: Mission, revision: string,
@@ -59,8 +66,9 @@ async function admitCandidate(context: IntegrationContext, mission: Mission, rev
   if (approval.needsShortcut) {
     requireShortcutVerification(context, mission, ports, stopReason);
   }
+  const canRecordPass = record && approval.agentCurrent && tests.kind !== 'missing';
   const humanApprovalReady = await integrationHumanApprovalReady(context, mission, revision, history, ports,
-    approval.needsShortcut, { record, dryRun, operatorInvocation });
+    approval.needsShortcut, { record: canRecordPass, dryRun, operatorInvocation });
   const missing = [!approval.agentCurrent && 'agent review', tests.kind === 'missing' && 'passing tests', !humanApprovalReady && 'human approval']
     .filter(Boolean);
   if (missing.length === 0 && tests.kind !== 'missing') {

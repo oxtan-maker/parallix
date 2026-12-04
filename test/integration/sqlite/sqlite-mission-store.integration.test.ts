@@ -196,7 +196,7 @@ afterEach(() => {
 
 describe('SQLite Mission aggregate integration', () => {
   it('migrates stored success criteria as incomplete and keeps their text (TASK-2631)', async () => {
-    const database = await openDatabase();
+    const database = await openDatabase(':memory:');
     try {
       const migrations = loadDefaultMigrations();
       const before = migrations.filter((migration) => !migration.id.startsWith('0029-'));

@@ -109,7 +109,7 @@ function ensureRemoteBaseBranch(baseBranch: string, user: string, token: string,
  * @param {{force?: boolean, forceWithLease?: boolean, user?: string, token?: string}} [opts]
  * @returns {*}
  */
-function pushReviewRef(sourceRef: string, destinationRef: string, rootDir: string = process.cwd(), options?: { configuration?: ParallixConfiguration; force?: boolean, forceWithLease?: boolean, forceWithLeaseRef?: string, user?: string, token?: string | null }) {
+function pushReviewRef(sourceRef: string, destinationRef: string, rootDir: string = process.cwd(), options?: PushReviewRefOptions) {
   const {
     force = false,
     forceWithLease = false,
@@ -119,23 +119,31 @@ function pushReviewRef(sourceRef: string, destinationRef: string, rootDir: strin
   } = options || {};
   const remote = reviewPushRemote(user, token, rootDir, options?.configuration);
   const pushArgs = /** @type {string[]} */ (['-C', rootDir, 'push', remote]);
+  // An authenticated URL needs an explicit lease on the review tracking ref.
+  const lease = forceWithLeaseRef ?? (forceWithLease && token ? trackedReviewLease(destinationRef, rootDir) : undefined);
   if (forceWithLease) {
-    // A pinned lease (--force-with-lease=<ref>) rejects a remote SHA that changed
-    // between fetch and push instead of overwriting it. A bare --force-with-lease
-    // only guards against pushing when the ref is absent, so callers that know
-    // the expected remote SHA (base reconciliation) pass forceWithLeaseRef.
-    pushArgs.push(forceWithLeaseRef ? `--force-with-lease=${forceWithLeaseRef}` : '--force-with-lease');
+    pushArgs.push(lease ? `--force-with-lease=${lease}` : '--force-with-lease');
   } else if (force) {
     pushArgs.push('--force');
   }
   pushArgs.push(`${sourceRef}:${destinationRef}`);
   let result = git(pushArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
   if (result.status !== 0 && forceWithLease) {
-    result = annotateLeaseFailure(result, destinationRef, forceWithLeaseRef, rootDir, remote);
+    result = annotateLeaseFailure(result, destinationRef, lease, rootDir, remote);
   }
-  if (result.stdout) {process.stdout.write(result.stdout);}
-  if (result.stderr) {process.stderr.write(result.stderr);}
+  writeReviewPushOutput(result);
   return result;
+}
+
+function writeReviewPushOutput(result: GitResult): void {
+  if (result.stdout) { process.stdout.write(result.stdout); }
+  if (result.stderr) { process.stderr.write(result.stderr); }
+}
+
+function trackedReviewLease(destinationRef: string, rootDir: string): string {
+  const branch = destinationRef.replace(/^refs\/heads\//, '');
+  const tracked = resolveTrackingBranchSha(branch, rootDir);
+  return `refs/heads/${branch}:${tracked.ok ? tracked.sha ?? '' : ''}`;
 }
 
 function reviewPushRemote(user: string | undefined, token: string | null | undefined, rootDir: string, configuration: ParallixConfiguration | undefined): string {
@@ -264,8 +272,7 @@ function deleteReviewRef(branch: string, rootDir: string = process.cwd(), option
    const result = git(['-C', rootDir, 'push', remote, '--delete', branch], {
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  if (result.stdout) {process.stdout.write(result.stdout);}
-  if (result.stderr) {process.stderr.write(result.stderr);}
+  writeReviewPushOutput(result);
   return result;
 }
 

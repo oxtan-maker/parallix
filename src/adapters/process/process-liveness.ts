@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { LINUX_O_PATH, linuxDescriptorMountId, parseLinuxMounts, readLinuxMounts } from './bulk-storage.js';
 import { compareCodeUnits } from '../../domain/comparators.js';
-import type { ProcessIdentity } from '../../application/ports/process-identity.js';
+import type { ProcessIdentity, ProcessLivenessObservation } from '../../application/ports/process-identity.js';
 import type { FileUseObservation, ScratchMountObservation } from '../../application/ports/scratch-observation.js';
 export type { ProcessIdentity } from '../../application/ports/process-identity.js';
 
@@ -71,6 +71,10 @@ export function processIdentity(pid: number): ProcessIdentity | null {
 export function processIdentityForObservation(pid: number): ProcessIdentity {
   return { pid, startId: processStartIdentity(pid) };
 }
+export const processLivenessObservation: ProcessLivenessObservation = {
+  identity: processIdentityForObservation,
+  alive: ({ pid, startId }) => probeProcessLiveness(pid, startId, true),
+};
 export function isSameLiveProcess(pid: number, startId: string | null): boolean {
   return probeProcessLiveness(pid, startId) === true;
 }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { setTimeout as delay } from 'node:timers/promises';
-import { resolveCanonicalMaxConcurrentGates } from '../../../src/adapters/config/product-config.js';
+import { resolveCustomAdmission, resolveCanonicalMaxConcurrentGates } from '../../../src/adapters/config/product-config.js';
 import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 
@@ -221,7 +221,12 @@ test('canonical checkout owns gate capacity and invalid policy fails closed (H2)
   fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { gates: {} } }));
   assert.equal(resolveCanonicalMaxConcurrentGates(worktree), Infinity);
   fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { gates: { maxConcurrent: true } } }));
-  assert.throws(() => resolveCanonicalMaxConcurrentGates(worktree), /maxConcurrent admission fails closed/);
+  assert.throws(() => resolveCanonicalMaxConcurrentGates(worktree), {
+    message: /maxConcurrent admission fails closed\. adapters\.gates\.maxConcurrent must be a positive integer/,
+    failureReason: { version: 1, code: 'infrastructure', source: 'lifecycle', context: { admissionSetting: 'adapters.gates.maxConcurrent' } },
+  });
+  assert.throws(() => resolveCustomAdmission(worktree),
+    /maxConcurrentCustom admission fails closed\. adapters\.gates\.maxConcurrent must be a positive integer/);
   let spawned = 0;
   const result = await runPhaseGates('handoff', { slug: 'fixture', checkoutPath: worktree,
     gates: [{ key: 'held', command: 'true', order: 0 }], commandRunner: () => { spawned++; return { status: 0, stdout: '', stderr: '' }; },
@@ -229,7 +234,7 @@ test('canonical checkout owns gate capacity and invalid policy fails closed (H2)
   });
   assert.equal(result.ok, false); assert.equal(spawned, 0);
   fs.writeFileSync(path.join(root, 'workflow.config.json'), '{');
-  assert.throws(() => resolveCanonicalMaxConcurrentGates(worktree), /maxConcurrent admission fails closed/);
+  assert.throws(() => resolveCanonicalMaxConcurrentGates(worktree), /maxConcurrent admission fails closed\. Configuration must be valid JSON/);
 });
 
 test('admission retains and cancels surviving descendants before releasing capacity (TASK-2791)', async t => {

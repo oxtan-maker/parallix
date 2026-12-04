@@ -8,6 +8,10 @@ import type { WorkflowCommand } from '../domain/workflow-operation.js';
 import type { ReviewRecoveryAction } from '../domain/workflow-command-policy.js';
 import type { ApprovalRecoveryRequirement } from './approval-coverage.js';
 import { isActionLimitDetail } from './review-loop/action-limit.js';
+import { approvedReviewRepairPending, fixedVerificationFacts } from './verification-policy/fixed-next-action.js';
+import type { ReviewOperation } from '../domain/review-command-policy.js';
+import { retainedGateRepairIsActionable } from '../domain/repair-coverage.js';
+import { repairContractFailure } from './repair-checkpoint-service.js';
 
 /**
  * Recovery for an orphaned or human-stopped Review: one decision that CLI
@@ -65,6 +69,26 @@ export function durableHumanHandoff(mission: Mission): string | null {
   const blocker = mission.checkpoints?.find(checkpoint => checkpoint.repair?.blocker)?.repair?.blocker;
   if (blocker) { return blocker.authorityReason ?? 'a recorded repair blocker'; }
   return currentReviewIntervention(mission.review)?.reason ?? null;
+}
+
+/** A preparation request cannot withdraw approval to resume a retained gate. */
+export function retainedVerificationApprovalStop(mission: Mission): string | null {
+  return approvedReviewRepairPending(fixedVerificationFacts({ mission }))
+    ? directOperatorGuidance(mission.id, { kind: 'retained-verification' }) : null;
+}
+
+/** A held approval needs the operator Review entry before automated work can continue. */
+export function workflowApprovalRecoveryRefusal(command: WorkflowCommand, mission: Mission, reviewMode: ReviewOperation,
+  operatorInvocation: boolean): string | null {
+  const startingExecution = command === 'active:execute' && retainedGateRepairIsActionable(mission);
+  const acknowledgingContract = startingExecution && operatorInvocation
+    && repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
+  const reviewWithoutOperatorAuthority = command === 'review:submit' && (!operatorInvocation || reviewMode !== 'enter');
+  if (!reviewWithoutOperatorAuthority && (!startingExecution || acknowledgingContract)) { return null; }
+  // Older approvals can carry pending preparation back from integration.
+  const enteringReview = mission.status === 'integration' && mission.reviewPreparationPending
+    ? { ...mission, status: 'review' as const } : mission;
+  return retainedVerificationApprovalStop(enteringReview);
 }
 
 /** Recovery concerns a human-stopped Review or an unsettled reviewing/fixing round. */

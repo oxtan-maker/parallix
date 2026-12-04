@@ -7,6 +7,7 @@ import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-ada
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { fixedVerificationNextAction } from '../../../src/application/verification-policy/fixed-next-action.js';
 import { agentFamily } from '../../../src/domain/agents.js';
+import { missionLabels } from '../../../src/domain/mission.js';
 import { approvedReview, fixtureMission } from '../../fixtures/mission-builders.js';
 import { copyMigratedSchema, prepareMigratedSchema } from '../../fixtures/migrated-database.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
@@ -42,17 +43,18 @@ test('ignores legacy repair assessment rows and routes from current facts (TASK-
       assignee: agentFamily('codex'),
     });
     await store.save(recorded, null);
+    const savedAssessment = JSON.stringify({
+      assessedAt: '2026-09-25T00:02:00Z',
+      approvedRevision: 'fixture-revision',
+      candidateRevision: 'repaired-candidate',
+      failedGate: 'agent-smoke',
+      outcome: 'pending',
+    });
     await database.execute(
       `UPDATE mission_review_rounds
        SET integration_repair_assessment = ?
        WHERE mission_id = ? AND position = 0`,
-      [JSON.stringify({
-        assessedAt: '2026-09-25T00:02:00Z',
-        approvedRevision: 'fixture-revision',
-        candidateRevision: 'repaired-candidate',
-        failedGate: 'agent-smoke',
-        outcome: 'pending',
-      }), recorded.id],
+      [savedAssessment, recorded.id],
     );
 
     const loaded = await store.load(recorded.id);
@@ -69,6 +71,13 @@ test('ignores legacy repair assessment rows and routes from current facts (TASK-
       assessment: false,
       action: { kind: 'agent-review', reason: 'review-unfinished' },
     });
+    // PX-0083: saving unrelated Mission labels must preserve the retained opaque assessment.
+    await store.save({ ...loaded.mission, labels: missionLabels(['bug']) }, loaded.version);
+    const [persisted] = await database.query<{ integration_repair_assessment: string | null }>(
+      'SELECT integration_repair_assessment FROM mission_review_rounds WHERE mission_id = ? AND position = 0',
+      [recorded.id],
+    );
+    assert.equal(persisted?.integration_repair_assessment, savedAssessment);
   } finally {
     await database.close();
   }

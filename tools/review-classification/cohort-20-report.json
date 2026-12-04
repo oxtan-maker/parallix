@@ -1,0 +1,2658 @@
+{
+  "note": "Compact retained form of the two live passes, recountable with validate-cases.ts --summarize on this file: each pass is counted over the frozen total of 20 and compared with its retained summary. A 20-case result is not a population guarantee. Per-case timings are the runner's preparationMs and classificationMs rounded to milliseconds.",
+  "inputHash": "804f714ff62bd2b7f4a4d02c6f7ea3916c5f6f91a55c709f2099947e31d90245",
+  "inputFile": "tools/review-classification/cohort-20.json",
+  "offline": false,
+  "total": 20,
+  "provider": "openrouter",
+  "model": "typesafe/jev-1.13-20260917",
+  "policyVersion": "jev-three-question-51-80-89-omissions-v2",
+  "promptVersion": "resolution-v3-v1-original-omissions-v2",
+  "packetVersion": "mission-interdiff-fitted-token-admission-v3",
+  "passes": {
+    "before": {
+      "implementation": "review-evidence.ts before the repair (adapterOverride) over the recorded revision",
+      "startedAt": "2026-12-02T07:09:03.289Z",
+      "summary": {
+        "total": 20,
+        "admittedPackets": 19,
+        "contextFallbacks": 1,
+        "fallbackReasons": {
+          "evidence-preparation-fallback": 1
+        },
+        "clear": 2,
+        "implementer": 0,
+        "failedCalls": 0,
+        "reviewerPolicy": "not retained for historical rounds; both interpretations reported",
+        "oneGeneralApproval": {
+          "requiredApprovals": 1,
+          "decided": 2,
+          "decidedPercent": 10,
+          "differenceFrom30Points": -20,
+          "approvalContributions": 0,
+          "generalReview": 18,
+          "unreached": 0
+        },
+        "twoIndependentApprovals": {
+          "requiredApprovals": 2,
+          "decided": 0,
+          "decidedPercent": 0,
+          "differenceFrom30Points": -30,
+          "approvalContributions": 2,
+          "generalReview": 20,
+          "unreached": 0
+        }
+      },
+      "implementationRevision": "e6208f6bb44cff2dd7ab5961f7450209f1cf612f",
+      "uncommittedImplementation": true,
+      "adapterOverride": {
+        "file": "src/adapters/review/review-evidence.ts",
+        "blob": "a57454333ed2649de5ca4057bee2b1a3f6938e2a",
+        "source": "the file at the parent of the first repair commit; all 20 packetHash values rebuilt offline with this blob equal the live before-pass hashes"
+      },
+      "provider": "openrouter",
+      "model": "typesafe/jev-1.13-20260917",
+      "inputHash": "804f714ff62bd2b7f4a4d02c6f7ea3916c5f6f91a55c709f2099947e31d90245",
+      "policyVersion": "jev-three-question-51-80-89-omissions-v2",
+      "promptVersion": "resolution-v3-v1-original-omissions-v2",
+      "packetVersion": "mission-interdiff-fitted-token-admission-v3"
+    },
+    "after": {
+      "implementation": "review-evidence.ts with the first repair, clean checkout of the recorded revision",
+      "startedAt": "2026-12-02T07:09:40.654Z",
+      "summary": {
+        "total": 20,
+        "admittedPackets": 20,
+        "contextFallbacks": 0,
+        "fallbackReasons": {},
+        "clear": 2,
+        "implementer": 0,
+        "failedCalls": 0,
+        "reviewerPolicy": "not retained for historical rounds; both interpretations reported",
+        "oneGeneralApproval": {
+          "requiredApprovals": 1,
+          "decided": 2,
+          "decidedPercent": 10,
+          "differenceFrom30Points": -20,
+          "approvalContributions": 0,
+          "generalReview": 18,
+          "unreached": 0
+        },
+        "twoIndependentApprovals": {
+          "requiredApprovals": 2,
+          "decided": 0,
+          "decidedPercent": 0,
+          "differenceFrom30Points": -30,
+          "approvalContributions": 2,
+          "generalReview": 20,
+          "unreached": 0
+        }
+      },
+      "implementationRevision": "e6208f6bb44cff2dd7ab5961f7450209f1cf612f",
+      "uncommittedImplementation": false,
+      "adapterBlob": "c49cf8f69972e6399c19ae455e391f85db9ea824",
+      "provider": "openrouter",
+      "model": "typesafe/jev-1.13-20260917",
+      "inputHash": "804f714ff62bd2b7f4a4d02c6f7ea3916c5f6f91a55c709f2099947e31d90245",
+      "policyVersion": "jev-three-question-51-80-89-omissions-v2",
+      "promptVersion": "resolution-v3-v1-original-omissions-v2",
+      "packetVersion": "mission-interdiff-fitted-token-admission-v3"
+    }
+  },
+  "attribution": {
+    "packetChanged": [
+      "task-2711-r2",
+      "task-2710-r3",
+      "task-2709-r3",
+      "task-2707-r3",
+      "task-2706-r3"
+    ],
+    "unchangedPackets": 15,
+    "note": "Cases with an unchanged packetHash still differ in answer probabilities between passes: that is observed variation, not a repair effect. Only task-2711-r2 changed route class (fallback to abstention).",
+    "obligationAudit": "Each case lists its pinned findings under obligations with how the packet covers every cited path (diff, whole file, omitted by budget or absent) or that the finding cites recorded evidence outside the packet. This compares coverage only; it does not establish whether the covered evidence satisfies a finding, and historical approval or change-request reasons are not retained for any case.",
+    "findingsOutsidePacket": [
+      "task-2711-r2",
+      "task-2707-r3",
+      "task-2730-r2",
+      "task-2729-r2",
+      "task-2722-r2",
+      "task-2607-r2",
+      "task-2590-r2",
+      "task-2709-r3",
+      "task-2717-r4"
+    ],
+    "offlineRecheck": {
+      "command": "node --import tsx tools/review-classification/validate-cases.ts --input tools/review-classification/cohort-20.json --output <external JSON> --offline",
+      "inputHash": "804f714ff62bd2b7f4a4d02c6f7ea3916c5f6f91a55c709f2099947e31d90245",
+      "offline": true,
+      "total": 20,
+      "admittedPackets": 20,
+      "contextFallbacks": 0,
+      "sourceBlobs": {
+        "src/adapters/review/review-evidence.ts": "215cda16b4b6b6949b712ab9966c2f2050b07b75",
+        "src/application/review-classification/fit-packet.ts": "26b827fb25e0b1acfd740b0021439db141301e9e",
+        "src/application/review-classification/archived-packing.ts": "3ca24f116f8fb1bd0641606e646a4d206d618327",
+        "src/domain/git-path.ts": "a7eb0bc48ce6e452711eca1cf82c9628c441270f"
+      },
+      "note": "The round 10 offline recheck rebuilt all 20 packets with the source blobs above. The packet hash digest covers the lines \"<id> <hash>\" joined by LF. The archived diff and interdiff validate the raw UTF-8 bytes in the file headers. A valid U+FFFD filename works even when the file contains invalid UTF-8 bytes. The parent revision 009c2889eb0676719d91dabfeb719bf345f5c1fc and the path repair alone produced identical hashes on the current checkout. In both of those replays, Git abbreviated blob IDs to 10 characters in main-commit evidence for task-2707-r3 (27212 input tokens). Pinning the requested abbreviation to 9 characters reproduced the historical packet (27210 tokens). All 20 delivered packets match the live after pass, including task-2711-r2, which was also exercised through the CLI.",
+      "liveAfterMismatches": [],
+      "packetHashListSha256": "53fd3048c01485dc22933ef99abdaf28acebb49e8c372e662a61f9d7eb639710",
+      "packetHashes": {
+        "task-2711-r2": "2fba5b68c55f3c61bced8cfc9ecc09695660ed1a40649d73a09a0bbdb2311ea5",
+        "task-2710-r3": "9263e2de0f5ff42dcd2cbc3608935194bbcd222cbba6aa08960406d3fda70c53",
+        "task-2709-r3": "72a1efd26edaf861932dae7545a26bf037ffe684bf62add198b999905e4c1ed1",
+        "task-2707-r3": "0d64cf31a528c4098ae58879250cdb9c56f8a2c66981941804425cf35869218c",
+        "task-2706-r3": "b661e5bbd308bdd9da848836103b8f1beba61070920f25546a59dc85ed44ed5c",
+        "task-2730-r2": "473dad0c296f45b4c250aef2b3e6ae56372bb3b2ac09111637a7a45f1e57c141",
+        "task-2729-r2": "3d7eab36e6cd582c5652b46ad60906f7f717165e3908296ade1348cd3e6ea796",
+        "task-2722-r2": "0dd91e4dcc98d4f6a245f316b33321fc39d5d45e9026bc353ac786f8690d6b3c",
+        "task-2717-r4": "182872ca1fcb96eceda15d07fc3d370e78b51f3061173e45f5c0ba87b10ccfc2",
+        "task-2607-r2": "417430db98653915c2dc3204825b6b167fc4f6d30728ba2af1627d2db6ba7cf5",
+        "task-2601-r2": "36c42bf1bd46488c0db85572cfe8d50664e2140476ef050e6e4f2b6030f8e0f8",
+        "task-2599-r4": "8ed879dad863eda5b3f92ac34aa626fe5cf32680a26043eb7c564a5131759fd3",
+        "task-2598-r2": "6e58493d59eee46c942784983b0ed987e9634f5ee27cc9b09abe890be9e330bb",
+        "task-2596-r2": "d049af53844bfd19d86d4739c8f522daaf22882bda129ff512c80a40a1263ca4",
+        "task-2595-r2": "ed5fc422a51c451a5751440307a01d380b2fa970581f316b9e4e1766990727a6",
+        "task-2594-r2": "846f63987eceb07bb3b961db7a9786cd2d1af271db2309226a18c76d8815007a",
+        "task-2590-r2": "88de5c21e36ca064093c9b6f004d220a603806f3db1ce505e20f8f7797ce33eb",
+        "task-2586-r2": "519fd63b147f41a204a4fe2ba6c2160194bc3205ce22072de0c1c08b4118a0dc",
+        "task-2579-r2": "f848d48f50a1b51580bd2bb7366579ae58597b7eca87c344d6f2bf455925ddcd",
+        "task-2577-r2": "05fe9697cba85ecd7850eebe8c2288c089bffeb2ccfed2c47c120a9463bbf5c6"
+      }
+    },
+    "manualExercise": "Operator live run of tools/review-classification/manual-panel.ts --case task-2711-r2 (CP-3, openrouter, typesafe/jev-1.13-20260917, 3 calls): route reviewer, reason abstention. The live after pass of the same case gave the same abstention and offlineRecheck shows its packet is unchanged at the delivered code, so there is no route flip. The agent-environment runs have no decision key and use the tool's recorded return, which answers every member does_not_address at 0.9: they exercised the pinned-finding sendback to the implementer (route implementer, findings F1 and F2 published) and are not observations of Jev; the tool now prints mode and answers to say so."
+  },
+  "cases": [
+    {
+      "id": "task-2711-r2",
+      "historicalDisposition": "approved",
+      "source": "jev-10-10/review-records.json",
+      "baselines": {
+        "prior": "e0d5e88a8cf9899be269b214873aec967282c30d",
+        "candidate": "e0d5e88a8cf9899be269b214873aec967282c30d"
+      },
+      "priorRevision": "6e10b35e4b9da42ee789ca823f9ca4d769835857",
+      "candidateRevision": "a5479ecf779f7e8de4708dbc37b0afe72511de0e",
+      "before": {
+        "route": "reviewer",
+        "reason": "evidence-preparation-fallback",
+        "fallback": "evidence-preparation-fallback",
+        "failure": "No selectable candidate source excerpt",
+        "packetHash": null,
+        "inputTokens": null,
+        "sourceFiles": null,
+        "diffCharacters": null,
+        "omittedDiffFiles": null,
+        "omittedSourceFiles": null,
+        "members": [],
+        "preparationMs": null,
+        "classificationMs": null,
+        "calls": 0,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "2fba5b68c55f3c61bced8cfc9ecc09695660ed1a40649d73a09a0bbdb2311ea5",
+        "inputTokens": 5784,
+        "sourceFiles": 1,
+        "diffCharacters": 10598,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "does_not_address",
+            "top": 0.68,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "does_not_address",
+            "top": 0.83,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.51,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 514,
+        "classificationMs": 388,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": true,
+      "note": "Historical round approved. Before: no selectable source (Git quoted the non-ASCII rename destination). After: three-member abstention (v1 does_not_address 0.83 below the 0.89 return threshold). F2 asks for checkpoint rows that the packet cannot carry, and the retained implementer response is the placeholder \"x: fixed — y\"; abstention is plausible but the true cause is ambiguous.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "-close-gaps-between-stated-architecture-and-enforced-code-quality.md",
+              "coverage": "not in the packet"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2710-r3",
+      "historicalDisposition": null,
+      "source": "jev-10-10/review-records.json",
+      "baselines": {
+        "prior": "e0d5e88a8cf9899be269b214873aec967282c30d",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "priorRevision": "414d3ee749d5179665ae79c5dc806e9a3cdd67ec",
+      "candidateRevision": "7adb1f9b093283c06955f2370c5aa9dd4c6f2341",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "8e474a3fc217b63091d1dfe691380383064044a9b57593bf63ee7d5ed28f863e",
+        "inputTokens": 3627,
+        "sourceFiles": 0,
+        "diffCharacters": 0,
+        "omittedDiffFiles": 1,
+        "omittedSourceFiles": 20,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 1,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.99,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 1,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2394,
+        "classificationMs": 582,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integration/cli/mission-adhoc-and-context-cli-contract.test.ts",
+          "test/unit/domain/review-approval-revocation-contract.test.ts",
+          "src/adapters/review/review-loop.ts",
+          "test/lib/test-cpu-budgets.json",
+          "test/lib/test-categories.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "src/adapters/cli/commands/integrate.ts",
+          "src/interfaces/cli/mission-writes.ts",
+          "test/unit/interfaces/cli/review-cli-dispatch-contract.test.ts",
+          "test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts",
+          "src/interfaces/cli/review-verbs.ts",
+          "test/integration/rebase/pre-review-launcher-configuration.test.ts",
+          "package.json",
+          "src/application/revoke-review-decision-use-case.ts",
+          "backlog/completed/task-2709 - Fix-automatic-rebase-losing-implementer-launcher-configuration.md",
+          "src/interfaces/cli/revoke-review.ts",
+          "backlog/tasks/task-2712 - Stop-main-from-carrying-stale-backlog-copies-and-retired-roots-that-red-gate-every-mission.md",
+          "backlog/tasks/task-2710 - remove-expected-version.md",
+          "test/fixtures/mission-contract-agent-writes.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "9263e2de0f5ff42dcd2cbc3608935194bbcd222cbba6aa08960406d3fda70c53",
+        "inputTokens": 24279,
+        "sourceFiles": 0,
+        "diffCharacters": 70209,
+        "omittedDiffFiles": 3,
+        "omittedSourceFiles": 20,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.87,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.85,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.92,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 1863,
+        "classificationMs": 667,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integration/cli/mission-adhoc-and-context-cli-contract.test.ts",
+          "test/unit/domain/review-approval-revocation-contract.test.ts",
+          "src/adapters/review/review-loop.ts",
+          "test/lib/test-cpu-budgets.json",
+          "test/lib/test-categories.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "src/adapters/cli/commands/integrate.ts",
+          "src/interfaces/cli/mission-writes.ts",
+          "test/unit/interfaces/cli/review-cli-dispatch-contract.test.ts",
+          "test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts",
+          "src/interfaces/cli/review-verbs.ts",
+          "test/integration/rebase/pre-review-launcher-configuration.test.ts",
+          "package.json",
+          "src/application/revoke-review-decision-use-case.ts",
+          "backlog/completed/task-2709 - Fix-automatic-rebase-losing-implementer-launcher-configuration.md",
+          "src/interfaces/cli/revoke-review.ts",
+          "backlog/tasks/task-2712 - Stop-main-from-carrying-stale-backlog-copies-and-retired-roots-that-red-gate-every-mission.md",
+          "backlog/tasks/task-2710 - remove-expected-version.md",
+          "test/fixtures/mission-contract-agent-writes.ts"
+        ]
+      },
+      "packetChanged": true,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "src/application/revoke-review-decision-use-case.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "src/interfaces/cli/mission-writes.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F3",
+          "citedPaths": [
+            {
+              "path": "test/fixtures/mission-contract-agent-writes.ts",
+              "coverage": "omitted, not changed by the repair"
+            },
+            {
+              "path": "test/integration/cli/mission-adhoc-and-context-cli-contract.test.ts",
+              "coverage": "omitted, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2709-r3",
+      "historicalDisposition": "approved",
+      "source": "jev-10-10/review-records.json",
+      "baselines": {
+        "prior": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "priorRevision": "bd33f7e3fc1c13b5967efd51d3f4548d1903d4b0",
+      "candidateRevision": "f61b6ead59e3ec9025ad719be8280095bb381837",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "18fd9dd3c202ca1b94d976f0b3a609aff0bbda70e7b2fb96d15d30acf0804995",
+        "inputTokens": 26517,
+        "sourceFiles": 4,
+        "diffCharacters": 71850,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 7,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.92,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.9,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 1097,
+        "classificationMs": 904,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integration/agents/session-marker-repository.test.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "test/integration/agents/agent-exit-telemetry-classification.test.ts",
+          "test/integration/packaging/package-persistent-data.test.ts",
+          "src/adapters/agents/agent-config.ts",
+          "test/integration/rebase/pre-review-launcher-configuration.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "72a1efd26edaf861932dae7545a26bf037ffe684bf62add198b999905e4c1ed1",
+        "inputTokens": 26898,
+        "sourceFiles": 3,
+        "diffCharacters": 78145,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 8,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.94,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.8,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.86,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 826,
+        "classificationMs": 636,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integration/agents/session-marker-repository.test.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "test/integration/agents/agent-exit-telemetry-classification.test.ts",
+          "test/integration/packaging/package-persistent-data.test.ts",
+          "src/adapters/agents/agent-config.ts",
+          "test/integration/rebase/pre-review-launcher-configuration.test.ts",
+          "package.json"
+        ]
+      },
+      "packetChanged": true,
+      "note": "Historical round approved; all three members answer insufficient_evidence (0.94, 0.80, 0.86). Pinned F1: success criterion 3 is not evidenced because CP-4 stops at publication before final verification. The frozen implementer response names the exact ordering test, \"conflict rebase completes and the verification gate runs before the renewed reviewer launches (TASK-2709)\" in test/integration/rebase/pre-review-launcher-configuration.test.ts, and claims it was recorded in CP-6. That test is visible as diff lines in the packet, but its whole file is omitted by the token budget, and the claimed CP-6 run is a recorded checkpoint claim which no packet channel carries, so the packet can show that the test exists and not that it ran or in which order. Distinction: the claim and the repair are present, proof of the run is not. The historical reason for approval is not retained, so whether the reviewer accepted the diff, the CP-6 record or a run outside this evidence is ambiguous; abstention is consistent with the missing execution record.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/integration/rebase/pre-review-launcher-configuration.test.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff",
+          "outsidePacket": "the claimed CP-6 run of the named ordering test"
+        }
+      ]
+    },
+    {
+      "id": "task-2707-r3",
+      "historicalDisposition": "approved",
+      "source": "jev-10-10/review-records.json",
+      "baselines": {
+        "prior": "8f1093945cd69ee7f30cc2b2f85b38f7e11f32a7",
+        "candidate": "2c3c141d5b898fe11689eee0e2809cf05e04cbae"
+      },
+      "priorRevision": "e8e06ed28339c5368aacceb4d104c60112d1acc4",
+      "candidateRevision": "60942aaa51ab624d43cf168bfd65ff809ff04c1e",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "4894bd93fa8d11110ab094c499fbc8f764c41d6470afd3514acfb039dfa17778",
+        "inputTokens": 27769,
+        "sourceFiles": 6,
+        "diffCharacters": 13883,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 3,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.51,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "does_not_address",
+            "top": 0.56,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.85,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 1097,
+        "classificationMs": 843,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "pnpm-lock.yaml",
+          "src/adapters/cli/commands/draft-stats.ts",
+          "test/unit/scripts/npm-package-bundle-and-release-contract.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "0d64cf31a528c4098ae58879250cdb9c56f8a2c66981941804425cf35869218c",
+        "inputTokens": 27210,
+        "sourceFiles": 6,
+        "diffCharacters": 12257,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 3,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "does_not_address",
+            "top": 0.58,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.79,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 834,
+        "classificationMs": 756,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "pnpm-lock.yaml",
+          "src/adapters/cli/commands/draft-stats.ts",
+          "test/unit/scripts/npm-package-bundle-and-release-contract.test.ts"
+        ]
+      },
+      "packetChanged": true,
+      "note": "Historical round approved; panel abstention (v3 insufficient_evidence 0.55, v1 does_not_address 0.58 below the 0.89 return threshold, original insufficient_evidence 0.79). Pinned obligations against the packet: F1 (package-lock.json deletion breaks the npm audit in prepublishOnly) is repaired in the diff (package.json prepublishOnly now runs pnpm audit --prod; package-lock.json section; the release regression in test/unit/scripts/npm-package-bundle-and-release-contract.test.ts is visible as diff lines only, its whole file omitted by the token budget). F2 (timing hidden behind debugFn) is repaired in the diff of src/adapters/cli/commands/draft-stats.ts (logFn(describePreparationTiming(...)) in the default log) and its default-configuration test in test/unit/domain/mission-draft-refine-contract.test.ts; the whole draft-stats.ts file is omitted. F3 asks for a consolidated final Goal Check recorded in Mission status checkpoint CP-5 across 16 criteria; no packet channel carries checkpoint rows, and the retained implementer response is the placeholder \"x: fixed — y\". The panel therefore saw F1 and F2 as diffs and could not see F3 at all. The historical reason for approval is not retained. Material difference: none established; abstention is consistent with F3 being outside the packet and with omitted whole files, and which of the two decided it is ambiguous.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "package-lock.json",
+              "coverage": "diff shown, no whole file"
+            },
+            {
+              "path": "package.json",
+              "coverage": "diff and whole file shown"
+            },
+            {
+              "path": "scripts/release-publish.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "draft-stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "src/adapters/cli/commands/draft-stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "test/unit/domain/mission-draft-refine-contract.test.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F3",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2706-r3",
+      "historicalDisposition": "changes-requested",
+      "source": "jev-10-10/review-records.json",
+      "baselines": {
+        "prior": "89e11b9b7802ddf727aee008cbfcf63adeb36a23",
+        "candidate": "c1f9de9447b1dba3600393d34ca05af43c3bd725"
+      },
+      "priorRevision": "d03ae209bd2f6e7f6c1b3a93525affe9dc57b8cf",
+      "candidateRevision": "3418472e80c490d5908ce4a1f029316dc43db938",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "401bdfb887ef8cca058c9e640ae5fbc5cf755cfceb0c60dd9897bf78cf872daf",
+        "inputTokens": 25420,
+        "sourceFiles": 4,
+        "diffCharacters": 33226,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 2,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.68,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.42,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.62,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 1104,
+        "classificationMs": 822,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "src/adapters/cli/commands/draft-stats.ts",
+          "test/integration/cli/draft-command-boundary-contract.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "b661e5bbd308bdd9da848836103b8f1beba61070920f25546a59dc85ed44ed5c",
+        "inputTokens": 25155,
+        "sourceFiles": 4,
+        "diffCharacters": 32413,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 2,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.67,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.4,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.63,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 798,
+        "classificationMs": 658,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "src/adapters/cli/commands/draft-stats.ts",
+          "test/integration/cli/draft-command-boundary-contract.test.ts"
+        ]
+      },
+      "packetChanged": true,
+      "note": "Historical round changes-requested; panel abstention (v3 insufficient_evidence 0.67, v1 addresses 0.40, original insufficient_evidence 0.63). Pinned comparison: F1 concerns isDbOwnedMission in src/adapters/cli/commands/draft-stats.ts and F2 the SQLite migration. The retained response claims a fix for F2 only, but the pinned mission interdiff also carries the F1 change (draft-stats.ts, 7 added lines restricting the check with isDbAdhocIdentity; test/integration/cli/draft-command-boundary-contract.test.ts, 58 added lines), so the panel saw the F1 repair as a diff. The two omitted complete candidate files are exactly those two paths: it lacked their whole-file context, not the F1 diff. The historical changes-requested reason is not retained beyond the prior comment, so whether it concerned F1, F2 or other work is not established; the abstention is consistent with the response contradicting the diff and with the omitted files. Remaining uncertainty: whether the panel would decide with those whole files shown.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "draft-stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "src/adapters/cli/commands/draft-stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "src/adapters/sqlite/legacy-adhoc-migration.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2730-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "px-0010/inputs.json",
+      "baselines": {
+        "prior": "daf6a7f1a39b1583ef09d9b4f82fc76800c554a7",
+        "candidate": null
+      },
+      "priorRevision": "890805de39547a166af2f1d975343d6d78ccb365",
+      "candidateRevision": "18f7749d21920d9484008dd35dc4e3232bd0d106",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "473dad0c296f45b4c250aef2b3e6ae56372bb3b2ac09111637a7a45f1e57c141",
+        "inputTokens": 2217,
+        "sourceFiles": 1,
+        "diffCharacters": 540,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.78,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.99,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 93,
+        "classificationMs": 278,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "473dad0c296f45b4c250aef2b3e6ae56372bb3b2ac09111637a7a45f1e57c141",
+        "inputTokens": 2217,
+        "sourceFiles": 1,
+        "diffCharacters": 540,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.77,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.98,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 66,
+        "classificationMs": 323,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Abstention: F1 concerns recorded checkpoint evidence of a public run, which the packet cannot carry (diff is one backlog task file).",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2729-r2",
+      "historicalDisposition": "classifier-REQUEST_CHANGES",
+      "source": "px-0010/inputs.json",
+      "baselines": {
+        "prior": "daf6a7f1a39b1583ef09d9b4f82fc76800c554a7",
+        "candidate": null
+      },
+      "priorRevision": "fcc408ad484c7294c2f479da70af061079346e42",
+      "candidateRevision": "fc04973d5c2dee7a9317039c61c77c7fba3428bb",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "3d7eab36e6cd582c5652b46ad60906f7f717165e3908296ade1348cd3e6ea796",
+        "inputTokens": 9587,
+        "sourceFiles": 4,
+        "diffCharacters": 3919,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "does_not_address",
+            "top": 0.62,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "does_not_address",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.56,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 207,
+        "classificationMs": 621,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "3d7eab36e6cd582c5652b46ad60906f7f717165e3908296ade1348cd3e6ea796",
+        "inputTokens": 9587,
+        "sourceFiles": 4,
+        "diffCharacters": 3919,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "does_not_address",
+            "top": 0.58,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "does_not_address",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.62,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 118,
+        "classificationMs": 391,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Historical disposition is a Jev return. Abstention: v1 does_not_address 0.84 below 0.89. F2 concerns recorded checkpoint claims, which the packet cannot carry; the retained response is the placeholder \"F1: fixed — x\".",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "pi-worker-client.ts",
+              "coverage": "diff and whole file shown"
+            },
+            {
+              "path": "src/application/services/agent-limit.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2722-r2",
+      "historicalDisposition": "REQUEST_CHANGES",
+      "source": "px-0010/inputs.json",
+      "baselines": {
+        "prior": "6e3083f44081fe7ca34926e6182a9e7939f4e597",
+        "candidate": null
+      },
+      "priorRevision": "e048600e8869e7d0ca2d486def9039d4944eb4c4",
+      "candidateRevision": "a7bb11f803be17b8601c5fde8bc53557fd95fd30",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "0dd91e4dcc98d4f6a245f316b33321fc39d5d45e9026bc353ac786f8690d6b3c",
+        "inputTokens": 26303,
+        "sourceFiles": 9,
+        "diffCharacters": 32438,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 2,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.87,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.79,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.86,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 697,
+        "classificationMs": 744,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/run-default-tests.ts",
+          "test/integration/test-harness/runner-memory-containment.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "0dd91e4dcc98d4f6a245f316b33321fc39d5d45e9026bc353ac786f8690d6b3c",
+        "inputTokens": 26303,
+        "sourceFiles": 9,
+        "diffCharacters": 32438,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 2,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.87,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.77,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.86,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 583,
+        "classificationMs": 695,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/run-default-tests.ts",
+          "test/integration/test-harness/runner-memory-containment.test.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "src/adapters/process/test-memory-policy.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "runner-memory-containment.test.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "src/adapters/process/test-memory-cgroup.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F3",
+          "citedPaths": [
+            {
+              "path": "test/integration/test-harness/runner-memory-containment.test.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F4",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2717-r4",
+      "historicalDisposition": "APPROVED",
+      "source": "px-0010/inputs.json",
+      "baselines": {
+        "prior": "d15fe6fb874dac3cc45937d81adf01c9ffa0cb70",
+        "candidate": null
+      },
+      "priorRevision": "d430401c0d2ef70a34aca5fffd331a645d2f062a",
+      "candidateRevision": "1a13e2a9556f628bbc156f67cb9c8241f609a8bb",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "182872ca1fcb96eceda15d07fc3d370e78b51f3061173e45f5c0ba87b10ccfc2",
+        "inputTokens": 22598,
+        "sourceFiles": 0,
+        "diffCharacters": 70777,
+        "omittedDiffFiles": 2,
+        "omittedSourceFiles": 37,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.77,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.77,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.87,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 3494,
+        "classificationMs": 1075,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/integration/cli/draft.test.ts",
+          "test/e2e/agents/real-agent-smoke.test.ts",
+          "docs/agents.md",
+          "test/unit/domain/mission-brief-and-mutation-contract.test.ts",
+          "test/integration/cli/mission-context-cli-contract.test.ts",
+          "test/unit/domain/mission-handoff-lane-events-contract.test.ts",
+          "test/unit/application/status-command-use-case.test.ts",
+          "test/unit/domain/review-approval-revocation-contract.test.ts",
+          "test/unit/adapters/cli/commands/mission-checkpoint-gate-bounce-contract.test.ts",
+          "test/lib/test-cpu-budgets.json",
+          "test/lib/test-categories.ts",
+          "src/application/handoff-executor.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "src/adapters/review/review-loop-presentation.ts",
+          "test/unit/interfaces/cli/review-cli-dispatch-contract.test.ts",
+          "src/interfaces/cli/mission-writes.ts",
+          "src/interfaces/cli/runtime.ts",
+          "src/interfaces/cli/status.ts",
+          "src/application/ports/cli-workflows.ts",
+          "src/application/handoff-contract.ts",
+          "src/application/rebound-prompts.ts",
+          "src/interfaces/cli/review-verbs.ts",
+          "src/application/integrate/preflight.ts",
+          "test/integration/sqlite/mission-classification-update.test.ts",
+          "prompts/execute-core.md",
+          "src/application/approval-coverage.ts",
+          "prompts/review-core.md",
+          "package.json",
+          "prompts/draft-core.md",
+          "src/application/revoke-review-decision-use-case.ts",
+          "backlog/tasks/task-2717 - Fix-CI-integration-isolation-and-remove-false-E2E-claims.md",
+          "test/unit/interfaces/cli/mission-context-discovery.test.ts",
+          "backlog/tasks/task-2719 - Fix-silent-board-projection-errors-and-operation-log-starvation.md",
+          "src/application/typed-mission-recovery-advice.ts",
+          "src/interfaces/cli/revoke-review.ts",
+          "prompts/act-on-review-core.md",
+          "backlog/completed/task-2710 - remove-expected-version.md"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "182872ca1fcb96eceda15d07fc3d370e78b51f3061173e45f5c0ba87b10ccfc2",
+        "inputTokens": 22598,
+        "sourceFiles": 0,
+        "diffCharacters": 70777,
+        "omittedDiffFiles": 2,
+        "omittedSourceFiles": 37,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.72,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.75,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.85,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2878,
+        "classificationMs": 626,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/integration/cli/draft.test.ts",
+          "test/e2e/agents/real-agent-smoke.test.ts",
+          "docs/agents.md",
+          "test/unit/domain/mission-brief-and-mutation-contract.test.ts",
+          "test/integration/cli/mission-context-cli-contract.test.ts",
+          "test/unit/domain/mission-handoff-lane-events-contract.test.ts",
+          "test/unit/application/status-command-use-case.test.ts",
+          "test/unit/domain/review-approval-revocation-contract.test.ts",
+          "test/unit/adapters/cli/commands/mission-checkpoint-gate-bounce-contract.test.ts",
+          "test/lib/test-cpu-budgets.json",
+          "test/lib/test-categories.ts",
+          "src/application/handoff-executor.ts",
+          "test/fixtures/prompt-split-parent.json",
+          "src/adapters/review/review-loop-presentation.ts",
+          "test/unit/interfaces/cli/review-cli-dispatch-contract.test.ts",
+          "src/interfaces/cli/mission-writes.ts",
+          "src/interfaces/cli/runtime.ts",
+          "src/interfaces/cli/status.ts",
+          "src/application/ports/cli-workflows.ts",
+          "src/application/handoff-contract.ts",
+          "src/application/rebound-prompts.ts",
+          "src/interfaces/cli/review-verbs.ts",
+          "src/application/integrate/preflight.ts",
+          "test/integration/sqlite/mission-classification-update.test.ts",
+          "prompts/execute-core.md",
+          "src/application/approval-coverage.ts",
+          "prompts/review-core.md",
+          "package.json",
+          "prompts/draft-core.md",
+          "src/application/revoke-review-decision-use-case.ts",
+          "backlog/tasks/task-2717 - Fix-CI-integration-isolation-and-remove-false-E2E-claims.md",
+          "test/unit/interfaces/cli/mission-context-discovery.test.ts",
+          "backlog/tasks/task-2719 - Fix-silent-board-projection-errors-and-operation-log-starvation.md",
+          "src/application/typed-mission-recovery-advice.ts",
+          "src/interfaces/cli/revoke-review.ts",
+          "prompts/act-on-review-core.md",
+          "backlog/completed/task-2710 - remove-expected-version.md"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Historical round approved; three abstentions (0.72, 0.75, 0.85) with 37 omitted whole files. The sole pinned obligation, F1, asks for deleting the orphaned test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts. That fixture is absent at both pinned subjects (git ls-tree on the prior and the candidate revision), so the deletion happened before the prior subject and neither the diff nor any excerpt can show it; the candidate has no recorded baseline, so the 39-file plain revision range also carries main-side changes. The frozen response cites a commit deletion, retained suites and CP-3 evidence, all outside the packet. The packet could therefore show only that nothing in the range touches the fixture. Unresolved attribution: the abstention may reflect that absence of evidence, the budget omissions, or the historical reviewer having judged an earlier revision; the approval reason is not retained.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/integration/cli/mission-adhoc-and-context-cli-contract.fixture.ts",
+              "coverage": "not in the packet"
+            },
+            {
+              "path": "mission-adhoc-and-context-cli-contract.test.ts",
+              "coverage": "not in the packet"
+            },
+            {
+              "path": "mission-context-cli-contract.test.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited path is absent at both pinned subjects: the obligation is outside the packet",
+          "outsidePacket": "the fixture deletion predates both pinned subjects; the response cites a commit and CP-3 evidence"
+        }
+      ]
+    },
+    {
+      "id": "task-2607-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "714f8bc5964713c46cadb30920eabcc0aa6b02b8",
+      "candidateRevision": "0faad3f132d0059f52abd0c596afed02329d01da",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "417430db98653915c2dc3204825b6b167fc4f6d30728ba2af1627d2db6ba7cf5",
+        "inputTokens": 6872,
+        "sourceFiles": 3,
+        "diffCharacters": 557,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.8,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.7,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.93,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 139,
+        "classificationMs": 316,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "417430db98653915c2dc3204825b6b167fc4f6d30728ba2af1627d2db6ba7cf5",
+        "inputTokens": 6872,
+        "sourceFiles": 3,
+        "diffCharacters": 557,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.82,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.74,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.93,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 111,
+        "classificationMs": 410,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Abstention: F1 concerns recorded wall-time measurements, which the packet cannot carry.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2601-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "f5038919b95b93edac1bc241473d64858cd90ea0",
+      "candidateRevision": "eebc6b20d39bcbb5fac5f41ef66aad7dcf0408f7",
+      "before": {
+        "route": "clear",
+        "reason": "resolved-threshold",
+        "packetHash": "36c42bf1bd46488c0db85572cfe8d50664e2140476ef050e6e4f2b6030f8e0f8",
+        "inputTokens": 10419,
+        "sourceFiles": 4,
+        "diffCharacters": 1745,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "addresses",
+            "top": 0.63,
+            "vote": "approve",
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.68,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.71,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 153,
+        "classificationMs": 426,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "clear",
+        "reason": "resolved-threshold",
+        "packetHash": "36c42bf1bd46488c0db85572cfe8d50664e2140476ef050e6e4f2b6030f8e0f8",
+        "inputTokens": 10419,
+        "sourceFiles": 4,
+        "diffCharacters": 1745,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "addresses",
+            "top": 0.66,
+            "vote": "approve",
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.65,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.72,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 124,
+        "classificationMs": 421,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Clear agrees with the historical approval.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/task-2601-repro.test.ts",
+              "coverage": "diff and whole file shown"
+            },
+            {
+              "path": "./scripts/verify-local.sh",
+              "coverage": "not in the packet"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2599-r4",
+      "historicalDisposition": "REQUEST_CHANGES",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "5d17b978a76e626ceb62819369f2a3771c4b30b7",
+      "candidateRevision": "3f4632c76bfeda51175b2278abb9aef19b9f1936",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "8ed879dad863eda5b3f92ac34aa626fe5cf32680a26043eb7c564a5131759fd3",
+        "inputTokens": 28501,
+        "sourceFiles": 0,
+        "diffCharacters": 82813,
+        "omittedDiffFiles": 7,
+        "omittedSourceFiles": 47,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.79,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.66,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.52,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2983,
+        "classificationMs": 789,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "tools/coverage-comparison/comparison-results.json",
+          "test/e2e-real-agent-smoke.test.ts",
+          "test/fixtures/durable-state-inventory.ts",
+          "docs/agents.md",
+          "test/persistence-inventory-guardrail.test.ts",
+          "test/lib/test-categories.ts",
+          "README.md",
+          "test/task-2468-adhoc-lifecycle-repro.test.ts",
+          "test/task-2492-integrate-gate-bounce.test.ts",
+          "src/adapters/process/bubblewrap.ts",
+          "test/lib/test-run-plan.ts",
+          ".github/workflows/ci-required.yml",
+          "tools/coverage-comparison/compare-coverage-paths.ts",
+          "test/lib/test-tier-selection.ts",
+          "test/task-2525.03-sonar-enforcement.test.ts",
+          "docs/real-agent-smoke.md",
+          "test/run-default-tests.ts",
+          "docs/operator-setup.md",
+          "test/task-2598-claude-credential-cell.test.ts",
+          "test/lib/module-mock.ts",
+          "test/lib/claude-credential-fixture.ts",
+          "docs/adr/index.md",
+          "backlog/tasks/task-2611 - Reconcile-backlog-tasks-against-landed-Missions-now-that-self-hosted-closeout-deletes-task-files.md",
+          "docs/adr/0062-native-test-coverage-replaces-c8.md",
+          "test/application-boundaries.test.ts",
+          "test/coverage-gate.test.ts",
+          "package.json",
+          "test/tui-wave-3-component.test.ts",
+          "test/durable-state-policy.test.ts",
+          "src/adapters/process/config-cell.ts",
+          "src/adapters/verification/type-only-coverage.ts",
+          "backlog/tasks/task-2612 - Draft-records-the-literal-`-`-as-the-Mission-title-for-folded-YAML-task-titles.md",
+          "src/adapters/config/state-homes.ts",
+          "test/type-only-coverage.test.ts",
+          "src/adapters/verification/coverage-gate.ts",
+          "test/task-2598-repro.test.ts",
+          "test/operator-state-scope.integration.test.ts",
+          "scripts/coverage-merge.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/run.sh",
+          "src/entry/px.ts",
+          "src/entry/README.md",
+          "tools/coverage-comparison/bundle-attribution-probe/test/mod.test.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/mod.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/test/bundle.test.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/entry.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/untested.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "8ed879dad863eda5b3f92ac34aa626fe5cf32680a26043eb7c564a5131759fd3",
+        "inputTokens": 28501,
+        "sourceFiles": 0,
+        "diffCharacters": 82813,
+        "omittedDiffFiles": 7,
+        "omittedSourceFiles": 47,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.8,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.67,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.52,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2893,
+        "classificationMs": 787,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "tools/coverage-comparison/comparison-results.json",
+          "test/e2e-real-agent-smoke.test.ts",
+          "test/fixtures/durable-state-inventory.ts",
+          "docs/agents.md",
+          "test/persistence-inventory-guardrail.test.ts",
+          "test/lib/test-categories.ts",
+          "README.md",
+          "test/task-2468-adhoc-lifecycle-repro.test.ts",
+          "test/task-2492-integrate-gate-bounce.test.ts",
+          "src/adapters/process/bubblewrap.ts",
+          "test/lib/test-run-plan.ts",
+          ".github/workflows/ci-required.yml",
+          "tools/coverage-comparison/compare-coverage-paths.ts",
+          "test/lib/test-tier-selection.ts",
+          "test/task-2525.03-sonar-enforcement.test.ts",
+          "docs/real-agent-smoke.md",
+          "test/run-default-tests.ts",
+          "docs/operator-setup.md",
+          "test/task-2598-claude-credential-cell.test.ts",
+          "test/lib/module-mock.ts",
+          "test/lib/claude-credential-fixture.ts",
+          "docs/adr/index.md",
+          "backlog/tasks/task-2611 - Reconcile-backlog-tasks-against-landed-Missions-now-that-self-hosted-closeout-deletes-task-files.md",
+          "docs/adr/0062-native-test-coverage-replaces-c8.md",
+          "test/application-boundaries.test.ts",
+          "test/coverage-gate.test.ts",
+          "package.json",
+          "test/tui-wave-3-component.test.ts",
+          "test/durable-state-policy.test.ts",
+          "src/adapters/process/config-cell.ts",
+          "src/adapters/verification/type-only-coverage.ts",
+          "backlog/tasks/task-2612 - Draft-records-the-literal-`-`-as-the-Mission-title-for-folded-YAML-task-titles.md",
+          "src/adapters/config/state-homes.ts",
+          "test/type-only-coverage.test.ts",
+          "src/adapters/verification/coverage-gate.ts",
+          "test/task-2598-repro.test.ts",
+          "test/operator-state-scope.integration.test.ts",
+          "scripts/coverage-merge.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/run.sh",
+          "src/entry/px.ts",
+          "src/entry/README.md",
+          "tools/coverage-comparison/bundle-attribution-probe/test/mod.test.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/mod.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/test/bundle.test.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/entry.ts",
+          "tools/coverage-comparison/bundle-attribution-probe/src/untested.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F3",
+          "citedPaths": [
+            {
+              "path": "src/entry/px.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2598-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "0db4c403eb1d9206490ffcaf9ed91f92d87a995b",
+      "candidateRevision": "dac94631d34d9ad6e43cd641c64b016770a872e9",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "6e58493d59eee46c942784983b0ed987e9634f5ee27cc9b09abe890be9e330bb",
+        "inputTokens": 18804,
+        "sourceFiles": 6,
+        "diffCharacters": 11788,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "addresses",
+            "top": 0.5,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.78,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.63,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 243,
+        "classificationMs": 582,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "6e58493d59eee46c942784983b0ed987e9634f5ee27cc9b09abe890be9e330bb",
+        "inputTokens": 18804,
+        "sourceFiles": 6,
+        "diffCharacters": 11788,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.5,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.79,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.63,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 199,
+        "classificationMs": 514,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Abstention with no packet omission; the gap is model confidence or evidence outside the packet, which is ambiguous.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "CLAUDE.md",
+              "coverage": "whole file shown, not changed by the repair"
+            },
+            {
+              "path": "src/adapters/process/config-cell.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2596-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "9ccf11fc0ee9fa6f672a244651083a514b7f5c4f",
+      "candidateRevision": "decc41ff0bcf8134e2d28f976aad5bd6aa659e1a",
+      "before": {
+        "route": "clear",
+        "reason": "resolved-threshold",
+        "packetHash": "d049af53844bfd19d86d4739c8f522daaf22882bda129ff512c80a40a1263ca4",
+        "inputTokens": 7909,
+        "sourceFiles": 3,
+        "diffCharacters": 1956,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "addresses",
+            "top": 0.66,
+            "vote": "approve",
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.72,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.76,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 123,
+        "classificationMs": 347,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "clear",
+        "reason": "resolved-threshold",
+        "packetHash": "d049af53844bfd19d86d4739c8f522daaf22882bda129ff512c80a40a1263ca4",
+        "inputTokens": 7909,
+        "sourceFiles": 3,
+        "diffCharacters": 1956,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "addresses",
+            "top": 0.66,
+            "vote": "approve",
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.74,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.76,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 108,
+        "classificationMs": 329,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Clear agrees with the historical approval.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/file-size-cap.test.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2595-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "38affcd2baab0669ecb0c74a0e75bdd2a12ace1b",
+      "candidateRevision": "2a9c04eed754f10f47644aabdeac55a21d2ab079",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "ed5fc422a51c451a5751440307a01d380b2fa970581f316b9e4e1766990727a6",
+        "inputTokens": 6205,
+        "sourceFiles": 2,
+        "diffCharacters": 2193,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.76,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.72,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.83,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 288,
+        "classificationMs": 328,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/integrate.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "ed5fc422a51c451a5751440307a01d380b2fa970581f316b9e4e1766990727a6",
+        "inputTokens": 6205,
+        "sourceFiles": 2,
+        "diffCharacters": 2193,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.74,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.73,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 343,
+        "classificationMs": 300,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/integrate.test.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/integrate.test.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2594-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "8b512c79967bb7de170935c0f22fb2fdc9af8461",
+      "candidateRevision": "64cb84724e3a008372b1a9c49fda734d9608f2e0",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "846f63987eceb07bb3b961db7a9786cd2d1af271db2309226a18c76d8815007a",
+        "inputTokens": 22924,
+        "sourceFiles": 6,
+        "diffCharacters": 9469,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 3,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.94,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.78,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 873,
+        "classificationMs": 666,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/draft.test.ts",
+          "src/adapters/cli/commands/draft-stats.ts",
+          "src/adapters/cli/commands/stats.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "846f63987eceb07bb3b961db7a9786cd2d1af271db2309226a18c76d8815007a",
+        "inputTokens": 22924,
+        "sourceFiles": 6,
+        "diffCharacters": 9469,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 3,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.93,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.81,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.82,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 942,
+        "classificationMs": 670,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/draft.test.ts",
+          "src/adapters/cli/commands/draft-stats.ts",
+          "src/adapters/cli/commands/stats.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "draft-stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "src/adapters/cli/commands/draft-prompts.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            },
+            {
+              "path": "src/adapters/cli/commands/stats.ts",
+              "coverage": "diff shown, whole file omitted by the token budget"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2590-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "1ba9772d90ca31b90fb3d45cab2d967c46bfd773",
+      "candidateRevision": "5a289fcf9fd2d0e29f9dde2919af1d9ec063ea71",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "88de5c21e36ca064093c9b6f004d220a603806f3db1ce505e20f8f7797ce33eb",
+        "inputTokens": 27421,
+        "sourceFiles": 8,
+        "diffCharacters": 58052,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 24,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.71,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.59,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.86,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2298,
+        "classificationMs": 807,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integrate.test.ts",
+          "src/composition/create-cli.ts",
+          "test/e2e-mission-lifecycle.test.ts",
+          "test/task-2369-regressions.test.ts",
+          "docs/agents.md",
+          "test/task-1109.test.ts",
+          "src/adapters/config/repository-gates.ts",
+          "src/adapters/cli/commands/integrate-conflict.ts",
+          "test/default-test-suite.test.ts",
+          "README.md",
+          "test/lib/test-categories.ts",
+          "src/application/integrate/squash.ts",
+          "src/adapters/cli/commands/status-adapter.ts",
+          "test/verify-local-integrate.test.ts",
+          "src/interfaces/cli/status.ts",
+          "test/lib/test-run-plan.ts",
+          "src/application/ports/cli-workflows.ts",
+          "test/task-2557-sandbox-px-write.test.ts",
+          "test/task-2377.05-integrate-squash-bounce.test.ts",
+          "test/task-2595-squash-landing-commit-message.test.ts",
+          "src/application/integrate/landing.ts",
+          "test/task-2500-integrate-mode-dispatch.test.ts",
+          "test/file-size-cap.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "88de5c21e36ca064093c9b6f004d220a603806f3db1ce505e20f8f7797ce33eb",
+        "inputTokens": 27421,
+        "sourceFiles": 8,
+        "diffCharacters": 58052,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 24,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.71,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.62,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.84,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 2245,
+        "classificationMs": 657,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "package-lock.json",
+          "test/integrate.test.ts",
+          "src/composition/create-cli.ts",
+          "test/e2e-mission-lifecycle.test.ts",
+          "test/task-2369-regressions.test.ts",
+          "docs/agents.md",
+          "test/task-1109.test.ts",
+          "src/adapters/config/repository-gates.ts",
+          "src/adapters/cli/commands/integrate-conflict.ts",
+          "test/default-test-suite.test.ts",
+          "README.md",
+          "test/lib/test-categories.ts",
+          "src/application/integrate/squash.ts",
+          "src/adapters/cli/commands/status-adapter.ts",
+          "test/verify-local-integrate.test.ts",
+          "src/interfaces/cli/status.ts",
+          "test/lib/test-run-plan.ts",
+          "src/application/ports/cli-workflows.ts",
+          "test/task-2557-sandbox-px-write.test.ts",
+          "test/task-2377.05-integrate-squash-bounce.test.ts",
+          "test/task-2595-squash-landing-commit-message.test.ts",
+          "src/application/integrate/landing.ts",
+          "test/task-2500-integrate-mode-dispatch.test.ts",
+          "test/file-size-cap.test.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [],
+          "coverage": "cites no repository path: recorded checkpoint or measurement evidence outside the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "scripts/pre-integration-profile.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F3",
+          "citedPaths": [
+            {
+              "path": "test/verify-local-integrate.test.ts",
+              "coverage": "omitted, not changed by the repair"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        }
+      ]
+    },
+    {
+      "id": "task-2586-r2",
+      "historicalDisposition": "REQUEST_CHANGES",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "4a85ccac33adf0d9b7efde4f6eb761fdead3a414",
+      "candidateRevision": "33c2ce1d3a2d0fc6b42007bd24faf886c00d17fe",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "519fd63b147f41a204a4fe2ba6c2160194bc3205ce22072de0c1c08b4118a0dc",
+        "inputTokens": 28390,
+        "sourceFiles": 11,
+        "diffCharacters": 4800,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.81,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.57,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.64,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 652,
+        "classificationMs": 806,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/repository-gates.test.ts"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "519fd63b147f41a204a4fe2ba6c2160194bc3205ce22072de0c1c08b4118a0dc",
+        "inputTokens": 28390,
+        "sourceFiles": 11,
+        "diffCharacters": 4800,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.81,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "insufficient_evidence",
+            "top": 0.56,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.6,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 628,
+        "classificationMs": 778,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "test/repository-gates.test.ts"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "tui-rollback-proof.test.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            },
+            {
+              "path": "task-2279-assets-and-rollback-shim.test.ts",
+              "coverage": "whole file shown, not changed by the repair"
+            },
+            {
+              "path": "build/px.mjs",
+              "coverage": "not in the packet"
+            },
+            {
+              "path": "workflow.config.json",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "test/run-default-tests.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        },
+        {
+          "finding": "F3",
+          "citedPaths": [
+            {
+              "path": "scripts/sonar-local.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2579-r2",
+      "historicalDisposition": "APPROVED",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "42e0911ef6302a5499f8f71f51c0d1079ccdaa88",
+      "candidateRevision": "0f38388ee5d1e2f405f24e42a64821b82b5b4bf3",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "f848d48f50a1b51580bd2bb7366579ae58597b7eca87c344d6f2bf455925ddcd",
+        "inputTokens": 21567,
+        "sourceFiles": 4,
+        "diffCharacters": 4517,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.78,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 540,
+        "classificationMs": 690,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "docs/agents.md"
+        ]
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "f848d48f50a1b51580bd2bb7366579ae58597b7eca87c344d6f2bf455925ddcd",
+        "inputTokens": 21567,
+        "sourceFiles": 4,
+        "diffCharacters": 4517,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 1,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.79,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "addresses",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 459,
+        "classificationMs": 622,
+        "calls": 3,
+        "omittedSourcePaths": [
+          "docs/agents.md"
+        ]
+      },
+      "packetChanged": false,
+      "note": "Abstention with disclosed budget omissions in the packet; whether the omitted evidence decides the answer is not established; see obligations for how each pinned finding is covered by the packet. Whether the covered evidence satisfies the finding, and why the historical round decided as it did, are not established.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "agent-loop.js",
+              "coverage": "not in the packet"
+            },
+            {
+              "path": "agent-session.js",
+              "coverage": "not in the packet"
+            },
+            {
+              "path": "test/pi-runner.test.ts",
+              "coverage": "diff and whole file shown"
+            },
+            {
+              "path": "src/adapters/agents/pi.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "some cited paths not changed by the repair or absent from the packet"
+        },
+        {
+          "finding": "F2",
+          "citedPaths": [
+            {
+              "path": "src/adapters/agents/pi.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    },
+    {
+      "id": "task-2577-r2",
+      "historicalDisposition": "REQUEST_CHANGES",
+      "source": "jev-10-10/generalization/corpus.json",
+      "baselines": {
+        "prior": null,
+        "candidate": null
+      },
+      "priorRevision": "a9a4eac0c07f8373c917537d347b7706bd619272",
+      "candidateRevision": "4e9f1c3b300861fccd2c7856b793ccbcb99ccd9f",
+      "before": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "05fe9697cba85ecd7850eebe8c2288c089bffeb2ccfed2c47c120a9463bbf5c6",
+        "inputTokens": 22187,
+        "sourceFiles": 7,
+        "diffCharacters": 3736,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.64,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.57,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.52,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 260,
+        "classificationMs": 642,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "after": {
+        "route": "reviewer",
+        "reason": "abstention",
+        "packetHash": "05fe9697cba85ecd7850eebe8c2288c089bffeb2ccfed2c47c120a9463bbf5c6",
+        "inputTokens": 22187,
+        "sourceFiles": 7,
+        "diffCharacters": 3736,
+        "omittedDiffFiles": 0,
+        "omittedSourceFiles": 0,
+        "members": [
+          {
+            "question": "v3",
+            "selected": "insufficient_evidence",
+            "top": 0.6,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "v1",
+            "selected": "addresses",
+            "top": 0.55,
+            "vote": null,
+            "failure": null
+          },
+          {
+            "question": "original",
+            "selected": "insufficient_evidence",
+            "top": 0.5,
+            "vote": null,
+            "failure": null
+          }
+        ],
+        "preparationMs": 243,
+        "classificationMs": 595,
+        "calls": 3,
+        "omittedSourcePaths": []
+      },
+      "packetChanged": false,
+      "note": "Abstention with no packet omission; the gap is model confidence or evidence outside the packet, which is ambiguous.",
+      "obligations": [
+        {
+          "finding": "F1",
+          "citedPaths": [
+            {
+              "path": "test/task-2521.04-imported-mission-board-path.test.ts",
+              "coverage": "diff and whole file shown"
+            }
+          ],
+          "coverage": "cited paths changed by the repair and visible as diff"
+        }
+      ]
+    }
+  ],
+  "reviewerPolicyReading": {
+    "retained": "Historical rounds retained no reviewerPolicy. oneGeneralApproval counts a clear as deciding the round; twoIndependentApprovals, the policy of this mission and the current default, records both clears (task-2601-r2, task-2596-r2) as approval contributions that still need a general reviewer, so they count as general review. A clear can also defer when no selected reviewer can be replaced (same-agent mode); that cannot be determined for historical rounds."
+  }
+}

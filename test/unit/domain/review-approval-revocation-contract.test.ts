@@ -335,6 +335,26 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(missionApprovalCoverage(approved, identity('c3c3c3c', { a1a1a1a: 'same', c3c3c3c: 'same' }))?.kind, 'covers');
   });
 
+  test('a Jev-only approval is carried for the same change and becomes stale for a new change (px-0097.08)', () => {
+    const revision = changeRevision('a1a1a1a');
+    const reviewer = agentFamily('custom');
+    const review: typeof approved = { ...approved, rounds: [{ ...approved.rounds[0], reviewerResults: [], reviewerPolicy: {
+      revision, mode: 'one-independent', requiredApprovals: 1, selected: [reviewer],
+      independentAvailable: 1, unavailable: [], fallbackReason: null,
+      classifierApproval: {
+        replacedReviewer: reviewer, decidedAt: '2026-09-22T00:01:00Z',
+        source: { kind: 'classifier', identity: 'jev', decisionId: 'jev-approval', provider: 'openrouter', model: 'jev',
+          packetHash: 'c'.repeat(64), priorRevision: 'prior-change', candidateRevision: revision, findingIds: ['F1'],
+          policyVersion: 'jev-three-question-51-80-89-omissions-v2', label: 'addresses', score: 0.77 },
+      },
+    } }] };
+
+    assert.equal(missionApprovalCoverage(review, identity(revision, {}))?.kind, 'covers');
+    assert.equal(missionApprovalCoverage(review, identity('new-sha', { [revision]: 'same', 'new-sha': 'same' }))?.kind, 'covers');
+    assert.equal(missionApprovalCoverage(review, identity('new-sha', { [revision]: 'before', 'new-sha': 'after' }))?.kind, 'stale');
+    assert.equal(missionApprovalCoverage(review, identity('new-sha', {}))?.kind, 'unverifiable');
+  });
+
   test('a result-backed approval distinguishes same, changed and unreadable revisions (PX-0046.01 review F1, F5)', async () => {
     const resultBacked = recordReviewerResult(approved, {
       publicationId: 'native-review-a', reviewerId: 'custom-reviewer', agentFamily: agentFamily('custom'),

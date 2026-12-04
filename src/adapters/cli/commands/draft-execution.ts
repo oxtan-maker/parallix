@@ -4,7 +4,7 @@ import { draftMissionServices, type DraftAdapterDependencies } from './draft-ada
 
 import type { MissionIntakeService } from '../../../application/mission-intake-service.js';
 
-import type { DraftWorkflowContext } from '../../../application/ports/cli-workflows.js';
+import type { DraftFinalTransitionFailure, DraftWorkflowContext } from '../../../application/ports/cli-workflows.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 import { startDraftAgent, selectAgent, readAgentConfigOrExit } from '../../agents/agents.js';
 import { resolveTaskFile, transitionTask, getTaskLabels } from '../../backlog/backlog.js';
@@ -205,8 +205,8 @@ export function draftCommitSafety(environment: DraftWorkflowEnvironment, ctx: Dr
   return ctx;
 }
 
-export async function draftFinalTransition(environment: DraftWorkflowEnvironment, ctx: DraftWorkflowContext): Promise<void> {
-  const { logFn, errorFn, plumbingLogFn, safeExit } = environment;
+export async function draftFinalTransition(environment: DraftWorkflowEnvironment, ctx: DraftWorkflowContext): Promise<DraftFinalTransitionFailure | void> {
+  const { logFn, errorFn, plumbingLogFn } = environment;
   const { transitionTaskFn, transitionVirtualFn, repairDraftContractFn, enforceDraftCommitSafetyFn } = finalTransitionBindings(ctx);
   const merged = ctx.options as DraftAdapterDependencies;
   let refined = await recordDraftRefinement(ctx);
@@ -217,19 +217,19 @@ export async function draftFinalTransition(environment: DraftWorkflowEnvironment
     try {
       enforceDraftCommitSafetyFn({ slug: ctx.slug, worktree: ctx.targetWorktree, logFn, plumbingLogFn });
     } catch (error) {
-      errorFn(fmt.status('FAIL', (error instanceof Error ? error.message : String(error))));
-      safeExit(1);
-      return;
+      const reason = error instanceof Error ? error.message : String(error);
+      errorFn(fmt.status('FAIL', reason));
+      return { reason };
     }
     refined = await recordDraftRefinement(ctx);
   }
   if (refined.ok === false) {
-    errorFn(fmt.status('FAIL', `Recording refinement for ${ctx.slug} failed: ${refined.message}`));
+    const reason = `Recording refinement for ${ctx.slug} failed: ${refined.message}`;
+    errorFn(fmt.status('FAIL', reason));
     logFn(refined.contractIncomplete
       ? `Repair: the draft agent did not record the missing parts. Record them from ${ctx.targetWorktree} with the commands named above, read them back with \`px status ${ctx.slug}\`, then re-run \`px draft ${ctx.slug}\`. The Backlog task was not transitioned to ready.`
       : 'Repair: ensure the operator-local database is reachable, then re-run the draft. The Backlog task was not transitioned to ready.');
-    safeExit(1);
-    return;
+    return { reason };
   }
 
   const transitionOptions = { rootDir: ctx.targetWorktree, log: plumbingLogFn };
@@ -239,9 +239,9 @@ export async function draftFinalTransition(environment: DraftWorkflowEnvironment
   // above, so a missing Backlog task-file transition in an adhoc-only
   // repository is a no-op, not a failure.
   if (!readyOk && !ctx.syntheticTask && !ctx.dbOwned) {
-    errorFn(fmt.status('FAIL', `Could not transition task ${ctx.slug} to ready status.`));
-    safeExit(1);
-    return;
+    const reason = `Could not transition task ${ctx.slug} to ready status.`;
+    errorFn(fmt.status('FAIL', reason));
+    return { reason };
   }
   if (!readyOk && (ctx.syntheticTask || ctx.dbOwned)) {
     logFn(fmt.status('WARN', `No Backlog task file transition for ${ctx.slug}; lifecycle is DB-authoritative.`));

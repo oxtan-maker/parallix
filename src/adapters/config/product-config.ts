@@ -11,11 +11,11 @@ import {
   DEFAULT_INTEGRATION_MODE, integrationModeIssue, isIntegrationMode, parseIntegrationMode,
   type IntegrationMode,
 } from '../../domain/integration.js';
-import type { GithubPublishConfig } from '../../application/ports/github-publish.js';
 import type { VerificationPolicyConfiguration } from '../../application/ports/verification-policy.js';
 import { verificationPolicyConfig } from './verification-policy.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../../application/ports/review-action-history.js';
 import { parseAgentRoute, type AgentRoute } from '../../domain/agents.js';
+import { StructuredFailure, failureReason } from '../../domain/failure-reason.js';
 
 const REQUIRED_ADAPTER_KEYS = ['tasks', 'missions', 'verification', 'review', 'agents'] as const;
 export const PROVIDER_QUALIFIED_RUNNERS: ReadonlySet<string> = new Set(['opencode', 'pi']);
@@ -214,9 +214,7 @@ export function validateWorkflowConfig(config: unknown): string[] {
 }
 
 /**
- * `integration.mode` selects the merge authority, so an unrecognised value is a
- * configuration error rather than something to default away. Absent section or
- * absent mode stays valid and means `local`.
+ * Validate the optional integration setting. Only local integration is supported.
  */
 function validateIntegrationSection(cfg: PlainObject, issues: string[]): void {
   if (!('integration' in cfg)) { return; }
@@ -240,24 +238,31 @@ export function resolveIntegrationMode(rootDir: string = process.cwd()): Integra
   if (!loaded.found || loaded.parseError || !isPlainObject(loaded.config)) {
     return DEFAULT_INTEGRATION_MODE;
   }
-  const integration = (loaded.config as PlainObject).integration;
+  const { adapters, integration } = loaded.config;
+  if (isPlainObject(adapters) && 'githubPublish' in adapters) {
+    throw new Error(REMOVED_PUBLICATION_SETTING);
+  }
   if (integration !== undefined && !isPlainObject(integration)) {
     throw new Error('integration must be an object');
   }
   return parseIntegrationMode(isPlainObject(integration) ? integration.mode : undefined);
 }
 
+const REMOVED_PUBLICATION_SETTING = 'Remove adapters.githubPublish from workflow.config.json. Integration runs locally.';
+
 // ponytail: each adapter section validates one closed subset of the config.
 // The schema (workflow/config/workflow.config.schema.json) is authoritative;
 // keep these section checks in sync when it changes.
 function validateAdapterSections(adapters: PlainObject, issues: string[]): void {
+  if ('githubPublish' in adapters) {
+    issues.push(REMOVED_PUBLICATION_SETTING);
+  }
   validateTasksSection(adapters.tasks, issues);
   validateMissionsSection(adapters.missions, issues);
   validateVerificationSection(adapters.verification, issues);
   validateIntegrateSection(adapters.integrate, issues);
   validateDraftSection(adapters.draft, issues);
   validatePromptsSection(adapters.prompts, issues);
-  validateGithubPublishSection(adapters.githubPublish, issues);
   validateReviewSection(adapters.review, issues);
   validateAgentsSection(adapters.agents, issues);
   validateWebSection(adapters.web, issues);
@@ -320,22 +325,6 @@ function validatePromptsSection(section: unknown, issues: string[]): void {
     if (key !== 'override' && key !== 'reviewOverride' && key !== 'contextCompaction') {
       issues.push('adapters.prompts may only contain "override", "reviewOverride" and "contextCompaction"');
     }
-  }
-}
-
-function validateGithubPublishSection(section: unknown, issues: string[]): void {
-  if (!isPlainObject(section)) { return; }
-  if ('enabled' in section && typeof section.enabled !== 'boolean') {
-    issues.push('adapters.githubPublish.enabled must be a boolean');
-  }
-  validateStringField(section, 'mainBranch', 'adapters.githubPublish.mainBranch', issues);
-  validateStringField(section, 'verificationRemote', 'adapters.githubPublish.verificationRemote', issues);
-  validateStringField(section, 'verificationRefPrefix', 'adapters.githubPublish.verificationRefPrefix', issues);
-  if ('pollIntervalMs' in section && (!Number.isInteger(section.pollIntervalMs) || (section.pollIntervalMs as number) < 1)) {
-    issues.push('adapters.githubPublish.pollIntervalMs must be a positive integer');
-  }
-  if ('maxPollAttempts' in section && section.maxPollAttempts !== null && (!Number.isInteger(section.maxPollAttempts) || (section.maxPollAttempts as number) < 1)) {
-    issues.push('adapters.githubPublish.maxPollAttempts must be a positive integer or null');
   }
 }
 
@@ -428,13 +417,13 @@ function hasAgentRouteFields(entry: unknown): entry is AgentRoute {
 }
 
 function validateAgentRoutes(agents: PlainObject, issues: string[]): void {
-  if (!('routes' in agents)) { return; }
-  if (!Array.isArray(agents.routes)) {
+  const routes = agents.routes ?? [];
+  if (!Array.isArray(routes) || agents.routes === null) {
     issues.push('adapters.agents.routes must be an array');
     return;
   }
   const seen = new Set<string>();
-  for (const [index, entry] of agents.routes.entries()) {
+  for (const [index, entry] of routes.entries()) {
     const label = `adapters.agents.routes[${index}]`;
     if (!hasAgentRouteFields(entry)) {
       issues.push(`${label} must contain agent, provider and model strings`);
@@ -451,6 +440,20 @@ function validateAgentRoutes(agents: PlainObject, issues: string[]): void {
       issues.push(`${label} duplicates route ${pin}`);
     }
     seen.add(pin);
+  }
+  validateAgentRouteFallbacks(agents, seen, issues);
+}
+
+function validateAgentRouteFallbacks(agents: PlainObject, routes: ReadonlySet<string>, issues: string[]): void {
+  if (!('routeFallbacks' in agents)) { return; }
+  if (!isPlainObject(agents.routeFallbacks)) {
+    issues.push('adapters.agents.routeFallbacks must map registered primary pins to registered target pins');
+    return;
+  }
+  for (const [primary, target] of Object.entries(agents.routeFallbacks)) {
+    if (!routes.has(primary) || typeof target !== 'string' || !routes.has(target) || primary === target) {
+      issues.push(`adapters.agents.routeFallbacks[${JSON.stringify(primary)}] must map between two distinct registered routes`);
+    }
   }
 }
 
@@ -841,21 +844,6 @@ interface ReviewAdapterResult {
   repo: string | null;
 }
 
-/** Resolve github-publish mode configuration. `enabled` is false when unset, so
- * an unconfigured repository never publishes and its default behavior is
- * byte-for-byte unchanged. */
-export function resolveGithubPublishConfig(rootDir: string = process.cwd()): GithubPublishConfig {
-  const cfg = loadAdapterConfig(rootDir).githubPublish as PlainObject | undefined || {};
-  return {
-    enabled: cfg.enabled === true,
-    mainBranch: typeof cfg.mainBranch === 'string' && cfg.mainBranch.trim() !== '' ? cfg.mainBranch : null,
-    verificationRemote: typeof cfg.verificationRemote === 'string' && cfg.verificationRemote.trim() !== '' ? cfg.verificationRemote : 'origin',
-    verificationRefPrefix: typeof cfg.verificationRefPrefix === 'string' && cfg.verificationRefPrefix.trim() !== '' ? cfg.verificationRefPrefix : 'github-publish',
-    pollIntervalMs: positiveConfigInteger(cfg.pollIntervalMs) ? cfg.pollIntervalMs : 30000,
-    maxPollAttempts: cfg.maxPollAttempts === null ? null : (positiveConfigInteger(cfg.maxPollAttempts) ? cfg.maxPollAttempts : null),
-  };
-}
-
 export function resolveReviewAdapter(rootDir: string = process.cwd()): ReviewAdapterResult {
   const review = loadAdapterConfig(rootDir).review as PlainObject | undefined || {};
   return {
@@ -899,6 +887,12 @@ export function isRegisteredAgentRoute(rootDir: string, route: AgentRoute): bool
   const agents = loadEffectiveConfig(rootDir).adapters.agents as PlainObject;
   const routes = agents.routes as AgentRoute[] | undefined;
   return routes?.some(entry => entry.agent === route.agent && entry.provider === route.provider && entry.model === route.model) ?? false;
+}
+
+export function resolveAgentRouteFallbacks(rootDir: string = process.cwd()): Readonly<Record<string, string>> {
+  const { config } = loadWorkflowConfig(rootDir);
+  const mappings = (config as { adapters?: { agents?: { routeFallbacks?: unknown } } } | null)?.adapters?.agents?.routeFallbacks;
+  return isPlainObject(mappings) && validateWorkflowConfig(config).length === 0 ? mappings as Record<string, string> : {};
 }
 
 export function resolveCustomRunner(rootDir: string = process.cwd()): string {
@@ -973,8 +967,12 @@ function resolveCanonicalAdmissionLimit<T>(rootDir: string, setting: string, res
 
 function readAdmissionLimit<T>(canonicalRoot: string, setting: string, resolve: (_root: string) => T): T {
   const loaded = loadWorkflowConfig(canonicalRoot);
-  if (loaded.found && (loaded.parseError || validateWorkflowConfig(loaded.config).length > 0)) {
-    throw new Error(`Invalid workflow.config.json at ${loaded.configPath}: ${setting} admission fails closed`);
+  if (loaded.found) {
+    const issues = loaded.parseError ? ['Configuration must be valid JSON'] : validateWorkflowConfig(loaded.config);
+    if (issues.length) {
+      throw new StructuredFailure(`Invalid workflow.config.json at ${loaded.configPath}: ${setting} admission fails closed. ${issues.join('. ')}`,
+        failureReason('infrastructure', 'lifecycle', { admissionSetting: setting }));
+    }
   }
   return resolve(canonicalRoot);
 }
@@ -1016,7 +1014,4 @@ export { REQUIRED_ADAPTER_KEYS, DEFAULT_CONFIG };
 
 function baselineGitMessage(result: { stderr?: string | null; stdout?: string | null }, fallback: string): string {
   return (result.stderr || result.stdout || fallback).trim();
-}
-function positiveConfigInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }

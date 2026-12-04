@@ -33,13 +33,14 @@ export function workflowRecoveryRefusal(control: WorkflowRecoveryControl, recove
   return recovery.guidance;
 }
 
-/** Automated recovery has no authority to proceed past an explicit stop. */
-export function automaticWorkflowRefusal(command: WorkflowCommand, mission: Mission, stopped: boolean):
+/** Active cannot acknowledge a Review stop. Automatic Review and explicit workflow stops also need operator recovery. */
+export function workflowStopRefusal(command: WorkflowCommand, mission: Mission, stopped: boolean):
   { kind: 'review-intervention' | 'workflow-stopped'; message: string } | null {
   if (command !== 'active:execute' && command !== 'review:submit') { return null; }
   const intervention = currentReviewIntervention(mission.review);
   if (intervention) {
-    return { kind: 'review-intervention', message: `Review stopped for the operator (${intervention.reason}). Inspect px status ${mission.id} for recovery.` };
+    const recovery = command === 'active:execute' ? `Run px review ${mission.id} to resume verification.` : `Inspect px status ${mission.id} for recovery.`;
+    return { kind: 'review-intervention', message: `Review stopped for the operator (${intervention.reason}). ${recovery}` };
   }
   return stopped ? { kind: 'workflow-stopped', message: 'Workflow was stopped by the operator and requires an explicit restart' } : null;
 }

@@ -39,6 +39,13 @@ export interface AgentRoute extends AgentBlockRoute {
   readonly agent: string;
 }
 
+export type AgentRouteKey = `${string}:${string}/${string}`;
+export type AgentSelection = AgentFamily | AgentRouteKey;
+
+export function agentRouteKey(route: AgentRoute): AgentRouteKey {
+  return `${route.agent}:${route.provider}/${route.model}`;
+}
+
 export function parseAgentRoute(value: string): AgentRoute | undefined {
   const separator = value.indexOf(':');
   if (separator <= 0) { return undefined; }
@@ -59,6 +66,7 @@ export function splitProviderModel(model: string | null): AgentBlockRoute | unde
 
 export interface AgentAvailability {
   readonly family: AgentFamily;
+  readonly route?: AgentBlockRoute;
   readonly launcherAvailable: boolean;
   readonly block: AgentBlock;
   /** The effective block applies only to this route when present. */
@@ -74,9 +82,9 @@ export interface AgentAvailability {
 }
 
 export interface StepSelectionPolicy {
-  readonly eligible: readonly AgentFamily[];
+  readonly eligible: readonly AgentSelection[];
   readonly strategy: string;
-  readonly weights?: Readonly<Partial<Record<AgentFamily, number>>>;
+  readonly weights?: Readonly<Partial<Record<AgentSelection, number>>>;
 }
 
 /** All effectful eligibility inputs, resolved before the hot selection path. */
@@ -88,10 +96,10 @@ export interface AgentSelectionSnapshot {
 }
 
 export interface SelectionRequest {
-  readonly preferred?: AgentFamily | null;
+  readonly preferred?: AgentSelection | null;
   /** Explicit operator override precedes launcher probing, but never blocks or exclusions. */
-  readonly override?: AgentFamily | null;
-  readonly excluded?: ReadonlySet<AgentFamily>;
+  readonly override?: AgentSelection | null;
+  readonly excluded?: ReadonlySet<string>;
   readonly random?: () => number;
 }
 
@@ -104,17 +112,22 @@ export function blockedForMs(block: AgentBlock, nowMs: number): number {
 export function selectableAgents(
   snapshot: AgentSelectionSnapshot,
   step: string,
-  excluded: ReadonlySet<AgentFamily> = new Set(),
-): AgentFamily[] {
+  excluded: ReadonlySet<string> = new Set(),
+): AgentSelection[] {
   const policy = selectionPolicy(snapshot, step);
-  const available = new Map(snapshot.agents.map((agent) => [agent.family, agent]));
-  return [...new Set(policy.eligible)].filter((family) => {
-    const candidate = available.get(family);
+  const available = new Map(snapshot.agents.map((agent) => [availabilityKey(agent), agent]));
+  return [...new Set(policy.eligible)].filter((key) => {
+    const candidate = available.get(key);
     return candidate !== undefined
-      && !excluded.has(family)
+      && !excluded.has(key)
+      && !excluded.has(candidate.family)
       && candidate.launcherAvailable
       && blockedForMs(candidate.block, snapshot.capturedAtMs) === 0;
   });
+}
+
+export function availabilityKey(candidate: Pick<AgentAvailability, 'family' | 'route'>): AgentSelection {
+  return candidate.route ? agentRouteKey({ agent: candidate.family, ...candidate.route }) : candidate.family;
 }
 
 /** Invalid operator policy must never be treated as recoverable pool exhaustion. */
@@ -133,30 +146,35 @@ export function selectionPolicy(snapshot: AgentSelectionSnapshot, step: string):
     throw new AgentSelectionPolicyError(step, 'review requires explicit nonempty eligible families');
   }
   const policy = configured ?? snapshot.defaultPolicy;
+  if (policyStep !== 'active' && policy.eligible.some(key => parseAgentRoute(key))) {
+    throw new AgentSelectionPolicyError(step, 'exact routes are only supported by the active policy');
+  }
   if (policy.strategy !== 'random' && policy.strategy !== 'weighted') {
     throw new AgentSelectionPolicyError(step, `unknown selection strategy ${JSON.stringify(policy.strategy)}`);
   }
-  if (policy.strategy === 'weighted') {
-    const weights = policy.weights ?? {};
-    for (const family of policy.eligible) {
-      const weight = weights[family];
-      if (!Object.hasOwn(weights, family) || !Number.isFinite(weight) || weight! < 0) {
-        throw new AgentSelectionPolicyError(step, `weight for ${family} must be an explicit finite nonnegative number`);
-      }
-    }
-    if (!policy.eligible.some(family => weights[family]! > 0)) {
-      throw new AgentSelectionPolicyError(step, 'weighted policy requires at least one positive weight');
-    }
-  }
+  if (policy.strategy === 'weighted') { validateWeights(policy, step); }
   return policy;
 }
 
+function validateWeights(policy: StepSelectionPolicy, step: string): void {
+  const weights = policy.weights ?? {};
+  for (const key of policy.eligible) {
+    const weight = weights[key];
+    if (!Object.hasOwn(weights, key) || !Number.isFinite(weight) || weight! < 0) {
+      throw new AgentSelectionPolicyError(step, `weight for ${key} must be an explicit finite nonnegative number`);
+    }
+  }
+  if (!policy.eligible.some(key => weights[key]! > 0)) {
+    throw new AgentSelectionPolicyError(step, 'weighted policy requires at least one positive weight');
+  }
+}
+
 function weightedPick(
-  pool: readonly AgentFamily[],
-  weights: Readonly<Partial<Record<AgentFamily, number>>>,
+  pool: readonly AgentSelection[],
+  weights: Readonly<Partial<Record<AgentSelection, number>>>,
   random: () => number,
   step: string,
-): AgentFamily {
+): AgentSelection {
   const positive = pool.filter(family => weights[family]! > 0);
   if (positive.length === 0) {
     throw new AgentPoolExhaustedError(step, `No available positive weight remains for step ${step} after blocks, availability and exclusions; zero-weight families cannot be drawn.`);
@@ -180,11 +198,11 @@ export function selectAgent(
   snapshot: AgentSelectionSnapshot,
   step: string,
   request: SelectionRequest = {},
-): AgentFamily {
+): AgentSelection {
   const policy = selectionPolicy(snapshot, step);
   if (request.override && policy.eligible.includes(request.override) && !request.excluded?.has(request.override)) {
-    const candidate = snapshot.agents.find(agent => agent.family === request.override);
-    if (candidate && blockedForMs(candidate.block, snapshot.capturedAtMs) === 0) { return request.override; }
+    const candidate = snapshot.agents.find(agent => availabilityKey(agent) === request.override);
+    if (candidate && !request.excluded?.has(candidate.family) && blockedForMs(candidate.block, snapshot.capturedAtMs) === 0) { return request.override; }
   }
   const pool = selectableAgents(snapshot, step, request.excluded);
   if (request.preferred && pool.includes(request.preferred)) { return request.preferred; }
@@ -193,5 +211,5 @@ export function selectAgent(
     return weightedPick(pool, policy.weights!, random, step);
   }
   if (pool.length === 0) { throw new AgentPoolExhaustedError(step, `No available agent for step ${step}`); }
-  return pool[Math.floor(random() * pool.length)] as AgentFamily;
+  return pool[Math.floor(random() * pool.length)];
 }

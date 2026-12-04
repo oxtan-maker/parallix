@@ -51,7 +51,7 @@ type Loaded = Awaited<ReturnType<MissionStore['load']>>;
 const keyNoticeGiven = new WeakSet<object>();
 
 /** Typed cause of a failure which escaped evidence preparation, so telemetry can tell them apart. */
-function failureReason(error: unknown): string {
+export function failureReason(error: unknown): string {
   if (error instanceof EvidencePreparationError) { return 'evidence-preparation-fallback'; }
   if (error instanceof EvidenceOverBudgetError) { return 'evidence-over-budget'; }
   return error instanceof EvidenceReadError ? 'evidence-read-failed' : 'classifier-exception';
