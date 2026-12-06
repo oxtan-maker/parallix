@@ -214,14 +214,13 @@ describe("OpenCode launcher ,", () => {
 
   // ---------- buildOpencodeInvocation ----------
 
-  test('buildOpencodeInvocation includes run --pure --dangerously-skip-permissions flags', () => {
+  test('buildOpencodeInvocation includes run --auto flags', () => {
     opencode.__setJsonFormatSupportForTest(true);
     const { buildOpencodeInvocation, resolveOpencodeCommand } = opencode;
     const inv = buildOpencodeInvocation({ configuration: resolveConfiguration(environment), prompt: 'test', worktree: '/tmp' });
     assert.equal(inv.command, resolveOpencodeCommand(resolveConfiguration(environment)));
     assert.ok(inv.args.includes('run'));
-    assert.ok(inv.args.includes('--pure'));
-    assert.ok(inv.args.includes('--dangerously-skip-permissions'));
+    assert.ok(inv.args.includes('--auto'));
   });
 
   test('buildOpencodeInvocation requests JSON output so the session id is recoverable (task-1339)', () => {

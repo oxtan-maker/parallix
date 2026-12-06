@@ -1696,8 +1696,7 @@ test('buildOpencodeInvocation omits --continue when resume is false', () => {
 
   assert.deepEqual(invocation.args, [
     'run',
-    '--pure',
-    '--dangerously-skip-permissions',
+    '--auto',
     '--format',
     'json'
   ]);
@@ -1716,8 +1715,7 @@ test('buildOpencodeInvocation uses --continue when resume is true and no session
 
   assert.deepEqual(invocation.args, [
     'run',
-    '--pure',
-    '--dangerously-skip-permissions',
+    '--auto',
     '--format',
     'json',
     '--continue'
@@ -1736,8 +1734,7 @@ test('buildOpencodeInvocation uses -s <sessionId> when resume is true and sessio
 
   assert.deepEqual(invocation.args, [
     'run',
-    '--pure',
-    '--dangerously-skip-permissions',
+    '--auto',
     '--format',
     'json',
     '-s',
@@ -1757,8 +1754,7 @@ test('buildOpencodeInvocation ignores sessionId when resume is false (cross-fami
 
   assert.deepEqual(invocation.args, [
     'run',
-    '--pure',
-    '--dangerously-skip-permissions',
+    '--auto',
     '--format',
     'json'
   ]);

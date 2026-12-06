@@ -99,10 +99,12 @@ The boundary and rationale are recorded in
 
 ## OpenCode Console free DeepSeek
 
-Use OpenCode CLI 1.19.6 with its built-in `opencode` provider. Run
-`opencode models opencode` to check that it lists
-`opencode/deepseek-v4.1-flash-free`. If you keep several OpenCode releases
-installed, set `OPENCODE_BIN` to the 1.19.6 executable when running Parallix.
+Use OpenCode CLI 2.4.4 or newer with its built-in `opencode` provider. Run
+`opencode models | grep '^opencode/'` to check that it lists
+`opencode/deepseek-v4.1-flash-free`. Parallix launches `opencode run --auto`, so
+OpenCode 1.x, which lacks `--auto`, is not supported. If you keep several
+OpenCode releases installed, set `OPENCODE_BIN` to the 2.4.4 executable when
+running Parallix.
 
 Add this entry to `adapters.agents.routes` in `workflow.config.json`.
 

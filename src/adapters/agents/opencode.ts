@@ -140,7 +140,7 @@ function buildOpencodeInvocation({ configuration = DEFAULT_CONFIGURATION, prompt
   // versions that reject `--format json` will silently fall back to the legacy
   // invocation, preserving launch behaviour at the cost of telemetry.
   const useJson = preferJson && checkJsonFormatSupport(configuration);
-  const args = ['run', '--pure', '--dangerously-skip-permissions'];
+  const args = ['run', '--auto'];
   if (useJson) {args.push('--format', 'json');}
   if (model) {args.push('-m', model);}
   // Only resume when the marker explicitly says so (resume=true).
