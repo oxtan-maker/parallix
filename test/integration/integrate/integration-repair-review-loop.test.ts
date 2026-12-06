@@ -445,6 +445,15 @@ test('review-owned gate repair withdraws the prior approval and continues on the
     gateCommand: 'echo run >> ../gate-runs; test -f repaired.txt || { echo "AssertionError: missing repair" >&2; exit 1; }' });
   t.after(() => fixture.close());
   reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
+  // The in-process fake agent binds its `px resolve` submission through the launch's
+  // response identity. A host-inherited PARALLIX_REVIEW_RESPONSE_ID would submit
+  // under an unrelated identity and the workflow would miss the handoff (PX-0082.04).
+  const inheritedResponseId = process.env.PARALLIX_REVIEW_RESPONSE_ID;
+  delete process.env.PARALLIX_REVIEW_RESPONSE_ID;
+  t.after(() => {
+    if (inheritedResponseId === undefined) { delete process.env.PARALLIX_REVIEW_RESPONSE_ID; }
+    else { process.env.PARALLIX_REVIEW_RESPONSE_ID = inheritedResponseId; }
+  });
   const output: string[] = [];
   const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
   const logger = setLogger({ log: capture, error: capture });
