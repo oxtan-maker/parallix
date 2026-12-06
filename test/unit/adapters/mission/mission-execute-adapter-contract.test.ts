@@ -797,7 +797,7 @@ describe('Execute Mission characterization', () => {
   test('execute workflow: an unrecognized slug is rejected before preflight', async () => {
     const { runtime, calls, transitionStore } = executeFixture();
     const outcome = await buildExecuteWorkflow(runtime, transitionStore)
-      .execute(executeRequest({ slug: 'mission-1' }));
+      .execute(executeRequest({ slug: 'mission one' }));
     assert.equal(outcome.status, 'rejected');
     assert.ok(outcome.error != null);
     assert.equal(outcome.error.message, 'slug is not a recognized mission identity');

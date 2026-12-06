@@ -66,7 +66,7 @@ export function missionBranchRef(slug: string, rootDir: string = process.cwd()):
  * with no filesystem dependency — so `execute-mission-service` imports it from
  * the domain without an application→adapter boundary edge.
  */
-import { isMissionSlugCandidate, isPxIdentityReference } from '../../domain/mission.js';
+import { isMissionSlugCandidate, isNamespacedSlugCandidate, isPxIdentityReference } from '../../domain/mission.js';
 export { isMissionSlugCandidate };
 
 /** @param {string} branch @param {string} [rootDir] */
@@ -142,10 +142,14 @@ function findLegacyMissionDir(slug: string, rootDir: string, baseSlug?: string):
 
 /**
  * Derive the Mission identity from a worktree directory name by testing each
- * trailing name segment against the shared domain validator, so this adapter
- * keeps no grammar of its own (PX-0045). The earlier local `px-\d{4,}` branch
- * recognized only an undotted identity, so a `px-<NNNN>.<NN>` wave child
- * worktree inferred no slug at all.
+ * trailing name segment against the namespace-backed domain validator, so this
+ * adapter keeps no grammar of its own (PX-0045). The earlier local
+ * `px-\d{4,}` branch recognized only an undotted identity, so a
+ * `px-<NNNN>.<NN>` wave child worktree inferred no slug at all. The namespace
+ * owner (task-2890) keeps the widened any-prefix candidate grammar out of this
+ * inference: an arbitrary hyphenated directory name is not a Mission id here;
+ * explicit slugs, branches and the worktree registry carry arbitrary
+ * `task_prefix` ids.
  *
  * @param {string} dirName
  */
@@ -154,7 +158,7 @@ function missionSlugFromDirectoryName(dirName: string): string | null {
     const parts = dirName.split(boundary);
     for (let start = 0; start < parts.length; start += 1) {
       const candidate = parts.slice(start).join(boundary);
-      if (isMissionSlugCandidate(candidate)) { return candidate.toLowerCase(); }
+      if (isNamespacedSlugCandidate(candidate)) { return candidate.toLowerCase(); }
     }
   }
   return null;

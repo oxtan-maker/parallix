@@ -21,6 +21,19 @@ export function missionId(value: string): MissionId {
   return value as MissionId;
 }
 
+/**
+ * Whether an id can seed a Mission wave, derived structurally from the Mission
+ * id grammar (task-2890): a valid Mission id with no existing dotted child
+ * position and an extendable numeric tail. Any Backlog task id qualifies —
+ * any prefix and any digit padding — so wave eligibility never depends on one
+ * Backlog configuration; only the grammar does.
+ *
+ * @param {string} value
+ */
+export function isWaveParentIdentity(value: string): boolean {
+  return !value.includes('.') && /\d$/.test(value) && MISSION_SLUG_PATTERN.test(value);
+}
+
 export const missionSlug = missionId;
 
 /**
@@ -36,7 +49,26 @@ export const missionSlug = missionId;
  */
 const PX_IDENTITY_SOURCE = 'px-\\d{4,}(?:\\.(?:0[1-9]|[1-9][0-9]))?';
 const PX_IDENTITY_PATTERN = new RegExp(`^${PX_IDENTITY_SOURCE}$`, 'i');
-const MISSION_SLUG_CANDIDATE_PATTERN = new RegExp(`^(?:(?:task|adhoc)-[a-z0-9][a-z0-9.-]*|${PX_IDENTITY_SOURCE})$`, 'i');
+/**
+ * A file-backed id is any lowercase `<prefix>-<…>` token: the Backlog task id
+ * grammar derives the prefix from the repository's configured `task_prefix`, so
+ * eligibility never assumes the literal `task` (or legacy `adhoc`) prefix
+ * (task-2890). The `px-` namespace stays strict anywhere in the token: a
+ * `px-<digits>` spelling is only a candidate through `PX_IDENTITY_SOURCE`, so
+ * a mis-typed `px-41`, a malformed child, and a repo-prefixed px worktree
+ * directory such as `parallix-px-0041.01` never masquerade as file-backed
+ * slugs.
+ */
+const FILE_BACKED_ID_SOURCE = '(?![a-z0-9.-]*px-\\d)[a-z][a-z0-9]*-[a-z0-9][a-z0-9.-]*';
+const MISSION_SLUG_CANDIDATE_PATTERN = new RegExp(`^(?:(?:${FILE_BACKED_ID_SOURCE})|${PX_IDENTITY_SOURCE})$`, 'i');
+/**
+ * The narrower namespace-backed spelling of the candidate grammar: the
+ * literal `task-` and legacy `adhoc-` prefixes plus the strict `px-` grammar.
+ * Directory-name inference uses it so any hyphenated directory name is not
+ * mistaken for a Mission id; an arbitrary `task_prefix` still resolves through
+ * explicit slugs, branches and the worktree registry (task-2890).
+ */
+const NAMESPACED_SLUG_CANDIDATE_PATTERN = new RegExp(`^(?:(?:task|adhoc)-[a-z0-9][a-z0-9.-]*|${PX_IDENTITY_SOURCE})$`, 'i');
 
 /**
  * A DB-owned Mission identity is in the `px-` namespace (task-2468, PX-0045):
@@ -115,10 +147,10 @@ export function isLegacyAdhocIdentity(value: unknown): boolean {
 }
 
 /**
- * A mission slug candidate is one of three backings: `task-<…>` (a Backlog
- * task, including a dotted `task-<NNNN>.<NN>` wave child), `adhoc-<…>` (the
- * legacy free-text identity, still accepted so an existing `adhoc-*` mission
- * stays resolvable), or the DB-owned `px-` namespace: `px-<NNNN>` minted by
+ * A mission slug candidate is one of two backings: a file-backed `<prefix>-<…>`
+ * id (any configured Backlog `task_prefix`, including the legacy `adhoc-`
+ * spelling, with a dotted `task-<NNNN>.<NN>` wave child), or the DB-owned
+ * `px-` namespace: `px-<NNNN>` minted by
  * `allocateAdhocIdentity` and the `px-<NNNN>.<NN>` wave child minted by
  * `px split`. No content hash: the counter or the parent wave is the sole
  * origin, so slug, mission id, branch, and worktree suffix stay one derivable
@@ -135,6 +167,22 @@ export function isMissionSlugCandidate(value: unknown): boolean {
   return (
     typeof value === 'string' &&
     MISSION_SLUG_CANDIDATE_PATTERN.test(value.trim())
+  );
+}
+
+/**
+ * Whether a value carries a recognized identity namespace (`task-`, the legacy
+ * `adhoc-`, or the strict DB-owned `px-` grammar). Consumers that infer a slug
+ * from a directory name use this narrower owner so an arbitrary hyphenated
+ * directory is not read as a Mission identity; every other consumer uses
+ * {@link isMissionSlugCandidate}, which accepts any configured `task_prefix`.
+ *
+ * @param {unknown} value
+ */
+export function isNamespacedSlugCandidate(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    NAMESPACED_SLUG_CANDIDATE_PATTERN.test(value.trim())
   );
 }
 

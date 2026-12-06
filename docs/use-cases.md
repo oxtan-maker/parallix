@@ -200,6 +200,10 @@ independently deliverable child Missions, so that implementation and review do
 not inherit one oversized contract.
 
 **Confidence:** Confirmed for draft readiness and recorded planning. Wave
+conversion accepts any parent whose identity is a valid Mission id without an
+existing dotted position and with an extendable numeric tail, so a parent id
+from any configured Backlog task prefix and digit padding (for example
+task-9 or wz-12) splits; ids without that shape are refused. Wave
 conversion assigns deterministic child identities, validates every complete
 child contract and its acyclic prerequisite graph, and commits the parent and
 all children atomically. A drafter can run `px split` while it owns the parent’s

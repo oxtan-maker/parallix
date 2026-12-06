@@ -42,7 +42,7 @@ test('conversion rejects invalid child contracts, cycles, unsupported parents, a
   assert.throws(() => convertMissionToWave(parent(), [child('a'), { ...child('b'), predictedNelBucket: 'Large' }]), /child 2.*Small or Medium.*split it again/i);
   assert.throws(() => convertMissionToWave(parent(), [child('a'), { ...child('b'), gates: [] }]), /requires scope, criteria/);
   assert.throws(() => convertMissionToWave(parent({ status: 'refined' }), [child('a'), child('b')]), /while it is refined/);
-  assert.throws(() => convertMissionToWave(parent({ id: 'adhoc-wave' as Mission['id'] }), [child('a'), child('b')]), /task-NNNN or px-NNNN/);
+  assert.throws(() => convertMissionToWave(parent({ id: 'adhoc-wave' as Mission['id'] }), [child('a'), child('b')]), /extendable numeric tail/);
   assert.throws(() => convertMissionToWave(parent({ largeMissionRiskException: {
     rationale: 'safer together', approvedBy: 'operator', approvedAt: '2026-11-04T10:00:00.000Z',
   } }), [child('a'), child('b')]), /already has an approved/);
@@ -122,6 +122,34 @@ test('a px wave parent mints dotted child identities one level deep with a non-e
   for (const command of nonExecutableCommands) {
     assert.throws(() => decideMission(wave.parent, command), /non-executable/, command.type);
   }
-  assert.throws(() => convertMissionToWave(wave.children[0], [child('x'), child('y')]), /task-NNNN or px-NNNN/,
+  assert.throws(() => convertMissionToWave(wave.children[0], [child('x'), child('y')]), /extendable numeric tail/,
     'a wave child is never a wave parent');
+});
+
+// task-2890: wave-parent eligibility is derived structurally from the Mission
+// id grammar, so a parent with any Backlog prefix and any digit padding splits
+// without an identity error, while non-mission or non-extendable ids stay out.
+test('any-prefix any-padding parent splits and non-mission ids stay rejected (TASK-2890)', () => {
+  const shortParent = parent({ id: 'task-9' as Mission['id'] });
+  const shortWave = convertMissionToWave(shortParent, [child('a'), child('b', [1])]);
+  assert.deepEqual(shortWave.children.map(mission => mission.id), ['task-9.01', 'task-9.02']);
+  for (const mission of shortWave.children) {
+    assert.equal(missionId(mission.id), mission.id, 'the child id is a valid Mission identity');
+    assert.equal(mission.waveParentId, 'task-9');
+  }
+
+  const prefixedParent = parent({ id: 'wz-12' as Mission['id'] });
+  const prefixedWave = convertMissionToWave(prefixedParent, [child('a'), child('b')]);
+  assert.deepEqual(prefixedWave.children.map(mission => mission.id), ['wz-12.01', 'wz-12.02']);
+  for (const mission of prefixedWave.children) {
+    assert.equal(missionId(mission.id), mission.id, 'the child id is a valid Mission identity');
+  }
+
+  for (const rejected of ['task-3000.01', 'fix-the-thing', '9-task']) {
+    assert.throws(
+      () => convertMissionToWave(parent({ id: rejected as Mission['id'] }), [child('a'), child('b')]),
+      /valid Mission id.*dotted position.*extendable numeric tail/,
+      `${rejected} is not a wave parent`,
+    );
+  }
 });

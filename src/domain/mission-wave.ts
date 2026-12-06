@@ -1,5 +1,5 @@
 import { authorMission, recordedClassification, type MissionAuthoringFields } from './mission-authoring.js';
-import { intakeMission, missionId, MissionRuleViolation, type Mission, type MissionId, type MissionIntake, type OpenMission } from './mission.js';
+import { intakeMission, isWaveParentIdentity, missionId, MissionRuleViolation, type Mission, type MissionId, type MissionIntake, type OpenMission } from './mission.js';
 import { missionDependencies } from './mission-dependencies.js';
 import { toCanonicalUtcInstant } from './instant.js';
 
@@ -18,8 +18,10 @@ function childId(parent: MissionId, position: number): MissionId {
 }
 
 function requireEligibleParent(parent: Mission): asserts parent is OpenMission {
-  if (!/^(?:task|px)-\d{4,}$/.test(parent.id)) {
-    throw new MissionRuleViolation('Mission wave parents must use a task-NNNN or px-NNNN identity');
+  if (!isWaveParentIdentity(parent.id)) {
+    throw new MissionRuleViolation(
+      'Mission wave parents must be a valid Mission id without an existing dotted position and with an extendable numeric tail',
+    );
   }
   if (parent.status !== 'backlog' || parent.closedAt !== null) {
     throw new MissionRuleViolation(`Cannot convert ${parent.id} to a wave while it is ${parent.status}`);

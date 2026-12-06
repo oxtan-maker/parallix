@@ -1,8 +1,8 @@
 ---
 id: TASK-2890
 title: Generalize px split to any Backlog task-id config
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2026-12-06 16:42'
 labels:
   - px
