@@ -635,52 +635,6 @@ function reviewRemoteUrl(rootDir?: string, configuration?: ParallixConfiguration
   return `${url.protocol}//${url.host}/${forgejoRepo}.git`;
 }
 
-/**
- * Get formal reviews submitted by a specific reviewer after a given ISO timestamp.
- *
- * @param {string} branch       - Mission branch (e.g. 'mission/architecture migration')
- * @param {string} reviewerUser - Forgejo login of the reviewer
- * @param {string} sinceIso     - ISO 8601 timestamp to filter from
- * @param {string} token        - Forgejo PAT (for reading reviews)
- * @param {object} [options]    - Optional overrides
- * @returns {{ state: string, submittedAt: string }|null}  Most recent eligible review, or null
- */
-/**
- * @param {string} branch
- * @param {string} reviewerUser
- * @param {string} sinceIso
- * @param {string} token
- * @param {{apiCall?: Function, forgejoUser?: string, rootDir?: string}} [options]
- * @returns {{state: string, submittedAt: string}|null}
- */
-function getLatestReview(branch: string, reviewerUser: string, sinceIso: string, token: string, options: ForgejoOptions = {}): { state: string, submittedAt: string } | null {
-  const {
-    apiCall = forgejoApi,
-    forgejoUser,
-    rootDir = process.cwd()
-  } = options;
-
-  const slugMatch = branch.match(/^mission\/(task-\d+)/);
-  const slug = slugMatch ? slugMatch[1] : null;
-  const prAccess = resolvePrAccess(branch, token, { ...({ apiCall, slug, forgejoUser, rootDir }), configuration: options.configuration });
-  if (!prAccess || isPrAccessFailure(prAccess)) {return null;}
-
-  const result = apiCall<ForgejoReview[]>('GET', `/pulls/${prAccess.prNumber}/reviews`, prAccess.token, undefined, { ...({}), configuration: options.configuration });
-  if (!result.ok || !Array.isArray(result.data)) {return null;}
-
-  const since = new Date(sinceIso).getTime();
-  const eligible = result.data
-    .filter(/** @param {{user?: {login?: string}, submitted_at?: string, created_at?: string, state?: string}} r */ (r) => {
-      const submittedAt = r.submitted_at || r.created_at || '';
-      return (r.state === 'REQUEST_CHANGES' || r.user?.login === reviewerUser) && !!submittedAt
-        && new Date(submittedAt).getTime() >= since && !r.dismissed;
-    })
-    .map(/** @param {{state?: string, submitted_at?: string, created_at?: string}} r */ (r) => ({ state: r.state!, submittedAt: r.submitted_at || r.created_at || '', body: r.body || '', revision: r.commit_id ?? null }))
-    .sort(/** @param {{submittedAt: string}} a @param {{submittedAt: string}} b */ (a, b) => new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime());
-
-  return eligible.length > 0 ? eligible[eligible.length - 1] : null;
-}
-
 type ReviewDecision = { ok: boolean; prNumber: number; reviewState: string | null; defaultUserApproved: boolean; defaultUserApprovedAt?: string; approvalHolders?: string[]; operatorApproved?: boolean; operatorApprovedAt?: string; reviewerApproved?: boolean; reviewerApprovedAt?: string };
 
 type FormalReview = { user: string; state: string; submittedAt: string };
@@ -766,55 +720,6 @@ function getLatestReviewDecision(branch: string, options: ForgejoOptions = {}): 
 
   return reviewDecisionFromReviews(result.data, prNumber, reviewerUser, sinceIso, resolveAuthorizedApproverUser(authorizedApproverUser, options.configuration));
 }
-
-/**
- * Get the latest autonomous-review disposition comment posted by the implementer
- * after a given ISO timestamp.
- *
- * @param {string} branch          - Mission branch
- * @param {string} implementerUser - Forgejo login of the implementer
- * @param {string} sinceIso        - ISO 8601 timestamp to filter from
- * @param {string} token           - Forgejo PAT
- * @param {object} [options]       - Optional overrides
- * @returns {string|null}  Disposition value (CHANGES_MADE|PUSHBACK_ALL|PARKED|BLOCKED) or null
- */
-function getLatestDisposition(branch: string, implementerUser: string, sinceIso: string, token: string, options: ForgejoOptions = {}): string | null {
-  /** @type {{apiCall?: Function, forgejoUser?: string, rootDir?: string}} */
-  const {
-    apiCall = forgejoApi,
-    forgejoUser,
-    rootDir = process.cwd()
-  } = options;
-
-  const slugMatch = branch.match(/^mission\/(task-\d+)/);
-  const slug = slugMatch ? slugMatch[1] : null;
-  const prAccess = resolvePrAccess(branch, token, { ...({ apiCall, slug, forgejoUser, rootDir }), configuration: options.configuration });
-  if (prAccess && isPrAccessFailure(prAccess)) {return null;}
-  if (!prAccess) {return null;}
-  const prNumber = prAccess.prNumber;
-
-  const result = apiCall<ForgejoIssueComment[]>('GET', `/issues/${prNumber}/comments`, prAccess.token, undefined, { ...({}), configuration: options.configuration });
-  if (!result.ok || !Array.isArray(result.data)) {return null;}
-
-  const since = new Date(sinceIso).getTime();
-  const eligible = result.data
-    .filter(/** @param {{user?: {login?: string}, created_at?: string, body?: string}} c */ (c) => {
-      const user = (c.user || {}).login;
-      const createdStr = c.created_at || '';
-      const created = createdStr ? new Date(createdStr).getTime() : 0;
-      const body = c.body || '';
-      return user === implementerUser && created >= since && DISPOSITION_PATTERN.test(body);
-    })
-    .map(/** @param {{user?: {login?: string}, created_at?: string, body?: string}} c */ (c) => {
-      const match = DISPOSITION_PATTERN.exec(c.body || '');
-      return { disposition: match ? match[1] : null, createdAt: c.created_at || '' };
-    })
-    .filter(/** @param {{disposition: string|null}} e */ (e) => e.disposition)
-    .sort(/** @param {{createdAt: string}} a @param {{createdAt: string}} b */ (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-
-  return eligible.length > 0 ? eligible[eligible.length - 1].disposition : null;
-}
-
 
 type AsyncReviewOptions = Omit<ForgejoOptions, 'apiCall'> & { apiCall?: ForgejoApiCall | ForgejoAsyncApiCall };
 
@@ -1205,11 +1110,9 @@ export { listOpenPrsForSlug };
 export { isApiErrorResult };
 export { authenticatedReviewUrl };
 export { reviewRemoteUrl };
-export { getLatestReview };
 export { getLatestReviewForPr };
 export { dismissApproval, dismissStandingApprovals };
 export { getLatestReviewDecision };
-export { getLatestDisposition };
 export { getLatestDispositionForPr, getLatestDispositionEvidenceForPr };
 export { postComment };
 export { REVIEW_OUTCOME_MAP };

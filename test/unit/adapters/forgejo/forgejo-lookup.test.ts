@@ -48,6 +48,71 @@ test('getPrNumber pagination and sorting', (t) => {
   assert.ok(scans[1].includes('state=all'), 'Should check all PRs if open check fails');
 });
 
+test('PR review reader compares mixed-precision timestamps by time', async () => {
+  const apiCall = forgejoAsyncApiFixture((method, route, token) => {
+    assert.deepEqual([method, route, token], ['GET', '/pulls/41/reviews', 'fixture-token']);
+    return { ok: true, data: [
+      { user: { login: 'codex' }, submitted_at: '2026-04-26T10:00:00.500Z', state: 'CHANGES_REQUESTED' },
+      { user: { login: 'codex' }, submitted_at: '2026-04-26T10:00:00Z', state: 'APPROVED' },
+    ] };
+  });
+
+  const review = await getLatestReviewForPr(41, 'codex', '2026-04-26T10:00:00Z', 'fixture-token', { apiCall });
+  assert.equal(review?.state, 'CHANGES_REQUESTED');
+  assert.equal(review?.submittedAt, '2026-04-26T10:00:00.500Z');
+});
+
+test('PR review reader accepts a current human change request', async () => {
+  const review = await getLatestReviewForPr(41, 'codex', '2026-04-26T10:00:00Z', 'fixture-token', {
+    apiCall: forgejoAsyncApiFixture(() => ({ ok: true, data: [
+      { user: { login: 'human' }, submitted_at: '2026-04-26T10:00:00Z', state: 'REQUEST_CHANGES' },
+    ] })),
+  });
+
+  assert.deepEqual(review, {
+    state: 'REQUEST_CHANGES', submittedAt: '2026-04-26T10:00:00Z', body: '', revision: null, actor: 'human',
+  });
+});
+
+test('PR review reader excludes stale, dismissed, and unassigned approvals', async () => {
+  const review = await getLatestReviewForPr(41, 'codex', '2026-04-26T10:00:00.500Z', 'fixture-token', {
+    apiCall: forgejoAsyncApiFixture(() => ({ ok: true, data: [
+      { user: { login: 'codex' }, submitted_at: '2026-04-26T10:00:00Z', state: 'APPROVED' },
+      { user: { login: 'codex' }, submitted_at: '2026-04-26T10:00:01Z', state: 'APPROVED', dismissed: true },
+      { user: { login: 'human' }, submitted_at: '2026-04-26T10:00:02Z', state: 'APPROVED' },
+    ] })),
+  });
+
+  assert.equal(review, null);
+});
+
+test('PR disposition reader compares mixed-precision timestamps and returns comment evidence', async () => {
+  const body = 'Autonomous review disposition: PARKED\nWaiting for operator input';
+  const apiCall = forgejoAsyncApiFixture((method, route, token) => {
+    assert.deepEqual([method, route, token], ['GET', '/issues/41/comments', 'fixture-token']);
+    return { ok: true, data: [
+      { user: { login: 'gemini' }, created_at: '2026-04-26T10:00:00.500Z', body },
+      { user: { login: 'gemini' }, created_at: '2026-04-26T10:00:00Z', body: 'Autonomous review disposition: CHANGES_MADE' },
+    ] };
+  });
+
+  const disposition = await getLatestDispositionEvidenceForPr(41, 'gemini', '2026-04-26T10:00:00Z', 'fixture-token', { apiCall });
+  assert.deepEqual(disposition, { disposition: 'PARKED', createdAt: '2026-04-26T10:00:00.500Z', body });
+});
+
+test('PR disposition reader requires a current disposition from the implementer', async () => {
+  const body = 'Autonomous review disposition: CHANGES_MADE';
+  const disposition = await getLatestDispositionEvidenceForPr(41, 'gemini', '2026-04-26T10:00:00.500Z', 'fixture-token', {
+    apiCall: forgejoAsyncApiFixture(() => ({ ok: true, data: [
+      { user: { login: 'gemini' }, created_at: '2026-04-26T10:00:00Z', body },
+      { user: { login: 'codex' }, created_at: '2026-04-26T10:00:01Z', body },
+      { user: { login: 'gemini' }, created_at: '2026-04-26T10:00:02Z', body: 'Working on the findings' },
+    ] })),
+  });
+
+  assert.equal(disposition, null);
+});
+
 test('provider observations retain findings, revision, and resolution evidence (TASK-2821)', async () => {
   const since = '2026-10-25T10:00:00Z';
   const decidedAt = '2026-10-25T10:01:00Z';

@@ -3,7 +3,6 @@ import type { ReviewStateInstanceReader } from '../../../src/adapters/review/rev
 import { reviewStateWriterFixture } from '../../helpers/review-state-writer.js';
 import { rebaseWorkflowFixture } from '../../helpers/rebase-workflow-fixture.js';
 import type { RebaseWorkflowPort } from '../../../src/application/ports/rebase-workflow.js';
-import { forgejoApiFixture, forgejoAsyncApiFixture } from '../../fixtures/forgejo-api.js';
 import type { ReviewStateData } from "../../../src/application/ports/review-persistence.js";
 import type { ParallixConfiguration } from "../../../src/application/ports/configuration.js";
 type ForgejoOptions = NonNullable<Parameters<typeof import("../../../src/adapters/forgejo/forgejo-pr.js").createPr>[3]>;
@@ -43,10 +42,6 @@ const rebaseBeforeReviewRoundModule = mockModule<typeof import('../../../src/ada
 const pollForReviewModule = mockModule<typeof import('../../../src/adapters/review/review-polling.js')>('../../../src/adapters/review/review-polling.js', import.meta.url);
 const pollForDispositionModule = mockModule<typeof import('../../../src/adapters/review/review-polling.js')>('../../../src/adapters/review/review-polling.js', import.meta.url);
 // (moved there during the review-loop migration); mock that module, not review-loop.js.
-const getLatestReviewForPrModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-const getLatestDispositionForPrModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-const getLatestDispositionModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-const getLatestReviewModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
 const applyAgentFallbackModule = mockModule<typeof import('../../../src/adapters/review/review-agent-fallback.js')>('../../../src/adapters/review/review-agent-fallback.js', import.meta.url);
 const ReviewStateModule = mockModule<typeof import('../../../src/adapters/review/review-state.js')>('../../../src/adapters/review/review-state.js', import.meta.url);
 const buildMetadataFooterModule = mockModule<typeof import('../../../src/adapters/review/review-artifacts.js')>('../../../src/adapters/review/review-artifacts.js', import.meta.url);
@@ -66,10 +61,6 @@ const { rebaseBeforeReviewRound } = rebaseBeforeReviewRoundModule;
 const { pollForReview } = pollForReviewModule;
 const { pollForDisposition } = pollForDispositionModule;
 const { POLL_TIMEOUT, isPollTimeout } = pollForReviewModule;
-const { getLatestReviewForPr } = getLatestReviewForPrModule;
-const { getLatestDispositionForPr } = getLatestDispositionForPrModule;
-const { getLatestDisposition } = getLatestDispositionModule;
-const { getLatestReview } = getLatestReviewModule;
 const { applyAgentFallback } = applyAgentFallbackModule;
 const { ReviewState } = ReviewStateModule;
 const { buildMetadataFooter } = buildMetadataFooterModule;
@@ -830,217 +821,6 @@ test('pollForDisposition finds already-posted comment when resuming a round', as
     sleepFn: async () => {}
   });
   assert.strictEqual(found, 'CHANGES_MADE');
-});
-
-test('getLatestReviewForPr correctly handles mixed-precision ISO timestamps', async () => {
-
-  // sinceIso is without milliseconds
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockReviews = [
-    {
-      user: { login: 'codex' },
-      submitted_at: '2026-04-26T10:00:00.500Z',
-      state: 'CHANGES_REQUESTED'
-    }
-  ];
-
-  const apiCall = forgejoAsyncApiFixture(async () => ({ ok: true as const, data: mockReviews }));
-
-  const review = await getLatestReviewForPr(41, 'codex', sinceIso, 'fake-token', { apiCall });
-  assert.ok(review, 'Should have found the review');
-  assert.strictEqual(review.state, 'CHANGES_REQUESTED');
-});
-
-test('getLatestReviewForPr accepts a human request after round start but excludes stale approval', async () => {
-  const review = await getLatestReviewForPr(41, 'codex', '2026-04-26T10:00:00Z', 'fake-token', {
-    apiCall: forgejoAsyncApiFixture(async () => ({ ok: true as const, data: [
-      { user: { login: 'codex' }, submitted_at: '2026-04-26T09:59:59Z', state: 'APPROVED' },
-      { user: { login: 'human' }, submitted_at: '2026-04-26T10:00:01Z', state: 'REQUEST_CHANGES' },
-    ] })),
-  });
-  assert.deepEqual(review, {
-    state: 'REQUEST_CHANGES', submittedAt: '2026-04-26T10:00:01Z', body: '', revision: null, actor: 'human',
-  });
-});
-
-test('getLatestReviewForPr correctly sorts mixed-precision ISO timestamps', async () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockReviews = [
-    {
-      user: { login: 'codex' },
-      submitted_at: '2026-04-26T10:00:01Z',
-      state: 'COMMENT'
-    },
-    {
-      user: { login: 'codex' },
-      submitted_at: '2026-04-26T10:00:00.500Z',
-      state: 'CHANGES_REQUESTED'
-    }
-  ];
-
-  const apiCall = forgejoAsyncApiFixture(async () => ({ ok: true as const, data: mockReviews }));
-
-  const review = await getLatestReviewForPr(41, 'codex', sinceIso, 'fake-token', { apiCall });
-  assert.ok(review, 'Should have found the review');
-  // 10:00:01Z is later than 10:00:00.500Z
-  assert.strictEqual(review.state, 'COMMENT');
-});
-
-test('getLatestDispositionForPr correctly handles mixed-precision ISO timestamps', async () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockComments = [
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:00.500Z',
-      body: 'Autonomous review disposition: CHANGES_MADE'
-    }
-  ];
-
-  const apiCall = forgejoAsyncApiFixture(async () => ({ ok: true as const, data: mockComments }));
-
-  const disposition = await getLatestDispositionForPr(41, 'gemini', sinceIso, 'fake-token', { apiCall });
-  assert.strictEqual(disposition, 'CHANGES_MADE');
-});
-
-test('getLatestDispositionForPr correctly sorts mixed-precision ISO timestamps', async () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockComments = [
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:01Z',
-      body: 'Autonomous review disposition: PARKED'
-    },
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:00.500Z',
-      body: 'Autonomous review disposition: CHANGES_MADE'
-    }
-  ];
-
-  const apiCall = forgejoAsyncApiFixture(async () => ({ ok: true as const, data: mockComments }));
-
-  const disposition = await getLatestDispositionForPr(41, 'gemini', sinceIso, 'fake-token', { apiCall });
-  // 10:00:01Z is later than 10:00:00.500Z
-  assert.strictEqual(disposition, 'PARKED');
-});
-
-test('getLatestDisposition correctly handles mixed-precision ISO timestamps', () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockComments = [
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:00.500Z',
-      body: 'Autonomous review disposition: CHANGES_MADE'
-    }
-  ];
-
-  const apiCall = forgejoApiFixture((method, path) => {
-    if (path.startsWith('/pulls')) {
-      return { ok: true as const, data: [{ number: 41, head: { ref: 'mission/task-1016' } }] };
-    }
-    return { ok: true as const, data: mockComments };
-  });
-
-  const disposition = getLatestDisposition('mission/task-1016', 'gemini', sinceIso, 'fake-token', { apiCall });
-  assert.strictEqual(disposition, 'CHANGES_MADE');
-});
-
-test('getLatestDisposition correctly sorts mixed-precision ISO timestamps', () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockComments = [
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:01Z',
-      body: 'Autonomous review disposition: PARKED'
-    },
-    {
-      user: { login: 'gemini' },
-      created_at: '2026-04-26T10:00:00.500Z',
-      body: 'Autonomous review disposition: CHANGES_MADE'
-    }
-  ];
-
-  const apiCall = forgejoApiFixture((method, path) => {
-    if (path.startsWith('/pulls')) {
-      return { ok: true as const, data: [{ number: 41, head: { ref: 'mission/task-1016' } }] };
-    }
-    return { ok: true as const, data: mockComments };
-  });
-
-  const disposition = getLatestDisposition('mission/task-1016', 'gemini', sinceIso, 'fake-token', { apiCall });
-  // 10:00:01Z is later than 10:00:00.500Z
-  assert.strictEqual(disposition, 'PARKED');
-});
-
-test('getLatestReview correctly handles mixed-precision ISO timestamps', () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockReviews = [
-    {
-      user: { login: 'codex' },
-      state: 'CHANGES_REQUESTED',
-      submitted_at: '2026-04-26T10:00:00.500Z'
-    }
-  ];
-
-  const apiCall = forgejoApiFixture((method, path) => {
-    if (path.includes('/reviews')) {
-      return { ok: true as const, data: mockReviews };
-    }
-    if (path.startsWith('/pulls')) {
-      return { ok: true as const, data: [{ number: 41, head: { ref: 'mission/task-1016' } }] };
-    }
-    return { ok: false as const };
-  });
-
-  const review = getLatestReview('mission/task-1016', 'codex', sinceIso, 'fake-token', { apiCall });
-  assert.ok(review);
-  assert.strictEqual(review.state, 'CHANGES_REQUESTED');
-});
-
-test('getLatestReview correctly sorts mixed-precision ISO timestamps', () => {
-
-  const sinceIso = '2026-04-26T10:00:00Z';
-
-  const mockReviews = [
-    {
-      user: { login: 'codex' },
-      state: 'APPROVED',
-      submitted_at: '2026-04-26T10:00:01Z'
-    },
-    {
-      user: { login: 'codex' },
-      state: 'CHANGES_REQUESTED',
-      submitted_at: '2026-04-26T10:00:00.500Z'
-    }
-  ];
-
-  const apiCall = forgejoApiFixture((method, path) => {
-    if (path.includes('/reviews')) {
-      return { ok: true as const, data: mockReviews };
-    }
-    if (path.startsWith('/pulls')) {
-      return { ok: true as const, data: [{ number: 41, head: { ref: 'mission/task-1016' } }] };
-    }
-    return { ok: false as const };
-  });
-
-  const review = getLatestReview('mission/task-1016', 'codex', sinceIso, 'fake-token', { apiCall });
-  assert.ok(review);
-  // 10:00:01Z is later than 10:00:00.500Z
-  assert.strictEqual(review.state, 'APPROVED');
 });
 
 // ---------- applyAgentFallback (regression: pinned reviewer falls back to another family) ----------
