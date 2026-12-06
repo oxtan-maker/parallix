@@ -195,6 +195,24 @@ PARALLIX_REAL_AGENT=custom PARALLIX_REAL_AGENT_RUNNER=opencode \
   node --import tsx --import ./test/bootstrap-e2e-parallix-home.ts test/e2e/agents/real-agent-smoke.test.ts
 ```
 
+## Temporary-storage admission
+
+Before fixture creation or agent launch, the smoke lane checks available bytes
+and free inodes on the actual temporary filesystem (`os.tmpdir()` by default).
+The admission threshold defaults to 512 MiB and can be overridden with
+`PARALLIX_REAL_AGENT_MIN_TMP_BYTES`. A free-inode requirement of at least one
+is also enforced.
+
+On a healthy filesystem the smoke proceeds normally and the 24-hour reclamation
+pass never runs. When the probe detects a low-capacity reading, the shared safe
+same-filesystem reclamation (`reclaimLowCapacityScratch`) runs only on the
+deficient mount, targeting registered scratch roots whose owner is verified
+ended. After reclamation a fresh capacity probe decides: if the recheck passes,
+fixture setup proceeds; if it still fails, the invocation is blocked with an
+`[environment-resource]` assertion that prevents fixture creation and agent
+launch. The smoke lane's preflight and agent selection are unaffected by this
+admission step.
+
 ## Expected runtime and determinism
 
 Unlike the stubbed lifecycle harness, this test drives real local-model

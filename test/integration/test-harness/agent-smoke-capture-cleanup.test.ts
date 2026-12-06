@@ -483,16 +483,152 @@ test('repeated real-agent smoke capture runs leave no Parallix-owned residue ben
 
 test('real-agent smoke preflight reports temporary-storage exhaustion before fixture creation', async () => {
   const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  // Bytes below threshold triggers reclamation, which also fails to help.
   const result = temporaryCapacityPreflight({
     tmpDir: '/owned-test-temp',
     requiredBytes: 1024,
-    statfs: () => ({ bavail: 1, bsize: 512 })
+    capacity: () => ({ availableBytes: 512, freeInodes: 100 }),
+    reclaim: () => new Set(),
   });
-  assert.deepEqual(result, {
-    ok: false,
-    bucket: 'environment-resource',
-    detail: 'temporary-storage exhaustion at /owned-test-temp: 512 bytes available, 1024 required'
+  assert.equal(result.ok, false);
+  assert.equal(result.bucket, 'environment-resource');
+  assert.match(result.detail, /temporary-storage exhaustion at \/owned-test-temp: 512 bytes available, 1024 required/);
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight reports free-inode exhaustion', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/owned-test-temp',
+    requiredBytes: 1024,
+    capacity: () => ({ availableBytes: 999_999_999, freeInodes: 0 }),
+    reclaim: () => new Set(),
   });
+  assert.equal(result.ok, false);
+  assert.equal(result.bucket, 'environment-resource');
+  assert.match(result.detail, /0 free inodes/);
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight reclaims and rechecks on low capacity', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  let probeCount = 0;
+  let reclaimCalled = false;
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/owned-test-temp',
+    requiredBytes: 1024,
+    capacity: () => {
+      probeCount += 1;
+      // First probe is low, after reclamation it passes.
+      if (probeCount === 1) { return { availableBytes: 512, freeInodes: 50 }; }
+      return { availableBytes: 2048, freeInodes: 50 };
+    },
+    reclaim: (directories) => {
+      reclaimCalled = true;
+      assert.deepEqual(directories, ['/owned-test-temp'], 'reclamation targets only the deficient mount');
+      return new Set(['/owned-test-temp/reclaimed-1']);
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.ok && result.availableBytes, 2048);
+  assert.equal(probeCount, 2, 'initial probe plus fresh recheck after reclamation');
+  assert.ok(reclaimCalled, 'reclamation runs on the confirmed low-capacity mount');
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight passes healthy filesystem without reclamation', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  let reclaimCalled = false;
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/owned-test-temp',
+    requiredBytes: 1024,
+    capacity: () => ({ availableBytes: 10_485_760, freeInodes: 5000 }),
+    reclaim: () => { reclaimCalled = true; return new Set(); },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.ok && result.availableBytes, 10_485_760);
+  assert.equal(reclaimCalled, false, 'the 24-hour reclamation pass never runs on a healthy filesystem');
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight blocks on persistent low capacity after failed reclamation', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  const diagnosticLines: string[] = [];
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/owned-test-temp',
+    requiredBytes: 1024,
+    capacity: () => ({ availableBytes: 256, freeInodes: 10 }),
+    reclaim: (_dirs, _bases, write) => {
+      write('[scratch-pressure] mount=/owned-test-temp; before=256 bytes, 10 inodes');
+      return new Set();
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.bucket, 'environment-resource');
+  assert.match(result.detail, /temporary-storage exhaustion/);
+  assert.match(result.detail, /scratch-pressure/, 'reclamation diagnostics are included in the failure');
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight handles probe failure as environment-resource', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/owned-test-temp',
+    requiredBytes: 1024,
+    capacity: () => { throw new Error('EIO'); },
+    reclaim: () => new Set(),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.bucket, 'environment-resource');
+  assert.match(result.detail, /capacity check failed.*EIO/);
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight confines reclamation to the deficient mount only (PX-0091.04)', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  let reclaimDirs: readonly string[] = [];
+  // Simulate /tmp being low while /var/tmp is on a separate mount that should stay untouched.
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/tmp',
+    requiredBytes: 512 * 1024 * 1024,
+    capacity: (dir) => {
+      if (dir === '/tmp') {
+        // First call low, second call healthy after reclamation.
+        if (reclaimDirs.length === 0) { return { availableBytes: 100 * 1024 * 1024, freeInodes: 500 }; }
+        return { availableBytes: 600 * 1024 * 1024, freeInodes: 500 };
+      }
+      // /var/tmp is never probed by the preflight.
+      return { availableBytes: 999_999_999, freeInodes: 10_000 };
+    },
+    reclaim: (directories) => {
+      reclaimDirs = directories;
+      return new Set(['/tmp/px-tmp-abc123/coverage-scratch-old']);
+    },
+    bases: ['/tmp', '/var/tmp'],
+  });
+  assert.equal(result.ok, true, 'reclamation on /tmp recovers capacity');
+  assert.deepEqual(reclaimDirs, ['/tmp'], 'reclamation targets only the deficient mount, not /var/tmp');
+  delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
+});
+
+test('real-agent smoke preflight blocks with environment-resource when capacity probe fails after reclamation (PX-0091.04)', async () => {
+  const { temporaryCapacityPreflight } = loadSmokeHelpers();
+  // After reclamation, the capacity probe itself throws.
+  let probeCount = 0;
+  const result = temporaryCapacityPreflight({
+    tmpDir: '/pressured-tmp',
+    requiredBytes: 1024,
+    capacity: () => {
+      probeCount += 1;
+      if (probeCount === 1) { return { availableBytes: 256, freeInodes: 5 }; }
+      throw new Error('ENOSPC');
+    },
+    reclaim: () => new Set(),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.bucket, 'environment-resource');
+  assert.match(result.detail, /capacity check failed.*ENOSPC/);
+  assert.equal(probeCount, 2, 'initial probe plus failed recheck after reclamation');
   delete process.env.PARALLIX_E2E_SMOKE_TEST_HELPERS;
 });
 

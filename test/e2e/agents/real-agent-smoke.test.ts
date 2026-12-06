@@ -30,6 +30,7 @@ import { tryAcquireCustomCapacity } from '../../../src/adapters/agents/custom-ca
 import { workflowLauncherStatus } from '../../../src/adapters/agents/launcher-selection.js';
 import { defaultStepEligibleFamilies } from '../../../src/adapters/agents/agent-block-selection.js';
 import { defaultIsAgentBlockedNow } from '../../../src/adapters/agents/agent-launch-authority.js';
+import { readScratchCapacity, reclaimAdmissionScratch, legacyCoverageBases } from '../../lib/test-runner-temp-roots.js';
 import {
   CODEX_SMOKE_MODEL,
   configureKub2SmokeAdmission,
@@ -255,24 +256,65 @@ const TEMPORARY_RESOURCE_FAILURE_PATTERNS = [
   /unable to create .*lock/i,
 ];
 
+type TemporaryCapacityResult =
+  | { ok: true; availableBytes: number; freeInodes: number }
+  | { ok: false; bucket: 'environment-resource'; detail: string };
+
 function temporaryCapacityPreflight({
   tmpDir = os.tmpdir(),
   requiredBytes = MIN_TMP_FREE_BYTES,
-  statfs = fs.statfsSync
-}: { tmpDir?: string; requiredBytes?: number; statfs?: (path: string) => Pick<ReturnType<typeof fs.statfsSync>, 'bavail' | 'bsize'> } = {}) {
-  try {
-    const stats = statfs(tmpDir);
-    const availableBytes = Number(stats.bavail) * Number(stats.bsize);
-    if (!Number.isFinite(availableBytes)) {
-      return { ok: false as const, bucket: 'environment-resource', detail: `temporary-storage capacity is unavailable for ${tmpDir}` };
+  capacity = readScratchCapacity,
+  reclaim = reclaimAdmissionScratch,
+  bases = legacyCoverageBases()
+}: {
+  tmpDir?: string;
+  requiredBytes?: number;
+  capacity?: (directory: string) => { availableBytes: number; freeInodes: number };
+  reclaim?: (directories: readonly string[], bases: readonly string[], write: (line: string) => void) => Set<string>;
+  bases?: readonly string[];
+} = {}): TemporaryCapacityResult {
+  function probeCapacity(): TemporaryCapacityResult {
+    try {
+      const reading = capacity(tmpDir);
+      if (!Number.isFinite(reading.availableBytes) || !Number.isFinite(reading.freeInodes)) {
+        return { ok: false, bucket: 'environment-resource', detail: `temporary-storage capacity is unavailable for ${tmpDir}` };
+      }
+      if (reading.freeInodes === 0) {
+        return { ok: false, bucket: 'environment-resource', detail: `temporary-storage exhaustion at ${tmpDir}: 0 free inodes` };
+      }
+      if (reading.availableBytes < requiredBytes) {
+        return { ok: false, bucket: 'environment-resource', detail: `temporary-storage exhaustion at ${tmpDir}: ${reading.availableBytes} bytes available, ${requiredBytes} required` };
+      }
+      return { ok: true, availableBytes: reading.availableBytes, freeInodes: reading.freeInodes };
+    } catch (error) {
+      return { ok: false, bucket: 'environment-resource', detail: `temporary-storage capacity check failed at ${tmpDir}: ${error instanceof Error ? error.message : String(error)}` };
     }
-    if (availableBytes < requiredBytes) {
-      return { ok: false as const, bucket: 'environment-resource', detail: `temporary-storage exhaustion at ${tmpDir}: ${availableBytes} bytes available, ${requiredBytes} required` };
-    }
-    return { ok: true as const, availableBytes };
-  } catch (error) {
-    return { ok: false as const, bucket: 'environment-resource', detail: `temporary-storage capacity check failed at ${tmpDir}: ${error instanceof Error ? error.message : String(error)}` };
   }
+
+  const initial = probeCapacity();
+  if (initial.ok) {
+    return initial;
+  }
+
+  // Low capacity detected — run safe same-filesystem reclamation on the deficient mount only.
+  const diagnosticLines: string[] = [];
+  try {
+    reclaim([tmpDir], bases, line => diagnosticLines.push(line));
+  } catch (_) { /* reclamation failure is not fatal; the recheck below decides */ }
+
+  const recheck = probeCapacity();
+  if (recheck.ok) {
+    if (diagnosticLines.length > 0) {
+      diagnosticLines.forEach(line => console.error(line));
+    }
+    return recheck;
+  }
+
+  // Reclamation did not help or failed — combine diagnostics into the failure.
+  const detail = diagnosticLines.length > 0
+    ? `${recheck.detail}\n${diagnosticLines.join('\n')}`
+    : recheck.detail;
+  return { ok: false, bucket: 'environment-resource', detail };
 }
 
 function classifyFailure({ stdout, stderr, status, signal }: Partial<Pick<childProcess.SpawnSyncReturns<string>, 'stdout' | 'stderr' | 'status' | 'signal'>>, phase = 'draft') {
@@ -824,10 +866,9 @@ async function runRealAgentSmoke(selection: RealAgentSmokeSelection) {
 
   const slug = agent === 'codex' ? 'task-9003' : (runner === 'pi' ? 'task-9002' : 'task-9001');
   const tempPreflight = temporaryCapacityPreflight();
-  assert.ok(
-    tempPreflight.ok,
-    `[${tempPreflight.bucket}] ${tempPreflight.detail}`
-  );
+  if (!tempPreflight.ok) {
+    assert.fail(`[${tempPreflight.bucket}] ${tempPreflight.detail}`);
+  }
   const defaultStateSnapshots = snapshotDefaultParallixState();
   const repo = setupRepository({ slug, title: 'Real Agent Launcher Smoke', agent, runner, model, piProvider, piContextWindow });
   const worktree = path.resolve(repo.repoRoot, '..', `${path.basename(repo.repoRoot)}-${slug}`);
