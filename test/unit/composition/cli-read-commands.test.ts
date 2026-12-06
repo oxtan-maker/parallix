@@ -49,19 +49,21 @@ test('production web composition preserves bound durable admission and polling t
     async current() { assert.equal(this.binding, 'durable'); calls.push('current'); return operation; },
   };
   const raw = {} as BoardCommandDispatcher;
+  const reviewAdmission = async () => null;
   const services = { presentationCapabilities: { commandController: raw, boardProjection: {}, tui: {} },
     operatorState: { db: { getPath: () => '/isolated-double.db' }, close: async () => { calls.push('graph-close'); } },
   } as unknown as ProductionApplicationServices;
   t.mock.method(workflowAttachmentSystem, 'composeWorkflowOperations', async (...args: Parameters<typeof workflowAttachmentSystem.composeWorkflowOperations>) => {
     assert.equal(args[0], process.cwd()); assert.equal(args[1], configuration); assert.equal(args[2], raw);
     assert.equal(args[3], '/isolated-double.db');
+    assert.equal(args[5]?.readReviewCard, reviewAdmission);
     return { service: durable, failureEvidence: async () => null, close: async () => { calls.push('owner-close'); } } as unknown as Awaited<ReturnType<typeof workflowAttachmentSystem.composeWorkflowOperations>>;
   });
   t.mock.method(workflowAttachmentSystem, 'startWorkflowRecovery', () => ({ close: async () => { calls.push('recovery-close'); } }));
   t.mock.method(assets, 'resolveWebAssetRoot', () => '/assets');
   t.mock.method(assets, 'loadWebAssets', () => ({}));
   t.mock.method(observation, 'workflowObservationCapabilities', () => ({
-    board: async () => ({}), terminal: {}, close: async () => { calls.push('observer-close'); },
+    board: async () => ({}), reviewAdmission, terminal: {}, close: async () => { calls.push('observer-close'); },
   }) as unknown as ReturnType<typeof observation.workflowObservationCapabilities>);
   t.mock.method(web, 'runWebCommand', async (_args: string[], options?: import('../../../src/interfaces/cli/web.js').WebCliOptions) => {
     const source = await options!.createBoardSource!(() => {});

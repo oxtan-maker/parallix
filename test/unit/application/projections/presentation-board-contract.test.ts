@@ -2,7 +2,7 @@
 // Case modules retain the original regression names as provenance.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import './board-projection-builder-cp3.cases.js';
+import './board-projection-builder-recovery.cases.js';
 import './board-controller.cases.js';
 import './board-no-bypass.cases.js';
 import './board-progress-events.cases.js';

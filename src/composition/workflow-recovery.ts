@@ -100,7 +100,7 @@ export async function runWorkflowRecovery(root: string, configuration: ParallixC
   }
   const owned = await compose(root, configuration,
     { canExecute: () => false, dispatch: async () => failure('unavailable', 'Recovery cannot execute commands') },
-    resolveDatabasePath({ configuration }), async () => { throw new Error('Recovery cannot admit commands'); }, undefined, false);
+    resolveDatabasePath({ configuration }), async () => { throw new Error('Recovery cannot admit commands'); }, { observe: false });
   let active: Promise<void> = Promise.resolve();
   const recover = () => {
     if (stopped) { return; }

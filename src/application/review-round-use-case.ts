@@ -16,6 +16,11 @@ export class ReviewRoundUseCase {
   constructor(private readonly _entry: ReviewRoundEntryPort, private readonly _runLoop: typeof runReviewLoop = runReviewLoop) {}
 
   async enter(request: ReviewRoundRequest): Promise<void> {
+    const refusal = request.dryRun ? null : await this._entry.checkAutomaticEntry?.(request.slug, request.actionLimit);
+    if (refusal) {
+      this._entry.reviewRecoveryRefused(request.slug, refusal);
+      return;
+    }
     const persisted = await this._entry.loadRound(request.slug);
     const operatorEntry = await this.prepareOperatorEntry(request, persisted);
     if (operatorEntry === 'stopped') { return; }
@@ -39,7 +44,7 @@ export class ReviewRoundUseCase {
   private async prepareOperatorEntry(request: ReviewRoundRequest, persisted: PersistedRound): Promise<OperatorEntry> {
     const resume = this._entry.operatorResume;
     if (request.dryRun || !resume) { return 'absent'; }
-    const assessment = await resume.assess(request.slug);
+    const assessment = await resume.assess(request.slug, request.actionLimit);
     if (assessment.outcome === 'unavailable') {
       this._entry.missionUnavailable(request.slug, assessment.reason);
       return 'stopped';

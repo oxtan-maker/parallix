@@ -1,5 +1,6 @@
 import type { ReviewStateReader } from './review-state.js';
 import { decideReviewRecovery, describeReviewRecovery } from '../../application/review-recovery.js';
+import { reviewNextAction } from '../../application/projections/workflow-board.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import { rebaseImplementer } from '../../application/rebase-identity.js';
 import { reviewPushIdentity } from '../../domain/review-command-policy.js';
@@ -191,30 +192,39 @@ function statusHumanStop(state: { readonly metadata?: { readonly humanEscalation
     ? state.metadata.humanEscalationReason : null;
 }
 
-export async function showReviewStatus(
-  slug: string,
-  options: {
-    log?: (_msg: string) => void;
-    readReviewStateFn?: ReviewStateReader;
-    resolveWorktreeFn?: typeof resolveWorktree;
-    readReviewLiveness?: import('../../application/projections/review-liveness.js').ReviewLivenessReader;
-    readReviewRecovery?: (_slug: string) => Promise<import('../../application/review-recovery.js').ReviewRecovery | null>;
-  } = {}
-): Promise<void> {
+interface ReviewStatusOptions {
+  log?: (_msg: string) => void;
+  readReviewStateFn?: ReviewStateReader;
+  resolveWorktreeFn?: typeof resolveWorktree;
+  readReviewLiveness?: import('../../application/projections/review-liveness.js').ReviewLivenessReader;
+  readReviewCard?: (_slug: string) => Promise<import('../../application/projections/mission-board.js').MissionCard | null>;
+}
+
+async function reviewStatusGuidance(slug: string, state: Awaited<ReturnType<ReviewStateReader>>, options: ReviewStatusOptions): Promise<string | null> {
+  if (options.readReviewCard) {
+    const card = await options.readReviewCard(slug);
+    if (!card) { return null; }
+    return card.reviewRecovery ? describeReviewRecovery(card.reviewRecovery) : reviewNextAction(card);
+  }
+  if (!state) { return null; }
+  const recovery = decideReviewRecovery(slug, { phase: state.phase, humanStop: statusHumanStop(state), ...await options.readReviewLiveness?.(slug) });
+  return recovery ? describeReviewRecovery(recovery) : null;
+}
+
+export async function showReviewStatus(slug: string, options: ReviewStatusOptions = {}): Promise<void> {
   const log = options.log || fmt.log.plain;
   const readReviewStateFn = options.readReviewStateFn || readReviewState;
   const resolveWorktreeFn = options.resolveWorktreeFn || resolveWorktree;
 
   const worktree = resolveWorktreeFn(slug) || process.cwd();
   const state = await Promise.resolve(readReviewStateFn(slug, worktree));
-  const recovery = options.readReviewRecovery ? await options.readReviewRecovery(slug)
-    : state ? decideReviewRecovery(slug, { phase: state.phase, humanStop: statusHumanStop(state), ...await options.readReviewLiveness?.(slug) }) : null;
+  const guidance = await reviewStatusGuidance(slug, state, options);
 
   log(fmt.status('INFO', `Review status for mission: ${fmt.slug(slug)}`));
 
   if (!state) {
     log(fmt.status('INFO', 'No persisted review state found.'));
-    if (recovery) { log(describeReviewRecovery(recovery)); }
+    if (guidance) { log(guidance); }
     return;
   }
 
@@ -223,7 +233,7 @@ export async function showReviewStatus(
   log(`  Reviewer:    ${fmt.agent(state.reviewer ?? '')}`);
   log(`  Implementer: ${fmt.agent(state.implementer ?? '')}`);
   log(`  Started at:  ${state.startedAt}`);
-  if (recovery) { log(describeReviewRecovery(recovery)); }
+  if (guidance) { log(guidance); }
   if (state.disposition) {
     log(`  Disposition: ${state.disposition}`);
   }

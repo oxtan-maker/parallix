@@ -20,6 +20,7 @@ import { ReviewSubmissionService } from '../../src/application/review-submission
 export async function submitFixtureReview(input: Pick<ReviewPreparationMissionServices, 'store' | 'lifecycle'> & {
   slug: string; worktree: string; revision: string; reviewer: AgentFamily; implementer: string; occurredAt: string; changeIdentity?: ChangeIdentityPort;
   submittedPr?: { id: string; url: string | null };
+  operatorInvocation?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
   const { store, lifecycle, slug, worktree, revision, reviewer, implementer, occurredAt } = input;
   const recorder = makeRecorder();
@@ -30,6 +31,7 @@ export async function submitFixtureReview(input: Pick<ReviewPreparationMissionSe
   return await service.submit(slug, {
     rootDir: worktree, branch: `mission/${slug}`, missionDirPath: worktree, forgejoUser: implementer,
     reviewer, submittedPr: input.submittedPr ?? null, checkpoint: null, occurredAt,
+    operatorInvocation: input.operatorInvocation,
     missionServicesFn: async () => ({ store, lifecycle,
       checkpoints: { record: async () => { throw new Error('fixture has recorded evidence'); } },
       nel: { recordNel: async () => { throw new Error('fixture submission does not measure NEL'); } } }),

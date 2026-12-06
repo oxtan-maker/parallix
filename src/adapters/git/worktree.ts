@@ -340,6 +340,7 @@ function workTreeRootFor(candidate: string, runGit: GitReader): string {
 
 export interface WorktreeTopologySnapshot {
   resolveWorktree(_slug: string, _options?: { cwd?: string }): string | null;
+  headForWorktree(_path: string): string | null;
   repositoryWorktrees(): readonly RepositoryWorktree[];
   /**
    * Every mission worktree path of this repository mapped to its mission id, read
@@ -353,6 +354,7 @@ export interface WorktreeTopologySnapshot {
 
 export interface RepositoryWorktree {
   readonly path: string;
+  readonly head: string | null;
   readonly branch: string | null;
   readonly bare: boolean;
   readonly prunable: boolean;
@@ -361,24 +363,27 @@ export interface RepositoryWorktree {
 /** Parse the repository worktree topology once; all worktree consumers share this owner. */
 export function parseWorktreeTopology(output: string): RepositoryWorktree[] {
   const entries: WorktreeEntry[] = [];
-    let current: WorktreeEntry | null = null;
-    for (const line of output.split('\n')) {
-      if (line.startsWith('worktree ')) {
-        if (current) { entries.push(current); }
-        current = { path: line.slice('worktree '.length), branch: null, bare: false, prunable: false };
-      } else if (current && line.startsWith('branch ')) {
-        current.branch = line.slice('branch '.length).trim();
-      } else if (current && line === 'bare') {
-        current.bare = true;
-      } else if (current && line.startsWith('prunable ')) {
-        current.prunable = true;
-      } else if (current && line === '') {
-        entries.push(current);
-        current = null;
-      }
+  let current: WorktreeEntry | null = null;
+  for (const line of output.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      if (current) { entries.push(current); }
+      current = { path: line.slice('worktree '.length), head: null, branch: null, bare: false, prunable: false };
+    } else if (current && line === '') {
+      entries.push(current);
+      current = null;
+    } else if (current) {
+      applyWorktreeField(current, line);
     }
-    if (current) { entries.push(current); }
+  }
+  if (current) { entries.push(current); }
   return entries;
+}
+
+function applyWorktreeField(entry: WorktreeEntry, line: string): void {
+  if (line.startsWith('HEAD ')) { entry.head = line.slice('HEAD '.length).trim() || null; }
+  else if (line.startsWith('branch ')) { entry.branch = line.slice('branch '.length).trim(); }
+  else if (line === 'bare') { entry.bare = true; }
+  else if (line.startsWith('prunable ')) { entry.prunable = true; }
 }
 
 /** Read only the worktrees registered by the repository that owns `root`. */
@@ -419,9 +424,11 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
   } catch {
     // The ordinary resolver retains its branch-based cwd fallback below.
   }
+  const heads = new Map(entries.filter(entry => !entry.prunable).map(entry => [entry.path, entry.head]));
 
   return Object.freeze({
     repositoryWorktrees: () => entries,
+    headForWorktree: (worktree: string) => heads.get(worktree) ?? null,
     missionWorktrees(): ReadonlyMap<string, MissionId> | null {
       if (!topologyAvailable) { return null; }
       if (missionPaths === null) {
@@ -483,7 +490,7 @@ export function resolveWorktree(slug: string, options: { cwd?: string; gitFn?: G
   return null;
 }
 
-type WorktreeEntry = { path: string; branch: string | null; bare: boolean; prunable: boolean };
+type WorktreeEntry = { -readonly [Key in keyof RepositoryWorktree]: RepositoryWorktree[Key] };
 
 function matchingWorktrees(entries: readonly RepositoryWorktree[], branchRef: string, runGit: GitReader): WorktreeEntry[] {
   return entries.filter(entry => entry.branch === branchRef && !entry.prunable)

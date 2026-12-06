@@ -724,6 +724,9 @@ gates as needed and returns the settled run to POMDP.
 Reviewers judge the revision pinned after rebase. If they request changes on
 that revision, POMDP can schedule the implementer repair in the same run.
 
+Reviewers judge the revision pinned after rebase. If they request changes on
+that revision, POMDP can schedule the implementer repair in the same run.
+
 If POMDP selects `repair-tests`, review reads the retained failure for the
 current revision and gives the implementer one checkpoint per failed gate, with
 the retained case output. The implementer can address the test failure alongside
@@ -816,28 +819,31 @@ reviewer output; they create no implementer repair checkpoint. Gate and hook
 failures still return to the implementer and rerun the failing prerequisite
 before independent review resumes.
 
-If the review loop escalates to a human, run `px review` from the mission
-worktree or choose **Resume review** when the Board offers it. Resolve the
-stated stop and confirm that owned work has settled before resuming.
-`px status` and `px review --status` report the same recovery guidance even
-when the reviewer has already approved the round. At the autonomous action
-limit, an explicit operator continuation has bounded headroom and retains
-the prior approval and the durable lifetime action count. Repair budgets and
-mandatory gates still apply. `px lead` rechecks the Board action and ownership
-before dispatch. It waits for confirmation when ownership is uncertain.
-After a manual stop, use the restart command named for the Mission's current
-lane. If the payload has already landed, Board and automated execution direct
-you to `px integrate <slug> --recover-landed` to finish closeout. When the round
-is fixing, `px active <slug>` can resume the implementer with unfinished
-checkpoints. If findings still need an implementer response after execution,
-the review loop continues the recorded round. The next round requires current
-checkpoint evidence before a reviewer starts.
-In `px status --json`, `workflowNextAction` is the available next command
-when recovery guidance is absent. Recovery appears in `review.recovery`
-with a review round, or in `workflowRecovery` when there is no round.
-Review resumes repair against the current recorded round and revision. When the
-implementer records a response during repair selection, review prepares the next
-round if the response still matches the checkout. If the checkout moves to a
+`px status`, `px review --status`, and Board review progress report the current
+review action or the decision required to proceed. Once a repair response is
+recorded and owned work has settled, use `px review <slug>` or **Resume review**
+on the Board to start the next round on the repaired candidate. `px active
+<slug>` refuses in that state and points to the same review action.
+
+If the review loop escalates, follow the displayed recovery guidance and confirm
+that owned work has settled. The guidance says whether **Resume review** is
+available or whether you must run `px review <slug>` directly as the operator.
+The Mission worktree's configuration sets the autonomous action limit; an
+explicit operator continuation at that limit has bounded headroom and retains
+the prior approval and lifetime action count. Repair budgets and mandatory gates
+still apply. `px lead` and the Board recheck recovery before dispatch, and
+`px lead` leaves acknowledgment and operator decisions to you.
+
+Resume and `px lead` are withheld, with guidance, when the checkout no longer
+covers the recorded repair candidate, no eligible reviewer can run, or the review
+action history or retained repair evidence is unreadable. Restore the named
+candidate, evidence or reviewer configuration, then resume. A direct
+`px review <slug>` by the operator remains admitted when only reviewer
+availability blocks automatic entry.
+
+Review resumes repair against the current recorded round and revision. Review
+reuses a recorded response on continuation, including one submitted during
+repair selection, when the checkout still covers its candidate. If the checkout moves to a
 different revision, review reports the stop and keeps the recorded response.
 Continuation advances once the repair agent and each check have exited; a
 background process they leave holding their output is read for at most half a

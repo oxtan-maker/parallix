@@ -5,8 +5,12 @@ import assert from 'node:assert/strict';
 import { mockModule, installModuleMocks, importFresh } from '../../lib/module-mock.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { agentFamily } from '../../../src/domain/agents.js';
+import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 import { NO_EXECUTION_ACTIVITY } from '../../../src/application/recording/execution-activity-recorder.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { fixtureMission, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
+import { applyImplementerCommand, changeRevision } from '../../../src/domain/review.js';
+import { setLauncherHealthProbe } from '../../../src/adapters/agents/launcher-probes.js';
 
 const agents = mockModule<typeof import('../../../src/adapters/agents/agents.js')>('../../../src/adapters/agents/agents.js', import.meta.url);
 const selection = mockModule<typeof import('../../../src/adapters/agents/launcher-selection.js')>('../../../src/adapters/agents/launcher-selection.js', import.meta.url);
@@ -29,6 +33,7 @@ const { createReviewLoopPorts } = await importFresh<typeof import('../../../src/
 const { createLauncherProbe } = await import('../../../src/adapters/agents/launcher-availability.js');
 const { createBoardIntegrateService, createProductionApplicationServices } = await importFresh<typeof import('../../../src/composition/application-services.js')>('../../../src/composition/application-services.js', import.meta.url);
 const { reviewVerbPorts } = await importFresh<typeof import('../../../src/composition/cli-review-verbs.js')>('../../../src/composition/cli-review-verbs.js', import.meta.url);
+const { bindBoardReviewEntryAvailability, bindReviewEntryAvailability } = await import('../../../src/composition/review-entry-availability.js');
 
 const configuration = resolveConfiguration({ PATH: '/composed/bin', PARALLIX_HOME: '/composed/home', TASK_CONFIGURATION: 'composed' });
 const executionContext = { missionId: 'task-fixture', missionWorktree: '/external/mission', missionBranch: 'mission/task-fixture', baseWorktree: '/external/base', baseBranch: 'main' } as const;
@@ -107,6 +112,159 @@ test('launcher availability passes composed configuration to discovery (TASK-272
   assert.equal(probe(agentFamily('codex')).available, true);
   assert.equal(probe(agentFamily('codex')).available, true);
   assert.equal(probes, 1);
+});
+
+test('Review recovery reuses launcher health across cards and refreshes it at admission (TASK-2882.01)', async t => {
+  t.mock.method(agents, 'defaultIsAgentBlockedNow', async () => false);
+  t.mock.method(provider, 'isProviderEnabled', () => true);
+  const unexpected = t.mock.fn(() => ({ ok: true }));
+  setLauncherHealthProbe(unexpected);
+  t.after(() => setLauncherHealthProbe(() => ({ ok: true })));
+  let replacementReady = true;
+  const probe = t.mock.fn((runner: string) => ({ supported: runner === 'opencode' && replacementReady, health: 'missing' }));
+  const launcherProbe = createLauncherProbe({ probe });
+  const read = bindBoardReviewEntryAvailability(id => `/isolated/${id}`, {
+    configuration: resolveConfiguration(process.env), launcherProbe, headForWorktree: () => 'fixture-revision',
+    gitFn: () => ({ status: 0, stdout: 'fixture-revision', stderr: '' }),
+  });
+  const missions = ['task-one', 'task-two'].map(id => fixtureMission(id, { status: 'review', review: pendingReview(id) }));
+  for (const mission of [...missions, ...missions]) { assert.equal(await read(mission, false), null); }
+  const runners = () => probe.mock.calls.map(call => call.arguments[0]).sort();
+  assert.deepEqual(runners(), ['claude', 'codex', 'opencode']);
+  replacementReady = false;
+  assert.equal(await read(missions[0], false), null, 'the Board had advertised Resume from the warm observation');
+  assert.match(String((await read(missions[0], true))?.detail), /No runnable reviewer route/);
+  const admissionProbes = runners();
+  assert.deepEqual(admissionProbes, ['claude', 'claude', 'codex', 'codex', 'opencode', 'opencode']);
+  assert.match(String((await read(missions[0], false))?.detail), /No runnable reviewer route/, 'the refusal removes the stale offer');
+  assert.deepEqual(runners(), admissionProbes);
+  assert.equal(unexpected.mock.callCount(), 0, 'fallback nomination uses the same launcher observations');
+});
+
+test('Review recovery uses the mission worktree across routing reads (TASK-2882.01 F5)', async t => {
+  const worktree = executionContext.missionWorktree;
+  const eligible: typeof agents.eligibleAgentsForStep = (_step, options) =>
+    options?.worktree === worktree ? ['claude'] : ['codex'];
+  const blocked: typeof agents.defaultIsAgentBlockedNow = async (_agent, _config, _route, root) => root !== worktree;
+  const configRead = t.mock.method(agents, 'eligibleAgentsForStep', eligible);
+  const blockRead = t.mock.method(agents, 'defaultIsAgentBlockedNow', blocked);
+  const launcher = t.mock.fn((family: string) => ({ supported: family === 'claude' }));
+  const mission = fixtureMission('task-fixture', { status: 'review', review: pendingReview('task-fixture') });
+  const read = bindBoardReviewEntryAvailability(() => worktree, {
+    configuration, headForWorktree: () => 'fixture-revision', launcherProbe: createLauncherProbe({ probe: launcher }),
+  });
+  assert.equal(await read(mission, false), null);
+  assert.equal(await read(mission, true), null);
+  assert.deepEqual(configRead.mock.calls.map(call => call.arguments[1]?.worktree), [worktree, worktree]);
+  assert.deepEqual(blockRead.mock.calls.map(call => call.arguments[3]), [worktree, worktree]);
+  assert.deepEqual(launcher.mock.calls.map(call => call.arguments[0]), ['claude', 'claude']);
+});
+
+test('fresh settled-review routing probes the reviewer pool concurrently and shares the results with the Board (TASK-2882.01 F12)', async t => {
+  const eligible = ['claude', 'vibe', 'opencode', 'qwen'];
+  t.mock.method(agents, 'eligibleAgentsForStep', () => eligible);
+  t.mock.method(agents, 'defaultIsAgentBlockedNow', async () => false);
+  const nominate: typeof agents.selectAgent = (_step, options) => eligible.find(family => options?.launcherStatus?.(family).supported)!;
+  t.mock.method(agents, 'selectAgent', nominate);
+  t.mock.method(provider, 'isProviderEnabled', () => true);
+  const prior = requestedChangesReview('task-fixture', { startedAt: '2026-08-04T10:00:00Z', decidedAt: '2026-08-04T11:00:00Z' });
+  const decision = prior.rounds[0].decision;
+  assert.equal(decision?.kind, 'changes-requested');
+  const revision = changeRevision('repaired-candidate');
+  const review = applyImplementerCommand(prior, { type: 'submit-resolution', respondedAt: '2026-08-04T12:00:00Z',
+    resultingRevision: revision, resolutions: decision.findings.map(finding => ({ findingId: finding.id, kind: 'fixed', evidence: 'candidate' })),
+  });
+  const mission = fixtureMission('task-fixture', { status: 'review', assignee: agentFamily('codex'), review });
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  let warm = false;
+  const probeAsync = t.mock.fn(async (runner: string) => {
+    if (warm) { await slow; }
+    return { supported: runner === 'claude' };
+  });
+  const syncProbe = t.mock.fn((runner: string) => ({ supported: runner === 'claude' }));
+  const read = bindBoardReviewEntryAvailability(() => executionContext.missionWorktree, {
+    configuration, gitFn: () => ({ status: 0, stdout: revision, stderr: '' }),
+    launcherProbe: createLauncherProbe({ probe: syncProbe, probeAsync }),
+  });
+  assert.equal(await read(mission, false), null);
+  warm = true;
+  const admission = read(mission, true);
+  try {
+    await new Promise<void>(resolve => { setImmediate(resolve); });
+    const freshRunners = probeAsync.mock.calls.slice(eligible.length).map(call => call.arguments[0]);
+    assert.deepEqual(freshRunners.sort(), [...eligible].sort(), 'all fresh probes start before any slow probe completes');
+  } finally { release(); }
+  assert.equal(await admission, null);
+  assert.equal(await read(mission, false), null);
+  assert.equal(probeAsync.mock.callCount(), 2 * eligible.length);
+  assert.equal(syncProbe.mock.callCount(), 0);
+});
+
+test('a claimed Review refusal expires launcher health from before settlement (TASK-2882.01 F6)', async t => {
+  t.mock.method(agents, 'defaultIsAgentBlockedNow', async () => false);
+  t.mock.method(agents, 'eligibleAgentsForStep', () => ['claude']);
+  t.mock.method(provider, 'isProviderEnabled', () => true);
+  let now = 100;
+  let available = true;
+  const launcher = t.mock.fn(() => ({ supported: available, health: 'missing' }));
+  t.mock.method(agents, 'workflowLauncherStatus', () => ({ ...launcher(), agent: 'claude', detail: 'fixture' }));
+  t.mock.method(agents, 'selectAgent', () => { throw new Error('No replacement reviewer'); });
+  const mission = fixtureMission('task-fixture', { status: 'review', review: pendingReview('task-fixture') });
+  const options = { configuration, headForWorktree: () => 'fixture-revision' };
+  const read = bindBoardReviewEntryAvailability(() => executionContext.missionWorktree,
+    { ...options, launcherProbe: createLauncherProbe({ now: () => now, probe: launcher }) });
+  const workerRead = bindReviewEntryAvailability(() => executionContext.missionWorktree, options);
+  assert.equal(await read(mission, false), null);
+  now++;
+  assert.equal(await read(mission, true), null, 'the fresh admission probe succeeds');
+  available = false;
+  now++;
+  assert.match(String((await workerRead(mission))?.detail), /No runnable reviewer route/);
+  const settled: WorkflowOperation = {
+    id: 'refused-review', repositoryId: mission.repositoryId, missionId: mission.id, requestKey: 'resume',
+    command: 'review:submit', phase: 'blocked', generation: 1, providerStarted: false,
+    agent: null, reviewer: null, owner: { pid: 1, identity: 'fixture' }, reason: 'refused',
+    originalStatus: 'review', previousAssignee: null, createdAt: new Date(101).toISOString(), updatedAt: new Date(now).toISOString(),
+  };
+  assert.match(String((await read(mission, false, settled))?.detail), /No runnable reviewer route/);
+  const probes = launcher.mock.callCount();
+  assert.match(String((await read(mission, false, settled))?.detail), /No runnable reviewer route/);
+  assert.equal(launcher.mock.callCount(), probes);
+});
+
+test('fresh Board admissions sample their own launcher health while an earlier probe is pending (TASK-2882.01 F19)', async t => {
+  t.mock.method(agents, 'defaultIsAgentBlockedNow', async () => false);
+  t.mock.method(agents, 'eligibleAgentsForStep', () => ['claude']);
+  t.mock.method(agents, 'selectAgent', () => { throw new Error('No replacement reviewer'); });
+  t.mock.method(provider, 'isProviderEnabled', () => true);
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  let healthy = true;
+  const launcher = t.mock.fn(async () => {
+    const supported = healthy;
+    if (supported) { await slow; }
+    return { supported, health: 'missing' };
+  });
+  const read = bindBoardReviewEntryAvailability(id => `/isolated/${id}`, {
+    configuration, headForWorktree: () => 'fixture-revision',
+    launcherProbe: createLauncherProbe({ now: () => 100, probeAsync: launcher }),
+  });
+  const [first, second] = ['task-first', 'task-second'].map(id =>
+    fixtureMission(id, { status: 'review', review: pendingReview(id) }));
+  const earlier = read(first, true);
+  try {
+    await new Promise<void>(resolve => { setImmediate(resolve); });
+    assert.equal(launcher.mock.callCount(), 1);
+    healthy = false;
+    const later = read(second, true);
+    await new Promise<void>(resolve => { setImmediate(resolve); });
+    assert.equal(launcher.mock.callCount(), 2);
+    assert.match(String((await later)?.detail), /No runnable reviewer route/);
+  } finally { release(); }
+  assert.equal(await earlier, null);
+  assert.match(String((await read(second, false))?.detail), /No runnable reviewer route/, 'the slower older result cannot replace the fresh refusal');
+  assert.equal(launcher.mock.callCount(), 2);
 });
 
 test("execution runtime binds review preparation and repair-review preparation configuration (TASK-2744)", async t => {

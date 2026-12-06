@@ -40,7 +40,7 @@ if (process.argv[2]?.startsWith('--workflow-')) {
   const configuration = resolveProcessConfiguration();
   const graph = await createProductionApplicationServices(root, undefined, { configuration });
   const owned = await composeWorkflowOperations(root, configuration, graph.presentationCapabilities!.commandController,
-    path.join(process.env.PARALLIX_HOME!, 'parallix.db'), async () => 'codex', cli, false);
+    path.join(process.env.PARALLIX_HOME!, 'parallix.db'), async () => 'codex', { cli, observe: false });
   const host = createWebHost({
     assets: loadWebAssets(process.argv[3]),
     buildProjection: () => graph.presentationCapabilities!.boardProjection.build(),

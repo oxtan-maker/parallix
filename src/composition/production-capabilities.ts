@@ -54,6 +54,7 @@ import { composeTuiCapabilities } from './board-projection.js';
 import { createPersistentReviewLoopPorts } from './review-persistence.js';
 import { agentFamily } from '../domain/agents.js';
 import { createReviewLivenessReader } from './review-liveness.js';
+import { bindReviewEntryAvailability } from './review-entry-availability.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
 import { liveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
 
@@ -202,6 +203,7 @@ function createBoardReviewPreparationWorkflow(
   };
   const reviewReviewPreparation = async (slug: string, options: Parameters<typeof performReviewPreparation>[1]): Promise<Record<string, unknown>> =>
     ({ ...await performReviewPreparation(slug, { recoverGateFailure: true, ...options, configuration, missionServicesFn: async () => missionServices }) });
+  const history = missionServices.operationalHistory;
   return {
     /** First review preparation and continuation both enter the round owner `px review` uses. */
     async executeForSlug(slug: string, agent?: ReturnType<typeof agentFamily>): Promise<void> {
@@ -219,6 +221,10 @@ function createBoardReviewPreparationWorkflow(
         throw new Error(`Review stopped for the operator (${intervention.reason}). Inspect px status ${slug} for recovery.`);
       }
       await new ReviewRoundUseCase({
+        checkAutomaticEntry: configuration.runtime.workflowOperation ? bindAutomaticReviewEntry(store, createReviewLivenessReader({
+          operatorState: { db: database }, mission: { repositoryId },
+        }, rootDir, configuration), bindReviewEntryAvailability(() => worktree, { configuration }),
+        history ? slug => history.countReviewActions(slug, repositoryId) : undefined) : undefined,
         loadRound: async () => {
           const existing = await store.load(missionId(slug));
           const rounds = existing.kind === 'found' ? existing.mission.review?.rounds?.length ?? 0 : 0;
@@ -334,3 +340,4 @@ export function composeProductionCapabilities(
     commandController: controller,
   };
 }
+import { bindAutomaticReviewEntry } from './review-operator-resume.js';

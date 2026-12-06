@@ -12,6 +12,7 @@ import { approvedReviewRepairPending, fixedVerificationFacts } from './verificat
 import type { ReviewOperation } from '../domain/review-command-policy.js';
 import { retainedGateRepairIsActionable } from '../domain/repair-coverage.js';
 import { repairContractFailure } from './repair-checkpoint-service.js';
+import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 
 /**
  * Recovery for an orphaned or human-stopped Review: one decision that CLI
@@ -51,6 +52,8 @@ export interface ReviewOperatorResumePermit {
   readonly missionId: MissionId;
   readonly missionVersion: MissionVersion;
   readonly recovery: ReviewRecovery;
+  /** Original admission authority. Older permits did not record it. */
+  readonly actor?: 'board' | 'operator';
 }
 
 export type ReviewOperatorResumeAssessment =
@@ -191,10 +194,14 @@ function directOperatorGuidance(slug: string, reason: Exclude<ReviewRecoveryReas
   switch (reason.kind) {
     case 'stale-approval': return `The approval for round ${reason.round} no longer covers the current candidate. ${suffix}`;
     case 'retained-verification': return `Retained verification requires an operator decision on the approval. ${suffix}`;
-    case 'autonomous-budget': return `The autonomous Review budget is exhausted (${reason.used} used, configured limit ${reason.limit}). ${suffix}`;
+    case 'autonomous-budget': return reviewBudgetGuidance(slug, reason.used, reason.limit);
     case 'review-preparation':
     case 'implementation-repair': return null;
   }
+}
+
+export function reviewBudgetGuidance(slug: string, used: number, limit: number): string {
+  return `The autonomous Review budget is exhausted (${used} used, configured limit ${limit}). Run px review ${slug} directly as the operator.`;
 }
 
 /**
@@ -210,12 +217,15 @@ export async function assessReviewOperatorResume(
 ): Promise<ReviewOperatorResumeAssessment> {
   const authority = await loadReviewAuthority(slug, load);
   if ('outcome' in authority) { return authority; }
-  const loaded = authority;
-  const phase = loaded.mission.review ? currentReviewRound(loaded.mission.review).phase : null;
-  const humanStop = currentReviewIntervention(loaded.mission.review)?.reason ?? null;
-  if (!reviewRecoveryApplies(phase, humanStop)) { return { outcome: 'not-required' }; }
-  const admitted = assessRecoveryPermit(slug, loaded, permit);
-  if (admitted) { return admitted; }
+  const { mission } = authority;
+  const phase = mission.review && currentReviewRound(mission.review).phase;
+  const humanStop = currentReviewIntervention(mission.review)?.reason ?? null;
+  if (!reviewRecoveryApplies(phase, humanStop)) {
+    return assessReviewPreparationOwnership(mission, read);
+  }
+  if (permit && !matchesReviewRecoveryPermit(authority, permit)) {
+    return { outcome: 'refused', recovery: null, reason: `Review recovery authority changed; rerun px review ${slug}` };
+  }
   const observation = await observeReviewLiveness(slug, read);
   const recovery = decideReviewRecovery(slug, {
     phase,
@@ -227,8 +237,32 @@ export async function assessReviewOperatorResume(
   return {
     outcome: 'refused',
     recovery,
-    reason: recovery?.guidance ?? 'Review recovery is not awaiting operator acknowledgment',
+    reason: recovery?.guidance ?? reviewLiveWorkGuidance(observation?.liveness),
   };
+}
+
+async function assessReviewPreparationOwnership(mission: Mission, read?: ReviewLivenessReader): Promise<ReviewOperatorResumeAssessment> {
+  const reason = reviewPreparationNeeded(mission) ? await reviewEntryOwnershipRefusal(mission, read, true) : null;
+  return reason ? { outcome: 'refused', recovery: null, reason } : { outcome: 'not-required' };
+}
+
+/** A coordinator must recheck external ownership after acquiring its own workflow. */
+export async function reviewEntryOwnershipRefusal(mission: Mission, read?: ReviewLivenessReader, operator = false): Promise<string | null> {
+  const phase = mission.review && currentReviewRound(mission.review).phase;
+  const humanStop = operator ? null : durableHumanHandoff(mission);
+  const needsPreparation = reviewPreparationNeeded(mission);
+  if (!needsPreparation && !reviewRecoveryApplies(phase, humanStop) && !humanStop) { return null; }
+  const observation = await observeReviewLiveness(mission.id, read);
+  const recovery = decideReviewRecovery(mission.id, { phase, humanStop, ...observation,
+    reason: humanStop ? { kind: 'contract-stop', detail: `The operator must resolve the recorded Review stop (${humanStop}). Inspect px status ${mission.id}.` }
+      : needsPreparation ? { kind: 'review-preparation' } : null });
+  if (!recovery) { return reviewLiveWorkGuidance(observation?.liveness); }
+  return recovery.action === 'acknowledge-and-resume' ? null : recovery.guidance;
+}
+
+function reviewLiveWorkGuidance(facts: ReviewLivenessFacts | undefined): string {
+  const owners = PROBES.filter(probe => facts?.[probe] === true);
+  return `Wait for ${owners.join(', ')} to finish and confirm that owned work has settled.`;
 }
 
 async function loadReviewAuthority(
@@ -246,17 +280,13 @@ async function loadReviewAuthority(
   return loaded;
 }
 
-function assessRecoveryPermit(
-  slug: string,
+/** Match admission evidence to the Mission loaded inside the preparation transaction. */
+export function matchesReviewRecoveryPermit(
   loaded: FoundMission,
-  permit?: ReviewOperatorResumePermit | null,
-): ReviewOperatorResumeAssessment | null {
-  if (!permit) { return null; }
-  if (permit.missionId !== loaded.mission.id || permit.missionVersion !== loaded.version
-    || permit.recovery.action !== 'acknowledge-and-resume') {
-    return { outcome: 'refused', recovery: null, reason: `Review recovery authority changed; rerun px review ${slug}` };
-  }
-  return { outcome: 'permitted', recovery: permit.recovery };
+  permit: ReviewOperatorResumePermit,
+): boolean {
+  return permit.missionId === loaded.mission.id && permit.missionVersion === loaded.version
+    && permit.recovery.action === 'acknowledge-and-resume';
 }
 
 async function observeReviewLiveness(

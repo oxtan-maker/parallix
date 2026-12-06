@@ -14,9 +14,11 @@ import type { ReviewerProgress, ReviewerRoutingPort, ReviewStatePort, ReviewLoop
 import type { LoopContext, ReviewRound } from './round.js';
 
 /** Runtime blocks and unavailable launchers are evidence; busy capacity is not. */
-export async function routingProbe(routing: ReviewerRoutingPort, selected: readonly string[] = []): Promise<ReviewerAvailabilityProbe> {
+export async function routingProbe(routing: ReviewerRoutingPort, selected: readonly string[] = [],
+  observeLaunchers?: (_families: readonly string[]) => Promise<void>): Promise<ReviewerAvailabilityProbe> {
   const eligible = routing.eligibleFamilies();
   const families = [...new Set([...eligible, ...selected])];
+  if (observeLaunchers) { await observeLaunchers(families); }
   const blocked = new Set((await Promise.all(families.map(async family =>
     await routing.isBlocked?.(family) ? family : null))).filter((family): family is string => family !== null));
   return {

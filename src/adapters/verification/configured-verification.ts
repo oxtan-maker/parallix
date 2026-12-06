@@ -6,15 +6,17 @@ import { observeVerificationCommand } from '../../application/recording/verifica
 import { randomUUID } from 'node:crypto';
 
 /** The enabled path uses the same admitted child runner as lifecycle gates. */
-export async function runConfiguredVerification(area: string | undefined, root: string, configuration?: ParallixConfiguration): Promise<VerificationGateResult> {
+export async function runConfiguredVerification(area: string | undefined, root: string, configuration?: ParallixConfiguration,
+  observationPhase?: 'verification'): Promise<VerificationGateResult> {
   if (!resolveVerificationAdapter(root).command) { return { status: 0 }; }
   const command = formatVerificationCommand(area, root);
   if (!usesAdmittedVerification(root)) {
     return observeVerificationCommand({ root, mission: '', batchId: randomUUID(), gate: 'verification', command,
-      phase: 'verification', after: [] }, () => runVerificationGate(area, { rootDir: root, env: configuration?.forwardedEnvironment }));
+      phase: observationPhase ?? 'handoff', after: [] }, () => runVerificationGate(area, { rootDir: root, env: configuration?.forwardedEnvironment }));
   }
   const result = await runPhaseGates('handoff', { configuration, slug: '', checkoutPath: root,
     gates: [{ key: 'verification', command, order: 0, resource: resolveVerificationResource(root) }], maxParallel: 1,
+    observationPhase,
   });
   const outcomes = result.outcomes ?? [];
   const outcome = result.failedGate ?? outcomes.find(gate => gate.interrupted);

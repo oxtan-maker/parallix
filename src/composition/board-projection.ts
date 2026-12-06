@@ -16,7 +16,7 @@ import type {
 import type { BoardLaneEventRepository, OperationalHistoryRepository } from '../application/ports/operation-history.js';
 import type { SessionMarkerRepository } from '../application/ports/mission-store.js';
 import type { UsageRepository } from '../application/ports/mission-measurements.js';
-import { createLauncherProbe, type LauncherProbeResult } from '../adapters/agents/launcher-availability.js';
+import { createLauncherProbe } from '../adapters/agents/launcher-availability.js';
 import { detectRunningMissionSessions, startProcessTableRead, type ProcessEntry, type RunningMissionSession } from '../adapters/agents/running-sessions.js';
 import { ConcreteAgentReadAdapter } from '../adapters/backlog/concrete-agent-read-adapter.js';
 import { ConcreteGitReadAdapter } from '../adapters/backlog/concrete-git-read-adapter.js';
@@ -28,6 +28,7 @@ import { processLivenessProbe } from '../adapters/process/process-liveness.js';
 import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
 import { BoardProjectionBuilder } from '../application/projections/board-readers.js';
 import type { MissionReadAdapter } from '../application/projections/board-readers.js';
+import type { MissionCard } from '../application/projections/mission-board.js';
 import { ConcreteMetricsReadAdapter } from '../application/projections/metrics-read-adapter.js';
 import { verificationStatisticsReader } from './verification-statistics.js';
 import type { VerificationStatisticsInput } from '../application/projections/verification-statistics.js';
@@ -48,6 +49,7 @@ import { SqliteIntegrationValidationReader } from '../adapters/sqlite/integratio
 import { VerificationGateEvidenceReader } from '../adapters/verification/gate-evidence-reader.js';
 import { VerificationGateObserver } from '../application/projections/gate-observation.js';
 import type { GateEvidenceReader } from '../application/ports/gate-evidence.js';
+import { bindBoardReviewEntryAvailability } from './review-entry-availability.js';
 
 export interface BoardProjectionCompositionDeps {
   readonly configuration?: ParallixConfiguration;
@@ -62,7 +64,7 @@ export interface BoardProjectionCompositionDeps {
   readonly usageRepo: UsageRepository;
   readonly knownAgentFamilies: readonly AgentFamily[];
   /** Launcher availability probe; defaults to the cached real probe. */
-  readonly launcherProbe?: (_family: AgentFamily) => LauncherProbeResult;
+  readonly launcherProbe?: ReturnType<typeof createLauncherProbe>;
   /** Session markers, used to attribute running missions to agent families. */
   readonly sessionMarkers?: SessionMarkerRepository | null;
   /**
@@ -355,8 +357,26 @@ async function loadRepositoryReviewActions(
     && missionIds.includes(action.missionId));
 }
 
+function createBoardAgentReader(deps: BoardProjectionCompositionDeps,
+  launcherAvailable: ReturnType<typeof createLauncherProbe>, currentWork: BoardProjectionCompositionDeps['executionActivity'],
+  detectRunningSessions: ReturnType<typeof createRunningSessionScan>['detect']) {
+  return new ConcreteAgentReadAdapter({
+    rootDir: deps.rootDir, configuration: deps.configuration, blocklistRepo: deps.blocklistRepo,
+    knownAgentFamilies: deps.knownAgentFamilies, launcherAvailable, sessionMarkers: deps.sessionMarkers ?? null,
+    currentWork, isProcessAlive: processLivenessProbe, readAgentConfig: deps.readAgentConfig, detectRunningSessions,
+  });
+}
+
 /** The sole production constructor for board reads and mission details. */
 export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
+  const launcherProbe = deps.launcherProbe ?? createLauncherProbe({ configuration: deps.configuration, worktree: deps.rootDir });
+  // Each admission has its own topology and read caches. Launcher health is shared with the Board.
+  return createBoardProjection(deps, launcherProbe, id =>
+    createBoardProjection(deps, launcherProbe).builder.buildMissionCard(id, { freshReviewEntry: true }));
+}
+
+function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherProbe: ReturnType<typeof createLauncherProbe>,
+  freshReviewCard?: (_id: MissionId) => Promise<MissionCard | null>) {
   const catalog = createRepositoryMissionCatalog(deps);
   const missionReader = createCachedMissionReader(deps, () => catalog.loadAllMissions());
   const missions = missionReader.missions;
@@ -366,6 +386,8 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
   let topology: ReturnType<typeof snapshotWorktreeTopology> | null = null;
   const runningSessions = createRunningSessionScan(deps, () => topology?.missionWorktrees() ?? null);
   const changeIdentity = createGitChangeIdentity(deps.rootDir, deps.gitFn ?? undefined, { snapshotBranchHeads: true });
+  const missionWorktree = (id: MissionId) => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null;
+  const changeIdentityForMission = (id: MissionId) => changeIdentity.forRebaseCheckout(() => missionWorktree(id));
   const completedMissionRetentionDays = loadEffectiveConfig(deps.rootDir).adapters.web.completedMissionRetentionDays;
   const gateEvidence = createBoardGateEvidence(deps,
     mission => topology?.resolveWorktree(mission, { cwd: deps.rootDir }) ?? null);
@@ -380,27 +402,17 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
       projectionReader: deps.database ? new SqliteReviewProjectionReader(deps.database) : null,
     }),
     gates,
-    new ConcreteAgentReadAdapter({
-      rootDir: deps.rootDir,
-      configuration: deps.configuration,
-      blocklistRepo: deps.blocklistRepo,
-      knownAgentFamilies: deps.knownAgentFamilies,
-      // Without a probe the board would report every configured family as
-      // available even when its CLI is absent from this workstation.
-      launcherAvailable: deps.launcherProbe ?? createLauncherProbe({ configuration: deps.configuration, worktree: deps.rootDir }),
-      // Attributes a live `px` process to the family that launched it. Without
-      // it the strip cannot report running sessions and says so.
-      sessionMarkers: deps.sessionMarkers ?? null,
-      currentWork,
-      isProcessAlive: processLivenessProbe,
-      readAgentConfig: deps.readAgentConfig,
-      detectRunningSessions: runningSessions.detect,
-    }),
+    createBoardAgentReader(deps, launcherProbe, currentWork, runningSessions.detect),
     new ConcreteGitReadAdapter({ rootDir: deps.rootDir, repositoryId: deps.repositoryId, gitRunner: deps.gitFn ?? undefined }),
     new ConcreteOperationLogReadAdapter({ historyRepo: deps.historyRepo }),
     {
       workflowOperations,
       reviewExecution: deps.reviewExecution,
+      freshReviewCard,
+      reviewEntryBlock: bindBoardReviewEntryAvailability(missionWorktree, {
+        configuration: deps.configuration, gitFn: deps.gitFn ?? undefined, launcherProbe, changeIdentityForMission,
+        headForWorktree: path => topology?.headForWorktree(path) ?? null,
+      }),
       missionVersion: mission => deps.missionStore?.versionOf?.(mission),
       providerExecution: deps.providerExecution ?? { observe: (scope, currentOperationId) => {
         const result = missionTerminal().execution?.(scope.missionId, currentOperationId);
@@ -425,11 +437,14 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
       currentWork,
       isProcessAlive: processLivenessProbe,
       changeIdentity,
-      changeIdentityForMission: id => changeIdentity.forRebaseCheckout(() => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null),
-      missionWorktree: id => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null,
+      changeIdentityForMission,
+      missionWorktree,
       completedMissionRetentionDays,
       reviewActions: {
-        get limit() { return resolveReviewActionLimit(deps.rootDir); },
+        limitForMission: id => {
+          const worktree = missionWorktree(id);
+          return worktree ? resolveReviewActionLimit(worktree) : null;
+        },
         loadActions: () => loadRepositoryReviewActions(deps, missions),
       },
       metricsAdapter: new ConcreteMetricsReadAdapter({

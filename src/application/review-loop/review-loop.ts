@@ -16,7 +16,6 @@ import { pendingTestsRepairHandoff, transitionReviewRepair } from '../review-rep
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
 import type { ReviewPreparationFacts, HumanReviewFeedback, ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../ports/review-round.js';
-import { selectReviewer } from './reviewer-selection.js';
 import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
 import { reconciledHumanFeedback, runPolicyTestsAction, runSelectedTestsRepair, type PolicyTestsStep } from './policy-action.js';
@@ -27,6 +26,7 @@ import { effectiveReviewActionLimit, isReviewActionLimitReached, loadReviewActio
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../ports/review-action-history.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
 import { resumeRecordedRejection } from './provider-observations.js';
+import { selectReviewEntry } from '../review-entry-availability.js';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 type RoundResult = 'stop' | 'next-round' | 'revoked' | 'replan' | 'approved' | 'repaired';
@@ -322,10 +322,10 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   // Preparation or a concurrent submit may have advanced the authoritative round.
   persisted = await ports.state.read();
   request = reviewRequestAfterPreparation(request, route, enteredRound, persisted);
-  const selected = selectReviewer({
+  const selected = await selectReviewEntry({
     preferredReviewer: request.reviewer, implementer, isContinue: start.isContinue, persisted,
     dryRun: start.dryRun, providerEnabled: Boolean(ports.provider), slug,
-  }, ports.routing, out);
+  }, ports, out);
   if (!selected) {
     out.exit(1);
     return;
@@ -335,6 +335,7 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   const continuation = operatorContinuation(request, state.round);
   const context: LoopContext = {
     ...out, ...start, ports, state, identities, actionLimit, actionCount: 0,
+    recordedEntry: selected.recordedEntry,
     ...(request.effectiveActionLimit === undefined ? {} : { effectiveActionLimit: request.effectiveActionLimit }),
     ...continuation,
     operatorInvocation: request.operatorInvocation ?? false,

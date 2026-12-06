@@ -44,7 +44,7 @@ export function requireWorkflowOwner(operation: WorkflowOperation, generation: n
  * first activity before any owner claims it, and that observation stays joinable
  * for the operation's whole lifetime.
  */
-const ADMISSION_GENERATION = 0;
+export const ADMISSION_GENERATION = 0;
 
 /**
  * The exact generation that produced retained observations. This is a read of

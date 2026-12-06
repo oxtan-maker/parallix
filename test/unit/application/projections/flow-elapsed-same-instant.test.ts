@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { verificationStatistics } from '../../../../src/application/projections/verification-statistics.js';
 import { advanceExecutionActivity } from '../../../../src/domain/execution-activity.js';
 import { parseExecutionActivityEntry } from '../../../../src/application/recording/execution-activity-recorder.js';
+import type { OperationalHistoryEntry } from '../../../../src/application/ports/operation-history.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { missionId } from '../../../../src/domain/mission.js';
 import type { WorkflowOperation } from '../../../../src/domain/workflow-operation.js';
@@ -549,12 +550,44 @@ test('a partial same-millisecond block cannot establish an operation over an adm
   assert.deepEqual(results[1], results[0]);
 });
 
-test('open integrate activity at delivery is expected, not an unknown observation (TASK-2867.07)', () => {
-  const unknownsFor = (phase: string, state: string, actor: string, revision: string | null) => verificationStatistics({ repositoryId: 'repo',
-    operations: [completedOperation('op')], lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 10, 'done', 2]]),
+test('integration activity at delivery needs its own closeout terminal (PX-0068.02)', () => {
+  const activity = { operationId: 'op', operationGeneration: 1, sourceId: 'integrate:px-1:run', dependencies: [],
+    revision: 'rev', phase: 'integrate', actor: 'parallix', model: null, timeState: 'working' };
+  const report = (terminal?: OperationalHistoryEntry) => verificationStatistics({ repositoryId: 'repo',
+    operations: [{ ...completedOperation('op'), command: 'integrate:merge' }],
+    lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 10, 'done', 2]]),
+    history: [
+      history(1, 1, 'mission.current-work', { ...activity, sourceId: 'op', state: 'running' }),
+      history(2, 2, 'mission.current-work', { ...activity, state: 'running' }),
+      ...(terminal ? [terminal] : []),
+      history(13, 4, 'mission.current-work', { ...activity, sourceId: 'op', state: 'ended', summary: 'workflow completed' }),
+    ] });
+  const bounded = (value: ReturnType<typeof verificationStatistics>) =>
+    value.unknowns.filter(item => item.includes('Open activity bounded'));
+  const settled = report(history(12, 3, 'mission.current-work', { ...activity, state: 'ended' }));
+  assert.deepEqual(bounded(settled), []);
+  assert.equal(settled.elapsedOwnership?.windows[0]?.finishedAt, instant(10));
+  assert.equal(settled.elapsedOwnership?.segments.find(segment => segment.id === `activity:${activity.sourceId}`)?.durationMs, 8);
+  assert.deepEqual(bounded(report()), [
+    `Open activity bounded at first delivery for px-1 operation op source ${activity.sourceId}`,
+  ]);
+});
+
+test('an exact terminal recorded after first delivery validates the clipped bracket without moving delivery (PX-0068.02)', () => {
+  const report = (...tail: object[]) => verificationStatistics({ repositoryId: 'repo', operations: [completedOperation('op')],
+    lifecycle: lifecycle([['backlog', 'refined', 0, 'refined', 1], ['integration', 'done', 10, 'done', 2]]),
     history: [history(1, 1, 'mission.current-work', { operationId: 'op', operationGeneration: 1, sourceId: 'op', dependencies: [],
-      revision, phase, state, actor, model: null, timeState: state === 'blocked' ? 'waiting' : 'working' })] }).unknowns;
-  const mentions = (unknowns: readonly string[], text: string) => unknowns.some(value => value.includes(text));
-  assert.equal(mentions(unknownsFor('integrate', 'running', 'parallix', 'rev'), 'Open activity bounded'), false, 'delivery happens inside integrate');
-  assert.equal(mentions(unknownsFor('execute', 'running', 'codex', 'rev'), 'Open activity bounded'), true, 'other open phases stay diagnosed');
+      revision: 'rev', phase: 'execute', state: 'running', actor: 'codex', model: null, timeState: 'working' }),
+    ...tail.map((value, index) => history(12 + index, 2 + index, 'mission.current-work', value))] });
+  const terminal = (extra: object = {}) => ({ operationId: 'op', operationGeneration: 1, sourceId: 'op', dependencies: [],
+    revision: 'rev', phase: 'execute', state: 'ended', actor: 'codex', model: null, timeState: 'working', ...extra });
+  const bounded = (value: ReturnType<typeof verificationStatistics>) => value.unknowns.some(item => item.includes('Open activity bounded'));
+  const exact = report(terminal());
+  assert.equal(bounded(exact), false, 'the same source settled after delivery');
+  assert.equal(exact.elapsedOwnership?.totalMs, 10, 'delivery stays the cohort boundary');
+  assert.deepEqual(owned(exact)?.map(row => [row.step, row.durationMs]), [['implement', 9]], 'closeout time is not charged');
+  assert.equal(bounded(report()), true, 'no terminal stays actionable');
+  assert.equal(bounded(report(terminal({ sourceId: 'other' }))), true, 'another source cannot settle it');
+  assert.equal(bounded(report(terminal({ operationId: 'other-op' }))), true, 'another operation cannot settle it');
+  assert.equal(bounded(report(terminal({ operationGeneration: 2 }))), true, 'another generation cannot settle it');
 });

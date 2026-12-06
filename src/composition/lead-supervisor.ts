@@ -8,6 +8,7 @@ import { findTaskFile } from '../adapters/backlog/backlog.js';
 
 import { attentionAction, attentionReason, type AttentionAction } from '../application/projections/board.js';
 import { agentIsWorking } from '../application/projections/mission-board.js';
+import { reviewNextAction } from '../application/projections/workflow-board.js';
 import { attentionDetail, observationFromAttention, type AttentionObservation, type SupervisorPort } from '../application/recovery-supervisor.js';
 import type { ApplicationOutcome } from '../application/contracts.js';
 import { boardCommandRequest, type BoardCommandDispatcher, type BoardCommandRequest } from '../application/controller/board-command.js';
@@ -59,13 +60,14 @@ export function createLeadSupervisorPort(
       const waiting = recovery?.action === 'refuse-unconfirmed' || recovery?.action === 'stop-and-confirm';
       const reason = attentionReason(card);
       const action = attentionAction(card, reason);
+      const working = Boolean(card.workflowOperation) || agentIsWorking(card);
       return {
-        working: Boolean(card.workflowOperation) || agentIsWorking(card),
+        working,
         waiting,
         action,
         detail: waiting ? recovery.guidance : work ? `${work.phase} — ${work.summary} (${work.freshness}, ${work.updatedAt})`
           : card.workflowOperation ? `workflow ${card.workflowOperation.id} is ${card.workflowOperation.phase}`
-            : action ? `Current Board action: ${action.display}` : attentionDetail(reason),
+            : action ? `Current Board action: ${action.display}` : (working ? reviewNextAction(card) : null) ?? attentionDetail(reason),
       };
     },
     runAction: createLeadActionRunner(builder, context.scope, forwards),
@@ -127,7 +129,8 @@ function createLeadActionRunner(
     const { kind } = action;
     const missionWorktree = resolveWorktree(mission, {});
     if (!missionWorktree) { return { detail: `Restore the Mission worktree for ${mission} before restarting work` }; }
-    const target = await scope.openWorkflowServices(missionWorktree);
+    const target = await scope.openWorkflowServices(missionWorktree, undefined,
+      id => builder.buildMissionCard(id, { freshReviewEntry: true }));
     let forwarding = false;
     try {
       const controller = leadController(target.presentationCapabilities?.commandController, mission);

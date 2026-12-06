@@ -410,7 +410,7 @@ test('pressure assessment protects live, retained, linked and mapped files and o
   assert.ok(result.mount);
   const findings = new Map(result.findings.map(finding => [finding.path, finding]));
   const staleFinding = findings.get(stale);
-  assert.ok(staleFinding);
+  assert.ok(staleFinding, 'missing scratch finding');
   assert.equal(staleFinding.status, 'stale', staleFinding.reason);
   for (const file of [oldLive, oldWorker, oldRetained, descriptor, mapping]) {
     assert.equal(findings.get(file)?.status, 'active', file);

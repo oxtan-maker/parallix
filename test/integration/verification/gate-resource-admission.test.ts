@@ -191,25 +191,35 @@ test('same-phase test gates run one command tree at a time at capacity one (TASK
 
 test('resource waiters leave phase capacity to producers and reserve nothing across dependencies (TASK-2840)', async t => {
   const { root, run } = await resourceFixture(t, { resources: { test: 1 } });
-  const awaitFile = (file: string) => `for ((i = 0; i < 100; i++)); do test -f ${file} && exit 0; sleep 0.01; done; exit 1`;
+  const pipes = spawnSync('mkfifo', ['build-done', 'build-go'], { cwd: root, encoding: 'utf8' });
+  assert.equal(pipes.status, 0, pipes.error?.message ?? pipes.stderr);
+  // Keep the signals available even when a producer runs before its waiter opens the pipe.
+  const openSignal = (name: string) => {
+    const fd = fs.openSync(path.join(root, name), 'r+');
+    t.after(() => fs.closeSync(fd));
+    return fd;
+  };
+  openSignal('build-done');
+  const buildGo = openSignal('build-go');
+  const awaitSignal = (name: string) => `read -r -t 2 <> ${name}`;
   const parallel = await run([
-    { key: 'unit', command: awaitFile('build-done'), order: 0, resource: 'test' },
+    { key: 'unit', command: awaitSignal('build-done'), order: 0, resource: 'test' },
     { key: 'integration-ci', command: 'true', order: 1, resource: 'test' },
-    { key: 'build', command: 'touch build-done', order: 2 },
+    { key: 'build', command: "printf '\\n' > build-done", order: 2 },
   ], 2);
   assert.equal(parallel.ok, true, `ready producer progresses while a gate waits: ${String(parallel.error)}`);
   const serial = await run([
-    { key: 'unit', command: 'touch serial-unit', order: 0, resource: 'test' },
+    { key: 'unit', command: ': > serial-unit', order: 0, resource: 'test' },
     { key: 'build', command: 'test -f serial-unit', order: 1 },
   ], 1);
   assert.equal(serial.ok, true, 'serial phases retain declared order');
   const first = run([
-    { key: 'build', command: awaitFile('build-go'), order: 0 },
-    { key: 'unit', command: 'touch first-unit', order: 1, after: ['build'], resource: 'test' },
+    { key: 'build', command: awaitSignal('build-go'), order: 0 },
+    { key: 'unit', command: ': > first-unit', order: 1, after: ['build'], resource: 'test' },
   ]);
-  assert.equal((await run([{ key: 'unit', command: 'touch second-unit', order: 0, resource: 'test' }])).ok, true);
+  assert.equal((await run([{ key: 'unit', command: ': > second-unit', order: 0, resource: 'test' }])).ok, true);
   assert.equal(fs.existsSync(path.join(root, 'first-unit')), false, 'unmet dependencies reserve no resource');
-  fs.writeFileSync(path.join(root, 'build-go'), '');
+  fs.writeSync(buildGo, '\n');
   assert.equal((await first).ok, true);
 });
 

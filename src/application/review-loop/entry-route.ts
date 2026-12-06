@@ -124,7 +124,13 @@ async function reconcileApprovedEntry(request: ReviewLoopRequest, start: Start, 
     if (recovery === 'recovered') { await synchronizeRevokedRound(round.number, ports); }
     return recovery;
   } catch (error) {
-    return stopEntry(start.slug, `could not finish approval recovery: ${error instanceof Error ? error.message : String(error)}. Retry px review ${start.slug}`, ports, out);
+    // The composition root's injected exit throws its frozen command-exit control token
+    // (src/composition/command-invocation.ts). That token is a refusal's own stop control,
+    // never a recovery failure: rethrow it so the caller's exit boundary settles the one
+    // refusal already reported, instead of publishing a second generic blocker over it.
+    if (typeof error === 'object' && error !== null
+      && (error as { readonly kind?: unknown }).kind === 'command-exit') { throw error; }
+    return stopEntry(start.slug, `could not finish approval recovery: ${causeText(error)}. Retry px review ${start.slug}`, ports, out);
   }
 }
 

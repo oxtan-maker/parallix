@@ -1,4 +1,5 @@
 import { reviewOperation } from '../domain/review-command-policy.js';
+import { ADMISSION_GENERATION } from '../domain/workflow-operation.js';
 import type { WorkflowOperationRecord as WorkflowOperation } from '../application/ports/workflow-operation.js';
 import type { ParallixConfiguration } from "../application/ports/configuration.js";
 import { randomUUID } from 'node:crypto';
@@ -41,6 +42,7 @@ function operationIdentity(command: string, args: string[], target: string) {
     const id = missionId(slug);
     return {
       slug, worktree, repositoryRoot: repository.historyRoot, runId: `workflow-${randomUUID()}`,
+      reviewAdmission: command === 'review' && reviewOperation(args) === 'enter',
       identity: { repositoryId: repository.id, missionId: id, role: command, family: null, attempt: null },
       terminal: { repositoryKey: canonicalMissionRepositoryKey(repository.historyRoot), missionId: id, role: command },
     };
@@ -54,6 +56,7 @@ function openOperationCapture(operation: NonNullable<ReturnType<typeof operation
     return openRunCapture({
       worktree, repositoryRoot, identity, runId, captureKind: 'coordinator', terminalHost: tmuxSocketPath ? 'tmux' : 'pipe', hostFallbackReason, tmuxSocketPath,
       supervisorLiveness: processLivenessObservation,
+      operationGeneration: operation.reviewAdmission ? ADMISSION_GENERATION : undefined,
       redactor: resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor),
     });
   } catch (error) {
@@ -241,7 +244,7 @@ export async function captureMissionCommand(command: string, args: string[], tar
   const restore = [tee(process.stdout, 'stdout', capture), tee(process.stderr, 'stderr', capture)];
   let exitCode: number | null = null;
   try {
-    exitCode = await captures.run({ capture, missionId: operation.identity.missionId }, run);
+    exitCode = await captures.run({ capture, missionId: operation.identity.missionId, reviewAdmission: operation.reviewAdmission }, run);
     return exitCode;
   } finally {
     restore.forEach(undo => undo());
@@ -250,7 +253,13 @@ export async function captureMissionCommand(command: string, args: string[], tar
   }
 }
 
-const captures = new AsyncLocalStorage<{ capture: RunCapture; missionId: string }>();
+const captures = new AsyncLocalStorage<{ capture: RunCapture; missionId: string; reviewAdmission: boolean }>();
+
+/** Tie the foreground wait to the operation the CLI is about to submit. */
+export function correlateReviewAdmissionCapture(mission: string, operationId: string): void {
+  const capture = captures.getStore();
+  if (capture?.reviewAdmission && capture.missionId === mission) { capture.capture.correlateOperation(operationId); }
+}
 
 /** Composition connects existing CurrentWork publication to the retained coordinator capture. */
 export function correlateMissionCapture(checkout: string, configuration: ParallixConfiguration, work: ExecutionActivityIntent): void {

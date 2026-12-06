@@ -4,6 +4,7 @@ import { renderReviewLoopEvent } from '../../../../src/adapters/review/review-lo
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
+import { reviewEntryBlock } from '../../../../src/application/review-entry-availability.js';
 import type { ReviewerRoutingPort } from '../../../../src/application/ports/review-round.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import { createReviewObservationRecorder } from '../../../../src/adapters/review/review-observation-recording.js';
@@ -758,8 +759,8 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
     });
   }
 
-  test('restart settles a satisfied held requirement without launching another reviewer (PX-0046.03)', async () => {
-    const harness = serializedRun({ eligible: ['codex', 'claude', 'vibe'] });
+  test('restart settles a satisfied held requirement even when no reviewer can launch (PX-0046.03, TASK-2882.01 F21)', async () => {
+    const harness = serializedRun({ eligible: ['claude', 'vibe'], unsupported: ['claude', 'vibe'], providerEnabled: true });
     const state = await harness.fake.ports.state.read();
     assert.ok(state);
     await harness.fake.ports.state.recordReviewerPolicy(state, planReviewerPolicy({
@@ -769,11 +770,24 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
       comment: null, decidedAt: '2026-11-09T10:01:00.000Z', revision: 'head-1', source: { kind: 'local' },
       result: reviewerResultAttribution('claude', { status: 0, sessionId: 'saved-before-restart' }),
     }, { missionStore: harness.store, lifecycleService: new MissionLifecycleService(harness.store) });
-    await harness.fake.ports.state.replaceReviewer(state, 'head-1', 'vibe', 'launcher failed before restart', probe(['codex', 'claude', 'vibe'], new Set(['vibe'])));
+    const checkout = {
+      worktree: null, head: () => 'head-1', sameReviewedChange: () => false,
+      routing: () => harness.fake.ports.routing, providerEnabled: () => true,
+    };
+    assert.match((await reviewEntryBlock(harness.store.mission(), checkout))?.detail ?? '', /Restore an eligible reviewer/);
+    await harness.fake.ports.state.replaceReviewer(state, 'head-1', 'vibe', 'launcher failed before restart', probe(['claude', 'vibe'], new Set(['vibe'])));
+    const before = currentReviewRound(harness.store.mission().review!);
+    assert.equal(before.decision, null);
+    assert.deepEqual(before.reviewerPolicy?.selected, ['claude']);
+    assert.equal(await reviewEntryBlock(harness.store.mission(), checkout), null);
+    assert.match((await reviewEntryBlock(harness.store.mission(), { ...checkout, head: () => 'moved-head' }))?.detail ?? '', /Restore an eligible reviewer/);
     await harness.run(true);
     assert.equal(harness.store.mission().status, 'review', harness.fake.errors.join('\n'));
     assert.deepEqual(harness.reviewers, []);
-    assert.deepEqual(currentReviewRound(harness.store.mission().review!).reviewerResults?.map(result => result.publicationId), ['saved-before-restart']);
+    const after = currentReviewRound(harness.store.mission().review!);
+    assert.deepEqual(after.reviewerResults, before.reviewerResults);
+    assert.deepEqual([after.number, after.decision?.kind, after.decision?.revision, after.decision?.decidedAt],
+      [before.number, 'approved', 'head-1', '2026-11-09T10:01:00.000Z']);
   });
 
   for (const providerEnabled of [true, false]) {

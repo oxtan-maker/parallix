@@ -19,6 +19,8 @@ import type { WorkflowOperationStore, WorkflowProcessPort, WorkflowOperationReco
 import { WORKFLOW_ACTORS, workflowOperationActor } from './ports/workflow-operation.js';
 import { assessReviewOperatorResume, workflowApprovalRecoveryRefusal, type ReviewOperatorResumePermit } from './review-recovery.js';
 import type { ReviewLivenessReader } from './projections/review-liveness.js';
+import type { MissionCard } from './projections/mission-board.js';
+import { admissionRefusalWithReviewGuidance, projectedReviewRefusal } from './workflow-review-admission.js';
 
 export interface WorkflowAcceptance {
   readonly status: 'accepted';
@@ -31,8 +33,8 @@ interface AdmissionPreparation { readonly agent: string | null; readonly draft: 
 interface OperatorReviewRequest { readonly request: BoardCommandRequest; readonly permit: ReviewOperatorResumePermit | null; }
 
 function needsOperatorReviewAssessment(request: BoardCommandRequest): boolean {
-  if (request.kind !== 'review:submit' || request.actor === 'automation') { return false; }
-  return request.invocation?.command !== 'review' || reviewOperation(request.invocation.args) === 'enter';
+  return request.kind === 'review:submit'
+    && (request.invocation?.command !== 'review' || reviewOperation(request.invocation.args) === 'enter');
 }
 
 /** Admission and execution share policy. Transactions end before external work starts. */
@@ -52,6 +54,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     private readonly _revision: () => string | null = () => null,
     private readonly _reviewExecution?: ReviewLivenessReader,
     private readonly _landedSquash?: (_mission: string) => string | null,
+    private readonly _readReviewCard?: (_id: ReturnType<typeof missionId>) => Promise<MissionCard | null>,
   ) {}
 
   /** Retain the last observed revision when landing removes the checkout before completion publishes. */
@@ -125,9 +128,11 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
       if (existing) { return existing; }
       const operatorReview = await this.operatorReviewRequest(request);
       if ('status' in operatorReview) { return operatorReview; }
-      request = operatorReview.request;
-      const prepared = await this.prepareAdmission(request);
+      const prepared = await this.prepareAdmission(operatorReview.request);
       if ('status' in prepared) { return prepared; }
+      const reviewRefusal = await projectedReviewRefusal(request, this._readReviewCard);
+      if (reviewRefusal) { return reviewRefusal; }
+      request = operatorReview.request;
       accepted = await this._operations.transaction(async () => {
         const refusal = this.admissionRequestRefusal(request, key);
         if (refusal) { return refusal; }
@@ -169,7 +174,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
   /** Observe recovery before browser or direct CLI admission claims ownership. */
   private async operatorReviewRequest(request: BoardCommandRequest): Promise<OperatorReviewRequest | ApplicationOutcome<unknown>> {
     const { actor } = request;
-    if (!needsOperatorReviewAssessment(request)) { return { request, permit: null }; }
+    if (actor === 'automation' || !needsOperatorReviewAssessment(request)) { return { request, permit: null }; }
     const loaded = await this._operations.readOnly(() => this._missions.load(missionId(request.missionId)));
     if (loaded.kind === 'unavailable') { return failure('unavailable', loaded.reason); }
     if (loaded.kind !== 'found' || loaded.mission.repositoryId !== this._repository) {
@@ -185,7 +190,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     if (assessment.outcome === 'refused') { return failure('conflict', assessment.reason); }
     return { request: actor === 'operator' ? request : { ...request, actor: 'operator',
       invocation: { command: 'review', args: [request.missionId] } },
-      permit: { missionId: loaded.mission.id, missionVersion: loaded.version, recovery: assessment.recovery } };
+      permit: { missionId: loaded.mission.id, missionVersion: loaded.version, recovery: assessment.recovery, actor } };
   }
 
   private admissionRequestRefusal(request: BoardCommandRequest, key: string): ApplicationOutcome<unknown> | null {
@@ -207,7 +212,8 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
       return duplicate.command === request.kind ? { status: 'accepted', operation: duplicate }
         : failure('conflict', 'Request key was already used for a different command');
     }
-    return await this._operations.current(id) ? failure('conflict', 'Another workflow owns this mission; stop it before restarting') : null;
+    const owner = await this._operations.current(id);
+    return owner ? failure('conflict', `Workflow ${owner.id} (${owner.phase}) owns this mission. Wait for it to finish or confirm its stop before restarting.`) : null;
   }
 
   /** Observe the filesystem and configuration before locking, then recheck authority in admission. */
@@ -218,7 +224,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     if (loaded.kind === 'found') {
       if (loaded.mission.repositoryId !== this._repository) { return failure('unavailable', 'Mission authority could not find this mission'); }
       const refusal = this.admissionEligibility(request, loaded);
-      if (refusal) { return refusal; }
+      if (refusal) { return admissionRefusalWithReviewGuidance(request, loaded.mission, refusal, this._readReviewCard); }
     }
     if (request.actor !== 'operator' && request.kind === 'active:execute' && this._landedSquash?.(request.missionId)) {
       return failure('conflict', `The payload already landed. Run px integrate ${request.missionId} --recover-landed to finish closeout`);

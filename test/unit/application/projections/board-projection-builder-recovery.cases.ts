@@ -6,6 +6,7 @@ import os from 'node:os';
 
 import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
 import { BoardProjectionBuilder, type BoardProjectionOptions } from '../../../../src/application/projections/board-readers.js';
+import { findBoardMission } from '../../../../src/application/projections/board.js';
 import { ConcreteMissionReadAdapter } from '../../../../src/adapters/backlog/concrete-mission-read-adapter.js';
 import { ConcreteReviewReadAdapter } from '../../../../src/adapters/backlog/concrete-review-read-adapter.js';
 import { ConcreteAgentReadAdapter } from '../../../../src/adapters/backlog/concrete-agent-read-adapter.js';
@@ -24,7 +25,8 @@ import { missionVersion } from '../../../../src/application/domain-ports.js';
 import type { Mission } from '../../../../src/domain/mission.js';
 import type { OperationalHistoryEntry, BoardLaneEventEntry, ReboundRepairHistoryEntry } from '../../../../src/application/ports/operation-history.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
-import { fixtureMission } from '../../../fixtures/mission-builders.js';
+import { fixtureMission, requestedChangesReview } from '../../../fixtures/mission-builders.js';
+import { applyImplementerCommand, changeRevision, reviewFindingId } from '../../../../src/domain/review.js';
 import { emptyMetrics } from '../../../fixtures/board-projection.js';
 
 // ---------------------------------------------------------------------------
@@ -466,14 +468,21 @@ test('board review actions use repository scope and retain legacy rows when ids 
       idempotencyKey: `review-action:${repositoryId}:${id}:${actionSequence}`, recordedAt: '2026-11-23T10:00:00.000Z' }) });
   const history = new ScopedActionHistoryRepo([action(repo, 2), action(null, 3), action('repo-b', 40)]);
   try {
+    const worktree = path.join(rootDir, id);
+    fs.mkdirSync(worktree);
+    fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), '{"reviewActionLimit":40}');
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), '{"reviewActionLimit":3}');
     const builder = composeBoardProjection({ rootDir, missionStore: store, repositoryId: repo,
       blocklistRepo: new MockBlocklistRepo(), historyRepo: history, laneEventRepo: new MockLaneEventRepo(),
       usageRepo: new MockUsageRepo(), knownAgentFamilies: [], launcherProbe: () => ({ available: true, detail: null }),
-      readAgentConfig: () => null, detectRunningSessions: () => null, gitFn: () => ({ status: 0, stdout: '', stderr: '' }),
+      readAgentConfig: () => null, detectRunningSessions: () => null, gitFn: args => ({
+        status: 0, stdout: args[2] === 'worktree' ? `worktree ${worktree}\nHEAD ${'a'.repeat(40)}\nbranch refs/heads/mission/${id}\n\n` : '', stderr: '',
+      }),
       gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
         readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) } }).builder;
     const card = (await builder.build()).stages.flatMap(stage => stage.cards).find(value => value.id === id);
-    assert.deepEqual(card?.reviewActions, { used: 3, limit: 40, limitHit: null });
+    assert.deepEqual(card?.reviewActions, { used: 3, limit: 3, limitHit: null }, 'the Mission checkout owns the limit (TASK-2882.01 F10)');
+    assert.deepEqual((await builder.buildMissionCard(id, { freshReviewEntry: true }))?.reviewActions, card?.reviewActions);
     assert.ok(history.scopedReads.some(read => read.types.includes('review.action-started')
       && read.repositoryId === repo && read.missionIds.length === 1 && read.missionIds[0] === id),
     'the card read is bounded by repository and its owned Mission population');
@@ -661,4 +670,55 @@ test('a failed shared worktree listing keeps running-session evidence unknown (P
     assert.equal(card?.liveSession, undefined, 'failed attribution stays unknown instead of reporting a confident zero');
     assert.equal(worktreeListings, 1, 'the failed shared listing is not repeated by the session scan');
   } finally { fs.rmSync(rootDir, { recursive: true, force: true }); }
+});
+
+test('Board refresh reuses checkout heads and candidate comparisons while admission rereads HEAD (TASK-2882.01)', async t => {
+  const rootDir = createTempBacklog({});
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const repo = repositoryId('test-repo');
+  const repaired = changeRevision('a'.repeat(40));
+  const equivalent = 'b'.repeat(40);
+  const unrelated = 'c'.repeat(40);
+  const missions = ['task-one', 'task-two'].map(id => fixtureMission(id, { repositoryId: repo, status: 'review',
+    review: applyImplementerCommand(requestedChangesReview(id, {
+      startedAt: '2026-08-04T10:00:00Z', decidedAt: '2026-08-04T10:30:00Z',
+    }), { type: 'submit-resolution', respondedAt: '2026-08-04T11:00:00Z', resultingRevision: repaired,
+      resolutions: [{ findingId: reviewFindingId('fixture-finding'), kind: 'fixed', evidence: 'Committed repair' }] }),
+  }));
+  const store: MissionStore = {
+    load: async id => {
+      const mission = missions.find(mission => mission.id === id);
+      return mission ? { kind: 'found', mission, version: missionVersion(1) } : { kind: 'missing' };
+    },
+    save: async () => missionVersion(1), loadByRepository: async () => missions,
+  };
+  const gitFn = t.mock.fn((args: string[]) => {
+    const [, , command, flag] = args;
+    if (command === 'worktree') {
+      return { status: 0, stdout: missions.map(({ id }) =>
+        `worktree ${path.join(rootDir, id)}\nHEAD ${equivalent}\nbranch refs/heads/mission/${id}\n\n`).join(''), stderr: '' };
+    }
+    if (command === 'rev-parse' && flag === 'HEAD') { return { status: 0, stdout: unrelated, stderr: '' }; }
+    if (command === 'diff' && flag === '--name-only') {
+      return { status: 0, stdout: args.includes(unrelated) ? 'source.ts\0' : '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: '' };
+  });
+  const { builder } = composeBoardProjection({
+    rootDir, missionStore: store, repositoryId: repo, blocklistRepo: new MockBlocklistRepo(),
+    historyRepo: new MockHistoryRepo(), laneEventRepo: new MockLaneEventRepo(), usageRepo: new MockUsageRepo(),
+    knownAgentFamilies: [], readAgentConfig: () => null, detectRunningSessions: () => [], gitFn,
+    providerExecution: { observe: () => ({ observedAt: '2026-08-04T11:00:00Z', complete: true, invocations: [], limitations: [] }) },
+    gateEvidence: { readDeclaredGates: async () => ({ checkout: { kind: 'absent' }, gates: [] }),
+      readIntegrationGates: async () => ({ checkout: { kind: 'absent' }, configured: [], gates: [], running: null, receipt: null }) },
+  });
+  for (const board of [await builder.build(), await builder.build()]) {
+    for (const { id } of missions) { assert.equal(findBoardMission(board, id)?.reviewEntryBlock, null); }
+  }
+  const boardReads = gitFn.mock.calls.map(call => call.arguments[0]);
+  assert.equal(boardReads.filter(args => args[2] === 'rev-parse' && args[3] === 'HEAD').length, 0);
+  assert.equal(boardReads.filter(args => args[2] === 'diff' && args[3] === '--name-only').length, 1);
+  const fresh = await builder.buildMissionCard(missions[0].id, { freshReviewEntry: true });
+  assert.equal(fresh?.reviewEntryBlock?.refusesOperator, true);
+  assert.match(fresh?.reviewEntryBlock?.detail ?? '', new RegExp(unrelated));
 });

@@ -35,7 +35,7 @@ import { recordApproval, recordImplementerResolution, recordRequestedChanges } f
 import { reviewerResultAttribution } from '../../../src/adapters/review/reviewer-result-attribution.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { verifiedPolicyTestsReceipt } from '../../../src/domain/repair-coverage.js';
-import { changeRevision, currentReviewRound, reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
+import { applyImplementerCommand, applyReviewerCommand, changeRevision, currentReviewRound, reviewFindingId, revokeApprovedDecision, reviewStatus } from '../../../src/domain/review.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
 import { createMissionAuthority } from '../../../src/composition/mission-authority.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
@@ -155,6 +155,93 @@ test('a stale approval opens a fresh concurrent review round (TASK-2620, PX-0081
   assert.equal(gate?.status, 'passed');
   assert.equal(gate.revision, changedCandidate, 'the concurrent gate verified the successor candidate');
   assert.equal(mission.status, 'review', 'agent approval cannot advance the lane');
+});
+
+test('a settled successor submits once through the public review entry on disposable Git and SQLite (TASK-2882.02)', async t => {
+  const fixture = await openRepairFixture({ slug: 'px-2882-02', state: 'undecided-review', recordBaseline: true,
+    verificationPolicy: fixturePolicyBinding() });
+  t.after(() => fixture.close());
+  reuseFixtureGitReads(t, fixture.worktree, fixture.repo);
+  t.after(() => { setWorkflowLaunchPort(null); setCommandPathProbe(null); setLauncherHealthProbe(null); });
+  const output: string[] = [];
+  const capture = (line: unknown) => { const text = String(line); output.push(text); return text; };
+  const previousLogger = setLogger({ log: capture, error: capture });
+  t.after(() => setLogger(previousLogger));
+  const { store, lifecycle } = await createMissionAuthority(fixture.worktree);
+
+  // Settle the seeded round through the real domain and lifecycle transitions:
+  // a requested-changes decision, then the implementer resolution on a committed repair.
+  const original = await fixture.load();
+  const findings = [reviewFindingId('F1')];
+  const requested = applyReviewerCommand(original.review!, {
+    type: 'request-changes', decidedAt: '2026-12-04T10:00:00.000Z', comment: null,
+    revision: currentReviewRound(original.review!).subject.revision,
+    findings: [{ id: findings[0], summary: 'Fixture finding', location: null }],
+  });
+  const decision = await lifecycle.transition({
+    operationId: 'fixture-settle-decision', missionId: original.id, capabilities: new Set(['mission:transition']),
+    actor: 'custom', occurredAt: '2026-12-04T10:00:01.000Z', command: { type: 'request-changes', review: requested },
+  });
+  assert.equal(decision.status, 'completed', decision.status === 'failed' ? decision.error?.message ?? 'failed' : decision.status);
+  fs.writeFileSync(path.join(fixture.worktree, 'repaired.txt'), 'ok\n');
+  const candidate = changeRevision(seedGit(fixture.worktree, [
+    ['add', 'repaired.txt'], ['commit', '-qm', 'settle the fixture findings'], ['rev-parse', 'HEAD'],
+  ]));
+  const resolved = applyImplementerCommand(requested, {
+    type: 'submit-resolution', respondedAt: '2026-12-04T11:00:00.000Z', resultingRevision: candidate,
+    resolutions: findings.map(id => ({ findingId: id, kind: 'fixed' as const, evidence: `Fixed ${id}` })),
+  });
+  assert.equal(reviewStatus(resolved), 'ready-for-next-round');
+  // The repair owes a fresh evidence row stamped with the current round; this is
+  // what `px checkpoint record` persists for the settled fix.
+  const settled = await fixture.load();
+  await store.save({ ...settled, status: 'review', rawStatus: 'review', closedAt: null, review: resolved,
+    checkpoints: settled.checkpoints.map(cp => ({ ...cp,
+      goalCheck: [...cp.goalCheck, { criterion: 'feature ships', evidence: 'repaired.txt:1', recordedRound: 1 }] })) },
+    missionVersion(await fixture.version()));
+
+  const launches: Array<{ round: number; revision: string }> = [];
+  setCommandPathProbe(() => '/fixture-agent');
+  setLauncherHealthProbe(() => ({ ok: true as const }));
+  setWorkflowLaunchPort(({ worktree, prompt }) => ({
+    invocation: { command: 'fixture-agent', args: [], options: { cwd: worktree } },
+    resultPromise: (async () => {
+      assert.match(prompt, /^Mode: review\./m);
+      const current = await fixture.load();
+      const round = currentReviewRound(current.review!);
+      const revision = round.reviewerPolicy?.revision ?? round.subject.revision;
+      launches.push({ round: round.number, revision });
+      assert.deepEqual(await recordApproval(fixture.slug, { promotion: 'verdict', revision,
+        decidedAt: new Date().toISOString(), comment: 'Settled successor approved',
+        result: reviewerResultAttribution(round.reviewer, { status: 0 }) }, { missionStore: store, lifecycleService: lifecycle }),
+        { outcome: 'recorded' });
+      return { status: 0, stdout: '', stderr: '' };
+    })(),
+  }));
+
+  const review = () => run(['review', fixture.slug], { baseCwd: fixture.worktree, log: capture, error: capture });
+  const first = await review();
+  assert.equal(first, 0, output.join('\n'));
+  const afterFirst = await fixture.load();
+  assert.equal(afterFirst.review!.rounds.length, 2, 'the public entry recorded exactly one successor round');
+  assert.equal(currentReviewRound(afterFirst.review!).subject.revision, candidate);
+  assert.equal(launches.length, 1, 'the reviewer work type launched exactly once');
+  assert.equal(launches[0].round, 2);
+
+  // A repeated public review and a repeated --submit leave the single next round.
+  const versionAfterFirst = await fixture.version();
+  const second = await review();
+  assert.equal(second, 0, output.join('\n'));
+  const submit = await run(['review', fixture.slug, '--submit'], { baseCwd: fixture.worktree, log: capture, error: capture });
+  assert.equal(submit, 0, output.join('\n'));
+  const after = await fixture.load();
+  assert.equal(after.review!.rounds.length, 2, 'the replay opened no duplicate successor round');
+  assert.equal(launches.length, 1, 'each selected work type launched at most once');
+  assert.equal(after.status, 'review', 'the replay never advanced the lane');
+  assert.equal(currentReviewRound(after.review!).decision?.kind, 'approved');
+  assert.equal(after.reviewPreparationPending ?? false, false, 'the submission obligation cleared');
+  t.diagnostic(JSON.stringify({ exits: [first, second, submit], rounds: after.review!.rounds.length,
+    candidate, launches, versionAfterFirst, versionAfter: await fixture.version() }));
 });
 
 test('a red concurrent gate leads to one repair and re-review before human approval (TASK-2620, PX-0079)', async t => {

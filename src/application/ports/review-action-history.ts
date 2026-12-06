@@ -51,6 +51,6 @@ export interface ReviewActionFacts {
 
 /** Read side for projections: the recorded action starts and the configured limit, both from their owners. */
 export interface ReviewActionReadAdapter {
-  readonly limit: number | null;
+  limitForMission(_mission: MissionId): number | null;
   loadActions(): Promise<readonly ReviewActionStarted[]>;
 }

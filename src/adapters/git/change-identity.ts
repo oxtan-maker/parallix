@@ -44,6 +44,23 @@ export interface GitChangeIdentityOptions {
   readonly snapshotBranchHeads?: boolean;
 }
 
+function reviewChangeComparison(checkout: () => string | null, gitFn: GitFn, readIdentity: () => GitChangeIdentity):
+  Pick<GitChangeIdentity, 'completedRebaseCovers' | 'sameReviewedChange'> {
+  const completedRebaseCovers = (from: string, to: string, sourceBranch?: string, through?: string) => {
+    const worktree = checkout();
+    return worktree !== null && completedRebaseLineageForCheckout(worktree, from, to, gitFn, { sourceBranch, through }) !== null;
+  };
+  return {
+    completedRebaseCovers,
+    sameReviewedChange: (from, to, target, source) => {
+      const identity = readIdentity();
+      if (identity.sameVerificationInputs?.(from, to)) { return true; }
+      const before = identity.changeIdentity(from, target);
+      return (before !== null && before === identity.changeIdentity(to, target)) || completedRebaseCovers(from, to, source);
+    },
+  };
+}
+
 export function createGitChangeIdentity(
   root: string,
   gitFn: GitFn = defaultGit as GitFn,
@@ -106,18 +123,8 @@ export function createGitChangeIdentity(
   const identity: GitChangeIdentity = {
     sameVerificationInputs: (from, to) => memo(`verification-inputs\0${from}\0${to}`,
       () => verificationEquivalentRevision(root, from, to, gitFn)) ?? false,
-    completedRebaseCovers: (from, to, sourceBranch, through) =>
-      completedRebaseLineageForCheckout(root, from, to, gitFn, { sourceBranch, through }) !== null,
-    forRebaseCheckout: checkout => ({ ...identity, completedRebaseCovers: (from, to, sourceBranch, through) => {
-      const worktree = checkout();
-      return worktree !== null && completedRebaseLineageForCheckout(worktree, from, to, gitFn, { sourceBranch, through }) !== null;
-    } }),
-    sameReviewedChange: (from, to, target, source) => {
-      if (identity.sameVerificationInputs?.(from, to)) { return true; }
-      const before = identity.changeIdentity(from, target);
-      return (before !== null && before === identity.changeIdentity(to, target))
-        || completedRebaseLineageForCheckout(root, from, to, gitFn, { sourceBranch: source }) !== null;
-    },
+    ...reviewChangeComparison(() => root, gitFn, () => identity),
+    forRebaseCheckout: checkout => ({ ...identity, ...reviewChangeComparison(checkout, gitFn, () => identity) }),
     beginRead: () => { heads = null; },
     branchHead: branch => {
       if (options.snapshotBranchHeads) { return commit(headOf(branch) ?? ''); }

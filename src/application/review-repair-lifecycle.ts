@@ -1,11 +1,11 @@
 import type { MissionStore, MissionVersion } from './domain-ports.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
 import type { ReviewLoopState, ReviewStatePort } from './ports/review-round.js';
-import { reviewRepairTransitionDecision, type MissionCommand, type ReboundCause, type ReviewRepairTransitionDecision } from '../domain/mission-workflow.js';
+import { reviewPreparationNeeded, reviewRepairTransitionDecision, type MissionCommand, type ReboundCause, type ReviewRepairTransitionDecision } from '../domain/mission-workflow.js';
 import { agentFamily } from '../domain/agents.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
 import { missionId, type Mission } from '../domain/mission.js';
-import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, type Review, type ReviewRound, type ReviewedRevision, type ConfiguredReviewerEligibility } from '../domain/review.js';
+import { bindPreparedReviewRevision, changeRevision, currentReviewRound, pendingApprovalSuccessor, reviewStatus, type Review, type ReviewRound, type ReviewedRevision, type ConfiguredReviewerEligibility } from '../domain/review.js';
 import { planReviewRepairPhases, type ReviewPhase } from '../domain/review-phase-policy.js';
 
 import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
@@ -44,6 +44,20 @@ export function resolvedReviewSuccessor(review: Review | null | undefined): Revi
   return round && !round.decision && review?.rounds.at(-2)?.response ? round : null;
 }
 
+/** A submitted response binds review entry to the resolved candidate. */
+export function resolutionCandidate(mission: Mission): ReviewedRevision | null {
+  // Active repair handoff can still commit remaining repair edits. Its early
+  // transition to review retains the pending marker until submission succeeds.
+  if (mission.status !== 'review' || mission.reviewPreparationPending) { return null; }
+  const { review } = mission;
+  if (!review?.rounds?.length) { return null; }
+  const round = currentReviewRound(review);
+  if (reviewStatus(review) === 'ready-for-next-round' && round.response) {
+    return { ...round.subject, revision: round.response.resultingRevision };
+  }
+  return !reviewPreparationNeeded(mission) ? resolvedReviewSuccessor(review)?.subject ?? null : null;
+}
+
 export function resolvedCandidateError(slug: string, subject: ReviewedRevision, candidate: string | null,
   compare: ChangeIdentityPort['sameReviewedChange']): string | null {
   if (candidate && reviewedChangeCovers(compare, subject, candidate)) { return null; }
@@ -64,7 +78,20 @@ export function pendingTestsRepairHandoff(mission: Mission, worktree: string,
 export function repairHandoffCandidateError(slug: string, round: ReviewRound, candidate: string | null,
   sameReviewedChange: ChangeIdentityPort['sameReviewedChange']): string | null {
   if (candidate && reviewedChangeCovers(sameReviewedChange, round.subject, candidate)) { return null; }
-  return `Review entry for ${slug} handed off the repaired candidate ${round.subject.revision}, but the checkout is now ${candidate ?? 'unreadable'}. Run px review ${slug} to review the current candidate.`;
+  return `Review entry for ${slug} handed off the repaired candidate ${round.subject.revision}, but the checkout is now ${candidate ?? 'unreadable'}. Restore the repaired candidate or run px review ${slug} directly as the operator to review the current candidate.`;
+}
+
+/** Automatic entry must preserve the handoff. Only a direct operator may elect a new tests-repair candidate. */
+export function reviewCandidateHandoffCheck(mission: Mission, worktree: string | null,
+  compare: ChangeIdentityPort['sameReviewedChange'], operatorInvocation?: boolean) {
+  const subject = resolutionCandidate(mission);
+  if (subject) {
+    return { kind: 'candidate-drift' as const, check: (revision: string | null) =>
+      resolvedCandidateError(mission.id, subject, revision, compare) };
+  }
+  const pending = !operatorInvocation && worktree ? pendingTestsRepairHandoff(mission, worktree, compare) : null;
+  return pending ? { kind: 'pending-repair-handoff' as const, check: (revision: string | null) =>
+    repairHandoffCandidateError(mission.id, pending, revision, compare) } : null;
 }
 
 interface VerifiedRepairCandidate {

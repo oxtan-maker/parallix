@@ -1,6 +1,7 @@
 import { repairContractFailure } from '../repair-checkpoint-service.js';
 import { projectReviewRecoveryBoard, projectReviewRecoveryCard, projectWorkflowBoard, projectWorkflowCard } from './workflow-board.js';
 import type { ReviewLivenessReader } from './review-liveness.js';
+import { reviewActionHistoryBlock, type ReviewEntryBlockReader } from '../review-entry-availability.js';
 import type { WorkflowOperationStore } from '../ports/workflow-operation.js';
 import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
 import type { GateState } from './gate-observation.js';
@@ -14,8 +15,7 @@ import { completedApprovalRepair } from '../integrate/test-repair-checkpoints.js
 import type { RepositoryId } from '../../domain/repository.js';
 import type { Review, ReviewedRevision } from '../../domain/review.js';
 import type { SourceFact } from '../contracts.js';
-import type { BoardProjection, BoardMetrics } from './board.js';
-import { buildBoardProjection } from './board.js';
+import { buildBoardProjection, type BoardProjection, type BoardMetrics } from './board.js';
 import {
   projectMissionCard,
   type CommandAvailability,
@@ -31,7 +31,7 @@ import {
   type ObservedExecutionFacts,
   type ProcessLivenessProbe,
 } from '../../domain/execution-activity.js';
-import { noReviewActions, reviewActionFactsByMission } from '../review-action-history.js';
+import { reviewActionFactsReader } from '../review-action-history.js';
 import type { ReviewActionFacts, ReviewActionReadAdapter } from '../ports/review-action-history.js';
 import type { ExecutionActivityReadPort } from '../../application/ports/execution-activity.js';
 
@@ -161,6 +161,8 @@ export interface BoardProjectionOptions {
    */
   changeIdentity?: ChangeIdentityPort;
   changeIdentityForMission?: (_mission: MissionId) => ChangeIdentityPort | null;
+  reviewEntryBlock?: (_mission: Mission, _fresh: boolean, _latestOperation: WorkflowOperation | null) => ReturnType<ReviewEntryBlockReader>;
+  freshReviewCard?: (_mission: MissionId) => Promise<MissionCard | null>;
   /** Recorded review actions and the configured limit; omitted means actions used are unknown, never zero. */
   reviewActions?: ReviewActionReadAdapter;
 }
@@ -275,7 +277,7 @@ export class BoardProjectionBuilder {
         currentWorkByMission.get(mission.id) ?? NO_CURRENT_WORK,
         runningSessions === null ? undefined : sessionByMission.get(mission.id) ?? null,
         owner,
-        actions?.(mission.id) ?? null,
+        actions?.(mission.id),
       );
     }));
 
@@ -310,12 +312,16 @@ export class BoardProjectionBuilder {
    * shared with `build()`, so a focused status answer cannot drift away from
    * the board's own reading of the same mission.
    *
-   * Current work is read for this mission only and reconciled exactly as in
-   * `build()`. Running sessions remain one repository-wide recovery query.
-   *
-   * Returns `null` when the mission does not exist.
+   * Current work is scoped to the mission. Running sessions remain repository-wide.
    */
-  async buildMissionCard(missionId: MissionId): Promise<MissionCard | null> {
+  async buildMissionCard(missionId: MissionId, options: { freshReviewEntry?: boolean } = {}): Promise<MissionCard | null> {
+    if (options.freshReviewEntry && this._options?.freshReviewCard) {
+      return this._options.freshReviewCard(missionId);
+    }
+    return this.readMissionCard(missionId, options.freshReviewEntry);
+  }
+
+  private async readMissionCard(missionId: MissionId, freshReviewEntry: boolean | undefined): Promise<MissionCard | null> {
     this._options?.prepareReads?.();
     const mission = await this._missions.loadMission(missionId);
     if (mission === null) { return null; }
@@ -336,15 +342,15 @@ export class BoardProjectionBuilder {
     }).get(mission.id) ?? NO_CURRENT_WORK;
 
     const liveSession = missionRunningSession(runningSessions, mission.id);
-
-    const card = this.composeCard(
+    const card = await this.composeCard(
       mission,
       reviews.get(mission.id) ?? { review: null, approval: null },
       gateStatus,
       work,
       liveSession,
       owner,
-      actions?.(mission.id) ?? null,
+      actions?.(mission.id),
+      freshReviewEntry,
     );
     return projectReviewRecoveryCard(this.observeCardExecution(card, owner), this._options?.reviewExecution);
   }
@@ -365,14 +371,12 @@ export class BoardProjectionBuilder {
    * One stored-record read per build. An unreadable history is unknown (null), never zero actions;
    * a Mission absent from a readable history has used none.
    */
-  private async reviewActionFacts(): Promise<((id: MissionId) => ReviewActionFacts) | null> {
+  private async reviewActionFacts(): Promise<((id: MissionId) => ReviewActionFacts | null) | undefined> {
     const adapter = this._options?.reviewActions;
-    if (!adapter) { return null; }
+    if (!adapter) { return undefined; }
     try {
-      const limit = adapter.limit;
-      const byMission = reviewActionFactsByMission(await adapter.loadActions(), limit);
-      return id => byMission.get(id) ?? noReviewActions(limit);
-    } catch { return null; }
+      return reviewActionFactsReader(await adapter.loadActions(), id => adapter.limitForMission(id));
+    } catch { return () => null; }
   }
 
   private now(): number { return (this._options?.now ?? Date.now)(); }
@@ -402,7 +406,7 @@ export class BoardProjectionBuilder {
   }
 
   /** The single place operational facts become a card, shared by both routes. */
-  private composeCard(
+  private async composeCard(
     mission: Mission,
     reviewFact: ReviewProjectionFact,
     latestGate: GateState,
@@ -412,8 +416,9 @@ export class BoardProjectionBuilder {
     // "nothing running" that `null` means.
     liveSession: RunningAgentSession | null | undefined,
     owner: WorkflowOperation | null,
-    reviewActions: ReviewActionFacts | null,
-  ): MissionCard {
+    reviewActions: ReviewActionFacts | null | undefined,
+    freshReviewEntry = false,
+  ): Promise<MissionCard> {
     const projectedMission = { ...mission, review: reviewFact.review };
     const contractStop = isClosedMission(mission) ? null
       : repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
@@ -430,7 +435,9 @@ export class BoardProjectionBuilder {
       ownedAction: actionInProgress(owner, work, liveSession),
       reviewActions,
     };
-    return { ...projectMissionCard(projectedMission, facts), missionVersion: this._options?.missionVersion?.(mission) };
+    const reviewEntryBlock = facts.ownedAction || contractStop ? null : reviewActionHistoryBlock(projectedMission, reviewActions)
+      ?? await this._options?.reviewEntryBlock?.(projectedMission, freshReviewEntry, owner);
+    return { ...projectMissionCard(projectedMission, facts), reviewEntryBlock, missionVersion: this._options?.missionVersion?.(mission) };
   }
 
   private approvalFacts(mission: Mission): Pick<MissionOperationalFacts, 'approvalCoverage' | 'approvalRepairReady'> {

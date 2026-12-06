@@ -232,7 +232,7 @@ describe("SC1: approve on an awaiting-review round is authoritative", () => {
     const base = startReview({ change, revision: changeRevision('rev-1') }, reviewer, implementer,
       '2026-08-21T07:00:00.000Z', eligibility);
     const negative = { publicationId: 'old-negative', reviewerId: reviewer, agentFamily: reviewer,
-      revision: changeRevision('rev-1'), decision: 'changes-requested' as const, findings: [],
+      revision: changeRevision('rev-1'), decision: 'changes-requested' as const, findings: parseReviewFindings('## F1 (blocking): held negative'),
       outcome: 'completed' as const, status: 0, publishedAt: '2026-08-21T08:00:00.000Z' };
     const positive = { ...negative, publicationId: 'repaired-approval', revision: changeRevision('rev-2'),
       decision: 'approved' as const, publishedAt: '2026-08-21T09:00:00.000Z' };

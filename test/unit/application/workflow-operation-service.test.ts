@@ -12,7 +12,7 @@ import { completed, failure } from '../../../src/application/contracts.js';
 import { approvedReview, fixtureMission, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
 import { requestReviewIntervention, applyReviewerCommand, currentReviewRound, reviewFindingId } from '../../../src/domain/review.js';
 import { bindReviewOperatorResume } from '../../../src/composition/review-operator-resume.js';
-import { activeWorkflowRequest as request, workflowOperationFixture as fixture } from '../../helpers/workflow-operation-service.js';
+import { activeWorkflowRequest as request, confirmedAbsence, workflowOperationFixture as fixture } from '../../helpers/workflow-operation-service.js';
 
 test('direct rebase admission owns a durable generation without changing the mission lane (TASK-2835)', async () => {
   const f = fixture();
@@ -360,7 +360,7 @@ test('browser review resumes a retained intervention through the same operator c
     assert.equal(result.status, 'accepted', `${shape}: ${JSON.stringify(result)}`);
     const operation = await restarted.operation(shape);
     admitted.push({ command: operation?.command, actor: operation?.actor,
-      permit: operation?.reviewOperatorResume?.recovery.action,
+      permit: [operation?.reviewOperatorResume?.recovery.action, operation?.reviewOperatorResume?.actor],
       invocation: { ...operation?.invocation } });
     await restarted.run(shape, async run => {
       executed.push(run);
@@ -373,8 +373,8 @@ test('browser review resumes a retained intervention through the same operator c
     });
     assert.deepEqual(await restarted.operation(first.operationId), stopped);
   }
-  const expected = { command: 'review:submit', actor: 'operator', permit: 'acknowledge-and-resume', invocation: { command: 'review', args: ['task-one'] } };
-  assert.deepEqual(admitted, [expected, expected]);
+  const expected = { command: 'review:submit', actor: 'operator', invocation: { command: 'review', args: ['task-one'] } };
+  assert.deepEqual(admitted, ['operator', 'board'].map(actor => ({ ...expected, permit: ['acknowledge-and-resume', actor] })));
   assert.deepEqual(executed.map(run => [run.kind, run.actor]), [['review:submit', 'operator'], ['review:submit', 'operator']]);
 });
 
@@ -396,7 +396,7 @@ for (const shape of ['cli', 'browser'] as const) {
     let outcome: string | null = null;
     await f.service.run(shape, async () => {
       const operation = await f.service.operation(shape);
-      const resume = bindReviewOperatorResume(f.store, true, {}, async () => assert.fail('the claimed operation must use its admission'), operation?.reviewOperatorResume);
+      const resume = bindReviewOperatorResume(f.store, true, {}, confirmedAbsence, operation?.reviewOperatorResume);
       outcome = (await resume!.assess('task-one')).outcome;
       return completed({});
     });

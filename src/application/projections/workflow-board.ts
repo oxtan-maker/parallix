@@ -1,9 +1,9 @@
 import { projectExecutionMetrics } from './provider-execution.js';
 import { workflowRecoveryRefusal } from '../../domain/workflow-command-policy.js';
 import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
-import { projectMissionClosure, type MissionCard } from './mission-board.js';
-import { buildBoardProjection, type BoardProjection } from './board.js';
-import { reviewRoundLiveness, type ReviewLivenessReader } from './review-liveness.js';
+import { agentIsWorking, projectMissionClosure, type MissionCard } from './mission-board.js';
+import { attentionAction, attentionReason, buildBoardProjection, type BoardProjection } from './board.js';
+import { reviewRoundLiveness, type ReviewLivenessFacts, type ReviewLivenessReader } from './review-liveness.js';
 import { decideReviewRecovery, reviewRecoveryApplies, type ReviewRecoveryFacts, type ReviewRecoveryReason } from '../review-recovery.js';
 import { approvalRecoveryRequirement } from '../approval-coverage.js';
 import { approvedReviewRepairPending, fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
@@ -52,19 +52,65 @@ function executionEvidence(card: MissionCard, owner: WorkflowOperation): Mission
 }
 
 export async function projectReviewRecoveryCard(card: MissionCard, read?: ReviewLivenessReader): Promise<MissionCard> {
-  if (!read || card.closed) { return card; }
+  if (card.closed) { return card; }
   const facts = recoveryFacts(card);
-  if (!facts) { return card; }
-  const observation = await read(card.id).catch(() => undefined);
+  // Without a reader, a checkpoint blocker outside Review keeps its manual attention path.
+  const hasReviewWork = card.reviewPhase || card.reviewPreparationPending || card.workflowOperation;
+  if (!facts || (!read && !hasReviewWork)) { return withReviewNextAction(card); }
+  const observation = await read?.(card.id).catch(() => undefined);
   const recovery = decideReviewRecovery(card.id, {
     ...facts, workflow: card.workflowOperation ?? observation?.workflow, liveness: observation?.liveness,
   });
-  return { ...card, commands: recovery ? card.commands.map(command => {
-    const reason = workflowRecoveryRefusal(command.command, recovery);
-    return reason ? { ...command, enabled: false, reason } : command;
-  }) : card.commands,
+  return withReviewNextAction({ ...card, reviewRecovery: recovery,
     humanReviewDue: recovery ? null : card.humanReviewDue,
-    reviewLiveness: reviewRoundLiveness(card.reviewPhase, observation?.liveness), reviewRecovery: recovery };
+    reviewLiveness: observedReviewLiveness(card.reviewPhase, observation?.liveness) });
+}
+
+function observedReviewLiveness(phase: MissionCard['reviewPhase'], liveness: ReviewLivenessFacts | undefined) {
+  return reviewRoundLiveness(phase, liveness) ?? (liveness && Object.values(liveness).includes(true) ? 'live' : null);
+}
+
+/** Use the same finalized command and recovery facts as Board attention and Resume. */
+export function reviewNextAction(card: MissionCard): string | null {
+  if (card.closed || (!card.reviewPhase && !card.reviewRecovery)) { return null; }
+  if (card.reviewRecovery) { return card.reviewRecovery.guidance; }
+  return reviewOwnerGuidance(card) ?? reviewAttentionGuidance(card);
+}
+
+function reviewOwnerGuidance(card: MissionCard): string | null {
+  if (card.workflowOperation) {
+    return `Wait for workflow ${card.workflowOperation.id} (${card.workflowOperation.command}) to finish or confirm its stop.`;
+  }
+  const liveReviewers = card.reviewProgress?.reviewers.filter(reviewer => reviewer.state === 'running');
+  if (liveReviewers?.length) {
+    const runs = liveReviewers.map(reviewer => reviewer.runLabel).join(', ');
+    return `Wait for reviewer outcomes from ${runs}. If the coordinator has exited, let the reviewer finish or end the run from its terminal, then confirm absence with px status ${card.id}.`;
+  }
+  if (agentIsWorking(card)) {
+    const owner = card.currentWork?.operationId ?? card.liveSession?.family ?? 'the live review coordinator';
+    return `Wait for ${owner} to finish or confirm that its work has settled.`;
+  }
+  return null;
+}
+
+function reviewAttentionGuidance(card: MissionCard): string {
+  const reason = attentionReason(card);
+  const action = attentionAction(card, reason);
+  if (action && action.kind !== 'manual') { return `${action.operatorOnly ? 'Operator: run' : 'Run'} ${action.display}.`; }
+  if (reason.kind === 'human-review' || reason.kind === 'blocking') { return reason.detail; }
+  return `Inspect px status ${card.id} and resolve what is blocking review before restarting.`;
+}
+
+function withReviewNextAction(card: MissionCard): MissionCard {
+  const recovery = card.reviewRecovery;
+  const waiting = !recovery && card.reviewPhase && agentIsWorking(card);
+  const settled = recovery || waiting ? { ...card, commands: card.commands.map(command => {
+    const reason = recovery ? workflowRecoveryRefusal(command.command, recovery)
+      : command.command === 'review' ? reviewNextAction(card) : null;
+    return reason ? { ...command, enabled: false, reason } : command;
+  }) } : card;
+  const nextAction = reviewNextAction(settled);
+  return settled.reviewProgress && nextAction ? { ...settled, reviewProgress: { ...settled.reviewProgress, nextAction } } : settled;
 }
 
 function recoveryFacts(card: MissionCard): ReviewRecoveryFacts | null {
@@ -82,6 +128,7 @@ function recoveryFacts(card: MissionCard): ReviewRecoveryFacts | null {
 function recoveryReason(card: MissionCard): ReviewRecoveryReason | null {
   if (card.blocker) { return { kind: 'contract-stop', detail: card.nextActionText ?? card.blocker.authorityReason }; }
   if (card.blockerRequiresOperator && card.blockingReason) { return { kind: 'contract-stop', detail: card.blockingReason }; }
+  if (card.reviewEntryBlock) { return { kind: 'contract-stop', detail: card.reviewEntryBlock.detail }; }
   if (card.stoppedWorkflow && !card.reviewHumanStop) {
     const available = (['active:execute', 'review:submit', 'integrate:merge', 'draft:create'] as const)
       .filter(kind => card.commands.some(command => command.enabled && kind.startsWith(`${command.command}:`)));
@@ -107,9 +154,8 @@ function reviewAvailabilityReason(card: MissionCard): ReviewRecoveryReason | nul
 
 /** An unavailable reader cannot establish absence. */
 export async function projectReviewRecoveryBoard(board: BoardProjection, read?: ReviewLivenessReader): Promise<BoardProjection> {
-  if (!read) { return board; }
   const refresh = {};
-  const readForRefresh: ReviewLivenessReader = slug => read(slug, refresh);
+  const readForRefresh: ReviewLivenessReader | undefined = read && (slug => read(slug, refresh));
   const cards = await Promise.all(board.stages.flatMap(stage => stage.cards).map(card => projectReviewRecoveryCard(card, readForRefresh)));
   return { ...board, ...buildBoardProjection(board.repositoryId, cards, board.availableActions, board.operationLog, board.metrics, board.sourceFacts),
     stages: board.stages.map(stage => ({ ...stage, cards: cards.filter(card => card.lane === stage.lane) })) };

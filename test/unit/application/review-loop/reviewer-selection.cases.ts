@@ -4,7 +4,7 @@ import { renderReviewLoopEvent, reviewLoopReporter } from '../../../../src/adapt
 import { selectReviewer, type ReviewerSelectionRequest } from '../../../../src/application/review-loop/reviewer-selection.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import type { ReviewerRoutingPort } from '../../../../src/application/ports/review-round.js';
-import { agentFamily, selectAgent, type AgentSelectionSnapshot } from '../../../../src/domain/agents.js';
+import { agentFamily, selectAgent, type AgentBlock, type AgentSelectionSnapshot } from '../../../../src/domain/agents.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
 
 export function routing(eligible: string[], supported: (_agent: string) => boolean, nominate: (_excluded: ReadonlySet<string>) => string): ReviewerRoutingPort {
@@ -192,20 +192,23 @@ describe("review loop selection", { concurrency: false }, () => {
   test('review-loop snapshot selection skips SQLite-blocked reviewer before any launch (TASK-2351)', async () => {
     const codex = agentFamily('codex');
     const claude = agentFamily('claude');
-    let launchCalls = 0;
-    const snapshot: AgentSelectionSnapshot = {
-      capturedAtMs: 1_000,
-      defaultPolicy: { eligible: [codex, claude], strategy: 'random' },
-      steps: { review: { eligible: [codex, claude], strategy: 'random' } },
-      agents: [
-        { family: codex, launcherAvailable: true, block: { kind: 'until', untilMs: 2_000, reason: 'SQLite limit' } },
-        { family: claude, launcherAvailable: true, block: { kind: 'none' } },
-      ],
-    };
-    const reviewer = selectAgent(snapshot, 'review', { excluded: new Set() });
-    if (reviewer === 'codex') { launchCalls += 1; }
-    assert.equal(reviewer, 'claude');
-    assert.equal(launchCalls, 0, 'blocked codex receives zero launch calls');
+    const blocks = { none: { kind: 'none' }, until: { kind: 'until', untilMs: 2_000, reason: 'SQLite limit' },
+      indefinite: { kind: 'indefinite', reason: 'Operator disabled reviewer' } } satisfies Record<AgentBlock['kind'], AgentBlock>;
+    for (const [launcherAvailable, block, expected] of [
+      [true, blocks.none, codex], [true, blocks.until, claude], [true, blocks.indefinite, claude], [false, blocks.none, claude],
+    ] as const) {
+      const snapshot: AgentSelectionSnapshot = {
+        capturedAtMs: 1_000,
+        defaultPolicy: { eligible: [codex, claude], strategy: 'random' },
+        steps: { review: { eligible: [codex, claude], strategy: 'random' } },
+        agents: [{ family: codex, launcherAvailable, block }, { family: claude, launcherAvailable: true, block: blocks.none }],
+      };
+      const route = select({ implementer: 'custom', dryRun: false, isContinue: true, persisted: { reviewer: codex, round: 1, phase: 'reviewing' } },
+        routing([codex, claude], agent => agent === claude || launcherAvailable && block.kind === 'none', excluded => {
+          return selectAgent(snapshot, 'review', { excluded: new Set([...excluded].map(agentFamily)) });
+        }));
+      assert.equal(route.selected?.reviewer, expected, `launcher=${launcherAvailable}, block=${block.kind}`);
+    }
   });
 });
 

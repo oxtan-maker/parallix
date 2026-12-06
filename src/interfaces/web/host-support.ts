@@ -7,6 +7,7 @@ import { validateWebEditMissionRequest } from './transport-edit-mission.js';
 import { missionVersion } from '../../application/domain-ports.js';
 import type { FastifyReply } from 'fastify';
 import * as crypto from 'node:crypto';
+import { parseAgentRoute } from '../../domain/agents.js';
 import { failure, rejected, type ApplicationOutcome, type Capability } from '../../application/contracts.js';
 import type { BoardCommandDispatcher } from '../../application/controller/board-command.js';
 import { toWebCommandResult, validateWebCreateMissionRequest } from './transport.js';
@@ -189,7 +190,9 @@ export async function dispatchProjectedCommand(reply: FastifyReply, dispatcher: 
   reply.code(200).type('application/json; charset=utf-8').send(result);
 }
 
-/** The transport exposes only a validated family, never launcher options. */
-export function selectedFamilyFields(agent?: string): Pick<BoardCommandRequest, 'agent' | 'pinnedAgent'> {
-  return agent === undefined ? {} : { agent, pinnedAgent: true };
+/** The transport exposes only a validated family or exact route, never launcher options. */
+export function selectedFamilyFields(agent?: string): Pick<BoardCommandRequest, 'agent' | 'agentRoute' | 'pinnedAgent'> {
+  if (agent === undefined) { return {}; }
+  const route = parseAgentRoute(agent);
+  return route ? { agent: route.agent, agentRoute: route, pinnedAgent: true } : { agent, pinnedAgent: true };
 }

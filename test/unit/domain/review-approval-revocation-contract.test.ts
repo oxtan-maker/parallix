@@ -36,6 +36,8 @@ import {
 import { BoardProjectionBuilder, type ReviewProjectionFact } from '../../../src/application/projections/board-readers.js';
 import { type StatusResult } from '../../../src/application/status-command-use-case.js';
 import { createStatusBoardAdapter } from '../../../src/adapters/cli/commands/status-adapter.js';
+import { showReviewStatus } from '../../../src/adapters/review/review-commands.js';
+import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
 import { renderStatus, statusJson } from '../../../src/interfaces/cli/status.js';
 import {
   assessApprovalCoverage,
@@ -540,15 +542,15 @@ describe("stand down", { concurrency: false }, () => {
     ConfiguredReviewerEligibility.fromReviewStep({ eligible: [agentFamily('custom')], strategy: 'random' }),
   ), { type: 'approve', revision: changeRevision('a1a1a1a'), decidedAt: '2026-09-22T00:01:00Z', comment: 'looks right', source: { kind: 'local' } });
 
-  function statusMission(review: Review): Mission {
+  function statusMission(review: Review, inReview: boolean): Mission {
     return {
       id: statusId, repositoryId: repositoryId('parallix'), title: 'Stale approval', labels: missionLabels([]),
-      status: 'integration', closedAt: null, assignee: agentFamily('codex'), checkpoints: [], review, netEngineeringLines: null,
+      status: inReview ? 'review' : 'integration', closedAt: null, assignee: agentFamily('codex'), checkpoints: [], review, netEngineeringLines: null,
     } as Mission;
   }
 
-  function statusBuilder(review: Review, identity?: ChangeIdentityPort) {
-    const record = statusMission(review);
+  function statusBuilder(review: Review, identity?: ChangeIdentityPort, owner?: WorkflowOperation) {
+    const record = statusMission(review, Boolean(owner));
     const fact: ReviewProjectionFact = { review, approval: null };
     return new BoardProjectionBuilder(
       { async loadAllMissions() { return [record]; }, async loadMission() { return record; }, getSourceFacts: () => [] },
@@ -557,7 +559,10 @@ describe("stand down", { concurrency: false }, () => {
       { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return null; } },
       { async loadRepositoryId() { return repositoryId('parallix'); }, async loadHeadCommit() { return 'x'; } },
       { async loadOperationLog() { return []; } },
-      identity ? { changeIdentity: identity } : {},
+      { changeIdentity: identity,
+        workflowOperations: owner ? { latest: async () => owner, latestByMission: async () => [owner] } : undefined,
+        reviewExecution: async () => ({ workflow: owner ?? null,
+          liveness: { workflow: Boolean(owner), coordinator: Boolean(owner), execution: Boolean(owner), reviewer: false } }) },
     );
   }
 
@@ -567,8 +572,8 @@ describe("stand down", { concurrency: false }, () => {
     changeIdentity: (revision) => (revision === 'a1a1a1a' ? 'approved-change' : 'rescoped-change'),
   };
 
-  async function statusOf(review: Review, identity?: ChangeIdentityPort) {
-    const board = createStatusBoardAdapter({ buildProjectionFn: async () => statusBuilder(review, identity) });
+  async function statusOf(review: Review, identity?: ChangeIdentityPort, builder = statusBuilder(review, identity)) {
+    const board = createStatusBoardAdapter({ buildProjectionFn: async () => builder });
     const missionData = await board.getMissionData(statusId, '/repo');
     const result: StatusResult = {
       branch: 'mission/task-2555', worktree: '/repo', rebaseInfo: null, slug: statusId, missionData, prInfo: null,
@@ -586,7 +591,7 @@ describe("stand down", { concurrency: false }, () => {
     assert.equal(json.review.approvalCoverage.approvedRevision, 'a1a1a1a');
     assert.equal(json.review.approvalCoverage.landedRevision, 'b2b2b2b');
     assert.match(text, /Approval no longer covers the branch: Approval from round 1 covers revision a1a1a1a/);
-    assert.match(text, /Start the fresh round: px review task-2555/);
+    assert.match(text, /Review recovery \(operator-decision\): .*Run px review task-2555 directly as the operator/);
     // Not a request for changes: the disposition stays APPROVED and no finding is listed.
     assert.equal(json.review.disposition, 'APPROVED');
     assert.doesNotMatch(text, /finding:/);
@@ -596,6 +601,36 @@ describe("stand down", { concurrency: false }, () => {
     const card = await statusBuilder(statusApproved, rebasedAndRescoped).buildMissionCard(statusId);
     assert.equal(card?.approvalCoverage?.kind, 'stale');
     assert.ok(card?.flags.some((flag) => /approval no longer covers the branch/.test(flag)));
+  });
+
+  test('stale approval remains evidence while status waits for owned work (TASK-2882.01 F24)', async () => {
+    const round = statusApproved.rounds[0];
+    const reviewed: Review = { ...statusApproved, rounds: [{ ...round, reviewerPolicy: {
+      revision: round.subject.revision, mode: 'one-independent' as const, selected: [round.reviewer],
+      independentAvailable: 1, requiredApprovals: 1, unavailable: [], rerouted: [], fallbackReason: null,
+    } }] };
+    const owner: WorkflowOperation = { id: 'existing-review-workflow', repositoryId: repositoryId('parallix'), missionId: statusId,
+      requestKey: 'existing', command: 'review:submit', generation: 1, phase: 'executing', providerStarted: true,
+      agent: 'codex', reviewer: null, originalStatus: 'review', previousAssignee: null, owner: null,
+      createdAt: round.startedAt, updatedAt: round.startedAt, reason: null };
+    const builder = statusBuilder(reviewed, rebasedAndRescoped, owner);
+    const card = await builder.buildMissionCard(statusId);
+    const guidance = card?.reviewProgress?.nextAction;
+    assert.ok(guidance);
+    assert.match(guidance, /Wait for workflow existing-review-workflow .*finish or confirm its stop/);
+    assert.equal(card?.commands.find(command => command.command === 'review')?.enabled, false);
+
+    const { text } = await statusOf(reviewed, rebasedAndRescoped, builder);
+    assert.ok(text.includes(`Next action: ${guidance}`));
+    assert.match(text, /Approval no longer covers the branch: .*b2b2b2b/);
+    assert.doesNotMatch(text, /Start the fresh round|px review task-2555/);
+
+    const reviewLines: string[] = [];
+    await showReviewStatus(statusId, { log: line => reviewLines.push(line), resolveWorktreeFn: () => '/fixture',
+      readReviewStateFn: async () => ({ round: 1, phase: 'approved', disposition: 'APPROVED' }) as never,
+      readReviewCard: () => builder.buildMissionCard(statusId) });
+    assert.ok(reviewLines.some(line => line.includes(guidance)));
+    assert.doesNotMatch(reviewLines.join('\n'), /px review task-2555/);
   });
 
   test('an approval that still covers its branch is reported as covering, with no flag', async () => {

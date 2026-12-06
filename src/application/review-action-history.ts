@@ -1,4 +1,5 @@
 import { failureReason, recognizedFailureReason } from '../domain/failure-reason.js';
+import type { MissionId } from '../domain/mission.js';
 import type { OperationalHistoryEntry } from './ports/operation-history.js';
 import {
   REVIEW_ACTION_STARTED_EVENT,
@@ -63,19 +64,16 @@ export function isReviewActionLimitHit(action: ReviewActionStarted): boolean {
 }
 
 /** Actions used and the latest stored limit hit per Mission, read from the recorded starts only. */
-export function reviewActionFactsByMission(actions: readonly ReviewActionStarted[],
-  limit: number | null): ReadonlyMap<string, ReviewActionFacts> {
-  const byMission = new Map<string, ReviewActionFacts>();
+export function reviewActionFactsReader(actions: readonly ReviewActionStarted[],
+  limitForMission: (_mission: MissionId) => number | null): (_mission: MissionId) => ReviewActionFacts {
+  const byMission = new Map<MissionId, Omit<ReviewActionFacts, 'limit'>>();
   for (const action of actions) {
     const prior = byMission.get(action.missionId);
     const hit = isReviewActionLimitHit(action) ? action : null;
     const latestHit = hit && (!prior?.limitHit || hit.actionSequence > prior.limitHit.actionSequence)
       ? { actionSequence: hit.actionSequence, limit: hit.configuredLimit, recordedAt: hit.recordedAt }
       : prior?.limitHit ?? null;
-    byMission.set(action.missionId, { used: Math.max(prior?.used ?? 0, action.actionSequence), limit, limitHit: latestHit });
+    byMission.set(action.missionId, { used: Math.max(prior?.used ?? 0, action.actionSequence), limitHit: latestHit });
   }
-  return byMission;
+  return id => ({ ...(byMission.get(id) ?? { used: 0, limitHit: null }), limit: limitForMission(id) });
 }
-
-/** A Mission whose history was read and holds no action start has used none; that is known, not missing. */
-export const noReviewActions = (limit: number | null): ReviewActionFacts => ({ used: 0, limit, limitHit: null });

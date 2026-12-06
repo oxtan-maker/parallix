@@ -108,7 +108,7 @@ if (process.argv[2] === '--fixture-public') {
   const configuration = resolveProcessConfiguration();
   const graph = await createGraph(root, undefined, { configuration });
   const owned = await composeWorkflowOperations(root, configuration, graph.presentationCapabilities!.commandController,
-    path.join(root, 'parallix.db'), async () => 'codex', { command: process.execPath, args: [...process.execArgv, import.meta.filename] });
+    path.join(root, 'parallix.db'), async () => 'codex', { cli: { command: process.execPath, args: [...process.execArgv, import.meta.filename] } });
   // Keep the real foreground wrapper, admission, workers and process boundaries;
   // substitute only the command body with the fixture's held preflight.
   const controller = { dispatch: (request: import('../../src/application/controller/board-command.js').BoardCommandRequest) =>
@@ -125,7 +125,7 @@ if (process.argv[2] === '--fixture-public') {
   const graph = await createGraph(root, undefined, { configuration });
   const cli = { command: process.execPath, args: [...process.execArgv, import.meta.filename] };
   const owned = await composeWorkflowOperations(root, configuration, graph.presentationCapabilities!.commandController,
-    path.join(root, 'parallix.db'), async () => 'codex', cli);
+    path.join(root, 'parallix.db'), async () => 'codex', { cli });
   const transact = owned.operations.transaction.bind(owned.operations);
   owned.operations.transaction = async work => {
     const result = await transact(work);
@@ -146,7 +146,7 @@ if (process.argv[2] === '--fixture-public') {
   const root = process.argv[3]; const slug = process.argv[4]; const configuration = resolveProcessConfiguration();
   const graph = await createGraph(root, undefined, { configuration });
   const owned = await composeWorkflowOperations(root, configuration, graph.presentationCapabilities!.commandController,
-    path.join(root, 'parallix.db'), async () => 'codex', { command: process.execPath, args: [...process.execArgv, import.meta.filename] });
+    path.join(root, 'parallix.db'), async () => 'codex', { cli: { command: process.execPath, args: [...process.execArgv, import.meta.filename] } });
   try {
     const { default: active } = await import('../../src/adapters/cli/commands/active.js');
     if (process.argv[2] === '--fixture-cli-lead') {

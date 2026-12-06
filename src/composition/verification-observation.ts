@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { verificationObservationContext } from '../adapters/verification/verification-proof-inputs.js';
 import { authorizedOperationGeneration, authorizedOperationId } from '../application/ports/mission-write-authorization.js';
-import { configureVerificationObservation, VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement,
+import { configureVerificationObservation, isDirectVerification, VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement,
   type VerificationObservationPort, type VerificationOperationContext } from '../application/ports/verification-observation.js';
 import type { OperationalHistoryRepository } from '../application/ports/operation-history.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
@@ -22,7 +22,8 @@ export function createVerificationObservation(history: OperationalHistoryReposit
     const operationId = typeof operationContext === 'string' ? operationContext : operationContext?.id ?? null;
     const operationGeneration = typeof operationContext === 'object' && operationContext ? operationContext.generation : null;
     const sourceId = typeof operationContext === 'object' && operationContext ? operationContext.sourceId : operationId ? id : null;
-    const dependencies = input.dependencies ?? await observedGateDependencies(history, input, context.repositoryId, context.missionId);
+    const dependencies = input.dependencies ?? await observedGateDependencies(history, input, context.repositoryId, context.missionId,
+      operationId);
     let value: VerificationMeasurement = { ...context,
       id, operationId, operationGeneration, sourceId, batchId: input.batchId,
       gate: input.gate, command: input.command, phase: input.phase, after: input.after,
@@ -41,15 +42,18 @@ export function createVerificationObservation(history: OperationalHistoryReposit
 
 /** Resolve configured predecessors and the last failed same-gate attempt from durable history. */
 async function observedGateDependencies(history: OperationalHistoryRepository, input: Parameters<VerificationObservationPort['begin']>[0],
-  repositoryId: string, missionId: string | null): Promise<readonly string[] | null> {
+  repositoryId: string, missionId: string | null, operationId: string | null): Promise<readonly string[] | null> {
   if (!history.findByType) { return null; }
   let entries: readonly import('../application/ports/operation-history.js').OperationalHistoryEntry[];
   try { entries = await history.findByType(VERIFICATION_MEASUREMENT_EVENT); } catch { return null; }
   const latest = new Map<string, VerificationMeasurement>();
+  const direct = isDirectVerification({ phase: input.phase, operationId });
   for (const entry of entries) {
     try {
       const value = JSON.parse(entry.eventData) as VerificationMeasurement;
-      if (value.repositoryId === repositoryId && value.missionId === missionId) { latest.set(value.id, value); }
+      if (value.repositoryId === repositoryId && value.missionId === missionId && isDirectVerification(value) === direct) {
+        latest.set(value.id, value);
+      }
     } catch { /* An unreadable historical row cannot become a causal link. */ }
   }
   const ordered = [...latest.values()].sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.id.localeCompare(b.id));

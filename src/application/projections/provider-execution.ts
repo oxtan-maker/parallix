@@ -166,9 +166,7 @@ function projectLiveReviewerRuns(progress: ReviewProgress | null, execution: Pro
     claimed.add(live.runId);
     return { ...reviewer, runId: live.runId, runLabel: live.runId, state: 'running' as const };
   });
-  const outstanding = reviewers.filter(reviewer => reviewer.state !== 'completed').length;
-  return { ...progress, reviewers, nextAction: reviewers.some(reviewer => reviewer.state === 'running')
-    ? `Wait for ${outstanding} reviewer outcome${outstanding === 1 ? '' : 's'}.` : progress.nextAction };
+  return { ...progress, reviewers };
 }
 
 /** Apply one provider observation to a card, including its live reviewer overlay. */

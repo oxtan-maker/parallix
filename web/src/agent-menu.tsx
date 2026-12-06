@@ -16,13 +16,12 @@ const choiceKey = ({ family, route }: WebAgentAvailability) => route ? agentRout
 
 function AgentMenuRow({ family, onSelect, onClearBlock, clearingBlock }: {
   family: WebAgentAvailability;
-  onSelect: (_family: string) => void;
+  onSelect: (_choice: string) => void;
   onClearBlock?: (_target: WebAgentBlockTarget) => void;
   clearingBlock: boolean;
 }) {
   const isAvailable = available(family);
-  // Board commands accept family choices. Route rows show policy availability.
-  const canSelect = isAvailable && !family.route;
+  const canSelect = isAvailable;
   const blocked = hasActiveBlock(family);
   const target = { family: family.family, ...(family.blockRoute && { route: family.blockRoute }) };
   const choice = choiceKey(family);
@@ -31,7 +30,7 @@ function AgentMenuRow({ family, onSelect, onClearBlock, clearingBlock }: {
     <button type="button" role="menuitem" disabled={!canSelect}
       onClick={(event) => {
         event.stopPropagation();
-        if (canSelect) { onSelect(family.family); }
+        if (canSelect) { onSelect(choice); }
       }}
       style={{ display: 'block', width: '100%', textAlign: 'left', padding: 8, background: 'transparent', border: 0, color: isAvailable ? 'inherit' : '#8a95a2', cursor: canSelect ? 'pointer' : 'not-allowed', overflowWrap: 'anywhere' }}>
       {label} — {isAvailable ? 'available' : family.reason ?? (blocked ? 'blocked' : 'unavailable')}

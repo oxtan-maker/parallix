@@ -75,7 +75,7 @@ test('agent menu keyboard navigation and Escape restore action focus without a c
   } finally { await page.close(); }
 });
 
-test('implementation menu shows each route’s availability and dispatches only family choices (px-0097.06)', async () => {
+test('implementation menu shows each route’s availability and dispatches the exact available route (px-0097.06, px-0097.11)', async () => {
   const board = familyBoard();
   const codex = board.agentAvailability[0];
   const page = await renderBoard({ board: { ...board, agentAvailability: [{
@@ -92,12 +92,12 @@ test('implementation menu shows each route’s availability and dispatches only 
     assert.match(items[1].textContent, /codex:openai\/one — usage blocked/);
     assert.equal(items[1].disabled, true);
     assert.match(items[2].textContent, /codex:openai\/vendor\/two — available/);
-    assert.equal(items[2].disabled, true);
-    await act(async () => { items[1].click(); items[2].click(); });
+    assert.equal(items[2].disabled, false);
+    await act(async () => { items[1].click(); });
     assert.equal(page.calls.length, 0);
-    await act(async () => { items[0].click(); });
+    await act(async () => { items[2].click(); });
     assert.equal(page.calls.length, 1);
-    assert.equal(payload(page.calls).agent, 'codex');
+    assert.equal(payload(page.calls).agent, 'codex:openai/vendor/two');
   } finally { await page.close(); }
 });
 

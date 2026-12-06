@@ -10,8 +10,9 @@ import { createMissionApplicationServices } from './mission-services.js';
 export function createCliServiceScope(rootDir: string, configuration: ParallixConfiguration) {
   const openServices = (root: string, progress?: Parameters<typeof createProductionApplicationServices>[1], options: Omit<ProductionApplicationServiceOptions, 'configuration'> = {}) =>
     createProductionApplicationServices(root, progress, { ...options, configuration });
-  const openWorkflowServices = async (root: string, progress?: Parameters<typeof createProductionApplicationServices>[1]) =>
-    attachWorkflowOperations(root, configuration, await openServices(root, progress), false, progress);
+  const openWorkflowServices = async (root: string, progress?: Parameters<typeof createProductionApplicationServices>[1],
+    reviewAdmission?: Parameters<typeof attachWorkflowOperations>[5]) =>
+    attachWorkflowOperations(root, configuration, await openServices(root, progress), false, progress, reviewAdmission);
   const withGraph = async (
     invoke: (_services: Awaited<ReturnType<typeof createProductionApplicationServices>>) => unknown,
     options: Omit<ProductionApplicationServiceOptions, 'configuration'> = {},

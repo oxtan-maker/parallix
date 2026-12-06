@@ -105,14 +105,14 @@ function verifyMissionLocation(missionDir: string | null, slug: string, current:
   log(fmt.status('FAIL', `Branch: current branch is ${fmt.branch(current)}, expected ${fmt.branch(branch)}`));
 }
 
-async function runReviewerGate(area: string, rootDir: string, skipped: boolean, verdict: ReviewVerdict, deps: { runVerificationGateFn: typeof runVerificationGate; runFn: NonNullable<Parameters<typeof runVerificationGate>[1]>['runFn']; log: (_msg: string) => void }): Promise<void> {
+async function runReviewerGate(area: string, slug: string, rootDir: string, skipped: boolean, verdict: ReviewVerdict, deps: { runVerificationGateFn: typeof runVerificationGate; runFn: NonNullable<Parameters<typeof runVerificationGate>[1]>['runFn']; log: (_msg: string) => void }): Promise<void> {
   const { runVerificationGateFn, runFn, log } = deps;
   if (skipped) {
     log(fmt.status('WARN', `Verification gate skipped (--no-gate) for area ${area}`));
     return;
   }
   log(`Running reviewer gate: ${fmt.command(formatVerificationCommand(area, rootDir))}`);
-  const result = await observeVerificationCommand({ root: rootDir, mission: '', batchId: randomUUID(), gate: 'reviewer-verification',
+  const result = await observeVerificationCommand({ root: rootDir, mission: slug, batchId: randomUUID(), gate: 'reviewer-verification',
     command: formatVerificationCommand(area, rootDir), phase: 'review', after: [] },
     () => runVerificationGateFn(area, { rootDir, stdio: 'inherit', runFn }));
   if (result.status === 0) {
@@ -182,7 +182,7 @@ export async function verifyReview(
   verifyReviewPullRequest(pr, { providerEnabled, taskResolution, taskStatus, virtualStatus, branch, slug }, verdict, log);
 
   if (missionDir) {
-    await runReviewerGate(findMissionAreaFn(missionDir), rootDir, Boolean(skipGate || options.skipGate), verdict, { runVerificationGateFn, runFn, log });
+    await runReviewerGate(findMissionAreaFn(missionDir), slug, rootDir, Boolean(skipGate || options.skipGate), verdict, { runVerificationGateFn, runFn, log });
   }
   if (taskResolution.ok) {
     logAcceptanceChecklist(getAcceptanceCriteriaFn(taskResolution.taskFile!), log);

@@ -92,13 +92,13 @@ test('replica pools validate arbitrary sizes and reject malformed descriptors (p
 });
 
 test('self-development binds two distinct Pi targets and retains admission when the pool is removed (px-0103.02)', () => {
-  const logical = 'qwen4-35b-a3b';
+  const logical = 'qwen4-35b-a3b-ud-iq4_xs';
   assert.equal(resolveCustomRunner(repoRoot), 'pi');
   assert.equal(resolveAgentModel('custom', repoRoot), logical);
   assert.equal(resolveMaxConcurrentCustom(repoRoot), 2);
   assert.deepEqual(resolveReplicaPool(repoRoot, logical), [
-    { id: 'qwen4-gpu0', model: 'vllm/qwen4-gpu0', capacity: 1 },
-    { id: 'qwen4-gpu1', model: 'vllm/qwen4-gpu1', capacity: 1 },
+    { id: 'qwen4-gpu0', model: 'strata-gpu0/qwen4-35b-a3b-ud-iq4_xs', capacity: 1 },
+    { id: 'qwen4-gpu1', model: 'strata-gpu1/qwen4-35b-a3b-ud-iq4_xs', capacity: 1 },
   ]);
   const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'workflow.config.json'), 'utf8'));
   delete config.adapters.agents.replicaPools;

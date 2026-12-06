@@ -34,6 +34,12 @@ export interface VerificationMeasurement {
     readonly controlledComparisons?: readonly import('./verification-profile.js').ControlledVerificationComparison[] } | null;
 }
 export const VERIFICATION_MEASUREMENT_EVENT = 'verification.attempt';
+
+/** Direct verification can run in a mission checkout without belonging to its workflow. */
+export function isDirectVerification(value: Pick<VerificationMeasurement, 'phase' | 'operationId'>): boolean {
+  return value.phase === 'verification' && !value.operationId;
+}
+
 export interface VerificationObservationInput {
   readonly root: string; readonly mission: string; readonly batchId: string;
   readonly gate: string; readonly command: string; readonly phase: string;

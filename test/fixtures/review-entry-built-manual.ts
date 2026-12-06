@@ -1,5 +1,5 @@
 // Manual built-artifact probe. Runs build/px.mjs (run `npm run build` first)
-// against a disposable Git/SQLite fixture holding the TASK-2789 shape: an active
+// against a disposable Git/SQLite fixture holding a settled-repair shape: an active
 // Mission whose round awaits review, with retained integration-repair history.
 // The agent launcher is a PATH shim that exits 0; Git, shell checks and SQLite are real.
 // Run: node --import tsx --import ./test/bootstrap-parallix-home.ts test/fixtures/review-entry-built-manual.ts
@@ -8,43 +8,662 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { seedRetainedRepair } from './review-repair-recovery.js';
 import { captureRecoveryEvidence } from '../../src/application/recovery-evidence.js';
 import { missionVersion } from '../../src/application/domain-ports.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
-import { applyReviewerCommand, reviewFindingId } from '../../src/domain/review.js';
-import { openRepairFixture } from '../lib/integration-repair-fixture.js';
+import { applyImplementerCommand, applyReviewerCommand, changeRevision, currentReviewRound, recordReviewerResult, reviewFindingId, reviewStatus, revokeApprovedDecision } from '../../src/domain/review.js';
+import { replaceUnavailableReviewer } from '../../src/domain/reviewer-policy.js';
+import { recordApprovalSuperseded } from '../../src/domain/approval-coverage.js';
+import { fixturePolicyBinding, openRepairFixture } from '../lib/integration-repair-fixture.js';
 import { reviewJoinPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
 import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
+import { SqliteBlocklistRepository } from '../../src/adapters/sqlite/blocklist-repository.js';
+import { OperationalHistoryService } from '../../src/application/services/operational-history-service.js';
 import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../src/application/ports/verification-policy.js';
+import { REVIEW_ACTION_STARTED_EVENT } from '../../src/application/ports/review-action-history.js';
 import { REVIEW_START_DECISION_EVENT } from '../../src/application/verification-policy/review-start-decision.js';
 import { verifiedRepairReceipt } from '../../src/domain/repair-coverage.js';
+import { SqliteWorkflowOperationStore } from '../../src/adapters/sqlite/workflow-operation-store.js';
+import { chromium } from 'playwright-core';
+import { once } from 'node:events';
+import { until } from './workflow-board.js';
+import { agentFamily } from '../../src/domain/agents.js';
+import { missionId } from '../../src/domain/mission.js';
+import { configureMissionWriteAuthorization } from '../../src/application/ports/mission-write-authorization.js';
+import { RepairCheckpointService } from '../../src/application/repair-checkpoint-service.js';
 
 const BUILT = path.resolve('build/px.mjs');
 const exec = promisify(execFile);
 
-function builtEnvironment(t: TestContext, codexStub?: string): NodeJS.ProcessEnv {
+function builtEnvironment(t: TestContext, codexStub?: string, claudeUnavailable = false): NodeJS.ProcessEnv {
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), 'px-shim-'));
   t.after(() => { fs.rmSync(shim, { recursive: true, force: true }); });
   for (const name of ['opencode', 'pi', 'claude', 'codex']) {
-    const script = name === 'codex' && codexStub ? codexStub : '#!/bin/sh\necho "shim $0 $*" >&2\nexit 0\n';
+    const script = name === 'codex' && codexStub ? codexStub
+      : name === 'claude' && claudeUnavailable ? '#!/bin/sh\nexit 9\n' : '#!/bin/sh\necho "shim $0 $*" >&2\nexit 0\n';
     fs.writeFileSync(path.join(shim, name), script, { mode: 0o755 });
   }
   return { ...process.env, PATH: `${shim}:${process.env.PATH}`, PARALLIX_NO_BUBBLEWRAP: '1' };
 }
 
-function approvingReviewer(slug: string): string {
+function approvingReviewer(slug: string, reviewer = 'codex'): string {
   return [
     '#!/bin/sh',
     'if [ "$1" = --help ] || [ "$1" = --version ]; then echo "codex stub"; exit 0; fi',
     'mkdir -p .workflow',
     'git rev-parse HEAD >> .workflow/reviewer-dispatches',
-    `exec "${process.execPath}" "${BUILT}" verdict approve --slug "${slug}" --actor codex --comment 'Disposable reviewer approval'`,
+    `exec "${process.execPath}" "${BUILT}" verdict approve --slug "${slug}" --actor ${reviewer} --comment 'Disposable reviewer approval'`,
   ].join('\n');
+}
+
+for (const entry of ['lead', 'board', 'operator-only', 'candidate-drift', 'reviewer-block', 'settled-reviewer-block',
+  'divergent-routing', 'launcher-unavailable', 'worker-launcher-refusal', 'action-limit', 'worker-budget-refusal', 'slow-reviewers',
+  'retained-gate-with-reviewer-block', 'operator-tests-handoff', 'lead-worker-budget-refusal', 'overlapping-launcher-change',
+  'same-mission-launcher-change', 'recorded-review-settlement', 'unreadable-action-history', 'missing-retained-capture'] as const) {
+  test(`admitted settled review through ${entry} (TASK-2882.01)`, { timeout: 60000 }, async t => {
+    const approvalControl = entry === 'operator-only';
+    const workerBudgetRefusal = entry === 'worker-budget-refusal';
+    const leadBudgetRefusal = entry === 'lead-worker-budget-refusal';
+    const operatorTestsHandoff = entry === 'operator-tests-handoff';
+    const overlappingLauncherChange = entry === 'overlapping-launcher-change';
+    const sameMissionOverlap = entry === 'same-mission-launcher-change';
+    const launcherChange = overlappingLauncherChange || sameMissionOverlap;
+    const recordedSettlement = entry === 'recorded-review-settlement';
+    const workerRefusal = entry === 'worker-launcher-refusal' || workerBudgetRefusal;
+    const profileLauncher = entry === 'launcher-unavailable' || entry === 'worker-launcher-refusal';
+    const divergentRouting = entry === 'divergent-routing';
+    const slowReviewers = entry === 'slow-reviewers';
+    const unreadableHistory = entry === 'unreadable-action-history';
+    const missingCapture = entry === 'missing-retained-capture';
+    const evidenceRefusal = unreadableHistory || missingCapture;
+    const retainedGate = entry === 'retained-gate-with-reviewer-block' || missingCapture;
+    const undecided = entry === 'reviewer-block' || profileLauncher || workerBudgetRefusal || entry === 'action-limit'
+      || divergentRouting || retainedGate || recordedSettlement;
+    const staleResume = !divergentRouting && !retainedGate && !recordedSettlement
+      && (undecided || entry === 'candidate-drift' || entry === 'settled-reviewer-block');
+    const gateCommand = 'test -f feature.txt';
+    const fixture = await openRepairFixture({ slug: 'px-9878', state: 'undecided-review', recordBaseline: true,
+      ...(entry === 'action-limit' ? { reviewActionLimit: 1 } : {}),
+      gateCommand, verificationPolicy: fixturePolicyBinding() });
+    t.after(() => fixture.close());
+    const before = await fixture.load();
+    assert.equal(before.closedAt, null);
+    const { slug, worktree, repo, approvedRevision, stateHome } = fixture;
+    if (entry === 'action-limit') {
+      const base = path.join(repo, 'workflow.config.json');
+      fs.writeFileSync(base, JSON.stringify({ ...JSON.parse(fs.readFileSync(base, 'utf8')), reviewActionLimit: 40 }));
+    }
+    const roundOne = slowReviewers
+      ? { ...before.review!.rounds[0], implementer: agentFamily('codex'), reviewer: agentFamily('claude') }
+      : before.review!.rounds[0];
+    const started: NonNullable<typeof before.review> = { ...before.review!, rounds: [{ ...roundOne, reviewerPolicy: {
+      revision: roundOne.subject.revision, mode: 'one-independent' as const, selected: [roundOne.reviewer],
+      independentAvailable: 1, requiredApprovals: 1, unavailable: [], fallbackReason: null,
+    } }] };
+    const decidedAt = '2026-09-20T11:00:00Z';
+    const findingId = reviewFindingId('settled-repair');
+    const decision = applyReviewerCommand(started, approvalControl || retainedGate || operatorTestsHandoff
+      ? { type: 'approve', decidedAt, comment: 'Prior approval on the old candidate', revision: changeRevision(approvedRevision), source: { kind: 'local' } }
+      : { type: 'request-changes', decidedAt, comment: 'Repair the candidate', revision: changeRevision(approvedRevision),
+        findings: [{ id: findingId, summary: 'Repair the candidate', location: null }] });
+    const moveCandidate = (content: string) => {
+      fs.writeFileSync(path.join(worktree, 'feature.txt'), content);
+      fixture.git(worktree, ['add', 'feature.txt']);
+      fixture.git(worktree, ['commit', '-qm', 'Commit a different review candidate']);
+    };
+    if (!undecided) { moveCandidate('repaired feature\n'); }
+    if (entry === 'reviewer-block' || entry === 'settled-reviewer-block' || profileLauncher || divergentRouting || launcherChange || recordedSettlement) {
+      fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{"custom":true}}\n');
+    }
+    if (divergentRouting) {
+      const basePolicy = path.join(repo, 'config', 'agents.json');
+      const policy = JSON.parse(fs.readFileSync(basePolicy, 'utf8'));
+      policy.steps.review.eligible = ['claude'];
+      fs.writeFileSync(basePolicy, JSON.stringify(policy));
+    }
+    if (slowReviewers) {
+      const missionPolicy = path.join(worktree, 'config', 'agents.json');
+      const policy = JSON.parse(fs.readFileSync(missionPolicy, 'utf8'));
+      policy.steps.review.eligible = ['claude', 'vibe', 'custom', 'qwen'];
+      fs.writeFileSync(missionPolicy, JSON.stringify(policy));
+      moveCandidate('review candidate with four eligible reviewer routes\n');
+      fixture.git(worktree, ['add', 'config/agents.json']);
+      fixture.git(worktree, ['commit', '-qm', 'Configure four eligible reviewer routes']);
+    }
+    const candidate = fixture.git(worktree, ['rev-parse', 'HEAD']);
+    let review = operatorTestsHandoff ? revokeApprovedDecision(recordApprovalSuperseded(decision, {
+      supersededAt: '2026-09-20T12:00:00Z', supersedingRevision: candidate, recordedBy: 'workflow',
+    }), 1, {
+      revokedAt: '2026-09-20T12:01:00Z', revokedBy: 'workflow', reason: 'Tests repair completed',
+      cause: { kind: 'completed-tests-repair' },
+    }) : retainedGate ? revokeApprovedDecision(decision, 1, {
+      revokedAt: '2026-09-20T12:00:00Z', revokedBy: 'workflow', reason: 'Gate failed',
+      cause: { kind: 'integration-gate-failure', gate: gateCommand, command: null, log: null },
+    }) : undecided ? started : approvalControl ? decision : applyImplementerCommand(decision, { type: 'submit-resolution',
+      respondedAt: '2026-09-20T12:00:00Z', resultingRevision: changeRevision(candidate),
+      resolutions: [{ findingId, kind: 'fixed', evidence: 'feature.txt' }] });
+    if (recordedSettlement) {
+      const current = currentReviewRound(review);
+      const unavailable = agentFamily('claude');
+      const revision = changeRevision(candidate);
+      review = { ...review, rounds: [{ ...current, reviewerPolicy: { ...current.reviewerPolicy!, revision,
+        mode: 'two-independent', selected: [current.reviewer, unavailable], requiredApprovals: 2, independentAvailable: 2 } }] };
+      review = recordReviewerResult(review, { publicationId: 'held-before-policy-reduction', reviewerId: current.reviewer,
+        agentFamily: current.reviewer, revision, decision: 'approved', findings: [], outcome: 'completed', status: 0, publishedAt: decidedAt });
+      const policy = replaceUnavailableReviewer(review, revision, unavailable, 'Launcher failed before exit', {
+        eligible: () => [current.reviewer], nominate: () => null, runnable: () => ({ supported: false, detail: 'unavailable' }),
+      });
+      assert.equal(policy?.requiredApprovals, 1);
+      review = { ...review, rounds: [{ ...currentReviewRound(review), reviewerPolicy: policy! }] };
+    }
+    assert.equal(reviewStatus(review), undecided || operatorTestsHandoff ? 'awaiting-review' : approvalControl ? 'approved' : 'ready-for-next-round');
+    await new SqliteMissionStore(fixture.database).save({
+      ...before, review, ...(slowReviewers ? { assignee: agentFamily('codex') } : {}),
+      ...(unreadableHistory ? { status: 'active' as const, rawStatus: 'active' } : {}),
+      ...(operatorTestsHandoff ? { reviewPreparationPending: true as const } : {}),
+      ...(retainedGate ? { reviewPreparationPending: true as const, declaredGates: [gateCommand] } : {}),
+    }, missionVersion(await fixture.version()));
+    const probeLog = path.join(fixture.root, 'launcher-probes');
+    const launcherFailure = path.join(fixture.root, 'launcher-unavailable');
+    const slowProbePath = path.join(fixture.root, 'slow-launcher-probes');
+    const reviewer = approvingReviewer(slug);
+    const source = builtEnvironment(t, launcherChange ? reviewer.replace('#!/bin/sh\n', [
+      '#!/bin/sh',
+      'if [ "$1" = --help ] && [ -f "$PX_REVIEW_SLOW_PROBE_PATH" ]; then',
+      '  if [ -f "$PX_REVIEW_LAUNCHER_FAILURE" ]; then echo failed >> "$PX_REVIEW_PROBE_LOG"; exit 9; fi',
+      '  echo sampled >> "$PX_REVIEW_PROBE_LOG"',
+      '  for i in $(seq 1 50); do [ -f "$PX_REVIEW_RELEASE_PROBE" ] && break; sleep 0.05; done',
+      '  touch "$PX_REVIEW_RELEASE_PROBE.finished"',
+      'fi', '',
+    ].join('\n')) : profileLauncher ? reviewer.replace('#!/bin/sh\n', [
+      '#!/bin/sh',
+      'if [ "$1" = --help ]; then',
+      '  echo codex >> "$PX_REVIEW_PROBE_LOG"',
+      '  sleep 0.1',
+      '  if [ -f "$PX_REVIEW_LAUNCHER_FAILURE" ] && [ "$(wc -l < "$PX_REVIEW_PROBE_LOG")" -ge "$(cat "$PX_REVIEW_LAUNCHER_FAILURE")" ]; then exit 9; fi',
+      'fi', '',
+    ].join('\n')) : recordedSettlement ? '#!/bin/sh\nexit 9\n' : reviewer, divergentRouting);
+    if (slowReviewers) {
+      for (const runner of ['claude', 'vibe', 'opencode', 'qwen']) {
+        const script = approvingReviewer(slug, runner === 'opencode' ? 'custom' : runner)
+          .replace(`--slug "${slug}"`, '--slug "${branch#mission/}"').replace('#!/bin/sh\n', [
+          '#!/bin/sh',
+          'if [ "$1" = --help ] && [ -f "$PX_REVIEW_SLOW_PROBE_PATH" ]; then',
+          '  basename "$0" >> "$PX_REVIEW_PROBE_LOG"',
+          '  sleep 2.8',
+          'fi', 'branch=$(git branch --show-current)', '',
+        ].join('\n'));
+        fs.writeFileSync(path.join(source.PATH!.split(':')[0], runner), script, { mode: 0o755 });
+      }
+    }
+    const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(source).filter(([key]) => !key.startsWith('PARALLIX_'))),
+      FORCE_COLOR: '0', PARALLIX_HOME: stateHome, PARALLIX_CUSTOM_ADMISSION_HOME: stateHome, PARALLIX_NO_BUBBLEWRAP: '1',
+      PX_REVIEW_PROBE_LOG: probeLog, PX_REVIEW_LAUNCHER_FAILURE: launcherFailure, PX_REVIEW_SLOW_PROBE_PATH: slowProbePath,
+      PARALLIX_TEST_NO_FORGEJO: '1', PARALLIX_TERMINAL_STATE_DIR: path.join(fixture.root, 'terminal'),
+      PARALLIX_TERMINAL_TRANSCRIPT_DIR: path.join(fixture.root, 'transcripts') };
+    const workerReady = path.join(fixture.root, 'review-worker-ready');
+    const releaseWorker = path.join(fixture.root, 'review-worker-release');
+    env.PX_REVIEW_RELEASE_PROBE = releaseWorker;
+    if (workerBudgetRefusal || leadBudgetRefusal) {
+      const hold = path.join(fixture.root, 'hold-review-worker.mjs');
+      fs.writeFileSync(hold, `import { existsSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+if (process.argv[2] === '--workflow-execute') {
+  writeFileSync(${JSON.stringify(workerReady)}, '');
+  for (let attempt = 0; attempt < 200 && !existsSync(${JSON.stringify(releaseWorker)}); attempt++) { await delay(50); }
+  if (!existsSync(${JSON.stringify(releaseWorker)})) { process.exit(1); }
+}`);
+      env.NODE_OPTIONS = [env.NODE_OPTIONS, `--import=${hold}`].filter(Boolean).join(' ');
+    }
+    const px = (args: string[], code = 0) => {
+      const result = spawnSync(process.execPath, [BUILT, ...args], { cwd: worktree, env, encoding: 'utf8', timeout: 20000 });
+      if (result.error) { throw result.error; }
+      const output = result.stdout + result.stderr;
+      assert.equal(result.status, code, output);
+      return output;
+    };
+    const operations = new SqliteWorkflowOperationStore(fixture.database, before.repositoryId);
+    const historyRepository = new SqliteOperationalHistoryRepository(fixture.database);
+    const history = new OperationalHistoryService(historyRepository);
+    const recordAction = (limit: number) => history.recordReviewAction({
+      repositoryId: before.repositoryId, missionId: before.id, changeIdentity: candidate,
+      action: 'agent', correlation: 'exited-before-intervention', configuredLimit: limit,
+    });
+    const lowerLimit = () => {
+      const config = path.join(worktree, 'workflow.config.json');
+      fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), reviewActionLimit: 1 }));
+      fs.writeFileSync(releaseWorker, '');
+    };
+    const launches = async () => (await new SqliteOperationalHistoryRepository(fixture.database).findByTypes(['flow.launch']))
+      .map(row => JSON.parse(row.eventData));
+    let retainedCheckpoint: string | undefined;
+    let retainedCapturePath: string | undefined;
+    if (retainedGate) {
+      fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{"codex":true}}\n');
+      const evidence = captureRecoveryEvidence({ missionId: slug, cwd: worktree, command: gateCommand, capturedRevision: candidate,
+        signal: null, exitCode: 1, stdout: 'original gate failure', stderr: 'AssertionError: feature.txt missing' }).ref!;
+      retainedCapturePath = evidence.stdoutPath;
+      const repair = new RepairCheckpointService(new SqliteMissionStore(fixture.database));
+      const opened = await repair.open({ slug, incidentId: 'interrupted-review-gate', command: gateCommand, worktree,
+        attempt: 1, failureRevision: candidate, failureEvidenceId: `${evidence.incidentId}:${evidence.attempt}` });
+      assert.ok(opened);
+      retainedCheckpoint = opened.name;
+      px(['checkpoint', 'record', '--slug', slug, '--name', opened.name, '--criterion', 'feature ships',
+        '--evidence', 'feature.txt contains the committed fix', '--next', 'Verify the retained gate']);
+    } else if (!approvalControl && !undecided) {
+      px(['checkpoint', 'record', '--slug', slug, '--name', 'CP-1', '--criterion', 'feature ships',
+        '--evidence', 'feature.txt contains the committed fix', '--next', `Review the repaired candidate with px review ${slug}`]);
+    }
+    if (operatorTestsHandoff) { moveCandidate('unrelated feature change\n'); }
+    if (overlappingLauncherChange) {
+      const store = new SqliteMissionStore(fixture.database);
+      const current = await fixture.load();
+      assert.equal(current.closedAt, null);
+      await store.save({ ...current, status: 'active', rawStatus: 'active' }, missionVersion(await fixture.version()));
+    }
+    const siblingMissions = slowReviewers ? ['px-9871', 'px-9872', 'px-9873'] : overlappingLauncherChange ? ['px-9871'] : [];
+    if (siblingMissions.length) {
+      const settled = await fixture.load();
+      const store = new SqliteMissionStore(fixture.database);
+      configureMissionWriteAuthorization({ operationId: null, assert: async id => { assert.ok(siblingMissions.includes(id)); } });
+      for (const sibling of siblingMissions) {
+        const branch = `mission/${sibling}`;
+        fixture.git(repo, ['config', `branch.${branch}.parallixBase`, 'main']);
+        fixture.git(repo, ['worktree', 'add', '-b', branch, path.join(fixture.root, `repo-${sibling}`), candidate]);
+        const id = missionId(sibling);
+        const first = review.rounds[0];
+        await store.save({ ...settled, id, checkpoints: settled.checkpoints.map(checkpoint => ({ ...checkpoint, missionId: id })),
+          review: { ...review, rounds: [{ ...first, subject: { ...first.subject,
+            change: { kind: 'local-branch', sourceBranch: branch, targetBranch: 'main' } } }] } }, null);
+      }
+    }
+    const guidance = {
+      'candidate-drift': /expected resolved candidate .*Restore the recorded candidate/i,
+      'reviewer-block': /no runnable reviewer route .*codex is currently blocked/i,
+      'settled-reviewer-block': /no runnable reviewer route .*no agents are eligible/i,
+      'divergent-routing': /px review px-9878/,
+      'launcher-unavailable': /no runnable reviewer route .*launcher probe-failed: exit 9/i,
+      'worker-launcher-refusal': /no runnable reviewer route .*launcher probe-failed: exit 9/i,
+      'action-limit': /budget is exhausted .*Run px review px-9878 directly as the operator/i,
+      'worker-budget-refusal': /budget is exhausted .*Run px review px-9878 directly as the operator/i,
+      'lead-worker-budget-refusal': /px review px-9878/,
+      'operator-tests-handoff': /handed off the repaired candidate .*directly as the operator/i,
+      'overlapping-launcher-change': /px review px-9878/,
+      'same-mission-launcher-change': /px review px-9878/,
+      'recorded-review-settlement': /px review px-9878/,
+      'unreadable-action-history': /Restore the recorded review action history/,
+      'missing-retained-capture': new RegExp(`Restore the original failure capture for ${retainedCheckpoint}`),
+      'operator-only': /approval for round 1 no longer covers the current candidate/i,
+      lead: /px review px-9878/,
+      board: /px review px-9878/,
+      'slow-reviewers': /px review px-9878/,
+      'retained-gate-with-reviewer-block': /Review preparation can continue.*px review px-9878/,
+    }[entry];
+    const checkCli = () => {
+      for (const [command, code] of [[['status', slug], 0], [['review', '--status', slug], 0], [['active', slug], 1]] as const) {
+        if (unreadableHistory && command[0] === 'active') { continue; }
+        const output = px([...command], code);
+        assert.match(output, guidance);
+        if (command[0] !== 'active') { assert.doesNotMatch(output, /px active px-9878/); }
+        t.diagnostic(`px ${command.join(' ')} exit ${code}: ${output.split('\n').filter(line => guidance.test(line)).join(' | ')}`);
+      }
+    };
+    if (!staleResume && !launcherChange && !evidenceRefusal) { checkCli(); }
+    assert.equal((await operations.latest(slug))?.id, `fixture:${slug}`, 'read/refusal creates no operation');
+
+    let launchOperation: string | null = null;
+    if (operatorTestsHandoff) {
+      const head = fixture.git(worktree, ['rev-parse', 'HEAD']);
+      assert.match(px(['lead', slug, '--once']), guidance);
+      assert.equal((await operations.latest(slug))?.id, `fixture:${slug}`);
+      px(['review', slug]);
+      const operation = await operations.latest(slug);
+      assert.equal(operation?.reviewOperatorResume?.actor, 'operator');
+      assert.equal(operation?.phase, 'completed');
+      assert.ok(operation.owner, 'the operator review used a claimed worker');
+      const mission = await fixture.load();
+      assert.equal(mission.reviewPreparationPending, undefined);
+      assert.deepEqual(mission.review?.rounds.map(round => round.subject.revision), [approvedRevision, head]);
+      assert.equal(mission.review?.rounds[1].decision?.kind, 'approved');
+      assert.deepEqual(fs.readFileSync(path.join(worktree, '.workflow', 'reviewer-dispatches'), 'utf8').trim().split('\n'), [head]);
+      t.diagnostic(`Direct px review claimed operation ${operation?.id} and bound round 2 to ${head}`);
+      return;
+    }
+    if (leadBudgetRefusal) {
+      await recordAction(40);
+      const version = await fixture.version();
+      const lead = exec(process.execPath, [BUILT, 'lead', slug, '--once'], { cwd: worktree, env, timeout: 20000 });
+      let output;
+      try {
+        await until(() => fs.existsSync(workerReady), 'Lead executor at startup');
+        assert.equal(await fixture.version(), version);
+        lowerLimit();
+      } finally {
+        fs.writeFileSync(releaseWorker, '');
+        output = await lead;
+      }
+      const { stdout, stderr } = output;
+      assert.match(stdout + stderr, /Started px review px-9878/);
+      const operation = await operations.latest(slug);
+      assert.deepEqual([operation?.phase, operation?.actor, operation?.providerStarted], ['blocked', 'automation', false]);
+      assert.equal(operation?.reviewOperatorResume, undefined);
+      assert.equal(await fixture.version(), version);
+      assert.equal(await history.countReviewActions(slug, before.repositoryId), 1);
+      const requiredDecision = /budget is exhausted .*Run px review px-9878 directly as the operator/i;
+      await until(() => fs.globSync('.workflow/run-history/**/stdout/*.log', { cwd: repo })
+        .some(file => requiredDecision.test(fs.readFileSync(path.join(repo, file), 'utf8'))), 'worker budget refusal transcript');
+      assert.match(px(['lead', slug, '--once']), requiredDecision);
+      assert.deepEqual(await operations.latest(slug), operation);
+      launchOperation = operation!.id;
+      t.diagnostic(`Claimed Lead operation ${launchOperation} refused the reduced worktree limit at one action`);
+    } else if (entry === 'lead') {
+      const led = px(['lead', slug, '--once']);
+      assert.match(led, /Started px review px-9878/);
+      launchOperation = (await operations.latest(slug))?.id ?? null;
+      if ((await operations.latest(slug))?.phase !== 'completed') { t.diagnostic(led.trim()); }
+    } else {
+      const board = spawn(process.execPath, [BUILT, 'web', '--port', '0'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let output = '';
+      board.stdout.on('data', data => { output += data; });
+      board.stderr.on('data', data => { output += data; });
+      const stopped = once(board, 'exit');
+      try {
+        await until(() => /listening on http:\/\/127\.0\.0\.1:\d+/.test(output) || board.exitCode !== null, 'Board startup');
+        const origin = output.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+        assert.ok(origin, output);
+        const browser = await chromium.launch({ executablePath: process.env.PARALLIX_CHROMIUM ?? '/usr/bin/chromium', args: ['--disable-extensions'], headless: true });
+        try {
+          const page = await browser.newPage();
+          await page.goto(origin);
+          const card = page.locator(`[data-board-card="${slug}"][aria-label^="${slug}:"]`);
+          await card.waitFor({ timeout: 8000 });
+          const readBoard = async () => {
+            const response = await page.request.get(`${origin}/api/board`);
+            return await response.json();
+          };
+          const readCard = async () => {
+            const snapshot = await readBoard();
+            return snapshot.stages.flatMap((stage: { cards: Array<{ id: string }> }) => stage.cards).find((item: { id: string }) => item.id === slug);
+          };
+          const resume = card.locator('[data-action-kind="review:submit"][aria-disabled="false"]');
+          const submit = (request: unknown) => page.evaluate(async command => {
+            const csrf = document.querySelector<HTMLMetaElement>('meta[name="px-csrf"]')!.content;
+            const response = await fetch('/api/commands', { method: 'POST', headers: { 'content-type': 'application/json', 'x-px-csrf': csrf }, body: JSON.stringify(command) });
+            return { code: response.status, body: await response.json() };
+          }, request);
+          if (evidenceRefusal) {
+            await resume.last().waitFor({ timeout: 8000 });
+            const store = new SqliteMissionStore(fixture.database);
+            const original = await store.load(before.id);
+            assert.equal(original.kind, 'found');
+            const operationRows = () => fixture.database.query<{ id: string }>('SELECT id FROM workflow_operations WHERE mission_id = ?', [slug]);
+            const originalOperations = await operationRows();
+            if (unreadableHistory) {
+              await historyRepository.append({ eventType: REVIEW_ACTION_STARTED_EVENT, createdAt: decidedAt,
+                eventData: JSON.stringify({ schemaVersion: 1, repositoryId: before.repositoryId, missionId: slug, actionSequence: 1 }) });
+            } else {
+              fs.unlinkSync(retainedCapturePath!);
+            }
+            for (const requestKey of ['stale-resume', 'distinct-resume']) {
+              const refused = await submit({ kind: 'review:submit', missionId: slug, missionStatusAtRequest: original.mission.status, requestKey });
+              assert.equal(refused.code, 409, JSON.stringify(refused.body));
+              assert.match(refused.body.error.message, guidance);
+            }
+            assert.deepEqual(await operationRows(), originalOperations);
+            assert.deepEqual(await store.load(before.id), original);
+            checkCli();
+            assert.match(px(['lead', slug, '--once']), guidance);
+            await until(async () => guidance.test((await readCard()).reviewRecovery?.guidance ?? ''), 'Board evidence refusal');
+            assert.equal((await readCard()).actions.some((action: { kind: string; enabled: boolean }) => action.kind === 'review:submit' && action.enabled), false);
+            assert.deepEqual(await operationRows(), originalOperations);
+            assert.deepEqual(await store.load(before.id), original);
+            t.diagnostic(`Both Board Resume keys returned HTTP 409 with zero operation inserts. Retained Mission version ${original.version}, ${original.mission.status} lane and round ${currentReviewRound(original.mission.review!).number}.`);
+          } else if (launcherChange) {
+            const target = sameMissionOverlap ? slug : siblingMissions[0];
+            const store = new SqliteMissionStore(fixture.database);
+            const beforeTarget = await store.load(missionId(target));
+            assert.equal(beforeTarget.kind, 'found');
+            assert.equal(beforeTarget.mission.status, sameMissionOverlap ? 'review' : 'active');
+            assert.equal(beforeTarget.mission.review?.rounds.length, 1);
+            const operationRows = () => fixture.database.query<{ id: string }>('SELECT id FROM workflow_operations WHERE mission_id = ?', [target]);
+            const beforeOperations = await operationRows();
+            const request = { kind: 'review:submit', missionStatusAtRequest: beforeTarget.mission.status, requestKey: 'overlapping-resume' };
+            fs.writeFileSync(slowProbePath, '');
+            const earlier = submit(sameMissionOverlap
+              ? { ...request, kind: 'active:execute', requestKey: 'stale-active-guidance', missionId: slug }
+              : { ...request, missionId: slug });
+            let first;
+            let later;
+            let observedWhileEarlierPending = false;
+            let observedHealthFailure = false;
+            try {
+              await until(() => fs.existsSync(probeLog), 'first launcher check sampled healthy', 5000);
+              assert.deepEqual(await store.load(missionId(target)), beforeTarget, 'the second request starts on the same Mission version');
+              fs.writeFileSync(launcherFailure, '');
+              later = await submit({ ...request, missionId: target });
+              observedWhileEarlierPending = !fs.existsSync(`${releaseWorker}.finished`);
+              observedHealthFailure = /^failed$/m.test(fs.readFileSync(probeLog, 'utf8'));
+            } finally {
+              fs.writeFileSync(releaseWorker, '');
+              first = await earlier;
+              for (const receipt of [first, later]) {
+                if (receipt?.code !== 202) { continue; }
+                await until(async () => ['completed', 'blocked', 'interrupted'].includes(
+                  (await operations.get(receipt.body.value.operationId))?.phase ?? ''), 'overlapping Review settlement');
+              }
+            }
+            assert.equal(later.code, 409, JSON.stringify(later.body));
+            assert.ok(observedHealthFailure, 'the second admission sampled the new launcher failure');
+            assert.ok(observedWhileEarlierPending, 'the second admission finishes during the earlier healthy probe');
+            assert.match(later.body.error.message, /no runnable reviewer route/i);
+            assert.deepEqual(await store.load(missionId(target)), beforeTarget, 'refusal preserves lane, version and round');
+            assert.deepEqual(await operationRows(), beforeOperations, 'the refused Resume never inserts an operation');
+            if (sameMissionOverlap) {
+              assert.match(first.body.error?.message ?? '', /active:execute is not eligible in review/);
+            } else {
+              assert.equal(first.code, 202, JSON.stringify(first.body));
+              assert.equal((await operations.get(first.body.value.operationId))?.phase, 'blocked', 'first Review rechecks failed launcher');
+            }
+            assert.deepEqual(await launches(), []);
+            t.diagnostic(`Resume during ${sameMissionOverlap ? 'same-Mission stale Active guidance' : 'another Mission’s admission'} returned 409 with zero operation inserts`);
+            return;
+          } else if (staleResume) {
+            await resume.last().waitFor({ timeout: 8000 });
+            const version = await fixture.version();
+            const probeCount = () => fs.readFileSync(probeLog, 'utf8').trim().split('\n').length;
+            let warmProbes = 0;
+            if (profileLauncher) {
+              const coldProbes = probeCount();
+              let refreshedAt = (await readBoard()).freshness.refreshedAt;
+              for (let refresh = 0; refresh < 2; refresh++) {
+                await until(async () => {
+                  const current = (await readBoard()).freshness.refreshedAt;
+                  if (current === refreshedAt) { return false; }
+                  refreshedAt = current;
+                  return true;
+                }, 'Board workflow refresh');
+              }
+              warmProbes = probeCount();
+              t.diagnostic(`Codex --help calls after initial projection: ${coldProbes}; after two further builds: ${warmProbes}`);
+              assert.equal(warmProbes, coldProbes);
+              fs.writeFileSync(launcherFailure, String(warmProbes + (workerRefusal ? 2 : 1)));
+            }
+            if (entry === 'candidate-drift') { moveCandidate('unrelated feature change\n'); }
+            if (entry === 'reviewer-block') {
+              await new SqliteBlocklistRepository(fixture.database).save({ agent: 'codex', blocked: true, reason: 'Disposable block' });
+            }
+            if (entry === 'settled-reviewer-block') {
+              fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{"custom":true,"codex":true}}\n');
+            }
+            if (entry === 'action-limit' || workerBudgetRefusal) {
+              await recordAction(workerBudgetRefusal ? 40 : 1);
+            }
+            const request = { kind: 'review:submit', missionId: slug, missionStatusAtRequest: 'review', requestKey: 'stale-resume' };
+            const receipt = await submit(request);
+            if (workerBudgetRefusal) {
+              assert.equal(receipt.code, 202, JSON.stringify(receipt.body));
+              await until(() => fs.existsSync(workerReady), 'admitted executor at startup');
+              assert.equal(await fixture.version(), version);
+              lowerLimit();
+            }
+            if (receipt.code === 202) {
+              await until(async () => ['completed', 'blocked', 'interrupted'].includes(
+                (await operations.get(receipt.body.value.operationId))?.phase ?? ''), 'Review settlement');
+            }
+            if (workerRefusal) {
+              assert.equal(receipt.code, 202, JSON.stringify(receipt.body));
+              launchOperation = receipt.body.value.operationId;
+              const operation = await operations.get(launchOperation!);
+              assert.equal(operation?.phase, 'blocked');
+              assert.ok(operation.owner, 'the worker claimed the admitted operation');
+              assert.equal(operation.providerStarted, false);
+              await until(async () => guidance.test((await readCard()).reviewProgress?.nextAction ?? ''), 'Board worker refusal guidance');
+              if (workerBudgetRefusal) {
+                assert.equal(operation.reviewOperatorResume?.actor, 'board');
+                assert.equal(await history.countReviewActions(slug, before.repositoryId), 1);
+                await until(() => fs.globSync('.workflow/run-history/**/stdout/*.log', { cwd: repo })
+                  .some(file => guidance.test(fs.readFileSync(path.join(repo, file), 'utf8'))), 'worker budget refusal transcript');
+                t.diagnostic(`Claimed Board operation ${operation.id} refused the reduced worktree limit at one action`);
+              } else {
+                const settledProbes = probeCount();
+                const refreshedAt = (await readBoard()).freshness.refreshedAt;
+                await until(async () => (await readBoard()).freshness.refreshedAt !== refreshedAt, 'warm Board refresh after worker refusal');
+                assert.match((await readCard()).reviewProgress.nextAction, guidance);
+                assert.equal(probeCount(), settledProbes, 'warm Board refresh reuses the refusal observation');
+                t.diagnostic(`Worker refusal retained operation ${operation.id}; warm Board probe count stayed at ${settledProbes}`);
+              }
+              const replay = await submit(request);
+              assert.deepEqual([replay.code, replay.body.value.operationId], [200, launchOperation]);
+              const retry = await submit({ ...request, requestKey: 'after-worker-refusal' });
+              assert.equal(retry.code, 409, JSON.stringify(retry.body));
+              assert.match(retry.body.error.message, guidance);
+            } else {
+              assert.equal(receipt.code, 409, JSON.stringify(receipt.body));
+              assert.match(receipt.body.error.message, guidance);
+            }
+            if (profileLauncher && !workerRefusal) {
+              t.diagnostic(`Codex --help calls after fresh dispatch refusal: ${probeCount()}`);
+              assert.equal(probeCount(), warmProbes + 1);
+            }
+            assert.equal(await fixture.version(), version, 'changed authority did not alter the Mission version');
+            checkCli();
+            assert.match(px(['lead', slug, '--once']), guidance);
+            await until(async () => guidance.test((await readCard()).reviewRecovery?.guidance ?? ''), 'refreshed Board recovery guidance');
+          }
+          const wire = await readCard();
+          assert.match(wire.reviewRecovery.guidance, guidance);
+          if (!retainedGate || wire.reviewProgress) { assert.match(wire.reviewProgress.nextAction, guidance); }
+          if (staleResume || evidenceRefusal) {
+            assert.equal(wire.actions.some((action: { kind: string; enabled: boolean }) => action.kind === 'review:submit' && action.enabled), false);
+          } else if (approvalControl) {
+            assert.equal(await resume.count(), 0);
+            const refused = await submit({ kind: 'review:submit', missionId: slug, missionStatusAtRequest: 'review', requestKey: 'past-resume' });
+            assert.equal(refused.code, 409);
+            assert.match(refused.body.error.message, guidance);
+            assert.match(px(['lead', slug, '--once']), guidance);
+          } else {
+            assert.equal(wire.actions.find((action: { kind: string }) => action.kind === 'review:submit').label, 'Resume review');
+            const admitted = page.waitForResponse(item => item.url().endsWith('/api/commands') && item.request().method() === 'POST'
+              && item.request().postDataJSON().missionId === slug);
+            if (slowReviewers) { fs.writeFileSync(slowProbePath, ''); }
+            const startedAt = performance.now();
+            const siblings = Promise.all(siblingMissions.map(mission => submit({
+              kind: 'review:submit', missionId: mission, missionStatusAtRequest: 'review', requestKey: 'concurrent-resume',
+            })));
+            await resume.last().click();
+            const receipt = await admitted;
+            const accepted = await receipt.json();
+            const siblingReceipts = await siblings;
+            if (slowReviewers) {
+              const elapsed = Math.round(performance.now() - startedAt);
+              fs.unlinkSync(slowProbePath);
+              assert.ok(elapsed < 10000, `fresh admission took ${elapsed} ms`);
+              const runners = new Set(fs.readFileSync(probeLog, 'utf8').trim().split('\n'));
+              assert.deepEqual([...runners].sort(), ['claude', 'opencode', 'qwen', 'vibe']);
+              assert.deepEqual(siblingReceipts.map(entry => entry.code), [202, 202, 202], JSON.stringify(siblingReceipts));
+              t.diagnostic(`Four Board HTTP Resume requests returned 202 in ${elapsed} ms with 2.8 s launcher checks`);
+              const store = new SqliteMissionStore(fixture.database);
+              for (const [index, sibling] of siblingMissions.entries()) {
+                const id = siblingReceipts[index].body.value.operationId;
+                await until(async () => (await operations.get(id))?.phase === 'completed', `Review settlement for ${sibling}`);
+                const loaded = await store.load(missionId(sibling));
+                assert.equal(loaded.kind, 'found');
+                assert.deepEqual(loaded.mission.review?.rounds.map(round => round.decision?.kind), ['changes-requested', 'approved']);
+              }
+            }
+            assert.equal(receipt.status(), 202, JSON.stringify(accepted));
+            launchOperation = accepted.value.operationId;
+            await until(async () => ['completed', 'blocked', 'interrupted'].includes((await operations.get(launchOperation!))?.phase ?? ''), 'Board Review settlement');
+            const replay = await submit(receipt.request().postDataJSON());
+            assert.deepEqual([replay.code, replay.body.value.operationId], [200, launchOperation]);
+          }
+        } finally { await browser.close(); }
+      } finally {
+        board.kill('SIGTERM');
+        const kill = setTimeout(() => board.kill('SIGKILL'), 5000);
+        try { await stopped; } finally { clearTimeout(kill); }
+      }
+    }
+
+    const current = await fixture.load();
+    if (!divergentRouting && !recordedSettlement) { assert.deepEqual(current.review?.rounds[0], review.rounds[0]); }
+    if (!retainedGate) { assert.equal(current.review?.intervention, null); }
+    assert.ok(current.checkpoints.every(checkpoint => !checkpoint.repair?.acknowledgedBy), 'no checkpoint stop acknowledgment was written');
+    assert.equal((await new SqliteOperationalHistoryRepository(fixture.database).findByTypes([HUMAN_REVIEW_PASS_EVENT])).length, 0);
+    if (recordedSettlement) {
+      const round = currentReviewRound(current.review!);
+      assert.deepEqual([round.number, round.decision?.kind, round.decision?.revision, round.decision?.decidedAt], [1, 'approved', candidate, decidedAt]);
+      assert.deepEqual(round.reviewerResults, currentReviewRound(review).reviewerResults);
+      assert.equal((await operations.get(launchOperation!))?.phase, 'completed');
+      assert.deepEqual(await launches(), []);
+      t.diagnostic(`Board operation ${launchOperation} settled the saved approval on round 1 without a reviewer launch`);
+    } else if (evidenceRefusal) {
+      if (missingCapture) { assert.equal(verifiedRepairReceipt(current.checkpoints.find(cp => cp.name === retainedCheckpoint)!), undefined); }
+      assert.deepEqual(await launches(), []);
+    } else if (retainedGate) {
+      const checkpoint = current.checkpoints.find(cp => cp.name === retainedCheckpoint)!;
+      const proof = verifiedRepairReceipt(checkpoint);
+      assert.ok(proof, JSON.stringify(checkpoint));
+      assert.equal(proof.command, gateCommand);
+      assert.equal(proof.executionRevision, candidate);
+      assert.equal(current.review?.rounds.length, 2);
+      assert.equal(current.review.rounds[1].decision, null);
+      assert.ok((await launches()).every(launch => launch.role !== 'reviewer'));
+      assert.equal((await operations.latest(slug))?.id, launchOperation);
+      t.diagnostic(`Board operation ${launchOperation} certified retained checkpoint ${checkpoint.name} on round 2 with the reviewer blocked`);
+    } else if (approvalControl || staleResume || leadBudgetRefusal) {
+      assert.equal(current.review?.rounds.length, 1);
+      assert.equal((await operations.latest(slug))?.id, launchOperation ?? `fixture:${slug}`);
+      assert.deepEqual(await launches(), []);
+    } else {
+      assert.ok(launchOperation && launchOperation !== `fixture:${slug}`);
+      const operation = await operations.get(launchOperation);
+      if (operation?.phase !== 'completed') {
+        t.diagnostic(`Operation settlement: ${operation?.phase} (${operation?.reason})`);
+        const history = px(['history', slug, 'list']);
+        t.diagnostic(history);
+        const files = fs.globSync('**/run-history/**/stdout', { cwd: fixture.root });
+        for (const file of files) { t.diagnostic(`${file}\n${fs.readFileSync(path.join(fixture.root, file), 'utf8').slice(-4000)}`); }
+      }
+      assert.deepEqual([operation?.command, operation?.phase, operation?.actor], ['review:submit', 'completed',
+        entry === 'lead' ? 'automation' : divergentRouting ? 'operator' : 'board']);
+      const round = current.review?.rounds.at(-1);
+      assert.deepEqual([round?.number, round?.subject.revision, round?.decision?.kind], [divergentRouting ? 1 : 2, candidate, 'approved']);
+      const recorded = (await launches()).filter(launch => launch.operationId === launchOperation);
+      assert.equal(recorded.length, slowReviewers ? 2 : 1);
+      assert.ok(recorded.every(launch => launch.operationId === launchOperation && launch.runId));
+      assert.match(px(['lead', slug, '--once']), /operator|human|attention/i);
+      assert.deepEqual((await launches()).filter(launch => launch.operationId === launchOperation), recorded);
+      assert.deepEqual(await operations.latest(slug), operation);
+      t.diagnostic(`${entry}: ${operation?.id}, ${recorded[0].runId}, approved Review round ${round?.number} on ${candidate}`);
+    }
+    t.diagnostic(`${entry}: zero automated acknowledgments and zero human approval writes`);
+  });
 }
 
 test('built px verdict resumes the retained approval and reuses its current tests on replay (px-0082.07)', { timeout: 60000 }, async t => {

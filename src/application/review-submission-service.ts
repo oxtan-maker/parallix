@@ -3,8 +3,8 @@ import type { MissionLoadResult, MissionVersion } from './domain-ports.js';
 import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { classifyReboundReason, type ReboundReason } from '../domain/rebound-policy.js';
 import { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
-import { pendingTestsRepairHandoff, repairHandoffCandidateError, resolvedCandidateError, resolvedReviewSuccessor, transitionReviewRepair } from './review-repair-lifecycle.js';
-import { assessReviewOperatorResume, retainedVerificationApprovalStop, type ReviewOperatorResumePermit } from './review-recovery.js';
+import { reviewCandidateHandoffCheck, transitionReviewRepair } from './review-repair-lifecycle.js';
+import { matchesReviewRecoveryPermit, retainedVerificationApprovalStop, type ReviewOperatorResumePermit } from './review-recovery.js';
 import type { ReviewPreparationMissionServices } from "./ports/review-preparation-workflow.js";
 /**
  * Review submission for review preparation: choose the reviewer, record legacy checkpoint
@@ -14,7 +14,7 @@ import type { ReviewPreparationMissionServices } from "./ports/review-preparatio
 
 import * as path from 'node:path';
 import * as fmt from './presentation/cli-format.js';
-import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview, sameReviewedRevision, type Review, type ReviewedRevision } from '../domain/review.js';
+import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview, sameReviewedRevision, type Review } from '../domain/review.js';
 import { agentFamily } from '../domain/agents.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import type { ReviewPreparationLog, ReviewPreparationMissionServicesPort, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
@@ -33,6 +33,65 @@ import type { WorkflowReturnStage } from '../domain/board-event.js';
  */
 export { isReviewerPoolExhausted } from '../domain/reviewer-assignment-policy.js';
 
+type ReviewPreparationAssignmentOptions = {
+  worktree?: string;
+  reviewer?: import('../domain/agents.js').AgentFamily;
+  eligibleAgentsForStepFn?: ReviewPreparationWorkflowPorts['agentSelection']['eligibleAgentsForStep'];
+  selectAgentFn?: ReviewPreparationWorkflowPorts['agentSelection']['selectAgent'];
+  log?: (_msg: string) => void;
+};
+
+export function resolveReviewPreparationReviewAssignment(
+  implementerName: string,
+  agentSelection: ReviewPreparationWorkflowPorts['agentSelection'],
+  options: ReviewPreparationAssignmentOptions = {},
+) {
+  const implementer = agentFamily(implementerName);
+  const eligibleFn = options.eligibleAgentsForStepFn || agentSelection.eligibleAgentsForStep;
+  const selectFn = options.selectAgentFn || agentSelection.selectAgent;
+  const log = options.log || fmt.log.plain;
+  const configured = eligibleFn('review', { worktree: options.worktree });
+  const configuredFamilies = configured.map((candidate: string) => agentFamily(candidate));
+
+  if (options.reviewer) {
+    if (!configuredFamilies.includes(options.reviewer)) { throw new Error(`Reviewer ${options.reviewer} is not eligible for review`); }
+    return { reviewer: options.reviewer, implementer, reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: configuredFamilies, strategy: 'random' }) };
+  }
+  try {
+    const reviewer = agentFamily(selectFn('review', {
+      exclude: new Set([implementerName]),
+      worktree: options.worktree,
+    }));
+    return {
+      reviewer,
+      implementer,
+      reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({
+        eligible: configuredFamilies,
+        strategy: 'random',
+      }),
+    };
+  } catch (error) {
+    if (!isReviewerPoolExhausted(error)) { throw error; }
+    // The documented single-family escape hatch: this workstation has no other
+    // runnable reviewer at this moment. Record the eligibility that actually
+    // applied — the implementer's own family — so the round states plainly that
+    // it was self-reviewed instead of claiming a reviewer pool it never had.
+    log(fmt.status(
+      'WARN',
+      `No reviewer available besides ${fmt.agent(implementer)}; falling back to self-review for this review preparation. `
+      + `${(error as Error).message}`,
+    ));
+    return {
+      reviewer: implementer,
+      implementer,
+      reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({
+        eligible: [implementer],
+        strategy: 'random',
+      }),
+    };
+  }
+}
+
 export class ReviewSubmissionService {
   private readonly ports: ReviewPreparationWorkflowPorts;
 
@@ -40,61 +99,8 @@ export class ReviewSubmissionService {
     this.ports = ports;
   }
 
-  resolveReviewPreparationReviewAssignment(
-    implementerName: string,
-    options: {
-      worktree?: string;
-      reviewer?: import('../domain/agents.js').AgentFamily;
-      eligibleAgentsForStepFn?: ReviewPreparationWorkflowPorts['agentSelection']['eligibleAgentsForStep'];
-      selectAgentFn?: ReviewPreparationWorkflowPorts['agentSelection']['selectAgent'];
-      log?: (_msg: string) => void;
-    } = {},
-  ) {
-    const ports = this.ports;
-    const implementer = agentFamily(implementerName);
-    const eligibleFn = options.eligibleAgentsForStepFn || ports.agentSelection.eligibleAgentsForStep;
-    const selectFn = options.selectAgentFn || ports.agentSelection.selectAgent;
-    const log = options.log || fmt.log.plain;
-    const configured = eligibleFn('review', { worktree: options.worktree });
-    const configuredFamilies = configured.map((candidate: string) => agentFamily(candidate));
-
-    if (options.reviewer) {
-      if (!configuredFamilies.includes(options.reviewer)) { throw new Error(`Reviewer ${options.reviewer} is not eligible for review`); }
-      return { reviewer: options.reviewer, implementer, reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({ eligible: configuredFamilies, strategy: 'random' }) };
-    }
-    try {
-      const reviewer = agentFamily(selectFn('review', {
-          exclude: new Set([implementerName]),
-          worktree: options.worktree,
-        }));
-      return {
-        reviewer,
-        implementer,
-        reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({
-          eligible: configuredFamilies,
-          strategy: 'random',
-        }),
-      };
-    } catch (error) {
-      if (!isReviewerPoolExhausted(error)) { throw error; }
-      // The documented single-family escape hatch: this workstation has no other
-      // runnable reviewer at this moment. Record the eligibility that actually
-      // applied — the implementer's own family — so the round states plainly that
-      // it was self-reviewed instead of claiming a reviewer pool it never had.
-      log(fmt.status(
-        'WARN',
-        `No reviewer available besides ${fmt.agent(implementer)}; falling back to self-review for this review preparation. `
-        + `${(error as Error).message}`,
-      ));
-      return {
-        reviewer: implementer,
-        implementer,
-        reviewerEligibility: ConfiguredReviewerEligibility.fromReviewStep({
-          eligible: [implementer],
-          strategy: 'random',
-        }),
-      };
-    }
+  resolveReviewPreparationReviewAssignment(implementerName: string, options?: ReviewPreparationAssignmentOptions) {
+    return resolveReviewPreparationReviewAssignment(implementerName, this.ports.agentSelection, options);
   }
 
   /** Check the loaded handoff before entering preparation or performing any effects. */
@@ -102,7 +108,7 @@ export class ReviewSubmissionService {
     worktree: string, operatorInvocation?: boolean): Promise<ReviewPreparationPublicationCheck | undefined> {
     const loaded = await services.store.load(missionId(slug));
     const priorReview = priorReviewPreparationReview(loaded);
-    const check = handoffCheck(this.ports, slug, loaded, worktree, operatorInvocation);
+    const check = handoffCheck(this.ports, loaded, worktree, operatorInvocation);
     const unresolved = loaded.kind === 'found' && loaded.mission.status === 'review' ? unresolvedFindings(slug, priorReview) : null;
     const drift = unresolved ?? check?.();
     if (drift) { throw new StructuredFailure(drift, failureReason('state-machine', 'lifecycle')); }
@@ -220,7 +226,7 @@ async function beginLoadedPreparation(slug: string, lifecycle: ReviewPreparation
   if (loaded.kind !== 'found') { throw new Error(`The operator database holds no Mission ${slug}; review preparation cannot read its recorded contract.`); }
   const { status } = loaded.mission;
   const review = priorReviewPreparationReview(loaded);
-  await assertPreparationResume(slug, loaded, review, permit);
+  assertPreparationResume(slug, loaded, review, permit);
   // Review entry may be resuming implementation. Only its resolved
   // successor belongs in review preparation.
   const resumeReview = review !== null && reviewStatus(review) === 'awaiting-implementation';
@@ -237,10 +243,10 @@ async function beginLoadedPreparation(slug: string, lifecycle: ReviewPreparation
   return { version: result.value.version, resumeReview: false };
 }
 
-async function assertPreparationResume(slug: string, loaded: Extract<MissionLoadResult, { kind: 'found' }>,
-  review: Review | null, permit?: ReviewOperatorResumePermit): Promise<void> {
+function assertPreparationResume(slug: string, loaded: Extract<MissionLoadResult, { kind: 'found' }>,
+  review: Review | null, permit?: ReviewOperatorResumePermit): void {
   const stopped = stoppedPreparation(slug, review);
-  if (stopped && (!permit || (await assessReviewOperatorResume(slug, async () => loaded, undefined, permit)).outcome !== 'permitted')) {
+  if (stopped && (!permit || !matchesReviewRecoveryPermit(loaded, permit))) {
     throw stopped;
   }
   const approvalStop = retainedVerificationApprovalStop(loaded.mission);
@@ -308,30 +314,12 @@ function readPreparationHead(ports: ReviewPreparationWorkflowPorts, worktree: st
   } catch { return null; }
 }
 
-function handoffCheck(ports: ReviewPreparationWorkflowPorts, slug: string,
+function handoffCheck(ports: ReviewPreparationWorkflowPorts,
   loaded: MissionLoadResult, worktree: string, operatorInvocation?: boolean) {
   if (loaded.kind !== 'found') { return undefined; }
-  const { mission } = loaded;
-  const subject = resolutionCandidate(mission);
-  if (!subject && (operatorInvocation || !mission.reviewPreparationPending)) { return undefined; }
   const compare = ports.git.changeIdentity?.(worktree).sameReviewedChange;
-  if (subject) { return (revision = readPreparationHead(ports, worktree)) => resolvedCandidateError(slug, subject, revision, compare); }
-  const pending = pendingTestsRepairHandoff(mission, worktree, compare);
-  return pending ? (revision = readPreparationHead(ports, worktree)) =>
-    repairHandoffCandidateError(slug, pending, revision, compare) : undefined;
-}
-
-function resolutionCandidate(mission: Mission): ReviewedRevision | null {
-  // Active repair handoff can still commit remaining repair edits. Its early
-  // transition to review retains the pending marker until submission succeeds.
-  if (mission.status !== 'review' || mission.reviewPreparationPending) { return null; }
-  const { review } = mission;
-  if (!review?.rounds?.length) { return null; }
-  const round = currentReviewRound(review);
-  if (reviewStatus(review) === 'ready-for-next-round' && round.response) {
-    return { ...round.subject, revision: round.response.resultingRevision };
-  }
-  return !reviewPreparationNeeded(mission) ? resolvedReviewSuccessor(review)?.subject ?? null : null;
+  const handoff = reviewCandidateHandoffCheck(loaded.mission, worktree, compare, operatorInvocation);
+  return handoff ? (revision = readPreparationHead(ports, worktree)) => handoff.check(revision) : undefined;
 }
 
 function submissionRefusal(ports: ReviewPreparationWorkflowPorts, slug: string, context: SubmissionContext,
@@ -339,7 +327,7 @@ function submissionRefusal(ports: ReviewPreparationWorkflowPorts, slug: string, 
   const { rootDir, operatorInvocation } = context;
   return unresolvedFindings(slug, priorReview)
     ?? (priorReview ? submittedPullRequestMismatch(priorReview, context) : null)
-    ?? handoffCheck(ports, slug, existing, rootDir, operatorInvocation)?.(revision);
+    ?? handoffCheck(ports, existing, rootDir, operatorInvocation)?.(revision);
 }
 
 function alreadySubmitted(existing: MissionLoadResult, review: Review | null): boolean {

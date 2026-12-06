@@ -108,8 +108,11 @@ test('fixed next-action owner resolves every reachable state to action, wait, or
     assert.equal(outcome(projected), row.expected, row.name);
   }
 
-  const checks: readonly GateState[] = ['unconfigured', 'not-run', 'running', 'passed', 'failed', 'stale', 'unavailable'];
-  const approvals: readonly Coverage[] = ['none', 'covers', 'stale', 'unverifiable'];
+  const gateStates = { unconfigured: true, 'not-run': true, running: true, passed: true,
+    failed: true, stale: true, unavailable: true } satisfies Record<GateState, true>;
+  const approvalStates = { none: true, covers: true, stale: true, unverifiable: true } satisfies Record<Coverage, true>;
+  const checks = Object.keys(gateStates) as GateState[];
+  const approvals = Object.keys(approvalStates) as Coverage[];
   const phases = [null, ...REVIEW_PHASES] as const;
   let combinations = 0;
   for (const status of MISSION_STATUSES) for (const phase of phases) for (const pending of [false, true]) {

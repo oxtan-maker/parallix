@@ -4,8 +4,11 @@ import { ReviewRoundUseCase } from '../../../src/application/review-round-use-ca
 import type { ReviewRoundEntryPort, StartReviewRound } from '../../../src/application/ports/review-round.js';
 import { fakeReviewLoopPorts, type ReviewLoopFakeOverrides } from '../../helpers/review-loop-ports.js';
 import { ReviewState } from '../../../src/adapters/review/review-state.js';
-import type { ReviewOperatorResumeAssessment } from '../../../src/application/review-recovery.js';
+import { assessReviewOperatorResume, type ReviewOperatorResumeAssessment } from '../../../src/application/review-recovery.js';
+import { fixtureMission, inMemoryTransitionStore, pendingReview } from '../../fixtures/mission-builders.js';
+import { requestReviewIntervention } from '../../../src/domain/review.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { bindReviewOperatorResume } from '../../../src/composition/review-operator-resume.js';
 
 function fixture(round: number | null = 2, controllerFree = false, overrides: ReviewLoopFakeOverrides = {}, operator = false, assessment: ReviewOperatorResumeAssessment = { outcome: 'not-required' }) {
   const calls: string[] = [];
@@ -46,11 +49,62 @@ test('continuing a review clears intervention, invalidates its blocker, then res
     'an ordinary operator continuation receives no recovery top-up');
 });
 
+test('a same-version change in ownership invalidates a settled Review permit before acknowledgment (TASK-2882.01)', async () => {
+  const review = requestReviewIntervention(pendingReview(base.slug), {
+    reason: 'MAX_ATTEMPTS', requestedAt: '2026-11-06T09:00:00Z', requestedBy: 'workflow',
+  });
+  const mission = fixtureMission(base.slug, { status: 'review', review });
+  const store = inMemoryTransitionStore(mission, { persist: true });
+  const initial = await store.load();
+  const liveness = { workflow: false, coordinator: false, execution: false, reviewer: false };
+  const admitted = await assessReviewOperatorResume(base.slug, () => store.load(), async () => ({ workflow: null, liveness }));
+  assert.equal(admitted.outcome, 'permitted');
+  if (admitted.outcome !== 'permitted') { assert.fail('expected a settled permit'); }
+  const f = fixture(1, false, {}, true);
+  f.port.operatorResume!.assess = slug => assessReviewOperatorResume(slug, () => store.load(), async () => ({
+    workflow: { id: 'new-owner', phase: 'stopping', reason: 'waiting for reviewer exit' }, liveness,
+  }), { missionId: mission.id, missionVersion: initial.version, recovery: admitted.recovery });
+  await f.useCase.enter(base);
+  assert.equal((await store.load()).version, initial.version);
+  assert.match(f.calls.join('\n'), /new-owner.*settled.*reviewer exit/);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.fake.launches, []);
+  assert.deepEqual(store.mission().review, review);
+});
+
 test('continuing a dry-run preserves the intervention ordering without mutating its blocker', async () => {
   const { calls, requests, useCase } = fixture(1);
   await useCase.enter({ ...base, dryRun: true });
   assert.deepEqual(calls, ['bind mechanisms']);
   assert.equal(requests[0].actionLimit, 40);
+});
+
+test('a claimed Board Resume rechecks the Mission action limit before acknowledgment (TASK-2882.01 F13)', async () => {
+  const mission = fixtureMission(base.slug, { status: 'review', review: pendingReview(base.slug) });
+  const store = inMemoryTransitionStore(mission, { persist: true });
+  const { version } = await store.load();
+  const read = async () => ({ workflow: null, liveness: {
+    workflow: false, coordinator: false, execution: false, reviewer: false,
+  } });
+  const admitted = await assessReviewOperatorResume(base.slug, store.load, read);
+  assert.equal(admitted.outcome, 'permitted');
+  const f = fixture(1);
+  const permit = { missionId: mission.id, missionVersion: version, recovery: admitted.recovery };
+  const options = { countReviewActions: async () => 1 };
+  const board = bindReviewOperatorResume(store, true, options, read, { ...permit, actor: 'board' })!;
+  assert.equal((await board.assess(base.slug, 40)).outcome, 'permitted');
+  Object.assign(f.port, { operatorResume: { ...board, acknowledge: async () => {
+    assert.fail('an exhausted Board continuation must not acknowledge');
+  } } satisfies NonNullable<ReviewRoundEntryPort['operatorResume']> });
+  await f.useCase.enter({ ...base, actionLimit: 1, operatorInvocation: true });
+  assert.deepEqual(f.calls, ['recovery refused The autonomous Review budget is exhausted (1 used, configured limit 1). Run px review task-2637 directly as the operator.']);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.fake.launches, []);
+  assert.equal((await store.load()).version, version);
+  assert.deepEqual(store.mission(), mission);
+  const direct = bindReviewOperatorResume(store, true, options, read, { ...permit, actor: 'operator' })!;
+  assert.equal((await direct.assess(base.slug, 1)).outcome, 'permitted');
 });
 
 test('starting a review runs the application loop over the bound mechanisms, not an adapter workflow', async () => {

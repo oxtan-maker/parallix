@@ -1,4 +1,5 @@
 import { isWorkflowCommand } from '../../domain/workflow-operation.js';
+import { parseAgentRoute } from '../../domain/agents.js';
 /**
  * Web transport validators: the version-aware entry points that turn a parsed
  * payload into a DTO or an explicit failure state.
@@ -251,9 +252,12 @@ function checkRequestKey(payload: Record<string, unknown>, problems: string[]): 
 }
 
 function checkAgentSelection(payload: Record<string, unknown>, problems: string[]): void {
-  if ('agent' in payload && (typeof payload.agent !== 'string' || !/^[a-z][a-z0-9-]*$/.test(payload.agent)
-    || !['draft:create', 'active:execute', 'review:submit'].includes(String(payload.kind)))) {
-    problems.push('request.agent must be an agent family for refinement, execution or review');
+  if (!('agent' in payload)) { return; }
+  const { agent, kind } = payload;
+  const exactRoute = kind === 'active:execute' && typeof agent === 'string' && parseAgentRoute(agent) !== undefined;
+  if (typeof agent !== 'string' || !(exactRoute || /^[a-z][a-z0-9-]*$/.test(agent))
+    || !['draft:create', 'active:execute', 'review:submit'].includes(String(kind))) {
+    problems.push('request.agent must be an agent family for refinement, execution or review, or an exact route for execution');
   }
 }
 

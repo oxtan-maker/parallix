@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { flushCompileCache } from 'node:module';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { BoardMetrics, BoardProjection } from '../application/projections/board.js';
+import type { MissionCard } from '../application/projections/mission-board.js';
 import type { MetricsReadAdapter } from '../application/projections/metrics-read-adapter.js';
 import type { MissionId, MissionStatus } from '../domain/mission.js';
 import type { ProviderExecutionSnapshot } from '../application/projections/provider-execution.js';
@@ -13,23 +14,27 @@ import { createMissionTerminalCapability, type ResolvedMissionRepository } from 
 
 export const workflowObservationSystem = { spawn };
 
-type Observation = { readonly kind: 'board' } | { readonly kind: 'provider-execution'; readonly repository?: ResolvedMissionRepository } | { readonly kind: 'overview'; readonly mission: string } | { readonly kind: 'live'; readonly mission: string }
+type Observation = { readonly kind: 'board' } | { readonly kind: 'review-admission'; readonly mission: MissionId }
+  | { readonly kind: 'provider-execution'; readonly repository?: ResolvedMissionRepository } | { readonly kind: 'overview'; readonly mission: string } | { readonly kind: 'live'; readonly mission: string }
   | { readonly kind: 'page'; readonly mission: string; readonly request: MissionHistoryPageRequest }
   | { readonly kind: 'search'; readonly mission: string; readonly request: MissionHistorySearchQuery }
   | { readonly kind: 'board-analytics'; readonly states: readonly (readonly [MissionId, MissionStatus])[];
       readonly availability: BoardMetrics['agentAvailability'] | undefined };
 type ObservationRequest = { readonly id: number; readonly observation: Observation; readonly deadlineAt?: number };
+type BoardObservation = Extract<Observation, { kind: 'board' | 'board-analytics' | 'review-admission' }>;
 /** Caller-counted observer load: queued and running work still owed to live callers, plus expired callers discarded so far. */
 export type ObservationQueueCounters = { readonly queued: number; readonly running: number; readonly expired: number };
 type ObservationResponse = { readonly id: number; readonly value?: unknown; readonly error?: string; readonly deadlineExpired?: true; readonly queue?: ObservationQueueCounters };
 
 const OBSERVATION_TIMEOUT_MS = 10_000;
 const MAX_PENDING_OBSERVATIONS = 64;
+const OBSERVATION_LANES = [['current', 1], ['review-admission', 4]] as const;
+type ObservationLane = typeof OBSERVATION_LANES[number][0];
 const EXPIRY_SWEEP_INTERVAL_MS = 1_000;
 const MAX_FAIR_LANES = 256;
 
 /**
- * Equivalent demand shares one IPC request; the key is the observation itself. A flight
+ * Equivalent demand shares one IPC request, except for fresh review admissions. A flight
  * outlives its callers until the child answers (or the observer fails), so repeated
  * timeouts of the same read never stack further IPC behind a child that is still busy.
  * A request lives until its last caller gives up; when the child drops it at the first
@@ -49,7 +54,8 @@ function canonicalForm(value: unknown): string {
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   return `{${fields.map(([name, field]) => `${JSON.stringify(name)}:${canonicalForm(field)}`).join(',')}}`;
 }
-const flightKey = (observation: Observation) => canonicalForm(observation);
+const flightKey = (observation: Observation, id: number) => observation.kind === 'review-admission'
+  ? `review-admission:${id}` : canonicalForm(observation);
 
 /** One read-only observer amortizes startup without blocking the HTTP event loop. */
 function observer(root: string, configuration: ParallixConfiguration, cli: CliInvocation) {
@@ -114,10 +120,11 @@ function observer(root: string, configuration: ParallixConfiguration, cli: CliIn
     request<T>(observation: Observation): Promise<T> {
       if (closed) { return Promise.reject(new Error('Workflow observer is closed or busy')); }
       if (pending.size >= MAX_PENDING_OBSERVATIONS) { return Promise.reject(new Error('Workflow observer is closed or busy')); }
-      const key = flightKey(observation);
+      const id = ++sequence;
+      const key = flightKey(observation, id);
       const joined = flights.get(key);
       if (!joined && outstanding.size >= MAX_PENDING_OBSERVATIONS) { return Promise.reject(new Error('Workflow observer is closed or busy')); }
-      const current = start(); const id = ++sequence;
+      const current = start();
       let resolve!: (value: T) => void; let reject!: (error: Error) => void;
       const promise = new Promise<T>((resolvePromise, rejectPromise) => {
         resolve = resolvePromise; reject = rejectPromise;
@@ -168,7 +175,7 @@ type QueuedObservation = { readonly key: string; readonly observation: Observati
 const queueLane = (observation: Observation) => 'mission' in observation ? observation.mission : `\0${observation.kind}`;
 
 /**
- * The observer's finite wait queue. Equivalent observations coalesce; callers whose
+ * The observer's finite wait queue. Equivalent display reads coalesce; callers whose
  * deadline passed are dropped before they can run; the least recently served mission
  * lane runs next. A mission lane the observer has not served yet enters the rotation at
  * the moment its work arrived, never ahead of work that is already waiting, so sustained
@@ -196,22 +203,23 @@ function observationQueue(onExpired: (_callers: readonly QueuedCaller[]) => void
     isEmpty: () => jobs.length === 0,
     clear: () => { jobs.length = 0; },
     push(observation: Observation, caller: QueuedCaller) {
-      const key = flightKey(observation);
+      const key = flightKey(observation, caller.id);
       const duplicate = jobs.find(job => job.key === key);
       if (duplicate) { duplicate.callers.push(caller); } else { jobs.push({ key, observation, arrivedAt: ++tick, callers: [caller] }); }
     },
-    next(now: number): QueuedObservation | undefined {
+    next(now: number, lane: ObservationLane): QueuedObservation | undefined {
       sweep(now);
       const rank = (job: QueuedObservation) => servedAt.get(queueLane(job.observation)) ?? job.arrivedAt;
       let next: QueuedObservation | undefined;
       for (const job of jobs) {
-        if (!next || rank(job) < rank(next)) { next = job; }
+        const jobLane = job.observation.kind === 'review-admission' ? 'review-admission' : 'current';
+        if (jobLane === lane && (!next || rank(job) < rank(next))) { next = job; }
       }
       if (!next) { return undefined; }
       jobs.splice(jobs.indexOf(next), 1);
-      const lane = queueLane(next.observation);
-      servedAt.delete(lane);
-      servedAt.set(lane, ++tick);
+      const missionLane = queueLane(next.observation);
+      servedAt.delete(missionLane);
+      servedAt.set(missionLane, ++tick);
       if (servedAt.size > MAX_FAIR_LANES) { servedAt.delete(servedAt.keys().next().value!); }
       return next;
     },
@@ -253,6 +261,17 @@ function createHistoricalObserver(root: string, configuration: ParallixConfigura
   };
 }
 
+function readBoardObservation(graph: Awaited<ReturnType<typeof createProductionApplicationServices>>,
+  observation: BoardObservation, rebuildHistoricalMetrics: MetricsReadAdapter['buildMetrics']) {
+  if (!graph.presentationCapabilities || !graph.mission) { throw new Error('Board authority unavailable'); }
+  const { boardProjection } = graph.presentationCapabilities;
+  switch (observation.kind) {
+    case 'board': return boardProjection.build({ rebuildHistoricalMetrics });
+    case 'board-analytics': return boardProjection.rebuildHistoricalMetrics(new Map(observation.states), observation.availability);
+    case 'review-admission': return boardProjection.buildMissionCard(observation.mission, { freshReviewEntry: true });
+  }
+}
+
 export function runWorkflowObservation(root: string, configuration: ParallixConfiguration, terminalFactory: typeof createMissionTerminalCapability = createMissionTerminalCapability,
   createGraph: typeof createProductionApplicationServices = createProductionApplicationServices): void {
   type ProductionServices = Awaited<ReturnType<typeof createProductionApplicationServices>>;
@@ -260,7 +279,7 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
   let terminal: ReturnType<typeof createMissionTerminalCapability> | null = null;
   let providerTerminal: ReturnType<typeof createMissionTerminalCapability> | null = null;
   let runningCallers = 0;
-  let running = false;
+  const running: Record<ObservationLane, number> = { current: 0, 'review-admission': 0 };
   let graphReady: Promise<ProductionServices> | null = null;
   let expiredCallers = 0;
   let sweepTimer: ReturnType<typeof setTimeout> | null = null;
@@ -281,7 +300,7 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
     sweepTimer.unref();
   };
   const finalize = async () => {
-    if (finalized || running || !closing) { return; }
+    if (finalized || Object.values(running).some(count => count > 0) || !closing) { return; }
     finalized = true;
     graph?.presentationCapabilities?.boardProjection.cancelPendingBuilds?.();
     await historical.close();
@@ -300,13 +319,8 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
       if (!providerTerminal.providerSnapshot) { throw new Error('Provider execution snapshot unavailable'); }
       return providerTerminal.providerSnapshot(resolveKnownAgentFamilies(root));
     }
-    if (observation.kind === 'board' || observation.kind === 'board-analytics') {
-      const board = await ensureGraph();
-      if (!board.presentationCapabilities || !board.mission) { throw new Error('Board authority unavailable'); }
-      const { boardProjection } = board.presentationCapabilities;
-      return observation.kind === 'board'
-        ? boardProjection.build({ rebuildHistoricalMetrics: historical.buildMetrics })
-        : boardProjection.rebuildHistoricalMetrics(new Map(observation.states), observation.availability);
+    if (observation.kind === 'board' || observation.kind === 'board-analytics' || observation.kind === 'review-admission') {
+      return readBoardObservation(await ensureGraph(), observation, historical.buildMetrics);
     }
     terminal ??= terminalFactory(root, configuration);
     return observation.kind === 'overview' ? terminal.overview(observation.mission)
@@ -318,21 +332,25 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
     const now = Date.now();
     expire(job.callers.filter(caller => caller.deadlineAt <= now));
     const live = job.callers.filter(caller => caller.deadlineAt > now);
-    runningCallers = live.length;
     if (live.length === 0) { return; }
+    runningCallers += live.length;
     let reply: Omit<ObservationResponse, 'id' | 'queue'>;
     try { reply = { value: await execute(job.observation) }; }
     catch (error) { reply = { error: error instanceof Error ? error.message : String(error) }; }
-    runningCallers = 0;
+    runningCallers -= live.length;
     for (const caller of live) { send({ id: caller.id, ...reply }); }
   };
   const drain = () => {
-    if (running) { return; }
-    if (closing) { queue.clear(); }
-    const job = queue.next(Date.now());
-    if (!job) { void finalize(); return; }
-    running = true;
-    void respond(job).finally(() => { running = false; drain(); });
+    if (closing) { queue.clear(); void finalize(); return; }
+    // Slow launcher probes for one Mission must leave room for other admissions and Board refreshes.
+    for (const [lane, capacity] of OBSERVATION_LANES) {
+      while (running[lane] < capacity) {
+        const job = queue.next(Date.now(), lane);
+        if (!job) { break; }
+        running[lane]++;
+        void respond(job).finally(() => { running[lane]--; drain(); });
+      }
+    }
   };
   const enqueue = (input: unknown) => {
     const request = input as ObservationRequest;
@@ -368,6 +386,8 @@ export function workflowObservationCapabilities(root: string, configuration: Par
     close: async () => { await Promise.all([reader.close(), terminalReader.close(), historyReader.close(), providerReader.close()]); },
     providerExecution: () => providerReader.request<ProviderExecutionSnapshot>({ kind: 'provider-execution', ...(repository ? { repository } : {}) }),
     board: () => reader.request<BoardProjection>({ kind: 'board' }),
+    // Admission updates launcher observations in the process that publishes the next Board.
+    reviewAdmission: (mission: MissionId) => reader.request<MissionCard | null>({ kind: 'review-admission', mission }),
     counters: () => ({ board: reader.counters(), terminal: terminalReader.counters(), history: historyReader.counters() }),
     terminal: {
       overview: (mission: string) => terminalReader.request<ReturnType<ReturnType<typeof createMissionTerminalCapability>['overview']>>({ kind: 'overview', mission }),

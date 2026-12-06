@@ -9,15 +9,19 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
 import { verificationEnvironment } from '../config/verification-environment.js';
 
 /** Read both streams before launching; missing or unreadable evidence fails closed. */
+export function retainedFailureReader(slug: string, worktree: string): RetainedRepairPort['read'] {
+  return async (command, failureEvidenceId) => {
+    const lookup = lookupRetainedRecoveryEvidence({ missionId: slug, cwd: worktree, command, failureEvidenceId });
+    if (!lookup.ok || !lookup.evidence) { throw new Error(`Retained evidence unavailable: ${lookup.error}`); }
+    const evidence = lookup.evidence;
+    return { evidence, stdout: fs.readFileSync(evidence.stdoutPath, 'utf8'), stderr: fs.readFileSync(evidence.stderrPath, 'utf8') };
+  };
+}
+
 export function retainedRepairPort(slug: string, worktree: string, store: MissionStore, configuration?: ParallixConfiguration): RetainedRepairPort {
   return {
     checkpoints: new RepairCheckpointService(store),
-    async read(command, failureEvidenceId) {
-      const lookup = lookupRetainedRecoveryEvidence({ missionId: slug, cwd: worktree, command, failureEvidenceId });
-      if (!lookup.ok || !lookup.evidence) { throw new Error(`Retained evidence unavailable: ${lookup.error}`); }
-      const evidence = lookup.evidence;
-      return { evidence, stdout: fs.readFileSync(evidence.stdoutPath, 'utf8'), stderr: fs.readFileSync(evidence.stderrPath, 'utf8') };
-    },
+    read: retainedFailureReader(slug, worktree),
     async verify(command, cwd) {
       let result: ReturnType<typeof run>;
       try {

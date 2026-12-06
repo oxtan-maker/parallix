@@ -1,5 +1,5 @@
 import { createBootstrapGitBindings } from './git-admission.js';
-import { bindReviewOperatorResume } from './review-operator-resume.js';
+import { bindAutomaticReviewEntry, bindReviewOperatorResume } from './review-operator-resume.js';
 import { commandInvocation } from './command-invocation.js';
 import { authorizeMissionWrite, hasMissionWriteAuthorization, inheritedMissionWrite } from '../application/ports/mission-write-authorization.js';
 import { prepareHumanReviewPass } from '../application/verification-policy/human-review-pass.js';
@@ -48,6 +48,8 @@ import { type Command } from '../interfaces/cli/runtime.js';
 import { createProductionApplicationServices, type MissionApplicationServices } from './application-services.js';
 import { createStatusCardReader, statusMissionTitle } from './status-board.js';
 import { createReviewLivenessReader } from './review-liveness.js';
+import { bindReviewEntryAvailability } from './review-entry-availability.js';
+import { resolveWorktree } from '../adapters/git/worktree.js';
 import { bindReviewPersistence, createPersistentReviewLoopPorts, restoreReviewLaunchRoutes } from './review-persistence.js';
 import { SqliteSessionMarkerAdapter } from '../adapters/sqlite/session-marker-adapter.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
@@ -77,6 +79,9 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       const ownedOperation = configuration.runtime.workflowOperation && services.operatorState.db
         ? await new SqliteWorkflowOperationStore(services.operatorState.db, mission.repositoryId).get(configuration.runtime.workflowOperation) : null;
       const operatorInvocation = context.operatorInvocation === true && options.operatorInvocation !== false;
+      const readEntryBlock = bindReviewEntryAvailability(slug => resolveWorktree(slug, { cwd: rootDir }), { configuration });
+      const history = mission.operationalHistory;
+      const countReviewActions = history ? (slug: string) => history.countReviewActions(slug, mission.repositoryId) : undefined;
       const adapter = createReviewWorkflowAdapter({
         ...options,
         operatorInvocation,
@@ -85,14 +90,17 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
           : undefined,
         configuration,
         rootDir,
-        operatorResume: bindReviewOperatorResume(services.mission.store, context.operatorReview ?? false, options ?? {}, reviewLiveness, ownedOperation?.reviewOperatorResume),
+        operatorResume: bindReviewOperatorResume(mission.store, context.operatorReview ?? false, { ...options, countReviewActions },
+          reviewLiveness, ownedOperation?.reviewOperatorResume, readEntryBlock),
+        checkAutomaticEntry: ownedOperation?.command === 'review:submit' && !operatorInvocation
+          ? bindAutomaticReviewEntry(mission.store, reviewLiveness, readEntryBlock, countReviewActions) : undefined,
         // SC4: refuse to review a mission whose payload already landed.
         payloadLandedFn: (s: string) => findLandedSquashOnBaseBranch(rootDir, s) !== null,
         missionServicesFn,
         requireReviewAggregate: true,
         readReviewStateFn: persistence.readReviewState,
-        readReviewRecovery: async slug => (await (await createStatusCardReader(services, rootDir, configuration))
-          ?.buildMissionCard(missionId(slug)))?.reviewRecovery ?? null,
+        readReviewCard: async slug => await (await createStatusCardReader(services, rootDir, configuration))
+          ?.buildMissionCard(missionId(slug)) ?? null,
         writeReviewStateFn: persistence.writeReviewState,
         resetReviewStateFn: persistence.resetReviewState,
         createEventFn: persistence.createEvent,

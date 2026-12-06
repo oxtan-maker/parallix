@@ -20,12 +20,13 @@ import { applyReviewerArtifacts, incompleteReviewerDiagnostic, missingReviewerAr
 import { applyReviewerOutcome, persistedReviewerOutcome } from './reviewer-outcome.js';
 import { observeAgentReviewStart } from './review-start-observation.js';
 import { admitReviewerLaunch, completedReviewerOutput, recordedVerdict, stopForVerdictBlock } from './reviewer-admission.js';
+import { readRecordedReviewEntry, type RecordedReviewEntry } from '../review-entry-availability.js';
 
 type ReviewOutcome = { outcome: 'stop' | 'replan' | 'approved' } | { reviewState: unknown };
 /** Re-evaluate separation only at a judgment boundary, using the actual roles. */
-function routeCollidingReviewer(context: LoopContext): boolean {
+function routeCollidingReviewer(context: LoopContext, needsRoute: boolean): boolean {
   const { identities, state } = context;
-  if (identities.reviewer !== identities.implementer) { return true; }
+  if (!needsRoute && identities.reviewer !== identities.implementer) { return true; }
   // Provider-disabled autonomous review consumes workflow-owned artifacts and
   // launches neither role, so there is no agent-family collision to reroute.
   if (identities.reviewer === 'autonomous' && !context.ports.provider) { return true; }
@@ -301,13 +302,16 @@ async function resumeFixingPhaseReview(context: LoopContext, round: ReviewRound)
   return reviewState;
 }
 
-/** Resolve reviewer separation, then persist the reviewing-round boundary. */
-async function openReviewerRound(context: LoopContext): Promise<boolean> {
-  if (!routeCollidingReviewer(context)) { return false; }
-  if (context.dryRun) { return true; }
-  if (await context.ports.state.openRound(context.state)) { return true; }
+/** Settle retained results or persist the boundary for new reviewer work. */
+async function enterReviewerRound(context: LoopContext, round: ReviewRound, dismissedApproval: boolean): Promise<ReviewOutcome | null> {
+  const entry = round.attempt === context.initialRound ? context.recordedEntry : null;
+  if (entry && !(dismissedApproval && entry.kind === 'approved')) {
+    return await settleRecordedReviewEntry(context, round, entry);
+  }
+  if (!routeCollidingReviewer(context, Boolean(entry))) { return { outcome: 'stop' }; }
+  if (context.dryRun || await context.ports.state.openRound(context.state)) { return null; }
   context.exit(1);
-  return false;
+  return { outcome: 'stop' };
 }
 
 /** Run the reviewing half; the outcome the implementer answers, or 'stop'. */
@@ -318,9 +322,8 @@ export async function runReviewerPhase(context: LoopContext, round: ReviewRound,
     return { outcome: 'approved' };
   }
   if (state.phase !== 'reviewing') { return { reviewState: await resumeFixingPhaseReview(context, round) }; }
-  // Review preparation owns the round and lane; persist the current setup
-  // before using it for review work.
-  if (!(await openReviewerRound(context))) { return { outcome: 'stop' }; }
+  const entered = await enterReviewerRound(context, round, dismissedApproval);
+  if (entered) { return entered; }
   // A dismissed approval requires a fresh reviewer, never the continuation skip-check.
   let reviewState = dismissedApproval ? null : await existingReviewOnContinue(context, round);
   const resumedApproval = reviewState === 'APPROVED';
@@ -343,6 +346,26 @@ export async function runReviewerPhase(context: LoopContext, round: ReviewRound,
     reviewState = continued.reviewState;
   }
   return await finishReviewerOutcome(context, round, reviewState);
+}
+
+async function settleRecordedReviewEntry(context: LoopContext, round: ReviewRound, entry: RecordedReviewEntry): Promise<ReviewOutcome> {
+  const { ports, state, slug } = context;
+  const current = await readRecordedReviewEntry(ports, state);
+  if (!current || current.revision !== entry.revision || current.kind !== entry.kind || current.reviewer !== entry.reviewer) {
+    ports.output.error(`Recorded review evidence changed for ${slug}. Inspect px status ${slug} before resuming review.`);
+    context.exit(1);
+    return { outcome: 'stop' };
+  }
+  round.verifiedRevision = current.revision;
+  if (current.kind === 'approved') {
+    const outcome = await applyReviewerOutcome(context, round, 'APPROVED');
+    return { outcome: outcome === 'approved' || outcome === 'replan' ? outcome : 'stop' };
+  }
+  const findings = await ports.state.settleReviewerRejection?.(state, current.revision);
+  if (!findings) { return { outcome: 'stop' }; }
+  round.blockingFindings = [...findings];
+  await applyReviewerOutcome(context, round, 'REQUEST_CHANGES');
+  return { reviewState: 'REQUEST_CHANGES' };
 }
 
 type FreshReviewerResult = { action: 'return'; value: ReviewOutcome } | { action: 'continue'; reviewState: unknown };

@@ -69,6 +69,8 @@ export function workflowOperationFixture(draftInput = false, wait?: { now(): num
   activity.publish = async (event, sourceId) => { publications.push({ ...event, sourceId }); await publish(event, sourceId); };
   const openService = () => new WorkflowOperationService(operations, store, { canExecute: () => true, async dispatch<T>() { return completed({} as T); } }, processes,
     repositoryId('parallix'), preparation.select ?? (async () => 'codex'), async () => {}, preparation.draft ?? (draftInput ? async () => ({ title: 'Backlog source', labels: [], status: 'backlog' }) : undefined), undefined, wait, preparation.eligible ?? (async () => true), preparation.revision,
-    preparation.reviewExecution ?? (async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } })), preparation.landedSquash);
+    preparation.reviewExecution ?? confirmedAbsence, preparation.landedSquash);
   return { service: openService(), openService, store, operations, activity, missions, events, laneEvents, launches, publications, processes, isWriting: () => writing, setLaunchFailure: (value: boolean) => { failLaunch = value; }, setEffectsSettled: (value: boolean) => { effectsSettled = value; }, setLive: (value: boolean | null) => { live = value; }, setStopped: (value: boolean) => { stopped = value; } };
 }
+
+export const confirmedAbsence = async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } });

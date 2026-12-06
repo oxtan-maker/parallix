@@ -254,20 +254,6 @@ test('board review preparation without operator admission preserves a human-inte
   assert.equal(launches.length, 0);
 });
 
-test('board dispatch without a recovery permit reports the approved-round stop and review command (PX-0082.09)', async () => {
-  const review = requestReviewIntervention(approvedReview(SLUG), {
-    requestedAt: '2026-11-04T10:00:00.000Z', requestedBy: 'workflow', reason: 'action limit 40 reached',
-  });
-  const store = new FakeMissionStore({ ...activeMissionUnderReview(), status: 'review', closedAt: null, review }, 3);
-  const { capabilities, launches } = composeWithRecordedLoop(store);
-
-  const result = await resumeVia(capabilities, 'review');
-
-  assert.match(result.error?.message ?? '', new RegExp(`action limit 40 reached.*px status ${SLUG}`));
-  assert.equal(launches.length, 0);
-  assert.deepEqual(store.mission?.review, review);
-});
-
 test("board review preparation resume hands an active mission with a round awaiting review to the review loop (TASK-2817)", async () => {
   const store = new FakeMissionStore({
     ...activeMissionUnderReview(),

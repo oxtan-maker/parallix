@@ -12,6 +12,7 @@ import type { ProductionCapabilities } from './production-capabilities.js';
 import { assertWorkflowControl, hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { inferSlug } from '../adapters/filesystem/mission-utils.js';
 import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from '../application/controller/board-command.js';
+import { correlateReviewAdmissionCapture } from './mission-terminal.js';
 
 /** Closed CLI commands preserve their existing parser and flags inside the owner. */
 export function ownWorkflowCli(registry: Record<string, Command>, open: () => Promise<ProductionApplicationServices>, operatorInvocation = false): void {
@@ -78,6 +79,7 @@ async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integr
     capabilities: new Set([kind]), cancellation,
     actor: operatorInvocation && !policyContinuation && controlsWorkflow ? 'operator' : 'automation',
     invocation: { command, args } };
+  if (command === 'review' && reviewOperation(args) === 'enter') { correlateReviewAdmissionCapture(slug, request.operationId); }
   const result = await presentation.commandController.dispatch(request);
   if (cancellation.requested) { throw new Error(result.error?.message ?? 'Workflow interrupted'); }
   await settleOwnedCliDispatch(presentation, slug, result, command === 'review' && operatorInvocation && policyContinuation);

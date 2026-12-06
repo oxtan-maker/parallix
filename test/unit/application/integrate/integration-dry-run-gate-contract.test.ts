@@ -326,6 +326,24 @@ test('a dry run on an unpinned Mission appends no review-entry assignment (TASK-
   assert.deepEqual(rows, [], 'the preview read history and elected no pin');
 });
 
+test('integration identifies a dirty candidate before writing approval or starting verification', async () => {
+  const slug = 'task-dirty-candidate';
+  const detail = 'selected execution root is not finalized (dirty tree): /fixture/mission';
+  const loaded = { kind: 'found' as const, version: missionVersion(1), mission: fixtureMission(slug, { status: 'review' }) };
+  const ports = stubIntegrateWorkflowPorts({
+    gates: { captureFinalIntegrationTree: () => ({ ok: false, error: detail }) },
+    landing: { createAbort: reason => new Error(reason) },
+  });
+  const history = {
+    recordIntegrationValidation: async () => assert.fail('dirty candidate recorded validation'),
+    loadAllByTypeForMission: async () => assert.fail('dirty candidate looked up approval'),
+    recordHumanReviewPass: async () => assert.fail('dirty candidate recorded approval'),
+  };
+  await assert.rejects(quiet(() => checkIntegrationVerification(integrationContext({ slug }), loaded, ports, history,
+    () => assert.fail('dirty candidate invoked policy'), { record: true, dryRun: false })),
+  { message: `Cannot read the integration candidate for ${slug}: ${detail}` });
+});
+
 test('operator admission with durable history respects the repository gate opt-in (TASK-2457)', async () => {
   const slug = 'task-no-integration-gates';
   const revision = '9'.repeat(40);

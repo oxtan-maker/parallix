@@ -192,6 +192,42 @@ describe("review store bindings", { concurrency: false }, () => {
     assert.match(messages.join('\n'), /no Mission store was supplied/i);
     assert.doesNotMatch(messages.join('\n'), /backfill-review/);
   });
+
+  test('changes-requested without attributable findings cannot settle as usable (TASK-2882.04)', async () => {
+    // PX-0068.02 incident: a reviewer published changes-requested but findings were absent.
+    // The incomplete evidence is visible with its reason but cannot satisfy the outstanding judgment.
+    const review = pendingReview('task-2882', '2026-08-04T09:00:00.000Z');
+    const round = review.rounds[0];
+    
+    // A changes-requested verdict with no findings is incomplete
+    const incompleteResult = {
+      publicationId: 'pub-incomplete-1',
+      reviewerId: 'codex',
+      agentFamily: agentFamily('codex'),
+      revision: changeRevision(round.subject.revision),
+      decision: 'changes-requested' as const,
+      findings: [], // No findings - this is the problem
+      outcome: 'completed' as const,
+      status: 0,
+      publishedAt: '2026-08-04T10:00:00.000Z',
+    };
+    
+    // Record the incomplete result
+    const { recordReviewerResult, isEffectiveReviewerResult } = await import('../../../src/domain/reviewer-result.js');
+    const updatedReview = recordReviewerResult(review, incompleteResult);
+    
+    // The result should be recorded but marked as incomplete
+    const results = updatedReview.rounds[0].reviewerResults ?? [];
+    assert.equal(results.length, 1, 'incomplete result should be recorded');
+    assert.equal(results[0].findings.length, 0, 'incomplete result has no findings');
+    
+    // Check that it cannot settle as usable
+    const isEffective = isEffectiveReviewerResult(results[0]);
+    
+    // An incomplete changes-requested without findings should not be effective
+    // even if the process exited cleanly
+    assert.equal(isEffective, false, 'changes-requested without findings cannot settle as usable');
+  });
 });
 
 // Regression provenance: TASK-2341.

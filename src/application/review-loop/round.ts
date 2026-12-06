@@ -19,6 +19,7 @@ import type { ApprovedTestsRepair, PolicyTestsOutcome, ReviewStartFailure } from
 import type { PolicyRoundPlan } from '../verification-policy/policy-artifact.js';
 import type { HumanReviewFeedback, ProviderApproval, ReviewLoopPorts, ReviewLoopState, ReviewPromptFacts, ReviewRole } from '../ports/review-round.js';
 import { effectiveReviewActionLimit, ReviewActionLimitReached, startReviewAction } from './action-limit.js';
+import type { RecordedReviewEntry } from '../review-entry-availability.js';
 
 /** Default per-round relaunch cap. */
 export const DEFAULT_REBOUNDS_PER_ROUND = 6;
@@ -70,6 +71,7 @@ export interface LoopContext {
   operatorAllowanceReserved: boolean;
   readonly verbose: boolean;
   readonly initialRound: number;
+  readonly recordedEntry?: RecordedReviewEntry | null;
   /** Feedback the policy step already reconciled; the next round consumes it instead of reading it again. */
   reconciledFeedback?: HumanReviewFeedback | null;
   /** Set when the durable allowance cannot be read: policy-controlled work cannot start. */

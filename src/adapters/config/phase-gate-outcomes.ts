@@ -1,6 +1,8 @@
 import type { VerificationMeasurement } from '../../application/ports/verification-observation.js';
 import type { IntegrationGateEvidenceOutcome, RetainedIntegrationGatePass } from '../../application/ports/integration-verification-evidence.js';
+import { gateFailureReasonFromProcess } from '../../domain/failure-classification.js';
 import { failureReason, failureReasonFromCause } from '../../domain/failure-reason.js';
+import type { GateCommandResult } from './gate-command-runner.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
 import type { GateLog, GatePhase } from './repository-gates.js';
 
@@ -23,6 +25,26 @@ export interface GateRunOutcome {
 export function retainedGateOutcome({ key, command, reusedFrom }: RetainedIntegrationGatePass): GateRunOutcome {
   return { key, command, exitCode: 0, stdout: `reused pass from run ${reusedFrom.gateRunId} on ${reusedFrom.revision}`,
     stderr: '', durationMs: 0, reused: true, reusedFrom };
+}
+
+export function gateProcessOutcome(gate: Pick<RepositoryGate, 'key' | 'command'>, result: GateCommandResult,
+  signal: AbortSignal, started: number): GateRunOutcome {
+  const exitCode = typeof result.status === 'number' ? result.status : null;
+  const interrupted = result.interrupted ?? (signal.aborted && (exitCode === null || Boolean(result.signal)));
+  const durationMs = result.wallMs === null ? undefined : result.wallMs ?? Date.now() - started;
+  return {
+    key: gate.key,
+    command: gate.command,
+    exitCode,
+    interrupted,
+    durationMs,
+    stdout: String(result.stdout ?? ''),
+    stderr: String(result.stderr ?? ''),
+    cpu: result.cpu,
+    reused: result.reused,
+    signal: result.signal ?? null,
+    failureReason: interrupted ? failureReason('process-terminated', 'process') : result.failureReason ?? gateFailureReasonFromProcess(result),
+  };
 }
 
 export function gateLaunchFailure(gate: Pick<RepositoryGate, 'key' | 'command'>, cause: unknown,

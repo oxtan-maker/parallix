@@ -10,6 +10,7 @@ import { AgentSelectionPolicyError } from '../../domain/agents.js';
  */
 import type { ReviewLoopOutput } from '../ports/review-round.js';
 import type { LauncherStatus, ReviewerRoutingPort, ReviewLoopState } from '../ports/review-round.js';
+import type { ReviewerAvailabilityProbe } from '../../domain/reviewer-policy.js';
 
 export interface ReviewerSelectionRequest {
   readonly preferredReviewer?: string;
@@ -194,22 +195,32 @@ export function selectReviewer(
   routing: ReviewerRoutingPort,
   output: { emit: ReviewLoopOutput['emit'] },
 ): ReviewerSelection | null {
+  return resolveReviewerSelection(request, routing, output).selected;
+}
+
+/** The selection and the reviewer it resolved, which stays named when no route is runnable. */
+export function resolveReviewerSelection(
+  request: ReviewerSelectionRequest,
+  routing: ReviewerRoutingPort,
+  output: { emit: ReviewLoopOutput['emit'] },
+): { selected: ReviewerSelection | null; reviewer: string | undefined; requested: string | undefined } {
   const context: Context = { ...request, routing, agents: routing.eligibleFamilies(), emit: event => output.emit(event) };
   const selection = initialSelection(request);
   const persistedContinueReviewer = continuedReviewer(request);
 
   const selectErr = deriveInitialReviewer(selection, context);
-  if (!selection.reviewer && !fallbackForUnnamedReviewer(selection, context, selectErr)) { return null; }
+  if (!selection.reviewer && !fallbackForUnnamedReviewer(selection, context, selectErr)) { return { selected: null, reviewer: selection.reviewer, requested: undefined }; }
+  const requested = selection.reviewer;
 
   const round = request.persisted?.round || 1;
   const resumesInFixingPhase = request.persisted?.phase === 'fixing' && !request.dryRun;
   const resumesDecidedPhase = request.persisted?.phase === 'approved' && !request.dryRun;
 
   const routed = routeSelectedReviewer(selection, context, persistedContinueReviewer, resumesInFixingPhase, resumesDecidedPhase);
-  if (!routed) { return null; }
+  if (!routed) { return { selected: null, reviewer: selection.reviewer, requested }; }
 
   context.emit({ kind: 'reviewer-selected', reviewer: selection.reviewer, source: selection.source, round, isContinue: request.isContinue });
-  return { reviewer: selection.reviewer!, reviewerSource: selection.source };
+  return { selected: { reviewer: selection.reviewer!, reviewerSource: selection.source }, reviewer: selection.reviewer, requested };
 }
 
 function initialSelection(request: ReviewerSelectionRequest): Selection {
@@ -240,4 +251,30 @@ function routeSelectedReviewer(selection: Selection, context: Context, persisted
     return routeRunnableReviewer(selection, context, persistedContinueReviewer);
   }
 
+}
+
+export type ReviewerRoutePreview =
+  | { readonly kind: 'runnable'; readonly reviewer: string }
+  | { readonly kind: 'unavailable'; readonly reviewer: string; readonly detail: string };
+
+/**
+ * Non-emitting preview of the selection a resumed launch would make, over an
+ * availability probe. The reviewer named on failure is the one selection first resolved.
+ */
+export function previewReviewerRoute(request: Pick<ReviewerSelectionRequest, 'slug' | 'implementer' | 'persisted' | 'providerEnabled'>,
+  probe: ReviewerAvailabilityProbe): ReviewerRoutePreview {
+  const { selected, requested } = resolveReviewerSelection({ ...request, isContinue: true, dryRun: false }, {
+    eligibleFamilies: () => [...probe.eligible()],
+    launcherStatus: probe.runnable,
+    nominate: excluded => {
+      const nominee = probe.nominate(excluded);
+      if (!nominee) { throw new Error('No eligible reviewer can run'); }
+      return nominee;
+    },
+    runtimeMatrix: () => [],
+  }, { emit: () => {} });
+  if (selected) { return { kind: 'runnable', reviewer: selected.reviewer }; }
+  const named = requested ?? request.implementer;
+  const status = probe.runnable(named);
+  return { kind: 'unavailable', reviewer: named, detail: status.supported ? `${named} is not eligible for review` : status.detail };
 }

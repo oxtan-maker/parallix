@@ -8,8 +8,17 @@ import { ReviewState } from '../../../../src/adapters/review/review-state.js';
 // the Mission leaves `active` through the normal review handoff and POMDP plans the verdicts.
 import { currentReviewRound } from '../../../../src/domain/review.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
+import { projectMissionCard } from '../../../../src/application/projections/mission-board.js';
+import { projectReviewRecoveryCard, reviewNextAction } from '../../../../src/application/projections/workflow-board.js';
+import { reviewEntryBlock, type ReviewEntryBlockReader } from '../../../../src/application/review-entry-availability.js';
+import { projectedReviewRefusal } from '../../../../src/application/workflow-review-admission.js';
+import { ReviewRoundUseCase } from '../../../../src/application/review-round-use-case.js';
+import { assessReviewOperatorResume } from '../../../../src/application/review-recovery.js';
+import { bindReviewOperatorResume } from '../../../../src/composition/review-operator-resume.js';
+import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 
 import { beginTestsRepairPreparation, recordTestsRepair, repairedCandidateFixture } from '../../../helpers/completed-repair-review.js';
+import { submitFixtureReview } from '../../../helpers/review-preparation-ports.js';
 
 for (const entry of ['operator', 'automatic'] as const) {
   test(`completed repair hands the changed candidate to review before POMDP dispatch (${entry} entry, TASK-2878)`, async () => {
@@ -206,19 +215,72 @@ test('a candidate that moves while the stand-down is pending keeps the approval 
   assert.match(fake.errors.join('\n'), /candidate changed during review entry/);
 });
 
-test('a candidate that moves after the stand-down is not submitted automatically (TASK-2878)', async () => {
+test('only a claimed direct operator review rebinds a moved tests-repair handoff (TASK-2878, TASK-2882.01 F17)', async () => {
   const taskSlug = 'review-start-drift';
-  const { store, fake, order, repaired, gate, branch } = await repairedCandidateFixture(taskSlug);
+  const { store, fake, order, repaired, gate, branch, identity, lifecycle } = await repairedCandidateFixture(taskSlug);
   gate.preparationInterrupted = true;
   await runReviewLoop({ slug: taskSlug, isContinue: true, actionLimit: 40 }, fake.ports);
 
   gate.preparationInterrupted = false;
   branch.head = 'unrelated-candidate';
+  const retained = await store.load();
+  const entry: ReviewEntryBlockReader = (mission, options) => reviewEntryBlock(mission, {
+    worktree: fake.ports.worktree, head: () => branch.head, sameReviewedChange: identity.sameReviewedChange,
+    providerEnabled: () => true, routing: () => fake.ports.routing,
+  }, options?.operatorInvocation);
+  const block = await entry(store.mission());
+  assert.equal(block?.refusesOperator, false, 'TASK-2882.01 F7');
+  assert.match(String(block?.detail), /handed off the repaired candidate/);
+  const projected = projectMissionCard(store.mission(), {
+    latestGate: 'stale', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+  });
+  const absent = async () => ({
+    workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
+  });
+  const card = await projectReviewRecoveryCard({ ...projected, reviewEntryBlock: block }, absent);
+  const request = { operationId: 'stale-resume', kind: 'review:submit' as const, missionId: taskSlug,
+    capabilities: new Set(['review:submit'] as const) };
+  assert.equal(card.commands.find(command => command.command === 'review')?.enabled, false);
+  assert.match(reviewNextAction(card) ?? '', /repaired-candidate.*unrelated-candidate.*directly as the operator/);
+  for (const actor of ['automation', 'board'] as const) {
+    assert.match((await projectedReviewRefusal({ ...request, actor }, async () => card))?.error?.message ?? '', /handed off the repaired candidate/);
+  }
+  assert.equal(await projectedReviewRefusal({ ...request, actor: 'operator' }, async () => card), null);
+  assert.deepEqual(await store.load(), retained);
   await runReviewLoop({ slug: taskSlug, isContinue: true, actionLimit: 40 }, fake.ports);
 
   assert.deepEqual(order, ['stand-down', 'prepare-interrupted', 'prepare']);
   assert.equal(currentReviewRound(store.mission().review!).subject.revision, repaired);
   assert.match(fake.errors.join('\n'), /handed off the repaired candidate repaired-candidate, but the checkout is now unrelated-candidate/);
+  const priorRound = currentReviewRound(store.mission().review!);
+  const assessment = await assessReviewOperatorResume(taskSlug, store.load, absent);
+  assert.equal(assessment.outcome, 'permitted');
+  const permit = { missionId: retained.mission.id, missionVersion: (await store.load()).version, recovery: assessment.recovery };
+  const board = bindReviewOperatorResume(store, true, { countReviewActions: async () => 0 }, absent, { ...permit, actor: 'board' }, entry)!;
+  assert.equal((await board.assess(taskSlug, 40)).outcome, 'refused');
+  const operatorResume = bindReviewOperatorResume(store, true, {}, absent, { ...permit, actor: 'operator' }, entry);
+  await new ReviewRoundUseCase({
+    operatorResume,
+    loadRound: async () => ({ round: priorRound.number }),
+    loadMission: () => store.load(),
+    clearHumanIntervention: async () => {},
+    invalidateResolvedBlocker: async () => {},
+    missingReviewAggregate: () => assert.fail('the retained round exists'),
+    missionUnavailable: (_slug, reason) => assert.fail(reason),
+    reviewRecoveryRefused: (_slug, reason) => assert.fail(reason),
+    mechanisms: request => ({
+      ...fake.ports, reviewPreparation: { ...fake.ports.reviewPreparation, reviewPreparation: () => submitFixtureReview({
+        store, lifecycle, slug: taskSlug, worktree: fake.ports.worktree, revision: branch.head, reviewer: priorRound.reviewer,
+        implementer: priorRound.implementer, changeIdentity: identity, occurredAt: '2026-11-27T13:30:00Z',
+        operatorInvocation: request.operatorInvocation,
+      }) },
+    }),
+  }).enter({ slug: taskSlug, focus: 'all', actionLimit: 40, dryRun: false, reset: false, verbose: false, pollTimeoutSeconds: null,
+    executionContext: missionExecutionContext({ missionId: taskSlug, missionWorktree: fake.ports.worktree }), operatorInvocation: true });
+  assert.equal(store.mission().reviewPreparationPending, undefined);
+  assert.deepEqual(store.mission().review?.rounds.map(round => round.subject.revision), [
+    retained.mission.review?.rounds[0].subject.revision, branch.head,
+  ]);
 });
 
 test('a candidate that moves during the awaited provider check is not submitted automatically (TASK-2878)', async () => {

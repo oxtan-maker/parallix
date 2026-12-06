@@ -40,7 +40,12 @@ function reviewerIndex(policy: ReviewerPolicy, reviewer: string): number {
 function reviewerResultBlocker(result: ReviewerResult): string | null {
   if (result.status !== null && result.status !== 0) { return `Reviewer process exited with status ${result.status}.`; }
   if (result.outcome === 'missing-output') { return 'Reviewer run ended without a usable verdict.'; }
-  return result.decision === 'unknown' ? 'Reviewer run completed without a usable decision.' : null;
+  if (result.decision === 'unknown') { return 'Reviewer run completed without a usable decision.'; }
+  // TASK-2882.04: A changes-requested verdict must have attributable findings to be usable.
+  if (result.decision === 'changes-requested' && result.findings.length === 0) {
+    return 'Reviewer requested changes without attributable findings.';
+  }
+  return null;
 }
 
 function completedReviewer(policy: ReviewerPolicy, result: ReviewerResult): ReviewerRunProgress {
@@ -55,15 +60,6 @@ function pendingReviewer(round: number, policy: ReviewerPolicy, reviewer: AgentF
   const position = reviewerIndex(policy, reviewer) + 1;
   return { reviewer, reviewerLabel: `${position}/${policy.selected.length} ${reviewer}`, runId: null,
     runLabel: `review-r${round}-${position}-${reviewer}`, state: active ? 'queued' : 'waiting', outcome: null, status: null, blocker: null };
-}
-
-function reviewProgressAction(mission: Mission, reviewers: readonly ReviewerRunProgress[], decision: ReturnType<typeof currentReviewRound>['decision']): string {
-  if (decision?.kind === 'changes-requested') { return `Run px active ${mission.id} to address reviewer blockers.`; }
-  if (decision?.kind === 'approved') { return `Run px integrate ${mission.id} when ready.`; }
-  const outstanding = reviewers.filter(reviewer => reviewer.state !== 'completed').length;
-  return reviewers.some(reviewer => reviewer.state === 'queued' || reviewer.state === 'running')
-    ? `Wait for ${outstanding} reviewer outcome${outstanding === 1 ? '' : 's'}.`
-    : `Run px review ${mission.id} to resume ${outstanding} outstanding reviewer${outstanding === 1 ? '' : 's'}.`;
 }
 
 /** Project current reviewer work without exposing a replaced family as outstanding. */
@@ -85,5 +81,5 @@ export function projectReviewProgress(mission: Mission, reviewActive: boolean, b
     independentAvailable: policy.independentAvailable, requiredApprovals: policy.requiredApprovals,
     unavailable: policy.unavailable.map(entry => ({ ...entry })), degradedReason: policy.fallbackReason,
     ...(classifierContribution ? { classifierContribution } : {}),
-    reviewers, blockers, nextAction: reviewProgressAction(mission, reviewers, round.decision) };
+    reviewers, blockers, nextAction: `Inspect px status ${mission.id} for the current review action.` };
 }

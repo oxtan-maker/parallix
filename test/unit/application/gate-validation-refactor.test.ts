@@ -127,3 +127,15 @@ test('refactor success branch returns all-gates-valid for runnable commands', ()
   assert.strictEqual(result.ok, true);
   assert.strictEqual(result.reason, 'all-gates-valid');
 });
+
+test('gate validation honours shell quoting: spaced paths and bash -c bodies', () => {
+  const brief = path.join(rootDir, 'docs/Workz Monday meeting brief.md');
+  const proof = path.join(rootDir, 'docs/teamtailor-intake-proof.md');
+  const uc = useCaseWithExisting([brief, proof]);
+  assert.strictEqual(uc.validateDeclaredGates(['grep -q "Rättelse" "docs/Workz Monday meeting brief.md"'], rootDir).ok, true);
+  const bashGate = `bash -c 'f=docs/teamtailor-intake-proof.md; test -s "$f" && grep -q teamtailor-intake-proof "docs/Workz Monday meeting brief.md"'`;
+  assert.strictEqual(uc.validateDeclaredGates([bashGate], rootDir).ok, true);
+  const missing = useCaseWithExisting([]).validateDeclaredGates(["bash -c 'cat ./missing.sh && true'"], rootDir);
+  assert.strictEqual(missing.ok, false);
+  assert.match(missing.error || '', /non-existent file: "\.\/missing\.sh"/);
+});

@@ -17,7 +17,8 @@ import test, { describe } from 'node:test';
 import type { MissionStore } from '../../../../src/application/domain-ports.js';
 import type { BoardProjection } from '../../../../src/application/projections/board.js';
 import { buildBoardMetrics, buildBoardProjection } from '../../../../src/application/projections/board.js';
-import { projectReviewRecoveryCard, projectWorkflowCard } from '../../../../src/application/projections/workflow-board.js';
+import { projectReviewRecoveryCard, projectWorkflowCard, reviewNextAction } from '../../../../src/application/projections/workflow-board.js';
+import type { WorkflowPhase } from '../../../../src/domain/workflow-operation.js';
 import { projectMissionCard, type BoardLane, type MissionCard } from '../../../../src/application/projections/mission-board.js';
 import type { ExecutionActivity } from '../../../../src/application/recording/execution-activity-recorder.js';
 import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
@@ -541,6 +542,39 @@ describe("Attention queue ranking and sources —", () => {
     assert.equal(stopped.reviewRecovery?.guidance, blockingReason);
     assert.deepEqual(stopped.commands, [{ command: 'review', enabled: false, reason: blockingReason }]);
     assert.equal(project([stopped]).attentionQueue[0]?.action, null);
+  });
+
+  test('settled review recovery names the admitted action or the workflow release for each operation phase (TASK-2882.01)', async () => {
+    const operationPhases = {
+      accepted: 'wait', executing: 'wait', stopping: 'stop',
+      completed: 'review', blocked: 'review', interrupted: 'review', stopped: 'operator',
+    } satisfies Record<WorkflowPhase, 'wait' | 'stop' | 'review' | 'operator'>;
+    const slug = 'task-settled-review';
+    const requested = requestedChangesReview(slug, { startedAt: '2026-10-23T10:00:00Z', decidedAt: '2026-10-23T10:01:00Z' });
+    const review = applyImplementerCommand(requested, { type: 'submit-resolution', respondedAt: '2026-10-23T10:02:00Z',
+      resolutions: [{ findingId: reviewFindingId('fixture-finding'), kind: 'fixed', evidence: 'committed fix' }], resultingRevision: changeRevision('moved-head') });
+    for (const lane of ['active', 'review'] as const) {
+      const card = projectMissionCard({ ...mission(slug, lane), review }, {
+        latestGate: 'stale', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+      });
+      for (const phase of Object.keys(operationPhases) as WorkflowPhase[]) {
+        const owner = { id: 'review-owner', missionId: card.id, repositoryId: card.repositoryId, phase,
+          command: 'review:submit' as const, requestKey: 'prior-review', generation: 1,
+          originalStatus: lane, providerStarted: false, agent: null, reviewer: null, previousAssignee: null,
+          owner: null, createdAt: '2026-10-23T10:00:00Z', updatedAt: '2026-10-23T10:01:00Z',
+          reason: phase === 'stopping' ? 'waiting for reviewer exit' : null };
+        const finalized = await projectReviewRecoveryCard(projectWorkflowCard(card, owner), async () => ({ workflow: null,
+          liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }));
+        const queued = project([finalized]).attentionQueue[0]?.action;
+        const guidance = reviewNextAction(finalized);
+        switch (operationPhases[phase]) {
+          case 'wait': assert.equal(queued, null); assert.match(guidance ?? '', /review-owner.*finish.*confirm.*stop/); break;
+          case 'stop': assert.equal(queued, null); assert.match(guidance ?? '', /review-owner.*settled.*reviewer exit/); break;
+          case 'review': assert.equal(queued?.kind, 'review:submit'); assert.match(guidance ?? '', /px review task-settled-review/); break;
+          case 'operator': assert.equal(queued, null); assert.match(guidance ?? '', /operator stopped.*explicitly restart/); break;
+        }
+      }
+    }
   });
 
   test('a fixing round retains its active repair even when a prior response exists (PX-0095.10)', async () => {

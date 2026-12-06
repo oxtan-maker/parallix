@@ -110,7 +110,6 @@ async function superviseItem(
   }
   if (!action) { return settle(run, 'human', `${run.missionId} requires operator attention: ${attentionDetail(observed.reason)}`); }
   run.summary = '';
-  run.steps.push(`${attentionDetail(observed.reason)} — board offers ${action.display}`);
 
   if (humanAction(action)) {
     return settle(run, 'human', humanActionSummary(observed, action));
@@ -119,6 +118,7 @@ async function superviseItem(
   const key = actionKey(observed);
   const state = run.actions.get(key);
   if (state?.kind === 'refused') { return settle(run, 'human', state.summary); }
+  run.steps.push(`${attentionDetail(observed.reason)} — board offers ${action.display}`);
   // Manual attention has no lifecycle command to press; it goes straight to recovery.
   if (action.kind !== 'manual' && state?.kind !== 'pressed') {
     return pressAdvertisedAction(port, run, observed, action, key, signal);
@@ -392,9 +392,14 @@ async function clearIdleMissions(
 ): Promise<boolean> {
   let watching = false;
   for (const run of runs.values()) {
-    if (run.outcome === null && !onQueue.has(run.missionId) && !inFlight.has(run.missionId)) {
+    if (!onQueue.has(run.missionId) && !inFlight.has(run.missionId)
+      && (run.outcome === null || run.outcome === 'human' && [...run.actions.values()].some(state => state.kind === 'refused'))) {
       try {
         const liveness = await port.liveness(run.missionId);
+        if (liveness.working) {
+          for (const [key, state] of run.actions) { if (state.kind === 'refused') { run.actions.delete(key); } }
+          run.outcome = null; run.summary = liveness.detail ?? '';
+        }
         if (liveness.working || liveness.waiting) {
           watching = true;
           continue;
@@ -406,7 +411,7 @@ async function clearIdleMissions(
         run.steps.push(`not clearing while current work is unreadable: ${errorText(error)}`);
         continue;
       }
-      settle(run, 'cleared', `${run.missionId} left the board's attention queue.`);
+      if (run.outcome === null) { settle(run, 'cleared', `${run.missionId} left the board's attention queue.`); }
     }
   }
   return watching;
@@ -446,8 +451,15 @@ function processAttentionQueue(
 }
 
 function reconsiderOperatorHandoff(run: MissionRun, observed: AttentionObservation): boolean {
+  const key = actionKey(observed);
+  // A refusal only describes the uninterrupted observation against which it was recorded.
+  let authorityChanged = false;
+  for (const [previous, state] of run.actions) {
+    if (state.kind === 'refused' && previous !== key) { run.actions.delete(previous); authorityChanged = true; }
+  }
+  if (authorityChanged) { return true; }
   if (observed.owned || observed.working || observed.waiting) { return true; }
-  return Boolean(observed.action && !humanAction(observed.action) && run.actions.get(actionKey(observed))?.kind !== 'refused');
+  return Boolean(observed.action && !humanAction(observed.action) && run.actions.get(key)?.kind !== 'refused');
 }
 
 /**

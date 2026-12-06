@@ -542,14 +542,19 @@ test('composition grants review acknowledgment only to a direct operator invocat
   const admitted = await settled!.assess('task-2759');
   assert.equal(admitted.outcome, 'permitted', 'direct CLI reaches the shared settled-work decision');
   if (admitted.outcome !== 'permitted') { assert.fail('settled recovery must produce an admission permit'); }
-  const owned = bindReviewOperatorResume(recoveryStore, true, {}, async () => ({
-    workflow: { id: 'current-review', phase: 'executing', reason: null },
+  // The production reader filters out the invoking workflow and reports remaining owners.
+  const permit = { missionId: missionId('task-2759'), missionVersion: missionVersion(1), recovery: admitted.recovery };
+  const settledAfterClaim = bindReviewOperatorResume(recoveryStore, true, {}, async () => ({ workflow: null,
+    liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } }), permit);
+  assert.equal((await settledAfterClaim!.assess('task-2759')).outcome, 'permitted', 'the permit remains valid when fresh probes confirm settlement');
+  const competing = bindReviewOperatorResume(recoveryStore, true, {}, async () => ({
+    workflow: { id: 'competing-review', phase: 'executing', reason: null },
     liveness: { workflow: true, coordinator: true, execution: false, reviewer: false },
-  }), { missionId: missionId('task-2759'), missionVersion: missionVersion(1), recovery: admitted.recovery });
-  assert.equal((await owned!.assess('task-2759')).outcome, 'permitted', 'the revision-bound admission survives its own workflow ownership');
+  }), permit);
+  assert.equal((await competing!.assess('task-2759')).outcome, 'refused', 'a permit cannot mask ownership observed after admission');
   const staleStore = inMemoryTransitionStore(fixtureMission('task-2759', { status: 'review', review: stopped }), { version: 2 });
   const stale = bindReviewOperatorResume(staleStore, true, {}, async () => assert.fail('stale permits must not observe liveness'),
-    { missionId: missionId('task-2759'), missionVersion: missionVersion(1), recovery: admitted.recovery });
+    permit);
   assert.equal((await stale!.assess('task-2759')).outcome, 'refused', 'a newer Mission invalidates the admission permit');
   const live = bindReviewOperatorResume(recoveryStore, true, {}, async () => ({ workflow: null,
     liveness: { workflow: false, coordinator: false, execution: false, reviewer: true } }));

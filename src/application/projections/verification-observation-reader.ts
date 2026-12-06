@@ -1,5 +1,5 @@
 import type { OperationalHistoryEntry } from '../ports/operation-history.js';
-import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
+import { isDirectVerification, VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
 import { workflowObservationAuthorization, type WorkflowOperation } from '../../domain/workflow-operation.js';
 import { REBASE_OBSERVATION_OUTCOMES, REBASE_OBSERVATION_STAGES,
   type RebaseObservationOutcome, type RebaseObservationStage } from '../ports/rebase-workflow.js';
@@ -140,7 +140,7 @@ function recordAttemptIdentityDiagnostic(value: VerificationMeasurement, operati
   unknowns: Set<string>, diagnostics: ObservationDiagnostic[]): boolean {
   const authorization = workflowObservationAuthorization(operation, { repositoryId: value.repositoryId,
     missionId: value.missionId, operationId: value.operationId, generation: value.operationGeneration });
-  const incompleteIdentity = incompleteAttemptIdentity(value);
+  const incompleteIdentity = !isDirectVerification(value) && incompleteAttemptIdentity(value);
   if (incompleteIdentity) {
     const message = `Gate identity incomplete for ${value.missionId ?? 'unknown mission'} operation ${value.operationId ?? 'unknown'} source ${value.sourceId ?? 'unknown'}`;
     const recovery = 'inspect the retained gate and workflow identities';
@@ -190,5 +190,5 @@ function validAttempt(value: VerificationMeasurement): boolean {
 function sameIdentity(a: VerificationMeasurement, b: VerificationMeasurement): boolean {
   return a.repositoryId === b.repositoryId && a.missionId === b.missionId && a.operationId === b.operationId
     && a.operationGeneration === b.operationGeneration && a.sourceId === b.sourceId
-    && a.gate === b.gate && a.revision === b.revision;
+    && a.gate === b.gate && a.phase === b.phase && a.revision === b.revision;
 }

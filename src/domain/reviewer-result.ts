@@ -83,7 +83,15 @@ export function currentRevisionReviewerResults(review: Review, revision: ChangeR
 
 /** A publication counts as a judgment only when its run completed cleanly, it is not revoked and it names a decision. */
 export function isEffectiveReviewerResult(result: ReviewerResult): boolean {
-  return result.outcome === 'completed' && result.status === 0 && !result.revokedAt && result.decision !== 'unknown';
+  if (result.outcome !== 'completed' || result.status !== 0 || result.revokedAt || result.decision === 'unknown') {
+    return false;
+  }
+  // TASK-2882.04: A changes-requested verdict must have attributable findings to be usable.
+  // Incomplete evidence is visible with its reason but cannot satisfy the outstanding judgment.
+  if (result.decision === 'changes-requested' && result.findings.length === 0) {
+    return false;
+  }
+  return true;
 }
 
 function effectiveResults(results: readonly ReviewerResult[]): readonly ReviewerResult[] {

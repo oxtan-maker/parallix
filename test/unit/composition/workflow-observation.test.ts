@@ -150,6 +150,26 @@ test('duplicate board callers share one IPC request and pending work stays bound
   assert.equal(children.every(child => !child.connected), true, 'close disconnects every owned child');
 });
 
+test('a same-Mission fresh review admission sends its own IPC request (TASK-2882.01 F20)', async t => {
+  t.after(() => mock.restoreAll());
+  const requests: { id: number }[] = [];
+  const child = Object.assign(new EventEmitter(), { connected: true,
+    send(request: { id: number }) { requests.push(request); },
+    disconnect() { queueMicrotask(() => child.emit('exit', 0)); },
+  });
+  mock.method(workflowObservationSystem, 'spawn', () => child);
+  const observe = workflowObservationCapabilities('/unused', resolveConfiguration({}), { command: 'unused', args: [] });
+  const mission = missionId('task-test');
+  const reads = Promise.all([observe.reviewAdmission(mission), observe.reviewAdmission(mission)]);
+  void reads.catch(() => {});
+  try {
+    assert.equal(requests.length, 2);
+    child.emit('message', { id: requests[1].id, value: 'unavailable' });
+    child.emit('message', { id: requests[0].id, value: 'healthy' });
+    assert.deepEqual(await reads, ['healthy', 'unavailable']);
+  } finally { await observe.close(); }
+});
+
 test('a board joiner keeps its own deadline after the flight owner expires (TASK-2854.01 F2)', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => mock.restoreAll());
@@ -438,7 +458,13 @@ test('observer child serializes board and terminal reads and closes its shared g
   const graphFactory = async () => {
     compositions++;
     return { mission: { repositoryId: 'repo' }, operatorState: { db: { query: async () => [] }, close: async () => { closed = true; } },
-      presentationCapabilities: { boardProjection: { build: async () => ({ stages: [], attentionQueue: [] }) } } };
+      presentationCapabilities: { boardProjection: {
+        build: async () => ({ stages: [], attentionQueue: [] }),
+        buildMissionCard: async (id: string, options: unknown) => {
+          assert.deepEqual(options, { freshReviewEntry: true }, 'review admission bypasses cached launcher health');
+          return { id };
+        },
+      } } };
   };
   let terminalCompositions = 0;
   const terminalFactory = () => {
@@ -454,7 +480,8 @@ test('observer child serializes board and terminal reads and closes its shared g
   receive({ id: 3, observation: { kind: 'live', mission: 'task-test' } });
   receive({ id: 4, observation: { kind: 'page', mission: 'task-test', request: { runId: 'run' } } });
   receive({ id: 5, observation: { kind: 'search', mission: 'task-test', request: { pattern: 'needle' } } });
-  for (let turn = 0; turn < 50 && responses.length < 5; turn++) { await Promise.resolve(); }
+  receive({ id: 6, observation: { kind: 'review-admission', mission: 'task-test' } });
+  for (let turn = 0; turn < 50 && responses.length < 6; turn++) { await Promise.resolve(); }
   disconnect();
   for (let turn = 0; turn < 50 && !exited; turn++) { await Promise.resolve(); }
   assert.equal(exited, true);
@@ -463,6 +490,7 @@ test('observer child serializes board and terminal reads and closes its shared g
   assert.equal(terminalCompositions, 1, 'terminal attribution and cursors stay warm across observer IPC messages');
   const byId = new Map(responses.map(response => [response.id, response.value]));
   assert.deepEqual([byId.get(2), byId.get(3), byId.get(4), byId.get(5)], ['overview:task-test', 'live:task-test', { runId: 'run' }, { pattern: 'needle' }]);
+  assert.deepEqual(byId.get(6), { id: 'task-test' });
   assert.deepEqual(responses.filter(response => response.id <= 3).map(response => response.id), [1, 2, 3], 'current-state reads stay serialized in arrival order');
 });
 
@@ -668,7 +696,8 @@ test('provider execution reads use their own observer and skip the board graph a
 type ChildReply = { id: number; value?: unknown; error?: string; queue?: { queued: number; running: number; expired: number } };
 
 /** Drives runWorkflowObservation in-process: scripted clock, captured IPC replies and a controllable board build. */
-async function observerChildHarness(t: { after(_fn: () => void): void }, terminal: Record<string, unknown>, failFirstGraph = false) {
+async function observerChildHarness(t: { after(_fn: () => void): void }, terminal: Record<string, unknown>, failFirstGraph = false,
+  buildMissionCard?: (_mission: string) => Promise<unknown>) {
   const { runWorkflowObservation } = await import('../../../src/composition/workflow-observation.js');
   t.after(() => mock.restoreAll());
   const clock = { now: 1_000 };
@@ -695,12 +724,67 @@ async function observerChildHarness(t: { after(_fn: () => void): void }, termina
   const graphFactory = async () => {
     if (failFirstGraph && ++graphAttempts === 1) { throw new Error('transient graph failure'); }
     return { mission: { repositoryId: 'repo' }, operatorState: { close: async () => {} },
-      presentationCapabilities: { boardProjection: { build: async () => { await blocked; return 'board'; } } } };
+      presentationCapabilities: { boardProjection: { buildMissionCard, build: async () => { await blocked; return 'board'; } } } };
   };
   runWorkflowObservation('/unused', resolveConfiguration({}), (() => terminal) as never, graphFactory as never);
   const settle = async (done: () => boolean) => { for (let turn = 0; turn < 200 && !done(); turn++) { await Promise.resolve(); } };
   return { clock, responses, releaseBoard, settle, state, ...hooks, receive: (input: unknown) => hooks.receive(input), disconnect: () => hooks.disconnect() };
 }
+
+test('four distinct review admissions overlap and allow a Board refresh during their launcher checks (TASK-2882.01 F15)', async t => {
+  const release = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const child = await observerChildHarness(t, {}, false, async mission => {
+    starts.push(mission);
+    await release.promise;
+    return mission;
+  });
+  const missions = ['mission-a', 'mission-b', 'mission-c', 'mission-d'];
+  try {
+    for (const [index, mission] of missions.entries()) {
+      child.receive({ id: index + 1, deadlineAt: 11_000, observation: { kind: 'review-admission', mission } });
+    }
+    child.receive({ id: 5, deadlineAt: 11_000, observation: { kind: 'board' } });
+    child.releaseBoard();
+    await child.settle(() => child.responses.some(response => response.id === 5));
+    assert.deepEqual(starts, missions);
+    assert.deepEqual(child.responses.map(response => response.value), ['board']);
+    child.clock.now += 2_800;
+    release.resolve();
+    await child.settle(() => child.responses.length === 5);
+    assert.deepEqual(child.responses.slice(1).map(response => response.value), missions);
+  } finally {
+    release.resolve();
+    child.releaseBoard();
+    child.disconnect();
+    await child.settle(() => child.state.exited);
+  }
+});
+
+test('queued fresh admissions each sample the same Mission independently (TASK-2882.01 F20)', async t => {
+  const release = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const child = await observerChildHarness(t, {}, false, async mission => {
+    starts.push(mission);
+    await release.promise;
+    return starts.length;
+  });
+  const request = (id: number, mission: string) => child.receive({ id, observation: { kind: 'review-admission', mission } });
+  try {
+    for (let id = 1; id <= 4; id++) { request(id, `mission-${id}`); }
+    await child.settle(() => starts.length === 4);
+    request(5, 'mission-shared');
+    request(6, 'mission-shared');
+    release.resolve();
+    await child.settle(() => child.responses.length === 6);
+    assert.equal(child.responses.length, 6);
+    assert.deepEqual(starts.slice(4), ['mission-shared', 'mission-shared']);
+  } finally {
+    release.resolve();
+    child.disconnect();
+    await child.settle(() => child.state.exited);
+  }
+});
 
 test('expired queued terminal work never executes, frees its queue slots and lets another mission be served (PX-0058.05)', async t => {
   const pagesRun: string[] = [];

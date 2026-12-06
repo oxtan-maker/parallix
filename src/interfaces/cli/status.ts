@@ -160,7 +160,7 @@ function logProviderObservation(missionData: StatusMissionData, log: (_msg: stri
   }
 }
 
-function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => void, slug: string): void {
+function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => void): void {
   // What failed at integration last time, read from the Mission record rather
   // than the board card, so it shows whenever the repair is recorded.
   const repair = missionData.integrationRepair ? integrationRepairSummary(missionData.integrationRepair) : null;
@@ -178,7 +178,6 @@ function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => 
   const coverage = missionData.approvalCoverage;
   if (coverage?.kind === 'stale') {
     log(`Approval no longer covers the branch: ${staleApprovalSentence(coverage)}`);
-    log(`  Start the fresh round: px review ${slug}`);
   } else if (coverage?.kind === 'unverifiable') {
     log(`Approval coverage unknown: ${coverage.reason}.`);
   }
@@ -345,16 +344,20 @@ function logMissionData(missionData: StatusMissionData | null, log: (_msg: strin
   if (missionData.version !== null && missionData.version !== undefined) {
     log(`Version: ${missionData.version} (diagnostic only; writes resolve it automatically, or pass --expected-version to pin it)`);
   }
-  if (missionData.checkpoint) {
-    log(`Last checkpoint: ${missionData.checkpoint}${missionData.checkpointDescription ? ` - ${missionData.checkpointDescription}` : ''}`);
-    for (const row of missionData.goalCheck ?? []) { log(`  ${row.criterion}${row.carriedFrom ? ` (carried from ${row.carriedFrom})` : ''}: ${row.evidence}`); }
-    if (missionData.nextAction) { log(`  Next action: ${missionData.nextAction}`); }
-  } else {
-    log('Last checkpoint: none');
-  }
-  logReviewRounds(missionData, log, slug);
+  logLastCheckpoint(missionData, log);
+  logReviewRounds(missionData, log);
   logVerificationHistory(missionData.verificationHistory, log);
   logReviewLiveness(slug, missionData, log);
+}
+
+function logLastCheckpoint(missionData: StatusMissionData, log: (_msg: string) => void): void {
+  if (!missionData.checkpoint) { log('Last checkpoint: none'); return; }
+  log(`Last checkpoint: ${missionData.checkpoint}${missionData.checkpointDescription ? ` - ${missionData.checkpointDescription}` : ''}`);
+  for (const row of missionData.goalCheck ?? []) { log(`  ${row.criterion}${row.carriedFrom ? ` (carried from ${row.carriedFrom})` : ''}: ${row.evidence}`); }
+  if (missionData.nextAction) {
+    const label = missionData.reviewProgress || missionData.reviewRecovery ? 'Recorded checkpoint note' : 'Next action';
+    log(`  ${label}: ${missionData.nextAction}`);
+  }
 }
 function logHumanReviewDue(missionData: StatusMissionData, log: (_msg: string) => void): void {
   if (missionData.humanReviewDue) { log(`Human review due: ${missionData.humanReviewDue.detail} (${missionData.humanReviewDue.reason})`); }

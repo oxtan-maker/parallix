@@ -115,6 +115,12 @@ export interface CommandAvailability {
   readonly label?: string;
 }
 
+/** Review entry that git or reviewer availability refuses without a Mission write. One stop; the producer decides whether a direct operator may still enter. */
+export interface ReviewEntryBlock {
+  readonly detail: string;
+  readonly refusesOperator: boolean;
+}
+
 export interface MissionCard {
   readonly missionVersion?: import('../domain-ports.js').MissionVersion;
   readonly execution?: ProviderExecutionFacts;
@@ -156,6 +162,7 @@ export interface MissionCard {
   readonly reviewLiveness?: import('./review-liveness.js').ReviewLiveness | null;
   /** The one recovery decision for an orphaned or human-stopped Review; absent when not observed. */
   readonly reviewRecovery?: import('../review-recovery.js').ReviewRecovery | null;
+  readonly reviewEntryBlock?: ReviewEntryBlock | null;
   readonly verificationFacts: FixedVerificationNextActionFacts;
   readonly humanReviewDue: HumanReviewDue | null;
   readonly reviewDisposition: ReviewDisposition | null;
@@ -360,6 +367,7 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
 export function agentIsWorking(card: MissionCard): boolean {
   if (card.closed) { return false; }
   if (card.reviewLiveness === 'live') { return true; }
+  if (card.reviewProgress?.reviewers.some(reviewer => reviewer.state === 'running')) { return true; }
   if (card.currentWork) { return card.currentWork.freshness !== 'stale'; }
   if (isOpenWorkflow(card.workflowOperation)) { return false; }
   return (card.liveSession ?? null) !== null;

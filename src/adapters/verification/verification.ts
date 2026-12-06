@@ -480,7 +480,7 @@ export default async function runWorkflow(args: string[], options: { log?: (_mes
     return { status: 0 };
   }
   const { runConfiguredVerification } = await import('./configured-verification.js');
-  const result = await runConfiguredVerification(area, root, options.configuration);
+  const result = await runConfiguredVerification(area, root, options.configuration, 'verification');
   if (result.status === 0 && before.ok) {
     const written = writeActiveVerificationProof(command, root, { ...options, expectedIdentity: before.identity });
     if (written.ok === false) { logFn(`Active verification proof unavailable (${written.error}).`); }

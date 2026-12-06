@@ -179,18 +179,96 @@ export class DeclaredGateRunner {
     while (/\$\([^()]*\)/.test(fileReferences)) {
       fileReferences = fileReferences.replace(/\$\(([^()]*)\)/g, ' $1 ');
     }
-    for (const token of fileReferences.split(/\s+/)) {
+    return this.firstMissingPathWord(fileReferences, rootDir, fileSystem);
+  }
+
+  /**
+   * Split a command into shell words, honouring single quotes, double quotes
+   * and backslash escapes, so a quoted path with spaces stays one word.
+   */
+  private gateShellWords(cmd: string): Array<{ text: string; quoted: boolean }> {
+    const words: Array<{ text: string; quoted: boolean }> = [];
+    let text = '';
+    let quoted = false;
+    let active = false;
+    let quote: '\'' | '"' | null = null;
+    for (let ci = 0; ci < cmd.length; ci++) {
+      const ch = cmd[ci];
+      if (quote === '\'') {
+        if (ch === '\'') {quote = null;} else {text += ch;}
+      } else if (quote === '"') {
+        if (ch === '\\' && ci + 1 < cmd.length) {text += cmd[++ci];}
+        else if (ch === '"') {quote = null;}
+        else {text += ch;}
+      } else if (ch === '\'' || ch === '"') {
+        quote = ch;
+        quoted = true;
+        active = true;
+      } else if (ch === '\\' && ci + 1 < cmd.length) {
+        text += cmd[++ci];
+        active = true;
+      } else if (/\s/.test(ch)) {
+        if (active) {words.push({ text, quoted }); }
+        text = '';
+        quoted = false;
+        active = false;
+      } else {
+        text += ch;
+        active = true;
+      }
+    }
+    if (active) {words.push({ text, quoted });}
+    return words;
+  }
+
+  /**
+   * A quoted word with spaces is either one path that contains spaces or the
+   * leftovers of a peeled substitution: accept it whole, else scan its words.
+   */
+  private scanQuotedPhrase(
+    phrase: string,
+    rootDir: string,
+    fileSystem: ReviewPreparationWorkflowPorts['fileSystem'],
+    depth: number
+  ): string | null {
+    if (fileSystem.existsSync(path.resolve(rootDir, phrase))) {return null;}
+    return depth < 3 ? this.firstMissingPathWord(phrase, rootDir, fileSystem, depth + 1) : null;
+  }
+
+  /** True for a word that names a literal path: no shell syntax, no glob, and a slash or ./ prefix. */
+  private isLiteralPathWord(token: string): boolean {
+    // Assignments, expansions, separators and redirections are shell syntax.
+    if (/[;&|$<>=`()]/.test(token) || /[?*[\]]/.test(token)) {return false;}
+    return token.includes('/');
+  }
+
+  /**
+   * First word that names a missing file. The body of `sh -c` / `bash -c` is a
+   * script, so it is scanned recursively rather than treated as one path.
+   */
+  private firstMissingPathWord(
+    cmd: string,
+    rootDir: string,
+    fileSystem: ReviewPreparationWorkflowPorts['fileSystem'],
+    depth = 0
+  ): string | null {
+    const words = this.gateShellWords(cmd);
+    for (let wi = 0; wi < words.length; wi++) {
+      const token = words[wi].text.trim().replace(/[;&|]+$/, '');
       if (/^https?:\/\//i.test(token) || token.includes('://')) {continue;}
       if (token.startsWith('-')) {continue;}
-      const cleaned = token.replace(/^['"`]|['"`]$/g, '');
-      if (/[?*[\]]/.test(cleaned)) {continue;}
-      const looksLikePath =
-        cleaned.startsWith('./') ||
-        cleaned.startsWith('../') ||
-        cleaned.startsWith('/') ||
-        cleaned.includes('/');
-      if (!looksLikePath) {continue;}
-      if (!fileSystem.existsSync(path.resolve(rootDir, cleaned))) {return token;}
+      if (wi > 0 && words[wi - 1].text === '-c' && depth < 3) {
+        const nested = this.firstMissingPathWord(token, rootDir, fileSystem, depth + 1);
+        if (nested !== null) {return nested;}
+        continue;
+      }
+      if (words[wi].quoted && /\s/.test(token)) {
+        const nested = this.scanQuotedPhrase(token, rootDir, fileSystem, depth);
+        if (nested !== null) {return nested;}
+        continue;
+      }
+      if (!this.isLiteralPathWord(token)) {continue;}
+      if (!fileSystem.existsSync(path.resolve(rootDir, token))) {return token;}
     }
     return null;
   }

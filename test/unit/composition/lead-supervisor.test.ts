@@ -189,7 +189,64 @@ test('lead refreshes stale actions and does not retry identical admission refusa
   const [result] = await superviseFleet(lead.port, { pollMs: 1 });
   assert.match(result.summary, /px review.*was refused.*Action no longer admitted/);
   assert.doesNotMatch(result.summary, /Current action:/, 'unchanged facts must not re-advertise the refused command');
+  assert.equal(result.steps.filter(step => step.includes('board offers px review')).length, 1);
   assert.equal(lead.requests.length, 2, 'the same facts cannot spend a transient retry or a recovery launch');
+});
+
+test('watching Lead retries only after observing restored reviewer authority at the same Mission version (TASK-2882.01 F8)', async t => {
+  const card = makeCard({ status: 'review', lane: 'review', commands: [reviewCommand] });
+  let submissions = 0;
+  const guidance = 'Restore the blocked reviewer before resuming';
+  const lead = leadFixture(t, card, { refuse: () => ++submissions === 1 ? failure('conflict', guidance) : null });
+  const stop = new AbortController();
+  const blocked: MissionCard = { ...card, reviewRecovery: { action: 'operator-decision', guidance, evidence: [], humanStop: null } };
+  let reads = 0;
+  const port: SupervisorPort = { ...lead.port, attention: async () => {
+    reads++;
+    if (reads === 3) { lead.update(blocked, false); }
+    if (reads === 5) { lead.update(card, false); }
+    if (reads > 5) { return []; }
+    const queue = await lead.port.attention();
+    assert.equal(queue[0]?.missionVersion, 1);
+    if (reads >= 2 && reads < 5) { assert.equal(submissions, 1); }
+    return queue;
+  } };
+  const [result] = await superviseFleet(port, { keepWatching: true, pollMs: 1, signal: stop.signal,
+    onPass: pass => { if (pass === 8) { stop.abort(); } } });
+  assert.equal(submissions, 2);
+  assert.equal(result.steps.filter(step => step.includes('board offers px review')).length, 2);
+  assert.deepEqual(lead.requests.map(request => request.missionVersionAtRequest), [1, 1]);
+  assert.equal(lead.events.filter(event => event === 'wait').length, 1);
+});
+
+test('watching Lead retries after intervening reviewer ownership leaves the queue and settles (TASK-2882.01 F14)', async t => {
+  const card = makeCard({ status: 'review', lane: 'review', commands: [reviewCommand] });
+  let submissions = 0;
+  const lead = leadFixture(t, card, { refuse: () => {
+    if (++submissions !== 1) { return null; }
+    return failure('conflict', 'Wait for the competing reviewer to finish');
+  } });
+  const stop = new AbortController();
+  const live: MissionCard = { ...card, liveSession: { missionId: card.id, family: agentFamily('claude') } };
+  let reads = 0;
+  const port: SupervisorPort = { ...lead.port, attention: async () => {
+    reads++;
+    if (reads === 3) { lead.update(live, false); }
+    if (reads === 5) { lead.update(card, false); }
+    if (reads > 5) { return []; }
+    const queue = await lead.port.attention();
+    if (reads === 3 || reads === 4) {
+      assert.deepEqual(queue, []);
+      assert.equal(submissions, 1);
+    }
+    return queue;
+  } };
+  const [result] = await superviseFleet(port, { keepWatching: true, pollMs: 1, signal: stop.signal,
+    onPass: pass => { if (pass === 8) { stop.abort(); } } });
+  assert.equal(submissions, 2);
+  assert.equal(result.steps.filter(step => step.includes('board offers px review')).length, 2);
+  assert.deepEqual(lead.requests.map(request => request.missionVersionAtRequest), [1, 1]);
+  assert.equal(lead.events.filter(event => event === 'wait').length, 1);
 });
 
 for (const action of ['refuse-unconfirmed', 'stop-and-confirm', 'acknowledge-and-resume'] as const) {

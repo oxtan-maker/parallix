@@ -66,7 +66,7 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
   const cli = options.cli ?? { command: process.execPath, args: ['--import', createRequire(import.meta.url).resolve('tsx'), path.resolve('test/fixtures/workflow-owner-child.ts')] };
   const graph = await createProductionApplicationServices(root, undefined, { configuration });
   const owned = await composeWorkflowOperations(root, configuration, graph.presentationCapabilities!.commandController,
-    path.join(root, 'parallix.db'), async () => 'codex', cli);
+    path.join(root, 'parallix.db'), async () => 'codex', { cli });
   const held = new Map<string, () => void>();
   const entered = new Set<string>();
   const allWorkersHeld = Promise.withResolvers<boolean>();

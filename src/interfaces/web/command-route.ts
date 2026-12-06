@@ -7,7 +7,7 @@ import { isEditMissionBody } from './transport-edit-mission.js';
 import { toWebBoardSnapshot, isCreateMissionBody, isInvalidWebCommandRequest, validateWebCommandRequest, WEB_AGENT_RUNTIME_BLOCK_PATH, WEB_CODEX_RUNTIME_BLOCK_PATH } from './transport.js';
 import { dispatchProjectedCommand, dispatchEditMission, dispatchCreateMission, readFreshProjection, sendCommandResult } from './host-support.js';
 import type { SharedProjectionRead } from './shared-build.js';
-import { agentFamily, type AgentBlockRoute, type AgentFamily } from '../../domain/agents.js';
+import { agentFamily, agentRouteKey, parseAgentRoute, type AgentBlockRoute, type AgentFamily } from '../../domain/agents.js';
 import { isPlainObject } from './transport-validation-primitives.js';
 
 export const WEB_COMMANDS_PATH = '/api/commands';
@@ -92,7 +92,11 @@ function validateFamily(reply: FastifyReply, agent: string | undefined,
     return false;
   }
   const snapshot = toWebBoardSnapshot(read.projection, read.families.workflow);
-  const family = snapshot.agentAvailability.find(candidate => candidate.family === agent);
+  const route = parseAgentRoute(agent);
+  const family = route
+    ? snapshot.agentAvailability.find(candidate => candidate.family === route.agent)?.implementationRoutes
+      ?.find(candidate => candidate.route && agentRouteKey({ agent: candidate.family, ...candidate.route }) === agentRouteKey(route))
+    : snapshot.agentAvailability.find(candidate => candidate.family === agent);
   if (family?.available && family.blockedFor.kind === 'finite' && family.blockedFor.ms === 0) { return true; }
   sendCommandResult(reply, 409, rejected('validation', `Agent ${agent} is unknown or unavailable. Refresh and choose an available family.`));
   return false;

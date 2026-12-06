@@ -1,5 +1,5 @@
 import type { OperationalHistoryEntry, BoardLaneEventEntry, ReboundRepairHistoryEntry } from '../ports/operation-history.js';
-import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
+import { isDirectVerification, VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
 import type { RunLaunchHistory } from '../run-launch-history.js';
 import type { ReportingWindow } from '../../domain/decision-window.js';
 import type { WorkflowOperation } from '../../domain/workflow-operation.js';
@@ -339,16 +339,21 @@ function recordActivityIdentityDiagnostic(event: ActivityIdentity, repositoryId:
   return true;
 }
 function attemptRecovery(executed: readonly VerificationMeasurement[], unknowns: Set<string>) {
-  const seen = new Set<string>(), reruns: VerificationMeasurement[] = [], recoveries: Interval[] = [];
+  const seen = new Set<string>(), reruns: VerificationMeasurement[] = [];
+  const recoveries: { span: Interval; missionId: string; direct: boolean }[] = [];
   const failed = new Map<string, string>();
   for (const attempt of executed) {
     if (!attempt.missionId) { continue; }
-    const key = JSON.stringify([attempt.missionId, attempt.phase, attempt.gate, attempt.command]);
+    const direct = isDirectVerification(attempt);
+    const key = JSON.stringify([attempt.missionId, direct, attempt.phase, attempt.gate, attempt.command]);
     if (seen.has(key)) { reruns.push(attempt); }
     seen.add(key);
     if (attempt.result === 'failed' && attempt.finishedAt && !failed.has(key)) { failed.set(key, attempt.finishedAt); }
     if (attempt.result === 'passed' && failed.has(key)) {
-      recoveries.push(...interval(failed.get(key)!, attempt.finishedAt)); failed.delete(key);
+      for (const span of interval(failed.get(key)!, attempt.finishedAt)) {
+        recoveries.push({ span, missionId: attempt.missionId, direct });
+      }
+      failed.delete(key);
     }
   }
   if (failed.size) { unknowns.add('Recovery remains open after failure'); }
@@ -383,7 +388,7 @@ function measurementUnknowns(attempts: readonly VerificationMeasurement[], unkno
   if (attempts.some(a => !a.missionId)) { unknowns.add('Some attempts have no mission identity'); }
   const executed = attempts.filter(a => a.result !== 'reused');
   if (executed.some(a => !a.finishedAt)) { unknowns.add('Unsettled or interrupted attempts have partial timing only'); }
-  for (const attempt of executed.filter(value => !value.finishedAt && value.missionId)) {
+  for (const attempt of executed.filter(value => !value.finishedAt && value.missionId && !isDirectVerification(value))) {
     const state = attempt.result === 'running' ? 'running' : 'interrupted';
     diagnostics.push({ kind: 'terminal', state, repositoryId, missionId: attempt.missionId!,
       operationId: attempt.operationId ?? null, sourceId: attempt.sourceId ?? attempt.id, stage: 'gate',
@@ -455,16 +460,19 @@ export function verificationStatistics(input: VerificationStatisticsInput, missi
   const scopedRuns = scopedRunRecords(input, resources.runs);
   const dependencyPath = ownershipDependencyPath(ownership, scopedRuns) ?? observedDagDependencyPath(input, attempts);
   const cpu = cpuCost(executed, unknowns);
+  const workflowAttempts = attempts.filter(attempt => !isDirectVerification(attempt));
   measurementUnknowns(attempts, unknowns, diagnostics, input.repositoryId);
   if (!dependencyPath && (batches.length !== 1 || batches.some(b => b.criticalPathMs === null))) {
     unknowns.add('End-to-end critical path unknown; only complete observed gate DAGs are measured');
   }
-  const recoveryAttempts = executed.filter(a => execution(a).some(([start, end]) => recoveries.some(([a, b]) => start >= a && end <= b)));
+  const recoveryAttempts = executed.filter(attempt => execution(attempt).some(([start, end]) => recoveries.some(recovery =>
+    attempt.missionId === recovery.missionId && isDirectVerification(attempt) === recovery.direct
+    && start >= recovery.span[0] && end <= recovery.span[1])));
   const comparisons = revisionComparisons(executed), controlled = controlledComparisons(attempts, unknowns);
   const gatesByGate = groupByKey(executed, a => a.gate);
   const verificationRounds = observedFlowVerificationRounds(input.history, input.repositoryId, input.lifecycle);
   diagnostics.push(...verificationRounds.diagnostics);
-  const observedFlow = observedFlowMissions(input, ownership, attempts, rebases, observedRebaseCutovers(input), diagnostics,
+  const observedFlow = observedFlowMissions(input, ownership, workflowAttempts, rebases, observedRebaseCutovers(input), diagnostics,
     flowMissions, verificationRounds.byMission, flowPolicy(input));
   const visibleMissionIds = new Set(observedFlow.map(mission => mission.missionId));
   for (const diagnostic of diagnostics.filter(value => !visibleMissionIds.has(value.missionId))) {
@@ -476,7 +484,7 @@ export function verificationStatistics(input: VerificationStatisticsInput, missi
     ...lifecycle, executionMs, waitingMs,
     overlapMs: intervals.length ? intervals.reduce((sum, [a, b]) => sum + b - a, 0) - intervalUnionMs(intervals) : null,
     ...cpu, rerunCount: reruns.length, rerun: cost(reruns),
-    recovery: { ...cpuCost(recoveryAttempts), wallMs: recoveries.length ? intervalUnionMs(recoveries) : null },
+    recovery: { ...cpuCost(recoveryAttempts), wallMs: recoveries.length ? intervalUnionMs(recoveries.map(recovery => recovery.span)) : null },
     repairMs: activity.repairMs, reReviewMs: activity.reReviewMs,
     criticalPathMs: dependencyPath?.durationMs ?? (batches.length === 1 ? batches[0].criticalPathMs : null),
     dependencyPath, elapsedOwnership: ownership, agentResources: resources, flowMissions: observedFlow, rebases, batches,

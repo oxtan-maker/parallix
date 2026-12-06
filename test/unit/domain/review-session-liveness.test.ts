@@ -169,7 +169,11 @@ function makeBuilder(runningSessions: readonly RunningAgentSession[] | null, rev
     async loadHeadCommit() { return 'head-commit'; },
   };
   const operationLog: OperationLogReadAdapter = { async loadOperationLog() { return []; } };
-  return new BoardProjectionBuilder(missions, reviews, gates, agents, git, operationLog);
+  return new BoardProjectionBuilder(missions, reviews, gates, agents, git, operationLog, {
+    reviewExecution: async () => ({ workflow: null, liveness: {
+      workflow: false, coordinator: false, execution: false, reviewer: runningSessions === null ? null : runningSessions.length > 0,
+    } }),
+  });
 }
 
 test('the board offers recovery for an approved round with a current verification stop (PX-0082.09)', async () => {
@@ -210,22 +214,25 @@ test('a review-lane mission whose review is running does not ask for human atten
   assert.equal(item, undefined, 'a running review is not a human decision');
 });
 
-test('a review-lane mission with no live session still awaits a human review decision', async () => {
+test('confirmed absence offers review recovery for an undecided round', async () => {
   const projection = await makeBuilder([]).build();
 
   const item = projection.attentionQueue.find((entry) => entry.missionId === reviewed);
   assert.ok(item, 'the mission is present in the attention queue');
   assert.equal(item.card.liveSession, null, 'no session was observed for the mission');
   assert.equal(item.reason.kind, 'review-lane');
-  assert.equal(item.reason.detail, 'Awaiting review decision');
+  assert.equal(item.action?.kind, 'review:submit');
+  assert.equal(item.card.reviewRecovery?.action, 'acknowledge-and-resume');
 });
 
-test('unknown liveness leaves the review-lane attention item unchanged', async () => {
+test('unknown liveness keeps the review visible and requires confirmation before resuming', async () => {
   const projection = await makeBuilder(null).build();
 
   const item = projection.attentionQueue.find((entry) => entry.missionId === reviewed);
   assert.ok(item, 'the mission is present in the attention queue');
-  assert.equal(item.reason.kind, 'review-lane', 'unknown liveness must not be read as "an agent is on it"');
+  assert.equal(item.reason.kind, 'blocking');
+  assert.match(item.reason.detail, /Absence of owned work is unconfirmed/);
+  assert.equal(item.card.commands.find(command => command.command === 'review')?.enabled, false);
 });
 
 // ---------------------------------------------------------------------------

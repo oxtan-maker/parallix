@@ -1,13 +1,13 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { RunSummary } from '../application/run-history.js';
 import type { ReviewLivenessReader } from '../application/projections/review-liveness.js';
-import { workflowOperationActor } from '../application/ports/workflow-operation.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import { WorkflowProcessAdapter } from '../adapters/process/workflow-process.js';
 import { cliInvocation } from '../adapters/process/cli-invocation.js';
 import { currentInvocationProcessIds, detectRunningMissionSessions, startProcessTableRead } from '../adapters/agents/running-sessions.js';
 import { createMissionTerminalCapability, type ResolvedMissionRepository } from './mission-terminal-capability.js';
 import { missionId } from '../domain/mission.js';
+import { ADMISSION_GENERATION } from '../domain/workflow-operation.js';
 
 export const reviewLivenessSystem = { currentInvocationProcessIds, startProcessTableRead, detectRunningMissionSessions, createMissionTerminalCapability };
 
@@ -26,12 +26,18 @@ function ownsCurrentReviewOperation(
   operationGeneration: number | null | undefined,
 ): boolean {
   return operation !== null && operation.id === operationId && operation.generation === operationGeneration
-    && operation.phase === 'executing' && operation.owner?.pid === process.pid && operation.command === 'review:submit'
-    && workflowOperationActor(operation) === 'operator' && operation.invocation?.command === 'review';
+    && operation.phase === 'executing' && operation.owner?.pid === process.pid && operation.command === 'review:submit';
 }
 
 function isOwnedCoordinator(run: RunSummary, operation: Awaited<ReturnType<SqliteWorkflowOperationStore['current']>>): boolean {
   return operation !== null && run.record.operationId === operation.id && run.record.supervisorPid === operation.launcher?.pid;
+}
+
+function foregroundWaiters(runs: readonly RunSummary[], operationId: string | null): ReadonlySet<number> {
+  return new Set(runs.flatMap(({ record, state }) => operationId && record.operationId === operationId
+    && record.captureKind === 'coordinator' && record.operationGeneration === ADMISSION_GENERATION
+    && record.supervisorPid !== undefined && state === 'running'
+    ? [...reviewLivenessSystem.currentInvocationProcessIds(record.supervisorPid)] : []));
 }
 
 /** Read existing intent, process and retained-run owners without recovery writes. */
@@ -65,17 +71,19 @@ export function createReviewLivenessReader(
       const owners = [operation?.owner, operation?.launcher].filter(owner => owner !== null && owner !== undefined);
       const workflowLive = operations ? anyLive(await Promise.all(owners.map(owner => processes.alive(owner)))) : null;
       const table = await readTable(refresh);
-      const sessions = reviewLivenessSystem.detectRunningMissionSessions({ rootDir: root, missionId: missionId(slug),
-        listProcesses: () => table });
       // The capability is repository-scoped. Its history reads still recheck
       // the mission worktree, recorded runs and process liveness on every call.
       terminal ??= reviewLivenessSystem.createMissionTerminalCapability(root, configuration, undefined, services.missionRepository);
       const history = terminal.history(slug);
       const runs = history.ok ? history.runs : [];
+      const foreground = foregroundWaiters(runs, owned && current ? current.id : null);
+      const sessions = reviewLivenessSystem.detectRunningMissionSessions({ rootDir: root, missionId: missionId(slug),
+        listProcesses: () => foreground.size ? table?.filter(entry => !foreground.has(entry.pid)) ?? null : table });
       const execution = history.ok && !history.unattributed.length
         ? anyLive(runs.filter(run => run.record.captureKind === 'agent').map(run => run.executionProbeUnavailable ? null : run.execution === 'live' ? true : run.execution === 'stopped' ? false : null)) : null;
       const coordinator = anyLive([sessions === null ? null : sessions.some(session => session.missionId === slug),
-        runs.some(run => run.record.captureKind === 'coordinator' && run.record.supervisorPid !== process.pid && !(owned && isOwnedCoordinator(run, current)) && run.state === 'running')]);
+        runs.some(run => run.record.captureKind === 'coordinator' && run.record.supervisorPid !== process.pid
+          && !foreground.has(run.record.supervisorPid ?? 0) && !(owned && isOwnedCoordinator(run, current)) && run.state === 'running')]);
       return {
         workflow: operation ? { id: operation.id, phase: operation.phase, reason: operation.reason } : null,
         liveness: { workflow: workflowLive, coordinator, execution, reviewer: execution },

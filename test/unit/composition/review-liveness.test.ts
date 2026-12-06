@@ -7,16 +7,19 @@ import { emptyMetrics, makeCard } from '../../fixtures/board-projection.js';
 import { createReviewLivenessReader, reviewLivenessSystem } from '../../../src/composition/review-liveness.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
+import type { WorkflowOperationRecord } from '../../../src/application/ports/workflow-operation.js';
 import { workflowOperation } from '../../../src/domain/workflow-operation.js';
 import { missionId } from '../../../src/domain/mission.js';
 import { repositoryId } from '../../../src/domain/repository.js';
-import { requestReviewIntervention } from '../../../src/domain/review.js';
-import { fixtureMission, pendingReview } from '../../fixtures/mission-builders.js';
+import { applyImplementerCommand, changeRevision, requestReviewIntervention } from '../../../src/domain/review.js';
+import { fixtureMission, inMemoryTransitionStore, pendingReview, requestedChangesReview } from '../../fixtures/mission-builders.js';
 import { assessReviewOperatorResume } from '../../../src/application/review-recovery.js';
 import { missionVersion } from '../../../src/application/domain-ports.js';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import type { RunSummary } from '../../../src/application/run-history.js';
 import { WorkflowProcessAdapter } from '../../../src/adapters/process/workflow-process.js';
+import { bindAutomaticReviewEntry, bindReviewOperatorResume } from '../../../src/composition/review-operator-resume.js';
+import { reviewEntryBlock } from '../../../src/application/review-entry-availability.js';
 
 test('orphan observation excludes the querying CLI capture and preserves unknown execution (TASK-2826)', async t => {
   const runs = [{ record: { captureKind: 'coordinator', supervisorPid: process.pid }, state: 'running', execution: 'unknown', executionProbeUnavailable: false }];
@@ -109,7 +112,7 @@ test('review observation excludes its admitted legacy owner but retains other wo
   const terminal = reviewLivenessSystem.createMissionTerminalCapability('/unused', resolveConfiguration({}));
   t.mock.method(terminal, 'history', () => ({ ok: true, runs, unattributed: [] }));
   t.mock.method(reviewLivenessSystem, 'createMissionTerminalCapability', () => terminal);
-  let storedOperation = operation;
+  let storedOperation: WorkflowOperationRecord = operation;
   const db = new SqliteDatabaseAdapter();
   t.mock.method(db, 'query', async () => [{ record_json: JSON.stringify(storedOperation) }]);
   t.mock.method(WorkflowProcessAdapter.prototype, 'alive', async () => null);
@@ -122,6 +125,26 @@ test('review observation excludes its admitted legacy owner but retains other wo
     workflow: null,
     liveness: { workflow: false, coordinator: false, execution: false, reviewer: false },
   });
+  const ownWaiter = { ...runs[0]!, record: { ...runs[0]!.record, supervisorPid: 201, operationGeneration: 0 } };
+  runs.push(ownWaiter);
+  t.mock.method(reviewLivenessSystem, 'currentInvocationProcessIds', (pid = process.pid) =>
+    pid === 201 ? new Set([201, 202]) : new Set([process.pid]));
+  t.mock.method(reviewLivenessSystem, 'startProcessTableRead', async () => [201, 202].map(pid =>
+    ({ pid, elapsedSeconds: 1, args: 'node build/px.mjs review task-one' })));
+  t.mock.method(reviewLivenessSystem, 'detectRunningMissionSessions', (options: Parameters<typeof reviewLivenessSystem.detectRunningMissionSessions>[0]) => {
+    const table = options.listProcesses?.() ?? [];
+    return table.map(() => ({ missionId: missionId('task-one'), role: null, startedAtMs: 0, worktree: '/unused', pinnedAgent: null }));
+  });
+  assert.equal((await owned('task-one')).liveness.coordinator, false, 'the foreground waiter and wrapper observe the claimed operation');
+  runs[1] = { ...ownWaiter, record: { ...ownWaiter.record, operationId: 'independent-review' } };
+  assert.equal((await owned('task-one')).liveness.coordinator, true, 'a waiter for another operation still counts as competing work');
+  runs.pop();
+  t.mock.method(reviewLivenessSystem, 'startProcessTableRead', async () => []);
+  for (const actor of ['automation', 'board'] as const) {
+    storedOperation = { ...operation, actor, invocation: undefined, operatorInvocation: false };
+    assert.equal((await owned('task-one')).workflow, null, `${actor} dispatch excludes only its own claimed workflow`);
+  }
+  storedOperation = operation;
   const competing = createReviewLivenessReader(graph, '/unused', resolveConfiguration({
     PARALLIX_WORKFLOW_OPERATION: 'another-review', PARALLIX_WORKFLOW_GENERATION: '1',
   }));
@@ -150,4 +173,72 @@ test('review observation excludes its admitted legacy owner but retains other wo
   storedOperation = { ...operation, owner: { pid: process.pid + 1, identity: 'another-owner' } };
   assert.equal((await owned('task-one')).workflow?.id, operation.id, 'inherited environment cannot hide another process owner');
   assert.equal((await assessReviewOperatorResume('task-one', load, owned)).outcome, 'refused');
+});
+
+test('a claimed review rechecks the reviewer route at the same Mission version before acknowledgment (TASK-2882.01 F2)', async () => {
+  const slug = missionId('task-one');
+  const review = pendingReview(slug);
+  const mission = fixtureMission(slug, { status: 'review', review });
+  const store = inMemoryTransitionStore(mission);
+  const { version } = await store.load();
+  const absent = async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } });
+  const assessment = await assessReviewOperatorResume(slug, store.load, absent);
+  assert.equal(assessment.outcome, 'permitted');
+  let blocked = false;
+  let replacement = false;
+  const availability = () => reviewEntryBlock(mission, { worktree: null, head: () => review.rounds[0].subject.revision,
+    sameReviewedChange: undefined, providerEnabled: () => true, routing: () => ({
+      eligibleFamilies: () => replacement ? ['claude', 'opencode'] : ['claude'],
+      launcherStatus: () => ({ supported: true, detail: 'fixture' }),
+      isBlocked: async family => blocked && family === 'claude',
+      nominate: excluded => excluded.has('claude') ? 'opencode' : 'claude', runtimeMatrix: () => [],
+    }) });
+  const entry = bindAutomaticReviewEntry(store, absent, availability, async () => 0);
+  const resume = bindReviewOperatorResume(store, true, { countReviewActions: async () => 0 }, absent, { missionId: slug,
+    missionVersion: version, recovery: assessment.recovery, actor: 'board' }, availability);
+  assert.equal(await entry(slug, 40), null);
+  assert.equal((await resume!.assess(slug, 40)).outcome, 'permitted');
+  blocked = true;
+  assert.match(await entry(slug, 40) ?? '', /claude is currently blocked/);
+  const refused = await resume!.assess(slug, 40);
+  assert.equal(refused.outcome, 'refused');
+  assert.match(refused.reason, /claude is currently blocked/);
+  replacement = true;
+  assert.equal(await entry(slug, 40), null);
+  assert.equal((await resume!.assess(slug, 40)).outcome, 'permitted');
+  assert.deepEqual(await store.load(), { kind: 'found', mission, version });
+});
+
+test('a settled response rechecks next-round assignment on the unchanged candidate (TASK-2882.01 F4)', async () => {
+  const slug = missionId('task-one');
+  const prior = requestedChangesReview(slug, { startedAt: '2026-08-04T10:00:00Z', decidedAt: '2026-08-04T11:00:00Z' });
+  const decision = prior.rounds[0].decision;
+  assert.equal(decision?.kind, 'changes-requested');
+  const candidate = changeRevision('settled-candidate');
+  const review = applyImplementerCommand(prior, { type: 'submit-resolution', respondedAt: '2026-08-04T12:00:00Z',
+    resultingRevision: candidate, resolutions: [{ findingId: decision.findings[0].id, kind: 'fixed', evidence: 'candidate' }] });
+  const mission = fixtureMission(slug, { status: 'review', review });
+  const store = inMemoryTransitionStore(mission);
+  const { version } = await store.load();
+  const absent = async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } });
+  let blocked = false;
+  const availability = () => reviewEntryBlock(mission, {
+    worktree: null, head: () => candidate, sameReviewedChange: undefined, providerEnabled: () => false,
+    routing: () => ({
+      eligibleFamilies: () => blocked ? [] : ['claude'],
+      isBlocked: async () => blocked,
+      launcherStatus: () => ({ supported: true, detail: 'fixture' }),
+      nominate: () => {
+        if (blocked) { throw new Error('No agents are eligible for workflow step: review'); }
+        return 'claude';
+      },
+      runtimeMatrix: () => [],
+    }),
+  });
+  const checkEntry = bindAutomaticReviewEntry(store, absent, availability, async () => 1);
+  assert.equal(await checkEntry(slug, 40), null);
+  assert.match(await checkEntry(slug, 1) ?? '', /budget is exhausted .*Run px review task-one directly as the operator/, 'TASK-2882.01 F18');
+  blocked = true;
+  assert.match(await checkEntry(slug, 40) ?? '', /No agents are eligible for workflow step: review/);
+  assert.deepEqual(await store.load(), { kind: 'found', mission, version });
 });

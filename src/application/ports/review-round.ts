@@ -61,6 +61,7 @@ export interface StartReviewRound {
 
 /** Entry facts and effects `ReviewRoundUseCase` needs before the loop runs. */
 export interface ReviewRoundEntryPort {
+  checkAutomaticEntry?(_slug: string, _actionLimit: number): Promise<string | null>;
   /** Bound only by composition for a direct operator invocation. */
   readonly operatorResume?: ReviewOperatorResumePort;
   loadRound(_slug: string): Promise<PersistedReviewRound | null>;
@@ -465,6 +466,6 @@ export interface RetainedRepairPort {
 
 /** Explicit operator acknowledgment; supplies no repair or review evidence. */
 export interface ReviewOperatorResumePort {
-  assess(_slug: string): Promise<ReviewOperatorResumeAssessment>;
+  assess(_slug: string, _actionLimit?: number): Promise<ReviewOperatorResumeAssessment>;
   acknowledge(_slug: string): Promise<void>;
 }

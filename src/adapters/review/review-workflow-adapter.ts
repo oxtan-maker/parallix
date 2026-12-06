@@ -54,8 +54,9 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     verifyReviewFn?: ReviewCommandObserver<typeof verifyReview>; submitForReviewFn?: ReviewCommandObserver<typeof submitForReview>; pushRoundFn?: ReviewCommandObserver<typeof pushRound>; readCommentsFn?: ReviewCommandObserver<typeof readComments>; commentRoundFn?: ReviewCommandObserver<typeof commentRound>; submitReviewRoundFn?: ReviewCommandObserver<typeof submitReviewRound>; closeMissionPrFn?: ReviewCommandObserver<typeof closeMissionPr>; readReviewStateFn?: ReviewStateInstanceReader; resolveWorktreeFn?: typeof resolveWorktree; reconcileInterruptedReviewPreparationFn?: typeof reconcileInterruptedReviewPreparation;
     getPrStatusFn?: typeof getPrStatus; isReviewProviderEnabledFn?: typeof isProviderEnabled;
     operatorResume?: import('../../application/ports/review-round.js').ReviewOperatorResumePort;
+    checkAutomaticEntry?: import('../../application/ports/review-round.js').ReviewRoundEntryPort['checkAutomaticEntry'];
     readReviewLiveness?: import('../../application/projections/review-liveness.js').ReviewLivenessReader;
-    readReviewRecovery?: NonNullable<Parameters<typeof showReviewStatus>[1]>['readReviewRecovery'];
+    readReviewCard?: NonNullable<Parameters<typeof showReviewStatus>[1]>['readReviewCard'];
     missionServicesFn?: NonNullable<Parameters<typeof submitForReview>[2]>['missionServicesFn'];
     writeReviewStateFn?: typeof import('./review-state.js').writeReviewState;
     resetReviewStateFn?: typeof import('./review-state.js').resetReviewState;
@@ -71,7 +72,7 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     const options = { ...this._defaults, ...suppliedOptions,
       configuration: this._defaults.configuration, rootDir: this._defaults.rootDir,
       resolveExecutionContextFn: this._defaults.resolveExecutionContextFn,
-      operatorResume: this._defaults.operatorResume } as typeof this._defaults; const slug = (options.inferSlugFn || inferSlug)(reviewExplicitSlug(args));
+      operatorResume: this._defaults.operatorResume, checkAutomaticEntry: this._defaults.checkAutomaticEntry } as typeof this._defaults; const slug = (options.inferSlugFn || inferSlug)(reviewExplicitSlug(args));
     if (!slug) { (options.error || fmt.log.plainError)(`Usage: ${REVIEW_USAGE}`); (options.exit || process.exit)(1); return null; }
     if (await options.payloadLandedFn?.(slug)) { (options.error || fmt.log.plainError)(fmt.status('FAIL', `Mission ${slug} payload already landed on the base branch. Close it out with: px integrate ${slug} --recover-landed`)); (options.exit || process.exit)(1); return null; }
     if (!reviewOperationRequiresMutationContext(reviewOperation(args))) { return { kind: 'read-only', slug, args, options }; }
@@ -118,6 +119,7 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     const o = context.options as typeof this._defaults;
     const helperOptions = { ...o, executionContext: context.executionContext, exit: helperExit ?? o.exit, runFn: o.run };
     const port: ReviewRoundEntryPort = {
+      checkAutomaticEntry: o.checkAutomaticEntry,
       operatorResume: o.operatorResume,
       loadRound: async slug => await Promise.resolve((o.readReviewStateFn || readReviewState)(slug, context.executionContext.missionWorktree, o.missionStore)),
       loadMission: async slug => {

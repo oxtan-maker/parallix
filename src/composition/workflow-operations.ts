@@ -6,7 +6,7 @@ import { resolveDatabasePath } from '../adapters/sqlite/database-path-resolver.j
 import { ACTIVE_WORKFLOW_OBSERVATION_MS, type workflowCliObserver } from './workflow-cli.js';
 import { resolveMissionRepository, type ResolvedMissionRepository } from '../adapters/cli/commands/mission-terminal-resources.js';
 import type { createMissionTerminalCapability } from './mission-terminal-capability.js';
-import { missionLabels } from '../domain/mission.js';
+import { missionLabels, type MissionId } from '../domain/mission.js';
 import { completed, failure } from '../application/contracts.js';
 import { failureReason } from '../domain/failure-reason.js';
 import { hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
@@ -34,11 +34,21 @@ import { startWorkflowRecovery } from './workflow-recovery.js';
 import { git } from '../adapters/git/git.js';
 import { createReviewLivenessReader } from './review-liveness.js';
 import { workflowExecutionConfiguration } from './config.js';
+import type { MissionCard } from '../application/projections/mission-board.js';
+
+interface WorkflowOperationOptions {
+  readonly cli?: CliInvocation;
+  readonly observe?: Parameters<typeof workflowCliObserver>[1] | false;
+  readonly eligible?: (_agent: string) => Promise<boolean>;
+  readonly missionRepository?: ResolvedMissionRepository;
+  readonly readReviewCard?: (_id: MissionId) => Promise<MissionCard | null>;
+}
 
 /** Admission owns a dedicated connection, never the HTTP graph's shared handle. */
 export async function composeWorkflowOperations(root: string, configuration: ParallixConfiguration, dispatcher: BoardCommandDispatcher,
-  dbPath: string, select: (_slug: string) => Promise<string>, cli: CliInvocation = cliInvocation(process.argv[1]), observe?: Parameters<typeof workflowCliObserver>[1] | false, eligible?: (_agent: string) => Promise<boolean>,
-  missionRepository: ResolvedMissionRepository = resolveMissionRepository(root)) {
+  dbPath: string, select: (_slug: string) => Promise<string>, options: WorkflowOperationOptions = {}) {
+  const { cli = cliInvocation(process.argv[1]), observe, eligible, readReviewCard } = options;
+  const missionRepository = options.missionRepository ?? resolveMissionRepository(root);
   const db = new SqliteDatabaseAdapter(configuration);
   // Do not block the HTTP loop behind a worker's SQLite writer.
   await db.open({ path: dbPath, busyTimeoutMs: 0 });
@@ -89,7 +99,7 @@ export async function composeWorkflowOperations(root: string, configuration: Par
       const head = git(['-C', root, 'rev-parse', 'HEAD']);
       return head.status === 0 ? head.stdout.trim() : null;
     }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository }, missionRepository }, root, configuration),
-    mission => findLandedSquashOnBaseBranch(root, mission));
+    mission => findLandedSquashOnBaseBranch(root, mission), readReviewCard);
   const failureEvidence = async (operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => {
     const history = (await loadTerminal()).history(operation.missionId);
     let gates: ReturnType<typeof listRecoveryEvidence> = [];
@@ -120,7 +130,7 @@ export async function runWorkflowWorker(id: string, root: string, configuration:
   // complete graph after the executor has won the authoritative claim.
   const raw: BoardCommandDispatcher = { canExecute: () => false, dispatch: async () => failure('unavailable', 'Supervisor cannot execute commands') };
   const owned = await (dependencies.compose ?? composeWorkflowOperations)(root, configuration, raw, resolveDatabasePath({ configuration }),
-    async () => { throw new Error('Workers cannot admit commands'); }, undefined, false);
+    async () => { throw new Error('Workers cannot admit commands'); }, { observe: false });
   try {
     const operation = await owned.service.operation(id);
     if (!operation) { throw new Error('Unknown workflow operation'); }
@@ -233,7 +243,8 @@ export const workflowAttachmentSystem = { composeWorkflowOperations, startWorkfl
 
 /** One shared owner boundary for the CLI, TUI and web graph. */
 export async function attachWorkflowOperations(root: string, configuration: ParallixConfiguration,
-  graph: Awaited<ReturnType<typeof createProductionApplicationServices>>, recover = false, progress?: import('../application/controller/board-command.js').BoardProgressSink) {
+  graph: Awaited<ReturnType<typeof createProductionApplicationServices>>, recover = false,
+  progress?: import('../application/controller/board-command.js').BoardProgressSink, reviewAdmission?: WorkflowOperationOptions['readReviewCard']) {
   if (hasMissionWriteAuthorization()) { return graph; }
   const capabilities = graph.presentationCapabilities;
   const dbPath = (graph.operatorState.db as SqliteDatabaseAdapter | null)?.getPath();
@@ -241,7 +252,12 @@ export async function attachWorkflowOperations(root: string, configuration: Para
   const owned = await workflowAttachmentSystem.composeWorkflowOperations(root, configuration, capabilities.commandController, dbPath, async slug => {
     const selected = await graph.executePorts.agentExecution.select?.(slug);
     if (!selected) { throw new Error('No configured execute agent'); } return selected;
-  }, undefined, progress, agent => graph.executePorts.agentExecution.eligible(agent), graph.missionRepository);
+  }, {
+    observe: progress,
+    eligible: agent => graph.executePorts.agentExecution.eligible(agent),
+    missionRepository: graph.missionRepository,
+    readReviewCard: reviewAdmission ?? (id => capabilities.boardProjection.buildMissionCard(id, { freshReviewEntry: true })),
+  });
   const { workflowFailureController } = await import('./workflow-cli.js');
   const controller = workflowFailureController(owned.service, id => owned.service.operation(id), owned.failureEvidence, mission => owned.service.current(mission));
   const recovery = recover ? workflowAttachmentSystem.startWorkflowRecovery(root, configuration) : null;

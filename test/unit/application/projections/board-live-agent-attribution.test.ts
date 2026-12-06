@@ -194,6 +194,7 @@ test('CLI pinned wrapper during preparation contributes no provider (TASK-2769)'
 
 test('only live review-session invocations occupy reviewer progress slots (PX-0046.06 F5)', async () => {
   const { projectProviderExecution } = await import('../../../../src/application/projections/provider-execution.js');
+  const { projectReviewRecoveryBoard } = await import('../../../../src/application/projections/workflow-board.js');
   const reviewProgress: NonNullable<MissionCard['reviewProgress']> = {
     round: 1, revision: 'reviewed-head', mode: 'two-independent', selected: ['claude', 'custom'],
     independentAvailable: 2, requiredApprovals: 2, unavailable: [], degradedReason: null, blockers: [],
@@ -203,7 +204,8 @@ test('only live review-session invocations occupy reviewer progress slots (PX-00
     ],
     nextAction: 'Run px review task-2498 to resume 2 outstanding reviewers.',
   };
-  const board = makeProjection({ review: [makeCard({ id: missionId, lane: 'review', status: 'review', reviewProgress })] });
+  const board = makeProjection({ review: [makeCard({ id: missionId, lane: 'review', status: 'review', reviewPhase: 'reviewing', reviewProgress,
+    commands: [{ command: 'review', enabled: true, reason: null }] })] });
   const projected = projectProviderExecution(board, { observe: () => ({ observedAt: new Date().toISOString(), limitations: [], invocations: [
     { runId: 'execute-claude-a1-live', operationId: 'active-work', family: agentFamily('claude'), role: 'execute' },
     { runId: 'review-custom-a1-live', operationId: 'review-work', family: agentFamily('custom'), role: 'review' },
@@ -213,6 +215,14 @@ test('only live review-session invocations occupy reviewer progress slots (PX-00
     ['claude', 'waiting', null],
     ['custom', 'running', 'review-custom-a1-live'],
   ]);
+  const settled = await projectReviewRecoveryBoard(projected, async () => ({
+    workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: true },
+  }));
+  const card = settled.stages.flatMap(stage => stage.cards)[0];
+  assert.equal(card.commands[0].enabled, false);
+  assert.match(card.reviewProgress?.nextAction ?? '', /Wait for reviewer outcomes from review-custom-a1-live/);
+  assert.match(card.reviewProgress?.nextAction ?? '', /end the run from its terminal, then confirm absence with px status/);
+  assert.equal(settled.attentionQueue.length, 0);
 });
 
 test('header keeps actual invocation counts while a failing mission keeps its own diagnostic and cards keep actual fallback family (TASK-2769, px-0013)', async () => {

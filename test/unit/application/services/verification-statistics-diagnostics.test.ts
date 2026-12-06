@@ -108,6 +108,67 @@ test('mission-scoped gate identity gaps make FLOW observation incomplete (PX-005
   assert.equal(flow.defects.filter(diagnostic => diagnostic.includes('Gate identity incomplete')).length, 1);
 });
 
+test('direct verification in a mission worktree does not become a FLOW gate run (PX-0068.02)', () => {
+  const workflow = attempt('workflow', { batchId: 'workflow', gate: 'verification', phase: 'verification' });
+  const direct = attempt('direct', { batchId: 'direct', gate: workflow.gate, phase: workflow.phase,
+    operationId: null, operationGeneration: null, sourceId: null });
+  const identityless = attempt('integration-unit', { batchId: 'identityless', operationId: null, operationGeneration: null, sourceId: null });
+  const report = (...attempts: VerificationMeasurement[]) => verificationStatistics({
+    repositoryId: 'repo',
+    operations: [{ ...operation(), command: 'integrate:merge' }],
+    lifecycle: [{ repositoryId: 'repo', missionId: 'px-1', fromStatus: 'integration', toStatus: 'done',
+      occurredAt: instant(3), trigger: 'land', agent: 'codex', idempotencyKey: 'done' }],
+    history: attempts.map(value => ({ eventType: VERIFICATION_MEASUREMENT_EVENT,
+      eventData: JSON.stringify(value), createdAt: value.finishedAt! })),
+  });
+  const scoped = report(workflow, direct);
+  assert.deepEqual(scoped.flowMissions[0]?.gateRuns.map(run => run.id), ['workflow']);
+  assert.deepEqual(scoped.flowMissions[0]?.diagnostics.filter(value => value.kind === 'identity'), [],
+    'direct verification requires no workflow operation');
+  assert.equal(scoped.attemptCount, 2, 'direct verification remains in retained executions');
+  const open = report(workflow, { ...direct, result: 'running', finishedAt: null, wallMs: null });
+  assert.deepEqual(open.flowMissions[0]?.diagnostics.filter(value => value.kind === 'terminal'), [],
+    'an unsettled direct run adds no workflow terminal diagnostic');
+  assert.equal(open.incompleteCount, 1, 'retained statistics still report the missing terminal');
+  const delivered = (...attempts: VerificationMeasurement[]) => verificationStatistics({ repositoryId: 'repo',
+    operations: [{ ...operation(), command: 'integrate:merge' }],
+    lifecycle: [{ repositoryId: 'repo', missionId: 'px-1', fromStatus: 'backlog', toStatus: 'refined', occurredAt: instant(0),
+      trigger: 'refine', agent: 'codex', idempotencyKey: 'refined' },
+    { repositoryId: 'repo', missionId: 'px-1', fromStatus: 'integration', toStatus: 'done', occurredAt: instant(10),
+      trigger: 'land', agent: 'codex', idempotencyKey: 'done' }],
+    history: attempts.map(value => ({ eventType: VERIFICATION_MEASUREMENT_EVENT, eventData: JSON.stringify(value), createdAt: value.finishedAt! })) });
+  const overlapping = { ...direct, requestedAt: instant(4), startedAt: instant(4), finishedAt: instant(8) };
+  const ownedGateMs = (value: ReturnType<typeof verificationStatistics>) =>
+    value.elapsedOwnership?.rows.filter(row => row.step === 'declared-gates').reduce((sum, row) => sum + row.durationMs, 0) ?? 0;
+  assert.equal(ownedGateMs(delivered(workflow)), 1);
+  assert.equal(ownedGateMs(delivered(workflow, overlapping)), 1, 'overlapping direct verification owns no elapsed delivery time');
+  const failedDirect = { ...overlapping, result: 'failed' as const, exitCode: 1 };
+  const recovered = delivered({ ...workflow, requestedAt: instant(8), startedAt: instant(8), finishedAt: instant(9) }, failedDirect);
+  assert.equal(recovered.rerunCount, 0, 'direct and workflow runs do not form a rerun');
+  assert.equal(recovered.recovery.wallMs, null, 'a workflow pass does not close a direct failure');
+  const missing = report(workflow, identityless);
+  assert.deepEqual(missing.flowMissions[0]?.gateRuns.map(run => run.id).sort(), ['identityless', 'workflow'],
+    'an integration run keeps its mission attribution');
+  assert.equal(missing.flowMissions[0]?.diagnostics.filter(value => value.kind === 'identity').length, 1,
+    'an integration run missing workflow identity stays actionable');
+});
+
+test('workflow recovery CPU excludes direct verification and other missions (PX-0068.02)', () => {
+  const run = (id: string, start: number, end: number, userUs: number, extra: Partial<VerificationMeasurement> = {}) =>
+    attempt(id, { gate: 'verification', phase: 'verification', requestedAt: instant(start), startedAt: instant(start),
+      finishedAt: instant(end), wallMs: end - start,
+      cpu: { userUs, systemUs: 0, provenance: 'bash-time-waited-tree', boundary: id, parent: null }, ...extra });
+  const report = verificationReport([
+    run('failed', 0, 10, 100, { result: 'failed', exitCode: 1 }),
+    run('direct', 15, 20, 200, { operationId: null, operationGeneration: null, sourceId: null }),
+    run('other-mission', 20, 24, 300, { missionId: 'px-2', operationId: 'other-op', sourceId: 'other-op:1' }),
+    run('passed', 25, 35, 400),
+  ]);
+  assert.deepEqual(report.recovery, { wallMs: 25, cpuUs: 400, cpuObservations: 1 });
+  assert.equal(report.cpuUs, 1000, 'all execution receipts remain in retained CPU');
+  assert.equal(report.cpuObservations, 4);
+});
+
 test('repository diagnostics remain visible without becoming mission defects (PX-0055.03)', () => {
   const diagnostic = '1 unreadable workflow operation row excluded from FLOW statistics';
   const report = verificationStatistics({ repositoryId: 'repo', history: [], operations: [], lifecycle: [],

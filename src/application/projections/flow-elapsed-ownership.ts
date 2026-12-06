@@ -2,7 +2,7 @@ import { parseExecutionActivityData } from '../recording/execution-activity-reco
 import { authorizeHistoricalActivity, historicalActivityReplay, type HistoricalActivityInterval,
   type HistoricalActivityPublication } from './execution-activity-history.js';
 import type { LifecycleHistoryEntry, OperationalHistoryEntry } from '../ports/operation-history.js';
-import { VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
+import { isDirectVerification, VERIFICATION_MEASUREMENT_EVENT, type VerificationMeasurement } from '../ports/verification-observation.js';
 import { workflowObservationAuthorization, type WorkflowOperation } from '../../domain/workflow-operation.js';
 import type { ExecutionActivity } from '../../domain/execution-activity.js';
 
@@ -45,7 +45,9 @@ type IndexedHistoryEntry = { readonly entry: OperationalHistoryEntry; readonly v
 type HistoryIndex = ReadonlyMap<string, ReadonlyMap<string, readonly IndexedHistoryEntry[]>>;
 type AcceptedActivity = IndexedHistoryEntry & { readonly event: ExecutionActivity };
 type ActivityReplay = { readonly intervals: readonly HistoricalActivityInterval[];
-  readonly accepted: readonly AcceptedActivity[]; readonly operation: readonly IndexedHistoryEntry[] };
+  readonly accepted: readonly AcceptedActivity[]; readonly operation: readonly IndexedHistoryEntry[];
+  /** Whether the same source recorded an admitted terminal after first delivery; it validates the clipped interval only. */
+  readonly settledAfterDelivery: (event: ExecutionActivity, sourceId: string) => boolean };
 
 /**
  * Reconcile refined-to-first-delivery wall time from existing durable owners.
@@ -70,7 +72,7 @@ export function flowElapsedOwnership(input: {
   const segments = windows.flatMap(window => {
     const replay = activity.get(window.missionId)!;
     return [
-      ...activitySegments(window, defects, replay.intervals),
+      ...activitySegments(window, defects, replay),
       ...gateSegments(input.repositoryId, history, window),
       ...rebaseSegments(input.repositoryId, history, window),
       ...leadHandoffSegments(input.repositoryId, history, window, replay.accepted),
@@ -162,7 +164,18 @@ function replayActivity(repositoryId: string, history: HistoryIndex, operations:
     return [{ at, id: entry.id, sourceId: value.sourceId, event, indexed: { entry, value } }];
   }).sort((a, b) => a.at - b.at);
   const replay = historicalActivityReplay(publications, window.end, defects);
-  return { intervals: replay.intervals,
+  let settled: ReadonlySet<string> | null = null;
+  const settledAfterDelivery = (event: ExecutionActivity, sourceId: string): boolean => {
+    // Only a bracket still open at delivery asks; the replay past delivery runs once and keeps its own defects out of this read.
+    if (!settled) {
+      const admitted = historicalActivityReplay(publications, Number.POSITIVE_INFINITY, new Set()).accepted;
+      settled = new Set(publications.filter(publication => publication.at >= window.end && admitted.has(publication.event)
+        && TERMINAL_ACTIVITY_STATES.has(publication.event.state))
+        .map(publication => activityKey(publication.event, publication.sourceId)));
+    }
+    return settled.has(activityKey(event, sourceId));
+  };
+  return { intervals: replay.intervals, settledAfterDelivery,
     accepted: publications.filter(publication => replay.accepted.has(publication.event))
       .map(({ event, indexed }) => ({ ...indexed, event })),
     operation: publications.filter(publication => isWorkflowCompletion(publication.event)
@@ -170,6 +183,10 @@ function replayActivity(repositoryId: string, history: HistoryIndex, operations:
         && workflowCompletionAuthorized(repositoryId, operations, publication)
       : replay.accepted.has(publication.event)).map(publication => publication.indexed) };
 }
+
+const TERMINAL_ACTIVITY_STATES: ReadonlySet<string> = new Set(['ended', 'interrupted', 'cancelled']);
+const activityKey = (event: ExecutionActivity, sourceId: string): string =>
+  JSON.stringify([event.operationId, event.operationGeneration ?? null, sourceId]);
 
 function isWorkflowCompletion(event: HistoricalActivityPublication['event']): boolean {
   return event.state === 'ended' && event.summary === 'workflow completed';
@@ -184,8 +201,8 @@ function workflowCompletionAuthorized(repositoryId: string, operations: Readonly
       operationId: event.operationId, generation: event.operationGeneration }) === 'authorized';
 }
 
-function activitySegments(window: MissionWindow, defects: Set<string>, intervals: readonly HistoricalActivityInterval[]): Segment[] {
-  return intervals.flatMap(interval => {
+function activitySegments(window: MissionWindow, defects: Set<string>, replay: ActivityReplay): Segment[] {
+  return replay.intervals.flatMap(interval => {
     const start = Math.max(window.start, interval.start), end = Math.min(window.end, interval.end);
     if (end <= start) { return []; }
     if (!interval.owner) {
@@ -198,8 +215,8 @@ function activitySegments(window: MissionWindow, defects: Set<string>, intervals
       return [{ id: `unobserved:${sourceId}`, missionId: window.missionId, start, end, priority: 20,
         unobserved: true, ...row('unobserved', 'unattributed', null, 'waiting') }];
     }
-    // Delivery happens inside the integrate workflow, so its activity is always still open at first delivery.
-    if (end === window.end && event.state === 'running' && event.phase !== 'integrate') {
+    // Integration can finish after landing. Its own terminal validates the bracket while delivery still bounds the elapsed time.
+    if (end === window.end && event.state === 'running' && !replay.settledAfterDelivery(event, sourceId)) {
       defects.add(`Open activity bounded at first delivery for ${window.missionId} operation ${event.operationId} source ${sourceId}`);
     }
     return [{ id: `activity:${sourceId}`, missionId: window.missionId, start, end, priority: 20,
@@ -220,7 +237,7 @@ function gateSegments(repositoryId: string, history: HistoryIndex, window: Missi
     const measurement = value as unknown as VerificationMeasurement;
     if (measurement.repositoryId === repositoryId) { latest.set(measurement.id, measurement); }
   }
-  return [...latest.values()].flatMap(value => {
+  return [...latest.values()].filter(value => !isDirectVerification(value)).flatMap(value => {
     const result: Segment[] = [];
     addMeasured(result, window, `gate-wait:${value.id}`, value.requestedAt, value.startedAt, 29,
       row('gate-admission', 'parallix', null, 'waiting'));

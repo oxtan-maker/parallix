@@ -192,3 +192,47 @@ test('web launch route checks server family availability before admitting explic
   assert.equal(admitted.at(-1)?.agent, undefined);
   assert.equal(admitted.at(-1)?.pinnedAgent, undefined);
 });
+
+test('web command request: exact implementation routes are accepted only for execution (px-0097.11)', () => {
+  const agent = 'codex:openai/vendor/two';
+  const result = validateWebCommandRequest(identityRequest('active:execute', { agent }));
+  assert.ok(result.ok);
+  assert.equal(result.value.agent, agent);
+  for (const kind of ['draft:create', 'review:submit']) {
+    assert.equal(validateWebCommandRequest(identityRequest(kind, { agent })).ok, false);
+  }
+  assert.equal(validateWebCommandRequest(identityRequest('active:execute', { agent: 'codex:openai' })).ok, false);
+});
+
+test('web launch route admits only an available exact route and passes its identity on (px-0097.11)', async () => {
+  const { registerCommandRoute } = await import('../../../../src/interfaces/web/command-route.js');
+  const { makeProjection } = await import('../../../fixtures/board-projection.js');
+  const { webProjection } = await import('../../../fixtures/web-projection.js');
+  const { agentFamily } = await import('../../../../src/domain/agents.js');
+  type Handler = (request: { body: unknown }, reply: unknown) => Promise<unknown>;
+  let handler: Handler;
+  const admitted: import('../../../../src/application/controller/board-command.js').BoardCommandRequest[] = [];
+  const app = { post(_path: string, callback: Handler) { handler = callback; } };
+  const dispatcher = { canExecute: () => true, async dispatch() { throw new Error('unexpected synchronous dispatch'); },
+    async admit(request: typeof admitted[number]) { admitted.push(request); return { status: 'failed' as const, error: { kind: 'unavailable' as const, message: 'fixture accepted input' }, durableEvidence: [] }; } };
+  registerCommandRoute(app as unknown as import('fastify').FastifyInstance, { commandDispatcher: () => dispatcher }, async () => {
+    const projection = makeProjection();
+    const family = agentFamily('codex');
+    return webProjection.read({ ...projection, metrics: { ...projection.metrics, agentAvailability: [{
+      family, available: true, blockedForMs: 0,
+      implementationRoutes: [
+        { family, available: false, blockedForMs: 60_000, route: { provider: 'openai', model: 'one' } },
+        { family, available: true, blockedForMs: 0, route: { provider: 'openai', model: 'two' } },
+      ],
+    }] } });
+  });
+  const reply = { status: 0, body: undefined as unknown, code(status: number) { this.status = status; return this; }, type() { return this; }, send(body: unknown) { this.body = body; return this; } };
+  await handler!({ body: identityRequest('active:execute', { agent: 'codex:openai/one' }) }, reply);
+  assert.equal(reply.status, 409);
+  assert.equal(admitted.length, 0);
+  await handler!({ body: identityRequest('active:execute', { agent: 'codex:openai/two' }) }, reply);
+  assert.equal(admitted.length, 1);
+  assert.deepEqual(admitted[0].agentRoute, { agent: 'codex', provider: 'openai', model: 'two' });
+  assert.equal(admitted[0].agent, 'codex');
+  assert.equal(admitted[0].pinnedAgent, true);
+});

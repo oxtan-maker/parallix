@@ -149,11 +149,12 @@ export interface PxInvocation {
 }
 
 /** npm/tsx may wrap one CLI in several processes naming the same invocation. */
-export function currentInvocationProcessIds(): ReadonlySet<number> {
-  const pids = new Set([process.pid]);
-  const invocation = parsePxInvocation(process.argv.join(' '));
+export function currentInvocationProcessIds(pid = process.pid): ReadonlySet<number> {
+  const pids = new Set([pid]);
+  const args = pid === process.pid ? process.argv.join(' ') : processCommandLine(pid);
+  const invocation = args === null ? null : parsePxInvocation(args);
   if (!invocation) { return pids; }
-  let parent = process.ppid;
+  let parent = pid === process.pid ? process.ppid : processParentPid(pid) ?? 0;
   while (parent > 1 && !pids.has(parent)) {
     const args = processCommandLine(parent);
     const candidate = args === null ? null : parsePxInvocation(args);

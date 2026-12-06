@@ -66,17 +66,17 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
         // sink becomes the host's SSE sink, and its BoardProjectionBuilder
         // becomes the host's injected build port.
         createBoardSource: async (progress) => {
-          const services = await attachWorkflowOperations(rootDir, configuration, await openServices(rootDir, progress), true);
+          const [{ workflowObservationCapabilities }, { resolveMissionRepository }] = await Promise.all([import('./workflow-observation.js'), import('./mission-terminal-capability.js')]);
+          // Use one observer for current Board cards and the fresh admission facts that supersede them.
+          const observation = workflowObservationCapabilities(rootDir, configuration, undefined, resolveMissionRepository(rootDir));
+          const graph = await openServices(rootDir, progress);
+          const services = await attachWorkflowOperations(rootDir, configuration, graph, true, progress, observation.reviewAdmission)
+            .catch(async error => { await graph.operatorState.close(); throw error; });
           const capabilities = services.presentationCapabilities;
-          const builder = capabilities?.boardProjection;
-          if (!builder) {
+          if (!capabilities?.boardProjection) {
             await services.operatorState.close();
             throw new Error('board projection is unavailable for px web');
           }
-          const [{ workflowObservationCapabilities }, { resolveMissionRepository }] = await Promise.all([import('./workflow-observation.js'), import('./mission-terminal-capability.js')]);
-          // Resolved once at start-up so the sampler's observer never runs Git.
-          const observation = workflowObservationCapabilities(rootDir, configuration, undefined, resolveMissionRepository(rootDir));
-          const missionTerminal = observation.terminal;
           // Boot the observer and warm its graph while the host binds and the
           // browser loads; the first page read then joins this flight instead
           // of paying child startup. A failure surfaces on the real read.
@@ -96,7 +96,7 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
             // progress sink is this host's SSE sink.
             commandDispatcher: capabilities.commandController,
             clearAgentRuntimeBlock: blocks && (async (family, route) => { await blocks.unblock(family, route); }),
-            missionTerminal,
+            missionTerminal: observation.terminal,
             providerExecution: observation.providerExecution,
             close: async () => { await observation.close(); await services.operatorState.close(); },
           };

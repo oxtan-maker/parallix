@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { attentionAction, attentionReason } from '../../../../src/application/projections/board.js';
+import { projectReviewRecoveryCard } from '../../../../src/application/projections/workflow-board.js';
 import { projectActivityLog } from '../../../../src/application/projections/activity.js';
 import { projectAgentAvailability } from '../../../../src/application/projections/agent-status.js';
 import { cumulativeFlow, medianCycleTimeSeries } from '../../../../src/application/projections/analytics.js';
@@ -21,6 +22,7 @@ import { projectRepositorySelector } from '../../../../src/application/projectio
 import { agentFamily } from '../../../../src/domain/agents.js';
 import { missionId, missionLabels, requireClosedMission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
+import type { ReviewerResult, ReviewerResultDecision, ReviewerResultOutcome } from '../../../../src/domain/reviewer-result.js';
 import { missionOutcome } from '../../../fixtures/mission-outcome.js';
 import {
   applyReviewerCommand,
@@ -48,6 +50,7 @@ const reviewedSubject = {
 } satisfies import("../../../../src/domain/review.js").ReviewedRevision;
 const implementer = agentFamily('configured-implementer');
 const reviewer = agentFamily('configured-reviewer');
+const confirmedAbsence = async () => ({ workflow: null, liveness: { workflow: false, coordinator: false, execution: false, reviewer: false } });
 const reviewerEligibility = ConfiguredReviewerEligibility.fromReviewStep({
   eligible: [reviewer],
   strategy: 'random',
@@ -132,7 +135,7 @@ test('mission card contains the board decision inputs without changing lifecycle
   assert.equal(card.commands.find(({ command }) => command === 'integrate')?.enabled, true);
 });
 
-test('mission card counts approvals against the post-rebase governed revision (PX-0046.03 F9)', () => {
+test('mission card counts approvals against the post-rebase governed revision (PX-0046.03 F9)', async () => {
   const postRebaseRevision = changeRevision('post-rebase-head');
   const review = reviewConversation();
   const round = currentReviewRound(review);
@@ -157,11 +160,11 @@ test('mission card counts approvals against the post-rebase governed revision (P
       }],
     }],
   };
-  const card = projectMissionCard(fixtureMission('task-post-rebase-review', {
+  const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-post-rebase-review', {
     status: 'review', review: governedReview,
   }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
-  });
+  }), confirmedAbsence);
 
   assert.equal(card.awaitingApprovals, 1);
   assert.deepEqual((card as unknown as { reviewProgress: unknown }).reviewProgress, {
@@ -178,11 +181,11 @@ test('mission card counts approvals against the post-rebase governed revision (P
       { reviewer: 'vibe', reviewerLabel: '2/2 vibe', runId: null, runLabel: 'review-r1-2-vibe', state: 'waiting', outcome: null, status: null, blocker: null },
     ],
     blockers: [],
-    nextAction: 'Run px review task-post-rebase-review to resume 1 outstanding reviewer.',
+    nextAction: 'Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review task-post-rebase-review or the board\'s Resume review action.',
   });
 });
 
-test('mission card exposes Jev contribution and only the remaining general reviewer (PX-0078.01)', () => {
+test('mission card exposes Jev contribution and only the remaining general reviewer (PX-0078.01)', async () => {
   const revision = changeRevision('joint-review-head');
   const review = reviewConversation();
   const round = currentReviewRound(review);
@@ -195,14 +198,14 @@ test('mission card exposes Jev contribution and only the remaining general revie
       policyVersion: 'jev-three-question-51-80-89-omissions-v2', label: 'addresses', score: 0.9,
     } },
   } }] };
-  const card = projectMissionCard(fixtureMission('task-joint-review-progress', { status: 'review', review: joint }), {
+  const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-joint-review-progress', { status: 'review', review: joint }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
-  });
+  }), confirmedAbsence);
 
   assert.equal(card.awaitingApprovals, 1);
   assert.equal(card.reviewProgress?.classifierContribution?.source.decisionId, 'joint-clear');
   assert.deepEqual(card.reviewProgress?.reviewers.map(entry => entry.reviewer), ['configured-reviewer']);
-  assert.equal(card.reviewProgress?.nextAction, 'Run px review task-joint-review-progress to resume 1 outstanding reviewer.');
+  assert.match(card.reviewProgress?.nextAction ?? '', /owned work has settled.*px review task-joint-review-progress/);
   const stale: Review = { ...joint, rounds: [{ ...currentReviewRound(joint), reviewerPolicy: { ...currentReviewRound(joint).reviewerPolicy!, revision: changeRevision('new-head') } }] };
   const staleCard = projectMissionCard(fixtureMission('task-stale-jev-progress', { status: 'review', review: stale }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
@@ -210,7 +213,7 @@ test('mission card exposes Jev contribution and only the remaining general revie
   assert.deepEqual(staleCard.reviewProgress?.reviewers.map(entry => entry.reviewer), ['configured-reviewer', 'vibe']);
 });
 
-test('mission card projects degraded reviewer availability, failed runs, blockers and the operator action (PX-0046.06)', () => {
+test('mission card projects degraded reviewer availability, failed runs, blockers and the operator action (PX-0046.06)', async () => {
   const revision = changeRevision('repair-head');
   const review = reviewConversation();
   const round = currentReviewRound(review);
@@ -221,9 +224,9 @@ test('mission card projects degraded reviewer availability, failed runs, blocker
       runId: 'review-configured-reviewer-a1-native',
       revision, decision: 'unknown', findings: [], outcome: 'missing-output', status: 1, publishedAt: '2026-11-12T10:00:00.000Z' }],
   }] };
-  const card = projectMissionCard(fixtureMission('task-review-repair', { status: 'review', review: degraded }), {
+  const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-review-repair', { status: 'review', review: degraded }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: 'review owner disconnected', flags: [],
-  });
+  }), confirmedAbsence);
 
   assert.deepEqual((card as unknown as { reviewProgress: unknown }).reviewProgress, {
     round: 1,
@@ -236,8 +239,26 @@ test('mission card projects degraded reviewer availability, failed runs, blocker
     degradedReason: 'only one independent reviewer is available (vibe: launcher missing)',
     reviewers: [{ reviewer: 'configured-reviewer', reviewerLabel: '1/1 configured-reviewer', runId: 'review-configured-reviewer-a1-native', runLabel: 'review-configured-reviewer-a1-native', state: 'failed', outcome: 'unknown', status: 1, blocker: 'Reviewer process exited with status 1.' }],
     blockers: ['Reviewer process exited with status 1.', 'review owner disconnected'],
-    nextAction: 'Run px review task-review-repair to resume 1 outstanding reviewer.',
+    nextAction: 'Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review task-review-repair or the board\'s Resume review action.',
   });
+});
+
+test('review progress shows changes-requested without attributable findings as incomplete evidence (TASK-2882.04)', () => {
+  const revision = changeRevision('incomplete-head');
+  const review = reviewConversation();
+  const round = currentReviewRound(review);
+  const incomplete: Review = { ...review, rounds: [{ ...round,
+    reviewerPolicy: { revision, mode: 'one-independent', requiredApprovals: 1, selected: [reviewer], independentAvailable: 1,
+      unavailable: [], fallbackReason: null },
+    reviewerResults: [{ publicationId: 'pub-incomplete', reviewerId: reviewer, agentFamily: reviewer, runId: 'run-incomplete',
+      revision, decision: 'changes-requested', findings: [], outcome: 'completed', status: 0, publishedAt: '2026-11-12T10:00:00.000Z' }],
+  }] };
+  const card = projectMissionCard(fixtureMission('task-incomplete-evidence', { status: 'review', review: incomplete }), {
+    latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+  });
+  const progress = card.reviewProgress!;
+  assert.deepEqual(progress.reviewers.map(entry => entry.blocker), ['Reviewer requested changes without attributable findings.']);
+  assert.deepEqual(progress.blockers, ['Reviewer requested changes without attributable findings.']);
 });
 
 test('review progress keeps publication identity distinct when native run ID is unavailable (PX-0046.06 F8)', () => {
@@ -261,7 +282,40 @@ test('review progress keeps publication identity distinct when native run ID is 
   });
 });
 
-test('review progress keeps blockers bounded while round history owns finding summaries (PX-0046.06 F4)', () => {
+test('review progress attributes current and stale reviewer results without granting workflow ownership (TASK-2882.01)', async () => {
+  const decisions = {
+    approved: 'completed', 'changes-requested': 'completed', unknown: 'failed',
+  } as const satisfies Record<ReviewerResultDecision, 'completed' | 'failed'>;
+  const outcomes = { completed: true, 'missing-output': false } satisfies Record<ReviewerResultOutcome, boolean>;
+  const review = reviewConversation();
+  const round = currentReviewRound(review);
+  const revision = round.subject.revision;
+  for (const decision of Object.keys(decisions) as ReviewerResultDecision[]) {
+    for (const outcome of Object.keys(outcomes) as ReviewerResultOutcome[]) {
+      const current: ReviewerResult = { revision, publicationId: 'current-review', runId: 'current-review-run',
+        reviewerId: reviewer, agentFamily: reviewer, decision,
+        findings: decision === 'changes-requested' ? [{ id: reviewFindingId('F1'), summary: 'attributable finding', location: null }] : [], outcome, status: 0, publishedAt: round.startedAt };
+      const stale: ReviewerResult = { ...current, revision: changeRevision('stale-head'), publicationId: 'stale-review', runId: 'stale-review-run' };
+      const governed: Review = { ...review, rounds: [{ ...round, reviewerPolicy: { revision, mode: 'one-independent',
+        requiredApprovals: 1, independentAvailable: 1, selected: [reviewer], unavailable: [], fallbackReason: null },
+        reviewerResults: [stale, current] }] };
+      const card = projectMissionCard(fixtureMission('task-result-partition', {
+        status: 'review', review: governed,
+      }), { latestGate: 'stale', reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
+      const unknown = await projectReviewRecoveryCard(card);
+      assert.deepEqual(unknown, await projectReviewRecoveryCard(card, async () => { throw new Error('unavailable'); }));
+      assert.equal(unknown.reviewRecovery?.action, 'refuse-unconfirmed');
+      assert.match(unknown.reviewProgress?.nextAction ?? '', /confirm.*absence/);
+      assert.equal(unknown.commands.find(command => command.command === 'review')?.enabled, false);
+      const complete = await projectReviewRecoveryCard(card, confirmedAbsence);
+      assert.deepEqual(complete.reviewProgress?.reviewers.map(run => [run.runId, run.state]),
+        [['current-review-run', outcomes[outcome] ? decisions[decision] : 'failed']]);
+      assert.equal(attentionAction(complete, attentionReason(complete))?.kind, 'review:submit');
+    }
+  }
+});
+
+test('review progress keeps blockers bounded while round history owns finding summaries (PX-0046.06 F4)', async () => {
   const revision = changeRevision('finding-heavy-head');
   const review = reviewConversation();
   const round = currentReviewRound(review);
@@ -275,13 +329,13 @@ test('review progress keeps blockers bounded while round history owns finding su
   const requested = applyReviewerCommand(governed, {
     type: 'request-changes', revision, decidedAt: '2026-11-13T03:17:59.449Z', comment: null, findings,
   });
-  const card = projectMissionCard(fixtureMission('task-bounded-review-progress', { status: 'active', review: requested }), {
+  const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-bounded-review-progress', { status: 'active', review: requested }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: 'review owner disconnected', flags: [],
-  });
+  }), confirmedAbsence);
 
   assert.deepEqual(card.reviewProgress?.blockers, ['review owner disconnected']);
   assert.equal(card.reviewHistory[0]?.findingSummaries.length, findings.length, 'round history retains the detailed findings once');
-  assert.equal(card.reviewProgress?.nextAction, 'Run px active task-bounded-review-progress to address reviewer blockers.');
+  assert.match(card.reviewProgress?.nextAction ?? '', /owned work has settled.*Run px active task-bounded-review-progress/);
 });
 
 test('closed missions retain review history without an unavailable progress action (PX-0046.06 F7)', () => {

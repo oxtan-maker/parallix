@@ -1,5 +1,3 @@
-import { failureReason } from '../../domain/failure-reason.js';
-import { gateFailureReasonFromProcess } from '../../domain/failure-classification.js';
 import { randomUUID } from 'node:crypto';
 import { verificationObservation } from '../../application/ports/verification-observation.js';
 import type { RepositoryGate } from './repository-gate-schema.js';
@@ -27,7 +25,7 @@ export { runGateCommand } from './gate-command-runner.js';
 import type { IntegrationVerificationEvidencePort, RetainedIntegrationGatePass, ReusableGateProofOptions, ReusableVerificationProofPort } from '../../application/ports/integration-verification-evidence.js';
 import { missionId } from '../../domain/mission.js';
 import { GateDashboard } from './gate-dashboard.js';
-import { blockDependents, evidenceOutcomes, gateLaunchFailure, gateOutcomeMeasurement, retainedGateOutcome,
+import { blockDependents, evidenceOutcomes, gateLaunchFailure, gateOutcomeMeasurement, gateProcessOutcome, retainedGateOutcome,
   phaseSummary, renderGateOutput, type BlockedGate, type GateRunOutcome, type PhaseGateRunResult } from './phase-gate-outcomes.js';
 import { PhaseGateResources } from './phase-gate-resources.js';
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -129,6 +127,8 @@ export interface PhaseGateOptions {
   /** Optional self-development integration agent selection (F4 / TASK-2269). */
   realAgent?: string | null;
   realAgentModel?: string | null;
+  /** Observation phase for direct verification using the handoff runner. */
+  observationPhase?: 'verification';
   /** Override the configured parallelism (mainly for focused tests). */
   maxParallel?: number;
 }
@@ -274,7 +274,7 @@ class PhaseGateExecution {
 
   async launchGate(gate: RepositoryGate, retained?: RetainedIntegrationGatePass): Promise<GateRunOutcome> {
     const observation = await verificationObservation()?.begin({ root: this.state.checkoutPath, mission: this.state.slug,
-      batchId: this.batchId, gate: gate.key, command: gate.command, phase: this.state.phase,
+      batchId: this.batchId, gate: gate.key, command: gate.command, phase: this.state.opts.observationPhase ?? this.state.phase,
       after: gate.after ?? [], plan: this.state.gates.map(gate => gate.key) }).catch(() => null);
     const outcome = retained ? retainedGateOutcome(retained)
       : await this.runUncoveredGate(gate, async () => { await observation?.started().catch(() => undefined); });
@@ -311,12 +311,7 @@ class PhaseGateExecution {
         await startedObservation();
         started = Date.now();
         const result = await this.invoke(gate, signal, slot);
-        const exitCode = typeof result.status === 'number' ? result.status : null;
-        const interrupted = result.interrupted ?? (signal.aborted && (exitCode === null || Boolean(result.signal)));
-        const durationMs = result.wallMs === null ? undefined : result.wallMs ?? Date.now() - started;
-        return { ...identity, exitCode, interrupted, durationMs, stderr: String(result.stderr ?? ''), stdout: String(result.stdout ?? ''),
-          cpu: result.cpu, reused: result.reused, signal: result.signal ?? null,
-          failureReason: interrupted ? failureReason('process-terminated', 'process') : result.failureReason ?? gateFailureReasonFromProcess(result) };
+        return gateProcessOutcome(identity, result, signal, started);
       });
       if (verification && reusable) { this.recordGateProof(outcome, verification, reusable); }
     } catch (cause) {

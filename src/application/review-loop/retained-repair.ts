@@ -8,6 +8,7 @@ import { failureOccurrence, isRetainedGateRepair } from '../rebound-checkpoints.
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { recoveryEvidenceId, type RecoveryEvidenceRef } from '../recovery-evidence-types.js';
 import type { RetainedRepairCheckpoint } from '../ports/repair-checkpoint.js';
+import type { CheckpointData } from '../../domain/checkpoint.js';
 
 /** Gate checkpoints alone own retained process output; workflow repairs do not. */
 export function pendingRetainedRepair(mission: Mission, worktree?: string) {
@@ -25,11 +26,7 @@ export async function resumeRetainedRepair(request: ReviewLoopRequest, mission: 
     const selected = { name: checkpoint.name, command, incidentId, gateKey, occurrence };
     const retained = ports.retainedRepair;
     if (!retained) { throw new Error('Retained repair evidence port is unavailable'); }
-    const { evidence, stdout, stderr } = await retained.read(command, occurrence?.failureEvidenceId);
-    assertRetainedFailure(selected, ports.worktree, evidence);
-    if (!occurrence && mission.checkpoints.some(cp => cp.repair?.occurrence?.failureEvidenceId === recoveryEvidenceId(evidence))) {
-      throw new Error('Legacy repair has no unclaimed original capture');
-    }
+    const { evidence, stdout, stderr } = await readRetainedRepairFailure(checkpoint, mission, ports.worktree, retained.read);
     if (request.dryRun) {
       ports.output.log(`Retained repair: ${command}\nWorking directory: ${evidence.cwd}\nstdout: ${evidence.stdoutPath}\nstderr: ${evidence.stderrPath}`);
       return false;
@@ -69,6 +66,18 @@ export async function resumeRetainedRepair(request: ReviewLoopRequest, mission: 
     ports.output.exit(1);
     return false;
   }
+}
+
+export async function readRetainedRepairFailure(checkpoint: CheckpointData, mission: Mission, worktree: string,
+  read?: NonNullable<ReviewLoopPorts['retainedRepair']>['read']) {
+  if (!read) { throw new Error('Retained repair evidence port is unavailable'); }
+  const { command, occurrence } = checkpoint.repair!;
+  const capture = await read(command, occurrence?.failureEvidenceId);
+  assertRetainedFailure({ name: checkpoint.name, command, occurrence }, worktree, capture.evidence);
+  if (!occurrence && mission.checkpoints.some(cp => cp.repair?.occurrence?.failureEvidenceId === recoveryEvidenceId(capture.evidence))) {
+    throw new Error('Legacy repair has no unclaimed original capture');
+  }
+  return capture;
 }
 
 async function readMatchingSiblings(retained: NonNullable<ReviewLoopPorts['retainedRepair']>, command: string, worktree: string,

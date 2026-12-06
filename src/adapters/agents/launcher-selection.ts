@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { KNOWN_AGENT_NAMES, WORKFLOW_AGENT_NAMES } from './agent-family-names.js';
-import { commandInPath, probeLauncherHealth, setCommandPathProbe, setLauncherHealthProbe } from './launcher-probes.js';
+import { commandInPath, probeLauncherHealth, probeLauncherHealthAsync, setCommandPathProbe, setLauncherHealthProbe } from './launcher-probes.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { startCodexDraftAgent, resolveCodexCommand } from './codex.js';
 import { startClaudeAgent, resolveClaudeCommand } from './claude.js';
@@ -46,6 +46,7 @@ type AgentSelectionOptions = ReadAgentConfigOptions & {
   checkAvailability?: boolean;
   checkFamilyAvailability?: boolean;
   mappedRoutes?: ReadonlyMap<string, Omit<RouteFallbackChoice, 'mappedTarget'>>;
+  launcherStatus?: (_family: string) => Pick<LauncherStatus, 'supported' | 'detail' | 'reason'>;
 };
 
 const LAUNCHERS: Record<string, AgentLauncher> = {
@@ -162,7 +163,7 @@ export function launcherProbeKey(runner: string, configuration?: ParallixConfigu
   return JSON.stringify([launcherCommand(runner, configuration), launcherProbeArgs(runner)]);
 }
 
-function workflowLauncherStatus(agent: string, worktree?: string, configuration: ParallixConfiguration = DEFAULT_CONFIGURATION): LauncherStatus {
+function launcherCheck(agent: string, worktree: string | undefined, configuration: ParallixConfiguration) {
   // For custom agent, resolve to the actual runner. resolveCustomRunner
   // defaults to process.cwd() when worktree is undefined, so this must not
   // be gated behind worktree truthiness — callers like review-loop.ts and
@@ -176,23 +177,23 @@ function workflowLauncherStatus(agent: string, worktree?: string, configuration:
   // a built-in adapter can still be a usable reviewer when its CLI is on PATH;
   // probe its family name rather than silently removing it from the pool.
   const command = launcherCommand(effectiveAgent, configuration);
-  const exists = command.includes('/') ? fs.existsSync(command) : commandInPath(command, configuration);
-  if (!exists) {
-    return { agent: effectiveAgent, supported: false, detail: command, health: 'missing' };
-  }
+  const args = launcherProbeArgs(effectiveAgent);
+  return { agent: effectiveAgent, command, args, exists: command.includes('/') ? fs.existsSync(command) : commandInPath(command, configuration) };
+}
 
-  const probeArgs = launcherProbeArgs(effectiveAgent);
-  const health = probeLauncherHealth(command, probeArgs, configuration);
-  const detail = `${command} ${probeArgs.join(' ')}`.trim();
+function launcherStatusFromHealth(check: ReturnType<typeof launcherCheck>, health?: ReturnType<typeof probeLauncherHealth>): LauncherStatus {
+  const { agent, command, args } = check;
+  if (!health) { return { agent, supported: false, detail: command, health: 'missing' }; }
+  const detail = `${command} ${args.join(' ')}`.trim();
   // A loaded workstation can delay even --help. The executable is present;
   // let the actual launch report failures rather than exhausting the pool on
   // an inconclusive startup probe.
   if (!health.ok && health.reason === 'ETIMEDOUT') {
-    return { agent: effectiveAgent, supported: true, detail, health: 'probe-timeout', reason: health.reason };
+    return { agent, supported: true, detail, health: 'probe-timeout', reason: health.reason };
   }
   if (!health.ok) {
     return {
-      agent: effectiveAgent,
+      agent,
       supported: false,
       detail,
       health: 'probe-failed',
@@ -200,7 +201,17 @@ function workflowLauncherStatus(agent: string, worktree?: string, configuration:
     };
   }
 
-  return { agent: effectiveAgent, supported: true, detail, health: 'ok' };
+  return { agent, supported: true, detail, health: 'ok' };
+}
+
+function workflowLauncherStatus(agent: string, worktree?: string, configuration = DEFAULT_CONFIGURATION): LauncherStatus {
+  const check = launcherCheck(agent, worktree, configuration);
+  return launcherStatusFromHealth(check, check.exists ? probeLauncherHealth(check.command, check.args, configuration) : undefined);
+}
+
+export async function workflowLauncherStatusAsync(agent: string, worktree?: string, configuration = DEFAULT_CONFIGURATION): Promise<LauncherStatus> {
+  const check = launcherCheck(agent, worktree, configuration);
+  return launcherStatusFromHealth(check, check.exists ? await probeLauncherHealthAsync(check.command, check.args, configuration) : undefined);
 }
 
 function eligibleAgentsForStep(step: string, options: AgentSelectionOptions = {}) {
@@ -218,8 +229,8 @@ function eligibleAgentsForStep(step: string, options: AgentSelectionOptions = {}
 
 function probeLaunchers(pool: readonly AgentAvailability[], options: AgentSelectionOptions): AgentAvailability[] {
   if (options.checkAvailability === false) { return [...pool]; }
-  const probe = (family: string) => {
-    const status = workflowLauncherStatus(family, options.worktree, options.configuration);
+  const probe = (family: AgentFamily) => {
+    const status = options.launcherStatus?.(family) ?? workflowLauncherStatus(family, options.worktree, options.configuration);
     return { available: status.supported, detail: `${status.detail}${status.reason ? `; ${status.reason}` : ''}` };
   };
   return probeAgentAvailability(pool, probe, options.checkFamilyAvailability,

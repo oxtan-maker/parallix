@@ -415,7 +415,7 @@ async function launchInflightBoard(t: TestContext): Promise<InflightBoardFixture
   });
   owned = await composeWorkflowOperations(fixtureRoot, configuration,
     { canExecute: () => false, dispatch: async () => { throw new Error('Cleanup must not dispatch'); } },
-    path.join(stateRoot, 'parallix.db'), async () => 'claude', undefined, false);
+    path.join(stateRoot, 'parallix.db'), async () => 'claude', { observe: false });
   session = await launchPtySmoke([process.execPath, path.join(root, 'build/px.mjs'), 'ui'], {
     cwd: fixtureRoot, timeoutMs: LAUNCH_TIMEOUT_MS, env: { ...configuration.forwardedEnvironment },
   });
