@@ -122,7 +122,7 @@ export class RunnerHealthError extends Error {
 }
 
 interface CapacityReading { availableBytes: number; freeInodes: number; mountId?: string }
-type FilesystemCapacity = (_directory: string) => CapacityReading;
+export type FilesystemCapacity = (_directory: string) => CapacityReading;
 type LowCapacityDetail = (_probedPath: string, _reading: CapacityReading) => string;
 
 function healthyCapacity(reading: CapacityReading): boolean {

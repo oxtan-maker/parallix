@@ -8,6 +8,7 @@ import { fileIdentity, probeProcessLiveness, processStartIdentity, scratchMountO
 import { scratchFilesystem } from '../../../../src/adapters/verification/scratch-filesystem.js';
 import { cleanupRunnerTempRoots, reportUnresolvedTempRoots, signalExitCode } from '../../../lib/test-runner-temp-roots.js';
 import { mkdtemp as registeredMkdtemp, mkdtempAt } from '../../../helpers/temp-dir.js';
+import { formatScratchPressureReport, reclaimLowCapacityScratch } from '../../../../src/adapters/verification/scratch-pressure-reclaim.js';
 import { CHECKOUT_CACHE_OWNER_FILE, ensureCheckoutCache, readCheckoutCacheOwner } from '../../../../src/adapters/verification/checkout-cache.js';
 
 test('recorded dead roots are reclaimed while live and unrecorded roots survive', () => {
@@ -464,4 +465,157 @@ test('pressure assessment leaves files unresolved when their observation changes
     },
   });
   assert.deepEqual(result.findings.map(({ path, status }) => [path, status]), [[file, 'unresolved']]);
+});
+
+// Pressure pass (px-0091.03): custody boundary before any removal.
+function pressureFixture() {
+  const fixture = registeredMkdtemp('px-0091-03-');
+  const base = path.join(fixture, 'base');
+  const checkout = path.join(base, 'px-tmp-0123456789ab');
+  fs.mkdirSync(checkout, { recursive: true });
+  const nowMs = Date.now();
+  const HOUR = 3_600_000;
+  const root = (name: string, pid: number | null) => {
+    const dir = path.join(checkout, name);
+    fs.mkdirSync(dir);
+    if (pid !== null) {
+      const record = path.join(fixture, `test-run-${pid}`); fs.mkdirSync(record, { recursive: true });
+      registerRunnerOwner(record, { pid, startId: 'recorded' }).register(dir);
+    }
+    return dir;
+  };
+  const file = (dir: string, name: string, ageMs: number) => {
+    const target = path.join(dir, name);
+    fs.writeFileSync(target, 'x');
+    const at = (nowMs - ageMs) / 1000;
+    fs.utimesSync(target, at, at);
+    return target;
+  };
+  const low = { availableBytes: 1, freeInodes: 1 };
+  const options = (liveness: (_pid: number) => boolean | null, capacity: () => { availableBytes: number; freeInodes: number } = () => low) =>
+    ({ directories: [base], bases: [base], ownerLiveness: liveness, capacity, shortfall: (c: { availableBytes: number; freeInodes: number }) => c.availableBytes >= 64 * 1048576 && c.freeInodes > 0 ? null : 'low', now: () => nowMs });
+  return { fixture, base, checkout, root, file, nowMs, HOUR, options };
+}
+
+test('pressure pass removes only strictly-old files from ended-owner roots taken into custody and retains the rest with reasons (px-0091.03)', () => {
+  const f = pressureFixture();
+  try {
+    const ended = f.root('coverage-scratch-ended1', 111);
+    const old = f.file(ended, 'old', 25 * f.HOUR);
+    const boundary = f.file(ended, 'boundary', 24 * f.HOUR);
+    const fresh = f.file(ended, 'fresh', f.HOUR);
+    fs.mkdirSync(path.join(ended, 'sub'));
+    const nested = f.file(path.join(ended, 'sub'), 'nested-old', 48 * f.HOUR);
+    const outside = path.join(f.fixture, 'outside'); fs.mkdirSync(outside);
+    const guarded = f.file(outside, 'guarded', 48 * f.HOUR);
+    fs.symlinkSync(outside, path.join(ended, 'link'));
+    const live = f.root('coverage-scratch-live22', 222); const liveOld = f.file(live, 'old', 48 * f.HOUR);
+    const unknown = f.root('coverage-scratch-unkn33', 333); const unknownOld = f.file(unknown, 'old', 48 * f.HOUR);
+    const legacy = f.root('coverage-scratch-legacy', null); const legacyOld = f.file(legacy, 'old', 48 * f.HOUR);
+    const unregistered = path.join(f.base, 'elsewhere', 'coverage-scratch-other6'); fs.mkdirSync(unregistered, { recursive: true });
+    const unregisteredOld = f.file(unregistered, 'old', 48 * f.HOUR);
+    const [report] = reclaimLowCapacityScratch(f.options(pid => pid === 222 ? true : pid === 333 ? null : false));
+    void boundary; void fresh;
+    assert.deepEqual(report.removedFiles.map(entry => path.basename(entry)).sort(), ['nested-old', 'old']);
+    const custody = path.join(f.checkout, fs.readdirSync(f.checkout).find(name => name.startsWith('.parallix-reclaim-custody-')) ?? 'missing');
+    for (const kept of [path.join(custody, 'boundary'), path.join(custody, 'fresh'), path.join(custody, '.parallix-scratch-owner.json'), guarded, liveOld, unknownOld, legacyOld, unregisteredOld]) { assert.equal(fs.existsSync(kept), true, `must survive: ${kept}`); }
+    for (const gone of [old, nested]) { assert.equal(fs.existsSync(gone), false); }
+    assert.equal(fs.existsSync(ended), false, 'ended root left original path by atomic rename');
+    assert.equal(fs.readdirSync(custody).includes('sub'), false, 'emptied directories are removed');
+    const reasons = new Map(report.retained.map(entry => [path.basename(entry.path), entry.reason]));
+    assert.match(reasons.get('boundary') ?? '', /boundary/);
+    assert.match(reasons.get('fresh') ?? '', /newer than 24 hours/);
+    assert.match(reasons.get('link') ?? '', /symlink/);
+    assert.match(reasons.get('coverage-scratch-live22') ?? '', /owner is live/);
+    assert.match(reasons.get('coverage-scratch-unkn33') ?? '', /cannot be confirmed/);
+    assert.match(reasons.get('coverage-scratch-legacy') ?? '', /legacy or unregistered/);
+    assert.equal(report.before.available && report.before.availableBytes, 1);
+  } finally { fs.rmSync(f.fixture, { recursive: true, force: true }); }
+});
+
+test('pressure pass never touches healthy or unreadable mounts, and a revived owner or reused root name keeps its data (px-0091.03)', () => {
+  const f = pressureFixture();
+  try {
+    const ended = f.root('coverage-scratch-ended1', 111); const oldFile = f.file(ended, 'old', 48 * f.HOUR);
+    const healthy = reclaimLowCapacityScratch(f.options(() => false, () => ({ availableBytes: 10 ** 12, freeInodes: 10 ** 6 })));
+    assert.deepEqual(healthy, []);
+    assert.equal(fs.existsSync(oldFile), true);
+    const failed = reclaimLowCapacityScratch(f.options(() => false, () => { throw new Error('statfs EIO'); }));
+    assert.equal(failed[0].before.available, false);
+    assert.match((failed[0].before as { reason: string }).reason, /statfs EIO/);
+    assert.equal(fs.existsSync(oldFile), true);
+    // Owner appears live once custody is taken (replaced or revived before custody): restored, untouched.
+    let calls = 0;
+    const [revived] = reclaimLowCapacityScratch(f.options(() => ++calls <= 1 ? false : true));
+    assert.equal(fs.existsSync(oldFile), true, 'revived root restored with data');
+    assert.match(revived.retained[0].reason, /restored/);
+    assert.deepEqual(revived.removedFiles, []);
+  } finally { fs.rmSync(f.fixture, { recursive: true, force: true }); }
+});
+
+test('interrupted custody is resumed on retry without touching a worker that reused the root name (px-0091.03)', () => {
+  const f = pressureFixture();
+  try {
+    const ended = f.root('coverage-scratch-ended1', 111);
+    f.file(ended, 'old', 48 * f.HOUR); { const at = (f.nowMs - 48 * f.HOUR) / 1000; fs.utimesSync(path.join(ended, '.parallix-scratch-owner.json'), at, at); }
+    const custody = path.join(f.checkout, '.parallix-reclaim-custody-0123456789ab');
+    fs.renameSync(ended, custody);
+    const reused = f.root('coverage-scratch-ended1', 222); const mine = f.file(reused, 'old', 48 * f.HOUR);
+    const [report] = reclaimLowCapacityScratch(f.options(pid => pid === 222));
+    assert.equal(fs.existsSync(custody), false, 'interrupted custody finished');
+    assert.equal(fs.existsSync(mine), true, 'reused root name keeps its live data');
+    assert.equal(report.removedFiles.length, 2, 'payload and aged owner record');
+  } finally { fs.rmSync(f.fixture, { recursive: true, force: true }); }
+});
+
+test('pressure pass retains a file touched, an owner revived or an age changed between selection and removal, and reports removal failures (px-0091.03)', (t) => {
+  const f = pressureFixture();
+  try {
+    const touched = f.root('coverage-scratch-touch1', 111); const touchedFile = f.file(touched, 'old', 48 * f.HOUR);
+    let first = true;
+    const touching = { ...f.options(() => false), now: () => { if (first) { first = false; fs.utimesSync(path.join(f.checkout, fs.readdirSync(f.checkout).find(n => n.startsWith('.parallix-reclaim-custody-')) ?? '', 'old'), f.nowMs / 1000, f.nowMs / 1000); } return f.nowMs; } };
+    const [touchedReport] = reclaimLowCapacityScratch(touching);
+    assert.deepEqual(touchedReport.removedFiles, []);
+    assert.ok(touchedReport.retained.some(entry => /replaced or touched/.test(entry.reason)));
+    void touchedFile;
+  } finally { fs.rmSync(f.fixture, { recursive: true, force: true }); }
+  const g = pressureFixture();
+  try {
+    g.file(g.root('coverage-scratch-reviv1', 111), 'old', 48 * g.HOUR);
+    let calls = 0;
+    const [revived] = reclaimLowCapacityScratch(g.options(() => ++calls <= 2 ? false : true));
+    assert.deepEqual(revived.removedFiles, []);
+    assert.ok(revived.retained.some(entry => /owner identity could not be revalidated/.test(entry.reason)));
+  } finally { fs.rmSync(g.fixture, { recursive: true, force: true }); }
+  const h = pressureFixture();
+  try {
+    h.file(h.root('coverage-scratch-young1', 111), 'old', 48 * h.HOUR);
+    let nowCalls = 0;
+    const [young] = reclaimLowCapacityScratch({ ...h.options(() => false), now: () => ++nowCalls === 2 ? h.nowMs - 48 * h.HOUR : h.nowMs });
+    assert.deepEqual(young.removedFiles, []);
+    assert.ok(young.retained.some(entry => /not strictly older than 24 hours/.test(entry.reason)));
+  } finally { fs.rmSync(h.fixture, { recursive: true, force: true }); }
+  if (process.getuid?.() === 0) { return; }
+  const k = pressureFixture();
+  const lockedDir = () => path.join(k.checkout, fs.readdirSync(k.checkout).find(n => n.startsWith('.parallix-reclaim-custody-')) ?? '', 'sub');
+  try {
+    const root = k.root('coverage-scratch-locked', 111);
+    fs.mkdirSync(path.join(root, 'sub')); k.file(path.join(root, 'sub'), 'old', 48 * k.HOUR);
+    fs.chmodSync(path.join(root, 'sub'), 0o500);
+    const [locked] = reclaimLowCapacityScratch(k.options(() => false));
+    assert.ok(locked.retained.some(entry => /removal failed/.test(entry.reason)));
+  } finally { try { fs.chmodSync(lockedDir(), 0o700); } catch (_) { /* gone */ } fs.rmSync(k.fixture, { recursive: true, force: true }); }
+  t.diagnostic('removal-failure case ran');
+});
+
+test('pressure report lists the mount, capacity before and after, removals and retained reasons, or an unavailable reading (px-0091.03)', () => {
+  const lines = formatScratchPressureReport({
+    mount: '/m', before: { available: true, availableBytes: 1, freeInodes: 2 }, after: { available: false, reason: 'statfs EIO' },
+    removedFiles: ['/m/a'], retained: [{ path: '/m/b', reason: 'newer than 24 hours' }],
+  });
+  assert.deepEqual(lines, [
+    '[scratch-pressure] mount=/m; before=1 bytes, 2 inodes; after=unavailable (statfs EIO); removedFiles=1; retained=1',
+    '[scratch-pressure] removed /m/a',
+    '[scratch-pressure] retained /m/b (newer than 24 hours)',
+  ]);
 });

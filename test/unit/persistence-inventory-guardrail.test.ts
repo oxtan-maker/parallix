@@ -558,6 +558,8 @@ test('SC1 reverse: all durable-IO files under src/ are present in the inventory'
     'src/adapters/verification/temp-root-registry.ts',
     // Pressure assessment reads temporary ownership records without persisting state.
     'src/adapters/verification/scratch-filesystem.ts',
+    // Pressure reclamation moves and unlinks verified-ended scratch roots; it persists no domain state.
+    'src/adapters/verification/scratch-pressure-reclaim.ts',
     // Bulk placement reads kernel mount and descriptor metadata without persisting state.
     'src/adapters/process/bulk-storage.ts',
     // Coverage normalization reads production source to detect erased types;

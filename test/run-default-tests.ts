@@ -7,7 +7,7 @@ import { defaultManifestDir, ensureManifestDir, recoverRecordedTempRoots, regist
 import { BulkStorageUnavailableError } from '../src/adapters/process/bulk-storage.js';
 import { isParallixIntegrationCheckout } from '../src/adapters/cli/commands/integrate-gate-plan.js';
 import { probeProcessLiveness, processStartIdentity } from '../src/adapters/process/process-liveness.js';
-import { cleanupRunnerTempRoots, legacyCoverageBases, readScratchCapacity, reportScratchPressure, reportUnresolvedTempRoots, signalExitCode } from './lib/test-runner-temp-roots.js';
+import { cleanupRunnerTempRoots, legacyCoverageBases, readScratchCapacity, reclaimAdmissionScratch, reportScratchPressure, reportUnresolvedTempRoots, signalExitCode } from './lib/test-runner-temp-roots.js';
 import { onGitHubActions } from './lib/unit-test-budget-reporter.mjs';
 import { resolveFileTimingProfile, printFileTimingSummary } from './lib/file-timing-profile.js';
 import { PROFILE_ENV } from './lib/file-timing-reporter.js';
@@ -77,6 +77,7 @@ const memoryPolicy = resolveMemoryBoundaryPolicy({
   workload: classifyWorkload({ requestedArgs: shardDir ? ['--integration-ci'] : requestedArgs, integration: runsIntegrationSuite, local: plan.runsIntegrationLocalSuite, coverage: coverageEnabled }),
   hostedRunner: onGitHubActions(),
 });
+let pressureRetained = new Set<string>();
 try {
   if (!process.env.XDG_RUNTIME_DIR && !process.env.DBUS_SESSION_BUS_ADDRESS) {
     const runtimeDir = defaultUserRuntimeDir();
@@ -92,6 +93,12 @@ try {
   const integrationRoot = path.join(testRoot, 'integration') + path.sep;
   const assessPressure = parallixCheckout && runsIntegrationSuite
     && plan.testFiles.some(file => path.resolve(executionRoot, file).startsWith(integrationRoot));
+  // Confirmed low-capacity scratch mounts get a pressure pass before admission rechecks them.
+  if (parallixCheckout && runsIntegrationSuite) {
+    const directories = [...(scratch?.scratchDirs ?? [])];
+    if (memoryPolicy.mode === 'cgroup' && process.env.XDG_RUNTIME_DIR) { directories.push(process.env.XDG_RUNTIME_DIR); }
+    pressureRetained = reclaimAdmissionScratch(directories, [...new Set([...legacyCoverageBases(), ...directories])]);
+  }
   assertRunnerHealth(memoryPolicy.mode === 'cgroup' ? memoryPolicy.limitMiB : null, {
     runtimeDir: process.env.XDG_RUNTIME_DIR,
     scratchDirs: scratch?.scratchDirs,
@@ -183,9 +190,9 @@ if (coverageEnabled) {
 // The runner records its own scratch roots there too, with its start identity,
 // so the next runner's recovery reclaims them after a SIGKILL (TASK-2816).
 const tempManifestDir = ensureManifestDir(coverageBase ? path.join(coverageBase, 'manifests') : defaultManifestDir());
-if (coverageBase) { reportUnresolvedTempRoots(recoverRecordedTempRoots({ ownerLiveness: probeProcessLiveness })); }
+if (coverageBase) { reportUnresolvedTempRoots(recoverRecordedTempRoots({ ownerLiveness: probeProcessLiveness, keepRoots: pressureRetained })); }
 const testManifestDir = path.join(tempManifestDir, `test-run-${process.pid}`);
-reportUnresolvedTempRoots(recoverRecordedTempRoots({ manifestDir: tempManifestDir, ownerLiveness: probeProcessLiveness, legacyCoverageBases: legacyCoverageBases() }));
+reportUnresolvedTempRoots(recoverRecordedTempRoots({ manifestDir: tempManifestDir, ownerLiveness: probeProcessLiveness, legacyCoverageBases: legacyCoverageBases(), keepRoots: pressureRetained }));
 fs.mkdirSync(testManifestDir, { recursive: true, mode: 0o700 });
 const runnerRoots = registerRunnerOwner(testManifestDir, { pid: process.pid, startId: processStartIdentity(process.pid) });
 // The covered fast unit tier writes its group LCOV fragments and bootstrap

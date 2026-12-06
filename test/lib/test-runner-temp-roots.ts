@@ -6,6 +6,7 @@ import { observeFileUse, probeProcessLiveness, scratchMountObservation } from '.
 import { readFilesystemCapacity, RUNNER_HEALTH_MIN_BYTES } from '../../src/adapters/process/test-memory-cgroup.js';
 import { checkoutCacheIdentity, retireCheckoutCache } from '../../src/adapters/verification/checkout-cache.js';
 import { assessScratchPressure, type TempRootRecoveryReport } from '../../src/adapters/verification/temp-root-registry.js';
+import { formatScratchPressureReport, reclaimLowCapacityScratch } from '../../src/adapters/verification/scratch-pressure-reclaim.js';
 import { scratchFilesystem } from '../../src/adapters/verification/scratch-filesystem.js';
 import { retireFixtureCheckoutTmpdir } from './test-tmpdir.js';
 
@@ -108,8 +109,24 @@ export function reportScratchPressure(executionRoot: string, directory: string, 
   return lines.join('\n');
 }
 
+/**
+ * Reclaim verified stale scratch on confirmed low-capacity admission mounts and
+ * report it. Returns the retained paths so later startup recovery in the same
+ * invocation keeps them.
+ */
+function reclaimAdmissionScratch(directories: readonly string[], bases: readonly string[], write: (_line: string) => void = line => { console.error(line); }): Set<string> {
+  const retained = new Set<string>();
+  try {
+    for (const report of reclaimLowCapacityScratch({ directories, bases, ownerLiveness: probeProcessLiveness, capacity: readFilesystemCapacity, shortfall: reading => reading.availableBytes >= RUNNER_HEALTH_MIN_BYTES && reading.freeInodes > 0 ? null : 'below admission minimum' })) {
+      formatScratchPressureReport(report).forEach(write);
+      report.retained.forEach(entry => retained.add(path.resolve(entry.path)));
+    }
+  } catch (_) { /* admission still decides */ }
+  return retained;
+}
+
 function signalExitCode(signal: NodeJS.Signals) {
   return 128 + (os.constants.signals[signal] || 0);
 }
 
-export { cleanupRunnerTempRoots, legacyCoverageBases, reportUnresolvedTempRoots, signalExitCode };
+export { cleanupRunnerTempRoots, legacyCoverageBases, reclaimAdmissionScratch, reportUnresolvedTempRoots, signalExitCode };

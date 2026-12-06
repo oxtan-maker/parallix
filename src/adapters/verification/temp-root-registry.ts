@@ -84,10 +84,11 @@ function isTemporaryRoot(root: string) {
   return (COVERAGE_SCRATCH.test(name) && CHECKOUT_TMP.test(parent)) || ((FAST_UNIT_SCRATCH.test(name) || /^parallix-test-transcripts-[A-Za-z0-9]{6}$/.test(name)) && parent === 'tmp');
 }
 
-function removeRecordedRoots(roots: unknown[], report: TempRootRecoveryReport, liveness: OwnerLiveness): boolean {
+function removeRecordedRoots(roots: unknown[], report: TempRootRecoveryReport, liveness: OwnerLiveness, kept: ReadonlySet<string>): boolean {
   let resolved = true;
   for (const root of roots) {
     if (typeof root !== 'string' || !fs.existsSync(root)) { continue; }
+    if (kept.has(path.resolve(root))) { report.unresolved.push({ root, reason: 'retained by this invocation\'s capacity pressure pass' }); resolved = false; continue; }
     if (!isTemporaryRoot(root) || fs.realpathSync(root) !== path.resolve(root)) {
       report.unresolved.push({ root, reason: 'recorded outside the trusted temporary roots' });
       resolved = false;
@@ -116,11 +117,11 @@ function nestedOwnerAlive(entryPath: string, pid: number, alive: (_pid: number) 
   return alive(pid);
 }
 
-function recoverManifestEntry(manifestDir: string, entry: string, alive: (_pid: number) => boolean, liveness: OwnerLiveness, report: TempRootRecoveryReport) {
+function recoverManifestEntry(manifestDir: string, entry: string, alive: (_pid: number) => boolean, liveness: OwnerLiveness, report: TempRootRecoveryReport, kept: ReadonlySet<string>) {
   const nestedMatch = /^test-run-(\d+)$/.exec(entry);
   const entryPath = path.join(manifestDir, entry);
   if (nestedMatch) {
-    recoverNestedManifest(entryPath, Number(nestedMatch[1]), alive, liveness, report);
+    recoverNestedManifest(entryPath, Number(nestedMatch[1]), alive, liveness, report, kept);
     return;
   }
   const pid = Number(path.basename(entry, '.json'));
@@ -128,10 +129,10 @@ function recoverManifestEntry(manifestDir: string, entry: string, alive: (_pid: 
   if (!entry.endsWith('.json') || !Number.isInteger(pid) || pid <= 0 || alive(pid)
     || !stat.isFile() || stat.isSymbolicLink() || (process.getuid?.() !== undefined && (process.getuid?.() !== undefined && stat.uid !== process.getuid?.()))) { return; }
   // Unresolved roots keep their record, so they stay reported and reclaimable.
-  if (removeRecordedRoots(manifestRoots(JSON.parse(fs.readFileSync(entryPath, 'utf8'))), report, liveness)) { fs.rmSync(entryPath, { force: true }); }
+  if (removeRecordedRoots(manifestRoots(JSON.parse(fs.readFileSync(entryPath, 'utf8'))), report, liveness, kept)) { fs.rmSync(entryPath, { force: true }); }
 }
 
-function recoverNestedManifest(entryPath: string, pid: number, alive: (_pid: number) => boolean, liveness: OwnerLiveness, report: TempRootRecoveryReport): void {
+function recoverNestedManifest(entryPath: string, pid: number, alive: (_pid: number) => boolean, liveness: OwnerLiveness, report: TempRootRecoveryReport, kept: ReadonlySet<string>): void {
   // A live or uncertain owner keeps everything it recorded.
   if (!ownedDirectory(entryPath) || nestedOwnerAlive(entryPath, pid, alive, liveness) !== false) { return; }
   const runnerRoots = manifestRoots((readJson(path.join(entryPath, RUNNER_ROOTS_FILE)) ?? []) as Manifest);
@@ -140,7 +141,7 @@ function recoverNestedManifest(entryPath: string, pid: number, alive: (_pid: num
   for (const workerEntry of fs.readdirSync(entryPath)) {
     if (!workerEntry.endsWith('.json') || workerEntry === OWNER_FILE) { continue; }
     const recorded = readJson(path.join(entryPath, workerEntry));
-    if (recorded !== null) { resolved = removeRecordedRoots(manifestRoots(recorded as Manifest), report, liveness) && resolved; }
+    if (recorded !== null) { resolved = removeRecordedRoots(manifestRoots(recorded as Manifest), report, liveness, kept) && resolved; }
   }
   if (resolved) { fs.rmSync(entryPath, { recursive: true, force: true }); }
 }
@@ -175,7 +176,7 @@ function validScratchOwner(owner: ScratchOwner, root: string): boolean {
 }
 
 /** Durable proof travels with the data, independently of volatile/older manifests. */
-function scratchOwner(root: string, read?: typeof readJson): ScratchOwner | null {
+function scratchOwner(root: string, read?: typeof readJson, claimedRoot = root): ScratchOwner | null {
   try {
     const file = path.join(root, SCRATCH_OWNER_FILE);
     if (!read) {
@@ -184,7 +185,7 @@ function scratchOwner(root: string, read?: typeof readJson): ScratchOwner | null
       if (!stat.isFile() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) { return null; }
     }
     const owner = (read ?? readJson)(file) as ScratchOwner | null;
-    if (owner && validScratchOwner(owner, root)) { return owner; }
+    if (owner && validScratchOwner(owner, claimedRoot)) { return owner; }
     if (read && owner !== null) { throw new Error('untrusted scratch ownership record'); }
     return null;
   } catch (error) { if (read) { throw error; } return null; }
@@ -291,11 +292,11 @@ function recoverAbandonedCheckoutCaches(bases: readonly string[], liveness: Owne
 }
 
 /** Find covered worker manifests on the same disk as their scratch roots. */
-function recoverDiskManifests(bases: readonly string[], manifestDir: string, alive: (_pid: number) => boolean, ownerLiveness: OwnerLiveness, report: TempRootRecoveryReport): void {
+function recoverDiskManifests(bases: readonly string[], manifestDir: string, alive: (_pid: number) => boolean, ownerLiveness: OwnerLiveness, report: TempRootRecoveryReport, keepRoots: ReadonlySet<string>): void {
   const manifests = new Set(legacyScratchRoots(bases).map(root => path.join(path.dirname(root), 'manifests')));
   for (const diskManifests of manifests) {
     if (diskManifests === manifestDir || !fs.existsSync(diskManifests)) { continue; }
-    const recovered = recoverRecordedTempRoots({ manifestDir: diskManifests, isProcessAlive: alive, ownerLiveness });
+    const recovered = recoverRecordedTempRoots({ manifestDir: diskManifests, isProcessAlive: alive, ownerLiveness, keepRoots });
     report.reclaimed.push(...recovered.reclaimed);
     report.unresolved.push(...recovered.unresolved);
   }
@@ -308,6 +309,7 @@ function recoverRecordedTempRoots({
   ownerLiveness = pidOnlyLiveness,
   legacyCoverageBases = [],
   nowMs = Date.now(),
+  keepRoots = new Set<string>(),
 }: {
   manifestDir?: string;
   isProcessAlive?: (_pid: number) => boolean;
@@ -315,20 +317,22 @@ function recoverRecordedTempRoots({
   /** Temporary bases whose unregistered `px-tmp-<id>/coverage-scratch-*` roots are examined. */
   legacyCoverageBases?: readonly string[];
   nowMs?: number;
+  /** Roots a capacity pressure pass in this invocation retained; recovery never removes them in place. */
+  keepRoots?: ReadonlySet<string>;
 } = {}): TempRootRecoveryReport {
   const report: TempRootRecoveryReport = { reclaimed: [], unresolved: [] };
   try {
     const entries = fs.existsSync(manifestDir) && ownedDirectory(manifestDir) ? fs.readdirSync(manifestDir) : [];
     for (const entry of entries) {
       try {
-        recoverManifestEntry(manifestDir, entry, alive, ownerLiveness, report);
+        recoverManifestEntry(manifestDir, entry, alive, ownerLiveness, report, keepRoots);
       } catch (_) {
         // One raced, malformed, or inaccessible record grants no authority and cannot abort recovery.
       }
     }
     if (legacyCoverageBases.length > 0) {
-      recoverDiskManifests(legacyCoverageBases, manifestDir, alive, ownerLiveness, report);
-      recoverLegacyCoverageScratch(legacyCoverageBases, entries.length ? protectedRoots(manifestDir, alive, ownerLiveness) : new Set(), ownerLiveness, nowMs, report);
+      recoverDiskManifests(legacyCoverageBases, manifestDir, alive, ownerLiveness, report, keepRoots);
+      recoverLegacyCoverageScratch(legacyCoverageBases, new Set([...(entries.length ? protectedRoots(manifestDir, alive, ownerLiveness) : []), ...keepRoots]), ownerLiveness, nowMs, report);
       recoverAbandonedCheckoutCaches(legacyCoverageBases, ownerLiveness, report);
     }
   } catch (_) {
@@ -481,4 +485,5 @@ export function assessScratchPressure(pressuredPath: string, options: {
   return { mount: disk.mount.target, findings: [...findings, ...files] };
 }
 
-export { createTempRootRegistry, defaultManifestDir, ensureManifestDir, recoverRecordedTempRoots, registerRunnerOwner };
+export { createTempRootRegistry, defaultManifestDir, ensureManifestDir, legacyScratchRoots, ownedDirectory, recoverRecordedTempRoots, registerRunnerOwner, scratchOwner, scratchOwnerAlive, SCRATCH_OWNER_FILE };
+export type { OwnerLiveness };

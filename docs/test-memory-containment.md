@@ -112,6 +112,35 @@ evidence remain unresolved when visibility is restricted or observations
 change. The assessment stays on the pressured mount, skips protected service
 paths and symlinks, and leaves files in place.
 
+### Low-capacity scratch recovery
+
+Before admission, ordinary and covered integration runs reclaim space on the
+fixture and covered scratch filesystems of the worker host (and the runtime
+filesystem when the boundary requires it). Paths on one mount are checked once.
+Only a mount whose capacity reading is confirmed below the admission minimum gets
+a pressure pass; a healthy mount is never touched, and a failed reading is
+reported as unavailable with its reason and left alone.
+
+The pass deletes only inside registered scratch roots whose owner is verified
+ended, by PID, start identity and boot identity. It first moves the root into
+cleaner custody with an atomic rename on the same mount, so a worker that later
+reuses the root name never sees the cleaner. In custody it removes every regular
+file strictly older than 24 hours by modification time, rechecking the file,
+its age and the owner record at each removal, without following symlinks or
+crossing mounts. An interrupted pass leaves a custody root that the next pass
+resumes. Anything else is kept and reported with a reason: live or unverifiable
+owners, newer or exactly 24-hour-old files, symlinks, other mounts, and legacy or
+unregistered shared scratch. Legacy shared scratch cannot be deleted safely
+while other processes may still open it, so it stays until it ages out under the
+ownership lifecycle or the operator provisions isolation for it. Roots the pass
+kept are also kept by later startup recovery in the same invocation.
+
+The runner prints, per affected mount, free bytes and inodes before and after,
+the files removed and the candidates kept. It then repeats the normal fresh
+check: recovered capacity starts the worker, while persistent low capacity or a
+failed reading exits with the same status `75` infrastructure result, which then
+also carries the read-only stale, active and unresolved scratch report above.
+
 ## Temporary storage after an interrupted run
 
 The native coverage runner uses a disk-backed `TMPDIR` when available. It can
