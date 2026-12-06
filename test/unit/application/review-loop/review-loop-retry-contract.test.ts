@@ -145,7 +145,7 @@ describe('interrupted review handoff', () => {
           },
           openRound: async state => (await persistReviewingRound(slug, state, {
             worktree, missionStore: store, log: () => {}, error: () => {},
-          })).ok,
+          })),
         },
         ...(withCorrection ? { humanFeedback: {
           reconcile: async () => acknowledged ? null : {
@@ -790,7 +790,7 @@ describe('preferred reviewer runtime fallback authority', () => {
       slug, worktree, missionStore: store, lifecycle,
       stateport: {
         read: () => readReviewState(slug, worktree, store),
-        openRound: async state => (await persistReviewingRound(slug, state, { worktree, missionStore: store, log: () => {}, error: assert.fail })).ok,
+        openRound: async state => (await persistReviewingRound(slug, state, { worktree, missionStore: store, log: () => {}, error: assert.fail })),
         persist: async next => {
           fallbackPersists.push({ phase: next.phase, reviewer: next.reviewer });
           assertReviewStatePersisted(await writeReviewState(slug, next, worktree, { missionStore: store }), { slug });
@@ -838,7 +838,7 @@ describe('preferred reviewer runtime fallback authority', () => {
       state: local,
       stateport: {
         read: async () => authoritative,
-        openRound: async next => { authoritative = new ReviewState(slug, { ...next }); return true; },
+        openRound: async next => { authoritative = new ReviewState(slug, { ...next }); return { ok: true }; },
         persist: async next => {
           persistedReviewers.push(next.reviewer);
           authoritative = new ReviewState(slug, { ...next });

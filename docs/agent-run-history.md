@@ -82,17 +82,25 @@ When an owned draft, active, review, integrate or stop command fails, its final
 summary follows the streamed output. It names the workflow stage and command,
 the observed coordinator exit code or signal, recorded diagnostics, and the
 next operator action. A cause that the recorded evidence does not establish is
-shown as unknown. A failed verification command is listed separately with its
-own exit code when that evidence was retained.
+shown as unknown; a known cause, such as a recorded human intervention or a
+round-open guard refusal, is never replaced by unknown, and its verbatim
+diagnostic is quoted. A refusal that never launched a command reports that no
+child process ran instead of an exit. A failed verification command is listed
+separately with its own exit code when that evidence was retained.
 
 The summary includes a command such as
 `px history task-1234 show run:<run-id>:stdout@<offset>+<length>` to inspect a
-retained output slice. It says plainly when no output was retained. Recovery
+retained output slice. It says plainly when no output was retained, labels a
+retained capture that has not settled to an exit yet, and labels the retained
+output as unavailable when its store cannot be read. A footer rendered inside a
+live capture never reads or replays its own output. Recovery
 is reported separately: no recorded attempt, attempted and resolved, or budget
-exhausted with its attempt count. Incomplete recovery evidence is reported as
-unresolved; a nonzero command exit alone never establishes recovery-budget
-exhaustion. Inspect the cited output and `px status <slug>`, address the recorded
-failure, then explicitly retry as directed.
+exhausted with its attempt count. When the recorded facts admit a recovery,
+the summary prints the exact admitted recovery command. Incomplete recovery
+evidence is reported as unresolved; a nonzero command exit alone never
+establishes recovery-budget exhaustion. Inspect the cited output and
+`px status <slug>`, address the recorded failure, then explicitly retry as
+directed.
 
 ## Attach to a mission
 

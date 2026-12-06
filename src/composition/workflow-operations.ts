@@ -109,7 +109,7 @@ export async function composeWorkflowOperations(root: string, configuration: Par
       const entries = await new SqliteOperationalHistoryRepository(db).findByTypeForMission(REBOUND_OUTCOME_EVENT, operation.missionId);
       outcomes = entries.flatMap(entry => retainedRecoveryOutcome(entry.eventData, repository));
     } catch { /* Missing telemetry must not imply recovery exhaustion. */ }
-    return workflowFailureEvidence(operation, history.ok ? history.runs.map(run => run.record) : [], gates, outcomes);
+    return workflowFailureEvidence(operation, history.ok ? history.runs.map(run => run.record) : [], gates, outcomes, history.ok);
   };
   return { service, close: () => db.close(), operations, failureEvidence };
 }
@@ -259,7 +259,13 @@ export async function attachWorkflowOperations(root: string, configuration: Para
     readReviewCard: reviewAdmission ?? (id => capabilities.boardProjection.buildMissionCard(id, { freshReviewEntry: true })),
   });
   const { workflowFailureController } = await import('./workflow-cli.js');
-  const controller = workflowFailureController(owned.service, id => owned.service.operation(id), owned.failureEvidence, mission => owned.service.current(mission));
+  const { missionId } = await import('../domain/mission.js');
+  const controller = workflowFailureController(owned.service, id => owned.service.operation(id), owned.failureEvidence, mission => owned.service.current(mission),
+    // The shared admitted-action resolver: the same recovery card status and the board render.
+    async mission => {
+      try { return (await capabilities.boardProjection.buildMissionCard(missionId(mission)))?.reviewRecovery?.guidance ?? null; }
+      catch { return null; } // Guidance never replaces the recorded failure.
+    });
   const recovery = recover ? workflowAttachmentSystem.startWorkflowRecovery(root, configuration) : null;
   return { ...graph,
     presentationCapabilities: { ...capabilities, commandController: controller,

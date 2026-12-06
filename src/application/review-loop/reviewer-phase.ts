@@ -309,7 +309,7 @@ async function enterReviewerRound(context: LoopContext, round: ReviewRound, dism
     return await settleRecordedReviewEntry(context, round, entry);
   }
   if (!routeCollidingReviewer(context, Boolean(entry))) { return { outcome: 'stop' }; }
-  if (context.dryRun || await context.ports.state.openRound(context.state)) { return null; }
+  if (context.dryRun || (await context.ports.state.openRound(context.state)).ok) { return null; }
   context.exit(1);
   return { outcome: 'stop' };
 }

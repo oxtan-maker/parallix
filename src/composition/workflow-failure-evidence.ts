@@ -6,9 +6,14 @@ import type { WorkflowFailureFacts } from '../application/presentation/workflow-
 
 /** Projection of retained facts, never a parser for a verifier's report. */
 export function workflowFailureEvidence(operation: WorkflowOperationRecord, runs: readonly RunRecord[],
-  gates: readonly RecoveryEvidenceRef[], outcomes: readonly ReboundOutcomeRecord[]): Partial<WorkflowFailureFacts> {
-  const run = runs.filter(record => record.operationId === operation.id && record.captureKind === 'coordinator' && record.supervisorPid !== process.pid)
+  gates: readonly RecoveryEvidenceRef[], outcomes: readonly ReboundOutcomeRecord[], historyAvailable = true): Partial<WorkflowFailureFacts> {
+  // The formatter's own live capture is never read back: its bytes would feed
+  // the summary into itself. An unsettled capture reports no authoritative exit.
+  const matching = runs.filter(record => record.operationId === operation.id && record.captureKind === 'coordinator'
+    && record.supervisorPid !== process.pid && record.execution?.pid !== process.pid);
+  const run = matching.filter(record => record.state !== 'running')
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+  const unsettled = !run && matching.some(record => record.state === 'running');
   const diagnostics: string[] = [];
   const output: RunHistoryRef[] = [];
   if (run) {
@@ -28,7 +33,10 @@ export function workflowFailureEvidence(operation: WorkflowOperationRecord, runs
   }
   const recovery = outcomes.filter(event => event.operationId === operation.id && event.missionId === operation.missionId).at(-1);
   if (recovery?.diagnostic) { diagnostics.push(recovery.diagnostic); }
-  return { exitCode: run?.exitCode, signal: run?.signal, output, diagnostics,
+  return { exitCode: run?.exitCode, signal: run?.signal,
+    ...(unsettled ? { unsettledCapture: true } : {}),
+    ...(!historyAvailable ? { outputUnavailable: true } : {}),
+    output, diagnostics,
     ...retainedCause(operation), ...recoveryFacts(recovery, operation.missionId) };
 }
 

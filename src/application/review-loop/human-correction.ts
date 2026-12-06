@@ -15,7 +15,7 @@ export async function revokeForHumanCorrection(ports: Pick<ReviewLoopPorts, 'app
 export async function recordHumanCorrection(context: LoopContext, scratch: ReviewRound, feedback: HumanReviewFeedback): Promise<'recorded' | 'stop'> {
   const { ports, state } = context;
   try {
-    if (state.phase === 'reviewing' && !await ports.state.openRound(state)) { context.exit(1); return 'stop'; }
+    if (state.phase === 'reviewing' && !(await ports.state.openRound(state)).ok) { context.exit(1); return 'stop'; }
     await ports.state.recordRequestedChanges(state, {
       disposition: 'REQUEST_CHANGES', comment: scratch.humanFeedback,
       source: { kind: 'operator', author: feedback.author },

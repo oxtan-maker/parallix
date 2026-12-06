@@ -367,7 +367,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       openRound: async state => {
         const result = await persistReviewingRound(slug, state, { worktree, log, error, writeReviewStateFn: writeState, missionStore });
         if (!result.ok) { await bindings.onAutonomousStop?.(result.diagnostic); }
-        return result.ok;
+        return result;
       },
     },
     task: {

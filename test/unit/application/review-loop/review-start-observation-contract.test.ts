@@ -30,7 +30,7 @@ async function approvedRun() {
         next.phase = 'reviewing';
         committed.push('agent');
         await fake.ports.state.persist(next);
-        return true;
+        return { ok: true };
       },
       recordApproval: async next => {
         await fake.ports.state.persist(next);

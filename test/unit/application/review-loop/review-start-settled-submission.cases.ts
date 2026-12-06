@@ -57,8 +57,8 @@ function settledRoundFixture() {
       persist: async state => { await writeReviewState(slug, state, fake.ports.worktree, { missionStore: store }); },
       openRound: async state => {
         order.push(`open:${state.round}`);
-        return (await persistReviewingRound(slug, state, { worktree: fake.ports.worktree, missionStore: store,
-          log: fake.ports.output.log, error: fake.ports.output.error })).ok;
+        return await persistReviewingRound(slug, state, { worktree: fake.ports.worktree, missionStore: store,
+          log: fake.ports.output.log, error: fake.ports.output.error });
       },
     },
     reviewPreparation: { reviewPreparation: async () => { order.push('submit'); return await submit(); } },

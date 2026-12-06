@@ -47,6 +47,9 @@ test('publishes the reviewer setup refusal before the workflow exits (PX-0087)',
     writeReviewState: async () => assert.fail('an unprepared round cannot be persisted'),
   });
 
-  assert.equal(await ports.state.openRound(new ReviewState(slug, { reviewer, implementer })), false);
-  assert.deepEqual(stops, [`Review preparation must submit the current round for ${slug} before reviewer setup.`]);
+  // The guard refusal crosses the round-open boundary as typed facts, not a bare boolean (TASK-2882.03).
+  const opened = await ports.state.openRound(new ReviewState(slug, { reviewer, implementer }));
+  assert.equal(opened.ok, false);
+  assert.equal(opened.diagnostic, `Review preparation must submit the current round for ${slug} before reviewer setup.`);
+  assert.deepEqual(stops, [opened.diagnostic]);
 });

@@ -95,6 +95,9 @@ export interface ReviewLoopState extends ReviewStateData {
 /** Review-round persistence for one Mission. */
 export type ReviewObservationRecordResult = 'recorded' | 'ignored';
 
+/** A round-open outcome carries its guard diagnostic as typed facts, never a bare boolean. */
+export type ReviewRoundOpenOutcome = { readonly ok: true } | { readonly ok: false; readonly diagnostic: string };
+
 export interface ReviewStatePort {
   read(): Promise<ReviewLoopState | null>;
   verdictBlock?(): Promise<import('../review-verdict-readiness.js').VerdictBlock | null>;
@@ -112,8 +115,8 @@ export interface ReviewStatePort {
   create(_identity: { reviewer?: string; implementer?: string }): ReviewLoopState;
   /** The persisted round as a mutable state value. */
   resume(_persisted: ReviewLoopState): ReviewLoopState;
-  /** Persist reviewer setup for a submitted round; false after a diagnostic. */
-  openRound(_state: ReviewLoopState): Promise<boolean>;
+  /** Persist reviewer setup for a submitted round; a refusal carries its diagnostic. */
+  openRound(_state: ReviewLoopState): Promise<ReviewRoundOpenOutcome>;
   /** Record the reviewer identities, availability and required approval count decided for this round. */
   recordReviewerPolicy(_state: ReviewLoopState, _policy: ReviewerPolicy): Promise<void>;
   /** Approval progress of the exact revision under the recorded policy; null when none is recorded. */

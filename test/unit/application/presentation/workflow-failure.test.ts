@@ -21,6 +21,21 @@ test('workflow failure renders signal termination and missing evidence honestly 
   assert.match(workflowFailureSummary({ ...facts, exitCode: null }), /exit unknown/);
 });
 
+test('workflow failure labels pre-launch refusals and unsettled or unavailable captures without inventing exits (TASK-2882.03)', () => {
+  const refused = workflowFailureSummary({ ...facts, exitCode: undefined, launched: false, cause: 'workflow-stopped',
+    diagnostics: ['Workflow was stopped by the operator and requires an explicit restart'], output: [] });
+  assert.match(refused, /refused before launch/);
+  assert.doesNotMatch(refused, /exit unknown/);
+  assert.match(refused, /Cause: workflow-stopped/);
+  assert.match(refused, /Diagnostic: Workflow was stopped by the operator and requires an explicit restart/);
+  const unsettled = workflowFailureSummary({ ...facts, exitCode: undefined, unsettledCapture: true, output: [] });
+  assert.match(unsettled, /has not settled/);
+  assert.doesNotMatch(unsettled, /exit unknown/);
+  const unavailable = workflowFailureSummary({ ...facts, exitCode: undefined, outputUnavailable: true, output: [] });
+  assert.match(unavailable, /retained output is unavailable/);
+  assert.doesNotMatch(unavailable, /no output was retained/);
+});
+
 test('workflow failure distinguishes recorded recovery outcomes and bounds terminal text (TASK-2772)', () => {
   for (const [outcome, expected] of [['resolved', 'attempted and resolved'], ['exhausted', 'budget exhausted'], ['attempted', 'outcome unresolved']] as const) {
     assert.match(workflowFailureSummary({ ...facts, recovery: { outcome, attempts: 2 } }), new RegExp(`${expected}.*2 attempts`));

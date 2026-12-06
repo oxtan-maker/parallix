@@ -15,6 +15,9 @@ import type { WorkflowOperation } from '../../../src/domain/workflow-operation.j
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
 import { completed, failure } from '../../../src/application/contracts.js';
 import type { BoardCommandDispatcher, BoardCommandRequest } from '../../../src/application/controller/board-command.js';
+import { workflowOperationFixture as fixture } from '../../helpers/workflow-operation-service.js';
+import { fixtureMission, pendingReview } from '../../fixtures/mission-builders.js';
+import { requestReviewIntervention } from '../../../src/domain/review.js';
 
 test('review SIGTERM disconnects without fencing its detached reviewer (TASK-2826)', async () => {
   const before = process.listenerCount('SIGTERM');
@@ -381,6 +384,65 @@ test('workflow footer rejects malformed telemetry and preserves human-only inter
     [], [], retainedRecoveryOutcome(JSON.stringify(event), 'repo'));
   assert.equal(facts.recovery, undefined);
   assert.match(facts.next!, /human-only blocker/);
+});
+
+test('refused active admission keeps its typed cause, verbatim diagnostic and admitted recovery command (TASK-2882.03)', async () => {
+  const { workflowFailureController } = await import('../../../src/composition/workflow-cli.js');
+  const f = fixture();
+  // Persisted settled-review facts: a recorded human intervention refuses px active.
+  f.missions.set('task-one', fixtureMission('task-one', { status: 'review',
+    review: requestReviewIntervention(pendingReview('task-one'),
+      { requestedAt: '2026-12-01T09:00:00.000Z', requestedBy: 'workflow', reason: 'action limit 40 reached' }) }));
+  const asked: string[] = [];
+  const controller = workflowFailureController(f.service, id => f.service.operation(id), undefined, undefined,
+    async mission => { asked.push(mission); return `The operator must explicitly restart with px review ${mission}.`; });
+  const result = await controller.dispatch({ actor: 'board', kind: 'active:execute', operationId: 'refused-admission', requestKey: 'refused-admission', missionId: 'task-one', capabilities: new Set(['active:execute']) });
+  assert.equal(result.status, 'failed');
+  const message = result.error!.message;
+  assert.match(message, /Review stopped for the operator \(action limit 40 reached\)\. Run px review task-one to resume verification\./);
+  assert.match(message, /Cause: workflow-stopped/);
+  assert.doesNotMatch(message, /Cause: unknown/);
+  assert.match(message, /refused before launch/);
+  assert.doesNotMatch(message, /exit unknown/);
+  assert.match(message, /The operator must explicitly restart with px review task-one\./);
+  assert.deepEqual(asked, ['task-one']);
+  // Zero effect: the refused command creates no operation, no process launch,
+  // no mission transition and no approval or round write (TASK-2882.03).
+  assert.equal(await f.service.operation('refused-admission'), null, 'the refusal created no operation');
+  assert.deepEqual(f.launches, [], 'the refusal launched no reviewer or coordinator');
+  assert.deepEqual(f.events, [], 'the refusal recorded no mission transition');
+  assert.deepEqual(f.laneEvents, [], 'the refusal recorded no lane event');
+  const refused = f.missions.get('task-one')!;
+  assert.equal(refused.status, 'review', 'the refusal left the mission status untouched');
+  assert.equal(refused.review?.intervention?.reason, 'action limit 40 reached',
+    'the refusal left the recorded intervention untouched');
+});
+
+test('failure evidence labels live, terminal and absent retained captures without leaking the live footer (TASK-2882.03)', async () => {
+  const { workflowFailureEvidence } = await import('../../../src/composition/workflow-failure-evidence.js');
+  const operation = { id: 'owned', missionId: 'task-test', createdAt: '2026-01-01', updatedAt: '2026-01-03' } as import('../../../src/application/ports/workflow-operation.js').WorkflowOperationRecord;
+  const base = { operationId: 'owned', captureKind: 'coordinator', startedAt: '2026-01-01', omissions: [] };
+  const streams = { stdout: { bytes: 50, retainedBytes: 50, omitted: [] }, stderr: { bytes: 0, retainedBytes: 0, omitted: [] } };
+  const terminal = { ...base, runId: 'term', state: 'exited', exitCode: 1, signal: null, streams } as unknown as import('../../../src/application/run-history-types.js').RunRecord;
+  const settled = workflowFailureEvidence(operation, [terminal], [], []);
+  assert.equal(settled.exitCode, 1);
+  assert.equal(settled.unsettledCapture, undefined);
+  assert.deepEqual(settled.output, [{ runId: 'term', stream: 'stdout', offset: 0, length: 50 }]);
+  const live = { ...base, runId: 'live', state: 'running', exitCode: null, signal: null, streams } as unknown as import('../../../src/application/run-history-types.js').RunRecord;
+  const running = workflowFailureEvidence(operation, [live], [], []);
+  assert.equal(running.exitCode, undefined, 'a live capture has no authoritative exit yet');
+  assert.equal(running.unsettledCapture, true);
+  // The formatter's own live capture must never be read back as retained output.
+  const own = { ...live, runId: 'own', execution: { pid: process.pid, processIdentity: 'self' } } as unknown as import('../../../src/application/run-history-types.js').RunRecord;
+  const self = workflowFailureEvidence(operation, [own], [], []);
+  assert.deepEqual(self.output, []);
+  assert.equal(self.unsettledCapture, undefined);
+  const absent = workflowFailureEvidence(operation, [], [], []);
+  assert.equal(absent.exitCode, undefined);
+  assert.equal(absent.unsettledCapture, undefined);
+  assert.deepEqual(absent.output, []);
+  const unavailable = workflowFailureEvidence(operation, [], [], [], false);
+  assert.equal(unavailable.outputUnavailable, true);
 });
 
 test('invalid integrate flags fail before workflow admission opens state (TASK-2762)', async () => {

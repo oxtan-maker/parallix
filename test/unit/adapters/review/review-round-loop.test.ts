@@ -509,7 +509,7 @@ it('polled changes and resolution advance through their owners to round two (TAS
         read: () => readReviewState(String(MISSION), undefined, store),
         persist: async state => { assertReviewStatePersisted(await writeReviewState(String(MISSION), state, fake.ports.worktree, { missionStore: store }), { slug: String(MISSION), round: state.round }); },
         ...createReviewObservationRecorder(String(MISSION), () => head, true, { missionStore: store, lifecycleService: lifecycle }),
-        openRound: async state => (await persistReviewingRound(String(MISSION), state, { worktree: fake.ports.worktree, log: () => {}, error: message => { throw new Error(message); }, missionStore: store })).ok,
+        openRound: async state => (await persistReviewingRound(String(MISSION), state, { worktree: fake.ports.worktree, log: () => {}, error: message => { throw new Error(message); }, missionStore: store })),
       },
       provider: {
         openPullRequest: () => change,
@@ -836,7 +836,7 @@ for (const lane of ['active', 'review'] as const) {
             fake.ports.worktree, { missionStore: store }), { slug: String(MISSION) }); },
           ...recorder,
           openRound: async state => (await persistReviewingRound(String(MISSION), state, { worktree: fake.ports.worktree,
-            missionStore: store, log: () => {}, error: assert.fail })).ok,
+            missionStore: store, log: () => {}, error: assert.fail })),
         },
         reviewPreparation: { reviewPreparation: async implementerName => {
           effects.push('preparation');

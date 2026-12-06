@@ -274,6 +274,7 @@ export function workflowFailureController(
   read: (_id: string) => Promise<import('../application/ports/workflow-operation.js').WorkflowOperationRecord | null>,
   evidence: (_operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => Promise<Partial<WorkflowFailureFacts>> = async () => ({}),
   current?: (_mission: string) => Promise<import('../application/ports/workflow-operation.js').WorkflowOperationRecord | null>,
+  guidance?: (_mission: string) => Promise<string | null>,
 ): BoardCommandDispatcher {
   return {
     canExecute: kind => controller.canExecute(kind),
@@ -286,20 +287,39 @@ export function workflowFailureController(
       const stopping = await stoppingWorkflow(request, current);
       const result = await controller.dispatch<T>(request);
       if (result.status === 'completed' || !result.error) { return result; }
-      let operation: Awaited<ReturnType<typeof read>> = null;
-      let recorded: Partial<WorkflowFailureFacts> = {};
-      try {
-        operation = stopping ?? await read(request.operationId);
-        if (operation) { recorded = await evidence(operation); }
-      } catch { /* Presentation must not replace the original failure. */ }
-      const message = workflowFailureSummary({ mission: request.missionId,
-        stage: operation ? `${operation.command} / ${operation.phase}` : `${request.kind} / admission`,
-        command: operation?.invocation ? `px ${operation.invocation.command} ${operation.invocation.args.join(' ')}` : `px ${request.kind.split(':')[0]} ${request.missionId}`,
-        output: [], ...recorded, diagnostics: [result.error.message, ...(recorded.diagnostics ?? [])],
-        cause: recorded.cause ?? (operation === null && result.error.kind !== 'execution' ? result.error.kind : null) });
+      const message = await failureMessage(request, result.error, { read, evidence, guidance }, stopping);
       return { ...result, error: { ...result.error, message } };
     },
   };
+}
+
+type WorkflowOperationRecord = import('../application/ports/workflow-operation.js').WorkflowOperationRecord;
+async function admittedGuidance(guidance: ((_mission: string) => Promise<string | null>) | undefined, mission: string): Promise<string | undefined> {
+  try { return (await guidance?.(mission)) ?? undefined; } catch { return undefined; } // Guidance never replaces the failure.
+}
+function refusalCause(launched: boolean, error: { readonly kind: string; readonly failureReason?: { readonly code: string } }): string | null {
+  if (!launched) { return error.failureReason?.code ?? error.kind; }
+  return error.kind !== 'execution' ? error.kind : null;
+}
+async function failureMessage(request: BoardCommandRequest, error: { readonly kind: string; readonly message: string; readonly failureReason?: { readonly code: string } },
+  owners: { read: (_id: string) => Promise<WorkflowOperationRecord | null>; evidence: (_operation: WorkflowOperationRecord) => Promise<Partial<WorkflowFailureFacts>>; guidance?: (_mission: string) => Promise<string | null> },
+  stopping: WorkflowOperationRecord | null): Promise<string> {
+  let operation: WorkflowOperationRecord | null = null;
+  let recorded: Partial<WorkflowFailureFacts> = {};
+  try {
+    operation = stopping ?? await owners.read(request.operationId);
+    if (operation) { recorded = await owners.evidence(operation); }
+  } catch { /* Presentation must not replace the original failure. */ }
+  // A refusal that never opened an operation is reported as a refusal, not
+  // as an invented child exit; its recorded cause stays typed.
+  const next = recorded.next ?? await admittedGuidance(owners.guidance, request.missionId);
+  return workflowFailureSummary({ mission: request.missionId,
+    stage: operation ? `${operation.command} / ${operation.phase}` : `${request.kind} / admission`,
+    command: operation?.invocation ? `px ${operation.invocation.command} ${operation.invocation.args.join(' ')}` : `px ${request.kind.split(':')[0]} ${request.missionId}`,
+    output: [], ...recorded, ...(operation === null ? { launched: false } : {}),
+    diagnostics: [error.message, ...(recorded.diagnostics ?? [])],
+    cause: recorded.cause ?? refusalCause(operation !== null, error),
+    ...(next ? { next } : {}) });
 }
 
 async function stoppingWorkflow(request: BoardCommandRequest,
