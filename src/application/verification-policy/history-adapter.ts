@@ -134,13 +134,6 @@ function decisionRevision(round: ReviewRound) {
   return round.decision?.revision ?? (isOperatorCorrection(round) ? reviewerRequirementRevision(round) : null);
 }
 
-function reviewedChangeMatchesCheckout(governed: string, checkout: string, target: string,
-  identity: ChangeIdentityPort | undefined, sourceBranch: string): boolean {
-  return governed === checkout
-    || (identity?.sameReviewedChange?.(governed, checkout, target, sourceBranch)
-      ?? hasSameRevisionIdentity(governed, checkout, target, identity, sourceBranch));
-}
-
 function roundDecisionMatches(round: ReviewRound, revision: string, governed: string,
   identity: ChangeIdentityPort | undefined): boolean {
   const { targetBranch, sourceBranch } = round.subject.change;
@@ -188,7 +181,7 @@ function decisionAppliesAtCheckout(round: ReviewRound, slots: readonly Slot[], c
   const { targetBranch, sourceBranch } = round.subject.change;
   // A recorded repair clears the historical verdict. Only an open verdict needs to cover the live change.
   return slots.some(slot => slot.entry.kind === 'repair')
-    || reviewedChangeMatchesCheckout(reviewerRequirementRevision(round), checkout, targetBranch, identity, sourceBranch);
+    || hasSameRevisionIdentity(reviewerRequirementRevision(round), checkout, targetBranch, identity, sourceBranch);
 }
 
 function roundSlots(rounds: readonly ReviewRound[], repairs: readonly LegacyTestRepair[],
