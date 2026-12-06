@@ -2,51 +2,169 @@
   "product": {
     "name": "parallix"
   },
-  "verificationPolicy": { "artifact": "config/verification-policy/time-policy.json" },
+  "verificationPolicy": {
+    "artifact": "config/verification-policy/time-policy.json"
+  },
   "adapters": {
-    "tasks": { "provider": "backlog-md", "storage": "backlog", "stateMap": "config/state-map.json" },
+    "tasks": {
+      "provider": "backlog-md",
+      "storage": "backlog",
+      "stateMap": "config/state-map.json"
+    },
     "agents": {
       "maxConcurrentCustom": 2,
-      "models": { "codex": "gpt-6.2-sol", "custom": "qwen4-35b-a3b" },
-      "runners": { "custom": "pi" },
+      "models": {
+        "codex": "gpt-6.2-sol",
+        "custom": "qwen4-35b-a3b-ud-iq4_xs"
+      },
+      "runners": {
+        "custom": "pi"
+      },
       "routes": [
-        { "agent": "opencode", "provider": "opencode", "model": "deepseek-v4.1-flash-free" }
+        {
+          "agent": "opencode",
+          "provider": "opencode",
+          "model": "deepseek-v4.1-flash-free"
+        }
       ],
       "replicaPools": {
-        "qwen4-35b-a3b": [
-          { "id": "qwen4-gpu0", "model": "vllm/qwen4-gpu0", "capacity": 1 },
-          { "id": "qwen4-gpu1", "model": "vllm/qwen4-gpu1", "capacity": 1 }
+        "qwen4-35b-a3b-ud-iq4_xs": [
+          {
+            "id": "qwen4-gpu0",
+            "model": "strata-gpu0/qwen4-35b-a3b-ud-iq4_xs",
+            "capacity": 1
+          },
+          {
+            "id": "qwen4-gpu1",
+            "model": "strata-gpu1/qwen4-35b-a3b-ud-iq4_xs",
+            "capacity": 1
+          }
         ]
       },
-      "subagents": { "maxParallel": 2 }
+      "subagents": {
+        "maxParallel": 2
+      }
     },
     "missions": {
       "baseDir": "missions",
       "branchPrefix": "mission/",
       "worktreePattern": "../<repo>-<slug>"
     },
-    "verification": { "defaultArea": "all" },
-    "prompts": { "reviewOverride": "prompts/review.md" },
-    "review": { "provider": "forgejo", "baseUrl": "http://localhost:3300", "remote": "review", "repo": "magnus/parallix" },
-    "draft": { "preDraftCommand": "./scripts/px-install.sh" },
-    "integrate": { "preCommitCommand": "./scripts/bump-version.sh", "postIntegrateCommand": "./scripts/refresh-global-px.sh && npm run sonar:delete-branch" },
+    "verification": {
+      "defaultArea": "all"
+    },
+    "prompts": {
+      "reviewOverride": "prompts/review.md"
+    },
+    "review": {
+      "provider": "forgejo",
+      "baseUrl": "http://localhost:3300",
+      "remote": "review",
+      "repo": "magnus/parallix"
+    },
+    "draft": {
+      "preDraftCommand": "./scripts/px-install.sh"
+    },
+    "integrate": {
+      "preCommitCommand": "./scripts/bump-version.sh",
+      "postIntegrateCommand": "./scripts/refresh-global-px.sh && npm run sonar:delete-branch"
+    },
     "gates": {
-      "resources": { "test": 1 },
+      "resources": {
+        "test": 1
+      },
       "verificationResource": "test",
       "requirePreIntegration": true,
-      "parallel": { "preIntegration": "unlimited" },
+      "parallel": {
+        "preIntegration": "unlimited"
+      },
       "preIntegration": [
-        { "key": "build", "command": "npm run build", "order": 1 },
-        { "key": "dependency-audit", "command": "pnpm audit --audit-level=high", "order": 2 },
-        { "key": "verification", "command": "./scripts/verify-local.sh static-analysis", "order": 3, "reuse": "clean-tree" },
-        { "key": "unit", "command": "PARALLIX_FAST_UNIT=1 PARALLIX_TEST_COVERAGE=1 npm test -- --unit-test-headroom", "order": 4, "after": ["build"], "resource": "test" },
-        { "key": "integration-ci", "command": "PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt", "order": 5, "after": ["build"], "resource": "test" },
-        { "key": "integration-local", "command": "npm run test:integration:local:prebuilt", "order": 6, "after": ["build"], "resource": "test" },
-        { "key": "coverage-merge", "command": "rm -f coverage/lcov.info && npm run coverage:merge && test -s coverage/lcov.info", "order": 7, "after": ["unit", "integration-ci"] },
-        { "key": "workflow", "command": "npm run test:lifecycle", "order": 8, "after": ["build"], "resource": "test" },
-        { "key": "browser-e2e", "command": "npm run test:browser-e2e", "order": 9, "after": ["build"], "resource": "test" },
-        { "key": "agent-smoke", "command": "node --import tsx --import ./test/bootstrap-e2e-parallix-home.ts test/e2e/agents/real-agent-smoke.test.ts", "order": 9, "after": ["build"] },
-        { "key": "quality-gate", "command": "npm run sonar", "order": 10, "after": ["coverage-merge"] }
+        {
+          "key": "build",
+          "command": "npm run build",
+          "order": 1
+        },
+        {
+          "key": "dependency-audit",
+          "command": "pnpm audit --audit-level=high",
+          "order": 2
+        },
+        {
+          "key": "verification",
+          "command": "./scripts/verify-local.sh static-analysis",
+          "order": 3,
+          "reuse": "clean-tree"
+        },
+        {
+          "key": "unit",
+          "command": "PARALLIX_FAST_UNIT=1 PARALLIX_TEST_COVERAGE=1 npm test -- --unit-test-headroom",
+          "order": 4,
+          "after": [
+            "build"
+          ],
+          "resource": "test"
+        },
+        {
+          "key": "integration-ci",
+          "command": "PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt",
+          "order": 5,
+          "after": [
+            "build"
+          ],
+          "resource": "test"
+        },
+        {
+          "key": "integration-local",
+          "command": "npm run test:integration:local:prebuilt",
+          "order": 6,
+          "after": [
+            "build"
+          ],
+          "resource": "test"
+        },
+        {
+          "key": "coverage-merge",
+          "command": "rm -f coverage/lcov.info && npm run coverage:merge && test -s coverage/lcov.info",
+          "order": 7,
+          "after": [
+            "unit",
+            "integration-ci"
+          ]
+        },
+        {
+          "key": "workflow",
+          "command": "npm run test:lifecycle",
+          "order": 8,
+          "after": [
+            "build"
+          ],
+          "resource": "test"
+        },
+        {
+          "key": "browser-e2e",
+          "command": "npm run test:browser-e2e",
+          "order": 9,
+          "after": [
+            "build"
+          ],
+          "resource": "test"
+        },
+        {
+          "key": "agent-smoke",
+          "command": "node --import tsx --import ./test/bootstrap-e2e-parallix-home.ts test/e2e/agents/real-agent-smoke.test.ts",
+          "order": 9,
+          "after": [
+            "build"
+          ]
+        },
+        {
+          "key": "quality-gate",
+          "command": "npm run sonar",
+          "order": 10,
+          "after": [
+            "coverage-merge"
+          ]
+        }
       ]
     }
   }
