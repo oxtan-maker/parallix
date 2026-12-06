@@ -1,3 +1,4 @@
+import type { ServingReplica } from '../../application/ports/custom-agent-admission.js';
 import type { AgentLauncher } from './agent-process-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
@@ -83,6 +84,17 @@ export function resolveConfiguredAgentRoute(
     assertExactAgentRoute(agent, worktree, exact, blockRoute);
   }
   return { runner, launcher: LAUNCHERS[runner], model, provider: exact?.provider ?? qualifiedModel?.provider ?? null, blockRoute };
+}
+
+export function assertReplicaLauncher({ runner, launcher }: { runner: string | null; launcher: AgentLauncher },
+  pool: readonly ServingReplica[]) {
+  if (runner !== 'pi' || launcher !== startPiAgent) {
+    throw new Error(`Custom replica pools require the Pi launcher with replica binding (selected: ${runner ?? 'replacement launcher'})`);
+  }
+  const incompatible = pool.find(replica => replica.provider && replica.provider !== runner);
+  if (incompatible) {
+    throw new Error(`Custom replica ${incompatible.id} requires runner ${incompatible.provider}; selected runner is ${runner}`);
+  }
 }
 
 function assertExactAgentRoute(agent: string, worktree: string, exact: AgentRoute, blockRoute: AgentBlockRoute | undefined) {

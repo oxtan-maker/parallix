@@ -1017,7 +1017,7 @@ export interface ReplicaDescriptor {
   readonly provider?: string;
 }
 
-/** Resolve the replica pool for a logical model from the canonical configuration. */
+/** Resolve the replica pool for a logical model from the configuration at the given repository root. */
 export function resolveReplicaPool(repositoryRoot: string, model: string | undefined): readonly ReplicaDescriptor[] | undefined {
   if (!model) { return undefined; }
   const config = loadEffectiveConfig(repositoryRoot);

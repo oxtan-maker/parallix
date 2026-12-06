@@ -32,6 +32,9 @@ import {
   loadEffectiveConfig,
   isRegisteredAgentRoute,
   resolveAgentModel,
+  resolveCustomRunner,
+  resolveMaxConcurrentCustom,
+  resolveReplicaPool,
   resolveAgentRouteFallbacks,
   resolveIntegrationMode,
   resolveTaskProvider,
@@ -86,6 +89,26 @@ test('replica pools validate arbitrary sizes and reject malformed descriptors (p
   ]) {
     assert.ok(issues(pool).length, JSON.stringify(pool));
   }
+});
+
+test('self-development binds two distinct Pi targets and retains admission when the pool is removed (px-0103.02)', () => {
+  const logical = 'qwen4-35b-a3b';
+  assert.equal(resolveCustomRunner(repoRoot), 'pi');
+  assert.equal(resolveAgentModel('custom', repoRoot), logical);
+  assert.equal(resolveMaxConcurrentCustom(repoRoot), 2);
+  assert.deepEqual(resolveReplicaPool(repoRoot, logical), [
+    { id: 'qwen4-gpu0', model: 'vllm/qwen4-gpu0', capacity: 1 },
+    { id: 'qwen4-gpu1', model: 'vllm/qwen4-gpu1', capacity: 1 },
+  ]);
+  const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'workflow.config.json'), 'utf8'));
+  delete config.adapters.agents.replicaPools;
+  delete config.verificationPolicy;
+  withConfig(config, root => {
+    assert.equal(resolveCustomRunner(root), 'pi');
+    assert.equal(resolveAgentModel('custom', root), logical);
+    assert.equal(resolveMaxConcurrentCustom(root), 2);
+    assert.equal(resolveReplicaPool(root, logical), undefined);
+  });
 });
 
 test('configured exact agent routes keep model, provider and agent distinct (px-0097.05)', () => {

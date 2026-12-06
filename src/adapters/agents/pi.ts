@@ -38,6 +38,7 @@ interface StartPiAgentOptions {
   resume?: boolean;
   sessionId?: string | null;
   model?: string | null;
+  replicaModels?: readonly string[];
   teeOptions?: PiTeeOptions;
   slug?: MissionId | null;
   role?: SessionRole | null;
@@ -131,6 +132,22 @@ let _sessionPort: SessionMarkerPort | null = null;
 function __setSessionPortForTest(port: SessionMarkerPort | null) { _sessionPort = port; }
 /** SDK imports now belong to the isolated child. */
 export async function warmPiSdk(): Promise<void> {}
+
+/** Read Pi's own session transcript without creating or running an agent. */
+export async function previousPiSessionModel(options: Pick<StartPiAgentOptions, 'configuration' | 'worktree' | 'env' | 'sessionId'>) {
+  const sink = { write() {} };
+  const request = { ...options, prompt: '', previousModelOnly: true,
+    teeOptions: { stdoutSink: sink, stderrSink: sink, noOutputWatchdog: { maxNoOutputMs: 5000 } } };
+  const clearStaleMarker = async () => { throw new Error('Pi session lookup cannot clear a marker'); };
+  try {
+    const result = await (hasInjectedPiSdk()
+      ? runPiSdk({ ...request, ...request.teeOptions, clearStaleMarker })
+      : startPiWorker(request, buildPiInvocation(request), clearStaleMarker));
+    return result.model ? { id: result.model, provider: result.provider } : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function startPiAgent(options: StartPiAgentOptions) {
   const configuration = options.configuration ?? DEFAULT_CONFIGURATION;

@@ -14,7 +14,7 @@ import { attributeRunRecord } from '../../../src/application/mission-terminal-co
 import { MAX_RUNS_PER_MISSION, type RunRecord } from '../../../src/application/run-history-types.js';
 import type { MissionTerminalCapability } from '../../../src/application/ports/mission-terminal.js';
 import type { OperationalHistoryEntry, OperationalHistoryRepository } from '../../../src/application/ports/operation-history.js';
-import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_PREPARED_EVENT, launchEvent, type RunLaunch } from '../../../src/application/run-launch-history.js';
+import { FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_PREPARED_EVENT, createRunLaunch, launchEvent, type RunLaunch } from '../../../src/application/run-launch-history.js';
 
 interface Fixtures {
   open(_checkout: string, _options?: Partial<Parameters<typeof openRunCapture>[0]>, _mission?: string): ReturnType<typeof openRunCapture>;
@@ -80,6 +80,20 @@ export function launchIdentityCases({ open, service }: Fixtures): void {
     return { repository, repoId, terminal, capture, publish, flow, history, runsDir: missionRunsDir(repository, 'task-9') };
   }
   const done = (run: ReturnType<typeof openRunCapture>) => run.finish({ exitCode: 0, signal: null });
+
+  // DB purity (px-0103.02 criterion 5): the production launch record carries the configured logical
+  // model and never a replica or GPU identity field, so statistics and run history stay schema-identical.
+  test('RunLaunch carries no replica or GPU identity fields (px-0103.02)', () => {
+    const launch = createRunLaunch({ repositoryId: repositoryId('abc123'), missionId: missionId('task-9') }, {
+      runId: 'execute-codex-a1-1', sourceId: 'execute-codex-a1-1', family: agentFamily('codex'),
+      role: 'execute', attempt: 1, startedAt: currentAt, operationId: null, operationGeneration: null,
+      model: 'logical-model',
+    });
+    assert.ok(launch !== null, 'createRunLaunch must accept a clean logical-model observation');
+    const keys = Object.keys(launch);
+    assert.ok(!keys.some(k => /replica|gpu|serving/i.test(k)), 'RunLaunch must not carry replica/GPU/serving fields');
+    assert.equal(launch.model, 'logical-model');
+  });
 
   test('age and count rotation keep recorded identity, model and retries exactly once (px-0068.05)', async () => {
     const { capture, flow, publish, runsDir, history, repoId, terminal } = fixture();

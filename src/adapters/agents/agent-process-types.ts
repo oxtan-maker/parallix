@@ -34,7 +34,7 @@ export type AgentLauncherInput = {
   readDeepInfraKey?: () => string | undefined;
   configuration?: import('../../application/ports/configuration.js').ParallixConfiguration;
   prompt: string; worktree: string; env?: NodeJS.ProcessEnv; resume?: boolean;
-  sessionId?: string | null; model?: string | null; sandbox?: boolean;
+  sessionId?: string | null; model?: string | null; replicaModels?: readonly string[]; sandbox?: boolean;
   slug?: import('../../domain/mission.js').MissionId | null;
   role?: import('../../domain/session.js').SessionRole | null;
   sessionMarkerPort?: import('../../application/domain-ports.js').SessionMarkerPort;

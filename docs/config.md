@@ -577,37 +577,46 @@ resolving shared-file rebase conflicts.
 }
 ```
 
-`adapters.agents.replicaPools` is an optional object keyed by logical custom-agent
-model name. Each key maps to a nonempty array of replica descriptors. A replica
-declares a stable `id` (alphanumeric, underscore, dot, colon or hyphen), a
-serving `model` identifier, a positive integer
-`capacity` (maximum concurrent leases), and an optional `provider` reference
-using existing provider naming (`opencode` or `pi`). The serving model and
-provider are replica metadata. The launch uses the existing selected model
-and runner. Runtime validation requires unique replica IDs within each pool.
+`adapters.agents.replicaPools` maps logical custom-agent models to one or more
+serving targets. Each replica has a stable `id` (letters, digits, underscore,
+dot, colon or hyphen), a serving `model` from the Pi registry, and a positive
+integer `capacity`. Use `provider/model` for the serving model to select a Pi
+registry provider explicitly. The optional descriptor field `provider: "pi"`
+declares the required launcher. Pools require the Pi runner, and serving
+targets within a pool must resolve to distinct models.
 
-Replica allocation is enforced atomically inside the existing SQLite admission
-transaction together with `maxConcurrentCustom`. Admission selects the first
-available replica in pool order, including when `maxConcurrentCustom` is omitted.
-Across canonical repositories and logical model aliases, the same replica ID
-shares a counter within one database. This is the operator database by default,
-or the dedicated database in `PARALLIX_CUSTOM_ADMISSION_HOME` when configured.
-Use the same database and ID for every configuration that targets the same
-replica. When capacities disagree, the lowest value declared by the requesting
-pool or held by a live lease for that ID governs allocation.
+The pool is read from the requesting checkout, the same file that names the
+logical model, so a mission worktree can use a pool before it lands on the base
+branch. The `maxConcurrentCustom` limit still comes from the canonical checkout.
 
-Models outside a configured pool use anonymous leases when subject to
-`maxConcurrentCustom`. These count toward overall capacity only. Launches
-with neither an overall limit nor a matching pool skip admission.
+Admission enforces the replica limits and `maxConcurrentCustom` together.
+A continuation prefers the previous serving model from Pi's session history
+when its replica has space. Otherwise it takes the first available replica
+in configuration order and binds to it until that launch exits. Pi extensions
+are disabled for pooled sessions because they can change the selected model
+during execution.
+
+Replica IDs share a counter across repositories that use the same admission
+database. Use the same ID for the same serving target. When capacities
+disagree, the lowest value declared by the requesting pool or held by a live
+lease governs allocation. Run history and statistics use the configured logical
+model. Assignment and release appear in the existing launch log.
+
+Remove `replicaPools` to disable binding while keeping `maxConcurrentCustom`.
+The configured logical model must then be directly available in the runner.
+Models outside a configured pool also use the overall limit only.
 
 ```json
 {
   "adapters": {
     "agents": {
+      "maxConcurrentCustom": 2,
+      "runners": { "custom": "pi" },
+      "models": { "custom": "local-model" },
       "replicaPools": {
         "local-model": [
-          { "id": "replica-a", "model": "llama-3-70b", "capacity": 2, "provider": "pi" },
-          { "id": "replica-b", "model": "llama-3-70b", "capacity": 2, "provider": "opencode" }
+          { "id": "replica-a", "model": "local/serving-a", "capacity": 1 },
+          { "id": "replica-b", "model": "local/serving-b", "capacity": 1 }
         ]
       }
     }

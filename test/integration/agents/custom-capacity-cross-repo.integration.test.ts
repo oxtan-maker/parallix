@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { activeCustomCapacityCount, tryAcquireCustomCapacity, resetCustomCapacity, waitForCustomCapacity, initCustomAdmissionState } from '../../../src/adapters/agents/custom-capacity.js';
+import { activeCustomCapacityCount, customReplicaPool, tryAcquireCustomCapacity, resetCustomCapacity, waitForCustomCapacity, initCustomAdmissionState } from '../../../src/adapters/agents/custom-capacity.js';
 import { clearOperatorStateCache } from '../../../src/adapters/sqlite/adapter-factory.js';
 
 test('repositories sharing PARALLIX_HOME share custom capacity', async (t) => {
@@ -74,6 +74,45 @@ test('canonical repositories share replica limits across model aliases (px-0103.
   assert.equal(await acquireAlias(two), null);
 });
 
+test('mission worktree replica pool binds serving model when the canonical checkout declares none (px-0103.02)', async t => {
+  const temp = mkdtemp('custom-replica-worktree-');
+  const reservations: { release(): void }[] = [];
+  t.after(async () => {
+    try { for (const reservation of reservations) reservation.release(); }
+    finally {
+      await clearCustomAdmissionStateCache();
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+  const canonical = path.join(temp, 'canonical');
+  fs.mkdirSync(canonical);
+  // The canonical checkout has not merged the pool declaration yet.
+  fs.writeFileSync(path.join(canonical, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { maxConcurrentCustom: 4 } } }));
+  const git = (args: string[]) => assert.equal(spawnSync('git', ['-C', canonical, ...args]).status, 0);
+  git(['init', '-q']);
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.']);
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture']);
+  const worktree = path.join(temp, 'mission');
+  git(['worktree', 'add', '-q', '-b', 'mission', worktree]);
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+    maxConcurrentCustom: 2, replicaPools: { logical: [
+      { id: 'gpu0', model: 'serving-a', capacity: 1 },
+      { id: 'gpu1', model: 'serving-b', capacity: 1 },
+    ] },
+  } } }));
+  const configuration = resolveConfiguration({ PARALLIX_CUSTOM_ADMISSION_HOME: path.join(temp, 'admission') });
+  // The pool resolves from the requesting worktree, the same authority as the logical model.
+  assert.deepEqual(customReplicaPool(worktree, configuration, 'logical'), [
+    { id: 'gpu0', model: 'serving-a', capacity: 1 },
+    { id: 'gpu1', model: 'serving-b', capacity: 1 },
+  ]);
+  const reservation = await tryAcquireCustomCapacity(worktree, configuration, 'logical');
+  assert.ok(reservation);
+  reservations.push(reservation);
+  assert.equal(reservation.replica?.id, 'gpu0');
+  assert.equal(reservation.replica?.model, 'serving-a');
+});
+
 test('operator and dedicated admission stores upgrade with live anonymous and verification leases (px-0103.01)', async t => {
   const temp = mkdtemp('custom-replica-upgrade-');
   const owner = processIdentity(process.pid)!;
@@ -116,7 +155,7 @@ test('operator and dedicated admission stores upgrade with live anonymous and ve
     assert.equal(await agents.acquire(temp, 3, owner, [{ id: 'other', capacity: 1 }]), null,
       'the prior overall bound still applies');
     assert.equal(await gates.acquire(temp, 1, owner), null, 'the verification owner survived upgrade');
-    agents.release(pooled);
+    agents.release(pooled.leaseId);
     const remaining = await db.query<{ replica_id: string | null; replica_capacity: number | null }>(
       'SELECT replica_id, replica_capacity FROM custom_agent_leases');
     assert.deepEqual(remaining.map(row => [row.replica_id, row.replica_capacity]), [[null, null], [null, null]]);
@@ -266,8 +305,8 @@ test('default-home lease bindings and release tolerate external writer contentio
   children.push(child);
   const exit = new Promise<number | null>(resolve => child.once('exit', resolve));
   const actions = [
-    () => gates.bindProcessGroup(gateLease, { pid: process.pid, startId: identity.startId! }),
-    () => gates.releaseGate(gateLease),
+    () => gates.bindProcessGroup(gateLease.leaseId, { pid: process.pid, startId: identity.startId! }),
+    () => gates.releaseGate(gateLease.leaseId),
   ];
   let failure: unknown;
   for (const [turn, action] of actions.entries()) {
@@ -369,13 +408,13 @@ test('verification leases exclude independently of agent capacity and recover st
   await assert.rejects(waiting, /abort/i);
   assert.equal(started, false);
   const progress = admission.run(temp, async () => { started = true; });
-  gates.release(first);
+  gates.release(first.leaseId);
   await progress;
   assert.equal(started, true);
   const stale = await gates.acquire('/one', 1, { pid: 2147483647, startId: 'missing' });
   assert.ok(stale);
   const recovered = await gates.acquire('/two', 1, owner);
   assert.ok(recovered);
-  gates.release(recovered); agents.release(agent);
+  gates.release(recovered.leaseId); agents.release(agent.leaseId);
   assert.equal((await db.query('SELECT * FROM custom_agent_leases')).length, 0);
 });

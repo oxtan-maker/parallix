@@ -2,7 +2,7 @@ import { authorizeMissionWrite, authorizedOperationGeneration, authorizedOperati
 import type { AgentProcessResult, AgentInvocation } from "./agent-process-types.js";
 import { monotonicNowMs } from "../../application/lifecycle-timing.js";
 import * as fmt from "../../application/presentation/cli-format.js";
-import { DEFAULT_NO_OUTPUT_INITIAL_DELAY_MS, DRAFT_NO_OUTPUT_INITIAL_DELAY_MS } from "./launcher-selection.js";
+import { assertReplicaLauncher, DEFAULT_NO_OUTPUT_INITIAL_DELAY_MS, DRAFT_NO_OUTPUT_INITIAL_DELAY_MS } from "./launcher-selection.js";
 import { withSandboxProfile } from "../process/bubblewrap.js";
 import { openRunSession } from "./run-session.js";
 import { createRunLaunch, FLOW_LAUNCH_CANCELLED_EVENT, FLOW_LAUNCH_EVENT, FLOW_LAUNCH_GAP_EVENT, FLOW_LAUNCH_MODEL_EVENT, FLOW_LAUNCH_PREPARED_EVENT, launchEvent } from '../../application/run-launch-history.js';
@@ -249,6 +249,7 @@ function dispatchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, ch
   const guarded = Boolean(prepared.admitSpawn || prepared.recheckRouteFallback || prepared.mappedRoutes);
   const cancellation = guarded ? new AbortController() : null;
   const execution = { child: null as SupervisedChild | null, startedAtMs: monotonicNowMs(), observedAt: undefined as string | undefined, spawned: false };
+  const replica = prepared.customReservation?.replica;
   const launch = withSandboxProfile(prepared.effectiveProfile, () => prepared.launcher({
     configuration: deps.configuration,
     prompt: prepared.actualPrompt,
@@ -257,7 +258,8 @@ function dispatchPrepared(prepared: PreparedLaunch, deps: LaunchPreparedDeps, ch
     readDeepInfraKey: prepared.readDeepInfraKey,
     resume: prepared.resume,
     sessionId: prepared.sessionId,
-    model: prepared.model,
+    model: replica?.model ?? prepared.model,
+    ...(replica ? { replicaModels: prepared.customReservation?.replicaPool?.map(target => target.model) ?? [replica.model] } : {}),
     sandbox: prepared.nativeSandbox,
     slug: slug === null ? null : sessionMissionId(slug),
     role: prepared.sessionRole,
@@ -350,9 +352,40 @@ async function finishLaunchRecording(recording: LaunchRecording | null, started:
   await recording.recordModel?.recordModel(result);
 }
 
+function logicalDispatchResult(result: AgentProcessResult, prepared: PreparedLaunch): AgentProcessResult {
+  if (!prepared.customReservation?.replica) { return result; }
+  return { ...result, model: prepared.model, telemetry: result.telemetry && { ...result.telemetry, model: prepared.model } };
+}
+
 function attributeDispatchResult(result: AgentProcessResult, runId: string | undefined): AgentProcessResult {
   const providerResources = providerResourceObservation(result.telemetry, { provider: result.provider, model: result.model });
   return { ...result, ...(runId ? { runId } : {}), providerResources };
+}
+
+function announceReplicaBinding(prepared: PreparedLaunch, deps: LaunchPreparedDeps): void {
+  const replica = prepared.customReservation?.replica;
+  if (!replica) { return; }
+  assertReplicaLauncher(prepared, prepared.customReservation?.replicaPool ?? [replica]);
+  if (!prepared.model) { throw new Error('Custom replica binding requires a configured logical model'); }
+  deps.log(fmt.status('INFO', `Assigned custom replica ${replica.id} for ${prepared.model} (serving model ${replica.model}).`));
+}
+
+function releaseReplicaBinding(prepared: PreparedLaunch, deps: LaunchPreparedDeps): void {
+  prepared.customReservation?.release();
+  if (prepared.customReservation?.replica) {
+    deps.log(fmt.status('INFO', `Released custom replica ${prepared.customReservation.replica.id}.`));
+  }
+}
+
+/** Dispatch the prepared launch and observe spawn settling; null when the dispatch is refused. */
+async function dispatchAndObserve(prepared: PreparedLaunch, deps: LaunchPreparedDeps, chosen: string,
+  recording: LaunchRecording, mapped: boolean) {
+  const launch = dispatchPrepared(prepared, deps, chosen, recording.session);
+  const { refused, settled } = await observeDispatch(launch, mapped || Boolean(prepared.admitSpawn));
+  if (refused) { return null; }
+  const evidence = launch.resultPromise ? settled : launch.result;
+  const started = !mapped || launch.execution.spawned || startedInProcess(evidence);
+  return { launch, settled, started };
 }
 
 /** Run the launcher, announce the invocation, and await the result. */
@@ -362,17 +395,16 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
   const mapped = Boolean(prepared.recheckRouteFallback || prepared.mappedRoutes);
   let started = !mapped;
   try {
+    announceReplicaBinding(prepared, deps);
     recording = await prepareLaunchRecording(prepared, deps, chosen, attempt);
     if (!recording) { return null; }
     if (prepared.recheckRouteFallback && !await prepared.recheckRouteFallback()) {
       return null;
     }
-    const launch = dispatchPrepared(prepared, deps, chosen, recording.session);
-    const { invocation, execution, resultPromise } = launch;
-    const { refused, settled } = await observeDispatch(launch, mapped || Boolean(prepared.admitSpawn));
-    if (refused) { return null; }
-    const evidence = resultPromise ? settled : launch.result;
-    started = !mapped || execution.spawned || startedInProcess(evidence);
+    const observed = await dispatchAndObserve(prepared, deps, chosen, recording, mapped);
+    if (!observed) { return null; }
+    const { launch, settled } = observed;
+    started = observed.started;
     let runId: string | undefined;
     try {
       runId = await reportDispatch(launch, prepared, deps, chosen, recording, started);
@@ -390,10 +422,10 @@ export async function launchPrepared(prepared: PreparedLaunch, deps: LaunchPrepa
       result = launch.lastInvocationResult?.();
       throw error;
     }
-    result = attributeDispatchResult(result, runId);
-    return { invocation, result, started };
+    result = attributeDispatchResult(logicalDispatchResult(result, prepared), runId);
+    return { invocation: launch.invocation, result, started };
   } finally {
-    prepared.customReservation?.release();
-    await finishLaunchRecording(recording, started, result);
+    releaseReplicaBinding(prepared, deps);
+    await finishLaunchRecording(recording, started, result && logicalDispatchResult(result, prepared));
   }
 }

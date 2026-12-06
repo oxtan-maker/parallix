@@ -46,6 +46,8 @@ export interface PiWorkerRequest {
   resume?: boolean;
   sessionId?: string | null;
   model?: string | null;
+  replicaModels?: readonly string[];
+  previousModelOnly?: boolean;
   maxTransientRetries?: number;
   teeOptions?: {
     stdoutSink?: RenderSink;
@@ -249,8 +251,8 @@ export async function startPiWorker(request: PiWorkerRequest, invocation: { comm
       // The confined launcher patches the real child; a protocol double omits the tree helpers.
       if (request.teeOptions?.admitSpawn) { request.teeOptions.onHostSpawn?.(child as SupervisedChild); }
       else { request.teeOptions?.onSpawn?.(child as SupervisedChild); }
-      const { prompt, worktree, resume, sessionId, model, maxTransientRetries } = request;
-      child.send({ kind: 'run', request: { prompt, worktree, resume, sessionId, model, maxTransientRetries } });
+      const { prompt, worktree, resume, sessionId, model, maxTransientRetries, replicaModels, previousModelOnly } = request;
+      child.send({ kind: 'run', request: { prompt, worktree, resume, sessionId, model, maxTransientRetries, replicaModels, previousModelOnly } });
     } catch (error) { onError(error as Error); }
   });
 }

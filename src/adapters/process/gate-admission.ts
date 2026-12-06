@@ -1,6 +1,6 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import type { GateAdmissionPort, GateAdmissionRun } from '../../application/ports/gate-admission.js';
-import type { CustomAgentLeaseRepository } from '../../application/ports/custom-agent-admission.js';
+import type { CustomAgentLeaseRepository, CustomLeaseAcquisition } from '../../application/ports/custom-agent-admission.js';
 import { waitForAdmission, type AdmissionWaitPolicy } from './admission-wait.js';
 import { isSameLiveProcess, processIdentity } from './process-liveness.js';
 import { gateDescendants, isLiveProcessGroup } from './process-group-liveness.js';
@@ -53,7 +53,7 @@ export class SharedGateAdmission implements GateAdmissionPort {
       if (!owner) { throw new Error('Cannot establish verification owner identity'); }
       leases = await this.leases(partition);
       controller.signal.throwIfAborted();
-      const admitted = await waitForAdmission<string>(
+      const admitted = await waitForAdmission<CustomLeaseAcquisition>(
         () => leases!.acquire(root, capacity, owner),
         gateAdmissionPolicy(partition),
         { signal: controller.signal },
@@ -62,7 +62,7 @@ export class SharedGateAdmission implements GateAdmissionPort {
         controller.signal.throwIfAborted();
         throw new Error(`Verification admission closed for ${partition} after ${admitted.attempts} attempts`);
       }
-      lease = admitted.value;
+      lease = admitted.value.leaseId;
       controller.signal.throwIfAborted();
       return await action({
         signal: controller.signal,

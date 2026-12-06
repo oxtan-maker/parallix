@@ -1,3 +1,9 @@
+import { DatabaseSync } from 'node:sqlite';
+import { createMissionApplicationServices } from '../../../../src/composition/mission-services.js';
+import { missionId, missionLabel } from '../../../../src/domain/mission.js';
+import { clearOperatorStateCache } from '../../../../src/adapters/sqlite/adapter-factory.js';
+import { closeMeasurementStores } from '../../../../src/adapters/sqlite/measurement-store.js';
+import { piSdkFixture } from '../../../helpers/pi-sdk-fixture.js';
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -315,6 +321,98 @@ test('a refused prepared launch settles its reservation without invoking a provi
   }, 'custom', 1), /stale recovery/);
   assert.equal(launches, 0);
   assert.equal(releases, 1);
+});
+
+test('a pooled Pi launch holds the lease through the prompt and attributes persisted usage and history to the logical model (px-0103.02)', async t => {
+  const { launchPrepared } = await import('../../../../src/adapters/agents/agent-launch-process.js');
+  const pi = await import('../../../../src/adapters/agents/pi.js');
+  const { recordDraftStats } = await import('../../../../src/adapters/cli/commands/draft-telemetry.js');
+  const { worktree } = setup('pipe');
+  const home = path.join(worktree, '.home');
+  const configuration = resolveConfiguration({ PARALLIX_HOME: home });
+  t.after(async () => { closeMeasurementStores(); await clearOperatorStateCache(); });
+  const databasePath = path.join(home, 'parallix.db');
+  const services = await createMissionApplicationServices(worktree, { databasePath, configuration });
+  const intake = await services.intake.execute({
+    missionId: missionId('task-7'), repositoryId: services.repositoryId, title: 'Pooled launch fixture',
+    labels: [missionLabel('ai_sdlc')], operationId: 'pooled-launch-fixture', capabilities: new Set(['mission:intake']),
+  });
+  assert.equal(intake.status, 'completed');
+  const serving = { id: 'serving-model-v1', provider: 'local' };
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let released = false;
+  pi.__setSdkForTest(piSdkFixture({
+    AuthStorage: { create: () => ({}) },
+    ModelRegistry: { create: () => ({ find: () => serving, getAll: () => [serving] }) },
+    SessionManager: { create: () => ({}) },
+    getAgentDir: () => worktree,
+    SettingsManager: { create: () => ({}) },
+    DefaultResourceLoader: class { async reload() {} },
+    createAgentSession: async options => {
+      assert.equal(options.model, serving);
+      return { session: {
+        model: serving, sessionId: 'native-session',
+        subscribe: () => () => {},
+        getSessionStats: () => ({ tokens: { input: 7 }, toolCalls: 2 }),
+        async prompt() { entered.resolve(); await finish.promise; },
+      } };
+    },
+  }));
+  t.after(() => pi.__setSdkForTest(null));
+  const pending = launchPrepared({
+    launcher: pi.startPiAgent, runner: 'pi',
+    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null, sessionRouteKey: undefined,
+    actualPrompt: 'fixture', model: 'logical-model', watchdogConfig: null, effectiveProfile: null, nativeSandbox: false,
+    customReservation: { replica: { id: 'gpu0', model: 'local/serving-model-v1', capacity: 1 }, bindChild: () => {}, release: () => { released = true; } },
+  }, { configuration, step: 'draft', slug: 'task-7', worktree, role: null, stdinPolicy: 'inherit',
+    onLaunch: undefined, unrefChild: false, log: () => {} }, 'custom', 1);
+  try {
+    await Promise.race([entered.promise, pending.then(() => assert.fail('launch settled before prompting'))]);
+    assert.equal(released, false);
+  } finally { finish.resolve(); }
+  const launched = await pending;
+  assert.ok(launched?.result.runId);
+  assert.equal(released, true);
+  assert.equal(launched.result.model, 'logical-model');
+  assert.equal(launched.result.telemetry?.model, 'logical-model');
+  const history = record(worktree, launched.result.runId);
+  assert.equal(history.configuredModel, 'logical-model');
+  assert.equal(history.resources.provider.model, 'logical-model');
+
+  const logs: string[] = [];
+  recordDraftStats({ configuration, slug: 'task-7', rootDir: worktree, agentFamily: 'custom', result: launched.result, log: line => logs.push(line) });
+  assert.match(logs.join('\n'), /model=logical-model input_tokens=7 tool_calls=2/);
+  const db = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT model, input_tokens, tool_calls FROM usage_statistics').get();
+    assert.equal(row?.model, 'logical-model');
+    assert.equal(row?.input_tokens, 7);
+    assert.equal(row?.tool_calls, 2);
+  } finally { db.close(); }
+});
+
+test('pooled dispatch rejects OpenCode, replacement launchers and incompatible runner qualifiers (px-0103.02)', async () => {
+  const { launchPrepared } = await import('../../../../src/adapters/agents/agent-launch-process.js');
+  const { startPiAgent } = await import('../../../../src/adapters/agents/pi.js');
+  const replacement = () => assert.fail('unverified launcher must never start');
+  const prepared = {
+    agentEnv: {}, resume: false, sessionId: null, launchSessionMarkerPort: undefined, sessionRole: null, sessionRouteKey: undefined,
+    actualPrompt: 'fixture', model: 'logical-model', watchdogConfig: null, effectiveProfile: null, nativeSandbox: false,
+  };
+  const deps = { configuration: resolveConfiguration({}), step: 'execute', slug: 'task-7', worktree: undefined,
+    role: null, stdinPolicy: 'inherit' as const, onLaunch: undefined, unrefChild: false, log: () => {} };
+  let released = 0;
+  for (const [runner, launcher, provider, diagnostic] of [
+    ['opencode', replacement, undefined, /require the Pi launcher/],
+    ['pi', replacement, undefined, /require the Pi launcher/],
+    ['pi', startPiAgent, 'opencode', /requires runner opencode/],
+  ] as const) {
+    await assert.rejects(launchPrepared({ ...prepared, runner, launcher, customReservation: {
+      replica: { id: 'one', model: 'serving', capacity: 1, provider }, bindChild() {}, release() { released++; },
+    } }, deps, 'custom', 1), diagnostic);
+  }
+  assert.equal(released, 3);
 });
 
 test('a persisted workflow outcome stops a lingering agent without launching fallback work (TASK-2830)', async () => {

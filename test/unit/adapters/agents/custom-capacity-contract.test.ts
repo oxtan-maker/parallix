@@ -8,7 +8,7 @@ import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { initCustomAdmissionState, tryAcquireCustomCapacity, resetCustomCapacity } from '../../../../src/adapters/agents/custom-capacity.js';
+import { initCustomAdmissionState, tryAcquireCustomCapacity, resetCustomCapacity, type CustomCapacityReservation } from '../../../../src/adapters/agents/custom-capacity.js';
 import { clearCustomAdmissionStateCache } from '../../../../src/adapters/sqlite/custom-admission-state.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { processIdentity, isSameLiveProcess } from '../../../../src/adapters/process/process-liveness.js';
@@ -40,7 +40,7 @@ describe('Custom capacity lease liveness identity', () => {
 describe('Replica-pool capacity enforcement', () => {
   test('admission fills distinct replicas in pool order under either overall policy (px-0103.01)', async t => {
     const root = registeredMkdtemp('custom-capacity-pool-');
-    const reservations: { release(): void }[] = [];
+    const reservations: CustomCapacityReservation[] = [];
     const config = resolveConfiguration({ PARALLIX_CUSTOM_ADMISSION_HOME: root });
     t.after(async () => {
       for (const reservation of reservations) reservation.release();
@@ -68,8 +68,44 @@ describe('Replica-pool capacity enforcement', () => {
       const ids = await db.query<{ replica_id: string }>('SELECT replica_id FROM custom_agent_leases ORDER BY rowid');
       assert.deepEqual(ids.map(row => row.replica_id), maxConcurrentCustom === undefined
         ? ['replica-a', 'replica-b', 'replica-b'] : ['replica-a', 'replica-b']);
+      // Stickiness (px-0103.02): the reservation exposes the allocated replica so the launch path can bind the serving model.
+      assert.ok(reservations.every(r => r.replica && typeof r.replica.id === 'string' && typeof r.replica.model === 'string'));
       for (const reservation of reservations.splice(0)) reservation.release();
     }
+  });
+
+  test('continuation prefers a free previous replica and immediately falls back when it is full (px-0103.02)', async t => {
+    const root = registeredMkdtemp('custom-capacity-preference-');
+    const config = resolveConfiguration({ PARALLIX_CUSTOM_ADMISSION_HOME: root });
+    const reservations: CustomCapacityReservation[] = [];
+    t.after(async () => {
+      for (const reservation of reservations) reservation.release();
+      await clearCustomAdmissionStateCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      adapters: { agents: { maxConcurrentCustom: 2, replicaPools: { logical: [
+        { id: 'first', model: 'serving-a', capacity: 1 },
+        { id: 'previous', model: 'serving-b', capacity: 1 },
+      ] } } },
+    }));
+    const acquire = async () => {
+      const reservation = await tryAcquireCustomCapacity(root, config, 'logical', 'previous');
+      assert.ok(reservation);
+      reservations.push(reservation);
+      return reservation;
+    };
+    const previous = await acquire();
+    assert.equal(previous.replica?.id, 'previous');
+    const { db } = await initCustomAdmissionState(config);
+    await db.execute("UPDATE custom_agent_leases SET child_pid = ?, child_start_id = ? WHERE replica_id = ?", [
+      process.pid, 'stale-child-identity', 'previous',
+    ]);
+    // While the launcher is alive, an exited child cannot free the pooled slot.
+    const fallback = await acquire();
+    assert.equal(fallback.replica?.id, 'first');
+    previous.release();
+    assert.equal((await acquire()).replica?.id, 'previous');
   });
 
   test('replica capacity one rejects a second lease below the overall limit (px-0103)', async (t) => {

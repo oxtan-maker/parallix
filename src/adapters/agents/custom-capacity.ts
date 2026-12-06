@@ -57,19 +57,36 @@ export async function waitForCustomCapacity(
   return admitted.value.reservation;
 }
 
-export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration, model?: string): Promise<CustomCapacityReservation | null> {
-  const { repositoryRoot, capacity } = resolveCustomAdmission(configuration?.agents.customAdmissionRepository ?? rootDir);
-  const pool = resolveReplicaPool(repositoryRoot, model);
+/**
+ * The replica pool is the requesting checkout's serving-topology declaration: it must
+ * resolve from the same configuration that resolves the logical model, or a mission
+ * worktree that declares a pool the canonical checkout has not yet merged would launch
+ * the bare logical model (px-0103.02). Lease identity and overall capacity stay canonical.
+ */
+export function customReplicaPool(rootDir: string | undefined, configuration: ParallixConfiguration, model: string | undefined) {
+  return resolveReplicaPool(configuration.agents.customAdmissionRepository ?? rootDir ?? process.cwd(), model);
+}
+
+export async function tryAcquireCustomCapacity(rootDir?: string, configuration?: ParallixConfiguration, model?: string,
+  preferredReplica?: string): Promise<CustomCapacityReservation | null> {
+  const admissionRoot = configuration?.agents.customAdmissionRepository ?? rootDir;
+  const { repositoryRoot, capacity } = resolveCustomAdmission(admissionRoot);
+  const pool = resolveReplicaPool(admissionRoot ?? process.cwd(), model);
   // When no overall limit and no pool, admission is unlimited.
   if (!Number.isFinite(capacity) && !pool) { return { bindChild() {}, release() {} }; }
   const launcher = processIdentity(process.pid);
   if (!launcher) { throw new Error('Cannot establish launcher process identity for custom-agent admission'); }
   const { db, leaseDb } = await initCustomAdmissionState(configuration);
   const leases = new SqliteCustomAgentLeaseRepository(db, 'agents', leaseDb);
-  const leaseId = await leases.acquire(repositoryRoot, capacity, launcher, pool);
-  if (!leaseId) { return null; }
+  const preferred = pool?.find(replica => replica.id === preferredReplica);
+  const candidates = preferred && pool ? [preferred, ...pool.filter(replica => replica !== preferred)] : pool;
+  const acquisition = await leases.acquire(repositoryRoot, capacity, launcher, candidates);
+  if (!acquisition) { return null; }
+  const { leaseId } = acquisition;
+  const replica = pool?.find(candidate => candidate.id === acquisition.replica?.id);
   let released = false;
   return {
+    ...(replica ? { replica, replicaPool: pool } : {}),
     bindChild(_pid) {
       if (!released && _pid) {
         const child = processIdentity(_pid);

@@ -266,6 +266,19 @@ describe("SQLite schema and migration runner", () => {
       assert.ok(tableNames.includes('ui_preferences'), 'ui_preferences table should exist');
       assert.ok(tableNames.includes('operational_history'), 'operational_history table should exist');
       assert.ok(tableNames.includes('schema_migrations'), 'schema_migrations table should exist');
+
+      // Replica affinity uses the existing admission table and Pi transcript (px-0103.02).
+      const columns = async (table: string) => (await db.query<{ name: string }>(`PRAGMA table_info(${table})`)).map(column => column.name);
+      assert.deepEqual(await columns('usage_statistics'), [
+        'id', 'date', 'repo', 'mission', 'classification', 'implementer', 'pr_fix_rounds', 'provider', 'model',
+        'implementer_agent', 'reviewer_agent', 'stage', 'input_tokens', 'output_tokens', 'cached_tokens', 'context_tokens',
+        'tool_calls', 'openai_usage_before', 'openai_usage_after', 'openai_usage_delta', 'duration_minutes', 'cost_usd',
+        'actor_key', 'thoughts_tokens', 'run_id',
+      ]);
+      assert.deepEqual(await columns('session_markers'), [
+        'repository_id', 'mission_id', 'role', 'agent', 'last_launched', 'session_id', 'updated_at', 'route_key',
+      ]);
+      assert.deepEqual(await columns('operational_history'), ['id', 'event_type', 'event_data', 'created_at']);
     } finally {
       await db.close();
       cleanupTempDir(dir);

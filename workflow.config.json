@@ -6,12 +6,18 @@
   "adapters": {
     "tasks": { "provider": "backlog-md", "storage": "backlog", "stateMap": "config/state-map.json" },
     "agents": {
-      "maxConcurrentCustom": 1,
-      "models": { "codex": "gpt-6.2-sol" },
+      "maxConcurrentCustom": 2,
+      "models": { "codex": "gpt-6.2-sol", "custom": "qwen4-35b-a3b" },
       "runners": { "custom": "pi" },
       "routes": [
         { "agent": "opencode", "provider": "opencode", "model": "deepseek-v4.1-flash-free" }
       ],
+      "replicaPools": {
+        "qwen4-35b-a3b": [
+          { "id": "qwen4-gpu0", "model": "vllm/qwen4-gpu0", "capacity": 1 },
+          { "id": "qwen4-gpu1", "model": "vllm/qwen4-gpu1", "capacity": 1 }
+        ]
+      },
       "subagents": { "maxParallel": 2 }
     },
     "missions": {

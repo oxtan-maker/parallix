@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { CustomAgentLeaseRepository, ReplicaCapacity } from '../../application/ports/custom-agent-admission.js';
+import type { CustomAgentLeaseRepository, CustomLeaseAcquisition, ReplicaCapacity } from '../../application/ports/custom-agent-admission.js';
 import type { ProcessIdentity } from '../../application/ports/process-identity.js';
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
 import { gateDescendants, isLiveProcessGroup } from '../process/process-group-liveness.js';
@@ -21,7 +21,7 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
   constructor(private readonly _db: SqliteDatabaseAdapter, private readonly resource = 'agents',
     private readonly leaseDb: SqliteDatabaseAdapter = _db) {}
 
-  async acquire(repositoryRoot: string, capacity: number, launcher: ProcessIdentity, pool?: readonly ReplicaCapacity[]): Promise<string | null> {
+  async acquire(repositoryRoot: string, capacity: number, launcher: ProcessIdentity, pool?: readonly ReplicaCapacity[]): Promise<CustomLeaseAcquisition | null> {
     try {
       await this._db.beginImmediateTransaction({ independent: true });
     } catch (error) {
@@ -46,7 +46,7 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
         selected?.id ?? null, selected?.capacity ?? null, launcher.pid, launcher.startId, new Date().toISOString(), this.resource,
       ]);
       await this._db.commitTransaction();
-      return leaseId;
+      return { leaseId, replica: selected ?? null };
     } catch (error) {
       await this._db.rollbackTransaction();
       if (sqliteBusy(error)) { return null; }
@@ -62,11 +62,7 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
     const replicas = new Map<string, { count: number; limit: number }>();
     const verification = this.resource.startsWith('verification');
     for (const row of rows) {
-      const live = row.child_pid !== null ? isSameLiveProcess(row.child_pid, row.child_start_id) : isSameLiveProcess(row.launcher_pid, row.launcher_start_id);
-      const groups = verification
-        ? await this._db.query<{ pid: number; start_id: string }>('SELECT pid, start_id FROM admission_process_groups WHERE lease_id = ?', [row.lease_id]) : [];
-      const descendants = verification && !live ? gateDescendants(row.lease_id) : [];
-      if (!live && descendants.length === 0 && !groups.some(group => isLiveProcessGroup(group.pid, group.start_id))) {
+      if (!await this.leaseStillLive(row, verification)) {
         await this._db.execute(RELEASE_LEASE_SQL, [row.lease_id]);
         continue;
       }
@@ -80,6 +76,19 @@ export class SqliteCustomAgentLeaseRepository implements CustomAgentLeaseReposit
       }
     }
     return { overallLimit, liveCount, replicas };
+  }
+
+  private async leaseStillLive(row: LeaseRow, verification: boolean): Promise<boolean> {
+    const childLive = row.child_pid !== null && isSameLiveProcess(row.child_pid, row.child_start_id);
+    // A pooled launcher owns the slot until it settles, including gaps between children.
+    const launcherOwnsLease = row.child_pid === null || row.replica_id !== null;
+    const live = childLive || launcherOwnsLease && isSameLiveProcess(row.launcher_pid, row.launcher_start_id);
+    if (live) { return true; }
+    const groups = verification
+      ? await this._db.query<{ pid: number; start_id: string }>('SELECT pid, start_id FROM admission_process_groups WHERE lease_id = ?', [row.lease_id]) : [];
+    const descendants = verification ? gateDescendants(row.lease_id) : [];
+    return descendants.length > 0
+      || groups.some(group => isLiveProcessGroup(group.pid, group.start_id));
   }
 
   bindChild(leaseId: string, child: {pid: number; startId: string | null}): void {

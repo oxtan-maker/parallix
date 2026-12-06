@@ -1,6 +1,6 @@
 import { failureReason, failureReasonFromCause, recognizedFailureReason, StructuredFailure } from '../../domain/failure-reason.js';
 import { splitProviderModel } from '../../domain/agents.js';
-import type { PiSdk, PiSessionFactory, PiSessionOptions, PiModelRegistry, PiModelRegistryConstructor, PiStats, PiSession, PiStreamEvent, PiMessage } from './pi-sdk-types.js';
+import type { PiSdk, PiSessionFactory, PiSessionOptions, PiModel, PiModelRegistry, PiModelRegistryConstructor, PiStats, PiSession, PiStreamEvent, PiMessage } from './pi-sdk-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import type { SessionMarkerPort } from '../../application/domain-ports.js';
@@ -105,6 +105,59 @@ async function createSessionManager(
   return sdk.SessionManager.create(worktree);
 }
 
+async function previousPiModel(sdk: PiSdk, worktree: string, sessionId?: string | null) {
+  const match = (await sdk.SessionManager.list(worktree)).find(session => session.id === sessionId);
+  if (!match) { return undefined; }
+  const manager = sdk.SessionManager.open(match.path, undefined, worktree) as {
+    getBranch?(): { type: string; message?: { role: string; provider?: string; model?: string; stopReason?: string } }[];
+  };
+  const last = manager.getBranch?.().findLast(entry => entry.type === 'message'
+    && entry.message?.role === 'assistant' && entry.message.stopReason !== 'error'
+    && entry.message.stopReason !== 'aborted')?.message;
+  return last?.model && last.provider ? { id: last.model, provider: last.provider } : undefined;
+}
+
+function resolveReplicaModel(registry: PiModelRegistry, reference: string) {
+  const route = splitProviderModel(reference);
+  const models = route ? [registry.find(route.provider, route.model)].filter(Boolean)
+    : registry.getAll().filter(candidate => candidate.id === reference);
+  if (models.length !== 1 || !models[0]?.provider) {
+    throw new Error(`Pi replica model must resolve to one provider and model: ${reference}`);
+  }
+  return { target: models[0], provider: models[0].provider };
+}
+
+async function bindReplicaSession(sdk: PiSdk, options: PiSessionOptions, registry: PiModelRegistry,
+  model: string, replicaModels: readonly string[]) {
+  const resolved = replicaModels.map(reference => {
+    const { target, provider } = resolveReplicaModel(registry, reference);
+    if (options.modelRuntime?.getPhysicalModel && !options.modelRuntime.getPhysicalModel(provider, target.id)) {
+      throw new Error(`Pi replica model must resolve to a directly served model: ${reference}`);
+    }
+    return target;
+  });
+  const targets = new Set(resolved.map(target => JSON.stringify([target.provider, target.id])));
+  if (targets.size !== replicaModels.length) { throw new Error('Pi replica pool must use distinct serving models'); }
+  options.model = resolved[replicaModels.indexOf(model)];
+  if (!options.model) { throw new Error(`Pi allocated model is missing from the replica pool: ${model}`); }
+  if (!sdk.getAgentDir || !sdk.SettingsManager || !sdk.DefaultResourceLoader) {
+    throw new Error('Pi SDK cannot disable extensions for a replica-bound session');
+  }
+  const agentDir = sdk.getAgentDir();
+  options.settingsManager = sdk.SettingsManager.create(options.cwd, agentDir);
+  options.resourceLoader = new sdk.DefaultResourceLoader({
+    cwd: options.cwd, agentDir, settingsManager: options.settingsManager, noExtensions: true,
+    extensionsOverride: loaded => ({ ...loaded, extensions: [] }),
+  });
+  await options.resourceLoader.reload();
+}
+
+function assertPiBinding(expected: PiModel | undefined, actual: PiModel | undefined) {
+  if (!expected || expected.id !== actual?.id || expected.provider !== actual.provider) {
+    throw new Error(`Pi session did not bind the allocated model ${expected?.provider}/${expected?.id}`);
+  }
+}
+
 /**
  * Build SDK options across the supported Pi SDK API shapes. Pi 0.80.6 exposes
  * AuthStorage/ModelRegistry.create(), while later 0.80 releases expose a
@@ -117,9 +170,13 @@ async function createSdkSessionOptions(
   worktree: string,
   sessionManager: unknown,
   model: string | null,
+  replicaModels?: readonly string[],
 ) {
   const sdkOptions: PiSessionOptions = { cwd: worktree, sessionManager };
-  if (!model) { return sdkOptions; }
+  if (!model) {
+    if (replicaModels) { throw new Error('Pi replica binding requires an allocated model'); }
+    return sdkOptions;
+  }
 
   let modelRegistry: PiModelRegistry | null = null;
   if (sdk.AuthStorage?.create && sdk.ModelRegistry?.create) {
@@ -135,6 +192,10 @@ async function createSdkSessionOptions(
   }
 
   if (!modelRegistry) { throw new Error(`Pi SDK cannot resolve the requested model: ${model}`); }
+  if (replicaModels) {
+    await bindReplicaSession(sdk, sdkOptions, modelRegistry, model, replicaModels);
+    return sdkOptions;
+  }
   const qualifiedModel = splitProviderModel(model);
   if (qualifiedModel) {
     sdkOptions.model = modelRegistry.find(qualifiedModel.provider, qualifiedModel.model);
@@ -247,6 +308,23 @@ function piResult(session: PiSession | null, state: PiRunState, error: unknown, 
   };
 }
 
+/** Publish the resolved model and session before the first token, then again
+ * as the session's usage moves: a shutdown that stops this worker must not
+ * lose what it had already observed, even when the final result never lands. */
+function publishSessionStart(created: Awaited<ReturnType<PiSessionFactory>>, session: PiSession,
+  usage: { baseline: PiStats | null }, onObserved: ((observation: PiWorkerObservation) => void) | undefined,
+  renderer: AgentStreamRenderer) {
+  usage.baseline ??= sessionValue(() => created.session.getSessionStats?.(), {});
+  const observations = createObservationPublisher(created.session, usage.baseline as PiStats, onObserved);
+  observations.publish();
+  renderer.render([{ kind: 'system', model: session.model?.id || null, sessionId: session.sessionId || null,
+    tools: sessionValue(() => created.session.getActiveToolNames?.().length, null) }]);
+  if (created.modelFallbackMessage) {
+    renderer.render([{ kind: 'diagnostic', text: created.modelFallbackMessage, isError: false }]);
+  }
+  return observations;
+}
+
 async function runPiSession(
   createSession: PiSessionFactory, sdkOptions: PiSessionOptions, prompt: string,
   watchdog: ReturnType<typeof createOutputWatchdog>, renderer: AgentStreamRenderer,
@@ -260,22 +338,13 @@ async function runPiSession(
   try {
     const created = await createSession(sdkOptions);
     session = created.session;
-    usage.baseline ??= sessionValue(() => created.session.getSessionStats?.(), {});
-    // Publish the resolved model and session before the first token, then again
-    // as the session's usage moves: a shutdown that stops this worker must not
-    // lose what it had already observed, even when the final result never lands.
-    const observations = createObservationPublisher(created.session, usage.baseline as PiStats, onObserved);
-    observations.publish();
-    renderer.render([{ kind: 'system', model: session.model?.id || null, sessionId: session.sessionId || null,
-      tools: sessionValue(() => created.session.getActiveToolNames?.().length, null) }]);
-    if (created.modelFallbackMessage) {
-      renderer.render([{ kind: 'diagnostic', text: created.modelFallbackMessage, isError: false }]);
-    }
+    if (sdkOptions.resourceLoader) { assertPiBinding(sdkOptions.model, session.model); }
+    const observations = publishSessionStart(created, session, usage, onObserved, renderer);
     unsubscribe = subscribePiEvents(session, watchdog, renderer, state, observations.republish);
     prompting = session.prompt(prompt);
     await (interruptSignal ? untilInterrupted(prompting, interruptSignal) : prompting);
     if (state.settleError) { throw state.settleError; }
-    const result = piResult(session, state, null, attempts, startedAt, usage.baseline);
+    const result = piResult(session, state, null, attempts, startedAt, usage.baseline || {});
     if (!state.assistantText && result.stdout) { renderer.render([{ kind: 'text', text: result.stdout, agent: null }]); }
     return result;
   } catch (error: unknown) {
@@ -360,6 +429,7 @@ function subscribePiEvents(session: PiSession, watchdog: { noteOutput: () => voi
 export async function runPiSdk(request: {
   configuration?: ParallixConfiguration;
   prompt: string; worktree: string; resume?: boolean; sessionId?: string | null; model?: string | null;
+  replicaModels?: readonly string[]; previousModelOnly?: boolean;
   maxTransientRetries?: number; stdoutSink?: RenderSink; noOutputWatchdog?: NoOutputWatchdog | null;
   clearStaleMarker: () => Promise<void>;
   onObserved?: (_observation: PiWorkerObservation) => void;
@@ -370,11 +440,16 @@ export async function runPiSdk(request: {
   const watchdog = createOutputWatchdog(request.noOutputWatchdog, { command: 'pi', args: [] });
   try {
     const sdk = await loadSdk();
+    if (request.previousModelOnly) {
+      const previous = await previousPiModel(sdk, request.worktree, request.sessionId);
+      const { stats: _stats, ...result } = piResult(null, { assistantText: '', settleError: null }, null, 0, startedAt);
+      return { ...result, model: previous?.id, provider: previous?.provider ?? 'pi' };
+    }
     const manager = await createSessionManager(sdk, request.worktree, request.resume ?? false, request.sessionId ?? null, async () => {
       await request.clearStaleMarker();
       renderer.render([{ kind: 'diagnostic', text: '· stored Pi session is unavailable; starting a fresh session', isError: false }]);
     });
-    const options = await createSdkSessionOptions(sdk, request.worktree, manager, request.model ?? null);
+    const options = await createSdkSessionOptions(sdk, request.worktree, manager, request.model ?? null, request.replicaModels);
     const result = await runPiAttempts(_createAgentSession || sdk.createAgentSession, options, request.prompt,
       watchdog, renderer, request.maxTransientRetries ?? 1, startedAt, request.resume ?? false,
       request.onObserved, request.interruptSignal);

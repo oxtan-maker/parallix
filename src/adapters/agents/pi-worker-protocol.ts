@@ -3,7 +3,7 @@ import type { runPiSdk } from './pi-session-runtime.js';
 /** Set by the supervisor when it launches the worker in a dedicated POSIX process group. */
 export const PI_WORKER_ISOLATED_GROUP = 'PARALLIX_PI_WORKER_ISOLATED_GROUP';
 
-export type PiWorkerPayload = Pick<Parameters<typeof runPiSdk>[0], 'prompt' | 'worktree' | 'resume' | 'sessionId' | 'model' | 'maxTransientRetries'>;
+export type PiWorkerPayload = Pick<Parameters<typeof runPiSdk>[0], 'prompt' | 'worktree' | 'resume' | 'sessionId' | 'model' | 'maxTransientRetries' | 'replicaModels' | 'previousModelOnly'>;
 export type PiWorkerResult = Omit<Awaited<ReturnType<typeof runPiSdk>>, 'signal'> & { signal: NodeJS.Signals | null };
 
 /**

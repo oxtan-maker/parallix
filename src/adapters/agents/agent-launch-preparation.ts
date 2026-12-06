@@ -3,24 +3,25 @@ import { git } from '../git/git.js';
 import * as fmt from "../../application/presentation/cli-format.js";
 import { resolveAgentRouteFallbacks, resolveReviewArtifactDir } from "../config/product-config.js";
 import { withoutDeepInfraCredential } from '../config/deepinfra-environment.js';
-import { RESUME_CAPABLE, resolveNoOutputWatchdogConfig, resolveConfiguredAgentRoute, isDeepInfraStandardRoute, selectDeepInfraFallback, workflowLauncherStatus } from "./launcher-selection.js";
+import { RESUME_CAPABLE, assertReplicaLauncher, resolveNoOutputWatchdogConfig, resolveConfiguredAgentRoute, isDeepInfraStandardRoute, selectDeepInfraFallback, workflowLauncherStatus } from "./launcher-selection.js";
 import { mappedRouteChoices, resolveBlockedRouteFallback } from './agent-route-fallback.js';
 import { DEEPINFRA_STANDARD_KEY, DEEPINFRA_STANDARD_ROUTE } from './agent-config.js';
 import { filterBlockedFallback, type BlockContext } from "./agent-block-selection.js";
-import { resolveSandboxProfile } from "../process/bubblewrap.js";
+import { resolveSandboxProfile, withSandboxProfile } from "../process/bubblewrap.js";
 import { selectConfinement, supportsNativeSandbox, ConfinementBlockedError, isBubblewrapDisabled, isBubblewrapAvailable, BUBBLEWRAP_COMMAND } from "../process/confinement.js";
-import { tryAcquireCustomCapacity, waitForCustomCapacity, type CustomCapacityReservation } from "./custom-capacity.js";
-import { FRESH_SESSION_MARKER_PORT } from "../../application/fresh-session-marker-port.js";
-import type { SessionMarkerPort } from "../../application/domain-ports.js";
+import { customReplicaPool, tryAcquireCustomCapacity, waitForCustomCapacity, type CustomCapacityReservation } from "./custom-capacity.js";
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import type { SessionRole, SessionRouteKey } from "../../domain/session.js";
 import { PinnedAgentUnavailableError, type StartAgentLoopState, type StartAgentLoopDeps, type PreparedLaunch } from './agent-launch-context.js';
 import { isAgentPoolExhaustionError, agentPoolExhaustedError } from './agent-launch-outcome.js';
 import { normalizeSessionRole, defaultSessionMarkerPort, sessionMissionId, sessionAgentFamily, fingerprintSessionRoute } from './agent-launch-authority.js';
-import { agentPolicyStep, agentRouteKey, parseAgentRoute, type AgentRoute } from '../../domain/agents.js';
+import { agentPolicyStep, agentRouteKey, parseAgentRoute, splitProviderModel, type AgentRoute } from '../../domain/agents.js';
 import { deepInfraDispatchObserver } from './deepinfra-dispatch.js';
+import { previousPiSessionModel } from './pi.js';
+import { FRESH_SESSION_MARKER_PORT } from '../../application/fresh-session-marker-port.js';
+import type { SessionMarkerPort } from '../../application/domain-ports.js';
+import type { ServingReplica } from '../../application/ports/custom-agent-admission.js';
+import type { SessionRole, SessionRouteKey } from '../../domain/session.js';
 import { failureReason } from '../../domain/failure-reason.js';
-
 
 function recoveryFallback(candidates: string[], eligible: readonly string[], step: string): string[] {
   return step === 'act-on-review' ? candidates.filter(family => eligible.includes(family)) : candidates;
@@ -238,9 +239,9 @@ export type CustomCapacityAdmission =
  * is eligible, unblocked and launchable, so custom remains available if every
  * alternative later fails.
  */
-export async function admitCustomCapacity(state: StartAgentLoopState, deps: StartAgentLoopDeps, model?: string | null): Promise<CustomCapacityAdmission> {
+export async function admitCustomCapacity(state: StartAgentLoopState, deps: StartAgentLoopDeps, model?: string | null, preferredReplica?: string): Promise<CustomCapacityAdmission> {
   if (deps.pinnedAgent || !CAPACITY_SWITCH_STEPS.has(deps.step)) { return { kind: "wait" }; }
-  const reservation = await tryAcquireCustomCapacity(deps.worktree, deps.configuration, model ?? undefined);
+  const reservation = await tryAcquireCustomCapacity(deps.worktree, deps.configuration, model ?? undefined, preferredReplica);
   if (reservation) { return { kind: "reserved", reservation }; }
 
   const probe: StartAgentLoopState = {
@@ -270,7 +271,6 @@ export async function admitCustomCapacity(state: StartAgentLoopState, deps: Star
   state.chosen = alternative.key;
   return { kind: "switched" };
 }
-
 
 async function resolveLaunchSession(deps: StartAgentLoopDeps, chosen: string, routeKey: SessionRouteKey | undefined, fresh: boolean) {
   const { opts, worktree, slug, role, log } = deps;
@@ -303,6 +303,20 @@ async function resolveLaunchSession(deps: StartAgentLoopDeps, chosen: string, ro
   }
 
   return { resume, sessionId, launchSessionMarkerPort, sessionRole };
+}
+
+async function preferredLaunchReplica(deps: StartAgentLoopDeps, sessionId: string | null, pool: readonly ServingReplica[]) {
+  const { worktree, configuration, env } = deps;
+  if (!sessionId || !worktree) { return undefined; }
+  const profile = resolveSandboxProfile('review', worktree, resolveReviewArtifactDir(worktree), 'custom', configuration);
+  const previous = await withSandboxProfile({ ...profile, writable: [] }, () => previousPiSessionModel({
+    configuration, worktree, env, sessionId,
+  }));
+  if (!previous) { return undefined; }
+  return pool.find(replica => {
+    const route = splitProviderModel(replica.model);
+    return route ? route.provider === previous.provider && route.model === previous.id : replica.model === previous.id;
+  })?.id;
 }
 
 function launchConfinement(family: string, deps: StartAgentLoopDeps) {
@@ -398,15 +412,20 @@ export async function prepareLaunch(state: StartAgentLoopState, deps: StartAgent
   selection: GatedAgent, fresh = false, retainedPrimary?: AgentRoute): Promise<PreparedLaunch | null> {
   const { family: chosen, mappedPrimary } = selection;
   const launch = configuredLaunch(state, deps, selection, retainedPrimary);
+  const freshLaunch = fresh || Boolean(mappedPrimary);
+  const pool = chosen === 'custom' && launch.model ? customReplicaPool(deps.worktree, deps.configuration, launch.model) : undefined;
+  if (pool) { assertReplicaLauncher(launch, pool); }
+  const session = pool ? await resolveLaunchSession(deps, chosen, launch.sessionRouteKey, freshLaunch) : undefined;
+  const preferred = pool && session ? await preferredLaunchReplica(deps, session.sessionId, pool) : undefined;
   let admitted: CustomCapacityReservation | null = null;
   if (chosen === 'custom') {
-    const admission = await admitCustomCapacity(state, deps, selection.configured.model);
+    const admission = await admitCustomCapacity(state, deps, launch.model, preferred);
     if (admission.kind === 'switched') { return null; }
     if (admission.kind === 'reserved') { admitted = admission.reservation; }
   }
   try {
     return await assembleLaunch(state, deps, chosen, admitted, launch,
-      fresh || Boolean(mappedPrimary));
+      freshLaunch, session, preferred);
   } catch (err) {
     admitted?.release();
     throw err;
@@ -419,7 +438,8 @@ function deepInfraReader(configuration: ParallixConfiguration, runner: PreparedL
 
 async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, admitted: CustomCapacityReservation | null,
   launch: Pick<PreparedLaunch, 'launcher' | 'runner' | 'model' | 'configuredProvider' | 'blockRoute' | 'sessionRouteKey' | 'readDeepInfraKey' | 'admitSpawn' | 'dispatchObserver' | 'recheckRouteFallback' | 'mappedRoutes'>,
-  fresh: boolean): Promise<PreparedLaunch | null> {
+  fresh: boolean, pooledSession: Awaited<ReturnType<typeof resolveLaunchSession>> | undefined,
+  preferredReplica: string | undefined): Promise<PreparedLaunch | null> {
   const { step, log, opts, worktree } = deps;
   const { runner, model } = launch;
   const customRunner = chosen === 'custom' ? runner ?? undefined : undefined;
@@ -446,7 +466,7 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
   if (model) {
     log(fmt.status('INFO', `Using configured model for ${fmt.agent(chosen)}: ${model}`));
   }
-  const session = await resolveLaunchSession(deps, chosen, launch.sessionRouteKey, fresh);
+  const session = pooledSession ?? await resolveLaunchSession(deps, chosen, launch.sessionRouteKey, fresh);
 
   const watchdogConfig = resolveNoOutputWatchdogConfig(deps.noOutputWatchdog, step, deps.configuration);
 
@@ -472,7 +492,7 @@ async function assembleLaunch(state: StartAgentLoopState, deps: StartAgentLoopDe
           occurredAt: new Date().toISOString() }, operationId);
       }
       log(fmt.status('INFO', 'Custom-agent capacity is saturated; waiting for an available slot.'));
-    }, root => tryAcquireCustomCapacity(root, deps.configuration, model ?? undefined), undefined, undefined, launch.recheckRouteFallback)
+    }, root => tryAcquireCustomCapacity(root, deps.configuration, model ?? undefined, preferredReplica), undefined, undefined, launch.recheckRouteFallback)
     : null;
   if (chosen === 'custom' && !customReservation) { return null; }
   return { ...launch, agentEnv, ...session, actualPrompt, watchdogConfig, customReservation, effectiveProfile, nativeSandbox };

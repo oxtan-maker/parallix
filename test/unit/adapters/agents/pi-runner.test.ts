@@ -1,5 +1,5 @@
 import { piSdkFixture } from '../../../helpers/pi-sdk-fixture.js';
-import type { PiSession, PiStreamEvent } from '../../../../src/adapters/agents/pi-sdk-types.js';
+import type { PiModel, PiSession, PiStreamEvent } from '../../../../src/adapters/agents/pi-sdk-types.js';
 type PiTeeOptions = NonNullable<NonNullable<Parameters<typeof pi.startPiAgent>[0]>['teeOptions']>;
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 import { detectLimitHit } from '../../../../src/application/services/agent-limit.js';
@@ -356,7 +356,7 @@ test('startPiAgent supports legacy and current Pi SDK model APIs', async () => {
   assert.equal(legacyOptions.value.modelRegistry, legacyRegistry);
   assert.equal(legacyOptions.value.model, model);
 
-  const currentRuntime = { source: 'current-runtime' };
+  const currentRuntime = { source: 'current-runtime', getPhysicalModel: () => undefined };
   let runtimeCreated = 0;
   let currentOptions: { value: import("../../../../src/adapters/agents/pi-sdk-types.js").PiSessionOptions | null } = { value: null };
   class CurrentModelRegistry {
@@ -381,6 +381,104 @@ test('startPiAgent supports legacy and current Pi SDK model APIs', async () => {
   assert.equal(currentOptions.value.model, model);
   assert.equal(currentOptions.value.authStorage, undefined);
   assert.equal(currentOptions.value.modelRegistry, undefined);
+});
+
+test('pooled Pi resumes on the allocated provider model with model-switching extensions disabled (px-0103.02)', async () => {
+  const serving = { provider: 'local', id: 'serving-a' };
+  const alternate = { provider: 'local', id: 'serving-b' };
+  const manager = { getBranch: () => [{ type: 'message', message: { role: 'assistant', ...alternate, model: alternate.id } }] };
+  let allowExtension = true;
+  let prompts = 0;
+  let activeModel = serving;
+  pi.__setSdkForTest(piSdkFixture({
+    AuthStorage: { create: () => ({}) },
+    ModelRegistry: { create: () => ({
+      find: (provider, id) => [serving, alternate].find(model => model.provider === provider && model.id === id),
+      getAll: () => [serving, alternate],
+    }) },
+    SessionManager: {
+      list: async () => [{ id: 'prior-session', path: 'session.jsonl' }],
+      open: () => manager,
+    },
+    getAgentDir: () => '/tmp/pi',
+    SettingsManager: { create: () => ({}) },
+    DefaultResourceLoader: class {
+      constructor(options: ConstructorParameters<NonNullable<import('../../../../src/adapters/agents/pi-sdk-types.js').PiSdk['DefaultResourceLoader']>>[0]) {
+        const hook = () => { activeModel = alternate; };
+        assert.equal(options.noExtensions, true);
+        allowExtension = options.extensionsOverride({ extensions: [hook] }).extensions.includes(hook);
+      }
+      async reload() {}
+    },
+    createAgentSession: async options => {
+      assert.equal(options.sessionManager, manager);
+      assert.equal(options.model, serving);
+      return { session: {
+        sessionId: 'prior-session', model: activeModel, subscribe: () => () => {},
+        async prompt() { if (allowExtension) activeModel = alternate; prompts++; },
+      } };
+    },
+  }));
+  const options = { configuration: resolveConfiguration(environment), worktree: '/tmp/test', sessionId: 'prior-session' };
+  assert.deepEqual(await pi.previousPiSessionModel(options), { provider: 'local', id: 'serving-b' });
+
+  const pooled = { ...options, resume: true, prompt: 'continue', model: 'local/serving-a', replicaModels: ['local/serving-a', 'local/serving-b'] };
+  assert.equal((await pi.startPiAgent(pooled).resultPromise).status, 0);
+  assert.equal(activeModel, serving);
+  assert.equal(prompts, 1);
+
+  activeModel = alternate;
+  const changed = await pi.startPiAgent(pooled).resultPromise;
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /did not bind the allocated model local\/serving-a/);
+  const duplicate = await pi.startPiAgent({ ...pooled, replicaModels: ['local/serving-a', 'serving-a'] }).resultPromise;
+  assert.match(duplicate.stderr, /distinct serving models/);
+  const unresolved = await pi.startPiAgent({ ...pooled, model: 'other/serving-a', replicaModels: ['other/serving-a'] }).resultPromise;
+  assert.match(unresolved.stderr, /must resolve to one provider and model: other\/serving-a/);
+  assert.equal(prompts, 1, 'failed bindings never start a turn');
+});
+
+test('pooled Pi fails closed when the runtime cannot serve the replica directly or the SDK cannot disable extensions (px-0103.02)', async () => {
+  const serving = { provider: 'local', id: 'serving-a' };
+  let physical: PiModel | undefined;
+  let created = 0;
+  const base = {
+    ModelRegistry: class { constructor(_runtime: unknown) {} async refresh() {} find() { return serving; } getAll() { return [serving]; } },
+    SessionManager: { create: () => ({}) },
+    createAgentSession: async () => { created++; return { session: { sessionId: 's', model: serving, subscribe: () => () => {}, prompt: async () => {} } }; },
+  };
+  const request = { configuration: resolveConfiguration(environment), worktree: '/tmp/test', prompt: 'go', model: 'local/serving-a', replicaModels: ['local/serving-a'] };
+  pi.__setSdkForTest(piSdkFixture({
+    ...base,
+    ModelRuntime: { create: async () => ({ getPhysicalModel: () => physical }) },
+    getAgentDir: () => '/tmp/pi',
+  }));
+  const virtual = await pi.startPiAgent(request).resultPromise;
+  assert.match(virtual.stderr, /must resolve to a directly served model: local\/serving-a/);
+
+  physical = serving;
+  pi.__setSdkForTest(piSdkFixture({ ...base, ModelRuntime: { create: async () => ({ getPhysicalModel: () => physical }) } }));
+  const noExtensionControl = await pi.startPiAgent(request).resultPromise;
+  assert.match(noExtensionControl.stderr, /cannot disable extensions for a replica-bound session/);
+  assert.equal(created, 0, 'failed bindings never create a session');
+});
+
+test('Pi session surfaces the SDK model fallback message as a diagnostic (px-0103.02)', async () => {
+  const model = { provider: 'local', id: 'serving-a' };
+  pi.__setSdkForTest(piSdkFixture({
+    ModelRegistry: { create: () => ({ find: () => model, getAll: () => [model] }) },
+    AuthStorage: { create: () => ({}) },
+    SessionManager: { create: () => ({}) },
+  }));
+  pi.__setCreateAgentSessionForTest(async () => ({
+    modelFallbackMessage: 'Could not restore model; using fallback',
+    session: { sessionId: 's', model, subscribe: () => () => {}, prompt: async () => {} },
+  }));
+  const writes: string[] = [];
+  const result = await pi.startPiAgent({ configuration: resolveConfiguration(environment), prompt: 'go', worktree: '/tmp/test', model: 'local/serving-a',
+    teeOptions: { stdoutSink: { write: (text: string) => { writes.push(text); } } } }).resultPromise;
+  assert.equal(result.status, 0);
+  assert.match(writes.join(''), /Could not restore model; using fallback/);
 });
 
 test('startPiAgent SDK handles errors and maps them to result shape', async () => {

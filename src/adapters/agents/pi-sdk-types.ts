@@ -1,5 +1,5 @@
 /** Adapter view of the supported Pi SDK generations. Handles stay SDK-owned. */
-export type PiModel = { id: string };
+export type PiModel = { id: string; provider?: string };
 export type PiStats = {
   assistantMessages?: number; userMessages?: number; toolCalls?: number; toolResults?: number;
   totalMessages?: number; cost?: number;
@@ -47,12 +47,22 @@ export type PiModelRegistryConstructor = {
   create?: (authStorage: unknown) => PiModelRegistry;
 };
 
+interface PiResourceLoader {
+  reload(): Promise<void>;
+}
+
+export interface PiModelRuntime {
+  getPhysicalModel?(_provider: string, _id: string): PiModel | undefined;
+}
+
 export type PiSessionOptions = {
   cwd: string;
   sessionManager: unknown;
   authStorage?: unknown;
   modelRegistry?: PiModelRegistry;
-  modelRuntime?: unknown;
+  modelRuntime?: PiModelRuntime;
+  settingsManager?: unknown;
+  resourceLoader?: PiResourceLoader;
   model?: PiModel;
 };
 
@@ -68,5 +78,14 @@ export interface PiSdk {
   };
   AuthStorage?: { create?: () => unknown };
   ModelRegistry?: PiModelRegistryConstructor | { create: (authStorage: unknown) => PiModelRegistry };
-  ModelRuntime?: { create?: () => Promise<unknown> };
+  ModelRuntime?: { create?: () => Promise<PiModelRuntime> };
+  getAgentDir?: () => string;
+  SettingsManager?: { create(_cwd: string, _agentDir: string): unknown };
+  DefaultResourceLoader?: new (_options: {
+    cwd: string;
+    agentDir: string;
+    settingsManager: unknown;
+    noExtensions: boolean;
+    extensionsOverride: (_loaded: { extensions: unknown[] }) => { extensions: unknown[] };
+  }) => PiResourceLoader;
 }

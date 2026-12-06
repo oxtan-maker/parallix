@@ -8,6 +8,7 @@ import { resolveSandboxProfile } from "../process/bubblewrap.js";
 import type { SessionMarkerPort } from "../../application/domain-ports.js";
 import type { SessionLaunchPolicy, SessionRole, SessionRouteKey } from "../../domain/session.js";
 import type { AgentBlockRoute, AgentRoute } from '../../domain/agents.js';
+import type { CustomCapacityReservation } from "./custom-capacity.js";
 
 
 export interface LaunchResultLike {
@@ -167,7 +168,7 @@ export type PreparedLaunch = {
   configuredProvider?: string;
   blockRoute?: AgentBlockRoute;
   watchdogConfig: ReturnType<typeof resolveNoOutputWatchdogConfig>;
-  customReservation: { release: () => void; bindChild: (_pid?: number) => void } | null;
+  customReservation: CustomCapacityReservation | null;
   effectiveProfile: ReturnType<typeof resolveSandboxProfile> | null;
   nativeSandbox: boolean;
 };
