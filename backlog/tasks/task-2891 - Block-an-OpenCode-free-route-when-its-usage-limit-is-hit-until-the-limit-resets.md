@@ -6,6 +6,7 @@ title: >-
 status: backlog
 assignee: []
 created_date: '2026-12-06 18:36'
+updated_date: '2026-12-06 18:40'
 labels:
   - bug
   - agents
@@ -17,6 +18,7 @@ references:
   - src/application/services/agent-limit.ts
   - src/adapters/agents/opencode.ts
   - docs/config.md
+  - test/unit/adapters/agents/opencode-launch-contract.test.ts
 priority: high
 ---
 
@@ -25,22 +27,26 @@ priority: high
 <!-- SECTION:DESCRIPTION:BEGIN -->
 When the OpenCode free DeepSeek route (opencode/deepseek-v4.1-flash-free) runs out of free usage, Parallix keeps choosing it. An exhausted free route is neither recorded as a usage limit nor blocked, so each new launch is wasted and the operator sees repeated failures or stalls instead of a clear block with a reset time.
 
-Evidence (2026-12-06): OpenCode's server answered every request on the free route with HTTP 429, error type FreeUsageLimitError ("Free usage limit reached..."), and a Retry-After header of 20586 s, which ended exactly at the next 00:00 UTC. The official OpenCode TUI showed the same "Free limit reached" dialog. Because OpenCode treats the 429 as retryable, `opencode run --format json` printed nothing for 60 s, so Parallix would see no output and reroute without writing any block. Parallix's structured provider-failure classification reads status and code only from certain event shapes and has no knowledge of this error type or the Retry-After header.
+Evidence (2026-12-06): OpenCode's server answered every request on the free route with HTTP 429, error type FreeUsageLimitError ("Free usage limit reached..."), and a Retry-After header of 20586 s, which ended exactly at the next 00:00 UTC. The official OpenCode TUI showed the same "Free limit reached" dialog. That run used an old 0.0.0-dev opencode build, where `opencode run --format json` printed nothing for 60 s because OpenCode treats the 429 as retryable. Parallix would then see no output and reroute without writing any block. Parallix's structured provider-failure classification reads status and code only from certain event shapes and has no knowledge of this error type or the Retry-After header.
+
+Supported binary: OpenCode 2.4.4 is the version Parallix now targets. Only 2.x can use the free route, and Parallix launches `opencode run --auto --format json` with the prompt on stdin (the 1.x flags --pure and --dangerously-skip-permissions are gone; docs/config.md documents this). The 60 s silent hang was observed on the old build and has not been re-checked on 2.4.4.
 
 Expected: a free-route usage limit is treated like any other agent usage limit. The exact route is blocked until the limit resets, other OpenCode routes and the paid fallback stay eligible, and `px status` names the blocked route and its expiry. Operators are not asked to configure anything extra.
 
-Context for the implementer: the installed opencode binary matters. PATH resolved a 0.0.0-dev build while v2.4.4 works, and docs/config.md still pins 1.19.6. Start by capturing what the binary Parallix actually resolves emits when the route is limited (stdout events, stderr, exit code, how long it takes), then fix detection at its existing owner instead of adding a second detector. The free route resets daily, so a manual probe only works after 00:00 UTC; use a recorded transcript for tests, not a live call.
+Context for the implementer: start by capturing what OpenCode 2.4.4 actually emits when the free route is limited (stdout events, stderr, exit code, how long it takes), then fix detection at its existing owner instead of adding a second detector. The free route resets daily at 00:00 UTC, so a live probe only works while the limit is active, after the route is used up. Use a recorded transcript for tests, not a live call.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A launch of the OpenCode free route that hits its usage limit ends as a recognized usage-limit failure, not as an unclassified failure or a silent no-output stall.
+- [ ] #1 A launch of the OpenCode free route on OpenCode 2.4.4 that hits its usage limit ends as a recognized usage-limit failure, not as an unclassified failure or a silent no-output stall.
 - [ ] #2 The failure's reset time comes from the provider's Retry-After value; when it is absent, the block ends at the next 00:00 UTC.
 - [ ] #3 After such a failure, automatic selection skips exactly that route until the reset, other OpenCode routes stay selectable, and px status shows the provider, model and expiry of the block.
 - [ ] #4 A launch pinned to the blocked route reports the block and stops instead of retrying.
-- [ ] #5 A recorded limited-route transcript is retained as a failing test on the parent behavior and passes with the fix, in the existing failure-classification or agent-limit suite.
-- [ ] #6 docs/config.md describes the free-route limit behavior, and its OpenCode version guidance matches what was verified.
+- [ ] #5 A recorded limited-route transcript from 2.4.4 is retained as a failing test on the parent behavior and passes with the fix, in the existing failure-classification or agent-limit suite.
+- [ ] #6 docs/config.md describes the free-route limit behavior and its reset.
 <!-- AC:END -->
+
+
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
