@@ -1,13 +1,13 @@
 ---
 id: TASK-2892
-title: >-
-  Let an exact OpenCode route be chosen for draft, refinement and review like
-  for execution
+title: Every configured agent works at every step that chooses an agent
 status: backlog
 assignee: []
 created_date: '2026-12-06 18:47'
+updated_date: '2026-12-06 18:48'
 labels:
   - agents
+  - bug
   - opencode
 dependencies:
   - TASK-2891
@@ -26,25 +26,29 @@ priority: high
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-An operator can pin an exact provider route such as opencode:opencode/deepseek-v4.1-flash-free only when starting execution (`px active --implementer`, and the web start-mission action). Draft, refinement and review accept an agent family only, so every other agent family is chosen the same way at every step while a registered OpenCode route is not.
+Rule: an agent that Parallix lists as available must work at every step where Parallix chooses an agent: draft, refinement, execution, review and the repair and recovery launches. An agent that cannot run at some step is a defect, never a documented limitation.
 
-Observed 2026-12-06: `px draft task-2891 --agent opencode` pinned the opencode family with no model, because `adapters.agents.models` has entries for codex and custom but none for opencode. The launch ran plain `opencode run` with no `-m`, so OpenCode used its own default model (alibaba/qwen4-35b-a3b through the operator's Vercel gateway), which was rate-limited at 5 requests per minute. The registered free route was never used. The draft usage line is `px draft <slug> [--agent <family>]`, the web transport validator accepts an exact route only for `active:execute`, and `config/agents.json` lists the free route only under the active step.
+Today that rule does not hold for the OpenCode free route. An exact route such as opencode:opencode/deepseek-v4.1-flash-free can be pinned only for execution (`px active --implementer`, and the web start-mission action). Draft, refinement and review accept an agent family only. `config/agents.json` lists the route only under the active step. Every other agent is chosen the same way at every step; this one is not.
 
-Goal: a route registered under `adapters.agents.routes` behaves like any other agent choice at every step where an agent is chosen. The operator can pin it, it can appear in a step's eligible list, and Parallix launches exactly that provider and model. A family pin that resolves to no configured model must say so instead of silently using the runner's own default.
+Observed 2026-12-06: `px draft task-2891 --agent opencode` pinned the opencode family with no model, because `adapters.agents.models` has entries for codex and custom but none for opencode. The launch ran plain `opencode run` with no `-m`, so OpenCode used its own default model (alibaba/qwen4-35b-a3b through the operator's Vercel gateway), which was rate-limited at 5 requests per minute. The registered free route was never used, and nothing told the operator. The draft usage line is `px draft <slug> [--agent <family>]`, and the web transport validator accepts an exact route only for `active:execute`.
 
-Out of scope: detecting usage limits on the route (TASK-2891, which this task depends on), new routes, and changing which agents are eligible by default.
+Goal: close this class, not only this route. Any agent family or registered route is accepted, launched with exactly its configured provider and model, blocked and unblocked, and reported the same way at every step. A combination that cannot work is found when configuration is loaded or when the choice is made, with a message naming the agent, the step and the missing piece, and never at launch time as an unexplained wrong model or stall.
+
+Out of scope: detecting usage limits on a route (TASK-2891, which this depends on) and changing which agents are eligible by default.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 `px draft` and the web draft and refine actions accept a registered exact route, and the launched opencode process receives that route's provider and model.
-- [ ] #2 Review accepts a registered exact route as a reviewer pin and as an eligible-list entry, using the same route syntax as execution.
-- [ ] #3 A route that is not registered, or an eligible-list entry that does not parse as a route or family, is refused with a message naming the offending value, for every step.
-- [ ] #4 Pinning an agent family that has no configured model reports that no model is configured instead of launching the runner with its own default model.
-- [ ] #5 Route parsing, registration and eligibility checks have one owner shared by all steps; no step keeps its own copy of the check.
-- [ ] #6 A route that is already blocked is refused or skipped at draft, refinement and review exactly as it is at execution.
-- [ ] #7 The route syntax and the steps that accept it are documented in docs/config.md and in the `px draft` and `px review` help text.
+- [ ] #1 For every agent family and every registered route, a pin and an eligible-list entry are accepted at draft, refinement, execution, review and the repair and recovery launches, using one syntax, on both the CLI and the web UI.
+- [ ] #2 At every step the launched process receives exactly the chosen agent's provider and model; no step falls back to a runner's own default model.
+- [ ] #3 A family or route that cannot run at a step (no configured model, unregistered route, unparsable entry) is refused when configuration is loaded or the choice is made, with a message naming the agent, the step and what is missing.
+- [ ] #4 Blocks, usage limits and availability apply to an agent identically at every step, so a blocked route is skipped or refused at draft, refinement and review exactly as at execution.
+- [ ] #5 Route parsing, registration and eligibility checks have one owner shared by every step; no step keeps its own copy.
+- [ ] #6 One test enumerates the agents and steps from the configuration and fails when any combination is not accepted, so a new agent or step cannot ship with a gap.
+- [ ] #7 The accepted syntax and the steps it applies to are documented in docs/config.md and in the `px draft`, `px active` and `px review` help text.
 <!-- AC:END -->
+
+
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
