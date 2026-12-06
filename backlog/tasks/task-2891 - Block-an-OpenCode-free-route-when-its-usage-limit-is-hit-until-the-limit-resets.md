@@ -6,7 +6,7 @@ title: >-
 status: backlog
 assignee: []
 created_date: '2026-12-06 18:36'
-updated_date: '2026-12-06 18:40'
+updated_date: '2026-12-06 18:44'
 labels:
   - bug
   - agents
@@ -46,7 +46,11 @@ Context for the implementer: start by capturing what OpenCode 2.4.4 actually emi
 - [ ] #6 docs/config.md describes the free-route limit behavior and its reset.
 <!-- AC:END -->
 
+## Implementation Notes
 
+<!-- SECTION:NOTES:BEGIN -->
+Recorded OpenCode 2.4.4 transcript (2026-12-06, px draft task-2891 --agent opencode, `opencode run --auto --format json`): when the provider answers 429, opencode does not emit an `error` event or exit. It emits repeated `{"type":"retry","attempt":N,"nextRetryAt":<epoch ms>,"retryAfterMs":<ms>,"error":{"type":"provider.rate-limit","status":429,"message":"...","response":{"body":"..."}}}` events and keeps waiting, with the delay growing (8 s, then 57 s). The launch only ended because the operator pressed Ctrl-C (SIGTERM, 'Stopped by operator'). That case was a per-minute Vercel gateway limit on opencode's default model, not the free route, but it shows the shape the classifier must handle: a typed `retry` event carrying status 429 and a retry delay, with no terminal error. Detection must treat the retry event as the usage-limit signal, and must not wait for a process exit that never comes.
+<!-- SECTION:NOTES:END -->
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
