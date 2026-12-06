@@ -35,6 +35,43 @@ test('successful launches do not persist quota blocks from quoted evidence', () 
   assert.equal(detectLimitHit({ agent: '', status: 1, failureReason: failureReason('agent-quota', 'provider'), now }), null);
 });
 
+function opencodeFreeLimitTranscript(mutate?: (_error: Record<string, unknown>) => void): string {
+  const events = fs.readFileSync(new URL('../../../fixtures/opencode-free-usage-limit-2.4.4.jsonl', import.meta.url), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+  const error = events.find(event => event.type === 'error')?.error as Record<string, unknown> | undefined;
+  if (!error) { throw new Error('recorded OpenCode free-limit transcript is missing its error event'); }
+  mutate?.(error);
+  return events.map(event => JSON.stringify(event)).join('\n');
+}
+
+test('recorded OpenCode 2.4.4 free-route limit normalizes to agent-quota with Retry-After (TASK-2891)', () => {
+  const normalized = normalizeProviderFailure({ status: 1, stdout: opencodeFreeLimitTranscript() });
+  assert.equal(normalized?.code, 'agent-quota');
+  assert.equal(normalized?.source, 'provider');
+  assert.equal(normalized?.context?.httpStatus, 429);
+  assert.equal(normalized?.context?.providerCode, 'provider.free-limit');
+  assert.equal(normalized?.context?.retryAfterSeconds, 20586);
+
+  const hit = detectLimitHit({ agent: 'opencode', status: 1, failureReason: normalized, now: new Date('2026-12-06T18:16:54Z') });
+  assert.equal(hit?.reason, 'typed: agent-quota');
+  assert.equal(hit?.source, 'structured');
+  assert.equal(hit?.until, formatBlockUntil(new Date('2026-12-07T00:00:00Z')));
+});
+
+test('OpenCode free-route limit without Retry-After blocks until the next 00:00 UTC (TASK-2891)', () => {
+  const now = new Date('2026-12-06T18:16:54Z');
+  const normalized = normalizeProviderFailure({
+    status: 1,
+    stdout: opencodeFreeLimitTranscript(error => { delete error.retryAfterMs; }),
+  });
+  assert.equal(normalized?.code, 'agent-quota');
+  assert.equal(normalized?.context?.retryAfterSeconds, undefined);
+
+  const hit = detectLimitHit({ agent: 'opencode', status: 1, failureReason: normalized, now });
+  assert.equal(hit?.source, 'fallback');
+  assert.equal(hit?.until, formatBlockUntil(new Date('2026-12-07T00:00:00Z')));
+});
+
 test('normalized Claude rate-limit stream drives reset-aware block detection (TASK-2838)', () => {
   const stdout = fs.readFileSync(new URL('../../../fixtures/claude-quota-rejected.jsonl', import.meta.url), 'utf8');
   const normalized = normalizeProviderFailure({ status: 1, stdout });

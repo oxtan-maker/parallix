@@ -32,6 +32,7 @@ import path from 'path';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
+import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
 
 const agentsModule = mockModule<typeof import('../../../../src/adapters/agents/agents.js')>(
   '../../../../src/adapters/agents/agents.js',
@@ -92,6 +93,49 @@ test(`checked launches write and preflight the prepared route with ${injected ? 
   assert.match(blocks[1].until, /^2099-01-01 \d{2}$/);
 });
 }
+
+test('a pinned free-route limit blocks that exact route with the recorded reset and refuses the retry (TASK-2891)', async t => {
+  const worktree = registeredMkdtemp('px-free-route-limit-');
+  t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+  const freeRoute = { provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  const failure = normalizeProviderFailure({
+    status: 1,
+    stdout: fs.readFileSync(new URL('../../../fixtures/opencode-free-usage-limit-2.4.4.jsonl', import.meta.url), 'utf8'),
+  });
+  const blocks: Array<{ agent: string; until: string; reason?: string; route?: AgentBlockRoute }> = [];
+  let launches = 0;
+  const run = (model: string) => startAgent('conflict-resolution', {
+    prompt: 'resolve', worktree, agent: 'opencode', pinnedAgent: true,
+    resolveAgentModelFn: () => model,
+    isAgentBlockedFn: (_agent, route) => route !== undefined && blocks.some(block =>
+      block.route?.provider === route.provider && block.route?.model === route.model),
+    updateAgentBlockFn: (agent, until, options) => {
+      blocks.push({ agent, until, ...options });
+      return { reason: options?.reason };
+    },
+    launchAgentFn: () => {
+      launches += 1;
+      return {
+        invocation: { command: 'fake', args: [], options: { cwd: worktree, env: {} } },
+        resultPromise: Promise.resolve({
+          status: 1, stdout: '', stderr: '', failureReason: failure,
+          provider: freeRoute.provider, model: freeRoute.model,
+        }),
+      };
+    },
+    assertAgentSupportedFn: () => {}, log: () => {},
+  });
+
+  await assert.rejects(run('opencode/deepseek-v4.1-flash-free'), {
+    code: 'PINNED_AGENT_UNAVAILABLE', message: /usage limit hit; blocked until/,
+  });
+  assert.equal(launches, 1);
+  assert.deepEqual(blocks.map(({ agent, route, reason }) => ({ agent, route, reason })),
+    [{ agent: 'opencode', route: freeRoute, reason: 'typed: agent-quota' }]);
+  assert.match(blocks[0].until, /^\d{4}-\d{2}-\d{2} \d{2}$/);
+  await assert.rejects(run('opencode/deepseek-v4.1-flash-free'), /route opencode\/deepseek-v4\.1-flash-free currently blocked/);
+  assert.equal(launches, 1);
+});
 
 test('launch refusal and pool exhaustion carry the signal from the last launched child (px-0068.03 F12)', async t => {
   const worktree = registeredMkdtemp('px-launch-termination-');

@@ -122,6 +122,15 @@ OpenCode Console offers this route for a limited time and subject to provider
 capacity. This setup uses the free route and works with the paid fallback
 disabled. [OpenCode Console models](https://opencode.ai/docs/console/models/)
 
+When the free route's usage limit is reached, OpenCode 2.4.4 reports a provider
+free-limit failure (HTTP 429, `FreeUsageLimitError`) with a `Retry-After`
+value. Parallix recognizes that failure as an agent usage limit and blocks only
+`opencode:opencode/deepseek-v4.1-flash-free` until the provider reset. If the
+response carries no reset, the block ends at the next 00:00 UTC; the free route
+resets daily at that boundary. `px status` names the blocked route with its
+provider, model, and expiry. Other OpenCode routes and the paid fallback stay
+selectable, and operators configure nothing extra.
+
 ## Optional DeepInfra Standard fallback
 
 DeepInfra Standard is a paid fallback for `opencode/deepseek-v4.1-flash-free`.

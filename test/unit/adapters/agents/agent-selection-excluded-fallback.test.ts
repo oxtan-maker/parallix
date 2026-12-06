@@ -25,6 +25,7 @@ const repositoryReviewPolicy = fs.readFileSync(
 ).trimEnd();
 
 import { startAgent, setCommandPathProbe, setLauncherHealthProbe } from '../../../../src/adapters/agents/agents.js';
+import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
 import { agentFamily, agentRouteKey, AgentPoolExhaustedError, selectAgent as selectSnapshot, selectableAgents } from '../../../../src/domain/agents.js';
 import { missionId } from '../../../../src/domain/mission.js';
 import type { SessionMarkerPort } from '../../../../src/application/domain-ports.js';
@@ -277,6 +278,19 @@ for (const change of ['clear before first spawn', 'expire during cold format pro
     }
   });
 }
+
+test('a free-route usage limit writes its exact block and makes Standard recoverable (TASK-2891)', async t => {
+  const { options, blocks } = standardFixture(t);
+  const failure = normalizeProviderFailure({ status: 1, stdout: fs.readFileSync(new URL('../../../fixtures/opencode-free-usage-limit-2.4.4.jsonl', import.meta.url), 'utf8') });
+  const rows: AgentBlockEntry[] = [];
+  mockOpencodeDispatch(async (_command, args) =>
+    args[args.indexOf('-m') + 1] === freeModel ? { status: 1, failureReason: failure } : { status: 0 });
+  const launch = await startAgent('active', { ...options,
+    runtimeBlockContextFn: async (_step, tried) => blocks(tried, rows),
+    updateAgentBlockFn: (agent, until, write) => { rows.push({ agent, blocked: true, until, ...write }); return {}; } });
+  assert.deepEqual(rows.map(({ route }) => route), [{ provider: primary.provider, model: primary.model }]);
+  assert.deepEqual(launch.agentRoute, standard);
+});
 
 test('a Standard refusal after run capture opens leaves only the actual free launch in history (px-0097.10)', async t => {
   const { options, worktree, blocks } = standardFixture(t);

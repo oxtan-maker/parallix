@@ -46,6 +46,17 @@ test('status identifies non-executable wave parents, ordered dependencies, and L
   assert.equal(JSON.parse(statusJson(approved)).largeMissionRiskException.approvedBy, 'operator');
 });
 
+test('px status names the blocked route with its provider, model, and expiry (TASK-2891)', () => {
+  const lines: string[] = [];
+  renderStatus(statusResult({ agents: [{
+    agent: 'opencode',
+    block: { kind: 'until', untilMs: Date.parse('2026-12-07T00:00:00Z'), reason: 'typed: agent-quota' },
+    blockRoute: { provider: 'opencode', model: 'deepseek-v4.1-flash-free' },
+  }] }), line => lines.push(line));
+  assert.match(lines.join('\n'),
+    /opencode \(opencode\/deepseek-v4\.1-flash-free\): blocked until 2026-12-07T00:00:00\.000Z \(typed: agent-quota\)/);
+});
+
 describe("focused Mission status reads only the selected Mission", () => {
   // TASK-2402: `px status <slug>` must answer from a focused mission read rather
   // than building the whole board. These tests observe the read boundary itself —

@@ -249,7 +249,13 @@ export function createStatusAgentAdapter(options: {
     async getAgents(): Promise<readonly StatusAgentEntry[] | null> {
       if (!agents) { return null; }
       const availability = await agents.loadAgentAvailability();
-      return availability.filter(agent => !agent.route).map(({ family, block, blockRoute }) => ({ agent: family, block, ...(blockRoute ? { blockRoute } : {}) }));
+      const blockedRoute = (family: AgentFamily) => availability.find(agent =>
+        agent.route && agent.family === family && agent.block.kind !== 'none');
+      return availability.filter(agent => !agent.route).map(({ family, block, blockRoute }) => {
+        const routeBlock = block.kind === 'none' ? blockedRoute(family) : undefined;
+        const shown = routeBlock ?? { block, blockRoute };
+        return { agent: family, block: shown.block, ...(shown.blockRoute ? { blockRoute: shown.blockRoute } : {}) };
+      });
     },
 
     getAgentOverride(): string | undefined {

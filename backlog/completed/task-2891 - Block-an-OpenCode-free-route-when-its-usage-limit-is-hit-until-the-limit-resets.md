@@ -3,8 +3,8 @@ id: TASK-2891
 title: >-
   Block an OpenCode free route when its usage limit is hit, until the limit
   resets
-status: backlog
-assignee: []
+status: done
+assignee: [claude]
 created_date: '2026-12-06 18:36'
 updated_date: '2026-12-06 18:44'
 labels:

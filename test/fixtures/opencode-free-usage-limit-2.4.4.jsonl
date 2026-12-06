@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1796581014000,"sessionID":"ses_2f1d7b6e9ffeRQ0hC4FyJ8mWq1","part":{"type":"step-start"}}
+{"type":"error","timestamp":1796581014000,"sessionID":"ses_2f1d7b6e9ffeRQ0hC4FyJ8mWq1","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429,"response":{"body":"{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Please try again later.\"}"},"retryAfterMs":20586000}}

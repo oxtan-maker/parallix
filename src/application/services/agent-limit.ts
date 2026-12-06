@@ -24,6 +24,10 @@ function endOfCurrentUtcMonth(now: Date) {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 }
 
+function nextUtcMidnight(now: Date) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+}
+
 export type DetectedLimitHit =
   | { reroute: true; kind?: string; reason: string; until?: never; source?: string }
   | { reroute?: false; until: string; source?: string; reason: string; kind?: never };
@@ -60,13 +64,19 @@ function availabilityLimit(now: Date): DetectedLimitHit {
   return { until: new Date(now.getTime() + PROVIDER_UNAVAILABLE_BLOCK_MINUTES * 60000).toISOString(), source: 'structured', reason: 'typed: provider-unavailable' };
 }
 
+/** The OpenCode free route resets at 00:00 UTC, so an unreported reset uses that boundary. */
+function unreportedResetTarget(now: Date, monthEnd: boolean, providerCode: unknown): Date {
+  if (providerCode === 'provider.free-limit' || providerCode === 'FreeUsageLimitError') { return nextUtcMidnight(now); }
+  return monthEnd ? endOfCurrentUtcMonth(now) : new Date(now.getTime() + DEFAULT_FALLBACK_HOURS * 3600000);
+}
+
 function quotaLimit(agent: string, now: Date, typed: NonNullable<ReturnType<typeof recognizedFailureReason>>): DetectedLimitHit {
     const resetAt = typed.context?.resetAt;
     const retryAfter = typed.context?.retryAfterSeconds;
     const explicit = typeof resetAt === 'string' ? new Date(resetAt) : typeof retryAfter === 'number' && retryAfter > 0 ? new Date(now.getTime() + retryAfter * 1000) : null;
     const parsed = explicit && Number.isFinite(explicit.getTime()) && explicit > now ? explicit : null;
     const monthEnd = agent === 'mistral' || agent === 'vibe';
-    const target = parsed ?? (monthEnd ? endOfCurrentUtcMonth(now) : new Date(now.getTime() + DEFAULT_FALLBACK_HOURS * 3600000));
+    const target = parsed ?? unreportedResetTarget(now, monthEnd, typed.context?.providerCode);
     return { until: formatBlockUntil(ceilToNextHour(target)), source: parsed ? 'structured' : monthEnd ? 'month-end' : 'fallback', reason: 'typed: agent-quota' };
 }
 

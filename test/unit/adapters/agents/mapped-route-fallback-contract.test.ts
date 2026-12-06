@@ -14,6 +14,7 @@ import { spawnAndTee } from '../../../../src/adapters/process/spawn-tee.js';
 import { mockProviderDispatchSockets, requestProviderDispatch } from '../../../fixtures/provider-dispatch-sockets.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { resolveAgentBlockAuthority, resolvePersistedAgentBlock } from '../../../../src/adapters/agents/agent-block-authority.js';
+import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
 import { agentBlockState } from '../../../../src/application/services/agent-block-service.js';
 import type { StartAgentOptions } from '../../../../src/adapters/agents/agent-launch-context.js';
 import { selectAgent } from '../../../../src/adapters/agents/launcher-selection.js';
@@ -30,11 +31,12 @@ import { bulkStorageProbe } from '../../../../src/adapters/process/bulk-storage.
 import { createMissionTerminalCapability, resolveMissionRepository } from '../../../../src/composition/mission-terminal-capability.js';
 import { retainedFlowRunRecords } from '../../../../src/composition/verification-statistics.js';
 
-function mappedLaunch(t: TestContext, targetAgent = 'pi', exactPolicy = false, defaultPrimaryModel = 'one/vendor/main') {
+function mappedLaunch(t: TestContext, targetAgent = 'pi', exactPolicy = false, defaultPrimaryModel = 'one/vendor/main',
+  primaryRoute?: { provider: string; model: string }, targetRoute?: { provider: string; model: string }) {
   const worktree = registeredMkdtemp('mapped-route-');
   t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
-  const primary = { agent: 'opencode', provider: 'one', model: 'vendor/main' };
-  const target = { agent: targetAgent, provider: 'two', model: 'alternate' };
+  const primary = { agent: 'opencode', provider: primaryRoute?.provider ?? 'one', model: primaryRoute?.model ?? 'vendor/main' };
+  const target = { agent: targetAgent, provider: targetRoute?.provider ?? 'two', model: targetRoute?.model ?? 'alternate' };
   const sibling = { ...primary, model: 'sibling' };
   const primaryKey = exactPolicy ? agentRouteKey(primary) : primary.agent;
   const eligible = [primaryKey, 'codex'];
@@ -112,6 +114,36 @@ test('checked route blocks permit a same-family sibling but honor family exclusi
   await assert.rejects(startAgent('act-on-review', options), { code: 'PINNED_AGENT_UNAVAILABLE' });
   await assert.rejects(startAgent('act-on-review', { ...options, agentRoute: f.sibling }), { code: 'PINNED_AGENT_UNAVAILABLE' });
   assert.equal(f.launches.length, 2);
+});
+
+test('free-route usage limit writes a route block and keeps the mapped paid fallback selectable (TASK-2891)', async t => {
+  const free = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  const paid = { agent: 'opencode', provider: 'deepinfra', model: 'deepseek-ai/DeepSeek-V4.1-Flash-0901' };
+  const f = mappedLaunch(t, 'opencode', false, `${free.provider}/${free.model}`, free, paid);
+  const failure = normalizeProviderFailure({
+    status: 1,
+    stdout: fs.readFileSync(new URL('../../../fixtures/opencode-free-usage-limit-2.4.4.jsonl', import.meta.url), 'utf8'),
+  });
+  assert.equal(failure?.code, 'agent-quota');
+  const writes: Array<{ agent: string; until: string; route?: { provider: string; model: string }; reason?: string }> = [];
+  const launch = f.options.launchAgentFn;
+  await startAgent('act-on-review', {
+    ...f.options, agentRoute: f.primary,
+    launchAgentFn: input => {
+      if (!f.launches.length) { launch(input); return { result: { status: 1, failureReason: failure } }; }
+      return launch(input);
+    },
+    updateAgentBlockFn: (agent, until, write) => {
+      writes.push({ agent, until, ...write });
+      f.block({ agent, ...write!.route! }, until);
+      return { reason: write?.reason };
+    },
+  });
+  assert.deepEqual(writes.map(({ agent, route }) => ({ agent, route })),
+    [{ agent: 'opencode', route: { provider: 'opencode', model: 'deepseek-v4.1-flash-free' } }]);
+  assert.match(writes[0].until, /^\d{4}-\d{2}-\d{2} \d{2}$/);
+  assert.deepEqual(f.launches.map(([, model]) => model),
+    ['opencode/deepseek-v4.1-flash-free', 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-0901']);
 });
 
 test('a configured exact choice lends its draw to a fallback-only target (px-0097.07)', async t => {

@@ -114,7 +114,7 @@ function isProviderFailureEvent(event: Record<string, unknown>, details: Record<
 }
 
 function providerFailureCode(status: unknown, code: unknown): FailureReasonCode {
-  if (status === 429 || ['insufficient_quota', 'rate_limit_exceeded', 'resource_exhausted'].includes(String(code))) { return 'agent-quota'; }
+  if (status === 429 || ['insufficient_quota', 'rate_limit_exceeded', 'resource_exhausted', 'provider.free-limit', 'FreeUsageLimitError'].includes(String(code))) { return 'agent-quota'; }
   if (status === 401 || code === 'authentication_error') { return 'provider-auth'; }
   if (status === 403) { return 'provider-entitlement'; }
   if ((typeof status === 'number' && status >= 500 && status <= 599) || code === 'overloaded_error') { return 'provider-unavailable'; }
@@ -128,5 +128,9 @@ function providerContext(details: Record<string, unknown>, status: unknown, code
     ? details.rate_limit_info as Record<string, unknown>
     : undefined;
   const resetAt = details.resetAt ?? rateLimitInfo?.resetsAt;
-  return { ...(typeof resetAt === 'string' ? { resetAt } : {}), ...(typeof details.retryAfterSeconds === 'number' ? { retryAfterSeconds: details.retryAfterSeconds } : {}), ...(typeof status === 'number' ? { httpStatus: status } : {}), ...(typeof code === 'string' ? { providerCode: code } : {}) };
+  // OpenCode 2.4.4 reports the provider Retry-After as milliseconds.
+  const retryAfterSeconds = typeof details.retryAfterSeconds === 'number'
+    ? details.retryAfterSeconds
+    : typeof details.retryAfterMs === 'number' ? details.retryAfterMs / 1000 : undefined;
+  return { ...(typeof resetAt === 'string' ? { resetAt } : {}), ...(typeof retryAfterSeconds === 'number' ? { retryAfterSeconds } : {}), ...(typeof status === 'number' ? { httpStatus: status } : {}), ...(typeof code === 'string' ? { providerCode: code } : {}) };
 }

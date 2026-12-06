@@ -447,15 +447,25 @@ test('the status agent view reports configured families with their database bloc
   }));
   fs.writeFileSync(path.join(rootDir, 'agents.local.json'), '{}');
   const configuration = { ...DEFAULT_CONFIGURATION, storage: { ...DEFAULT_CONFIGURATION.storage, parallixHome: rootDir } };
+  const freeUntil = '2026-12-07T00:00:00.000Z';
   const blocklist: AgentBlocklistRepository = {
-    async findAll() { return [{ agent: 'qwen', blocked: true, reason: 'quota', until: undefined }]; },
+    async findAll() {
+      return [
+        { agent: 'qwen', blocked: true, reason: 'quota', until: undefined },
+        { agent: 'opencode', blocked: true, reason: 'typed: agent-quota', until: freeUntil,
+          route: { provider: 'opencode', model: 'deepseek-v4.1-flash-free' } },
+      ];
+    },
     async findByAgent() { return undefined; },
     async save() {}, async deleteByAgent() {}, async clear() {},
   };
   const agents = await createStatusAgentAdapter({ configuration, rootDir, blocklistRepo: blocklist }).getAgents();
   assert.deepEqual(agents?.map((entry) => [entry.agent, entry.block.kind]), [
-    ['codex', 'none'], ['qwen', 'indefinite'], ['opencode', 'none'],
+    ['codex', 'none'], ['qwen', 'indefinite'], ['opencode', 'until'],
   ]);
+  const opencode = agents?.find(entry => entry.agent === 'opencode');
+  assert.deepEqual(opencode?.blockRoute, { provider: 'opencode', model: 'deepseek-v4.1-flash-free' });
+  assert.equal(opencode?.block.kind === 'until' && new Date(opencode.block.untilMs).toISOString(), freeUntil);
   assert.equal(await createStatusAgentAdapter({ configuration, rootDir, blocklistRepo: null }).getAgents(), null);
 });
 
