@@ -194,7 +194,7 @@ try {
     'work.txt': 'base\n',
     'verify.sh': 'case "$PWD" in *-px-4022) test -s repair.txt || { echo "repair.txt missing" >&2; exit 1; } ;; esac\n',
     'workflow.config.json': JSON.stringify({ adapters: {
-      agents: { routes: [primary, fallback], runners: { custom: 'opencode' }, models: { custom: `${local.provider}/${local.model}` } },
+      agents: { routes: [primary, fallback], runners: { custom: 'opencode' }, models: { custom: `${local.provider}/${local.model}`, codex: 'fixture-codex' } },
       terminal: { host: 'pipe' },
       verification: { command: 'sh ./verify.sh', defaultArea: 'all' },
       gates: { preIntegration: [{ key: 'worktree', command: 'test -s work.txt', order: 1 }] },

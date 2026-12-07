@@ -6,9 +6,11 @@ import { AgentExecutionAdapter, createDefaultExecuteMissionRuntime } from '../..
 import { resolveAgentsLocalPath } from '../../../../src/adapters/storage/storage.js';
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { AgentSelectionPolicyError, AgentPoolExhaustedError, blockedForMs, selectAgent, selectableAgents, type AgentSelectionSnapshot, agentFamily } from '../../../../src/domain/agents.js';
+import { AgentSelectionPolicyError, AgentPoolExhaustedError, blockedForMs, eligibilityProblems, selectAgent, selectableAgents, selectionPolicy, type AgentSelectionSnapshot, agentFamily } from '../../../../src/domain/agents.js';
+import { resolveAgentModel, resolveAgentRegistry } from '../../../../src/adapters/config/product-config.js';
+import { validateWebCommandRequest } from '../../../../src/interfaces/web/transport-validators.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
-import type { AgentStepConfig } from '../../../../src/adapters/agents/agent-config.js';
+import { configuredAgentPolicy, readAgentConfig, type AgentStepConfig } from '../../../../src/adapters/agents/agent-config.js';
 import { resolveConfiguredAgentRoute, selectAgent as selectLauncherAgent } from '../../../../src/adapters/agents/launcher-selection.js';
 import { startAgent } from '../../../../src/adapters/agents/agents.js';
 import { defaultStepEligibleFamilies, resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
@@ -887,4 +889,62 @@ test('runtime block writer rejects missing configuration before opening operator
     /requires explicit configuration/,
   );
   assert.equal(opened, false);
+});
+
+describe('Step eligibility accepts families and registered routes at every step', () => {
+  const route = 'opencode:opencode/free';
+  const fixture = (t: { after(_fn: () => void): void }, eligible: string[], models: Record<string, string> = { codex: 'gpt-test' }) => {
+    const root = registeredMkdtemp('step-eligibility-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'config'));
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { tasks: {}, missions: {}, verification: {}, review: {},
+      agents: { models, routes: [{ agent: 'opencode', provider: 'opencode', model: 'free' }] } } }));
+    const steps = Object.fromEntries(['draft', 'active', 'review'].map(step => [step, { eligible }]));
+    fs.writeFileSync(path.join(root, 'config/agents.json'), JSON.stringify({ steps }));
+    return { root, load: () => readAgentConfig(path.join(root, 'config/agents.json'), { worktree: root, mergeLocal: false }) };
+  };
+
+  test('a registered route is eligible through selectionPolicy at draft, review and repair (TASK-2892.01)', async t => {
+    const { root, load } = fixture(t, ['codex', route]);
+    const adapter = new SqliteAgentSelectionSnapshotAdapter({
+      knownAgentFamilies: [agentFamily('codex')], readConfig: load, launcherStatus: () => ({ supported: true }), worktree: root,
+      blocklistRepo: { async findAll() { return []; }, async findByAgent() { return undefined; }, async save() {}, async deleteByAgent() {}, async clear() {} },
+    });
+    const snapshot = await adapter.load();
+    for (const step of ['draft', 'active', 'act-on-review', 'review']) {
+      assert.deepEqual(selectableAgents(snapshot, step), ['codex', route], step);
+      assert.equal(selectAgent(snapshot, step, { random: () => 0.99 }), route, step);
+    }
+  });
+
+  test('policy load refuses a family without a model, an unregistered route and an unparsable entry, naming agent and step (TASK-2892.01)', t => {
+    assert.throws(fixture(t, ['claude']).load, /step "draft": agent claude has no configured model in adapters\.agents\.models\.claude/);
+    assert.throws(fixture(t, ['opencode:opencode/missing']).load, /step "review": agent opencode route opencode\/missing is not registered in adapters\.agents\.routes/);
+    assert.throws(fixture(t, ['Not A Family']).load, /step "active": agent "Not A Family" is unparsable; expected an agent family or an agent:provider\/model route/);
+  });
+});
+
+test('effective configuration matrix: every family and route runs at every step, broken entries are refused by name (TASK-2892.01)', () => {
+  const worktree = fileURLToPath(new URL('../../../..', import.meta.url));
+  const config = readAgentConfig(path.join(worktree, 'config/agents.json'), { worktree, mergeLocal: false });
+  const registry = resolveAgentRegistry(worktree);
+  const kinds: Record<string, string> = { draft: 'draft:create', active: 'active:execute', review: 'review:submit' };
+  const entries = [...new Set([...Object.values(config.steps ?? {}).flatMap(step => step.eligible ?? []),
+    ...registry.routes.map(route => `${route.agent}:${route.provider}/${route.model}`)])];
+  for (const entry of entries.filter(candidate => !candidate.includes(':'))) {
+    assert.ok(resolveAgentModel(entry, worktree), `${entry} resolves a configured model`);
+  }
+  for (const step of Object.keys(kinds)) {
+    const policy = configuredAgentPolicy({ steps: { [step]: { eligible: entries } } }, step, []);
+    selectionPolicy({ capturedAtMs: 0, defaultPolicy: policy, steps: { [step]: policy }, agents: [] }, step);
+    assert.deepEqual(eligibilityProblems(step, entries, registry), [], step);
+    for (const agent of entries) { assert.ok(validateWebCommandRequest({ kind: kinds[step], agent, missionId: 'm', missionStatusAtRequest: 'active', requestKey: 'k' }).ok, `${step} ${agent}`); }
+    assert.deepEqual(eligibilityProblems(step, ['unmodeled', 'opencode:missing/model', 'Bad Entry'], registry).map(problem => problem.split(': ').slice(1).join(': ')), [
+      'agent unmodeled has no configured model in adapters.agents.models.unmodeled',
+      'agent opencode route missing/model is not registered in adapters.agents.routes',
+      'agent "Bad Entry" is unparsable; expected an agent family or an agent:provider/model route. Fix config/agents.json before retrying.',
+    ]);
+    assert.ok(eligibilityProblems(step, ['unmodeled'], registry)[0].includes(`step "${step}"`));
+    assert.equal(validateWebCommandRequest({ kind: kinds[step], agent: 'Bad Entry', missionId: 'm', missionStatusAtRequest: 'active', requestKey: 'k' }).ok, false);
+  }
 });

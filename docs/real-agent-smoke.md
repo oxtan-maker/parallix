@@ -32,14 +32,9 @@ configured local agent, integration must stop rather than merge silently.
   model configured in opencode's own state, is required when the kub2 route is
   unavailable and the configured runner is `opencode` (no repo config needed
   for this — opencode remembers its own last-selected model).
-- `adapters.agents.models.custom` in this repo's `workflow.config.json` is an
-  *optional* override, not a prerequisite: pinning a specific model string
-  there is a footgun (it goes stale whenever the operator repoints the
-  locally-served model). When unset, the test omits `-m` and lets the
-  launcher fall back to opencode's own default, mirroring production
-  behavior. If `adapters.agents.models.custom` is set, the test reads it and
-  writes it into the throwaway repo's own `workflow.config.json` so the
-  smoke run exercises that exact override.
+- `adapters.agents.models` in this repo's `workflow.config.json` must name a
+  model for every family in `config/agents.json`: the test copies both into the
+  throwaway repo, and policy load refuses a listed family without a model.
 - For the capacity fallback or self-development Codex override, `codex` must be
   on `PATH` and `gpt-6-luna` must be available to that Codex installation.
 - The default custom smoke route needs no cloud credentials because its model is

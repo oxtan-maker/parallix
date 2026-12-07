@@ -187,7 +187,7 @@ async function scenario(name: string, gateKeys: string[], retained = false): Pro
         missions: { branchPrefix: 'mission/', worktreePattern: 'worktrees/<slug>' },
         review: { provider: 'none' },
         verification: { command: ':' },
-        agents: { models: { custom: 'stub/manual' }, runners: { custom: 'opencode' } },
+        agents: { models: { custom: 'stub/manual', codex: 'stub-codex' }, runners: { custom: 'opencode' } },
         gates: { requirePreIntegration: true, preIntegration: retained ? [
           { key: 'unit', order: 1, command: 'echo unit >> "$(git rev-parse --git-path retained-recheck-trace)"' },
           { key: 'repair', order: 2, after: ['unit'], command: 'echo repair >> "$(git rev-parse --git-path retained-recheck-trace)"; test -f "$(git rev-parse --git-path retained-recheck-fixed)" || { echo defect >&2; exit 7; }' },

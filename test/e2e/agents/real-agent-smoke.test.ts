@@ -342,10 +342,17 @@ function classifyFailure({ stdout, stderr, status, signal }: Partial<Pick<childP
 // `px draft --agent custom` launch below; do not fail early on auxiliary
 // opencode subcommands like `opencode models`, which can be tighter or flakier
 // than the launcher path this smoke test is meant to verify.
+// The throwaway repo registers no routes; policy load refuses unregistered route entries.
+function withoutUnregisteredRoutes(policy: { steps?: Record<string, { eligible?: string[] }> }) {
+  for (const step of Object.values(policy.steps ?? {})) {
+    if (step.eligible) { step.eligible = step.eligible.filter(entry => !entry.includes(':')); }
+  }
+  return policy;
+}
+
 function preflightCheck(agent: string, runner: string) {
-  // adapters.agents.models.custom is an optional override: when unset, the launcher omits -m and
-  // the runner (opencode/pi) falls back to its own configured default model,
-  // so this gate no longer requires a pinned model string to exist.
+  // Policy load requires adapters.agents.models for every listed family, so the
+  // throwaway repo copies this repository's models (TASK-2892.01).
   if (agent === 'codex') {
     if (!maybeCodexPath()) {
       return 'codex binary not found on PATH. Install Codex and make the requested model available before running this override.';
@@ -589,7 +596,8 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
     verificationPolicy: { artifact: 'config/verification-policy/time-policy.json' },
     adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-      agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom, models: launchModel ? { [agent]: launchModel } : {}, runners: agent === 'custom' ? { custom: runner } : {} },
+      agents: { maxConcurrentCustom: workflowConfig?.adapters?.agents?.maxConcurrentCustom,
+        models: { ...workflowConfig?.adapters?.agents?.models, ...(launchModel ? { [agent]: launchModel } : {}) }, runners: agent === 'custom' ? { custom: runner } : {} },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       verification: { command: './scripts/verify-local.sh {{area}}', defaultArea: 'all' },
       gates: { preIntegration: [{ key: 'smoke-verification', command: SMOKE_GATE_COMMAND, order: 1 }] },
@@ -618,7 +626,7 @@ function setupRepository({ slug, title, agent = 'custom', runner = 'opencode', m
   fs.writeFileSync(
     path.join(repoRoot, 'config', 'agents.json'),
     fs.existsSync(agentsConfigSource)
-      ? fs.readFileSync(agentsConfigSource, 'utf8')
+      ? JSON.stringify(withoutUnregisteredRoutes(JSON.parse(fs.readFileSync(agentsConfigSource, 'utf8'))), null, 2) + '\n'
       : JSON.stringify({
         steps: {
           draft: { eligible: ['custom'], selection: 'random' },

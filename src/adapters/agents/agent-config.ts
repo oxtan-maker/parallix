@@ -6,7 +6,8 @@ import * as storage from '../storage/storage.js';
 import { migrateAgentBlocklists } from '../storage/persistent-data-migration.js';
 import { getMainWorktreePath } from '../git/agent-worktree.js';
 import { runtimeAssetStore } from '../assets/runtime-assets.js';
-import { agentFamily, agentPolicyStep, agentRouteKey, parseAgentRoute, type StepSelectionPolicy } from '../../domain/agents.js';
+import { agentPolicyProblems } from '../config/product-config.js';
+import { agentPolicyStep, agentRouteKey, parseEligibleEntry, type StepSelectionPolicy } from '../../domain/agents.js';
 
 export type AgentStepConfig = { eligible?: string[]; selection?: string; weights?: Record<string, number> };
 interface AgentRouteOverride {
@@ -47,10 +48,8 @@ export function configuredAgentPolicy(config: AgentConfig | null, step: string, 
   const value = config?.steps?.[policyStep];
   const eligible = Array.isArray(value?.eligible) ? value.eligible : policyStep === 'review' ? [] : fallback;
   return {
-    eligible: eligible.filter(name => policyStep !== 'active' || name !== DEEPINFRA_STANDARD_KEY).map(name => {
-      const route = parseAgentRoute(name);
-      return route ? agentRouteKey(route) : agentFamily(name);
-    }),
+    eligible: eligible.filter(name => policyStep !== 'active' || name !== DEEPINFRA_STANDARD_KEY)
+      .map(name => parseEligibleEntry(step, name)),
     strategy: value?.selection ?? 'random',
     ...(value?.weights && typeof value.weights === 'object' ? { weights: value.weights } : {}),
   };
@@ -103,6 +102,11 @@ function readAgentConfig(configPath: string = CONFIG_PATH, options: ReadAgentCon
   const bundledFallback = configPath === CONFIG_PATH;
   const file = bundledFallback ? path.resolve(options.worktree ?? process.cwd(), configPath) : configPath;
   const config = bundledFallback || fs.existsSync(file) ? parseAgentConfigFile(file, 'workflow', bundledFallback) : {};
+  if (fs.existsSync(file)) {
+    const rootDir = options.worktree ?? (bundledFallback ? process.cwd() : path.resolve(path.dirname(file), '..'));
+    const problems = agentPolicyProblems(rootDir, config.steps);
+    if (problems.length > 0) { throw buildInvalidAgentConfigError(file, 'workflow', new Error(problems.join('; ').replace(/\.$/, ''))); }
+  }
   return mergeLocal ? mergeLocalAgentConfig(config, file, mainWorktreePath, options.targetPath, warn, options.configuration, bundledFallback, options.migrateLocal !== false) : config;
 }
 

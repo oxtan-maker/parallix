@@ -156,7 +156,7 @@ function seedRepairCheckout(tempRoot: string, options: RepairFixtureOptions) {
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       review: { provider: 'none' },
       verification: options.configuredVerification === false ? {} : { command: ':' },
-      agents: { models: { custom: 'fixture' } },
+      agents: { models: { custom: 'fixture', codex: 'fixture', claude: 'fixture', vibe: 'fixture', qwen: 'fixture' } },
       ...(options.preCommitCommand || options.postIntegrateCommand ? {
         integrate: {
           preCommitCommand: options.preCommitCommand || undefined,
@@ -181,8 +181,10 @@ function seedRepairCheckout(tempRoot: string, options: RepairFixtureOptions) {
     fs.writeFileSync(file, contents);
   }
   // One independent reviewer (codex) keeps these repair fixtures on a single review launch; reviewer count is owned by the review-policy suites.
-  const agentConfig = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8')) as { steps: { review: { eligible: string[] } } };
+  const agentConfig = JSON.parse(fs.readFileSync(path.resolve('config/agents.json'), 'utf8')) as { steps: Record<string, { eligible: string[] }> };
   agentConfig.steps.review.eligible = ['codex', 'custom'];
+  // The fixture registers no routes, so the repository's exact routes would be refused at policy load.
+  agentConfig.steps.active.eligible = agentConfig.steps.active.eligible.filter(entry => !entry.includes(':'));
   fs.writeFileSync(path.join(repo, 'config', 'agents.json'), JSON.stringify(agentConfig, null, 2));
   fs.writeFileSync(path.join(repo, 'config', 'state-map.json'), JSON.stringify({ ready: 'refined', approved: 'ready-for-integration' }));
   const nativeMission = isDbOwnedPxIdentity(slug);

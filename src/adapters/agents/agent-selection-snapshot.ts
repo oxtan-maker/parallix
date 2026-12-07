@@ -52,11 +52,12 @@ export class SqliteAgentSelectionSnapshotAdapter implements AgentSelectionSnapsh
   private async availability(config: AgentConfig | null, nowMs: number, includeDefaultRouteBlocks = false) {
     const { configuration, knownAgentFamilies, worktree } = this.options;
     const runtimeBlocklist = materializeBlocklistSnapshot(await this.blocklistRepo.findAll());
-    const routes = configuredAgentPolicy(config, 'active', knownAgentFamilies).eligible.flatMap(key => {
+    const steps = new Set(['active', ...Object.keys(config?.steps ?? {})]);
+    const routes = [...steps].flatMap(step => configuredAgentPolicy(config, step, knownAgentFamilies).eligible).flatMap(key => {
       const route = parseAgentRoute(key);
       return route ? [route.agent, key] : [];
     });
-    const agents = materializeNormalAgentAvailability([...knownAgentFamilies, ...routes], config,
+    const agents = materializeNormalAgentAvailability([...new Set([...knownAgentFamilies, ...routes])], config,
       { configuration, worktree, runtimeBlocklist }, nowMs, includeDefaultRouteBlocks);
     return probeAgentAvailability(agents, family => {
       const { supported, reason, detail, health } = this.launcherStatus(family);

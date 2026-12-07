@@ -193,15 +193,18 @@ test('web launch route checks server family availability before admitting explic
   assert.equal(admitted.at(-1)?.pinnedAgent, undefined);
 });
 
-test('web command request: exact implementation routes are accepted only for execution (px-0097.11)', () => {
+test('web command request: exact routes are accepted for draft, execution and review (px-0097.11, TASK-2892.01)', () => {
   const agent = 'codex:openai/vendor/two';
-  const result = validateWebCommandRequest(identityRequest('active:execute', { agent }));
-  assert.ok(result.ok);
-  assert.equal(result.value.agent, agent);
-  for (const kind of ['draft:create', 'review:submit']) {
-    assert.equal(validateWebCommandRequest(identityRequest(kind, { agent })).ok, false);
+  for (const kind of ['draft:create', 'active:execute', 'review:submit']) {
+    const result = validateWebCommandRequest(identityRequest(kind, { agent }));
+    assert.ok(result.ok, kind);
+    assert.equal(result.value.agent, agent);
+    const refused = validateWebCommandRequest(identityRequest(kind, { agent: 'codex:openai' }));
+    assert.ok(!refused.ok);
+    assert.match(refused.problems.join('\n'),
+      /request\.agent is accepted only for draft:create, active:execute and review:submit, as an agent family \(for example codex\) or an exact agent:provider\/model route/);
   }
-  assert.equal(validateWebCommandRequest(identityRequest('active:execute', { agent: 'codex:openai' })).ok, false);
+  assert.equal(validateWebCommandRequest(identityRequest('integrate:merge', { agent })).ok, false);
 });
 
 test('web launch route admits only an available exact route and passes its identity on (px-0097.11)', async () => {

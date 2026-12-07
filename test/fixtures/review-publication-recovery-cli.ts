@@ -134,6 +134,7 @@ export async function exerciseReviewPublicationRecoveryCli(cli: PxEntryLoader,
     await new Promise<void>(resolve => provider!.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(provider.address() as import('node:net').AddressInfo).port}`;
     fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: {
+      agents: { models: { custom: 'fixture', codex: 'fixture', claude: 'fixture', vibe: 'fixture', qwen: 'fixture' } },
       review: { provider: 'forgejo', baseUrl: origin, repo: 'manual/repo', remote: 'review' },
     } }));
     const revision = seedGit(worktree, [['add', '.'], ['commit', '-qm', 'configure controlled provider'], ['rev-parse', 'HEAD']]);

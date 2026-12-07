@@ -635,11 +635,19 @@ Models outside a configured pool also use the overall limit only.
 }
 ```
 
-List registered `agent:provider/model` keys alongside family names in
-`steps.active.eligible` to include them in automatic implementation and repair
-selection. In a weighted policy, use those same keys in `weights`. The Board
-implementation picker shows the availability of each route. Use
-`px active <slug> --implementer <route-key>` to pin one.
+List registered `agent:provider/model` keys alongside family names in any
+step's `eligible` list (`draft`, `active`, `review`) to include them in automatic
+selection for that step; repair and recovery use the `active` list. In a weighted
+policy, use those same keys in `weights`. The Board implementation picker shows
+the availability of each route, and the Board accepts a route key for draft,
+execution and review. Use `px active <slug> --implementer <route-key>` to pin one.
+
+When `workflow.config.json` exists, loading a working-tree `config/agents.json`
+refuses an eligible entry that cannot run: a family without an
+`adapters.agents.models` entry, a route missing from `adapters.agents.routes`,
+or an entry that is neither a family nor an `agent:provider/model` key. The
+message names the agent, the step and the missing piece, so a listed family
+never launches on its runner's own default model.
 
 Drafting and review also accept a registered route key:
 `px draft <slug> --agent <route-key>` and a Board draft or review start launch

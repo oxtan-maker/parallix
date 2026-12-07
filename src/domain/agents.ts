@@ -139,6 +139,47 @@ export class AgentSelectionPolicyError extends Error {
   }
 }
 
+/** Models and routes the workflow configuration makes runnable. */
+export interface AgentRegistry {
+  readonly models: Readonly<Record<string, string>>;
+  readonly routes: readonly AgentRoute[];
+}
+
+/** An agent family or an exact agent:provider/model route; anything else is undefined. */
+export function parseAgentSelection(value: unknown): AgentSelection | undefined {
+  if (typeof value !== 'string') { return undefined; }
+  const route = parseAgentRoute(value);
+  if (route) { return agentRouteKey(route); }
+  return /^[a-z][a-z0-9-]*$/.test(value) ? value as AgentFamily : undefined;
+}
+
+/** One eligible entry is an agent family or an exact agent:provider/model route at every step. */
+export function parseEligibleEntry(step: string, entry: unknown): AgentSelection {
+  const selection = parseAgentSelection(typeof entry === 'string' ? entry.trim() : entry);
+  if (selection) { return selection; }
+  throw new AgentSelectionPolicyError(step,
+    `agent ${JSON.stringify(entry)} is unparsable; expected an agent family or an agent:provider/model route`);
+}
+
+/**
+ * Configured entries that cannot run: unparsable, an unregistered route, or a
+ * family without a model. Without a registry only the syntax is checked.
+ */
+export function eligibilityProblems(step: string, eligible: readonly unknown[], registry: AgentRegistry | null): string[] {
+  return eligible.flatMap(entry => {
+    let key: AgentSelection;
+    try { key = parseEligibleEntry(step, entry); } catch (error) { return [(error as Error).message]; }
+    if (!registry) { return []; }
+    const route = parseAgentRoute(key);
+    if (route) {
+      return registry.routes.some(known => agentRouteKey(known) === key) ? [] : [
+        `Invalid agent policy for step "${step}": agent ${route.agent} route ${route.provider}/${route.model} is not registered in adapters.agents.routes`];
+    }
+    return registry.models[key] ? [] : [
+      `Invalid agent policy for step "${step}": agent ${key} has no configured model in adapters.agents.models.${key}`];
+  });
+}
+
 export function selectionPolicy(snapshot: AgentSelectionSnapshot, step: string): StepSelectionPolicy {
   const policyStep = agentPolicyStep(step);
   const configured = snapshot.steps[policyStep];
@@ -146,9 +187,7 @@ export function selectionPolicy(snapshot: AgentSelectionSnapshot, step: string):
     throw new AgentSelectionPolicyError(step, 'review requires explicit nonempty eligible families');
   }
   const policy = configured ?? snapshot.defaultPolicy;
-  if (policyStep !== 'active' && policy.eligible.some(key => parseAgentRoute(key))) {
-    throw new AgentSelectionPolicyError(step, 'exact routes are only supported by the active policy');
-  }
+  for (const entry of policy.eligible) { parseEligibleEntry(step, entry); }
   if (policy.strategy !== 'random' && policy.strategy !== 'weighted') {
     throw new AgentSelectionPolicyError(step, `unknown selection strategy ${JSON.stringify(policy.strategy)}`);
   }

@@ -70,7 +70,7 @@ for (const scenario of ['publication', 'fallback-publication', 'fallback-pr-retr
     fs.writeFileSync(path.join(base, 'payload.txt'), 'unique implementation\n');
     fs.writeFileSync(path.join(base, 'check.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(path.join(base, 'workflow.config.json'), JSON.stringify({ adapters: {
-      agents: { models: { custom: 'fixture' } }, terminal: { host: 'pipe' }, verification: { command: './check.sh' },
+      agents: { models: { custom: 'fixture', claude: 'fixture-claude' } }, terminal: { host: 'pipe' }, verification: { command: './check.sh' },
       review: { provider: 'forgejo', baseUrl: origin, repo: 'manual/repo', remote: 'review' },
     } }));
     if (scenario === 'reassignment') {

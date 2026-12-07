@@ -14,7 +14,7 @@ import {
 import type { VerificationPolicyConfiguration } from '../../application/ports/verification-policy.js';
 import { verificationPolicyConfig } from './verification-policy.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../../application/ports/review-action-history.js';
-import { parseAgentRoute, type AgentRoute } from '../../domain/agents.js';
+import { eligibilityProblems, parseAgentRoute, type AgentRegistry, type AgentRoute } from '../../domain/agents.js';
 import { StructuredFailure, failureReason } from '../../domain/failure-reason.js';
 
 const REQUIRED_ADAPTER_KEYS = ['tasks', 'missions', 'verification', 'review', 'agents'] as const;
@@ -934,6 +934,23 @@ export function resolveAgentModel(agentFamily: string, rootDir: string = process
   if (!isPlainObject(models)) {return null;}
   const model = models[agentFamily];
   return typeof model === 'string' && model.length > 0 ? model : null;
+}
+
+export function resolveAgentRegistry(rootDir: string = process.cwd()): AgentRegistry {
+  const agents = loadEffectiveConfig(rootDir).adapters.agents as PlainObject | undefined;
+  const models = isPlainObject(agents?.models) ? agents.models as Record<string, string> : {};
+  return { models, routes: (agents?.routes as AgentRoute[] | undefined) ?? [] };
+}
+
+/**
+ * Load-time refusal of every step policy entry the workflow configuration
+ * cannot run; a repository without workflow.config.json has no registry to check.
+ */
+export function agentPolicyProblems(rootDir: string, steps: unknown): string[] {
+  if (!isPlainObject(steps)) { return []; }
+  const registry = findWorkflowConfig(rootDir) ? resolveAgentRegistry(rootDir) : null;
+  return Object.entries(steps).flatMap(([step, policy]) =>
+    isPlainObject(policy) && Array.isArray(policy.eligible) ? eligibilityProblems(step, policy.eligible, registry) : []);
 }
 
 export function isRegisteredAgentRoute(rootDir: string, route: AgentRoute): boolean {

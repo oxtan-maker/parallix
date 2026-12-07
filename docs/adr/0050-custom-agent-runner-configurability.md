@@ -31,7 +31,7 @@ Add a first-class configuration seam that selects the runner backing the `custom
 }
 ```
 
-`adapters.agents.models.custom` remains a supported *optional* override for either runner — no longer required or pre-populated by default. The original `workflow.config.json` hardcoded `models.custom` to a specific model string; that is a footgun independent of the runner-default decision, since it goes stale the moment the operator repoints the locally-served model. Removed: both runners now fall back to their own default model configuration (opencode remembers its own last-selected local model; Pi reads `defaultProvider`/`defaultModel` from `~/.pi/agent/settings.json`).
+`adapters.agents.models.custom` is required whenever `custom` is listed in a working-tree `config/agents.json` eligible list of a repository with `workflow.config.json`: policy load refuses any listed family without a configured model, so selection never launches on a runner's own default model. Without a working-tree policy or workflow configuration, both runners fall back to their own default model configuration (opencode remembers its own last-selected local model; Pi reads `defaultProvider`/`defaultModel` from `~/.pi/agent/settings.json`).
 
 `lib/agents/pi.ts` was rewritten to the real CLI contract: `--print --mode json --approve` for non-interactive execution, `--model` for an override, `--session-id`/`--continue` for resume. Session ID and token telemetry are parsed directly from the `--mode json` event stream (the session header `{"type":"session","id":...}` and per-message `usage`), verified against the real installed binary with a real session ID and non-zero token counts.
 

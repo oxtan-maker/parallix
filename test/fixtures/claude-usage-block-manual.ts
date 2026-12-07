@@ -79,7 +79,7 @@ exit 0
   fs.writeFileSync(path.join(repo, 'check.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(repo, 'workflow.config.json'), JSON.stringify({ adapters: {
     terminal: { host: 'pipe' }, review: { provider: 'none' }, verification: { command: './check.sh' },
-    agents: { models: { custom: 'fixture/model' } },
+    agents: { models: { custom: 'fixture/model', claude: 'fixture-claude' } },
   } }));
   fs.mkdirSync(path.join(repo, 'config'));
   fs.writeFileSync(path.join(repo, 'config/agents.json'), JSON.stringify({ families: ['claude', 'custom'], steps: {

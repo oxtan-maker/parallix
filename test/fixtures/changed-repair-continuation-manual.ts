@@ -89,7 +89,7 @@ try {
     ...(policyTestsRepair ? { reviewActionLimit: 7 } : {}),
     ...(policyTestsRepair || keyedResume ? { verificationPolicy: { artifact: 'policy.json' } } : {}), adapters: {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-    agents: { models: { custom: 'stub/custom', claude: 'stub/claude' } },
+    agents: { models: { custom: 'stub/custom', claude: 'stub/claude', codex: 'stub-codex' } },
     missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
     verification: { command: ':', defaultArea: 'all' },
     gates: { preIntegration: aggregateMode

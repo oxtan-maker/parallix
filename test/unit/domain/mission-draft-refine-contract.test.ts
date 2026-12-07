@@ -444,7 +444,8 @@ test('the status agent view reports configured families with their database bloc
     steps: { active: { eligible: ['codex', 'qwen', 'opencode:opencode/deepseek-v4.1-flash-free'] } },
   }));
   fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), JSON.stringify({
-    adapters: { agents: { routes: [{ agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' }] } },
+    adapters: { agents: { models: { codex: 'gpt-test', qwen: 'qwen-test' },
+      routes: [{ agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' }] } },
   }));
   fs.writeFileSync(path.join(rootDir, 'agents.local.json'), '{}');
   const configuration = { ...DEFAULT_CONFIGURATION, storage: { ...DEFAULT_CONFIGURATION.storage, parallixHome: rootDir } };

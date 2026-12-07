@@ -102,6 +102,8 @@ function setupRepository(tmpRoot: string, repoRoot: string, { slug, title, reusa
   // Commit a single independent reviewer's launcher policy with the fixture.
   const agents = JSON.parse(fs.readFileSync(new URL('../../config/agents.json', import.meta.url), 'utf8'));
   agents.steps.review.eligible = ['codex', 'custom'];
+  // The fixture registers no routes, so the repository's exact routes would be refused at policy load.
+  agents.steps.active.eligible = agents.steps.active.eligible.filter((entry: string) => !entry.includes(':'));
   fs.writeFileSync(path.join(repoRoot, 'config', 'agents.json'), JSON.stringify(agents));
 
   fs.symlinkSync('/usr/bin/node', path.join(binDir, 'node'));
@@ -129,7 +131,7 @@ function setupRepository(tmpRoot: string, repoRoot: string, { slug, title, reusa
 
   const adapters = {
     tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-    agents: { models: { custom: 'stub/custom' } },
+    agents: { models: { custom: 'stub/custom', codex: 'stub-codex', claude: 'stub-claude' } },
     missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
     ...(reusableVerification ? { verification: { command: ':', defaultArea: 'all', integrationCoverage: {
       command: ':', checks: { lifecycle: ['lifecycle-gate'] },
