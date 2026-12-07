@@ -31,6 +31,26 @@ export async function readAgentLaunchIntent(store: Pick<MissionStore, 'load'> | 
   ].join('\n');
 }
 
+/** Live checkpoints stay inline; inactive history is summarized and retained for px status and the artifact. */
+async function compactCheckpoints(mission: Mission, artifacts: PromptArtifactPort) {
+  const all = mission.checkpoints;
+  const round = mission.review?.rounds.at(-1)?.number;
+  const live = all.filter((checkpoint, index) => index === all.length - 1 || checkpoint.repair !== undefined
+    || (round !== undefined && checkpoint.recording?.recordedRound === round));
+  const earlier = all.filter(checkpoint => !live.includes(checkpoint));
+  const covered = new Set(all.flatMap(checkpoint => checkpoint.goalCheck.map(row => row.criterion)));
+  return {
+    live,
+    earlier: earlier.map(checkpoint => ({ name: checkpoint.name, firstLine: checkpoint.firstLine ?? '',
+      recordedRound: checkpoint.recording?.recordedRound ?? null, missionRevision: checkpoint.recording?.missionRevision ?? null,
+      criteria: checkpoint.goalCheck.map(row => row.criterion) })),
+    criteriaWithoutRecordedEvidence: (mission.successCriteria ?? []).filter(criterion => !covered.has(criterion)),
+    ...(all.length === 0 ? { note: 'No checkpoint evidence is recorded.' } : {}),
+    ...(earlier.length ? { fullCheckpointsArtifact: await artifacts.retain(JSON.stringify(all, null, 2)),
+      instruction: 'Earlier checkpoints are summarized by name and criteria; read fullCheckpointsArtifact or px status for their complete evidence rows.' } : {}),
+  };
+}
+
 /** A launch-time read through the same aggregate authority used by status. */
 export async function readAgentLaunchContext(store: Pick<MissionStore, 'load'>, slug: string, artifacts?: PromptArtifactPort): Promise<string> {
   const { mission, version } = await loadLaunchMission(store, slug);
@@ -51,7 +71,8 @@ export async function readAgentLaunchContext(store: Pick<MissionStore, 'load'>, 
   const header = 'Authoritative Mission status snapshot — current as of launch. Use this snapshot to start; no initial px status read is needed.\n';
   const snapshot = { slug, version, title: mission.title, missionStatus: mission.status,
       ...launchIntent(mission),
-      completedSuccessCriteria: mission.completedSuccessCriteria ?? [], checkpoints: mission.checkpoints,
+      completedSuccessCriteria: mission.completedSuccessCriteria ?? [],
+      checkpoints: artifacts ? await compactCheckpoints(mission, artifacts) : mission.checkpoints,
       declaredGates: mission.declaredGates ?? [], predictedNelBucket: mission.predictedNelBucket ?? null,
       reproductionTest: mission.reproductionTest ?? null, review };
   return header + JSON.stringify(snapshot, null, 2);

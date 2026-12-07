@@ -233,6 +233,8 @@ export async function submitForReview(
     occurredAt?: string;
     missionStore?: MissionStore | null;
     lifecycleService?: MissionLifecycleService | null;
+    /** A direct operator invocation reconciles a moved checkout under an open round (TASK-2888). */
+    operatorInvocation?: boolean;
     log?: (_msg: string) => void;
 }
 ): Promise<void> {
@@ -265,7 +267,8 @@ export async function submitForReview(
     }
   }
 
-  const result = await performReviewPreparationFn(slug, { configuration: options.configuration, skipGate, reviewIdentity, forgejoUser: reviewIdentity, executionContext: options.executionContext, missionServicesFn: options.missionServicesFn, occurredAt: options.occurredAt, recoverGateFailure: true });
+  const result = await performReviewPreparationFn(slug, { configuration: options.configuration, skipGate, reviewIdentity, forgejoUser: reviewIdentity, executionContext: options.executionContext, missionServicesFn: options.missionServicesFn, occurredAt: options.occurredAt, recoverGateFailure: true,
+    operatorInvocation: options.operatorInvocation });
   if (!result.ok) {
     const failurePort: ReviewReviewPreparationFailurePort = {
       repairMission: async () => {

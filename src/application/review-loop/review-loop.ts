@@ -12,7 +12,7 @@ import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
 import { currentReviewRound, decidedRevisionOf, reviewStatus, type PullRequestReference } from '../../domain/review.js';
-import { pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
+import { movedCheckoutUnderOpenRound, pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
 import type { ReviewPreparationFacts, HumanReviewFeedback, ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../ports/review-round.js';
@@ -446,7 +446,7 @@ async function prepareProviderStart(start: Start, ports: ReviewLoopPorts, out: O
   return { pullRequest };
 }
 
-async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue'>, ports: ReviewLoopPorts,
+async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' | 'isContinue' | 'operatorInvocation'>, ports: ReviewLoopPorts,
   skipReviewPreparation = false): Promise<boolean> {
   const { slug, dryRun, isContinue } = start;
   const store = ports.missionStore;
@@ -459,14 +459,28 @@ async function continuesReviewPreparation(start: Pick<Start, 'slug' | 'dryRun' |
   // Verification resumed from active must submit its recorded approval under the Review lane first.
   const status = reviewStatus(review);
   if (mission.status === 'active' && status === 'approved') { return true; }
-  if (!reviewPreparationNeeded(mission)) { return false; }
+  if (!reviewPreparationNeeded(mission)) {
+    return operatorReconcilesMovedCheckout(start, skipReviewPreparation, mission, ports);
+  }
   return isContinue || mission.status === 'review' && !skipReviewPreparation
     || status === 'ready-for-next-round'
     || pendingTestsRepairHandoff(mission, ports.worktree, ports.preReview.sameReviewedChange) !== null;
 }
 
+/**
+ * An operator entry continues a moved checkout under an open round through review
+ * preparation, which records the human decision when it submits (TASK-2888). A
+ * caller that already ran the preparation skips this reconciliation.
+ */
+function operatorReconcilesMovedCheckout(start: Pick<Start, 'operatorInvocation'>, skipReviewPreparation: boolean,
+  mission: import('../../domain/mission.js').Mission, ports: ReviewLoopPorts): boolean {
+  return !skipReviewPreparation && Boolean(start.operatorInvocation)
+    && movedCheckoutUnderOpenRound(mission, ports.preReview.head(), ports.preReview.sameReviewedChange);
+}
+
 function reviewStart(request: ReviewLoopRequest): Start {
-  return { slug: request.slug, dryRun: request.dryRun ?? false, isContinue: request.isContinue ?? false, verbose: request.verbose ?? false };
+  return { slug: request.slug, dryRun: request.dryRun ?? false, isContinue: request.isContinue ?? false, verbose: request.verbose ?? false,
+    operatorInvocation: request.operatorInvocation };
 }
 
 async function recordedReviewPreparationCanBeSkipped(start: Start, skipReviewPreparation: boolean, ports: ReviewLoopPorts): Promise<boolean> {

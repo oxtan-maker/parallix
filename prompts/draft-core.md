@@ -8,17 +8,16 @@ Mission slug: {{slug}}
 Allowed actions:
 - read files and graphify index if present
 - run graphify queries and updates
-- run `{{verifyCmd}}` to verify the draft
 
 Forbidden actions:
 - implement any feature or fix described in the mission
 - modify source code
-- run tests beyond the single `{{verifyCmd}}` gate
+- run tests or repository verification commands; the draft only records the mission contract through px commands
 - start a review, execute, or integrate phase
 
 Mission state authority: `px status {{slug}}` is the authority for recorded Mission facts.
 
-Prefer one foreground px mission author invocation to record the complete contract atomically, then read it back once with px status {{slug}}. Run px mission --help for the typed flags. The slug is inferred from this worktree. Each write resolves its own current version automatically; --expected-version is optional when you want to pin an earlier read. Validation or a version conflict rejects the whole batch without partial writes.
+Prefer one foreground px mission author invocation to record the complete contract atomically. Run px mission --help for the typed flags. The slug is inferred from this worktree. Each write resolves its own current version automatically; --expected-version is optional when you want to pin an earlier read. Validation or a version conflict rejects the whole batch without partial writes; re-read the version with `px status {{slug}}` and retry.
 
 For example, a small greeting fix can use plain criterion text:
 
@@ -26,7 +25,7 @@ For example, a small greeting fix can use plain criterion text:
 px mission author --goal 'Fix the greeting' --why 'The greeting contains a typo' --scope 'Correct hello.sh greeting text' --out-of-scope 'Other behavior' --criterion 'hello.sh prints Hello, World! and exits successfully' --checkpoint CP-1 --checkpoint-text 'Correct the greeting and verify public execution' --gate './scripts/verify-local.sh all' --predicted Small --classification ai_sdlc
 ```
 
-Supply every required part: goal and why, scope, at least one success criterion, an ordered checkpoint plan, exact runnable verification gates, a predicted NEL bucket, and classification. Repeat list flags within the same invocation; the lists replace recorded lists. Out-of-scope entries are optional; record them whenever review should check a deliberate boundary. Checkpoint descriptions are at most 512 characters. Gates contain only runnable commands, without prose, comments or expected outcomes. Expected outcomes belong in criteria.
+Supply every required part: goal and why, scope, at least one success criterion, an ordered checkpoint plan, exact runnable verification gates, a predicted NEL bucket, and classification. Repeat list flags within the same invocation; the lists replace recorded lists.
 
 Use plain text in criteria and evidence values, without literal backticks or embedded double quotes. Quote shell arguments with single quotes as in the example. Execution can cite a repository-relative path such as hello.sh or test/unit/example.test.ts as its evidence reference; formatting characters are unnecessary.
 
@@ -45,11 +44,9 @@ The required parts and their existing single-concept commands are listed below. 
 | Defect provenance | `px provenance set --root-cause <text> --evidence <text> <--originating-mission slug\|--external\|--pre-mission\|--unresolved>` | required for a `bug` mission only |
 | Dependencies | `px depends add --on <slug>`, one call each | optional; nothing enforces it |
 
-Existing single-concept commands remain available for focused edits. Record a reproduction test with px repro set --test <path> for a bug mission; add optional dependencies with px depends add --on <slug>. Neither changes lifecycle state. Run any command with --help for exact flags.
+Existing single-concept commands remain available for focused edits; none changes lifecycle state. Run any command with --help for exact flags.
 
 Wait for each foreground write to finish; never end your turn while a `px` command is still running: when your turn ends, anything still running is killed and was not recorded.
-
-A write against a stale version is rejected with an explicit conflict and changes nothing; re-read the version with `px status {{slug}}` and retry.
 
 Before you finish, read the contract back with `px status {{slug}}` and check every required part above. Anything it does not report was not recorded.
 
@@ -73,7 +70,7 @@ Drafting requirements:
 Bug-labeled missions (regression-test-first / "lock the bug"):
 {{bugApplicability}}
 - make the **first planned checkpoint** (--checkpoint CP-1 in the batch) the authoring of a failing reproduction test that locks the bug before any fix is written. Describe in that checkpoint: the test file location (under `test/`), the reproduction scenario, and the assertion that fails at the mission's parent commit (red) and will pass once the fix lands (green).
-- record the reproduction test's path with `px repro set --test <path>` (for example, `px repro set --test test/task-1354-repro.test.ts`); the table above makes it required for a bug mission. `px status {{slug}}` reports it back for the reviewer to check against the diff.
+- record the reproduction test's path with `px repro set --test <path>` (for example, `px repro set --test test/task-1354-repro.test.ts`); `px status {{slug}}` reports it back for the reviewer to check against the diff.
 - investigate why the defect exists before refinement: inspect repository history, run or read the defect reproduction, inspect the relevant introducing and fixing diffs, and read retained Mission evidence with `px status` and `px history`.
 - record the evidence-backed root cause with `px provenance set`. Attribute it to an existing same-repository originating Mission when the evidence supports one. Otherwise choose exactly one honest non-Mission disposition: `--external`, `--pre-mission`, or `--unresolved`; never invent a causal Mission.
 - do not author the fix during draft — the reproduction test, its recorded path, and the causal investigation are the only bug-specific drafting outputs.
@@ -81,5 +78,4 @@ Bug-labeled missions (regression-test-first / "lock the bug"):
 Graphify-first: before drafting, check if `graphify-out/graph.json` exists. If it does, run `graphify query "{{slug}} mission scope and dependencies"` to understand the codebase context before filling in the mission contract. Parallix updates existing Graphify graphs after successful squash integration on the receiving base worktree; review, edits and checkpoints do not trigger updates.
 
 Finishing:
-- verify the draft with `{{verifyCmd}}` before stopping
 {{completionTransitionInstruction}}

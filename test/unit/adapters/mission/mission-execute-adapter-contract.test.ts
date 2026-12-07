@@ -339,8 +339,12 @@ describe('Execute Mission adapters', () => {
     for (const agentRoute of [undefined, { agent: 'codex', provider: 'openai', model: 'pinned-model' }]) {
       const verdict = await ports.reviewPreparationExecution.run({ slug: 'task-1', worktree: '/worktree', agent: 'codex', agentRoute });
       assert.equal(verdict.ok, false);
-      assert.deepEqual(seen.pop(), ['task-1', { forgejoUser: 'codex', agentRoute, executionContext, force: undefined }]);
+      assert.deepEqual(seen.pop(), ['task-1', { forgejoUser: 'codex', agentRoute, executionContext, force: undefined, operatorInvocation: undefined }]);
     }
+    // A direct operator entry forwards its invocation so review preparation can
+    // reconcile a moved checkout under an open round (TASK-2888).
+    await ports.reviewPreparationExecution.run({ slug: 'task-1', worktree: '/worktree', agent: 'codex', operatorInvocation: true });
+    assert.equal((seen.pop()![1] as { operatorInvocation?: boolean }).operatorInvocation, true);
   });
 
   test('review preparation forwards explicit pin intent independently of the actual family (px-0097.07 F16)', async () => {

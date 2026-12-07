@@ -42,6 +42,10 @@ export async function stopOnSubmittedHandoffDrift(context: LoopContext, revision
 function submittedHandoffCheck(context: LoopContext, mission: Mission | null, round: number):
   { candidateError(_head: string | null): string | null; pendingError?: string } | null {
   const { slug, ports, state } = context;
+  // An operator entry never stalls on a moved checkout: review preparation
+  // records the human decision at submission and continues on the current
+  // candidate (TASK-2888).
+  if (context.operatorInvocation) { return null; }
   const compare = ports.preReview.sameReviewedChange;
   if (mission?.status === 'review' && !mission.reviewPreparationPending && state.phase === 'reviewing') {
     const resolved = resolvedReviewSuccessor(mission.review);
@@ -49,7 +53,6 @@ function submittedHandoffCheck(context: LoopContext, mission: Mission | null, ro
       return { candidateError: head => resolvedCandidateError(slug, resolved.subject, head, compare) };
     }
   }
-  if (context.operatorInvocation) { return null; }
   const testsRepair = testsRepairSuccessor(mission);
   if (testsRepair?.number !== state.round) { return null; }
   return {

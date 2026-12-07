@@ -299,6 +299,7 @@ class ReviewPreparationExecutionAdapter implements ReviewPreparationExecutionPor
     if (!live.ok) { return { ok: false, reason: 'mutation-context-unavailable', error: live.reason, recoveryAttempted: true }; }
     const result = await this._runtime.performReviewPreparation(request.slug, {
       forgejoUser: request.agent, agentRoute: request.agentRoute, executionContext: live.context, force: request.force,
+      operatorInvocation: request.operatorInvocation,
       ...(request.lastImplementerRoute !== undefined ? { lastImplementerRoute: request.lastImplementerRoute } : {}),
       ...(request.mappedPrimary ? { mappedPrimary: request.mappedPrimary } : {}),
       ...(request.pinnedAgent !== undefined ? { pinnedAgent: request.pinnedAgent } : {}),

@@ -1,8 +1,8 @@
 ---
 id: TASK-2888
 title: Review must not stall when the branch gets new commits under an open round
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2026-12-06 02:28'
 labels:
   - bug

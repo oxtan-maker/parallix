@@ -81,10 +81,21 @@ export function repairHandoffCandidateError(slug: string, round: ReviewRound, ca
   return `Review entry for ${slug} handed off the repaired candidate ${round.subject.revision}, but the checkout is now ${candidate ?? 'unreadable'}. Restore the repaired candidate or run px review ${slug} directly as the operator to review the current candidate.`;
 }
 
+/** True when a moved checkout has drifted past the round's resolved candidate. */
+export function movedCheckoutUnderOpenRound(mission: Mission, head: string | null,
+  compare: ChangeIdentityPort['sameReviewedChange']): boolean {
+  if (mission.status !== 'review' || mission.reviewPreparationPending || !head) { return false; }
+  const subject = resolutionCandidate(mission);
+  return Boolean(subject) && !reviewedChangeCovers(compare, subject!, head);
+}
+
 /** Automatic entry must preserve the handoff. Only a direct operator may elect a new tests-repair candidate. */
 export function reviewCandidateHandoffCheck(mission: Mission, worktree: string | null,
   compare: ChangeIdentityPort['sameReviewedChange'], operatorInvocation?: boolean) {
-  const subject = resolutionCandidate(mission);
+  // An operator entry does not stall on a moved checkout: review preparation
+  // records the human request-changes at submission and continues on the
+  // current candidate (TASK-2888). Automatic entry keeps the pin.
+  const subject = operatorInvocation ? null : resolutionCandidate(mission);
   if (subject) {
     return { kind: 'candidate-drift' as const, check: (revision: string | null) =>
       resolvedCandidateError(mission.id, subject, revision, compare) };

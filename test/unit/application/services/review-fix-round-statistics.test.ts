@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { reviewStatistics } from '../../../../src/application/services/review-statistics.js';
-import { changeRevision } from '../../../../src/domain/review.js';
+import { changeRevision, reviewFindingId } from '../../../../src/domain/review.js';
 import type { Review, ReviewEventRecord, ReviewRound } from '../../../../src/domain/review.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
@@ -607,4 +607,22 @@ test('returns carry their time so reports can attribute them to the model that w
   const result = reviewStatistics(review([round(1)]), { equivalentSubmissions: {}, workflowReturns: [
     { identity: 'lane:gate', author: 'codex', at: '2026-10-02T00:00:00Z', source: 'repair' }] });
   assert.deepEqual(result.returns.map(item => item.at), ['2026-10-01T00:01:00Z', '2026-10-02T00:00:00Z']);
+});
+
+test('an operator request-changes under a moved checkout is a human send-back, never a reviewer send-back (TASK-2888)', () => {
+  // The decision shape ReviewSubmissionService.reconcileMovedCheckoutReview records on the
+  // open round: operator source, the round's reviewed subject revision as the judged
+  // revision (the new commits stay the response's resulting revision), the branch-move finding.
+  const operatorRequest = { kind: 'changes-requested' as const, decidedAt: '2026-12-02T12:00:00Z', comment: null,
+    revision: round(2).subject.revision,
+    findings: [{ id: reviewFindingId('branch-moved-under-open-round'),
+      summary: 'The branch moved to a new candidate under the open round; the new commits are the answer.', location: null }],
+    source: { kind: 'operator' as const, author: 'operator' } };
+  const result = reviewStatistics(review([round(2, { decision: operatorRequest })]));
+
+  const rejected = result.returns.find(item => item.identity === 'review:2');
+  assert.equal(rejected?.origin.actor, 'human');
+  assert.equal(rejected?.origin.sender, 'operator');
+  assert.equal(result.sendBacks.human.numerator, 1);
+  assert.equal(result.sendBacks.agent.numerator, 0);
 });

@@ -6,11 +6,7 @@ import { getMissionYear, missionDirForSlug } from '../../filesystem/mission-util
 import { assembleStagePrompt } from '../../assets/runtime-assets.js';
 import { resolvePromptOverride } from '../../config/product-config.js';
 import * as stats from './stats.js';
-import { formatVerificationCommand } from '../../verification/verification.js';
 import { isDbOwnedPxIdentity } from '../../../domain/mission.js';
-function resolveVerifyCmd(rootDir: string) {
-  return formatVerificationCommand(undefined, rootDir);
-}
 function resolveTaskPath(slug: string, promptRoot: string) {
   const resolution = resolveTaskFile(slug, promptRoot);
   if (resolution && resolution.ok && resolution.taskFile) {
@@ -55,8 +51,7 @@ function buildDraftPrompt(slug: string, { rootDir = process.cwd(), worktree = nu
     .replaceAll('{{classificationInstructions}}', resolveClassificationInstructions())
     .replaceAll('{{providerInstructions}}', providerInstructions)
     .replaceAll('{{bugApplicability}}', bugApplicability)
-    .replaceAll('{{completionTransitionInstruction}}', completionTransitionInstruction)
-    .replaceAll('{{verifyCmd}}', resolveVerifyCmd(promptRoot));
+    .replaceAll('{{completionTransitionInstruction}}', completionTransitionInstruction);
 }
 function fallbackDraftCommitMessage(slug: string) {
   return `draft(${slug}): capture agent output`;
@@ -136,4 +131,4 @@ What is already recorded stays recorded. Read it back with \`px status ${slug}\`
 `;
 }
 
-export { buildDraftPrompt, buildRestartPrompt, buildContractRepairPrompt, fallbackDraftCommitMessage, resolveMissionClassificationResolver, validateDraftClassification, normalizeDraftClassification, resolveVerifyCmd, resolveTaskPath, resolveClassificationInstructions };
+export { buildDraftPrompt, buildRestartPrompt, buildContractRepairPrompt, fallbackDraftCommitMessage, resolveMissionClassificationResolver, validateDraftClassification, normalizeDraftClassification, resolveTaskPath, resolveClassificationInstructions };

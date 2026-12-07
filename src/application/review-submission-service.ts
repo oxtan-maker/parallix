@@ -14,7 +14,9 @@ import type { ReviewPreparationMissionServices } from "./ports/review-preparatio
 
 import * as path from 'node:path';
 import * as fmt from './presentation/cli-format.js';
-import { beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview, sameReviewedRevision, type Review } from '../domain/review.js';
+import { applyImplementerCommand, applyReviewerCommand, beginNextReviewRound, startReview, ConfiguredReviewerEligibility, changeRevision, reviewStatus, currentReviewRound, bindPreparedReviewRevision, openRepairFromReview, reviewFindingId, sameReviewedRevision, type Review } from '../domain/review.js';
+import { resolutionCandidate } from './review-repair-lifecycle.js';
+import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
 import { agentFamily } from '../domain/agents.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import type { ReviewPreparationLog, ReviewPreparationMissionServicesPort, ReviewPreparationPublicationCheck, ReviewPreparationResult, ReviewPreparationWorkflowPorts } from "./ports/review-preparation-workflow.js";
@@ -155,12 +157,19 @@ export class ReviewSubmissionService {
       error(stopped.message);
       return { ok: false, error: stopped.message, failureReason: stopped.failureReason };
     }
-    const drift = submissionRefusal(ports, slug, context, existing, priorReview, reviewHeadSha);
+    // An operator entry treats new commits under an open round as the fix for a
+    // human request-changes (TASK-2888): the open round records that decision
+    // with the new commits as its answer, and the successor binds the current
+    // candidate. A mismatched pull request still refuses through submissionRefusal.
+    const reconciled = context.operatorInvocation
+      ? reconcileMovedCheckoutReview(ports, context, existing, priorReview, reviewHeadSha) : null;
+    const handing = reconciled?.review ?? priorReview;
+    const drift = submissionRefusal(ports, slug, context, existing, handing, reviewHeadSha);
     if (drift) {
       error(drift);
       return { ok: false, error: drift, failureReason: failureReason('state-machine', 'lifecycle') };
     }
-    if (alreadySubmitted(existing, priorReview)) { return null; }
+    if (alreadySubmitted(existing, handing)) { return null; }
     const { reviewer, implementer, reviewerEligibility } = this.resolveReviewPreparationReviewAssignment(forgejoUser, {
       worktree: rootDir,
       reviewer: context.reviewer,
@@ -168,11 +177,14 @@ export class ReviewSubmissionService {
       selectAgentFn,
       log,
     });
-    let review = reviewSubmissionRound(priorReview, { reviewer, implementer, reviewerEligibility }, context, targetBranch, reviewHeadSha);
+    let review = reviewSubmissionRound(handing, { reviewer, implementer, reviewerEligibility }, context, targetBranch, reviewHeadSha);
+    if (reconciled?.rebind) {
+      review = bindPreparedReviewRevision(review, changeRevision(reviewHeadSha), { reviewer, implementer, startedAt: context.occurredAt });
+    }
     // Repair invalidation has already opened an undecided round. Bind it to
     // the committed repair only when review preparation's gates have passed, retaining
     // the revoked decision and its original subject in the preceding round.
-    review = bindCommittedReviewPreparationRepair(review, priorReview, existing, context, { reviewer, implementer, reviewerEligibility }, reviewHeadSha);
+    review = bindCommittedReviewPreparationRepair(review, handing, existing, context, { reviewer, implementer, reviewerEligibility }, reviewHeadSha);
     const transitionResult = await missionServices.lifecycle.transition({
       operationId: `review-preparation-transition-${slug}`,
       missionId: missionId(slug),
@@ -320,6 +332,41 @@ function handoffCheck(ports: ReviewPreparationWorkflowPorts,
   const compare = ports.git.changeIdentity?.(worktree).sameReviewedChange;
   const handoff = reviewCandidateHandoffCheck(loaded.mission, worktree, compare, operatorInvocation);
   return handoff ? (revision = readPreparationHead(ports, worktree)) => handoff.check(revision) : undefined;
+}
+
+/**
+ * An operator entry treats new commits under an open round as the fix for a
+ * human request-changes: the open round records the decision attributed to the
+ * human operator, the new commits are its answer, and the successor binds the
+ * current candidate. The operator source keeps reviewer statistics from
+ * counting the decision as a reviewer send-back.
+ */
+function reconcileMovedCheckoutReview(ports: ReviewPreparationWorkflowPorts, context: SubmissionContext,
+  existing: MissionLoadResult, priorReview: Review | null, reviewHeadSha: string): { review: Review; rebind?: boolean } | null {
+  if (existing.kind !== 'found' || existing.mission.status !== 'review'
+    || existing.mission.reviewPreparationPending || !priorReview) { return null; }
+  const subject = resolutionCandidate(existing.mission);
+  const compare: ChangeIdentityPort['sameReviewedChange'] | undefined = ports.git.changeIdentity?.(context.rootDir)?.sameReviewedChange;
+  const head = changeRevision(reviewHeadSha);
+  if (!subject || !compare || reviewedChangeCovers(compare, subject, head)) { return null; }
+  const review = existing.mission.review!;
+  if (currentReviewRound(review).decision) {
+    // A decided round owes no new decision; its successor binds the current candidate.
+    return { review: priorReview, rebind: true };
+  }
+  if (reviewStatus(review) !== 'awaiting-review') { return null; }
+  // The decision judges the candidate the open round was opened on; the new
+  // commits stay the diff under review as the response's resulting revision.
+  const reviewedRevision = currentReviewRound(review).subject.revision;
+  const finding = { id: reviewFindingId('branch-moved-under-open-round'),
+    summary: `The branch moved to ${reviewHeadSha} under the open round; the new commits are the answer.`, location: null };
+  const decided = applyReviewerCommand(review, { type: 'request-changes',
+    source: { kind: 'operator', author: 'operator' }, decidedAt: context.occurredAt, comment: null,
+    revision: reviewedRevision, findings: [finding] });
+  const answered = applyImplementerCommand(decided, { type: 'submit-resolution', respondedAt: context.occurredAt,
+    resultingRevision: head,
+    resolutions: [{ findingId: finding.id, kind: 'fixed', evidence: `Committed the branch move through ${reviewHeadSha}.` }] });
+  return { review: answered };
 }
 
 function submissionRefusal(ports: ReviewPreparationWorkflowPorts, slug: string, context: SubmissionContext,

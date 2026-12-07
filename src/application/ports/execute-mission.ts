@@ -189,6 +189,8 @@ export interface ReviewPreparationRunRequest {
   readonly pinnedAgent?: boolean;
   /** Retry after a repair without creating a second workflow authority. */
   readonly force?: boolean;
+  /** A direct operator invocation reconciles a moved checkout under an open round (TASK-2888). */
+  readonly operatorInvocation?: boolean;
 }
 
 export interface ReviewPreparationRunResult {

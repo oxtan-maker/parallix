@@ -93,7 +93,7 @@ export function repairCheckpointCases(): void {
         assert.match(prompt, /not a reason to request human attention/);
         assert.match(prompt, /unresolved product decision.*cannot resolve from.*evidence/);
         assert.match(prompt, /Preserve locked gates and success criteria/);
-        assert.match(prompt, /successful harness rerun/);
+        assert.match(prompt, /Only the harness rerunning this exact failing check can establish success; an unrelated passing test or an agent claim does not/);
         assert.doesNotMatch(prompt, /test invariants|never rewrite your own checks|Preserve all gate and test invariants/);
       }
     }

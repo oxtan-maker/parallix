@@ -198,6 +198,7 @@ export class ExecuteMissionService {
         checkpoints: new MissionCheckpointService(this._ports.missionTransitions),
       }, reason, returnStage),
       reviewer: request.reviewer,
+      operatorInvocation: request.operatorInvocation,
       taskFile: resolvedTaskFile(prepared.taskResolution),
       onImplementerLaunched: async (agent: string) => {
         await recordImplementerLaunch(request.slug, agent, this._ports.missionTransitions, new MissionLifecycleService(this._ports.missionTransitions));

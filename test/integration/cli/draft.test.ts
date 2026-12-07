@@ -18,7 +18,7 @@ import { mockModule, installModuleMocks } from '../../lib/module-mock.js';
 import * as cliFormat from '../../../src/application/presentation/cli-format.js';
 const missionUtils = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
 const draftLib = mockModule<typeof import('../../../src/adapters/cli/commands/draft.js')>('../../../src/adapters/cli/commands/draft.js', import.meta.url);
-mockModule<typeof import('../../../src/adapters/cli/commands/draft-prompts.js')>('../../../src/adapters/cli/commands/draft-prompts.js', import.meta.url);
+const draftPrompts = mockModule<typeof import('../../../src/adapters/cli/commands/draft-prompts.js')>('../../../src/adapters/cli/commands/draft-prompts.js', import.meta.url);
 const stats = mockModule<typeof import('../../../src/adapters/cli/commands/stats.js')>('../../../src/adapters/cli/commands/stats.js', import.meta.url);
 const __mm1 = mockModule<typeof import('../../../src/composition/application-services.js')>('../../../src/composition/application-services.js', import.meta.url);
 await installModuleMocks();
@@ -28,8 +28,10 @@ const { mock } = test;
 // Mock getPrimaryBranch BEFORE requiring dependent modules to ensure they use the mock.
 mock.method(missionUtils, 'getPrimaryBranch', () => 'main');
 
+const { buildContractRepairPrompt } = draftPrompts;
 const {
   buildDraftPrompt,
+  buildRestartPrompt,
   recordDraftImplementer,
   enforceDraftCommitSafety,
   fallbackDraftCommitMessage,
@@ -154,6 +156,33 @@ test('draft setup accepts valid labels and tolerates missing labels before launc
   assert.ok(errors.some(message => message.includes('Could not resolve backlog task')));
 });
 
+test('buildDraftPrompt forbids running tests and never embeds the configured verification command (PX-0105)', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-no-tests-'));
+  try {
+    const verifyCommand = 'npm run draft-leak-probe -- {{area}}';
+    fs.writeFileSync(
+      path.join(tempRoot, 'workflow.config.json'),
+      JSON.stringify({ adapters: { verification: { command: verifyCommand } } }, null, 2),
+    );
+    const prompts = [
+      buildDraftPrompt('task-test', { rootDir: tempRoot }),
+      buildRestartPrompt('task-test', { rootDir: tempRoot }),
+      buildContractRepairPrompt('task-test', { rootDir: tempRoot, refusal: 'missing gate' }),
+    ];
+    for (const prompt of prompts) {
+      assert.doesNotMatch(prompt, /draft-leak-probe/, 'the configured verification command must not leak into the draft prompt');
+      assert.doesNotMatch(prompt, /verify the draft|to verify the draft|beyond the single/);
+      assert.match(prompt, /Forbidden actions:[\s\S]*- run tests or repository verification commands; the draft only records the mission contract through px commands/);
+      const allowed = prompt.slice(prompt.indexOf('Allowed actions:'), prompt.indexOf('Forbidden actions:'));
+      assert.doesNotMatch(allowed, /\brun\b.*\b(?:tests?|verif)/i);
+      const finishing = prompt.slice(prompt.indexOf('Finishing:'));
+      assert.doesNotMatch(finishing, /verif|\brun\b.*\btests?\b/i);
+    }
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('buildDraftPrompt uses absolute worktree paths and emits no docs/agent-prompts indirection', () => {
   const worktree = '/tmp/testproj-task-8';
   const prompt = buildDraftPrompt('task-8', { rootDir: worktree, worktree });
@@ -166,7 +195,7 @@ test('buildDraftPrompt uses absolute worktree paths and emits no docs/agent-prom
   assert.doesNotMatch(prompt, /px status task-8.*bug.*label/);
   assert.match(prompt, /preserve `[^`]*task-8/);
   assert.doesNotMatch(prompt, /sole intent authority|do not .*intent from any file/i);
-  assert.match(prompt, /verify the draft with `.*` before stopping/);
+  assert.doesNotMatch(prompt, /verify the draft/);
   assert.doesNotMatch(prompt, /Load the workflow lifecycle/);
   assert.doesNotMatch(prompt, /docs\/agent-prompts/);
   assert.doesNotMatch(prompt, /\{\{[^}]+\}\}/);

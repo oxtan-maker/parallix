@@ -17,7 +17,7 @@ Latest failure evidence (this is not necessarily the root cause):
 ---
 
 Classification: {{failureClass}} — {{dispatchAction}}
-Recovery strategy: fresh-diagnostic ({{attempt}}/{{maxAttempts}})
+Recovery strategy: fresh-diagnostic
 Retry attempt: {{attempt}}/{{maxAttempts}}
 
 {{evidenceRoute}}
@@ -25,17 +25,16 @@ Retry attempt: {{attempt}}/{{maxAttempts}}
 
 You have a fresh context. Re-diagnose the failure from the repository and exact evidence; do not assume either diagnostic identifies the root cause.
 Before repair, reload px status {{slug}} --json for the locked goal, scope, success criteria, gates, review disposition and authorized repair/checkpoint obligations. Read applicable AGENTS.md repository rules and inspect the current branch revision and working-tree edits. If authority or evidence is missing, incomplete or stale, report that explicitly; do not invent retrieval or treat an old revision as current proof.
-This dedicated repair prompt defines this launch; do not inherit prior execute/review conversation instructions or review-approval authority. Honor recorded operator decisions and the authorized mission behavior. Preserve locked gates and success criteria; investigate and repair failures rather than bypassing checks or claiming unverified success.
+This dedicated repair prompt defines this launch; do not inherit prior execute/review conversation instructions or review-approval authority. Honor recorded operator decisions and the authorized mission behavior; investigate and repair failures rather than bypassing checks or claiming unverified success.
 {{remedy}}
 The failing check re-runs automatically after your fix; this bounce is only reported as fixed when that re-run passes.
-Perform the repair and preserve valid commits and working-tree edits already in the mission worktree; do not reset, clean or silently recommit unrelated work. Commit tracked repair changes as required above. Only the harness rerunning this exact failing check can establish success.
+Perform the repair and preserve valid commits and working-tree edits already in the mission worktree; do not reset, clean or silently recommit unrelated work. Commit tracked repair changes as required above. Only the harness rerunning this exact failing check can establish success; an unrelated passing test or an agent claim does not.
 
 ## authority
 
 REPAIR AUTHORITY: These dedicated instructions govern this session, including resumed execute or act-on-review context. Preserve locked gates and success criteria. Test code and assertions are repairable within the authorized mission after investigating the behavior they protect.
 Before changing a test, inspect its owning suite, nearby assertions and Git history to understand why the test exists. Trace what this mission changes through the production callers and compare the failure with the authorized behavior. If it exposes a product regression, fix the production code. If the authorized change supersedes the old expectation, update the test while preserving distinct safety and behavioral coverage. Make this decision yourself within the authorized mission, explain the evidence and product risks in the repair checkpoint, and verify the repaired behavior. A failing assertion or the need to edit a test is not a reason to request human attention. Escalate only an unresolved product decision or conflict with locked gates, scope or success criteria that you cannot resolve from the mission, recorded operator decisions and repository evidence; identify the conflicting requirements, investigated alternatives and behavioral consequences.
 Run px checkpoint check --slug {{slug}} --json before declaring completion. Inspect ready and primaryStopReason. A recorded unresolved human-only contract blocker is the primary stop reason even when checkpoint evidence is incomplete: stop for the operator; do not fabricate proof, start repeated evidence-only repair, use record --force, or treat prose as resolution. Only an explicit operator decision can clear the recorded blocker.
-Only a successful harness rerun of the authorized required check establishes repair success; an unrelated passing test or an agent claim does not.
 
 ## checkpoint
 

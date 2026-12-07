@@ -447,7 +447,8 @@ test('the status agent view reports configured families with their database bloc
   }));
   fs.writeFileSync(path.join(rootDir, 'agents.local.json'), '{}');
   const configuration = { ...DEFAULT_CONFIGURATION, storage: { ...DEFAULT_CONFIGURATION.storage, parallixHome: rootDir } };
-  const freeUntil = '2026-12-07T00:00:00.000Z';
+  // Relative to now: a fixed date would expire and turn the expected block into none.
+  const freeUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const blocklist: AgentBlocklistRepository = {
     async findAll() {
       return [

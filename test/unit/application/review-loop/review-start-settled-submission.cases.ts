@@ -15,7 +15,7 @@ import { submitFixtureReview } from '../../../helpers/review-preparation-ports.j
 import { applyReviewStateToReview, reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 import { MissionLifecycleService } from '../../../../src/application/mission-lifecycle-service.js';
 
-function settledRoundFixture() {
+function settledRoundFixture(options: { operatorInvocation?: boolean } = {}) {
   const slug = 'review-start-settled';
   const reviewer = agentFamily('claude');
   const implementer = agentFamily('codex');
@@ -49,7 +49,8 @@ function settledRoundFixture() {
     sameReviewedChange: (from: string, to: string) => from === repaired && to === checkout.equivalent };
   const order: string[] = [];
   const submit = () => submitFixtureReview({ store, lifecycle, slug, worktree: fake.ports.worktree,
-    revision: checkout.head, submittedPr: checkout.publication, changeIdentity, reviewer, implementer, occurredAt: '2026-12-02T12:00:00Z' });
+    revision: checkout.head, submittedPr: checkout.publication, changeIdentity, reviewer, implementer,
+    operatorInvocation: options.operatorInvocation, occurredAt: '2026-12-02T12:00:00Z' });
   const fake = fakeReviewLoopPorts({
     slug, missionStore: store, lifecycle, provider: { openPullRequest: () => pr },
     stateport: {
@@ -173,9 +174,13 @@ test('review entry reloads a successor submitted during the provider check (TASK
   assert.deepEqual(store.mission().review!.rounds.map(round => round.number), [1, 2, 3]);
 });
 
+// TASK-2888: a moved checkout under an operator entry is no longer a stall. The
+// open round records the human request-changes with the new commits as its
+// answer, and review continues on the current candidate. Only a mismatched pull
+// request is still refused.
 for (const moved of ['checkout', 'pull request', 'after submission'] as const) {
-  test(`settled review refuses subject drift at the ${moved} boundary (TASK-2882)`, async () => {
-    const { slug, store, fake, checkout, order, submit } = settledRoundFixture();
+  test(`settled review ${moved === 'pull request' ? 'refuses the mismatched pull request at' : 'continues on the current candidate for the'} ${moved} boundary (TASK-2882, TASK-2888)`, async () => {
+    const { slug, store, fake, checkout, order, submit } = settledRoundFixture({ operatorInvocation: true });
     if (moved === 'after submission') { assert.deepEqual(await submit(), { ok: true }); }
     if (moved === 'pull request') { checkout.publication = { ...checkout.publication, id: '8' }; }
     else { checkout.head = 'unrelated-candidate'; }
@@ -183,10 +188,88 @@ for (const moved of ['checkout', 'pull request', 'after submission'] as const) {
 
     await runReviewLoop({ slug, operatorInvocation: true, actionLimit: 40 }, fake.ports);
 
-    assert.deepEqual(order, moved === 'after submission' ? [] : ['submit']);
-    assert.match(fake.errors.join('\n'), moved === 'pull request' ? /expected pull request #7.*published #8/ : /checkout is now unrelated-candidate/);
-    assert.deepEqual(store.mission(), before.mission);
-    assert.deepEqual(fake.launches, []);
-    assert.deepEqual(fake.exits, [1]);
+    if (moved === 'pull request') {
+      assert.deepEqual(order, ['submit']);
+      assert.match(fake.errors.join('\n'), /expected pull request #7.*published #8/);
+      assert.deepEqual(store.mission(), before.mission);
+      assert.deepEqual(fake.launches, []);
+      assert.deepEqual(fake.exits, [1]);
+      return;
+    }
+    const expectedRound = moved === 'after submission' ? 4 : 3;
+    assert.deepEqual(order, ['submit', `open:${expectedRound}`, `dispatch:reviewer:${expectedRound}:unrelated-candidate`], fake.errors.join('\n'));
+    assert.deepEqual(fake.exits, []);
+    const review = store.mission().review!;
+    assert.deepEqual(review.rounds.map(round => round.number), [1, 2, ...Array.from({ length: expectedRound - 2 }, (_, i) => i + 3)]);
+    assert.equal(currentReviewRound(review).subject.revision, 'unrelated-candidate');
+    assert.equal(currentReviewRound(review).decision, null);
+    // The successor recorded on the current candidate; the previous rounds keep their history.
+    assert.equal(review.rounds[expectedRound - 2].decision?.kind, 'changes-requested');
   });
 }
+
+test('operator review continues on the current candidate after a commit lands under an open round (TASK-2888)', async () => {
+  const { slug, store, fake, checkout, order, submit } = settledRoundFixture({ operatorInvocation: true });
+  const moved = changeRevision('c'.repeat(40));
+  // The settled successor submits normally; round 3 is open for its reviewer.
+  assert.deepEqual(await submit(), { ok: true });
+  // A fix commit lands on the branch before the round's reviewer decides.
+  checkout.head = String(moved);
+
+  await runReviewLoop({ slug, operatorInvocation: true, actionLimit: 40 }, fake.ports);
+
+  assert.deepEqual(order, ['submit', 'open:4', `dispatch:reviewer:4:${moved}`], fake.errors.join('\n'));
+  assert.deepEqual(fake.exits, []);
+  const review = store.mission().review!;
+  assert.deepEqual(review.rounds.map(round => round.number), [1, 2, 3, 4]);
+  // The open round records the operator's request-changes with the new commits as its
+  // answer; the decision judges the round's reviewed candidate, not the moved head.
+  const opened = review.rounds[2];
+  assert.equal(opened.decision?.kind, 'changes-requested');
+  assert.equal(opened.decision?.source?.kind, 'operator');
+  assert.equal(opened.decision?.revision, opened.subject.revision);
+  assert.match(opened.decision?.findings?.[0]?.summary ?? '', new RegExp(moved));
+  assert.equal(opened.response?.resultingRevision, moved);
+  // Review continues on the current candidate.
+  assert.equal(currentReviewRound(review).subject.revision, moved);
+  assert.equal(currentReviewRound(review).decision, null);
+});
+
+test('the submit-only entry reconciles a moved checkout on the same submission owner (TASK-2888)', async () => {
+  const { store, fake, checkout, submit } = settledRoundFixture({ operatorInvocation: true });
+  const moved = changeRevision('c'.repeat(40));
+  assert.deepEqual(await submit(), { ok: true });
+  checkout.head = String(moved);
+
+  const result = await submit();
+
+  assert.deepEqual(result, { ok: true }, result.error ?? 'the submit-only entry reconciled the moved checkout');
+  const review = store.mission().review!;
+  assert.deepEqual(review.rounds.map(round => round.number), [1, 2, 3, 4]);
+  assert.equal(currentReviewRound(review).subject.revision, moved);
+  assert.equal(review.rounds[2].decision?.source?.kind, 'operator');
+  assert.equal(review.rounds[2].decision?.revision, review.rounds[2].subject.revision);
+  assert.equal(review.rounds[2].response?.resultingRevision, moved);
+  assert.deepEqual(fake.launches, [], 'a submission launches no reviewer');
+});
+
+test('a rerun on unchanged facts opens no second round and launches no duplicate reviewer (TASK-2888)', async () => {
+  const { slug, store, fake, checkout, order, submit } = settledRoundFixture({ operatorInvocation: true });
+  const moved = changeRevision('c'.repeat(40));
+  assert.deepEqual(await submit(), { ok: true });
+  checkout.head = String(moved);
+
+  await runReviewLoop({ slug, operatorInvocation: true, actionLimit: 40 }, fake.ports);
+  const rounds = store.mission().review!.rounds.map(round => round.number);
+  assert.deepEqual(rounds, [1, 2, 3, 4]);
+  const afterFirstRun = [...order];
+
+  await runReviewLoop({ slug, operatorInvocation: true, actionLimit: 40 }, fake.ports);
+
+  assert.deepEqual(store.mission().review!.rounds.map(round => round.number), rounds, 'no second round opens');
+  // The reconciliation ran once; the rerun resumes round 4 and retries its
+  // verdict-less reviewer dispatch without opening another round.
+  assert.deepEqual(order, [...afterFirstRun, 'open:4', `dispatch:reviewer:4:${moved}`]);
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer', 'reviewer']);
+  assert.deepEqual(fake.errors, []);
+});

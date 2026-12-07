@@ -22,7 +22,8 @@ import { causeText } from '../rebound-kernel.js';
 import { completedApprovalRepair } from '../integrate/test-repair-checkpoints.js';
 import { reviewWaitingForRebase } from '../review-preparation-failure.js';
 
-export type Start = Required<Pick<ReviewLoopRequest, 'dryRun' | 'isContinue' | 'verbose'>> & { slug: string };
+export type Start = Required<Pick<ReviewLoopRequest, 'dryRun' | 'isContinue' | 'verbose'>> &
+  Pick<ReviewLoopRequest, 'operatorInvocation'> & { slug: string };
 export type ReviewEntryRoute = 'continue' | 'recovered' | 'stop';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;

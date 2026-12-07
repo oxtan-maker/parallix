@@ -430,7 +430,8 @@ active until the implementer records a later completion.
 
 If the checkout has moved to an unrelated candidate, automatic preparation
 stops before publishing it. Use direct `px review <slug>` to review the
-current candidate.
+current candidate: under an open round it records your request-changes with
+the new commits as the answer and continues on the current candidate.
 
 Use direct `px review <slug>` for other stale approvals. It withdraws the
 old approval, dismisses any matching provider approval, and continues with
@@ -843,8 +844,14 @@ availability blocks automatic entry.
 
 Review resumes repair against the current recorded round and revision. Review
 reuses a recorded response on continuation, including one submitted during
-repair selection, when the checkout still covers its candidate. If the checkout moves to a
-different revision, review reports the stop and keeps the recorded response.
+repair selection, when the checkout still covers its candidate. If new commits
+land on the branch while an operator round is open, a direct `px review <slug>`
+treats them as the fix: the open round records a request-changes decision
+attributed to you with the new commits as its answer, and review continues on
+the current candidate. This decision never counts as a reviewer send-back, and
+automatic entries still stop on the moved checkout. An earlier approval never
+covers the new commits, and a pull request that does not match the mission is
+still refused.
 Continuation advances once the repair agent and each check have exited; a
 background process they leave holding their output is read for at most half a
 second, never awaited beyond that, and never signalled. Admitted gates still keep their lease until their process group
