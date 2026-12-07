@@ -155,8 +155,10 @@ test('a relayed custom OpenCode launch records the supervised provider identity 
   const { worktree, deps, input } = setup('tmux', 'fail', true);
   const configuration = resolveConfiguration(deps.env);
   const session = openRunSession({ ...input, family: 'custom', runner: 'opencode' }, { ...deps, configuration })!;
-  const hosted = session.teeOptions.terminalHost!.host({ command: 'opencode', args: [] }, { cwd: worktree, env: {}, streamInput: 'output' });
+  const hosted = session.teeOptions.terminalHost!.host({ command: 'opencode', args: [] }, { cwd: worktree, env: {}, streamInput: 'output', presentation: 'opencode-stream' });
   try {
+    // The pane renders the opencode JSON stream through its private presenter entry (px-0104).
+    assert.match(fs.readFileSync(path.join(path.dirname(hosted.args[0]), 'pane.sh'), 'utf8'), /'--opencode-stream-presenter' &/);
     session.observeExecution(process.pid);
     assert.equal(record(worktree, session.runId).execution.pid, process.pid);
     session.finish({ status: 0 });

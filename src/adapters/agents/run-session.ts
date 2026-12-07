@@ -17,11 +17,12 @@ import { terminalHostConfig } from '../config/terminal-host-config.js';
 import type { TerminalHostConfig } from '../config/terminal-host-config.js';
 import { openRunCapture } from '../filesystem/run-history-store.js';
 import type { RunCapture } from '../filesystem/run-history-store.js';
-import type { OutputCapture, OutputLossSource, TerminalHost } from '../process/spawn-tee.js';
+import type { HostPresentation, OutputCapture, OutputLossSource, TerminalHost } from '../process/spawn-tee.js';
 import { prepareTmuxLaunch, probeTmux, reconcileOrphanSessions, missionSocketPath, tmuxSessionName } from '../process/tmux-host.js';
 import type { TmuxProbe, SpawnSyncFn } from '../process/tmux-host.js';
 import { selectTerminalHost } from '../../application/ports/terminal-host-selection.js';
 import { CLAUDE_STREAM_PRESENTER_FLAG } from './claude-stream-view.js';
+import { OPENCODE_STREAM_PRESENTER_FLAG } from './opencode-stream-render.js';
 import { cliInvocation, type CliInvocation } from '../process/cli-invocation.js';
 import { git } from '../git/git.js';
 
@@ -68,8 +69,10 @@ export interface RunSessionDeps {
 }
 
 /** The hosted pane renders agent output through this CLI's private presenter entry. */
-function presenterInvocation(cli: CliInvocation = cliInvocation(process.argv[1])): { command: string; args: string[] } {
-  return { command: cli.command, args: [...cli.args, CLAUDE_STREAM_PRESENTER_FLAG] };
+const PRESENTER_FLAGS: Record<HostPresentation, string> = { 'claude-stream': CLAUDE_STREAM_PRESENTER_FLAG, 'opencode-stream': OPENCODE_STREAM_PRESENTER_FLAG };
+
+function presenterInvocation(presentation: HostPresentation, cli: CliInvocation = cliInvocation(process.argv[1])): { command: string; args: string[] } {
+  return { command: cli.command, args: [...cli.args, PRESENTER_FLAGS[presentation]] };
 }
 
 export interface RunSession {
@@ -260,7 +263,7 @@ function runTeeOptions(input: RunSessionInput, identity: AgentRunIdentity & { re
   let spawnIndex = 0;
   const terminalHost: TerminalHost | undefined = useTmux && !inheritedTerminal ? {
     host: (launch, context) => {
-      const presenter = context.presentation === 'claude-stream' ? presenterInvocation(deps.cli) : undefined;
+      const presenter = context.presentation ? presenterInvocation(context.presentation, deps.cli) : undefined;
       const hosted = prepareTmuxLaunch({ identity, runId: agentRunId(identity), spawnIndex: spawnIndex++, command: launch.command, args: launch.args, ...(launch.input ? { input: launch.input } : {}), cwd: context.cwd, env: context.env, streamInput: context.streamInput, ...(presenter ? { presenter } : {}) }, { configuration, ...(deps.spawnSyncFn ? { spawnSyncFn: deps.spawnSyncFn } : {}) });
       choice.relayed = context.streamInput === 'output';
       capture?.addTmuxSession(hosted.sessionName);

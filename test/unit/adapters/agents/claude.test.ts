@@ -6,6 +6,7 @@ import { missionId as fixtureMissionId } from '../../../../src/domain/mission.js
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveConfiguration } from '../../../../src/composition/config.js';
+import type { HostPresentation } from '../../../../src/adapters/process/terminal-command-handoff.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 const resolveClaudeCommandModule = mockModule<typeof import('../../../../src/adapters/agents/claude.js')>('../../../../src/adapters/agents/claude.js', import.meta.url);
 const extractClaudeSessionIdModule = mockModule<typeof import('../../../../src/adapters/agents/claude.js')>('../../../../src/adapters/agents/claude.js', import.meta.url);
@@ -407,7 +408,7 @@ test('first and later fresh repair ignore historical session IDs (TASK-2700)', (
 });
 
 test('startClaudeAgent asks the terminal host for readable presentation unless raw output is requested (TASK-2735)', async () => {
-  const seen: ("claude-stream" | undefined)[] = [];
+  const seen: (HostPresentation | undefined)[] = [];
   claude.__setSpawnAndTeeForTest((_command, _args, options) => {
     seen.push(options?.hostPresentation);
     return Promise.resolve({ status: 0, stdout: '', stderr: '' });

@@ -79,6 +79,13 @@ dependency. Ink stays reserved for the interactive TUI (ADR 0051).
 An escape hatch (`PARALLIX_CLAUDE_RAW_STREAM=1`) restores the previous verbatim
 JSONL passthrough for anyone piping Parallix stdout into a machine consumer.
 
+OpenCode's `run --format json` stream uses the same seam and shared view: its
+records are normalized into the same event union, so the terminal, a hosted
+tmux pane and recorded web output read like Claude's, while session-id
+extraction and `opencode export` telemetry keep reading the raw tail.
+`PARALLIX_OPENCODE_RAW_STREAM=1` restores its verbatim NDJSON, and an OpenCode
+launch without `--format json` keeps its plain output unchanged.
+
 ## Decision matrix
 
 | Option | Summary | Benefits | Risks / Costs | Fit to constraints | Decision |

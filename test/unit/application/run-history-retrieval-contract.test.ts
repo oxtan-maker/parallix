@@ -421,6 +421,16 @@ test('mission search is literal by default, bounded by a scan budget, and render
     const runId = ok(renderedHistory.overview('task-9')).operations[0].runId;
     assert.equal(ok(renderedHistory.page('task-9', { runId, stream: 'stdout' })).text, 'readable Claude progress');
     assert.deepEqual(rendered, ['{"message":"final progress"}\n']);
+    // Opencode JSON output is rendered like Claude's; codex and pi output stays plain (px-0104).
+    for (const [offset, family] of [[6000, 'opencode'], [7000, 'codex'], [8000, 'pi']] as const) {
+      const run = open(repository, { identity: agentRunIdentity({ repositoryId: 'abc123', missionId: 'task-9', role: 'review', family, attempt: 1, startedAtMs: clock + offset }) });
+      run.write('stdout', Buffer.from(`{"type":"text","part":{"text":"${family}"}}\n`));
+      run.finish({ exitCode: 0, signal: null });
+    }
+    const families = service(repository, { renderer: { render: (family, _text) => `readable ${family}` } });
+    const texts = ok(families.overview('task-9')).operations.slice(0, 3)
+      .map(operation => ok(families.page('task-9', { runId: operation.runId, stream: 'stdout' })).text).sort();
+    assert.deepEqual(texts, ['readable opencode', '{"type":"text","part":{"text":"codex"}}\n', '{"type":"text","part":{"text":"pi"}}\n'].sort());
   } finally { fs.rmSync(repository, { recursive: true, force: true }); }
 });
 

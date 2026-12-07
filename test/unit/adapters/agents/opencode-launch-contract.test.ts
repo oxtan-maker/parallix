@@ -406,8 +406,11 @@ describe("OpenCode launcher ,", () => {
     // includes --format json, then the mock spawn rejects it at runtime.
     opencode.__setJsonFormatDetectForTest(() => true);
     let spawnCount = 0;
-    const mockSpawn: NonNullable<Parameters<typeof opencode.__setSpawnAndTeeForTest>[0]> = (_cmd, args, _opts) => {
+    const mockSpawn: NonNullable<Parameters<typeof opencode.__setSpawnAndTeeForTest>[0]> = (_cmd, args, opts) => {
       spawnCount++;
+      // Only the JSON invocation is rendered; the legacy invocation keeps the verbatim default sink (px-0104).
+      assert.equal(Boolean(opts?.stdoutSink), spawnCount === 1);
+      assert.equal(opts?.hostPresentation, spawnCount === 1 ? 'opencode-stream' : undefined);
       if (spawnCount === 1) {
         assert.ok(args.includes('--format'), 'first invocation must include --format json');
         return Promise.resolve({ failureReason: { version: 1, code: 'provider-config', source: 'provider' },
@@ -504,12 +507,22 @@ describe("OpenCode launcher telemetry ,", () => {
       '',
     ].join('\n');
     let exportedSessionId: { value: string | null } = { value: null };
-    opencode.__setSpawnAndTeeForTest(async () => ({ status: 0, stdout: jsonStdout, stderr: '' }));
+    // Spawn-tee double: each chunk reaches the tail before the render sink, as spawnAndTee orders them (px-0104).
+    const terminal: string[] = [];
+    mock.method(process.stdout, 'write', (chunk: string) => { terminal.push(String(chunk)); return true; });
+    opencode.__setSpawnAndTeeForTest(async (_command, _args, options) => {
+      const tail: Buffer[] = [];
+      for (const chunk of [jsonStdout.slice(0, 70), jsonStdout.slice(70)]) { tail.push(Buffer.from(chunk)); options?.stdoutSink?.write(chunk); }
+      return { status: 0, stdout: Buffer.concat(tail).toString(), stderr: '' };
+    });
     opencode.__setExportCaptureForTest(async (sessionId) => { exportedSessionId.value = sessionId; return exportJson; });
 
-    const { resultPromise } = opencode.startOpencodeAgent({ configuration: resolveConfiguration(environment), prompt: 'p', worktree: '/tmp' });
+    const { resultPromise } = opencode.startOpencodeAgent({ configuration: resolveConfiguration({ ...environment, NO_COLOR: '1' }), prompt: 'p', worktree: '/tmp' });
     const result = await resultPromise;
+    mock.restoreAll();
 
+    assert.equal(result.stdout, jsonStdout, 'the tail keeps the byte-identical NDJSON');
+    assert.equal(terminal.join(''), '● session ses_132f470d8ffexge85esdX0nzCs\nHi\n● done 2ms · 1 turns\n');
     assert.equal(result.sessionId, 'ses_132f470d8ffexge85esdX0nzCs');
     assert.equal(exportedSessionId.value, 'ses_132f470d8ffexge85esdX0nzCs', 'export must be called with the recovered id');
     assert.ok(result.telemetry, 'telemetry must be attached from JSON-stdout session id');
@@ -517,6 +530,21 @@ describe("OpenCode launcher telemetry ,", () => {
     assert.ok(result.telemetry.inputTokens > 0);
     assert.ok(typeof result.telemetry.outputTokens === 'number');
     assert.ok(result.telemetry.outputTokens > 0);
+  });
+
+  test('PARALLIX_OPENCODE_RAW_STREAM restores the verbatim NDJSON terminal stream (px-0104)', async () => {
+    const terminal: string[] = [];
+    mock.method(process.stdout, 'write', (chunk: string) => { terminal.push(String(chunk)); return true; });
+    let presentation: unknown = 'unset';
+    opencode.__setSpawnAndTeeForTest(async (_command, _args, options) => {
+      presentation = options?.hostPresentation;
+      options?.stdoutSink?.write('{"type":"text","part":{"text":"Hi"}}\n');
+      return { status: 0, stdout: '', stderr: '' };
+    });
+    await opencode.startOpencodeAgent({ configuration: resolveConfiguration({ ...environment, PARALLIX_OPENCODE_RAW_STREAM: '1' }), prompt: 'p', worktree: '/tmp' }).resultPromise;
+    mock.restoreAll();
+    assert.deepEqual(terminal, ['{"type":"text","part":{"text":"Hi"}}\n']);
+    assert.equal(presentation, undefined, 'a raw stream is not routed through the hosted presenter');
   });
 
   test('startOpencodeAgent leaves telemetry unset when no session id is found', async () => {

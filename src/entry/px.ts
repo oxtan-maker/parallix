@@ -50,6 +50,9 @@ if (process.argv[2] === '--terminal-transcript-writer') {
 } else if (process.argv[2] === '--claude-stream-presenter') {
   const { runClaudeStreamPresenter } = await import('../composition/claude-presenter.js');
   runClaudeStreamPresenter(configuration);
+} else if (process.argv[2] === '--opencode-stream-presenter') {
+  const { runOpencodeStreamPresenter } = await import('../composition/claude-presenter.js');
+  runOpencodeStreamPresenter(configuration);
 } else {
   const { run } = await import('../composition/create-cli.js');
   const childEnvironment = { ...configuration.forwardedEnvironment };

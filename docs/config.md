@@ -1296,6 +1296,7 @@ if retries are exhausted, the output gives the recovery command.
 | `OPENCODE_BIN` | path | `PATH` lookup | executable | OpenCode binary override. |
 | `OPENROUTER_API_KEY` | secret | unset | any | Credential for the OpenRouter decision provider. |
 | `PARALLIX_CLAUDE_RAW_STREAM` | flag | unset | any non-empty value other than `0` | Forwards Claude stream output unmodified. |
+| `PARALLIX_OPENCODE_RAW_STREAM` | flag | unset | any non-empty value other than `0` | Forwards opencode JSON stream output unmodified. |
 | `PARALLIX_CREDENTIAL_REDACTOR` | command | built-in redactor | command | Credential redactor for recovery evidence. |
 | `PARALLIX_CLI_COMMAND` | command | unset | shell command | Command used to launch `px` in agents. |
 | `PARALLIX_CLI_ENTRYPOINT` | path | unset | path | Entrypoint recorded for child CLI runs. |

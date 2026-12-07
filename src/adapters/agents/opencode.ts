@@ -5,6 +5,7 @@ import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js"
 import type { AgentProcessResult, AgentProcessSpawn } from './agent-process-types.js';
 import { spawnAndTee, SpawnAdmissionRefusedError, type SpawnTeeOptions } from '../process/spawn-tee.js';
 import { extractOpencodeTelemetryFromExport } from './opencode-telemetry.js';
+import { createOpencodeRenderSink, opencodeRawStreamRequested } from './opencode-stream-render.js';
 import { captureOpencodeExport } from './opencode-export.js';
 import childProcess from 'node:child_process';
 import { resolveOpencodeCommand } from './opencode-command.js';
@@ -203,6 +204,16 @@ function shouldRetryOpencodeFailure(result: AgentProcessResult) {
   return isTransientOpencodeFailure(result);
 }
 
+// The `--format json` stream is rendered for the operator on the terminal sink
+// only. spawnAndTee pushes each chunk into its tail buffer before this sink, so
+// session-id extraction and export telemetry see the raw NDJSON. Legacy
+// invocations keep their verbatim default passthrough.
+function renderedOutput(invocation: ReturnType<typeof buildOpencodeInvocation>, configuration: ParallixConfiguration) {
+  if (!invocation.args.includes('--format')) { return { sink: null, presentation: {} }; }
+  const sink = createOpencodeRenderSink(process.stdout, {}, configuration);
+  return { sink, presentation: opencodeRawStreamRequested(configuration) ? {} : { hostPresentation: 'opencode-stream' as const } };
+}
+
 function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   prompt,
   worktree,
@@ -225,12 +236,13 @@ function startOpencodeAgent({ configuration = DEFAULT_CONFIGURATION,
   let lastInvocationResult: AgentProcessResult | undefined;
   function runInvocation(invocation: ReturnType<typeof buildOpencodeInvocation>) {
     const deepInfraKey = requireDeepInfraKey(readDeepInfraKey);
-    const spawnOptions = { ...invocation.options, ...teeOptions, configuration, deepInfraKey,
+    const { sink, presentation } = renderedOutput(invocation, configuration);
+    const spawnOptions = { ...invocation.options, ...(sink ? { stdoutSink: sink } : {}), ...presentation, ...teeOptions, configuration, deepInfraKey,
       env: withoutDeepInfraCredential(teeOptions.env ?? invocation.options.env) };
-    return _spawnAndTee(invocation.command, invocation.args, spawnOptions).then(result => {
+    return Promise.resolve(_spawnAndTee(invocation.command, invocation.args, spawnOptions)).then(result => {
       lastInvocationResult = result;
       return result;
-    });
+    }).finally(() => sink?.close());
   }
 
   let retryAllowed = true;

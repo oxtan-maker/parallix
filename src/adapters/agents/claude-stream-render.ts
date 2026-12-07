@@ -14,9 +14,7 @@
 // This file holds the normalization half (JSONL framing + event union). The
 // terminal formatting half lives in `claude-stream-view.ts`.
 
-import { StringDecoder } from 'node:string_decoder';
-
-import { asRecord, finiteOrNull, condense, ToolCallTracker, type NormalizedEvent } from './agent-stream-events.js';
+import { asRecord, finiteOrNull, condense, JsonLineFramer, ToolCallTracker, type NormalizedEvent } from './agent-stream-events.js';
 export { MAX_INPUT_SUMMARY, condense, summarizeToolInput, type NormalizedEvent } from './agent-stream-events.js';
 
 /** Inner SSE / envelope types that carry no renderable surface of their own. */
@@ -52,8 +50,7 @@ interface OpenBlock {
  * split across two writes is not corrupted (`StringDecoder`).
  */
 export class ClaudeStreamNormalizer {
-  private decoder = new StringDecoder('utf8');
-  private buffered = '';
+  private framer = new JsonLineFramer();
   /** Open content blocks keyed by `<agent>:<block index>`. Concurrent
    *  sub-agents reuse the same block indices, so the index alone collides. */
   private blocks = new Map<string, OpenBlock>();
@@ -75,25 +72,15 @@ export class ClaudeStreamNormalizer {
   private relayedAgents = new Set<string>();
 
   push(chunk: Buffer | string): NormalizedEvent[] {
-    const text = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
-    this.buffered += text;
     const events: NormalizedEvent[] = [];
-    let newline = this.buffered.indexOf('\n');
-    while (newline !== -1) {
-      const line = this.buffered.slice(0, newline);
-      this.buffered = this.buffered.slice(newline + 1);
-      this.consumeLine(line, events);
-      newline = this.buffered.indexOf('\n');
-    }
+    for (const line of this.framer.push(chunk)) { this.consumeLine(line, events); }
     return events;
   }
 
   /** Emit whatever a final chunk left unterminated (stream ended without \n). */
   flush(): NormalizedEvent[] {
     const events: NormalizedEvent[] = [];
-    const tail = this.buffered + this.decoder.end();
-    this.buffered = '';
-    if (tail.trim()) {this.consumeLine(tail, events);}
+    for (const line of this.framer.flush()) { this.consumeLine(line, events); }
     return events;
   }
 

@@ -103,6 +103,7 @@ export function resolveConfiguration(environment: Source, readDeepInfraKey = () 
       keepTempArtifacts: e('PARALLIX_KEEP_TEMP_ARTIFACTS') === '1',
       bubblewrapDisabled: optOut(e('PARALLIX_NO_BUBBLEWRAP')),
       claudeRawStream: e('PARALLIX_CLAUDE_RAW_STREAM') !== undefined && e('PARALLIX_CLAUDE_RAW_STREAM') !== '' && e('PARALLIX_CLAUDE_RAW_STREAM') !== '0',
+      opencodeRawStream: optOut(e('PARALLIX_OPENCODE_RAW_STREAM')),
     }),
     terminal: Object.freeze({
       hostEnvironment: Object.freeze(Object.fromEntries([

@@ -1,14 +1,21 @@
 // Provider-neutral events and tool summaries for launcher terminal output.
+import { StringDecoder } from 'node:string_decoder';
+
 /** Salient input field per tool, used to condense a tool call to one line. */
 const TOOL_INPUT_FIELDS: Record<string, string[]> = {
   bash: ['command'],
-  read: ['path', 'offset', 'limit'],
-  write: ['path'],
-  edit: ['path'],
+  read: ['path', 'filePath', 'offset', 'limit'],
+  write: ['path', 'filePath'],
+  edit: ['path', 'filePath'],
   grep: ['pattern', 'path'],
   find: ['pattern', 'path'],
+  glob: ['pattern', 'path'],
   ls: ['path'],
+  list: ['path'],
+  webfetch: ['url'],
+  websearch: ['query'],
   subagent: ['agent', 'task'],
+  task: ['subagent_type', 'description'],
   Bash: ['command'],
   Read: ['file_path'],
   Write: ['file_path'],
@@ -26,7 +33,7 @@ const TOOL_INPUT_FIELDS: Record<string, string[]> = {
 /** Tools that launch a sub-agent. The CLI has shipped both names; either one
  *  must be labelled as a sub-agent rather than dumped as a raw tool input,
  *  whose `prompt` field is long enough to bury the rest of the view. */
-const SUBAGENT_TOOLS = new Set(['Task', 'Agent', 'subagent']);
+const SUBAGENT_TOOLS = new Set(['Task', 'Agent', 'subagent', 'task']);
 
 export const MAX_INPUT_SUMMARY = 120;
 
@@ -44,6 +51,26 @@ export type NormalizedEvent =
   | { kind: 'diagnostic'; text: string; isError: boolean }
   | { kind: 'passthrough'; text: string }
   | { kind: 'unknown'; type: string };
+
+/** Chunk-boundary safe JSONL framing: whole lines out, split UTF-8 characters intact. */
+export class JsonLineFramer {
+  private decoder = new StringDecoder('utf8');
+  private buffered = '';
+
+  push(chunk: Buffer | string): string[] {
+    this.buffered += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    const lines = this.buffered.split('\n');
+    this.buffered = lines.pop() ?? '';
+    return lines;
+  }
+
+  /** Whatever a final chunk left unterminated (stream ended without \n). */
+  flush(): string[] {
+    const tail = this.buffered + this.decoder.end();
+    this.buffered = '';
+    return tail.trim() ? [tail] : [];
+  }
+}
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;

@@ -58,6 +58,7 @@ export interface AgentConfiguration {
   readonly keepTempArtifacts: boolean;
   readonly bubblewrapDisabled: boolean;
   readonly claudeRawStream: boolean;
+  readonly opencodeRawStream: boolean;
 }
 
 export interface TerminalConfiguration {
@@ -176,7 +177,8 @@ export const DEFAULT_CONFIGURATION: ParallixConfiguration = {
     cliCommand: undefined,
     keepTempArtifacts: false,
     bubblewrapDisabled: false,
-    claudeRawStream: false
+    claudeRawStream: false,
+    opencodeRawStream: false
   },
   terminal: {
     hostEnvironment: {

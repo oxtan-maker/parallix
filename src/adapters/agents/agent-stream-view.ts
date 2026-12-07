@@ -286,6 +286,48 @@ export interface AgentStreamRenderer {
 }
 
 /** Own the terminal view and its timer for either SDK or CLI event adapters. */
+export interface StreamNormalizer {
+  push(_chunk: Buffer | string): NormalizedEvent[];
+  /** Events a final unterminated record or an unfinished run still owes. */
+  flush(): NormalizedEvent[];
+}
+
+export interface StreamRenderSink {
+  write(_chunk: Buffer | string): unknown;
+  /** Stop the progress timer and flush a trailing record. Idempotent. */
+  close(): void;
+}
+
+/**
+ * Build the `stdoutSink` that `spawnAndTee` writes each provider stdout chunk
+ * to. `spawnAndTee` pushes the chunk into its tail buffer *before* calling this
+ * sink, so nothing here can affect the telemetry the tail carries. Without a
+ * normalizer (the raw-stream escape hatch) the chunk is forwarded unmodified.
+ */
+export function createStreamRenderSink(
+  normalizer: StreamNormalizer | null,
+  target: RenderSink = process.stdout,
+  options: AgentStreamViewOptions & { spinnerIntervalMs?: number } = {},
+  configuration: ParallixConfiguration = DEFAULT_CONFIGURATION,
+): StreamRenderSink {
+  if (!normalizer) {
+    return { write: (chunk) => target.write(chunk as string), close: () => {} };
+  }
+  const renderer = createAgentStreamRenderer(target, options, configuration);
+  let closed = false;
+  return {
+    write(chunk) {
+      if (closed) { return; }
+      try { renderer.render(normalizer.push(chunk)); } catch { /* Drop malformed input. */ }
+    },
+    close() {
+      if (closed) { return; }
+      closed = true;
+      try { renderer.render(normalizer.flush()); } catch { /* Drop malformed input. */ } finally { renderer.close(); }
+    },
+  };
+}
+
 export function createAgentStreamRenderer(
   target: RenderSink = process.stdout,
   options: AgentStreamViewOptions & { spinnerIntervalMs?: number } = {},

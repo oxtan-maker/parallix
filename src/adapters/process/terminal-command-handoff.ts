@@ -28,7 +28,7 @@ export async function awaitDispatchAdmission(admit: () => Promise<boolean>, sign
 }
 
 /** Readable presentation a host should give the launch's stdout inside its visible terminal. */
-export type HostPresentation = 'claude-stream';
+export type HostPresentation = 'claude-stream' | 'opencode-stream';
 
 export interface TerminalHost {
   /** Deliver command input followed by EOF, or display bytes from the supervisor's stdin pipe. */

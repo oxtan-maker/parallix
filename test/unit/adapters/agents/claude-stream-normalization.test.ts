@@ -519,4 +519,6 @@ test('recorded provider output renders readable color-free text and preserves pl
   assert.match(rendered, /ENOENT/);
   assert.doesNotMatch(rendered, /\x1b|"type":"stream_event"/);
   assert.equal(renderer.render('claude', ''), '');
+  const opencode = renderer.render('opencode', '{"type":"step_start","sessionID":"ses_x","part":{}}\n{"type":"text","part":{"type":"text","text":"Readable."}}\n');
+  assert.equal(opencode, '● session ses_x\nReadable.\n');
 });
