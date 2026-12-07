@@ -7,7 +7,7 @@ import type { PolicyActionName } from '../verification-policy/policy-artifact.js
 import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
 import { startReviewAction } from './action-limit.js';
-import { startConcurrentPolicyRound } from './concurrent-policy-round.js';
+import { startConcurrentPolicyRound, TESTS_REPAIR_VERIFICATION } from './concurrent-policy-round.js';
 import { beginHumanTurn } from './reviewer-outcome.js';
 import { runImplementerPhase, stopTestsRepair } from './implementer-phase.js';
 
@@ -172,7 +172,7 @@ export async function runSelectedTestsRepair(context: LoopContext, round: Review
   if (await stopIfControllerSuperseded(context, 'test repair preparation')) { return 'stop' as const; }
   const checkpoints = await openSelectedTestRepair(context, round, failure, revision);
   if (checkpoints === null) { return 'stop' as const; }
-  round.jointRepair = failure.brief + checkpoints + (findings ? `\n\nJoint agent findings: ${findings}\nInclude --finding TESTS --fixed "<evidence>" with your answers to every outstanding finding in one px resolve command.` :
+  round.jointRepair = failure.brief + checkpoints + `\n\n${TESTS_REPAIR_VERIFICATION}` + (findings ? `\n\nJoint agent findings: ${findings}\nInclude --finding TESTS --fixed "<evidence>" with your answers to every outstanding finding in one px resolve command.` :
     `\n\nFor a tests-only repair, submit the response with px resolve --slug ${slug} --actor ${context.identities.implementer} --finding TESTS --fixed "<evidence>".`);
   allowApprovedTestsRecheck(context, round, revision, failure.runId, findings);
   return await runPreparedTestsRepair(context, round, reviewState, revision, failure.runId);
@@ -224,7 +224,7 @@ async function openSelectedTestRepair(context: LoopContext, round: ReviewRound,
       return null;
     }
     round.testsRepairRunId = failure.runId;
-    return `\n\nRecord fix evidence for each failed gate before submitting the repair. Leave verification to the policy.\n${refs.map(ref =>
+    return `\n\nRecord fix evidence for each failed gate before submitting the repair.\n${refs.map(ref =>
       `${ref.name} — ${ref.gateKey}\npx checkpoint record --name ${ref.name} --criterion "<exact success criterion>" --evidence "<reference>" --next "<next action>"`).join('\n')}`;
   } catch (error) {
     await stopTestsRepair(context, 'REFUSED', String(error));

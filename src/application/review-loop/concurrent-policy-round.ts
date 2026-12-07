@@ -85,10 +85,14 @@ async function settleAutomatedJoin(context: LoopContext, round: ReviewRound,
   return 'joined';
 }
 
+/** Parallix owns the configured integration run; the agent may still diagnose with focused checks. */
+export const TESTS_REPAIR_VERIFICATION = 'Parallix runs the configured integration verification after you submit; do not run it yourself. Focused diagnosis of the failing case is fine.';
+
 async function describeJointRepair(context: LoopContext, round: ReviewRound,
   tests: Extract<PolicyTestsOutcome, { kind: 'completed' }>, agent: ConcurrentAgentVerdict): Promise<void> {
   round.jointAgentFindings = agent === 'failed' ? await repairAgentFindings(context, round) : '';
   round.jointRepair = (tests.repairBrief ?? `Integration tests failed on pinned revision ${round.concurrentVerification!.revision}.`)
+    + `\n\n${TESTS_REPAIR_VERIFICATION}`
     + (round.jointAgentFindings ? `\n\nJoint agent findings: ${round.jointAgentFindings}` : '');
 }
 

@@ -625,6 +625,13 @@ test('resumed approved repair uses the retained failed case before any gate run 
   assert.deepEqual(base.calls.select.at(-1), { missionId: SLUG, revision: 'head-2' });
 });
 
+/** Tests-only and joint repair prompts assign configured integration verification to Parallix and never ask the agent to run it. */
+function assertParallixOwnsVerification(prompt: string): void {
+  assert.match(prompt, /Parallix runs the configured integration verification after you submit; do not run it yourself/);
+  assert.match(prompt, /Focused diagnosis of the failing case is fine/);
+  assert.doesNotMatch(prompt, /(?:^|[.\n]\s*)(?:please )?run the (?:configured )?integration/i);
+}
+
 test('an approved tests selection settles red before selecting one retained repair (TASK-2877.01)', async () => {
   const state = new ReviewState(SLUG, { reviewer: 'claude', implementer: 'codex' });
   const order: string[] = [];
@@ -645,6 +652,7 @@ test('an approved tests selection settles red before selecting one retained repa
   assert.equal(base.calls.tests, 1);
   assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer', 'implementer']);
   assert.match(fake.launches.at(-1)?.prompt?.jointRepair ?? '', /FAIL invoice preview: 12 !== 10/);
+  assertParallixOwnsVerification(fake.launches.at(-1)?.prompt?.jointRepair ?? '');
 });
 
 test('a selected repair receives the checkpoint rejection before policy selects again (px-0098)', async () => {
@@ -981,4 +989,5 @@ test('joined tests, agent and human findings reach one implementer before a fres
   assert.deepEqual(acknowledged, [feedback.source]);
   assert.match(repair?.prompt?.humanFeedback ?? '', /shorten the configuration guide/);
   assert.match(repair?.prompt?.jointRepair ?? '', /expected 12, got 10[\s\S]*agent finding/);
+  assertParallixOwnsVerification(repair?.prompt?.jointRepair ?? '');
 });

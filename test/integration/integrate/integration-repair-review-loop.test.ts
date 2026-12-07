@@ -504,6 +504,8 @@ test('review-owned gate repair withdraws the prior approval and continues on the
         assert.equal(round.decision?.kind, 'approved');
         assert.match(prompt, /AssertionError: missing repair/);
         assert.equal(fs.readFileSync(path.join(fixture.root, 'gate-runs'), 'utf8'), 'run\n');
+        // The rendered repair instruction assigns the configured run to Parallix (px-0092.02).
+        assert.match(prompt, /Parallix runs the configured integration verification after you submit; do not run it yourself/);
         const checkpoints = current.checkpoints.filter(checkpoint => checkpoint.repair?.testsAction);
         assert.deepEqual(checkpoints.map(checkpoint => checkpoint.repair?.gateKey), ['unit']);
         const [repair] = checkpoints;
