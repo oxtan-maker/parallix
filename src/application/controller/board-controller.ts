@@ -1,4 +1,4 @@
-import { agentFamily, type AgentFamily } from '../../domain/agents.js';
+import { agentFamily, type AgentFamily, type AgentRoute } from '../../domain/agents.js';
 import type { MissionEditService } from '../mission-edit-service.js';
 import type { ExecuteMissionPorts } from '../ports/execute-mission.js';
 import {
@@ -50,7 +50,7 @@ export interface BoardMissionServices {
   readonly creation?: Pick<MissionCreationService, 'execute'>;
   readonly checkpoints?: MissionCheckpointService;
   /** The CLI-equivalent review preparation workflow derives its own evidence and starts review. */
-  readonly reviewPreparationWorkflow?: { executeForSlug(_slug: string, _agent?: AgentFamily): Promise<void> };
+  readonly reviewPreparationWorkflow?: { executeForSlug(_slug: string, _agent?: AgentFamily | AgentRoute): Promise<void> };
   /**
    * The application-owned draft use case, wired by the composition from the
    * trusted draft workflow adapter. The board reaches it through
@@ -65,6 +65,12 @@ export interface BoardMissionServices {
    * mission identity alone, so no surface can widen the delete it performs.
    */
   readonly cancel?: Pick<MissionCancelService, 'executeForSlug'>;
+}
+
+/** The operator's explicit choice: an exact route as selected, otherwise a pinned family. */
+function explicitAgent(request: BoardCommandRequest): AgentFamily | AgentRoute | undefined {
+  if (request.agentRoute) { return request.agentRoute; }
+  return request.pinnedAgent && request.agent ? agentFamily(request.agent) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +249,7 @@ export class BoardCommandController implements BoardCommandDispatcher {
     });
     if (publication) { await bestEffort(() => this.currentWork.running(publication)); }
     try {
-      await this.missionServices.reviewPreparationWorkflow.executeForSlug(request.missionId, request.kind === 'review:submit' && request.pinnedAgent && request.agent ? agentFamily(request.agent) : undefined);
+      await this.missionServices.reviewPreparationWorkflow.executeForSlug(request.missionId, explicitAgent(request));
       if (publication) { await bestEffort(() => this.currentWork.ended(publication)); }
       return completed({ slug: request.missionId });
     } catch (error) {
@@ -278,7 +284,7 @@ export class BoardCommandController implements BoardCommandDispatcher {
     }
     this.emit(request.operationId, 1, 'draft', `drafting ${request.missionId}`);
     try {
-      await this.missionServices.draft.executeForSlug(request.missionId, request.pinnedAgent && request.agent ? agentFamily(request.agent) : undefined);
+      await this.missionServices.draft.executeForSlug(request.missionId, explicitAgent(request));
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'draft workflow aborted';
       return failure('execution', `draft:create for ${request.missionId} aborted: ${reason}`);

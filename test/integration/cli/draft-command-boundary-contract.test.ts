@@ -639,7 +639,7 @@ describe('Draft command', () => {
     }).catch(err => { if (err.message !== '__stop__') { throw err; } });
 
     assert.equal(exitCode.value, 1);
-    assert.ok(errors.some(msg => msg.includes('px draft <slug> --agent <family>')));
+    assert.ok(errors.some(msg => msg.includes('px draft <slug> --agent <family|agent:provider/model>')));
   });
 
   test('ensureDraftRepoConfigCommitted blocks dirty mission-layout config before worktree creation', () => {

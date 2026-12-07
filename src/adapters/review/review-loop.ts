@@ -1,8 +1,7 @@
 import { withSelectedReviewResponse } from './selected-review-response.js';
-import { invalidateApprovedPrReview, recoverApprovalWithdrawal } from './integration-approval-invalidation.js';
+import { recoverApprovalWithdrawal } from './integration-approval-invalidation.js';
 import { createHumanWithdrawalFence } from './integration-approval-invalidation.js';
 import { createReviewObservationRecorder } from './review-observation-recording.js';
-import { providerReviewObservation, providerReviewChanges, providerResolution } from './review-provider-observations.js';
 import { reviewVerdictBlock } from '../../application/review-verdict-readiness.js';
 import { readAgentLaunchContext } from '../../application/agent-launch-context.js';
 import { recordImplementerLaunch } from '../../application/rebase-identity.js';
@@ -24,15 +23,13 @@ import type { ReviewPreparationAdapterOptions } from '../cli/commands/review-pre
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { fileURLToPath } from 'node:url';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { renderReviewLoopEvent } from './review-loop-presentation.js';
-import { git, run, runToExit } from '../git/git.js';
+import { git, runToExit } from '../git/git.js';
 import { findMissionDir, missionBranchName, getPrimaryBranch } from '../filesystem/mission-utils.js';
-import type { PullRequestReference } from '../../domain/review.js';
 import { resolveTaskFile, getTaskImplementer, getTaskStatus, enforceTaskAssignee, transitionTask, reportTaskResolution } from '../backlog/backlog.js';
 import { transitionVirtual } from '../config/state-map.js';
-import { getPrStatus, readToken, getLatestReviewForPr, getLatestDispositionEvidenceForPr, getComments, providerAvailable, resolveReviewUser, isProviderEnabled } from './review-adapter.js';
+import { readToken, getComments, isProviderEnabled } from './review-adapter.js';
 import { reviewerRoutingPort } from './reviewer-routing.js';
 import { buildReviewPrompt, buildActOnReviewPrompt, buildCompactReviewPrompt, buildCompactActOnReviewPrompt } from './review-prompts.js';
 import {
@@ -42,16 +39,16 @@ import {
 import type { MissionStore } from '../../application/domain-ports.js';
 import type { MissionLifecycleService } from '../../application/mission-lifecycle-service.js';
 import type {
-  ReviewPreparationFacts, ProviderPollRequest, ReviewAgentLaunch, ReviewAgentPort, ReviewLoopPorts,
-  ReviewLoopState, ReviewPromptFacts, ReviewProviderPort, StartReviewRound,
+  ReviewPreparationFacts, ReviewAgentLaunch, ReviewAgentPort, ReviewLoopPorts,
+  ReviewLoopState, ReviewPromptFacts, StartReviewRound,
 } from '../../application/ports/review-round.js';
 import { startAgent } from '../agents/agents.js';
+import type { StartAgentOptions } from '../agents/agent-launch-context.js';
+import type { SessionLaunchPolicy } from '../../domain/session.js';
 import { rebaseBeforeReviewRound } from './rebase.js';
-import { packageRoot } from '../filesystem/package-root.js';
-import { resolvePollIntervalMs, resolvePollTimeoutMs, pollForReview, pollForDisposition } from './review-polling.js';
+import { resolvePollIntervalMs, resolvePollTimeoutMs } from './review-polling.js';
 import { buildMetadataFooter, resolveArtifactDir, consumeReviewerArtifacts, consumeImplementerArtifacts } from './review-artifacts.js';
-import { pushReviewRef, isStaleInfoPushRejection, fetchReviewBranch } from '../forgejo/forgejo.js';
-import { CONTINUE_SKIP_CHECK_TIMEOUT_MS, runPreReviewGate, gateFacts, preReviewRebaseFacts } from './review-gate-handling.js';
+import { runPreReviewGate, gateFacts, preReviewRebaseFacts } from './review-gate-handling.js';
 import { recordStageStatsSafe, stageLaunchSinceMs } from './review-agent-fallback.js';
 import { persistReviewingRound } from './review-round-open.js';
 import { createEvent } from './review-events.js';
@@ -63,8 +60,8 @@ import { persistedReviewerOutcome } from '../../application/review-loop/reviewer
 import { recoverReviewPublications } from './review-workflow-posting.js';
 import { reviewStartObservationBinding, type ReviewStartObservationBindings } from './review-start-observation.js';
 import { reviewControllerLock, unavailableActionHistory } from './review-loop-runtime-guards.js';
+import { createReviewProviderPort } from './review-provider-port.js';
 import { agentRouteKey, type AgentRoute } from '../../domain/agents.js';
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 /** The production review authority a composition root binds for one loop. */
 export interface ReviewLoopBindings extends ReviewStartObservationBindings {
   readonly startAgent?: typeof startAgent;
@@ -75,6 +72,8 @@ export interface ReviewLoopBindings extends ReviewStartObservationBindings {
   /** True inside an admitted `px integrate`: that run already holds the mission's integration claim for this review. */
   readonly integrationClaimHeld?: boolean;
   readonly preferredReviewer?: string;
+  /** Exact route preferred when the selected reviewer is its family; blocked routes fall back. */
+  readonly preferredReviewerRoute?: AgentRoute;
   readonly configuration?: ParallixConfiguration;
   readonly rebaseWorkflowOptions?: Pick<import('../rebase/rebase-workflow-adapter.js').RebaseCommandOptions, 'createPrFn' | 'readTokenFn' | 'resolveForgejoUserFn'>;
   readonly classification?: import('../../application/ports/review-classification.js').ReviewClassificationPorts;
@@ -126,92 +125,6 @@ function headRevision(worktree: string): string | null {
   }
 }
 
-function primaryBranch(worktree: string): string {
-  try { return getPrimaryBranch(worktree, git) || 'main'; } catch { return 'main'; }
-}
-
-/** The configured review provider for this mission branch. */
-function providerPort(slug: string, branch: string, worktree: string, target: ReviewLoopTarget, log: (_msg: string) => void, error: (_msg: string) => void, configuration: ParallixConfiguration, missionStore: MissionStore | null, bindings: ReviewLoopBindings): ReviewProviderPort {
-  const intervalMs = resolvePollIntervalMs(configuration);
-  const timeoutMs = resolvePollTimeoutMs(target.pollTimeoutSeconds || 0, configuration);
-  let prNumber: number | null = null;
-  let token: string | null | undefined;
-  const observationContext = { rootDir: worktree, configuration };
-  const credentials = () => (token === undefined ? (token = readToken(resolveReviewUser('', configuration) as string, observationContext)) : token);
-  const readReview = (pr: number, reviewer: string, since: string, token: string) =>
-    getLatestReviewForPr(pr, reviewer, since, token, observationContext);
-  const readDisposition = (pr: number, implementer: string, since: string, token: string) =>
-    getLatestDispositionEvidenceForPr(pr, implementer, since, token, observationContext);
-  const poll = (request: ProviderPollRequest, quickTimeoutMs: number) => ({
-    intervalMs: request.quick ? 1000 : intervalMs,
-    timeoutMs: request.quick ? quickTimeoutMs : timeoutMs,
-    verbose: Boolean(target.verbose), label: request.label, log,
-    ...(request.retryCount === undefined ? {} : { retryCount: request.retryCount }),
-  });
-  const push = () => pushReviewRef(branch, branch, worktree, { forceWithLease: true, configuration, token: credentials() });
-  return {
-    async dismissApproval(approvedRevision, reason) {
-      if (!missionStore) { throw new Error('Mission store unavailable for durable approval withdrawal'); }
-      const result = await invalidateApprovedPrReview({ slug, branch, approval: { ok: true }, summary: reason,
-        approvedRevision, executionContext: target.executionContext, configuration, missionStore,
-        getCommentsFn: bindings.getComments, postCommentFn: bindings.postComment });
-      if (!result.ok) { throw new Error(result.errors.join('; ')); }
-    },
-    async ensureReachable() {
-      const url = configuration.forgejo.url || 'http://localhost:3300';
-      log(fmt.status('INFO', `Checking review-provider availability at ${url}...`));
-      if (await providerAvailable(url, { configuration, rootDir: worktree })) {
-        log(fmt.status('INFO', `Review provider is running and reachable at ${url}.`));
-        return true;
-      }
-      error(fmt.status('FAIL', `Review provider not reachable at ${url}`));
-      error('       Attempting to bootstrap provider containers...');
-      if (run('bash', [path.join(packageRoot(MODULE_DIR), 'scripts', 'bootstrap.sh')], { stdio: 'inherit' }).status === 0) {
-        log(fmt.status('INFO', 'Bootstrap succeeded. Continuing with review loop.'));
-        return true;
-      }
-      error(fmt.status('FAIL', 'Bootstrap failed. Please run \'scripts/bootstrap.sh\' manually and retry.'));
-      return false;
-    },
-    openPullRequest(): PullRequestReference | null {
-      const pr = getPrStatus(branch, worktree) as Record<string, unknown>;
-      const id = String(pr.number ?? '').trim();
-      if (!pr.exists || pr.state !== 'open' || !id) { return null; }
-      prNumber = pr.number as number;
-      return { kind: 'pull-request', provider: 'forgejo', id, url: typeof pr.url === 'string' && pr.url.trim() ? pr.url : null, sourceBranch: branch, targetBranch: primaryBranch(worktree) };
-    },
-    async latestReview(reviewer, sinceIso) {
-      return providerReviewObservation(await readReview(prNumber as number, reviewer, sinceIso, credentials() as string));
-    },
-    readRequestedChanges: async (reviewer, since) => providerReviewChanges(await readReview(prNumber as number, reviewer, since, credentials() as string)),
-    readResolution: async (implementer, since) => providerResolution(await readDisposition(prNumber as number, implementer, since, credentials() as string)),
-    async pollReview(reviewer, sinceIso, request) {
-      const outcome = await pollForReview(prNumber as number, reviewer, sinceIso, credentials(), {
-        ...poll(request, 2000), getLatestReviewForPrFn: readReview,
-      });
-      return outcome && 'state' in outcome ? providerReviewObservation(outcome) : outcome;
-    },
-    pollDisposition: (implementer, sinceIso, request) => pollForDisposition(prNumber as number, implementer, sinceIso, credentials(), {
-      ...poll(request, CONTINUE_SKIP_CHECK_TIMEOUT_MS),
-      getLatestDispositionForPrFn: async (...args) => (await readDisposition(...args))?.disposition ?? null,
-    }),
-    publishRevision() {
-      if (!credentials()) { return null; }
-      // Refresh a stale lease once; a concurrent remote update must remain protected.
-      let result = push();
-      if (isStaleInfoPushRejection(result)) {
-        log(fmt.status('INFO', `Push rejected as stale; fetching review/${branch} and retrying.`));
-        fetchReviewBranch(branch, worktree, { configuration, token: credentials() });
-        result = push();
-        if (isStaleInfoPushRejection(result)) {
-          log(fmt.status('WARN', `Publication failed after a concurrent remote update to review/${branch}; force-with-lease still stale.`));
-        }
-      }
-      return { ok: result.status === 0, status: result.status ?? null, detail: result.stderr || result.stdout || '' };
-    },
-  };
-}
-
 /** Role prompts and launches through the configured agent launcher. */
 export function reviewerLaunchConfiguration(configuration: ParallixConfiguration | undefined,
   role: ReviewAgentLaunch['role'], prompt?: ReviewPromptFacts): ParallixConfiguration | undefined {
@@ -227,6 +140,52 @@ function retainedRepairRoute(route: AgentRoute | undefined, exclude: ReviewAgent
   const key = agentRouteKey(route);
   if (exclude.includes(route.agent) || exclude.includes(key)) { return { allowExcludedFallback: false }; }
   return { agentRoute: route, routeChanged: previous !== key };
+}
+
+/** The exact route preferred for the selected reviewer family; otherwise none. */
+function preferredReviewerRouteFor(role: ReviewAgentLaunch['role'], agent: string, bindings: ReviewLoopBindings): AgentRoute | undefined {
+  return role === 'reviewer' && bindings.preferredReviewerRoute?.agent === agent ? bindings.preferredReviewerRoute : undefined;
+}
+
+/** Reviewer launches and route changes always start fresh; otherwise the native session policy holds. */
+function reviewLaunchSessionPolicy(role: ReviewAgentLaunch['role'], routeChanged: boolean | undefined,
+  sessionPolicy: ReviewAgentLaunch['sessionPolicy'], recovery: ReviewAgentLaunch['recovery']): SessionLaunchPolicy | undefined {
+  return role === 'reviewer' || routeChanged ? 'fresh-ephemeral' : sessionPolicy ?? recovery?.sessionPolicy;
+}
+
+/** Builds the launcher options for one review-role launch; extracted so `launch` stays within the complexity cap. */
+function reviewLaunchParameters(input: {
+  role: ReviewAgentLaunch['role']; agent: string;
+  prompt: ReviewPromptFacts | undefined; recovery: ReviewAgentLaunch['recovery'];
+  pinnedAgent: ReviewAgentLaunch['pinnedAgent']; onStarted: ReviewAgentLaunch['onStarted'];
+  agentRoute: AgentRoute | undefined; reviewerRoute: AgentRoute | undefined;
+  allowExcludedFallback: boolean | undefined; launchSessionPolicy: SessionLaunchPolicy | undefined;
+  exclude: string[]; primaryRoute: AgentRoute | undefined;
+  bindings: ReviewLoopBindings; worktree: string; slug: string;
+  rolePrompt: (role: ReviewAgentLaunch['role'], facts: ReviewPromptFacts, actual: string) => Promise<string>;
+  onLaunch: (event: { agent: string; model: string | null; runId?: string | null }) => Promise<void>;
+}): StartAgentOptions {
+  const { role, agent, prompt, recovery, bindings, agentRoute, reviewerRoute, worktree, slug } = input;
+  const options: StartAgentOptions = {
+    configuration: reviewerLaunchConfiguration(bindings.configuration, role, prompt),
+    agent: agentRoute?.agent ?? agent,
+    agentRoute, retainedMappedPrimary: role === 'implementer' ? input.primaryRoute : undefined,
+    preferredAgent: role === 'reviewer' && bindings.preferredReviewer !== undefined,
+    pinnedAgent: !reviewerRoute && (input.pinnedAgent ?? false),
+    prompt: async (actual: string) => [prompt ? await input.rolePrompt(role, prompt, actual) : null, recovery ? String(recovery.prompt(actual)) : null].filter(part => part !== null).join('\n\n'),
+    worktree, slug, role, allowExcludedFallback: input.allowExcludedFallback,
+    exclude: input.exclude,
+    stdinPolicy: role === 'reviewer' ? 'ignore' : 'inherit',
+    onLaunch: input.onLaunch,
+  };
+  if (role === 'reviewer' && prompt) {
+    options.authoritativeCompletion = async () => {
+      const current = await (bindings.readReviewState ?? readReviewState)(slug, worktree, bindings.missionStore);
+      return persistedReviewerOutcome({ round: prompt.attempt }, current) !== null;
+    };
+  }
+  if (input.launchSessionPolicy !== undefined) { options.sessionPolicy = input.launchSessionPolicy; }
+  return options;
 }
 
 function agentPort(slug: string, branch: string, worktree: string, missionPath: string | undefined, target: ReviewLoopTarget, bindings: ReviewLoopBindings, writeState: typeof writeReviewState, log: (_msg: string) => void, error: (_msg: string) => void): ReviewAgentPort {
@@ -246,24 +205,15 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
   return {
     async launch({ role, agent, exclude, prompt, recovery, sessionPolicy, pinnedAgent, onStarted }) {
       const phase = role === 'reviewer' ? 'review' : 'review-response';
-      const { agentRoute, routeChanged, allowExcludedFallback } = retainedRepairRoute(role === 'implementer' ? primaryRoute : undefined, exclude, lastImplementer ?? agent);
-      const launchSessionPolicy = role === 'reviewer' || routeChanged
-        ? 'fresh-ephemeral' as const
-        : sessionPolicy ?? recovery?.sessionPolicy;
-      const launch = () => (bindings.startAgent ?? startAgent)(role === 'reviewer' ? 'review' : 'act-on-review', {
-        configuration: reviewerLaunchConfiguration(bindings.configuration, role, prompt),
-        agent: agentRoute?.agent ?? agent,
-        agentRoute, retainedMappedPrimary: role === 'implementer' ? primaryRoute : undefined,
-        preferredAgent: role === 'reviewer' && bindings.preferredReviewer !== undefined,
-        pinnedAgent: pinnedAgent ?? false,
-        prompt: async (actual: string) => [prompt ? await rolePrompt(role, prompt, actual) : null, recovery ? String(recovery.prompt(actual)) : null].filter(part => part !== null).join('\n\n'),
-        worktree, slug, role, allowExcludedFallback, exclude: exclude.filter((family): family is string => family !== undefined),
-        stdinPolicy: role === 'reviewer' ? 'ignore' : 'inherit',
-        ...(role === 'reviewer' && prompt ? { authoritativeCompletion: async () => {
-          const current = await (bindings.readReviewState ?? readReviewState)(slug, worktree, bindings.missionStore);
-          return persistedReviewerOutcome({ round: prompt.attempt }, current) !== null;
-        } } : {}),
-        ...(launchSessionPolicy === undefined ? {} : { sessionPolicy: launchSessionPolicy }),
+      const { agentRoute: repairRoute, routeChanged, allowExcludedFallback } = retainedRepairRoute(role === 'implementer' ? primaryRoute : undefined, exclude, lastImplementer ?? agent);
+      const reviewerRoute = preferredReviewerRouteFor(role, agent, bindings);
+      const agentRoute = repairRoute ?? reviewerRoute;
+      const launchSessionPolicy = reviewLaunchSessionPolicy(role, routeChanged, sessionPolicy, recovery);
+      const launch = () => (bindings.startAgent ?? startAgent)(role === 'reviewer' ? 'review' : 'act-on-review', reviewLaunchParameters({
+        role, agent, prompt, recovery, pinnedAgent, onStarted,
+        agentRoute, reviewerRoute, allowExcludedFallback, launchSessionPolicy,
+        exclude: exclude.filter((family): family is string => family !== undefined),
+        primaryRoute, bindings, worktree, slug, rolePrompt,
         // A bare repair launch is not review work the board reports.
         onLaunch: async ({ agent: launched, model, runId }) => {
           if (role === 'implementer' && bindings.missionStore) {
@@ -273,13 +223,13 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
           try { await onStarted?.({ agent: launched, runId: runId ?? null }); }
           catch { log(fmt.status('WARN', 'Reviewer progress observation unavailable; reviewer execution continues.')); }
         },
-      });
+      }));
       const result = await withSelectedReviewResponse(slug, worktree, prompt?.responseId, launch);
       if (role === 'implementer') {
         primaryRoute = result.mappedPrimary ?? primaryRoute;
         lastImplementer = result.agentRoute ? agentRouteKey(result.agentRoute) : result.agent;
       }
-      return agentRoute && !result.mappedPrimary ? { ...result, mappedPrimary: agentRoute } : result;
+      return repairRoute && !result.mappedPrimary ? { ...result, mappedPrimary: repairRoute } : result;
     },
     dryRunPrompt(role, facts) {
       return role === 'reviewer'
@@ -386,7 +336,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
     reviewPreparation: bindings.performReviewPreparationFn
       ? { reviewPreparation: async implementer => await bindings.performReviewPreparationFn!(slug, { forgejoUser: implementer, executionContext: target.executionContext, recoverGateFailure: true, operatorInvocation: target.operatorInvocation }) }
       : null,
-    provider: providerEnabled ? providerPort(slug, branch, worktree, target, log, error,
+    provider: providerEnabled ? createReviewProviderPort(slug, branch, worktree, target, log, error,
       bindings.configuration ?? DEFAULT_CONFIGURATION, missionStore, bindings) : null,
     approvalRevocation: approvalRevocationPort({ slug, branch, worktree, missionStore, lifecycleService,
       configuration: bindings.configuration ?? DEFAULT_CONFIGURATION, providerEnabled, changeIdentity }),

@@ -36,7 +36,7 @@ export function parseDraftCliRequest(args: string[]): DraftCliRequest {
 function formatParseError(error: Error): string {
   const msg = error.message;
   if (msg === '--agent requires a value.') {
-    return fmt.status('FAIL', 'Missing value for --agent. Usage: px draft <slug> --agent <family>');
+    return fmt.status('FAIL', 'Missing value for --agent. Usage: px draft <slug> --agent <family|agent:provider/model>');
   }
   if (msg === '--agent may be supplied only once.') {
     return fmt.status('FAIL', '--agent may be supplied only once.');

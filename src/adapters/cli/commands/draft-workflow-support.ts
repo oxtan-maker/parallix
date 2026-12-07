@@ -16,6 +16,7 @@ import { resolveCanonicalRepositoryId } from '../../git/repository-identity.js';
 import { buildRestartPrompt, buildContractRepairPrompt } from './draft-prompts.js';
 
 import { getTaskFrontmatterValue } from '../../backlog/task-file-io.js';
+import type { AgentRoute } from '../../../domain/agents.js';
 
 const CLASSIFICATION_LABELS = new Set(['ai_sdlc', 'user_value', 'unknown']);
 
@@ -66,7 +67,7 @@ export function resolveDraftTargetOrReject(
   }
   const target: DraftTarget = resolved || { slug: inferSlugFn(explicitInput) ?? '', syntheticTask: null };
   if (!target.slug) {
-    environment.errorFn(fmt.status('FAIL', 'Usage: px draft <slug> [--agent <family>]'));
+    environment.errorFn(fmt.status('FAIL', 'Usage: px draft <slug> [--agent <family|agent:provider/model>]'));
     environment.safeExit(1);
     return { ok: false, context: environment.exitedContext({ slug: '', options }) };
   }
@@ -93,7 +94,7 @@ export function flagValue(arr: string[], flag: string, name: string, errorFn: Dr
   if (i === -1) { return null; }
   const value = arr[i + 1];
   if (!value || value.startsWith('--')) {
-    errorFn(fmt.status('FAIL', `Missing value for --${name}. Usage: px draft <slug> --${name} <family>`));
+    errorFn(fmt.status('FAIL', `Missing value for --${name}. Usage: px draft <slug> --${name} <family|agent:provider/model>`));
     try { exitFn(1); } catch { /* exit may throw in tests */ }
     return null;
   }
@@ -209,19 +210,25 @@ export async function recordDraftRefinement(ctx: DraftWorkflowContext): Promise<
   }
 }
 
+/** Relaunch the route the draft ran on; like the first launch it is preferred, not pinned. */
+function routeRelaunch(agentRoute: AgentRoute | undefined) {
+  return agentRoute ? { agent: agentRoute.agent, agentRoute, pinnedAgent: false } : {};
+}
+
 /**
  * Send an incomplete contract back to the agent that drafted it. The same
- * family is relaunched with the refusal verbatim, so it records only what is
- * missing instead of starting the contract over.
+ * family (and route, when the draft ran on one) is relaunched with the refusal
+ * verbatim, so it records only what is missing instead of starting the contract over.
  */
 export async function repairDraftContract(slug: string, worktree: string, agent: string, refusal: string, {
   configuration,
   startDraftAgentFn = startDraftAgent,
+  agentRoute,
   logFn = fmt.log.plain,
   errorFn = fmt.log.plainError,
-}: Pick<DraftAdapterDependencies, "configuration" | "startDraftAgentFn" | "logFn" | "errorFn"> = {}) {
+}: Pick<DraftAdapterDependencies, "configuration" | "startDraftAgentFn" | "logFn" | "errorFn"> & { agentRoute?: AgentRoute } = {}) {
   const prompt = buildContractRepairPrompt(slug, { rootDir: worktree, worktree, refusal });
-  const { agent: actualAgent, result } = await startDraftAgentFn({ configuration, prompt, worktree, agent, slug });
+  const { agent: actualAgent, result } = await startDraftAgentFn({ configuration, prompt, worktree, agent, slug, ...routeRelaunch(agentRoute) });
   if (result.error) {
     errorFn(fmt.status('FAIL', `Could not relaunch draft agent (${fmt.agent(actualAgent)}): ${commandErrorMessage(result.error)}`));
     return false;
@@ -239,15 +246,16 @@ export async function restartDraftAgent(slug: string, worktree: string, {
   selectAgentFn = selectAgent,
   startDraftAgentFn = startDraftAgent,
   readAgentConfigOrExitFn = readAgentConfigOrExit,
+  agentRoute,
   logFn = fmt.log.plain,
   errorFn = fmt.log.plainError
-}: Pick<DraftAdapterDependencies, "selectAgentFn" | "startDraftAgentFn" | "readAgentConfigOrExitFn" | "logFn" | "errorFn" | "exitFn" | "configuration"> = {}) {
-  const agentConfig = readAgentConfigOrExitFn(undefined, { configuration: configuration });
-  const agent = selectAgentFn('draft', { config: agentConfig, configuration: configuration });
+}: Pick<DraftAdapterDependencies, "selectAgentFn" | "startDraftAgentFn" | "readAgentConfigOrExitFn" | "logFn" | "errorFn" | "exitFn" | "configuration"> & { agentRoute?: AgentRoute } = {}) {
+  const agent = agentRoute?.agent
+    ?? selectAgentFn('draft', { config: readAgentConfigOrExitFn(undefined, { configuration: configuration }), configuration: configuration });
 
   const prompt = buildRestartPrompt(slug, { rootDir: worktree, worktree });
   logFn('Relaunching draft agent to repair mission type labels...');
-  const { agent: actualAgent, result } = await startDraftAgentFn({ configuration, prompt, worktree, agent, slug });
+  const { agent: actualAgent, result } = await startDraftAgentFn({ configuration, prompt, worktree, agent, slug, ...routeRelaunch(agentRoute) });
   logFn(`Restart draft agent family: ${fmt.agent(actualAgent)}`);
 
   if (result.error) {

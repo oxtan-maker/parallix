@@ -23,7 +23,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDraftWorkflowAdapter, DRAFT_CONTRACT_REPAIR_ATTEMPTS } from '../../../src/adapters/cli/commands/draft-stats.js';
-import { recordDraftRefinement, type repairDraftContract } from '../../../src/adapters/cli/commands/draft-workflow-support.js';
+import { recordDraftRefinement, restartDraftAgent, repairDraftContract as realRepairDraftContract, type repairDraftContract } from '../../../src/adapters/cli/commands/draft-workflow-support.js';
+import type { DraftAdapterDependencies } from '../../../src/adapters/cli/commands/draft-adapter-types.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { buildContractRepairPrompt, buildDraftPrompt, normalizeDraftClassification, buildRestartPrompt } from '../../../src/adapters/cli/commands/draft-prompts.js';
 import { decideMission } from '../../../src/domain/mission-workflow.js';
@@ -557,4 +558,31 @@ test('post-draft stored unknown triggers agent repair and is checked again (TASK
     assert.equal(Boolean(result.exited), !repaired);
     assert.deepEqual(record.exits, repaired ? [] : [1]);
   }
+});
+
+test('a draft route launch keeps the route identity through the classification restart and contract repair (TASK-2892.02)', async () => {
+  const route = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  type DraftLaunchOptions = NonNullable<Parameters<NonNullable<DraftAdapterDependencies['startDraftAgentFn']>>[0]>;
+  const launches: DraftLaunchOptions[] = [];
+  const startDraftAgentFn = async (options: DraftLaunchOptions) => {
+    launches.push(options);
+    return { agent: 'opencode', agentRoute: route, result: { status: 0 } };
+  };
+  const record = { logs: [] as string[], errors: [] as string[], exits: [] as number[] };
+  const base = draftContext(async () => { throw new Error('unused'); }, async () => true);
+  const launched = await quietly(async () => draftAdapter(record).launchAgent({
+    ...base, agent: 'opencode:opencode/deepseek-v4.1-flash-free', actualAgent: null,
+    options: { ...base.options, startDraftAgentFn, readAgentConfigOrExitFn: () => ({}),
+      selectAgentFn: () => assert.fail('a requested route must not be reselected'),
+      resolveTaskFileFn: () => null, recordDraftImplementerFn: async () => {}, recordDraftStatsFn: () => {} },
+  }));
+  assert.equal(launched.agent, 'opencode');
+  assert.deepEqual(launched.agentRoute, route);
+  const restart: Parameters<typeof restartDraftAgent>[2] = { startDraftAgentFn, agentRoute: launched.agentRoute, logFn: () => {},
+    readAgentConfigOrExitFn: () => ({}), selectAgentFn: () => assert.fail('the restart keeps the launched route') };
+  assert.equal(await restartDraftAgent('task-x', '/repo-task-x', restart), true);
+  assert.equal(await quietly(() => realRepairDraftContract('task-x', '/repo-task-x', 'opencode', 'missing gate',
+    { startDraftAgentFn, agentRoute: launched.agentRoute })), true);
+  assert.deepEqual(launches.map(({ agent, agentRoute, pinnedAgent }) => ({ agent, agentRoute, pinnedAgent })),
+    Array.from({ length: 3 }, () => ({ agent: 'opencode', agentRoute: route, pinnedAgent: false })));
 });

@@ -308,3 +308,11 @@ test('board refinement carries explicit family through typed entry and pins its 
   assert.equal(result.status, 'completed');
   assert.deepEqual(workflow.preflightArgs, [{ args: ['task-2427', '--agent', 'custom-family'], options: { pinnedAgent: true } }]);
 });
+
+test('board refinement carries an exact route unpinned so a blocked route falls back to another agent (TASK-2892.02)', async () => {
+  const { controller, workflow } = makeController();
+  const agentRoute = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  const result = await controller.dispatch(makeRequest({ agent: 'opencode', agentRoute, pinnedAgent: true }));
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(workflow.preflightArgs, [{ args: ['task-2427', '--agent', 'opencode:opencode/deepseek-v4.1-flash-free'], options: {} }]);
+});

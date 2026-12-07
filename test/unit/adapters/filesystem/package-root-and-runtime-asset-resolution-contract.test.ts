@@ -23,6 +23,10 @@ const agentConfig = mockModule<typeof import('../../../../src/adapters/agents/ag
 const runtimeMatrix = mockModule<typeof import('../../../../src/adapters/agents/runtime-matrix.js')>('../../../../src/adapters/agents/runtime-matrix.js', import.meta.url);
 const stats = mockModule<typeof import('../../../../src/adapters/cli/commands/stats.js')>('../../../../src/adapters/cli/commands/stats.js', import.meta.url);
 const reviewLoop = mockModule<typeof import('../../../../src/adapters/review/review-loop.js')>('../../../../src/adapters/review/review-loop.js', import.meta.url);
+// The provider port lives in its own module since the file-size-cap extraction
+// (TASK-2892.02 repair): declaring it re-links it past the pass-1 cache so the
+// review-adapter and git facades below reach its ensureReachable bootstrap path.
+const reviewProviderPort = mockModule<typeof import('../../../../src/adapters/review/review-provider-port.js')>('../../../../src/adapters/review/review-provider-port.js', import.meta.url);
 const reviewAdapter = mockModule<typeof import('../../../../src/adapters/review/review-adapter.js')>('../../../../src/adapters/review/review-adapter.js', import.meta.url);
 const gitModule = mockModule<typeof import('../../../../src/adapters/git/git.js')>('../../../../src/adapters/git/git.js', import.meta.url);
 await installModuleMocks();

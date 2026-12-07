@@ -1,3 +1,4 @@
+import { agentRouteKey, type AgentFamily, type AgentRoute } from '../domain/agents.js';
 import { randomUUID } from 'node:crypto';
 import type { DraftWorkflowPort, DraftWorkflowContext } from './ports/cli-workflows.js';
 import {
@@ -60,11 +61,13 @@ export class DraftCommandUseCase {
     await this.run(args, options, false);
   }
 
-  /** Typed board entry point: mission identity and optional explicit family.
+  /** Typed board entry point: mission identity and optional explicit family
+   * (pinned) or exact route (preferred; a blocked route falls back).
    * Runs the exact same nine-step sequence through the port; a workflow
    * abort throws instead of returning, so the caller maps it to a typed
    * failure/rejection. */
-  async executeForSlug(slug: string, agent?: import('../domain/agents.js').AgentFamily): Promise<void> {
+  async executeForSlug(slug: string, agent?: AgentFamily | AgentRoute): Promise<void> {
+    if (typeof agent === 'object') { return this.run([slug, '--agent', agentRouteKey(agent)], {}, true); }
     await this.run(agent ? [slug, '--agent', agent] : [slug], agent ? { pinnedAgent: true } : {}, true);
   }
 

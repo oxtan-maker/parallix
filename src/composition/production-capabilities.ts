@@ -52,7 +52,7 @@ import { ReviewRoundUseCase } from '../application/review-round-use-case.js';
 import type { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { composeTuiCapabilities } from './board-projection.js';
 import { createPersistentReviewLoopPorts } from './review-persistence.js';
-import { agentFamily } from '../domain/agents.js';
+import { agentFamily, type AgentRoute } from '../domain/agents.js';
 import { createReviewLivenessReader } from './review-liveness.js';
 import { bindReviewEntryAvailability } from './review-entry-availability.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
@@ -206,7 +206,9 @@ function createBoardReviewPreparationWorkflow(
   const history = missionServices.operationalHistory;
   return {
     /** First review preparation and continuation both enter the round owner `px review` uses. */
-    async executeForSlug(slug: string, agent?: ReturnType<typeof agentFamily>): Promise<void> {
+    async executeForSlug(slug: string, selected?: ReturnType<typeof agentFamily> | AgentRoute): Promise<void> {
+      // An exact reviewer route is preferred for its family; the reviewer identity stays the family.
+      const agent = typeof selected === 'object' ? agentFamily(selected.agent) : selected;
       const live = liveMissionExecutionContext(slug, resolveContext(slug, rootDir, configuration));
       if (!live.ok) { throw new Error(live.reason); }
       const worktree = live.context.missionWorktree;
@@ -241,7 +243,8 @@ function createBoardReviewPreparationWorkflow(
         reviewRecoveryRefused: (_mission, reason) => { throw new Error(`Review recovery refused for ${slug}: ${reason}`); },
         mechanisms: () => createPersistentReviewLoopPorts(slug, { executionContext: live.context }, {
           configuration,
-          preferredReviewer: agent, performReviewPreparationFn: reviewReviewPreparation, exit,
+          preferredReviewer: agent, ...(typeof selected === 'object' ? { preferredReviewerRoute: selected } : {}),
+          performReviewPreparationFn: reviewReviewPreparation, exit,
           onAutonomousStop: reason => { blocker = reason; },
           classification: createReviewClassification(slug, worktree, configuration.decision, configuration),
         }, {

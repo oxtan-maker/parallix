@@ -12,6 +12,7 @@ import { resolveTaskFile, transitionTask, getTaskLabels } from '../../backlog/ba
 import { transitionVirtual } from '../../config/state-map.js';
 
 import { missionLabels, missionId } from '../../../domain/mission.js';
+import { parseAgentRoute } from '../../../domain/agents.js';
 
 import { buildDraftPrompt, normalizeDraftClassification } from './draft-prompts.js';
 import { enforceDraftCommitSafety } from './draft-conflicts.js';
@@ -83,28 +84,39 @@ export async function draftTransition(environment: DraftWorkflowEnvironment, ctx
   return ctx;
 }
 
+/** Resolved launch dependencies; extraction keeps draftLaunchAgent within the complexity cap. */
+function draftLaunchAgentFns(merged: DraftAdapterDependencies) {
+  return {
+    readAgentConfigOrExitFn: merged.readAgentConfigOrExitFn || readAgentConfigOrExit,
+    selectAgentFn: merged.selectAgentFn || selectAgent,
+    startDraftAgentFn: merged.startDraftAgentFn || startDraftAgent,
+    resolveTaskFileFn: merged.resolveTaskFileFn || resolveTaskFile,
+    recordDraftImplementerFn: merged.recordDraftImplementerFn || recordDraftImplementer,
+    recordDraftStatsFn: merged.recordDraftStatsFn || recordDraftStats,
+  };
+}
+
 export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ctx: DraftWorkflowContext): Promise<DraftWorkflowContext> {
   const { logFn, errorFn, debugFn, plumbingLogFn, exitedContext, safeExit } = environment;
   const merged = ctx.options as DraftAdapterDependencies;
-  const readAgentConfigOrExitFn = merged.readAgentConfigOrExitFn || readAgentConfigOrExit;
-  const selectAgentFn = merged.selectAgentFn || selectAgent;
-  const startDraftAgentFn = merged.startDraftAgentFn || startDraftAgent;
-  const resolveTaskFileFn = merged.resolveTaskFileFn || resolveTaskFile;
-  const recordDraftImplementerFn = merged.recordDraftImplementerFn || recordDraftImplementer;
-  const recordDraftStatsFn = merged.recordDraftStatsFn || recordDraftStats;
+  const { readAgentConfigOrExitFn, selectAgentFn, startDraftAgentFn, resolveTaskFileFn, recordDraftImplementerFn, recordDraftStatsFn } = draftLaunchAgentFns(merged);
 
   const agentConfig = readAgentConfigOrExitFn(undefined, { configuration: merged.configuration });
-  const agent = ctx.agent || selectAgentFn('draft', { config: agentConfig, configuration: merged.configuration });
+  const requested = ctx.agent || selectAgentFn('draft', { config: agentConfig, configuration: merged.configuration });
+  // A requested route is preferred, not pinned: a blocked route falls back like a family.
+  const requestedRoute = parseAgentRoute(requested);
+  const agent = requestedRoute?.agent ?? requested;
   const prompt = buildDraftPrompt(ctx.slug, { rootDir: ctx.mainRepo, worktree: ctx.targetWorktree || '', dbOwnedNoMirror: ctx.dbOwned });
   logFn('');
   logFn(fmt.bold(`Running ${fmt.agent(agent)} to write the mission contract...`));
-  const { agent: actualAgent, result } = await startDraftAgentFn({
+  const { agent: actualAgent, agentRoute, result } = await startDraftAgentFn({
     configuration: merged.configuration,
     prompt,
     slug: ctx.slug,
     worktree: ctx.targetWorktree,
     agent,
-    pinnedAgent: ctx.options.pinnedAgent === true,
+    ...(requestedRoute ? { agentRoute: requestedRoute } : {}),
+    pinnedAgent: !requestedRoute && ctx.options.pinnedAgent === true,
   });
   debugFn(`Draft agent family: ${fmt.agent(actualAgent)}`);
 
@@ -143,7 +155,7 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
     error: errorFn
   });
 
-  return { ...ctx, agent, actualAgent: actualAgent, agentResult: result };
+  return { ...ctx, agent, actualAgent: actualAgent, agentRoute, agentResult: result };
 }
 
 export async function draftPostProcess(environment: DraftWorkflowEnvironment, ctx: DraftWorkflowContext): Promise<DraftWorkflowContext> {
@@ -167,6 +179,7 @@ export async function draftPostProcess(environment: DraftWorkflowEnvironment, ct
       configuration: merged.configuration,
       selectAgentFn: merged.selectAgentFn,
       startDraftAgentFn: merged.startDraftAgentFn,
+      agentRoute: ctx.agentRoute,
     });
     if (!restartOk) {
       safeExit(1);
@@ -212,7 +225,7 @@ export async function draftFinalTransition(environment: DraftWorkflowEnvironment
   let refined = await recordDraftRefinement(ctx);
   for (let attempt = 1;refined.ok === false && draftRepairBudgetAllows(refined.contractIncomplete, attempt);attempt += 1) {
     logFn(fmt.status('WARN', `${refined.message} Sending it back to the draft agent (attempt ${attempt}/${DRAFT_CONTRACT_REPAIR_ATTEMPTS}).`));
-    const repaired = await repairDraftContractFn(ctx.slug, ctx.targetWorktree, ctx.actualAgent || ctx.agent, refined.message, { configuration: merged.configuration, startDraftAgentFn: merged.startDraftAgentFn, logFn, errorFn });
+    const repaired = await repairDraftContractFn(ctx.slug, ctx.targetWorktree, ctx.actualAgent || ctx.agent, refined.message, { configuration: merged.configuration, startDraftAgentFn: merged.startDraftAgentFn, agentRoute: ctx.agentRoute, logFn, errorFn });
     if (!repaired) { break; }
     try {
       enforceDraftCommitSafetyFn({ slug: ctx.slug, worktree: ctx.targetWorktree, logFn, plumbingLogFn });

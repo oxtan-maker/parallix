@@ -641,6 +641,12 @@ selection. In a weighted policy, use those same keys in `weights`. The Board
 implementation picker shows the availability of each route. Use
 `px active <slug> --implementer <route-key>` to pin one.
 
+Drafting and review also accept a registered route key:
+`px draft <slug> --agent <route-key>` and a Board draft or review start launch
+that exact provider and model, and draft repair relaunches keep it. Unlike an
+`active` pin, these choices are preferences: when the route is blocked or its
+launcher is unavailable, Parallix falls back to another eligible agent.
+
 ## Terminal sessions
 
 Mission operations automatically use tmux when it is installed and runnable,

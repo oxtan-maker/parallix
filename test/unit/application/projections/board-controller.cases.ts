@@ -361,6 +361,9 @@ test('controller forwards an explicit review family and rejects stale requests b
   assert.equal(calls.length, 1);
   assert.equal((await controller.dispatch({ ...selected, pinnedAgent: undefined })).status, 'completed');
   assert.deepEqual(calls[1], { slug: 'task-0001', agent: undefined });
+  const agentRoute = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  assert.equal((await controller.dispatch({ ...selected, agent: 'opencode', agentRoute })).status, 'completed');
+  assert.deepEqual(calls[2], { slug: 'task-0001', agent: agentRoute }, 'an exact reviewer route reaches review (TASK-2892.02)');
 });
 
 test('controller carries the selected execution family and pin to the launch port', async () => {

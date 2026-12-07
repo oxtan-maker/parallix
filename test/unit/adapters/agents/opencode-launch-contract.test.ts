@@ -24,6 +24,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { childProcessDouble } from '../../../fixtures/child-process-double.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
+import { startAgent } from '../../../../src/adapters/agents/agents.js';
+import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
+import { setBubblewrapProbeForTest } from '../../../../src/adapters/process/bubblewrap.js';
+import type { StartAgentOptions } from '../../../../src/adapters/agents/agent-launch-context.js';
 const opencodeModule = mockModule<typeof import('../../../../src/adapters/agents/opencode.js')>('../../../../src/adapters/agents/opencode.js', import.meta.url);
 const opencodeExportModule = mockModule<typeof import('../../../../src/adapters/agents/opencode-export.js')>('../../../../src/adapters/agents/opencode-export.js', import.meta.url);
 const statsModule = mockModule<typeof import('../../../../src/adapters/cli/commands/stats.js')>('../../../../src/adapters/cli/commands/stats.js', import.meta.url);
@@ -955,4 +959,35 @@ test('oversized OpenCode stdin survives transient, format and stale-session retr
     opencodeModule.__setExportCaptureForTest(null);
     opencodeModule.__setJsonFormatSupportForTest(null);
   }
+});
+
+test('a recommended route at draft and review assembles its provider/model and falls back when blocked (TASK-2892.02)', async t => {
+  const worktree = registeredMkdtemp('opencode-route-steps-');
+  t.after(() => { setBubblewrapProbeForTest(null); fs.rmSync(worktree, { recursive: true, force: true }); });
+  setBubblewrapProbeForTest(() => true);
+  const agentRoute = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+    routes: [agentRoute], models: { opencode: 'opencode/default-model', claude: 'sonnet' } } } }));
+  const invocations: string[][] = [];
+  let blocked = false;
+  const options = {
+    configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, prompt: 'route prompt', log: () => {},
+    agent: agentRoute.agent, agentRoute, pinnedAgent: false, assertAgentSupportedFn: () => {},
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['opencode', 'claude'], tried, new Set()),
+    selectAgentFn: () => 'claude',
+    isAgentBlockedFn: (_family, route) => blocked && route?.model === agentRoute.model,
+    launchAgentFn: input => {
+      invocations.push(input.model ? opencodeModule.buildOpencodeInvocation(input).args : ['family-default']);
+      return { result: { status: 0, stdout: '', stderr: '' } };
+    },
+  } satisfies StartAgentOptions;
+  for (const step of ['draft', 'review']) {
+    assert.deepEqual((await startAgent(step, options)).agentRoute, agentRoute);
+  }
+  for (const args of invocations) {
+    assert.equal(args[args.indexOf('-m') + 1], 'opencode/deepseek-v4.1-flash-free', 'the route model, never a bare default');
+  }
+  blocked = true;
+  assert.equal((await startAgent('draft', options)).agent, 'claude', 'a blocked route switches to another agent');
+  assert.equal(invocations.length, 3);
 });

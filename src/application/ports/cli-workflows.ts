@@ -362,6 +362,8 @@ export interface DraftWorkflowContext {
   readonly agent: string;
   /** Actual agent family (may differ from selected). */
   readonly actualAgent: string | null;
+  /** Exact route the draft agent ran on; relaunches keep it. */
+  readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   /** Agent launch result. */
   readonly agentResult: unknown;
   /** Exit function. */

@@ -268,14 +268,16 @@ test('printUsage documents draft and active implementer-selection syntax', () =>
   }
 
   const all = lines.join('\n');
-  assert.match(all, /draft \[<slug>\] \[--agent <family>\]/);
-  assert.match(all, /--agent to select the draft implementer family/);
+  assert.match(all, /draft \[<slug>\] \[--agent <family\|agent:provider\/model>\]/);
+  assert.match(all, /--agent selects the draft agent family or a registered exact route/);
   assert.match(all, /active \[<slug>\] \[--implementer <family\|agent:provider\/model>\]/);
   assert.match(all, /--implementer accepts a family or an exact route registered in workflow\.config\.json/);
   assert.match(all, /An exact route also pins review-preparation repairs/);
   assert.match(all, /--reviewer is the preferred first reviewer/);
   assert.match(all, /fall back to the next configured eligible independent family/);
   assert.match(all, /manual control/);
+  assert.match(all, /Review launches follow the exact route recorded for the mission/);
+  assert.match(all, /a blocked route falls back to another eligible agent/);
 });
 
 test('printUsage documents every KNOWN_COMMANDS entry', () => {
