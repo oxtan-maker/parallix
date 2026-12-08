@@ -1,12 +1,13 @@
-import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { startReview, applyReviewerCommand, ConfiguredReviewerEligibility, changeRevision } from '../../../src/domain/review.js';
 /**
  * task-2343 reproduction: board projections report `unavailable` for facts the
  * mission lifecycle has already produced.
  *
- * The test composes the production `BoardProjectionBuilder` from the real
- * concrete read adapters over deterministic fixtures. No Forgejo access, no
- * agent launch, no `git` invocation, no new port and no new table.
+ * The test composes the production board composition over the persisted
+ * Mission store authority (px-0088.06): recorded Mission aggregates carry the
+ * lifecycle and checkpoint evidence, and the Backlog catalog contributes only
+ * uningested inputs. No Forgejo access, no agent launch, no `git` invocation,
+ * no new port and no new table.
  */
 
 import test from 'node:test';
@@ -15,30 +16,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { ConcreteAgentReadAdapter } from '../../../src/adapters/backlog/concrete-agent-read-adapter.js';
-import { ConcreteGitReadAdapter } from '../../../src/adapters/backlog/concrete-git-read-adapter.js';
-import { ConcreteMissionReadAdapter } from '../../../src/adapters/backlog/concrete-mission-read-adapter.js';
-import { ConcreteOperationLogReadAdapter } from '../../../src/adapters/backlog/concrete-operation-log-read-adapter.js';
-import { ConcreteReviewReadAdapter } from '../../../src/adapters/backlog/concrete-review-read-adapter.js';
-import { BoardProjectionBuilder } from '../../../src/application/projections/board-readers.js';
-import { ConcreteMetricsReadAdapter } from '../../../src/application/projections/metrics-read-adapter.js';
 import { agentFamily } from '../../../src/domain/agents.js';
-import { missionId } from '../../../src/domain/mission.js';
-import { repositoryId } from '../../../src/domain/repository.js';
-import type { AgentBlocklistRepository } from '../../../src/application/ports/agent-blocklist.js';
-import type {
-  BoardLaneEventEntry,
-  BoardLaneEventRepository,
-  OperationalHistoryEntry,
-  OperationalHistoryRepository,
-} from '../../../src/application/ports/operation-history.js';
-import type { UsageRecord, UsageRepository } from '../../../src/application/ports/mission-measurements.js';
-import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
-import { emptyBoardRepositories } from '../../helpers/empty-board-repositories.js';
 import { composeBoardProjection } from '../../../src/composition/board-projection.js';
 import { missionVersion, type MissionStore } from '../../../src/application/domain-ports.js';
+import { missionId } from '../../../src/domain/mission.js';
+import { repositoryId } from '../../../src/domain/repository.js';
 import type { Mission } from '../../../src/domain/mission.js';
+import type { BoardProjection } from '../../../src/application/projections/board.js';
+import type { BoardLaneEventEntry, BoardLaneEventRepository, OperationalHistoryEntry, OperationalHistoryRepository } from '../../../src/application/ports/operation-history.js';
+import type { UsageRecord, UsageRepository } from '../../../src/application/ports/mission-measurements.js';
 import type { DeclaredGateEvidence, GateEvidenceReader, IntegrationGateEvidence, MissionGateEvidence } from '../../../src/application/ports/gate-evidence.js';
+import { createHash } from 'node:crypto';
+import { loadWebAssets } from '../../../src/adapters/web/asset-store.js';
+import { createWebHost, WEB_SNAPSHOT_PATH, type WebAssets } from '../../../src/interfaces/web/host.js';
+import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
+import { emptyBoardRepositories } from '../../helpers/empty-board-repositories.js';
 
 const SLUG = 'task-2343';
 const MISSION = missionId(SLUG);
@@ -46,18 +38,6 @@ const MISSION = missionId(SLUG);
 // ---------------------------------------------------------------------------
 // In-memory doubles for the existing ports
 // ---------------------------------------------------------------------------
-
-class MemoryBlocklistRepo implements AgentBlocklistRepository {
-  private entries: Array<{ agent: string; blocked: boolean; until?: string; reason?: string }> = [];
-  async findAll() { return this.entries as readonly { agent: string; blocked: boolean; until?: string; reason?: string }[]; }
-  async findByAgent(agent: string) { return this.entries.find(e => e.agent === agent); }
-  async save(entry: { agent: string; blocked: boolean; until?: string; reason?: string }) {
-    const index = this.entries.findIndex(e => e.agent === entry.agent);
-    if (index >= 0) { this.entries[index] = entry; } else { this.entries.push(entry); }
-  }
-  async deleteByAgent(agent: string) { this.entries = this.entries.filter(e => e.agent !== agent); }
-  async clear() { this.entries = []; }
-}
 
 class MemoryLaneEventRepo implements BoardLaneEventRepository {
   readonly entries: BoardLaneEventEntry[] = [];
@@ -89,44 +69,36 @@ class MemoryUsageRepo implements UsageRepository {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic filesystem fixture: one task file plus two checkpoints
+// Deterministic fixture: one recorded Mission aggregate over a disposable board
 // ---------------------------------------------------------------------------
-
-const CP_2 = `# CP-2: Adapters repaired
-
-## Goal Check
-
-| Criterion | Evidence | Status |
-|---|---|---|
-| Checkpoint parser reads Goal Check rows | \`src/adapters/backlog/checkpoint-document.ts:36\` | PASS |
-| Gate evidence recorded from the verifier exit code | \`./scripts/verify-local.sh all\` | PASS |
-
-Next action: Wire the lifecycle commands through the operation-event recorder.
-`;
 
 interface Fixture {
   readonly rootDir: string;
-  readonly missionDir: string;
-  readonly taskFile: string;
+  readonly mission: Mission;
 }
+
+const CHECKPOINT_CRITERION = 'The persisted card carries its checkpoint evidence';
 
 function makeFixture(): Fixture {
   const rootDir = registeredMkdtemp('px-2343-');
-  const tasksDir = path.join(rootDir, 'backlog', 'tasks');
-  const missionDir = path.join(rootDir, 'missions', SLUG);
-  fs.mkdirSync(tasksDir, { recursive: true });
-  fs.mkdirSync(missionDir, { recursive: true });
-
-  const taskFile = path.join(tasksDir, `${SLUG} - Populate-board-projection-data.md`);
-  fs.writeFileSync(
-    taskFile,
-    `---\nid: TASK-2343\ntitle: Populate board projection data\nstatus: review\nassignee: [codex]\nlabels: [bug]\n---\n\n## Description\n\nBoard cards report unavailable.\n`,
-    'utf8',
-  );
-  fs.writeFileSync(path.join(missionDir, 'CP-1.md'), '# CP-1: Reproduction\n\nNext action: Repair the adapters.\n', 'utf8');
-  fs.writeFileSync(path.join(missionDir, 'CP-2.md'), CP_2, 'utf8');
-
-  return { rootDir, missionDir, taskFile };
+  // The recorded Mission aggregate is the board's mission authority; no
+  // Backlog task file exists, so nothing here rides the retired Markdown read.
+  const mission: Mission = {
+    id: MISSION, repositoryId: repositoryId(rootDir), title: 'Populate board projection data',
+    labels: [], assignee: null, status: 'review', closedAt: null, review: storedReview(),
+    declaredGates: [], netEngineeringLines: null,
+    checkpoints: [
+      { missionId: MISSION, name: 'CP-1', rawFilename: 'CP-1.md', firstLine: 'CP-1: Reproduction',
+        goalCheck: [], nextActionText: '' },
+      { missionId: MISSION, name: 'CP-2', rawFilename: 'CP-2.md', firstLine: 'CP-2: Adapters repaired',
+        goalCheck: [
+          { criterion: CHECKPOINT_CRITERION, evidence: 'src/adapters/backlog/checkpoint-document.ts' },
+          { criterion: 'The gate evidence carries the verifier exit code', evidence: 'npm test' },
+        ],
+        nextActionText: 'Wire the lifecycle commands through the operation-event recorder.' },
+    ],
+  };
+  return { rootDir, mission };
 }
 
 function cleanup(fixture: Fixture): void {
@@ -145,16 +117,14 @@ function storedReview() {
 interface BuiltBoard {
   readonly laneEvents: MemoryLaneEventRepo;
   readonly history: MemoryHistoryRepo;
-  readonly build: () => ReturnType<BoardProjectionBuilder['build']>;
+  readonly build: () => Promise<BoardProjection>;
 }
 
 function composeBoard(fixture: Fixture): BuiltBoard {
-  const repoId = repositoryId(fixture.rootDir);
-  const blocklist = new MemoryBlocklistRepo();
   const laneEvents = new MemoryLaneEventRepo();
   const history = new MemoryHistoryRepo();
+  const repoId = repositoryId(fixture.rootDir);
 
-  void blocklist.save({ agent: 'claude', blocked: true, until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit' });
   void laneEvents.append({
     repositoryId: repoId, missionId: SLUG, fromStatus: 'active', toStatus: 'review', trigger: 'submit-for-review',
     agent: 'codex', occurredAt: '2026-08-01T09:00:00.000Z', idempotencyKey: `${SLUG}-active-review`,
@@ -165,32 +135,35 @@ function composeBoard(fixture: Fixture): BuiltBoard {
   });
   void history.append({ eventType: 'mission.active', eventData: JSON.stringify({ missionId: SLUG }), createdAt: '2026-07-31T09:00:00.000Z' });
 
-  const missions = new ConcreteMissionReadAdapter({
-    rootDir: fixture.rootDir,
-    repositoryId: repoId,
-    findMissionDir: () => fixture.missionDir,
-    resolveWorktree: () => null,
-  });
+  const missionStore: MissionStore = {
+    load: async id => id === fixture.mission.id
+      ? { kind: 'found', mission: fixture.mission, version: missionVersion(1) }
+      : { kind: 'missing' },
+    save: async () => { throw new Error('read-only fixture'); },
+    loadByRepository: async () => [fixture.mission],
+  };
 
-  const builder = new BoardProjectionBuilder(
-    missions,
-    new ConcreteReviewReadAdapter({
-      missionStore: { load: async () => ({ kind: 'found', mission: fixtureMission(String(SLUG), { review: storedReview() }), version: missionVersion(1) }), save: async () => { throw new Error('read only'); } },
-    }),
-    { observeGate: async () => 'not-run' as const },
-    new ConcreteAgentReadAdapter({
-      rootDir: fixture.rootDir,
-      blocklistRepo: blocklist,
-      knownAgentFamilies: [agentFamily('codex'), agentFamily('claude')],
-      // No agent runs in this filesystem fixture. Host process discovery has
-      // its own boundary suite and must not import operator state here.
-      detectRunningSessions: () => [],
-      resolveTaskFile: () => ({ ok: true as const, taskFile: fixture.taskFile, matches: [fixture.taskFile] }),
-    }),
-    new ConcreteGitReadAdapter({ rootDir: fixture.rootDir, repositoryId: repoId }),
-    new ConcreteOperationLogReadAdapter({ historyRepo: history }),
-    { metricsAdapter: new ConcreteMetricsReadAdapter({ laneEventRepo: laneEvents, usageRepo: new MemoryUsageRepo(), repositoryId: repoId }) },
-  );
+  const { builder } = composeBoardProjection({
+    rootDir: fixture.rootDir,
+    missionStore,
+    repositoryId: repoId,
+    ...emptyBoardRepositories(),
+    historyRepo: history,
+    laneEventRepo: laneEvents,
+    blocklistRepo: { async findAll() {
+      return [{ agent: 'claude', blocked: true, until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit' }];
+    }, async findByAgent() { return undefined; }, async save() { throw new Error('read-only fixture'); }, async deleteByAgent() { throw new Error('read-only fixture'); }, async clear() { throw new Error('read-only fixture'); } },
+    usageRepo: new MemoryUsageRepo(),
+    knownAgentFamilies: [agentFamily('codex'), agentFamily('claude')],
+    // No agent runs in this fixture. Host process discovery has its own
+    // boundary suite and must not import operator state here.
+    detectRunningSessions: () => [],
+    gitFn: () => ({ status: 0, stdout: '', stderr: '' }),
+    gateEvidence: {
+      async readDeclaredGates() { return { checkout: { kind: 'absent' as const }, gates: [] }; },
+      async readIntegrationGates() { return { checkout: { kind: 'absent' as const }, configured: [], gates: [], running: null, receipt: null }; },
+    },
+  });
 
   return { laneEvents, history, build: () => builder.build() };
 }
@@ -240,22 +213,17 @@ test('task-2343 repro: card projects the checkpoint Next action line', async () 
   }
 });
 
-test('task-2343 repro: mission adapter parses the checkpoint Goal Check table', async () => {
+test('task-2343 repro: the persisted record supplies the checkpoint Goal Check rows', async () => {
   const fixture = makeFixture();
   try {
-    const missions = new ConcreteMissionReadAdapter({
-      rootDir: fixture.rootDir,
-      repositoryId: repositoryId(fixture.rootDir),
-      findMissionDir: () => fixture.missionDir,
-      resolveWorktree: () => null,
-    });
-    const mission = await missions.loadMission(MISSION);
-    assert.ok(mission, 'mission did not materialize');
-    const cp2 = mission!.checkpoints.find(cp => cp.name === 'CP-2');
-    assert.ok(cp2, 'CP-2 missing from the materialized mission');
+    const { projection } = await cardFor(fixture);
+    const card = projection.stages.flatMap(stage => stage.cards).find(candidate => candidate.id === MISSION);
+    assert.ok(card, 'mission card missing from the projection');
+    const cp2 = card!.checkpointEvidence.find(checkpoint => checkpoint.name === 'CP-2');
+    assert.ok(cp2, 'CP-2 missing from the projected card');
     assert.equal(cp2!.goalCheck.length, 2);
-    assert.equal(cp2!.goalCheck[0].criterion, 'Checkpoint parser reads Goal Check rows');
-    assert.equal(cp2!.goalCheck[0].evidence, '`src/adapters/backlog/checkpoint-document.ts:36`');
+    assert.equal(cp2!.goalCheck[0].criterion, CHECKPOINT_CRITERION);
+    assert.equal(cp2!.goalCheck[0].evidence, 'src/adapters/backlog/checkpoint-document.ts');
   } finally {
     cleanup(fixture);
   }
@@ -295,6 +263,57 @@ test('task-2343 repro: operation log returns the recorded lifecycle events', asy
     assert.ok(projection.operationLog.some(entry => entry.phase === 'mission.active'));
   } finally {
     cleanup(fixture);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// px-0088.06 — the live board read surface serves the persisted-catalog facts
+// ---------------------------------------------------------------------------
+
+/** Disposable shell assets: the integrity manifest only needs one valid file. */
+function shellAssets(): { assets: WebAssets; assetDir: string } {
+  const assetDir = registeredMkdtemp('px-board-web-');
+  const html = '<!doctype html><html><head><title>board</title>'
+    + '<script type="module" src="/assets/app.js"></script></head>'
+    + '<body><div id="root"></div></body></html>';
+  const js = 'console.log("board shell");\n';
+  fs.mkdirSync(path.join(assetDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(assetDir, 'index.html'), html);
+  fs.writeFileSync(path.join(assetDir, 'assets', 'app.js'), js);
+  fs.writeFileSync(path.join(assetDir, 'manifest.json'), JSON.stringify({ version: 1, files: {
+    'index.html': { size: html.length, sha256: createHash('sha256').update(html).digest('hex'), contentType: 'text/html; charset=utf-8' },
+    'assets/app.js': { size: js.length, sha256: createHash('sha256').update(js).digest('hex'), contentType: 'text/javascript; charset=utf-8' },
+  } }));
+  return { assets: loadWebAssets(assetDir), assetDir };
+}
+
+test('the live board serves the persisted-catalog facts through its read surface (px-0088.06)', async () => {
+  const fixture = makeFixture();
+  const { assets, assetDir } = shellAssets();
+  try {
+    const board = composeBoard(fixture);
+    const host = createWebHost({ assets, buildProjection: () => board.build() });
+    const info = await host.start();
+    try {
+      const response = await fetch(`${info.origin}${WEB_SNAPSHOT_PATH}`);
+      assert.equal(response.status, 200);
+      const snapshot = await response.json() as Record<string, unknown>;
+      const card = (snapshot.stages as Array<{ cards: Array<Record<string, unknown>> }>)
+        .flatMap(stage => stage.cards).find(candidate => candidate.id === MISSION);
+      assert.ok(card, `the served board carries no card for ${SLUG}`);
+      // The served facts come from the persisted Mission catalog, not Markdown.
+      assert.equal(card.title, 'Populate board projection data');
+      assert.equal(card.status, 'review');
+      assert.equal((card.pullRequest as { id?: string })?.id, '4242');
+      assert.equal(card.nextActionText, 'Wire the lifecycle commands through the operation-event recorder.');
+      const cp2 = (card.checkpointEvidence as Array<{ name: string; goalCheckCount: number }>).find(entry => entry.name === 'CP-2');
+      assert.equal(cp2?.goalCheckCount, 2);
+    } finally {
+      await host.close();
+    }
+  } finally {
+    cleanup(fixture);
+    fs.rmSync(assetDir, { recursive: true, force: true });
   }
 });
 

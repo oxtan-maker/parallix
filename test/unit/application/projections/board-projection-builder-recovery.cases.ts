@@ -33,6 +33,22 @@ import { emptyMetrics } from '../../../fixtures/board-projection.js';
 // Helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * px-0088.06: a persisted Mission aggregate. Board composition reads recorded
+ * Missions from the store; only uningested Backlog inputs come from Markdown,
+ * so lifecycle scenarios record their fixture here.
+ */
+function persistedMissionStore(missions: readonly Mission[]): MissionStore {
+  return {
+    load: async id => {
+      const mission = missions.find(candidate => candidate.id === id);
+      return mission ? { kind: 'found' as const, mission, version: missionVersion(1) } : { kind: 'missing' as const };
+    },
+    save: async () => missionVersion(1),
+    loadByRepository: async () => missions,
+  };
+}
+
 function taskMd(frontmatter: Record<string, string>): string {
   const lines = Object.entries(frontmatter).map(([key, val]) => `${key}: ${val}`);
   return `---\n${lines.join('\n')}\n---\n\n# Task content\n`;
@@ -162,18 +178,11 @@ test('historical-only rebuild prepares its read scope and forwards adapter input
 });
 
 test('BoardProjectionBuilder is wired in composition root over all six concrete adapters', () => {
-  const tmp = createTempBacklog({
-    'backlog/tasks/task-1001 - test mission.md': taskMd({
-      id: 'TASK-1001',
-      status: 'refined',
-      assignee: 'codex',
-      title: 'Test Mission',
-    }),
-  });
+  const tmp = createTempBacklog({});
   try {
     const builder = composeBoardProjection({
       rootDir: tmp,
-      missionStore: null,
+      missionStore: persistedMissionStore([fixtureMission('task-1001', { status: 'refined', assignee: agentFamily('codex'), title: 'Test Mission' })]),
       repositoryId: repositoryId('test-repo'),
       blocklistRepo: new MockBlocklistRepo(),
       historyRepo: new MockHistoryRepo(),

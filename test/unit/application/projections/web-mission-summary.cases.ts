@@ -3,27 +3,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
-import os from 'node:os';
 
-import { ConcreteMissionReadAdapter } from '../../../../src/adapters/backlog/concrete-mission-read-adapter.js';
-import { buildBoardProjection } from '../../../../src/application/projections/board.js';
-import { emptyMetrics } from '../../../fixtures/board-projection.js';
-import { projectMissionCard, type MissionOperationalFacts } from '../../../../src/application/projections/mission-board.js';
-import { agentFamily } from '../../../../src/domain/agents.js';
-import { missionId, missionLabels } from '../../../../src/domain/mission.js';
+import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
+import { emptyBoardRepositories } from '../../../helpers/empty-board-repositories.js';
 
 const repo = repositoryId('parallix');
 
-/** Build the WebBoardSnapshot for a single mission loaded from a task file. */
-async function webTitleFor(taskFile: string, titleFrontmatter: string): Promise<string | null> {
+/**
+ * Build the WebBoardSnapshot for a single uningested Backlog input, read
+ * through the production composition (px-0088.06): with no persisted Mission
+ * store, the board's catalog contributes exactly the Backlog inputs and the
+ * title travels the same read the live board serves.
+ */
+async function webTitleFor(titleFrontmatter: string): Promise<string | null> {
   const tmp = registeredMkdtemp('px-2526-');
   try {
     const tasksDir = path.join(tmp, 'backlog', 'tasks');
     fs.mkdirSync(tasksDir, { recursive: true });
     fs.writeFileSync(
-      path.join(tasksDir, path.basename(taskFile)),
+      path.join(tasksDir, 'task-2526 - summary input.md'),
       [
         '---',
         `id: TASK-2526`,
@@ -41,43 +41,27 @@ async function webTitleFor(taskFile: string, titleFrontmatter: string): Promise<
       'utf8',
     );
 
-    const adapter = new ConcreteMissionReadAdapter({
+    const { builder } = composeBoardProjection({
       rootDir: tmp,
+      missionStore: null,
       repositoryId: repo,
-      getTaskStorage: () => ({
-        tasksDir,
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
-      resolveWorktree: () => null,
+      ...emptyBoardRepositories(),
+      knownAgentFamilies: [],
+      launcherProbe: () => ({ available: true, detail: null }),
+      readAgentConfig: () => null,
+      detectRunningSessions: () => null,
+      gitFn: () => ({ status: 0, stdout: '', stderr: '' }),
+      gateEvidence: {
+        async readDeclaredGates() { return { checkout: { kind: 'absent' as const }, gates: [] }; },
+        async readIntegrationGates() { return { checkout: { kind: 'absent' as const }, configured: [], gates: [], running: null, receipt: null }; },
+      },
     });
 
-    const missions = await adapter.loadAllMissions();
-    const mission = missions.find((m) => m.id === missionId('task-2526'));
-    assert.ok(mission, 'mission should load from the task file');
-
-    const facts: MissionOperationalFacts = {
-      latestGate: 'passed',
-      reviewApproval: null,
-      currentWork: null,
-      blockingReason: null,
-      flags: [],
-    };
-    const card = projectMissionCard(mission, facts);
-    const projection = buildBoardProjection(
-      repo,
-      [card],
-      [],
-      [],
-      emptyMetrics,
-      [{ source: 'task-markdown', status: 'fresh', value: 'test' }],
-    );
+    const projection = await builder.build();
     const snapshot = webProjection.snapshot(projection);
     const card2526 = snapshot.stages
       .flatMap((stage) => stage.cards)
-      .find((c) => c.id === mission.id);
+      .find((c) => c.id === 'task-2526');
     return card2526?.title ?? null;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -86,18 +70,12 @@ async function webTitleFor(taskFile: string, titleFrontmatter: string): Promise<
 
 test('web mission summary renders folded YAML description text', async () => {
   const foldedTitle = 'title: >-\n  Web does not display a good summary of a mission';
-  const title = await webTitleFor(
-    path.join(os.tmpdir(), 'task-2526-folded.md'),
-    foldedTitle,
-  );
+  const title = await webTitleFor(foldedTitle);
   assert.notEqual(title, '>-', 'folded scalar must not leak the YAML marker');
   assert.equal(title, 'Web does not display a good summary of a mission');
 });
 
 test('web mission summary preserves an ordinary single-line description', async () => {
-  const title = await webTitleFor(
-    path.join(os.tmpdir(), 'task-2526-plain.md'),
-    'title: Split mission importer parsing',
-  );
+  const title = await webTitleFor('title: Split mission importer parsing');
   assert.equal(title, 'Split mission importer parsing');
 });
