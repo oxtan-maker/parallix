@@ -264,9 +264,9 @@ function reviewNeedsPassingTests(mission: Mission, gate: GateState | undefined):
 
 export function availableBoardCommands(
   mission: Mission,
-  facts: Pick<MissionOperationalFacts, 'reviewApproval'> & Partial<Pick<MissionOperationalFacts, 'currentWork' | 'latestGate'>>,
+  facts: Pick<MissionOperationalFacts, 'reviewApproval'> & Partial<Pick<MissionOperationalFacts, 'currentWork' | 'latestGate' | 'approvalCoverage'>>,
 ): CommandAvailability[] {
-  const integrationReview = integrationNeedsReview(mission, facts.latestGate);
+  const integrationReview = integrationNeedsReview(mission, facts.latestGate, facts.approvalCoverage);
   const reviewMode = mission.status !== 'integration' || integrationReview ? 'enter' : 'status';
   const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) =>
     workflowEligible(command, mission, reviewMode, false, facts.reviewApproval?.subject ?? null);
@@ -284,8 +284,12 @@ export function availableBoardCommands(
   ];
 }
 
-function integrationNeedsReview(mission: Mission, gate: GateState | undefined): boolean {
-  return mission.status === 'integration' && (gateNeedsRun(gate) || Boolean(currentReviewIntervention(mission.review)));
+function integrationNeedsReview(mission: Mission, gate: GateState | undefined, approvalCoverage?: MissionOperationalFacts['approvalCoverage']): boolean {
+  if (mission.status !== 'integration') { return false; }
+  // A rebase can leave the lane with a passing gate and an approval that no longer
+  // covers the candidate: only a fresh review stands it down, so the board must
+  // admit it here instead of disabling every recovery action in this lane.
+  return gateNeedsRun(gate) || Boolean(currentReviewIntervention(mission.review)) || approvalCoverage?.kind === 'stale';
 }
 
 function gateNeedsRun(gate: GateState | null | undefined): boolean {

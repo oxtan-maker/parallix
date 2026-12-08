@@ -3,7 +3,7 @@ import { reviewBeforeIntegration } from './integrate/review-before-integration.j
 import type { MissionLoadResult } from './domain-ports.js';
 import type { IntegrationMissionServices, IntegrationMissionServicesFactory } from './ports/integration-records.js';
 import type { IntegrationContext } from './integrate/context.js';
-import { withBaseMutation } from './integrate/base-mutation.js';
+import { withBaseMutation, BaseMutationContendedError } from './integrate/base-mutation.js';
 import { prepareBacklogPayload } from './integrate/backlog-payload.js';
 import type { ParallixConfiguration } from "./ports/configuration.js";
 import type { VerificationActionPolicyFactory } from './ports/verification-policy.js';
@@ -32,7 +32,7 @@ import { buildIntegrationReadiness, printIntegrationReadiness } from './integrat
 import { createIntegrationRebase } from './integrate/rebase.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
 import { checkIntegrationVerification, recheckIntegrationAfterApproval, type VerifiedIntegrationCandidate } from './integrate/policy-admission.js';
-import { recordedLandedCommit, recoverLandedIntegration } from './integrate/landed-recovery.js';
+import { recordedLandedCommit, recoverLandedIntegration, provesStrandedInterruptedLanding } from './integrate/landed-recovery.js';
 import type { IntegrateRunState } from './integrate/squash.js';
 import {
   VARIANT_B_AUTOMATION_SUMMARY,
@@ -284,6 +284,12 @@ class IntegrateWorkflow {
       }
       return reviewBeforeIntegration(slug, this.executionContextFor(slug, execution).missionWorktree, this.dependencies.ports.landing, seams.reReviewFn);
     }
+    // px-0099: a plain retry against a strand whose squash is proven on the receiving base
+    // completes through the closeout owner; admission must never demand a second landing.
+    if (existing.kind === 'found' && !request.dryRun && provesStrandedInterruptedLanding(slug, existing.mission, execution,
+      this.dependencies.ports.checkout.findLandedSquashOnBaseBranch, () => this.dependencies.ports.productConfig.isForgejoReviewEnabled(execution.baseWorktree))) {
+      return this.recoverLandedCloseout(slug, missionServices, execution);
+    }
     return null;
   }
 
@@ -423,16 +429,27 @@ class IntegrateWorkflow {
         throw abortWith(this.dependencies.landing, `The verified revision for ${slug} moved before landing. Retry px integrate ${slug}.`);
       }
     };
+    let contended = false;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
-        if (this.landingNeedsRebase(slug, context)) { return false; }
-        requireVerifiedHead();
-        await this.dependencies.publishMission({
-          slug, context, missionServices, missionServicesFn,
-          ...landingBase, seams, state, configuration: options.configuration,
+      let landed: boolean;
+      try {
+        landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
+          if (this.landingNeedsRebase(slug, context)) { return false; }
+          requireVerifiedHead();
+          await this.dependencies.publishMission({
+            slug, context, missionServices, missionServicesFn,
+            ...landingBase, seams, state, configuration: options.configuration,
+          });
+          return true;
         });
-        return true;
-      });
+      } catch (error) {
+        if (!(error instanceof BaseMutationContendedError)) { throw error; }
+        // Transient contention: the next attempt re-claims; the claim primitive waits for the holder.
+        contended = true;
+        fmt.log.info('The receiving checkout is still held by a concurrent integration; waiting for it to settle before retrying the landing.');
+        continue;
+      }
+      contended = false;
       if (landed) { return 0; }
       // Release base exclusion before preparing and verifying the changed tree.
       // A concurrent landing never forces an operator to restart the command.
@@ -443,7 +460,7 @@ class IntegrateWorkflow {
       readRecordedTests(verified);
       await this.dependencies.recoverMissionForIntegration(context, { missionServices });
     }
-    throw abortWith(this.dependencies.landing, 'The base kept advancing during three landing attempts; retry when concurrent integration settles.');
+    throw abortWith(this.dependencies.landing, contended ? 'The receiving checkout stayed under a concurrent integration through three landing attempts; retry when it settles.' : 'The base kept advancing during three landing attempts; retry when concurrent integration settles.');
   }
 
   private requireIntegrationPreflight(context: IntegrationContext, configuration?: ParallixConfiguration): void {

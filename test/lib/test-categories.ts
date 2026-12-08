@@ -358,6 +358,9 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   'integration/rebase/pre-review-launcher-configuration.test.ts',
   'integration/forgejo/forgejo-sync-merged-force-push-contract.test.ts',
   'integration/integrate/integrate-gate-and-exclusivity-process-contract.test.ts',
+  // px-0099: shared-base contention retry, rebase-induced stale approval recovery and
+  // proven interrupted-landing closeout at the injected integrate port seams (node only).
+  'integration/integrate/integration-contention-and-stale-approval-contract.test.ts',
   'integration/test-harness/standard-analysis-tools.test.ts',
   // TASK-2625: exercises the sha-keyed integration-validation skip. The
   // real-SQLite round-trip test opens a migrated SQLite operator database in a

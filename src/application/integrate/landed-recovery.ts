@@ -12,11 +12,32 @@ import type { IntegrationRecoveryContext } from './recovery.js';
 // worktree and local branch. Every effect is a tested integration port, so the
 // closeout performs zero new remote side effects.
 import * as fmt from '../presentation/cli-format.js';
-import { missionId } from '../../domain/mission.js';
+import { missionId, type Mission } from '../../domain/mission.js';
 import { reviewStatus } from '../../domain/review.js';
 import type { IntegrateLandingPort, IntegrateCheckoutPort } from '../ports/integrate-workflow.js';
 import type { LiveMissionExecutionContextResolution } from '../ports/mission-execution-context.js';
 import { completeLandedCloseout } from './landed-closeout.js';
+
+/** Pre-integration lanes where an interrupted landing can strand a delivered payload short of done. */
+const STRANDED_PRE_INTEGRATION_LANES: readonly Mission['status'][] = ['active', 'review'];
+
+/**
+ * px-0099: whether a plain `px integrate` retry completes through the landed closeout
+ * owner instead of re-admission: the Mission is stranded short of `done` in a
+ * pre-integration lane while the receiving base already carries its squash. The proof
+ * is the same detector `--recover-landed` uses, so closeout never runs without a
+ * proven landing and a second landing is never required for a delivered payload.
+ * With a live review provider the strand keeps completing through the landing resume
+ * that also finishes the remote publication (TASK-2520); a providerless repository
+ * has no publication left, and there the proof is the only admitted forward action.
+ */
+export function provesStrandedInterruptedLanding(slug: string, mission: Mission,
+  execution: { readonly baseWorktree: string; readonly baseBranch: string; readonly missionBranch: string },
+  findSquashCommit: IntegrateCheckoutPort['findLandedSquashOnBaseBranch'], reviewProviderEnabled: () => boolean): boolean {
+  if (!STRANDED_PRE_INTEGRATION_LANES.includes(mission.status)) { return false; }
+  if (reviewProviderEnabled()) { return false; }
+  return findSquashCommit(execution.baseWorktree, slug, { baseBranch: execution.baseBranch, missionBranch: execution.missionBranch }) !== null;
+}
 
 /** The integration decision already records its landed SHA in the lane-event key. */
 export async function recordedLandedCommit(slug: string, store: IntegrationMissionServices['store']): Promise<string | null> {
