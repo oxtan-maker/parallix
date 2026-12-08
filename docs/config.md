@@ -525,7 +525,11 @@ families receive no model argument. `runners.custom` is `opencode` or `pi` and
 defaults to `opencode`. `subagents.maxParallel` is an integer or `null`,
 defaulting to no limit; zero also means no limit. `runners` and `subagents` are
 closed objects: `custom` and `maxParallel` are their only permitted keys, and
-any other key is a configuration error.
+any other key is a configuration error. `extraWritableDirs` is an optional list
+of absolute host directories the agent sandbox additionally mounts writable
+outside the mission worktree, for build-tool cache directories such as
+`~/.gradle`; it applies to both implementer and reviewer launches, and an
+absent or empty list leaves the default confinement profile unchanged.
 
 For launches with a configured model or the custom runner, Parallix resumes
 only when the prior session ID belongs to the same family, runner, model and

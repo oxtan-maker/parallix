@@ -349,6 +349,21 @@ function validateAgentsSection(section: unknown, issues: string[]): void {
   validateRunnerSelection(section, issues);
   validateSubagents(section, issues);
   validateReplicaPools(section, issues);
+  validateExtraWritableDirs(section, issues);
+}
+
+function validateExtraWritableDirs(agents: PlainObject, issues: string[]): void {
+  if (!('extraWritableDirs' in agents)) { return; }
+  const dirs = agents.extraWritableDirs;
+  if (!Array.isArray(dirs)) {
+    issues.push('adapters.agents.extraWritableDirs must be an array of absolute path strings');
+    return;
+  }
+  for (const dir of dirs) {
+    if (typeof dir !== 'string' || !path.isAbsolute(dir)) {
+      issues.push('adapters.agents.extraWritableDirs entries must be absolute path strings');
+    }
+  }
 }
 
 function validateWebSection(section: unknown, issues: string[]): void {
@@ -963,6 +978,19 @@ export function resolveAgentRouteFallbacks(rootDir: string = process.cwd()): Rea
   const { config } = loadWorkflowConfig(rootDir);
   const mappings = (config as { adapters?: { agents?: { routeFallbacks?: unknown } } } | null)?.adapters?.agents?.routeFallbacks;
   return isPlainObject(mappings) && validateWorkflowConfig(config).length === 0 ? mappings as Record<string, string> : {};
+}
+
+/**
+ * Absolute directories the repository additionally authorizes the agent
+ * sandbox to write outside the worktree (for example Gradle cache dirs).
+ * Invalid shapes resolve to `[]`: a repository whose config cannot load
+ * grants nothing beyond the default profile.
+ */
+export function resolveExtraWritableDirs(rootDir: string = process.cwd()): string[] {
+  const agents = loadEffectiveConfig(rootDir).adapters.agents as PlainObject | undefined;
+  const dirs = agents?.extraWritableDirs;
+  if (!Array.isArray(dirs)) { return []; }
+  return dirs.filter((dir): dir is string => typeof dir === 'string' && path.isAbsolute(dir));
 }
 
 export function resolveCustomRunner(rootDir: string = process.cwd()): string {

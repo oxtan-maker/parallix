@@ -244,6 +244,11 @@
               "minimum": 1,
               "description": "Optional maximum simultaneously running custom-agent instances. When unset, custom-agent launches are unlimited; configured values must be positive integers."
             },
+            "extraWritableDirs": {
+              "type": "array",
+              "description": "Optional list of absolute host directories that the agent sandbox additionally mounts writable outside the worktree (for example build-tool cache directories such as ~/.gradle). Applies to both implementer and reviewer steps. Omitted or empty leaves the default confinement profile unchanged.",
+              "items": { "type": "string", "pattern": "^/" }
+            },
             "models": {
               "type": "object",
               "description": "Optional per-agent-family LLM model override, keyed by agent family name (e.g. codex, claude, gemini, glm, vibe, custom). Each value is the model identifier passed to that agent's CLI. A family that is not listed sends no model parameter, so the agent uses its own default. There is no 'default' key.",

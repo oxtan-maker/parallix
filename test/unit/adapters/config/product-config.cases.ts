@@ -453,6 +453,35 @@ test('adapterChecklist returns the seven guidance lines', () => {
   assert.ok(list.some(line => line.includes('adapters.tasks.provider only accepts backlog-md')));
 });
 
+// ---------- extraWritableDirs (px-0106) ----------
+
+test('validateWorkflowConfig accepts extraWritableDirs as absolute paths and rejects bad shapes (px-0106)', () => {
+  assert.deepEqual(validateWorkflowConfig({ adapters: { agents: { extraWritableDirs: ['/opt/gradle-cache', '/var/tmp/build'] } } }), []);
+  assert.deepEqual(validateWorkflowConfig({ adapters: { agents: {} } }), []);
+  for (const value of ['/opt/cache', 42, { dir: '/opt' }, [null], [42], ['relative/path'], ['~/cache']]) {
+    assert.ok(validateWorkflowConfig({ adapters: { agents: { extraWritableDirs: value } } })
+      .some(issue => issue.includes('extraWritableDirs')), `must reject ${JSON.stringify(value)}`);
+  }
+});
+
+test('resolveExtraWritableDirs returns configured absolute dirs and [] otherwise (px-0106)', () => {
+  withTempDir((root) => {
+    assert.deepEqual(pc.resolveExtraWritableDirs(root), []);
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      adapters: { agents: { extraWritableDirs: ['/opt/gradle-cache', 'relative/bad', 42] } },
+    }));
+    // loadEffectiveConfig falls back to defaults on validation failure, so a
+    // schema-valid config is required to surface the dirs.
+    assert.deepEqual(pc.resolveExtraWritableDirs(root), []);
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      adapters: { agents: { extraWritableDirs: ['/opt/gradle-cache', '/var/tmp/build'] } },
+    }));
+    assert.deepEqual(pc.resolveExtraWritableDirs(root), ['/opt/gradle-cache', '/var/tmp/build']);
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { extraWritableDirs: [] } } }));
+    assert.deepEqual(pc.resolveExtraWritableDirs(root), []);
+  });
+});
+
 // ---------- resolveMaxConcurrentCustom (pure: reads config, no git) ----------
 
 test('resolveMaxConcurrentCustom returns the configured positive integer', () => {

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { canonicalizeSymlink } from './canonicalize-symlink.js';
 import path from 'node:path';
 import * as fmt from '../../application/presentation/cli-format.js';
-import { resolveCustomRunner } from '../config/product-config.js';
+import { resolveCustomRunner, resolveExtraWritableDirs } from '../config/product-config.js';
 import { existingTerminalStateRoots } from './terminal-state-root.js';
 import {
   claudeConfigCellDir,
@@ -344,12 +344,15 @@ export function resolveSandboxProfile(
   family?: string | null,
   configuration: ParallixConfiguration = DEFAULT_CONFIGURATION,
 ): SandboxProfile {
+  // Repository-owned extra writable directories (adapters.agents.extraWritableDirs)
+  // apply to every confined launch: implementer and reviewer steps alike.
+  const extraWritableDirs = resolveExtraWritableDirs(worktree);
   if (step === 'review') {
     if (!artifactDir) { throw new BubblewrapGuardError('review step requires a resolved artifact directory'); }
     const stateHomes = resolveLauncherStateHomes(family, worktree, configuration);
     return {
       terminalStateRoots: existingTerminalStateRoots(configuration),
-      worktree, worktreeWritable: false, writable: [artifactDir],
+      worktree, worktreeWritable: false, writable: [artifactDir, ...extraWritableDirs],
       optionalWritable: ['/tmp'], optionalWritableDirectories: stateHomes.directories, optionalWritableFiles: stateHomes.files,
       ...(stateHomes.configCell ? { configCell: stateHomes.configCell } : {})
     };
@@ -365,7 +368,7 @@ export function resolveSandboxProfile(
     terminalStateRoots: existingTerminalStateRoots(configuration),
     worktree,
     worktreeWritable: true,
-    writable: gitMounts,
+    writable: [...gitMounts, ...extraWritableDirs],
     gitMetadata: gitMounts,
     optionalWritable: ['/tmp'],
     optionalWritableDirectories: stateHomes.directories,

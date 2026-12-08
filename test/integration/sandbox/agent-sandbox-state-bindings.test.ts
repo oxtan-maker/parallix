@@ -14,6 +14,7 @@ import {
   piStateHomes,
 } from '../../../src/adapters/config/state-homes.js';
 import { buildBubblewrapArgs, resolveSandboxProfile } from '../../../src/adapters/process/bubblewrap.js';
+import { resolveExtraWritableDirs } from '../../../src/adapters/config/product-config.js';
 
 function writableBinds(args: string[]): string[] {
   return args.flatMap((arg, index) => arg === '--bind' ? [args[index + 1]] : []);
@@ -88,6 +89,39 @@ test('task-2443: active profiles do not cross-bind families or grant qwen/vibe h
     for (const family of [homes('qwen'), homes('vibe')]) {
       assert.ok(!family.some(stateHome => stateHome.startsWith(home + path.sep) && stateHome !== parallixStateHome()));
     }
+  });
+});
+
+test('px-0106: configured extraWritableDirs mount writable for implementer and reviewer steps', () => {
+  withPinnedHomes((worktree, home) => {
+    // Outside the worktree, like a real build-tool cache directory.
+    const cacheDir = path.join(home, 'gradle-cache');
+    fs.mkdirSync(cacheDir);
+    fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
+      adapters: { agents: { extraWritableDirs: [cacheDir] } },
+    }));
+    const artifactDir = path.join(worktree, 'artifacts');
+    fs.mkdirSync(artifactDir);
+    for (const [step, profile] of [
+      ['active', resolveSandboxProfile('active', worktree, null, 'claude')],
+      ['review', resolveSandboxProfile('review', worktree, artifactDir, 'claude')],
+    ] as const) {
+      assert.ok(profile.writable.includes(cacheDir), `${step} profile must carry the extra writable dir`);
+      // Drop the broad /tmp writable ancestor: dedupeMounts would otherwise
+      // subsume every nested /tmp bind, hiding the explicit extra-dir bind.
+      profile.optionalWritable = [];
+      const binds = writableBinds(buildBubblewrapArgs(profile, worktree));
+      assert.ok(binds.includes(cacheDir), `${step} sandbox must bind ${cacheDir} writable; got ${binds.join(', ')}`);
+    }
+  });
+});
+
+test('px-0106: absent extraWritableDirs leave the sandbox binds unchanged', () => {
+  withPinnedHomes((worktree) => {
+    const profile = resolveSandboxProfile('active', worktree, null, 'claude');
+    const binds = writableBinds(buildBubblewrapArgs(profile, worktree));
+    assert.ok(!binds.some(bind => bind.endsWith('gradle-cache')));
+    assert.equal(resolveExtraWritableDirs(worktree).length, 0);
   });
 });
 
