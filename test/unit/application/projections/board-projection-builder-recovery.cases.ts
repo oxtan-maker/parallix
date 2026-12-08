@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 
-import { composeBoardProjection } from '../../../../src/composition/board-projection.js';
+import { composeBoardProjection, createRepositoryMissionCatalog } from '../../../../src/composition/board-projection.js';
 import { BoardProjectionBuilder, type BoardProjectionOptions } from '../../../../src/application/projections/board-readers.js';
 import { findBoardMission } from '../../../../src/application/projections/board.js';
 import { ConcreteMissionReadAdapter } from '../../../../src/adapters/backlog/concrete-mission-read-adapter.js';
@@ -285,6 +285,48 @@ test('board without Mission authority shows only uningested inputs', async () =>
 
     // Source facts should be populated
     assert.ok(projection.sourceFacts.length > 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('board catalog keeps recorded Missions over stale task copies and ignores the archive (px-0088.08)', async () => {
+  const tmp = createTempBacklog({
+    'backlog/tasks/task-2003 - recorded input copy.md': taskMd({ id: 'TASK-2003', title: 'Stale Input Copy', status: 'backlog' }),
+    'backlog/tasks/task-2004 - unrecorded input.md': taskMd({ id: 'TASK-2004', title: 'Unrecorded Input', status: 'open' }),
+    'backlog/completed/task-2003 - recorded done.md': taskMd({ id: 'TASK-2003', title: 'Recorded Done', status: 'done', closedAt: '2026-07-01T00:00:00Z' }),
+    'backlog/archive/tasks/task-2005 - archived.md': taskMd({ id: 'TASK-2005', title: 'Archived', status: 'backlog' }),
+  });
+  try {
+    const recorded = fixtureMission('task-2003', {
+      repositoryId: repositoryId('test-repo'), title: 'Recorded Done', status: 'done', closedAt: '2026-07-01T00:00:00Z',
+    });
+    const catalog = createRepositoryMissionCatalog({
+      rootDir: tmp,
+      missionStore: persistedMissionStore([recorded]),
+      repositoryId: repositoryId('test-repo'),
+    });
+
+    const missions = await catalog.loadAllMissions();
+    // The recorded aggregate wins over both the stale tasks/ copy and the
+    // completed/ copy, and the unrecorded open input still joins the catalog.
+    const task2003 = missions.filter(mission => mission.id === missionId('task-2003'));
+    assert.equal(task2003.length, 1);
+    assert.equal(task2003[0].closedAt, '2026-07-01T00:00:00Z');
+    assert.ok(missions.some(mission => mission.id === missionId('task-2004')));
+    // Only backlog-lane inputs enter the catalog; the archive never does.
+    assert.ok(!missions.some(mission => mission.id === missionId('task-2005')));
+
+    // An empty catalog: no recorded Missions and no task files at all.
+    const emptyRoot = registeredMkdtemp('px-board-empty-catalog-');
+    try {
+      const empty = createRepositoryMissionCatalog({
+        rootDir: emptyRoot, missionStore: persistedMissionStore([]), repositoryId: repositoryId('test-repo'),
+      });
+      assert.deepEqual(await empty.loadAllMissions(), []);
+    } finally {
+      fs.rmSync(emptyRoot, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -151,7 +151,7 @@
     "resolveConflictsForMission - merge check failed",
     "resolveConflictsForMission - shared vs mission-specific classification",
     "integrate fails closed when no pre-integration gates are configured",
-    "integrate proceeds without a gate when the repository does not opt into requirePreIntegration",
+    "integrate proceeds without a gate when the repository configures no gates",
     "integrate aborts before merge when a pre-integration gate fails",
     "buildConflictResolutionPrompt returns formatted array"
    ]

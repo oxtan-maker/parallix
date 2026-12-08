@@ -178,6 +178,8 @@ export interface WebMissionCard {
   readonly checkpointEvidence?: readonly WebCheckpointSummary[];
   readonly nextActionText: string | null;
   readonly gate: WebGateState;
+  /** Set when the passed gate ran no gate because the repository configures none. */
+  readonly gateNote?: string;
   readonly pullRequest: WebPullRequestReference | null;
   readonly reviewApproved: boolean;
   readonly reviewRound: number | null;

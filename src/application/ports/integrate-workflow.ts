@@ -224,19 +224,23 @@ export interface IntegrationGateRunRecord {
   readonly gates: readonly { readonly key: string; readonly command: string }[];
   readonly configured?: readonly { readonly key: string; readonly command: string }[];
   readonly outcomes: readonly import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome[];
+  /** Present when the run executed no gate because the repository configures none. */
+  readonly note?: string;
 }
 
 export interface IntegrateGatesPort {
   /** Read the latest recorded gate run of a checkout; an observation, never landing authority. */
   readGateRun?(_checkout: string): IntegrationGateRunRecord | null;
   /** Read the executor's settled result without judging coverage of the current checkout. */
-  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt'> | null;
+  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt' | 'note'> | null;
   /** Existing approval-coverage authority for the checkout's current landed change. */
   approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null, _revision?: string): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
   invalidateApproval?: (_options: { slug: string; branch: string; approval: IntegrationApproval; summary: string; approvedRevision?: string; executionContext?: LiveMissionExecutionContext; missionStore?: MissionStore }) => Promise<{ ok: boolean; dismissed: string[]; errors: string[] }>;
 
   loadPhaseGates(_rootDir: string, _phase: 'preIntegration'): IntegrationGateDefinition[];
   loadRequirePreIntegration(_rootDir: string): boolean;
+  /** Record one passed run for an empty configured plan without launching the gate executor. */
+  recordEmptyIntegrationPass(_rootDir: string): boolean;
   runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null; retainedFailedRunId?: string }, _store?: MissionStore): Promise<IntegrationGateRunResult>;
   captureFinalIntegrationTree(_rootDir: string): { ok: boolean; error?: string; rootDir?: string; commit?: string; tree?: string };
   resolveIntegrationVerificationWorktree(_slug: string, _options: { baseWorktree: string }): string;

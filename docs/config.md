@@ -1002,11 +1002,14 @@ the `PARALLIX_PHASE=handoff` gate context retain their configured meaning.
 that is, before the `review` → integration transition, not before the review
 itself. `preIntegration` gates run through the tests action that `px review` and
 `px active` enter for an approved candidate, or that a verification policy
-selects; `px integrate` never starts them. Integration admits and lands only
-from the current recorded passing run. A fresh review of a repaired revision can
+selects. `px integrate` never substitutes for a missing run: when the operator
+invokes it on an approved candidate whose only missing evidence is current tests
+(for example after a clean rebase moved the candidate), it runs the tests action,
+records the operator's human approval once they pass, and lands. Integration
+admits and lands only from the current recorded passing run. A fresh review of a repaired revision can
 use a passing run that already covers that revision. Integration refuses and
 names tests when the run is missing or stale, including after a rebase or base advance. `px integrate <slug>
---dry-run` reports that readiness from recorded facts and runs no gate.
+--dry-run` reports that readiness, and the fast path it would take, from recorded facts and runs no gate.
 Repairable failures of a tests-action run enter one retained integration repair
 handoff with a checkpoint per failed gate and must rerun the complete configured
 plan; existing human-only classifications stop with their evidence and launch
@@ -1042,15 +1045,19 @@ approval withdrawals and operator decisions keep their own identities.
 Publication failures leave verification and review authority with the
 recorded workflow.
 
-`requirePreIntegration` opts the repository into a fail-closed integration
-merge. It defaults to `false`, so an unconfigured repository completes the
-integration path with no lifecycle gate. Set `"requirePreIntegration": true`
-to make an empty or missing `preIntegration` list abort the merge instead of
-proceeding — the equivalent of the historical mandatory-gate invariant. It is
-repository configuration, not hardcoded product policy: one repository can
-fail closed while another selects no gate at all. The same requirement applies
-to integration dry-runs, so a missing mandatory plan cannot be reported as a
-successful pre-validation.
+A repository with no `preIntegration` gates has nothing to run, so its
+integration tests pass. The tests action records that pass with a "no gates
+configured" note, which board, status and metrics show so it reads differently
+from a pass by running gates. `requirePreIntegration` opts the repository into
+a fail-closed integration merge instead: it defaults to `false`, so an
+unconfigured repository completes the integration path with the always-passing
+no-gates result above; set `"requirePreIntegration": true` to make an empty or
+missing `preIntegration` list abort the merge instead — the equivalent of the
+historical mandatory-gate invariant. It is repository configuration, not
+hardcoded product policy: one repository can fail closed while another selects
+no gate at all. The same requirement applies to integration dry-runs, so a
+missing mandatory plan cannot be reported as a successful pre-validation.
+When gates are configured they run and must pass.
 
 ## Workflow safeguards
 

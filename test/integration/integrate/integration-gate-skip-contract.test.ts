@@ -304,7 +304,7 @@ test('a complete green policy tests receipt survives agent and human approval an
       gates: {
         resolveIntegrationVerificationWorktree: () => repo.root,
         captureFinalIntegrationTree: () => candidate,
-        loadPhaseGates: () => REBOUND_GATES,
+        loadPhaseGates: () => REBOUND_GATES, loadRequirePreIntegration: () => true,
         readGateRun: readRun,
       },
       landing: { createAbort: () => Object.assign(new Error(diagnostics.join('\n')), { name: 'IntegrationAbort' }) },

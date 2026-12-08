@@ -29,6 +29,7 @@ import { startAgent } from '../../../../src/adapters/agents/agents.js';
 import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { setBubblewrapProbeForTest } from '../../../../src/adapters/process/bubblewrap.js';
 import type { StartAgentOptions } from '../../../../src/adapters/agents/agent-launch-context.js';
+import './opencode-provider-failure-retry.cases.js';
 const opencodeModule = mockModule<typeof import('../../../../src/adapters/agents/opencode.js')>('../../../../src/adapters/agents/opencode.js', import.meta.url);
 const opencodeExportModule = mockModule<typeof import('../../../../src/adapters/agents/opencode-export.js')>('../../../../src/adapters/agents/opencode-export.js', import.meta.url);
 const statsModule = mockModule<typeof import('../../../../src/adapters/cli/commands/stats.js')>('../../../../src/adapters/cli/commands/stats.js', import.meta.url);

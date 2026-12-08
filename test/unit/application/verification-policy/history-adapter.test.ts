@@ -237,7 +237,7 @@ test('a pinned rejection and its response replay before the successor round open
   const reviewed = rev('b'), checkout = rev('c');
   const rejected = decide(startWithReviewerPin(reviewed), 'request-changes', undefined, reviewed);
   const responded = repair(rejected, checkout);
-  const evidence = { ...gate('pass', checkout, checkout), configured: [], gates: [] };
+  const evidence = { ...gate('absent', checkout, checkout), configured: [], gates: [] };
   const facts = { identity: { branchHead: () => checkout, changeIdentity: (head: string) => head, sameReviewedChange: () => false } };
   const expected = [{ kind: 'verdict', check: 'agent', passed: false }, { kind: 'repair', check: 'agent' }];
   const beforeSuccessor = mapped(responded, evidence, [], [], facts);
@@ -453,6 +453,9 @@ test('policy verdicts require a current executor receipt even when gate rows wer
   assert.equal(testsState(gate('absent')), 'unobserved');
   assert.equal(testsState({ ...gate('absent'), gates: [] }), 'unobserved');
   assert.equal(testsState({ ...gate('absent'), configured: [] }), 'unobserved');
+  // TASK-2889: an empty plan with a recorded passing run is a tests pass; without a receipt it stays unobserved.
+  assert.equal(testsState({ ...gate('pass'), configured: [], gates: [] }), 'passed');
+  assert.deepEqual(entries(mapped(null, { ...gate('pass'), configured: [], gates: [] })), [testVerdict(true)]);
   assert.equal(testsState({ ...gate('absent'), checkout: { kind: 'absent' } }), 'unobserved');
 });
 

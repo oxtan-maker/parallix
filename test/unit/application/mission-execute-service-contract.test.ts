@@ -422,6 +422,34 @@ test('execute mission use case owns the launcher-error and exit-status operator 
   assert.equal(statusOutcome.error?.message, 'Execute agent (codex) exited with status 23.');
 });
 
+test('execute mission use case records the launcher-captured telemetry when the launch fails (TASK-2893.01)', async () => {
+  const detail = { runId: 'run-1' };
+  const launches = {
+    errored: { agent: 'codex', rebaseDeferred: false, errored: true, errorMessage: 'boom', exitStatus: null, detail },
+    nonZero: { agent: 'codex', rebaseDeferred: false, errored: false, errorMessage: null, exitStatus: 23, detail },
+  };
+  for (const [name, launched] of Object.entries(launches)) {
+    const recorded: unknown[] = [];
+    const { ports } = strictPorts({
+      agentExecution: { async prepare() { return { prompt: 'p', agentConfig: {} }; }, async launch() { return launched; } },
+      telemetry: { async recordLaunchTelemetry(record: { launch: unknown }) { recorded.push(record.launch); throw new Error('stats writer unavailable'); } },
+    });
+    const outcome = await new ExecuteMissionService(ports).execute(request());
+    assert.equal(outcome.status, 'failed', name);
+    assert.deepEqual(recorded, [launched], `${name}: telemetry reaches the port and its failure stays non-fatal`);
+  }
+});
+
+test('execute mission use case records launcher telemetry when commit safety refuses the run (TASK-2893.01)', async () => {
+  const { ports, calls } = strictPorts({
+    workspace: { async enforceCommitSafety() { throw new Error('unsafe commits'); } },
+  });
+  const outcome = await new ExecuteMissionService(ports).execute(request());
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.error?.message, 'unsafe commits');
+  assert.ok(calls.includes('telemetry:codex'));
+});
+
 test('execute mission use case stops the run on a launcher error whose message is empty', async () => {
   const failed = strictPorts({
     agentExecution: {

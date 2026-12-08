@@ -136,7 +136,6 @@ async function runTestsAction(recorded: 'matching' | 'absent' | 'stale') {
   mock.method(repositoryGates, 'loadPhaseGates', () => [
     { key: 'integration-suite', command: FAILED_GATE.command, order: 1 },
   ]);
-  mock.method(repositoryGates, 'loadRequirePreIntegration', () => false);
   let runs = 0;
   mock.method(repositoryGates, 'runPhaseGates', async () => { runs++; return {
     ok: false,

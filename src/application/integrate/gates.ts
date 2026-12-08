@@ -3,6 +3,7 @@ import type { IntegrationMissionServices } from '../ports/integration-records.js
 import type { IntegrationContext } from './context.js';
 import type { ParallixConfiguration } from '../ports/configuration.js';
 import { integrationGateDisposition } from '../../domain/integration-gate-policy.js';
+import { NO_INTEGRATION_GATES_NOTE } from '../../domain/integration-validation-policy.js';
 import * as fmt from '../presentation/cli-format.js';
 import { abortWith, type BounceSeams } from './support.js';
 import type { IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
@@ -30,7 +31,7 @@ export interface GateStepRequest {
   retainedFailedRunId?: string;
 }
 
-export type IntegrationTestsVerdict = 'passed' | 'failed' | 'cancelled' | 'unconfigured';
+export type IntegrationTestsVerdict = 'passed' | 'failed' | 'cancelled';
 
 export function createIntegrationGateStep(ports: IntegrateWorkflowPorts) {
   return new IntegrationGateStep(ports).surface();
@@ -56,14 +57,23 @@ class IntegrationGateStep {
       throw abortWith(this.dependencies.landing, `Integration gates cannot start for ${slug}: ${finalTree.error}`);
     }
     const configured = this.dependencies.gates.loadPhaseGates(checkout, 'preIntegration');
-    // The mandatory-gate invariant is repository-configured, not hardcoded
-    // product policy (task-2457 F11): a repository that opts in via
+    // The mandatory-gate invariant is repository-configured (TASK-2300/F11):
     // adapters.gates.requirePreIntegration: true fails closed on an empty gate
-    // list; an unconfigured repository completes the integration path with
-    // no lifecycle gate. The message below therefore only describes repository
-    // configuration; integrate itself has no gate-execution bypass (task-2457 F12).
+    // list; an unconfigured repository records an always-passing no-gates run.
     const requirePreIntegration = this.dependencies.gates.loadRequirePreIntegration(checkout);
     fmt.log.debug(`Integration gate target: slug=${slug} root=${finalTree.rootDir} commit=${finalTree.commit} tree=${finalTree.tree} requirePreIntegration=${requirePreIntegration}`, configuration?.runtime.debug);
+
+    if (configured.length === 0 && !requirePreIntegration) {
+      // The empty plan is the single always-passing path: record one passed run
+      // with the no-gates note directly and skip the gate-execution machinery
+      // (admission, coverage, dashboard) entirely.
+      if (!this.dependencies.gates.recordEmptyIntegrationPass(checkout)) {
+        throw abortWith(this.dependencies.landing,
+          `Integration gates could not record the no-gates pass for ${slug}.`,
+          'Aborting before merge.');
+      }
+      return { checkout, configured, requirePreIntegration, finalTree, result: undefined };
+    }
 
     const result = await this.dependencies.gates.runPhaseGates('integration', {
       slug,
@@ -78,7 +88,7 @@ class IntegrationGateStep {
       retainedFailedRunId,
     }, missionServices.store);
 
-    return { configured, requirePreIntegration, result, finalTree };
+    return { checkout, configured, requirePreIntegration, result, finalTree };
   }
 
   async runRequiredLocalGates(request: GateStepRequest): Promise<IntegrationTestsVerdict> {
@@ -86,21 +96,29 @@ class IntegrationGateStep {
     const execution = await this.executeGatePlan(request);
     const { configured, requirePreIntegration, result } = execution;
 
+    if (!result) {
+      // The empty plan already recorded its always-passing run; the
+      // gate-execution machinery never started for it.
+      fmt.log.info(`Integration gates for ${slug}: none configured — integration tests pass (${NO_INTEGRATION_GATES_NOTE}).`);
+      return 'passed';
+    }
+
     const disposition = integrationGateDisposition({ skipped: result.skipped, required: requirePreIntegration, ok: result.ok, cancelled: result.cancelled });
 
-    if (disposition === 'mandatory-missing' || disposition === 'unconfigured') {
-      if (disposition === 'mandatory-missing') {
-        // An unconfigured or self-edited branch that removes
-        // adapters.gates.preIntegration must fail closed here rather than
-        // merge with "All integration gates passed." (TASK-2300 / F1).
-        throw abortWith(
-          this.dependencies.landing,
-          `\nIntegration gates are mandatory for ${slug}: no preIntegration gates configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration to run gates.`,
-          'Aborting before merge.',
-        );
-      }
-      fmt.log.info(`Integration gates for ${slug}: none configured and adapters.gates.requirePreIntegration is not set — proceeding without a lifecycle gate.`);
-      return 'unconfigured';
+    if (disposition === 'mandatory-missing') {
+      // An unconfigured or self-edited branch that removes
+      // adapters.gates.preIntegration must fail closed here rather than
+      // merge with "All integration gates passed." (TASK-2300 / F1).
+      throw abortWith(this.dependencies.landing,
+        `\nIntegration gates are mandatory for ${slug}: no preIntegration gates configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration to run gates.`,
+        'Aborting before merge.');
+    }
+    if (disposition === 'unconfigured') {
+      // The empty plan is recorded before execution; a plan that vanishes
+      // between the two reads fails closed instead of passing without evidence.
+      throw abortWith(this.dependencies.landing,
+        `Integration gates for ${slug} vanished between the plan read and the gate run.`,
+        'Aborting before merge.');
     }
     if (disposition === 'passed') {
       if (!completeIntegrationGateRunReceipt(configured, result)) {
@@ -119,6 +137,7 @@ class IntegrationGateStep {
 
   private async recordUnsuccessfulGateRun(slug: string, missionServices: IntegrationMissionServices,
     { finalTree, result, configured }: Awaited<ReturnType<IntegrationGateStep['executeGatePlan']>>): Promise<void> {
+    if (!result) { return; }
     const failed = result.failures?.length ? result.failures : result.failedGate ? [result.failedGate] : [];
     const hooks = failed.length ? [...new Set(failed.map(gate => gate.key))] : configured.map(gate => gate.key);
     if (!finalTree.commit || !hooks.length) { return; }

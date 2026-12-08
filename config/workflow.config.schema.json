@@ -135,7 +135,7 @@
               },
               "requirePreIntegration": {
                 "type": "boolean",
-                "description": "When true, the integration merge boundary fails closed if no adapters.gates.preIntegration gates are configured. Defaults to false so an unconfigured repository completes the integration path with no lifecycle gate (mission task-2457 success criterion 1). Set true in a repository that wants the TASK-2300 mandatory-gate invariant."
+                "description": "When true, the integration merge boundary fails closed if no adapters.gates.preIntegration gates are configured. Defaults to false so an unconfigured repository completes the integration path with an always-passing no-gates integration result. Set true in a repository that wants the TASK-2300 mandatory-gate invariant."
               },
               "parallel": {
                 "type": "object",

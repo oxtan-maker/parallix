@@ -577,7 +577,15 @@ verdict to the next policy decision. A failed rerun can move the decision from
 `tests` to `repair-tests`. Use `px status <slug>` to see the recorded verdicts
 and the current integration test status.
 
-`px integrate <slug>` can complete that human turn when the current change
+When a clean rebase moved an approved candidate, so only its recorded
+integration tests are stale, `px integrate <slug>` is the human answer: it runs
+the tests action, records your approval after they pass, and lands in one run;
+the policy never selects the human turn while those tests are missing. When
+`px review <slug>` stops because the policy selected the human turn, it prints
+why and tells you to run `px integrate <slug>`. A failed test run stops the
+command before any approval is recorded.
+
+`px integrate <slug>` can also complete that human turn when the current change
 already has both an agent approval and a complete passing integration-test
 action. The command records one human approval and moves the mission to
 integration before continuing the normal landing workflow. On the Web board,

@@ -101,10 +101,11 @@ function checkpointFields({ recorded, card, latest }: StatusSources) {
 function identityFields({ recorded, card }: StatusSources) {
   return {
     assignee: recorded?.mission.assignee ?? null,
-    // `title` is target-repository authority (MISSION_FIELD_AUTHORITY), so
-    // it comes from the card. The stored title is written at `px draft`
-    // intake while MISSION.md is still the scaffold, so reading it from
-    // the aggregate reports the literal `<Title> (slug)` placeholder.
+    // The task card owns `title`, so it comes from the card. ADR 0053 keeps
+    // recorded Mission state in the operator database, but the stored title is
+    // written at `px draft` intake while MISSION.md is still the scaffold, so
+    // reading it from the aggregate reports the literal `<Title> (slug)`
+    // placeholder.
     title: card?.title ?? recorded?.mission.title ?? null,
     version: recorded?.version ?? null
   };
@@ -150,6 +151,7 @@ function reviewFields({ recorded, card }: StatusSources) {
 
 function reviewCardFields(card: MissionCard | null) {
   return {
+    gateNote: statusGateNote(card),
     humanReviewDue: statusHumanReviewDue(card),
     reviewPhase: card?.reviewPhase,
     reviewRound: card?.reviewRound,
@@ -168,6 +170,7 @@ function reviewCardFields(card: MissionCard | null) {
   };
 }
 
+function statusGateNote(card: MissionCard | null) { return card?.gateNote ?? null; }
 function statusHumanReviewDue(card: MissionCard | null) { return card?.humanReviewDue ?? null; }
 
 function statusReviewPublicationGaps(recorded: RecordedMission) {

@@ -662,8 +662,8 @@ test('public integrate dry-run reports readiness from recorded facts and records
   // Under the recorded-facts contract a dry run only reads: it selects no tests action, starts no
   // gate, records no approval and lands nothing, even where a policy artifact is configured.
   assert.equal(code, 1, output.join('\n'));
-  assert.match(output.join('\n'), /needs current passing tests, human approval.*Next action is human/,
-    'dry-run reports the missing evidence and the policy action');
+  assert.match(output.join('\n'), /needs current passing tests, human approval.*px integrate will run the integration tests, record the operator approval and land/,
+    'dry-run predicts the operator fast path the real run takes (task-2894)');
   assert.equal(gateRun, null, 'dry-run records no integration gate run');
   assert.equal(rows.length, 0, 'dry-run records no tests action');
   assert.equal(mission.status, 'integration');

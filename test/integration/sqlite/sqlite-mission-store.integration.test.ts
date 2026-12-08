@@ -775,13 +775,6 @@ describe('SQLite Mission aggregate integration', () => {
         fs.readFileSync(file, 'utf8'),
       ));
     assert.deepEqual(forbidden, []);
-
-    const authority = fs.readFileSync(
-      path.join(sourceRoot, 'application', 'mission-authority.ts'),
-      'utf8',
-    );
-    assert.match(authority, /target-repository/);
-    assert.doesNotMatch(authority, /SqliteMissionStore/);
   });
 });
 

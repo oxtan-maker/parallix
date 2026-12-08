@@ -292,7 +292,7 @@ describe('Mission cancel', () => {
         getSourceFacts() { return [{ source: 'mission-store' as const, status: 'fresh' as const, value: repository }]; },
       },
       { async loadReviews(ids) { return new Map(ids.map((id) => [id, { review: null, approval: null }])); } },
-      { async observeGate() { return 'not-run' as const; } },
+      { async observeGate() { return { state: 'not-run', note: null }; } },
       { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return null; } },
       { async loadRepositoryId() { return repository; }, async loadHeadCommit() { return 'abc123'; } },
       { async loadOperationLog() { return []; } },

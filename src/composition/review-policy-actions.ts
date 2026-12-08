@@ -5,7 +5,7 @@ import type { LiveMissionExecutionContext } from '../application/ports/mission-e
 import type { PolicyActionPort, ReviewStartPolicyPorts, VerificationActionPolicyFactory } from '../application/ports/verification-policy.js';
 import { selectPolicyAction, selectPolicyRound } from '../application/verification-policy/review-start-decision.js';
 import { createIntegratePorts, runPolicyTestsAction } from '../adapters/cli/commands/integrate.js';
-import { readRetainedTestsFailure, retainedFailureBrief } from '../application/integrate/tests-action.js';
+import { integrationTestsMissing, readRetainedTestsFailure, retainedFailureBrief } from '../application/integrate/tests-action.js';
 import { closeApprovedTestsRepair } from '../application/integrate/gate-repair-closeout.js';
 import { reconcileTestRepairCheckpoints, resumeTestsRepairHandoffs } from '../application/integrate/test-repair-checkpoints.js';
 import { RepairCheckpointService } from '../application/repair-checkpoint-service.js';
@@ -33,7 +33,9 @@ export function createPolicyActionPort(input: {
   const integration = createIntegratePorts(configuration);
   const repairs = new RepairCheckpointService(missionServices.store);
   return {
-    select: facts => selectPolicyAction(facts, { ...input.policy, diagnostic }),
+    select: facts => selectPolicyAction({ ...facts, integrationTestsMissing: integrationTestsMissing(integration, slug,
+      integration.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree }), facts.revision) },
+    { ...input.policy, diagnostic }),
     selectRound: facts => selectPolicyRound(facts, { ...input.policy, diagnostic }),
     runTests: (stillSelected, { retainedFailedRunId } = {}) => runPolicyTestsAction(input.slug, {
       stillSelected,

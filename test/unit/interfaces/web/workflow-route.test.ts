@@ -146,7 +146,7 @@ for (const change of ['reviewer block', 'active reviewer block', 'action limit',
     const builder = new BoardProjectionBuilder(
       { loadAllMissions: async () => [mission], loadMission: async () => mission, getSourceFacts: () => [] },
       { loadReviews: async () => new Map([[slug, { review, approval: null }]]) },
-      { observeGate: async () => 'passed' },
+      { observeGate: async () => ({ state: 'passed', note: null }) },
       { loadAgentAvailability: async () => [], loadAssignedAgent: async () => null, loadRunningSessions: async () => [] },
       { loadRepositoryId: async () => mission.repositoryId, loadHeadCommit: async () => 'repaired-candidate' },
       { loadOperationLog: async () => [] },

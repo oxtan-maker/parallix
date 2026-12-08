@@ -114,6 +114,11 @@ export const reviewerOutputRenderers = {
     output.log('       Human intervention is required to complete or repair the review.');
     return;
   }),
+  'human-turn-selected': reviewEventRenderer('human-turn-selected', (event, output) => {
+    output.log(event.reason);
+    output.log(`       Run px integrate ${event.slug} as the operator to record the approval and land the approved change.`);
+    return;
+  }),
   'approval-transition-failed': reviewEventRenderer('approval-transition-failed', (event, output) => {
     output.error(fmt.status('FAIL', `Reviewer approved ${event.slug} but the review → integration transition failed: ${event.diagnostic}`));
     return;

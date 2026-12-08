@@ -335,7 +335,13 @@ async function routeSelectedAction(context: LoopContext, action: PolicyActionNam
     return 'repair';
   }
   if (action === 'human' || action === 'merge') {
-    if (action === 'human') { await beginHumanTurn(context); }
+    if (action === 'human') {
+      await beginHumanTurn(context);
+      // task-2894: the loop stops here with no more automatic work. Announce why,
+      // instead of ending silently after the review header.
+      context.ports.output.emit({ kind: 'human-turn-selected', slug: context.slug,
+        reason: `POMDP selected human for ${context.slug}: the automated verification is complete and the landing awaits the operator's human approval.` });
+    }
     else if (await promoteApprovedReview(context) && !context.dryRun) { await context.ports.task.mirrorApproved(); }
     return 'stop';
   }

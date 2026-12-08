@@ -12,7 +12,7 @@ import { getLatestReviewDecision } from '../../../../src/adapters/forgejo/forgej
 import { publishIntegrationApproval, evaluateTaskStatusForIntegration, recoveryEstablishesApproval } from '../../../../src/application/integrate/approval.js';
 import { createMissionRecovery } from '../../../../src/application/integrate/recovery.js';
 import { checkIntegrationVerification } from '../../../../src/application/integrate/policy-admission.js';
-import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass } from '../../../../src/application/ports/verification-policy.js';
+import { HUMAN_REVIEW_PASS_EVENT, type HumanReviewPass, type VerificationActionPolicyFactory } from '../../../../src/application/ports/verification-policy.js';
 import { recoverMissionForIntegration } from '../../../../src/adapters/cli/commands/integrate.js';
 import { applyReviewerCommand, changeRevision, currentReviewRound, reviewApprovalOwed, resumeReview, revokeApprovedDecision } from '../../../../src/domain/review.js';
 import { stubIntegrateWorkflowPorts, type IntegrateWorkflowPortOverrides } from '../../../helpers/stub-integrate-workflow-ports.js';
@@ -23,6 +23,11 @@ import { reviewActionStarted } from '../../../../src/application/review-action-h
 import type { ReviewActionStartedInput } from '../../../../src/application/ports/review-action-history.js';
 import { createIntegrationHumanIntervention } from '../../../../src/adapters/review/integration-human-intervention.js';
 import { repeatReview } from '../../../fixtures/repeat-review.js';
+import type { TestsActionOutcome } from '../../../../src/application/integrate/tests-action.js';
+import { parsePolicyArtifact } from '../../../../src/application/verification-policy/policy-artifact.js';
+import { verificationHistoryRecord } from '../../../../src/application/verification-policy/belief.js';
+import { reviewEntryPin } from '../../../../src/application/verification-policy/review-start-decision.js';
+import { syntheticPolicyArtifactV2 } from '../verification-policy/policy-artifact.fixture.js';
 
 const startedAt = '2026-09-27T10:00:00Z';
 const approvedAt = '2026-09-27T10:30:00Z';
@@ -470,6 +475,79 @@ test('recognised post-review bookkeeping preserves shortcut approval coverage (T
   assert.equal(submittedRevision, shortcutHead, 'external providers receive the current tested head');
   assert.equal(replayedRevision, 'b'.repeat(40), 'local state replays the revision already covered by review');
   assert.equal((await store.load(initial.id)).mission.status, 'integration');
+});
+
+// task-2894: the deadlock on workz task-0010.01. The candidate moved only by a clean rebase, so the agent approval
+// still covers it but the recorded tests no longer do, and the policy artifact selects the human action. The
+// operator-invoked integrate is the human answer: tests come first through the tests-action owner, then the approval.
+function humanSelectingPolicy(): VerificationActionPolicyFactory {
+  const parsed = parsePolicyArtifact(syntheticPolicyArtifactV2());
+  assert.ok(parsed.ok);
+  const artifact = { ...parsed.artifact, vectors: parsed.artifact.vectors.filter(vector => vector.action === 'human') };
+  return () => ({
+    configuration: { artifact: 'synthetic.json' }, repositoryId: 'repository-1' as never, targetBranch: 'main', operationId: null,
+    loadPolicy: () => ({ kind: 'artifact' as const, hash: 'synthetic-hash', artifact }),
+    readHistory: async () => ({ ok: true as const, entries: [], record: verificationHistoryRecord([]), tests: 'unobserved' as const }),
+    identity: { branchHead: () => shortcutHead, changeIdentity: () => shortcutHead, onlyBookkeepingSince: () => false },
+    writer: { recordReviewStartDecision: async () => true, readReviewEntryPin: async () => null,
+      resolveReviewEntryPin: async input => reviewEntryPin(input), settleReviewStartOutcomes: async () => 0 },
+    readOutcomeFacts: async () => ({ review: null, runs: [] }),
+  });
+}
+
+async function rebasedCandidateAdmission(options: Partial<Parameters<typeof checkIntegrationVerification>[5]>,
+  tests: () => Promise<TestsActionOutcome>, recordRun: { current: boolean }) {
+  const slug = 'task-2894-human-approval';
+  const initial = shortcutMission(slug);
+  const staleRun = { gateRunId: 'old', revision: 'b'.repeat(40), status: 'passed' as const, current: false,
+    carried: null, gates: [shortcutGate], outcomes: [{ ...shortcutGate, exitCode: 0 }] };
+  const passingRun = { ...staleRun, gateRunId: 'gate-run-2', revision: shortcutHead, current: true };
+  const ports = shortcutPorts({ gates: { readGateRun: () => recordRun.current ? passingRun : staleRun } });
+  const store = inMemoryTransitionStore(initial);
+  const events: string[] = [];
+  const outcome = await checkIntegrationVerification(integrationContext({ slug, missionStatus: 'review', missionReview: initial.review }),
+    await store.load(initial.id), ports, { recordIntegrationValidation: async () => {},
+      loadAllByTypeForMission: async () => [], recordHumanReviewPass: async () => { events.push('human-pass'); } },
+    humanSelectingPolicy(), { dryRun: false, record: true, operatorInvocation: true, ...options,
+      runTests: async () => { events.push('tests'); return await tests(); } })
+    .then(admitted => ({ admitted, error: null as unknown }), (error: unknown) => ({ admitted: null, error }));
+  return { ...outcome, events };
+}
+
+const passedTests = (recordRun: { current: boolean }) => async (): Promise<TestsActionOutcome> => {
+  recordRun.current = true;
+  return { kind: 'completed', verdict: 'passed', recorded: false,
+    evidence: { gateRunId: 'gate-run-2', revision: shortcutHead, outcomes: [{ ...shortcutGate, exitCode: 0 }] } };
+};
+
+test('operator integrate runs the missing tests before the human approval and admits the rebased candidate (task-2894)', async () => {
+  const recordRun = { current: false };
+  const { admitted, error, events } = await rebasedCandidateAdmission({}, passedTests(recordRun), recordRun);
+  assert.equal(error, null);
+  assert.deepEqual(events, ['tests'], 'the tests action ran once, through the owned route');
+  assert.equal(admitted?.revision, shortcutHead);
+  assert.ok(admitted?.approval, 'the operator approval is published for the current revision after the evidence');
+});
+
+test('a refused or failed operator tests run aborts before any approval is admitted (task-2894)', async () => {
+  for (const [outcome, expected] of [
+    [{ kind: 'human-handoff', reason: 'gate-evidence-refused', detail: 'the gate run refused to record evidence' }, /the gate run refused/],
+    [{ kind: 'completed', verdict: 'failed', recorded: false, evidence: { gateRunId: 'r', revision: shortcutHead, outcomes: [] } }, /integration tests failed/],
+  ] as const) {
+    const { admitted, error, events } = await rebasedCandidateAdmission({}, async () => outcome, { current: false });
+    assert.equal(admitted, null);
+    assert.match(String((error as Error)?.message ?? error), /integration aborted/);
+    assert.deepEqual(events, ['tests']);
+  }
+});
+
+test('integrate dry-run predicts the operator tests-then-approval outcome and records nothing (task-2894)', async () => {
+  const recordRun = { current: false };
+  const { admitted, error, events } = await rebasedCandidateAdmission({ dryRun: true }, passedTests(recordRun), recordRun);
+  assert.equal(admitted, null);
+  assert.match(String((error as Error)?.message ?? error), /integration aborted/);
+  assert.deepEqual(events, [], 'the dry run ran no tests and recorded no approval');
+  assert.equal(recordRun.current, false);
 });
 
 test('shortcut refuses stale agent or test evidence before approval submission (TASK-2859.16)', async () => {

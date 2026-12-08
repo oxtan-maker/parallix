@@ -201,7 +201,7 @@ function roundSlots(rounds: readonly ReviewRound[], repairs: readonly LegacyTest
 function gateSlot(gates: IntegrationGateEvidence | null, testsAlreadyFailed: boolean): {
   slot?: Slot & { readonly gateRunId: string }; tests: IntegrationTestsState;
 } {
-  if (!gates || gates.checkout.kind !== 'present' || gates.configured.length === 0) { return { tests: 'unobserved' }; }
+  if (!gates || gates.checkout.kind !== 'present') { return { tests: 'unobserved' }; }
   const { receipt } = gates;
   if (!receipt) {
     return { tests: gates.gates.some(item => item.proof.state !== 'absent' || item.failure) ? 'not-current' : 'unobserved' };

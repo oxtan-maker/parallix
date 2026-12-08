@@ -1,4 +1,4 @@
-import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult } from '../../verification/integration-verification-proof.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult, recordEmptyIntegrationPass } from '../../verification/integration-verification-proof.js';
 import { processIdentityForObservation } from '../../process/process-liveness.js';
 import { createGitChangeIdentity } from '../../git/change-identity.js';
 import { rebasedCommitInCandidate } from '../../git/rebase-completion-recorder.js';
@@ -81,6 +81,7 @@ function composeIntegrationGates(configuration: ParallixConfiguration | undefine
     invalidateApproval: invalidateApprovedPrReview,
     loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
     loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
+    recordEmptyIntegrationPass: rootDir => recordEmptyIntegrationPass(rootDir, configuration),
     runPhaseGates: runIntegrationGates,
     captureFinalIntegrationTree: rootDir => gates.captureFinalIntegrationTree(rootDir),
     resolveIntegrationVerificationWorktree: (slug, options) => gates.resolveIntegrationVerificationWorktree(slug, options),

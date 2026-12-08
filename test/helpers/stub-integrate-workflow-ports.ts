@@ -103,6 +103,7 @@ export function stubIntegrateWorkflowPorts(overrides: IntegrateWorkflowPortOverr
     gates: {
       loadPhaseGates: () => { throw new Error('Unexpected integrate boundary: gates.loadPhaseGates'); },
       loadRequirePreIntegration: () => { throw new Error('Unexpected integrate boundary: gates.loadRequirePreIntegration'); },
+      recordEmptyIntegrationPass: () => { throw new Error('Unexpected integrate boundary: gates.recordEmptyIntegrationPass'); },
       runPhaseGates: () => { throw new Error('Unexpected integrate boundary: gates.runPhaseGates'); },
       captureFinalIntegrationTree: () => { throw new Error('Unexpected integrate boundary: gates.captureFinalIntegrationTree'); },
       resolveIntegrationVerificationWorktree: () => { throw new Error('Unexpected integrate boundary: gates.resolveIntegrationVerificationWorktree'); },

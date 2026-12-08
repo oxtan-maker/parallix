@@ -58,7 +58,7 @@ test('attempt starts precede execution and repeated terminals retain identity an
     let executions = 0;
     // EX_TEMPFAIL supplies infrastructure identity; diagnostic text alone does not.
     for (const status of [75, 1, 0]) {
-      await runPhaseGates('handoff', { slug: 'px-1', checkoutPath: '.',
+      await runPhaseGates('handoff', { slug: 'px-1', checkoutPath: registeredMkdtemp('px-gate-checkout-'),
         gates: [{ key: 'check', command: 'check', order: 0 }], log: () => {}, error: () => {},
         commandRunner: () => {
           assert.equal(values().at(-1)?.result, 'running');
@@ -154,7 +154,7 @@ test('admitted direct verification records its phase and reviewer readiness reta
     (_root, mission) => ({ repositoryId: 'repo', missionId: mission || null, revision: 'revision' }), undefined, () => null));
   const values = () => entries.map(entry => JSON.parse(entry.eventData) as VerificationMeasurement);
   try {
-    await runPhaseGates('handoff', { slug: '', observationPhase: 'verification', checkoutPath: '.',
+    await runPhaseGates('handoff', { slug: '', observationPhase: 'verification', checkoutPath: registeredMkdtemp('px-gate-checkout-'),
       gates: [{ key: 'verification', command: 'check', order: 0 }], log: () => {}, error: () => {},
       commandRunner: () => ({ status: 0, stdout: '', stderr: '' }) });
     assert.deepEqual(values().map(value => value.phase), ['verification', 'verification', 'verification']);

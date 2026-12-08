@@ -349,12 +349,18 @@ export class ExecuteMissionService {
       },
     });
     if (!launch.errored) { onStarted(); await reportWorkflowProviderStarted(launch.agent); }
-    await this.assertNoRecordedStop(request.slug);
-    if (launch.errored) {
-      throw new Error(`Could not start execute agent (${launch.agent}): ${launch.errorMessage}`);
-    }
-    if (typeof launch.exitStatus === 'number' && launch.exitStatus !== 0) {
-      throw new Error(`Execute agent (${launch.agent}) exited with status ${launch.exitStatus}.`);
+    try {
+      await this.assertNoRecordedStop(request.slug);
+      if (launch.errored) {
+        throw new Error(`Could not start execute agent (${launch.agent}): ${launch.errorMessage}`);
+      }
+      if (typeof launch.exitStatus === 'number' && launch.exitStatus !== 0) {
+        throw new Error(`Execute agent (${launch.agent}) exited with status ${launch.exitStatus}.`);
+      }
+    } catch (error) {
+      // The run is failing, but the launcher already captured what it spent.
+      await this.recordTelemetry(request.slug, prepared.worktree, launch);
+      throw error;
     }
     // A launcher may report its actual fallback only in its result.
     if (launch.agent !== selectedAgent || (recordedReviewImplementer && recordedReviewImplementer !== launch.agent)) {
@@ -372,20 +378,19 @@ export class ExecuteMissionService {
     prepared: ExecuteWorkspace,
     launch: AgentLaunchOutcome,
   ): Promise<DurableEvidence> {
-    await this._ports.workspace.enforceCommitSafety({ slug, worktree: prepared.worktree });
-
     try {
-      await this._ports.telemetry.recordLaunchTelemetry({
-        slug,
-        worktree: prepared.worktree,
-        agent: launch.agent,
-        launch,
-      });
-    } catch {
-      // Execute statistics are explicitly best-effort and cannot alter lifecycle success.
+      await this._ports.workspace.enforceCommitSafety({ slug, worktree: prepared.worktree });
+    } finally {
+      // A commit-safety refusal fails the run but does not erase what the launcher captured.
+      await this.recordTelemetry(slug, prepared.worktree, launch);
     }
 
     return { id: `${slug}:active`, source: 'task-markdown', detail: 'task authority recorded active launch' };
+  }
+
+  /** Execute statistics are explicitly best-effort: they never alter the run outcome, success or failure. */
+  private async recordTelemetry(slug: string, worktree: string, launch: AgentLaunchOutcome): Promise<void> {
+    await bestEffort(() => this._ports.telemetry.recordLaunchTelemetry({ slug, worktree, agent: launch.agent, launch }));
   }
 
   /**

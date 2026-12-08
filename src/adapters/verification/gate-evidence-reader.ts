@@ -17,7 +17,7 @@ import { listRecoveryEvidence } from '../../application/recovery-evidence.js';
 import type { RecoveryFileSystem } from '../../application/recovery-evidence-types.js';
 import type { MissionId } from '../../domain/mission.js';
 import { passingIntegrationReceiptApplies, sameIntegrationGatePlan } from '../../domain/integration-validation-policy.js';
-import { loadPhaseGates } from '../config/repository-gates.js';
+import { loadPhaseGates, loadRequirePreIntegration } from '../config/repository-gates.js';
 import { recoveryEvidenceFileSystem } from '../filesystem/recovery-evidence-fs.js';
 import { git, type GitReader } from '../git/git.js';
 import { readCheckoutCurrency } from './verification-proof-inputs.js';
@@ -115,15 +115,15 @@ function runSupersedesMarker(run: IntegrationGateRun | null, markerTime: string)
 }
 
 function integrationReceipt(run: IntegrationGateRun | null, configured: IntegrationGateRun['configured'],
-  checkout: Extract<GateCheckout, { kind: 'present' }>): IntegrationGateEvidence['receipt'] {
+  checkout: Extract<GateCheckout, { kind: 'present' }>, required = false): IntegrationGateEvidence['receipt'] {
   if (!checkout.clean || !run?.gateRunId || !run.finishedAt || (!run.current && !run.carried?.length)) { return null; }
   const failed = run.status === 'failed';
   const applies = failed
     ? run.current && run.revision === checkout.revision
-    : passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent');
+    : passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent', required);
   if (!applies) { return null; }
   return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed,
-    startedAt: run.startedAt, gates: run.gates };
+    startedAt: run.startedAt, gates: run.gates, ...(run.note ? { note: run.note } : {}) };
 }
 
 /**
@@ -150,6 +150,12 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
     return this._snapshot
       ? this._snapshot.memo(JSON.stringify(['integration-plan', worktree]), () => loadPhaseGates(worktree, 'preIntegration'))
       : loadPhaseGates(worktree, 'preIntegration');
+  }
+
+  private integrationRequired(worktree: string) {
+    return this._snapshot
+      ? this._snapshot.memo(JSON.stringify(['integration-required', worktree]), () => loadRequirePreIntegration(worktree))
+      : loadRequirePreIntegration(worktree);
   }
 
   async readDeclaredGates(scope: GateEvidenceScope, commands: readonly string[]): Promise<MissionGateEvidence> {
@@ -197,7 +203,13 @@ export class VerificationGateEvidenceReader implements GateEvidenceReader {
     // One validated read: a configuration that cannot be read has no observable
     // plan, and it must not fall back to the empty plan of the built-in defaults.
     const configured = this.integrationPlan(worktree);
-    if (configured.length === 0) { return { checkout, configured: [], gates: [], running: null, receipt: null }; }
+    if (configured.length === 0) {
+      // The empty plan is observed through its recorded no-gates run, so a pass on the tested head is evidence, not absence.
+      const emptyRun = checkout.kind === 'present'
+        ? applyPlanCurrency(readIntegrationGateRun(worktree, this._options.configuration, this._snapshot), configured) : null;
+      return { checkout, configured: [], gates: [], running: null,
+        receipt: checkout.kind === 'present' ? integrationReceipt(emptyRun, configured, checkout, this.integrationRequired(worktree)) : null };
+    }
     if (!this._options.integrationValidation) { throw new Error('Integration validation history is unavailable'); }
     const observed = readIntegrationGateRun(worktree, this._options.configuration, this._snapshot);
     const run = applyPlanCurrency(observed, configured);

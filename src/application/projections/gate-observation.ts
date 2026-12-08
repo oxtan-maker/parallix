@@ -21,6 +21,19 @@ import type {
  */
 export type GateState = 'unconfigured' | 'not-run' | 'running' | 'passed' | 'failed' | 'stale' | 'unavailable';
 
+/** One gate observation: the state plus the note of a pass that ran no gate. */
+export interface GateObservation {
+  readonly state: GateState;
+  /** Note of an integration pass that ran no gate; null otherwise. */
+  readonly note: string | null;
+}
+
+/** Read port for the gate that applies to a mission, from the verification authority. */
+export interface GateReadAdapter {
+  /** Observe the mission's gate, given the workflow that currently owns it. */
+  observeGate(_mission: Mission, _operation: WorkflowOperation | null): Promise<GateObservation>;
+}
+
 /**
  * One gate's own result. A failure recorded after the passing proof on the same
  * inputs is the newer observation and wins.
@@ -52,7 +65,7 @@ export function isApprovedReviewLane(mission: Mission): boolean {
 export class VerificationGateObserver {
   constructor(private readonly _evidence: GateEvidenceReader) {}
 
-  async observeGate(mission: Mission, operation: WorkflowOperation | null): Promise<GateState> {
+  async observeGate(mission: Mission, operation: WorkflowOperation | null): Promise<GateObservation> {
     const scope: GateEvidenceScope = { repositoryId: mission.repositoryId, missionId: mission.id };
     const approvedReview = isApprovedReviewLane(mission);
     try {
@@ -60,10 +73,10 @@ export class VerificationGateObserver {
         return await this.integration(scope, operation, approvedReview);
       }
       if ((mission.status === 'active' || mission.status === 'review')
-        && (await this._evidence.readIntegrationGates(scope, operation)).running) { return 'running'; }
-      return await this.declared(mission, scope);
+        && (await this._evidence.readIntegrationGates(scope, operation)).running) { return { state: 'running', note: null }; }
+      return { state: await this.declared(mission, scope), note: null };
     } catch {
-      return 'unavailable';
+      return { state: 'unavailable', note: null };
     }
   }
 
@@ -88,15 +101,21 @@ export class VerificationGateObserver {
    * workflow's checking phase also covers preflight, rebase and landing, so it
    * cannot stand in for gate execution.
    */
-  private async integration(scope: GateEvidenceScope, operation: WorkflowOperation | null, requireReceipt: boolean): Promise<GateState> {
+  private async integration(scope: GateEvidenceScope, operation: WorkflowOperation | null, requireReceipt: boolean): Promise<GateObservation> {
     const evidence = await this._evidence.readIntegrationGates(scope, operation);
-    if (evidence.checkout.kind === 'absent') { return 'unavailable'; }
-    if (evidence.configured.length === 0) { return 'unconfigured'; }
-    if (evidence.running) { return 'running'; }
+    if (evidence.checkout.kind === 'absent') { return { state: 'unavailable', note: null }; }
+    if (evidence.configured.length === 0) {
+      // An empty plan is observed through its recorded no-gates run; its note
+      // is what lets a pass by an empty plan read differently from a pass by
+      // running gates, from the same single evidence read.
+      const passed = evidence.receipt?.passed === true;
+      return { state: passed ? 'passed' : 'unconfigured', note: passed ? evidence.receipt?.note ?? null : null };
+    }
+    if (evidence.running) { return { state: 'running', note: null }; }
     const result = combineGateStates(evidence.configured.map(key => {
       const gate = evidence.gates.find(candidate => candidate.key === key);
       return gate ? gateResultState(gate) : 'not-run';
     }));
-    return requireReceipt && result === 'passed' && !evidence.receipt?.passed ? 'not-run' : result;
+    return { state: requireReceipt && result === 'passed' && !evidence.receipt?.passed ? 'not-run' : result, note: null };
   }
 }

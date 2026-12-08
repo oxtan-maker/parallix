@@ -696,7 +696,7 @@ describe('Execute Mission characterization', () => {
   // Scenario 4 — non-zero agent exit status / launcher error
   // ---------------------------------------------------------------------------
 
-  test("execute workflow: a non-zero agent exit status stops after pre-launch activation and before safety, telemetry, and review preparation", async () => {
+  test("execute workflow: a non-zero agent exit status stops after pre-launch activation, records launcher telemetry, and skips safety and review preparation (TASK-2893.01)", async () => {
     const { runtime, calls, transitionStore } = executeFixture({
       async selectLaunchAndRecord() {
         calls.push('launch-record:codex');
@@ -709,7 +709,7 @@ describe('Execute Mission characterization', () => {
     assert.equal(outcome.error.kind, 'execution');
     assert.equal(outcome.error.message, 'Execute agent (codex) exited with status 23.');
     assert.deepEqual(calls, [
-      'load', 'load', 'load', 'synchronize', 'preflight', 'worktree', 'task', 'checkpoint', 'config', 'load', 'prompt', 'launch-record:codex', 'load',
+      'load', 'load', 'load', 'synchronize', 'preflight', 'worktree', 'task', 'checkpoint', 'config', 'load', 'prompt', 'launch-record:codex', 'load', 'telemetry', 'stats:codex',
     ]);
   });
 

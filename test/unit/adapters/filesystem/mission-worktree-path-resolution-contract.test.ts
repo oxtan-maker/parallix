@@ -20,7 +20,7 @@ import { checkBacklogIntegrity, pruneStaleBacklogDuplicates, resolveTaskFile } f
 mockModule('../../../../src/adapters/backlog/backlog.js', import.meta.url);
 mockModule('../../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
 await installModuleMocks();
-const { ConcreteMissionReadAdapter } = await import('../../../../src/adapters/backlog/concrete-mission-read-adapter.js');
+const { readBacklogInputs } = await import('../../../../src/adapters/backlog/backlog-input-reader.js');
 const { BoardProjectionBuilder } = await import('../../../../src/application/projections/board-readers.js');
 const { parseWorktreeTopology, primaryRepositoryWorktree, registeredWorktreeAt, snapshotWorktreeTopology,
   worktreeForBranch } = await import('../../../../src/adapters/git/worktree.js');
@@ -483,7 +483,7 @@ describe("snapshotWorktreeTopology composition export", async () => {
 // ---- board readers worktree amplification (consolidated from test/board-readers.worktree-amplification.test.ts, TASK-2622.09) ----
 describe("board readers worktree amplification", () => {
   function taskDocument(id: string, title = id): string {
-    return `---\nid: ${id}\ntitle: ${title}\nstatus: active\nassignee: codex\nlabels: [user_value]\nclosedAt: 2026-08-23\n---\n`;
+    return `---\nid: ${id}\ntitle: ${title}\nstatus: backlog\nlabels: [user_value]\n---\n`;
   }
 
   function fixture(count: number, archive = false) {
@@ -513,33 +513,28 @@ describe("board readers worktree amplification", () => {
     }) as typeof fs.readFileSync;
     syncBuiltinESMExports();
 
-    const resolveTaskFile: NonNullable<NonNullable<ConstructorParameters<typeof ConcreteMissionReadAdapter>[0]>["resolveTaskFile"]> = (id) => {
-      const taskFile = taskFiles.get(id.toLowerCase());
-      return taskFile ? { ok: true, taskFile, matches: [taskFile] } : { ok: false, matches: [], reason: 'missing' };
+    // The board reads un-ingested Backlog inputs through the production input
+    // reader; the retired Markdown Mission reader is not part of the path.
+    const missions: import('../../../../src/application/projections/board-readers.js').MissionReadAdapter = {
+      async loadAllMissions() { return readBacklogInputs(rootDir, repositoryId('test-repo'), new Set()); },
+      async loadMission(id) { return (await missions.loadAllMissions()).find(mission => mission.id === id) ?? null; },
+      getSourceFacts: () => [{ source: 'task-markdown', status: 'fresh', value: 'Uningested Backlog inputs' }],
     };
-    const resolveWorktree: NonNullable<NonNullable<ConstructorParameters<typeof ConcreteMissionReadAdapter>[0]>["resolveWorktree"]> = () => null;
     try {
-      const missions = new ConcreteMissionReadAdapter({
-        rootDir,
-        repositoryId: repositoryId('test-repo'),
-        resolveTaskFile,
-        resolveWorktree,
-      });
       await new BoardProjectionBuilder(
         missions,
         { async loadReviews(ids) { return new Map(ids.map((id) => [id, { review: null, approval: null }])); } },
-        { async observeGate() { return 'not-run' as const; } },
+        { async observeGate() { return { state: 'not-run', note: null }; } },
         { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return null; } },
         { async loadRepositoryId() { return repositoryId('test-repo'); }, async loadHeadCommit() { return 'head'; } },
         { async loadOperationLog() { return []; } },
         {
           prepareReads: () => {
-            const topology = snapshotWorktreeTopology({
+            snapshotWorktreeTopology({
               cwd: rootDir,
               gitFn: () => ({ signal: null, stderr: '',  status: 0, stdout: (gitCalls += 1, '') }),
               currentBranch: () => '',
             });
-            missions.useWorktreeTopology(topology);
           },
         },
       ).build();
@@ -578,7 +573,7 @@ describe("board readers worktree amplification", () => {
     }) as typeof fs.readdirSync;
     syncBuiltinESMExports();
     try {
-      const missions = await new ConcreteMissionReadAdapter({ rootDir, repositoryId: repositoryId('test-repo') }).loadAllMissions();
+      const missions = readBacklogInputs(rootDir, repositoryId('test-repo'), new Set());
       assert.deepEqual(missions, []);
       assert.deepEqual(scanned, []);
     } finally {

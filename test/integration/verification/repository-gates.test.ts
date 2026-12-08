@@ -12,7 +12,6 @@ import {
   buildGateEnv,
   loadPhaseGates,
   loadPhaseGateParallelism,
-  loadRequirePreIntegration,
   runPhaseGates,
   validateRepositoryGates,
 } from '../../../src/adapters/config/repository-gates.js';
@@ -383,47 +382,22 @@ test('loadPhaseGates returns [] when the workflow config declares no gates', () 
   }
 });
 
-// task-2457 F11: the mandatory-gate invariant is repository-configured, not
-// hardcoded product policy. Default off so an unconfigured repository completes
-// the integration path with no lifecycle gate; opt-in via requirePreIntegration.
-test('loadRequirePreIntegration defaults to false and honours the opt-in flag', () => {
-  const unconfigured = makeCheckout();
-  try {
-    assert.equal(loadRequirePreIntegration(unconfigured), false);
-  } finally {
-    fs.rmSync(unconfigured, { recursive: true, force: true });
-  }
-
-  const optedIn = makeCheckout();
-  try {
-    fs.writeFileSync(
-      path.join(optedIn, 'workflow.config.json'),
-      JSON.stringify({ adapters: { gates: { requirePreIntegration: true, preIntegration: [{ key: 'b', command: 'true' }] } } }),
-    );
-    assert.equal(loadRequirePreIntegration(optedIn), true);
-  } finally {
-    fs.rmSync(optedIn, { recursive: true, force: true });
-  }
-});
-
 test('an unreadable workflow configuration cannot disable integration gates (PX-0052)', () => {
   const checkout = makeCheckout();
   try {
     fs.writeFileSync(path.join(checkout, 'workflow.config.json'), '<<<<<<< HEAD\n{ "adapters": {} }');
     assert.throws(() => loadPhaseGates(checkout, 'preIntegration'), /Workflow configuration .* is unreadable/);
-    assert.throws(() => loadRequirePreIntegration(checkout), /Workflow configuration .* is unreadable/);
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
-test('validateRepositoryGates rejects an unknown gates key and a non-boolean requirePreIntegration', () => {
+test('validateRepositoryGates rejects unknown keys and accepts requirePreIntegration as a boolean', () => {
   const issues = validateRepositoryGates({ gates: { preIntegration: [], notAGateKey: {} } });
   assert.ok(issues.some((i) => /notAGateKey is not a recognised key/.test(i)), `expected unknown-key issue, got: ${issues.join('; ')}`);
 
-  const badFlag = validateRepositoryGates({ gates: { requirePreIntegration: 'yes' } });
-  assert.ok(badFlag.some((i) => /requirePreIntegration must be a boolean/.test(i)), `expected boolean issue, got: ${badFlag.join('; ')}`);
-
-  const goodFlag = validateRepositoryGates({ gates: { requirePreIntegration: true } });
-  assert.deepEqual(goodFlag, []);
+  const optedIn = validateRepositoryGates({ gates: { requirePreIntegration: true, preIntegration: [] } });
+  assert.equal(optedIn.length, 0, `expected requirePreIntegration to validate, got: ${optedIn.join('; ')}`);
+  const badType = validateRepositoryGates({ gates: { requirePreIntegration: 'yes' } });
+  assert.ok(badType.some((i) => /requirePreIntegration must be a boolean/.test(i)), `expected type issue, got: ${badType.join('; ')}`);
 });
 
 test('workflow config surfaces configured gates through the effective config', () => {

@@ -474,6 +474,24 @@ test('reviewing-phase recovery at the default limit leaves a two-reviewer fresh 
   assert.deepEqual(fake.stops, [], 'the fresh concurrent join cannot stop after a partial reviewer fan-out');
 });
 
+test('concurrent no-gates tests settle as a pass and retain the human request (TASK-2889)', async () => {
+  const order: string[] = [];
+  const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({
+    runConcurrentTests: async () => {
+      order.push('no-gates pass');
+      return { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1', note: 'no gates configured' } };
+    },
+    withdrawHuman: async () => { order.push('withdraw'); return true; },
+  }) });
+  const context = fakeLoopContext(fake, { slug: SLUG });
+  const round = new ReviewRound(1, context);
+  round.verifiedRevision = 'head-1';
+  assert.equal(await startConcurrentPolicyRound(context, round, concurrentRuleA), true);
+  assert.equal(await settleConcurrentPolicyRound(context, round, 'passed'), 'joined');
+  assert.deepEqual(order, ['no-gates pass'], 'a passing no-gates run never withdraws the human request');
+  assert.deepEqual(fake.stops, []);
+});
+
 test('concurrent red gates settle and fence the human request before the next policy decision (TASK-2877.01)', async () => {
   const order: string[] = [];
   const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({

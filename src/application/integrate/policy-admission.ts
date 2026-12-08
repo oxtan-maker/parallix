@@ -14,7 +14,7 @@ import type { IntegrationContext } from './context.js';
 import { recordedHumanProviderApproval } from './approval.js';
 import { repairContractFailure } from '../repair-checkpoint-service.js';
 import { abortWith } from './support.js';
-import { readIntegrationTestsForCandidate } from './tests-action.js';
+import { readIntegrationTestsForCandidate, type TestsActionOutcome } from './tests-action.js';
 
 type IntegrationHistory = IntegrationMissionServices['operationalHistory'];
 type ObservedApproval = ReturnType<NonNullable<IntegrateWorkflowPorts['gates']['approvalCoverage']>>;
@@ -28,6 +28,11 @@ interface IntegrationVerificationOptions {
   readonly operatorInvocation?: boolean;
   readonly dryRun: boolean;
   readonly continueReview?: (_slug: string) => Promise<void>;
+  /**
+   * Records a current passing run for the candidate through the tests-action owner,
+   * under the claim the enclosing `px integrate` already holds (task-2894).
+   */
+  readonly runTests?: () => Promise<TestsActionOutcome>;
 }
 
 /** Admit current evidence through the same owners as landing. Policy schedules outstanding verification. */
@@ -51,12 +56,13 @@ export async function checkIntegrationVerification(context: IntegrationContext, 
     const detail = tree.error ?? 'the checkout has no readable HEAD commit';
     throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}: ${detail}`);
   }
+  // The re-admission never runs tests again: a run that does not cover the candidate falls to ordinary scheduling.
   return await admitCandidate(context, mission, tree.commit, ports, history, factory, options);
 }
 
 async function admitCandidate(context: IntegrationContext, mission: Mission, revision: string,
   ports: IntegrateWorkflowPorts, history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
-  { record, dryRun, operatorInvocation = record, continueReview }: IntegrationVerificationOptions): Promise<VerifiedIntegrationCandidate | null> {
+  { record, dryRun, operatorInvocation = record, continueReview, runTests }: IntegrationVerificationOptions): Promise<VerifiedIntegrationCandidate | null> {
   const tests = readIntegrationTestsForCandidate(ports, context.slug, context.missionWorktree, revision);
   const approval = readCandidateApproval(context, mission, revision, ports);
   if (tests.kind === 'not-required' && admitsWithoutTests(context, mission, revision, ports, approval, factory)) {
@@ -69,8 +75,7 @@ async function admitCandidate(context: IntegrationContext, mission: Mission, rev
   const canRecordPass = record && approval.agentCurrent && tests.kind !== 'missing';
   const humanApprovalReady = await integrationHumanApprovalReady(context, mission, revision, history, ports,
     approval.needsShortcut, { record: canRecordPass, dryRun, operatorInvocation });
-  const missing = [!approval.agentCurrent && 'agent review', tests.kind === 'missing' && 'passing tests', !humanApprovalReady && 'human approval']
-    .filter(Boolean);
+  const missing = missingEvidence(tests, approval, humanApprovalReady);
   if (missing.length === 0 && tests.kind !== 'missing') {
     if (!approval.needsShortcut) { return { tests: tests.summary, revision }; }
     return { tests: tests.summary, revision,
@@ -80,7 +85,35 @@ async function admitCandidate(context: IntegrationContext, mission: Mission, rev
   if (stopReason !== undefined) {
     throw abortWith(ports.landing, `${reason} Review stopped: ${stopReason}. Run px review ${context.slug} to resume verification.`);
   }
-  return await scheduleMissingVerification(context, mission, revision, reason, ports, factory, continueReview, dryRun);
+  return await scheduleMissingVerification(context, mission, revision, reason, ports, factory, {
+    dryRun, continueReview, testsMissing: tests.kind === 'missing',
+    operatorTests: operatorTestsRunner(context, mission, reason, ports, history, factory, approval, tests,
+      { record, dryRun, operatorInvocation, continueReview, runTests }) });
+}
+
+/** The evidence rows still missing for admission; an empty list leaves only the shortcut approval outstanding. */
+function missingEvidence(tests: ReturnType<typeof readIntegrationTestsForCandidate>,
+  approval: ReturnType<typeof readCandidateApproval>, humanApprovalReady: boolean): (string | false)[] {
+  return [!approval.agentCurrent && 'agent review', tests.kind === 'missing' && 'passing tests', !humanApprovalReady && 'human approval']
+    .filter(Boolean);
+}
+
+/**
+ * The operator's integrate is the human answer; only current tests stand between an
+ * approved candidate and landing. The closure the policy may select runs the missing
+ * tests first. The re-admission it performs receives the options without runTests, so
+ * the operator path can never trigger a second time from one invocation.
+ */
+function operatorTestsRunner(context: IntegrationContext, mission: Mission, reason: string,
+  ports: IntegrateWorkflowPorts, history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
+  approval: ReturnType<typeof readCandidateApproval>, tests: ReturnType<typeof readIntegrationTestsForCandidate>,
+  { record, dryRun, operatorInvocation, continueReview, runTests }: IntegrationVerificationOptions)
+  : (() => Promise<VerifiedIntegrationCandidate | null>) | undefined {
+  if (operatorInvocation !== true || runTests === undefined || !approval.agentCurrent || tests.kind !== 'missing') {
+    return undefined;
+  }
+  return async () => await runOperatorTests(context, mission, reason, ports, history, factory, runTests,
+    { record, dryRun, operatorInvocation, continueReview });
 }
 
 function readCandidateApproval(context: IntegrationContext, mission: Mission, revision: string, ports: IntegrateWorkflowPorts) {
@@ -159,16 +192,24 @@ async function readCurrentHumanPass(context: IntegrationContext, mission: Missio
 
 async function scheduleMissingVerification(context: IntegrationContext, mission: Mission, revision: string, reason: string,
   ports: IntegrateWorkflowPorts, factory: VerificationActionPolicyFactory | undefined,
-  continueReview: ((_slug: string) => Promise<void>) | undefined, dryRun: boolean): Promise<null> {
+  { dryRun, continueReview, testsMissing, operatorTests }: { readonly dryRun: boolean; readonly testsMissing: boolean;
+    readonly continueReview?: (_slug: string) => Promise<void>; readonly operatorTests?: () => Promise<VerifiedIntegrationCandidate | null> },
+): Promise<VerifiedIntegrationCandidate | null> {
   const review = `Run px review ${context.slug} to continue.`;
   if (!factory) { throw abortWith(ports.landing, `${reason} ${review}`); }
   const policy = factory({ rootDir: context.missionWorktree, targetBranch: context.baseBranch, slug: context.slug });
   const select = dryRun ? previewPolicyAction : selectPolicyAction;
-  const selected = await select({ missionId: mission.id, revision }, {
+  const selected = await select({ missionId: mission.id, revision, integrationTestsMissing: testsMissing }, {
     ...policy, diagnostic: failure => fmt.log.warn(`POMDP for ${context.slug}: ${failure.message}`),
   });
   const { action } = selected;
   if (!action || action === 'merge') { throw abortWith(ports.landing, `${reason} ${review}`); }
+  if (operatorTests && action === 'tests') {
+    if (dryRun) {
+      throw abortWith(ports.landing, `${reason} px integrate will run the integration tests, record the operator approval and land when they pass.`);
+    }
+    return await operatorTests();
+  }
   if (dryRun) { throw abortWith(ports.landing, `${reason} Next action is ${action}.`); }
   if (!continueReview) {
     throw abortWith(ports.landing, `${reason} POMDP selected ${action}. ${review}`);
@@ -176,6 +217,30 @@ async function scheduleMissingVerification(context: IntegrationContext, mission:
   fmt.log.info(`POMDP selected ${action} for ${context.slug}; continuing through review.`);
   await continueReview(context.slug);
   return null;
+}
+
+/**
+ * The operator fast path: record a current passing run through the tests-action
+ * owner, then admit the candidate again. The operator approval is recorded by that
+ * admission, so it never precedes the evidence; a refused or failed run aborts first.
+ */
+async function runOperatorTests(context: IntegrationContext, mission: Mission, reason: string, ports: IntegrateWorkflowPorts,
+  history: IntegrationHistory, factory: VerificationActionPolicyFactory | undefined,
+  runTests: NonNullable<IntegrationVerificationOptions['runTests']>, options: IntegrationVerificationOptions)
+  : Promise<VerifiedIntegrationCandidate | null> {
+  const outcome = await runTests();
+  if (outcome.kind !== 'completed' || outcome.verdict !== 'passed') {
+    const detail = outcome.kind === 'completed' ? `The integration tests ${outcome.verdict}.`
+      : outcome.kind === 'human-handoff' ? outcome.detail : 'The lifecycle no longer admits a tests action.';
+    throw abortWith(ports.landing, `${reason} ${detail}`);
+  }
+  fmt.log.info(`Integration tests passed for ${context.slug}; recording the operator approval.`);
+  const tree = ports.gates.captureFinalIntegrationTree(context.missionWorktree);
+  if (!tree.ok || !tree.commit) {
+    throw abortWith(ports.landing, `Cannot read the integration candidate for ${context.slug}: ${tree.error ?? 'the checkout has no readable HEAD commit'}`);
+  }
+  // The re-admission never runs tests again: a run that does not cover the candidate falls to ordinary scheduling.
+  return await admitCandidate(context, mission, tree.commit, ports, history, factory, options);
 }
 
 /** The approval owner can commit Backlog bookkeeping. Recheck currency before pinning that head for landing. */

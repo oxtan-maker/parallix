@@ -66,7 +66,7 @@ function makeReviewAdapter(): ReviewReadAdapter {
 }
 
 function makeGateAdapter(status: import('../../../src/application/projections/gate-observation.js').GateState = 'passed'): GateReadAdapter {
-  return { async observeGate() { return status; } };
+  return { async observeGate() { return { state: status, note: null }; } };
 }
 
 function makeAgentAdapter(): AgentReadAdapter {

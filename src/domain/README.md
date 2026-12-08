@@ -187,10 +187,12 @@ before availability filtering, and review requires explicit configured eligibili
 
 ## Compatibility routing
 
-`src/application/mission-authority.ts` describes current file-backed routing
-while migration is incomplete. Its exhaustive `MISSION_FIELD_AUTHORITY` map
-prevents an unclassified compatibility write, but it is not the architecture
-decision for the target store. ADR 0053 owns that decision.
+ADR 0053 makes the operator database the sole Mission persistence authority:
+recorded Mission state, review and the external-task reference live in
+persisted Mission state, not in task files. The former field-map routing model
+that described file-backed compatibility writes is retired; operator-local
+state that still exists keeps its checked mapping in
+`src/adapters/sqlite/authority-map.ts`.
 
 Forgejo remains an optional projection. Git and filesystem observations used
 by the compatibility adapter remain external facts rather than fields whose

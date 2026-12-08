@@ -24,9 +24,7 @@ import { bindPreparedReviewRevision, changeRevision, ConfiguredReviewerEligibili
 
 const SLUG = 'task-policy-action';
 
-function storeFor(mission: Mission) {
-  return { load: async () => ({ kind: 'found' as const, mission, version: missionVersion(1) }) } as never;
-}
+function storeFor(mission: Mission) { return { load: async () => ({ kind: 'found' as const, mission, version: missionVersion(1) }) } as never; }
 
 function reviewing(): Mission { return fixtureMission(SLUG, { status: 'review', assignee: agentFamily('codex'), review: repeatReview() }); }
 
@@ -36,8 +34,7 @@ function reviewing(): Mission { return fixtureMission(SLUG, { status: 'review', 
  * asks the durable Review, so a static fixture would refuse a decision the round already made.
  */
 function liveStore(state: ReviewState, base = fixtureMission(SLUG, {
-  status: 'review', assignee: agentFamily('codex'),
-  review: bindPreparedReviewRevision(pendingReview(SLUG), changeRevision('head-1')),
+  status: 'review', assignee: agentFamily('codex'), review: bindPreparedReviewRevision(pendingReview(SLUG), changeRevision('head-1')),
 })) {
   return { load: async () => ({ kind: 'found' as const, mission: liveMission(state, base), version: missionVersion(1) }) } as never;
 }
@@ -54,9 +51,7 @@ function liveMission(state: ReviewState, base: Mission): Mission {
 }
 
 /** Lifecycle fake recording the lane moves the policy requests through the existing owner. */
-function laneOwner(moves: string[] = []) {
-  return { transition: async (command: { command: { type: string } }) => { moves.push(command.command.type); return { status: 'completed' as const }; } } as never;
-}
+function laneOwner(moves: string[] = []) { return { transition: async (command: { command: { type: string } }) => { moves.push(command.command.type); return { status: 'completed' as const }; } } as never; }
 
 /** The decision owner following the durable round: review, repair after requested changes, human once approved. */
 function following(state: ReviewState, outcome: () => PolicyTestsOutcome = () => passed) {
@@ -103,7 +98,17 @@ test('a selected tests action runs before the agent round and returns control to
   assert.equal(fake.current()?.phase, 'approved');
   assert.deepEqual(calls.select[0], { missionId: SLUG, revision: 'head-1' });
 });
-test('an unusable policy starts no fallback work (PX-0077)', async () => {
+test('a no-gates tests pass returns control to the policy without an escalation (TASK-2889)', async () => {
+  const noGates: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1', note: 'no gates configured' } };
+  const { actions, calls } = scripted(['tests', 'agent', 'agent', 'human'], () => noGates);
+  const { fake, run } = loop(actions);
+  await run();
+  assert.equal(calls.tests, 1);
+  assert.deepEqual(fake.stops, [], 'the recorded no-gates pass is not a human handoff');
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['reviewer'], 'normal review continues after the tests action');
+  assert.equal(fake.current()?.phase, 'approved');
+});
+test('an unusable policy starts no fallback work; a human stop says why and names px integrate (PX-0077, task-2894)', async () => {
   for (const selection of ['human', null] as const) {
     const { actions, calls } = scripted([selection], () => passed);
     const { fake, run } = loop(actions);
@@ -114,6 +119,9 @@ test('an unusable policy starts no fallback work (PX-0077)', async () => {
       assert.deepEqual(fake.mirrors.filter(lane => lane === 'approved'), []);
       assert.deepEqual(fake.errors, [`POMDP could not select verification for ${SLUG}.`]);
       assert.deepEqual(fake.exits, [1]);
+    } else {
+      assert.match(fake.logs.join('\n'), new RegExp(`POMDP selected human for ${SLUG}[^]*Run px integrate ${SLUG} as the operator`));
+      assert.deepEqual(fake.exits, [], 'a human stop is not a failure');
     }
   }
   const refused = scripted(['tests'], () => ({ kind: 'not-selected' }));
@@ -291,7 +299,6 @@ function repairing(verdicts: Verdict[], base: ReturnType<typeof scripted>, extra
     actionLimit, skipReviewPreparation: true, operatorInvocation, isContinue }, fake.ports);
   return { fake, run, resolutions };
 }
-
 
 test('agent changes requested dispatches the implementer repair, records it and returns control to the decision owner (PX-0074.03)', async () => {
   // The verdict alone does not schedule the repair: the decision owner selects repair-agent for it.

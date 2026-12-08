@@ -57,8 +57,8 @@ function reader(declared: MissionGateEvidence | Error,
   return evidence;
 }
 
-const observe = (evidence: GateEvidenceReader, subject: Mission, owner: WorkflowOperation | null = null) =>
-  new VerificationGateObserver(evidence).observeGate(subject, owner);
+const observe = async (evidence: GateEvidenceReader, subject: Mission, owner: WorkflowOperation | null = null) =>
+  (await new VerificationGateObserver(evidence).observeGate(subject, owner)).state;
 
 test('a mission with no declared gate is unconfigured when no integration run is active (TASK-2775)', async () => {
   const evidence = reader(new Error('must not read'));
@@ -190,6 +190,17 @@ test('prior success or failure is stale after inputs change or a repair commits 
 test('partial current evidence does not pass the declared gate set (TASK-2775)', async () => {
   assert.equal(await observe(reader({ checkout: present, gates: [gate(GATE, { proof: proof('current') }), gate(LINT)] }), mission('active', [GATE, LINT])), 'not-run');
   assert.equal(await observe(reader({ checkout: present, gates: [gate(GATE, { proof: proof('current') })] }), mission('active', [GATE, LINT])), 'not-run');
+});
+
+test('a recorded no-gates pass observes as passed with a visible note (TASK-2889)', async () => {
+  const receipt = { id: 'none', revision: 'r', observedAt: '2026-01-01T00:00:00.000Z', passed: true, note: 'no gates configured' };
+  const empty = reader({ checkout: { kind: 'absent' }, gates: [] }, { checkout: present, configured: [], gates: [], running: null, receipt });
+  const observer = new VerificationGateObserver(empty);
+  assert.deepEqual(await observer.observeGate(mission('integration'), null), { state: 'passed', note: 'no gates configured' });
+  assert.deepEqual(await observer.observeGate(mission('active', []), null), { state: 'unconfigured', note: null }, 'only the integration lane reports the note');
+  assert.equal(empty.reads, 2, 'each observation reads the evidence once');
+  const unrun = new VerificationGateObserver(reader({ checkout: { kind: 'absent' }, gates: [] }, { checkout: present, configured: [], gates: [], running: null, receipt: null }));
+  assert.deepEqual(await unrun.observeGate(mission('integration'), null), { state: 'unconfigured', note: null });
 });
 
 test('read failures and a missing in-flight checkout are unavailable, not absent (TASK-2775)', async () => {

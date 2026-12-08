@@ -55,9 +55,9 @@ export function truncate(text: string, max: number): string {
 }
 
 /** Human-readable gate text per design: "gate ✓", "gate ✗ FAIL", "gate · not run". */
-function gateText(gate: MissionCardFacts['gate'] | null | undefined): string {
+function gateText(gate: MissionCardFacts['gate'] | null | undefined, note?: string | null): string {
   switch (gate) {
-    case 'passed': return 'gate \u2713';
+    case 'passed': return note ? `gate \u2713 (${note})` : 'gate \u2713';
     case 'failed': return 'gate \u2717 FAIL';
     case 'running': return 'gate · running';
     case 'stale': return 'gate · stale';
@@ -187,7 +187,7 @@ export function MissionCard({ card, width = DEFAULT_CARD_WIDTH, selected = false
         {headerRight && <Text color={isInFlight ? agentColor(agent) : 'green'}>{truncate(headerRight, 12)}</Text>}
       </Box>
       <Text wrap="truncate-end" dimColor={title === UNAVAILABLE}>{truncate(title, width)}</Text>
-      {isInFlight && <><Box flexDirection="row"><Text wrap="truncate-end" color="gray">{truncate(checkpoint, Math.max(6, width - 14))}</Text><Text wrap="truncate-end" color={gateColor(card.gate)} bold={card.gate === 'failed'}>{' '}{gateText(card.gate)}</Text></Box><Text wrap="truncate-end" dimColor>{truncate(`next: ${nextAction}`, width)}</Text><Text wrap="truncate-end" color={card.reviewApproved ? 'green' : 'gray'}>{truncate(prLine, width)}</Text></>}
+      {isInFlight && <><Box flexDirection="row"><Text wrap="truncate-end" color="gray">{truncate(checkpoint, Math.max(6, width - 14))}</Text><Text wrap="truncate-end" color={gateColor(card.gate)} bold={card.gate === 'failed'}>{' '}{gateText(card.gate, card.gateNote)}</Text></Box><Text wrap="truncate-end" dimColor>{truncate(`next: ${nextAction}`, width)}</Text><Text wrap="truncate-end" color={card.reviewApproved ? 'green' : 'gray'}>{truncate(prLine, width)}</Text></>}
       <ReviewProgressLines card={card} width={width} />
       {card.humanReviewDue && <Text wrap="truncate-end" bold color="yellow">{truncate(card.humanReviewDue.detail, width)}</Text>}
       {enabledCommands.length > 0 && <Box flexDirection="row">{enabledCommands.map(cmd => <Box key={cmd.command} marginRight={1}><Text bold color="cyan">{actionLabel(card.lane as BoardLane, cmd.command, card.flags)}</Text></Box>)}</Box>}

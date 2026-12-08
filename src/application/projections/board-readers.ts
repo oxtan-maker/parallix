@@ -4,7 +4,7 @@ import type { ReviewLivenessReader } from './review-liveness.js';
 import { reviewActionHistoryBlock, type ReviewEntryBlockReader } from '../review-entry-availability.js';
 import type { WorkflowOperationStore } from '../ports/workflow-operation.js';
 import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-operation.js';
-import type { GateState } from './gate-observation.js';
+import type { GateReadAdapter, GateState } from './gate-observation.js';
 import { projectProviderExecution, projectProviderExecutionCard, readProviderExecution, type ProviderExecutionReader } from './provider-execution.js';
 import { alignDoneCohort } from './done-cohort.js';
 import { decisionRetentionBoundary, decisionWindowDay, localReportingTimeZone, weeklyDecisionWindows } from '../../domain/decision-window.js';
@@ -78,12 +78,7 @@ export interface ReviewProjectionFact {
   readonly unreadable?: string;
 }
 
-/** Read port for the gate that applies to a mission, from the verification authority. */
-export interface GateReadAdapter {
-  /** Observe the mission's gate, given the workflow that currently owns it. */
-  observeGate(_mission: Mission, _operation: WorkflowOperation | null): Promise<GateState>;
-}
-
+export type { GateReadAdapter } from './gate-observation.js';
 export type { RunningAgentSession } from './agent-status.js';
 
 /** Read adapter for agent availability from operator-local state. */
@@ -270,14 +265,17 @@ export class BoardProjectionBuilder {
     // Build mission cards with operational facts
     const cards = await Promise.all(visibleMissions.map(async (mission) => {
       const owner = operations.find(operation => operation.repositoryId === mission.repositoryId && operation.missionId === mission.id) ?? null;
+      const gate = await this._gates.observeGate(mission, owner);
       return this.composeCard(
         mission,
         reviews.get(mission.id) ?? { review: null, approval: null },
-        await this._gates.observeGate(mission, owner),
+        gate.state,
         currentWorkByMission.get(mission.id) ?? NO_CURRENT_WORK,
         runningSessions === null ? undefined : sessionByMission.get(mission.id) ?? null,
         owner,
         actions?.(mission.id),
+        false,
+        gate.note,
       );
     }));
 
@@ -327,7 +325,7 @@ export class BoardProjectionBuilder {
     if (mission === null) { return null; }
 
     const owner = await this._options?.workflowOperations?.latest(mission.id) ?? null;
-    const [reviews, gateStatus, runningSessions, activitySnapshots, actions] = await Promise.all([
+    const [reviews, gate, runningSessions, activitySnapshots, actions] = await Promise.all([
       this._reviews.loadReviews([mission.id]),
       this._gates.observeGate(mission, owner),
       this.runningSessions(),
@@ -345,12 +343,13 @@ export class BoardProjectionBuilder {
     const card = await this.composeCard(
       mission,
       reviews.get(mission.id) ?? { review: null, approval: null },
-      gateStatus,
+      gate.state,
       work,
       liveSession,
       owner,
       actions?.(mission.id),
       freshReviewEntry,
+      gate.note,
     );
     return projectReviewRecoveryCard(this.observeCardExecution(card, owner), this._options?.reviewExecution);
   }
@@ -418,12 +417,14 @@ export class BoardProjectionBuilder {
     owner: WorkflowOperation | null,
     reviewActions: ReviewActionFacts | null | undefined,
     freshReviewEntry = false,
+    gateNote: string | null = null,
   ): Promise<MissionCard> {
     const projectedMission = { ...mission, review: reviewFact.review };
     const contractStop = isClosedMission(mission) ? null
       : repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
     const facts: MissionOperationalFacts = {
       latestGate,
+      gateNote,
       reviewApproval: reviewFact.approval,
       currentWork: work.currentWork,
       activityOperationId: work.operationId,

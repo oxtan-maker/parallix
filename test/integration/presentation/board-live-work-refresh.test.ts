@@ -54,7 +54,7 @@ const reviews: ReviewReadAdapter = {
   async loadReviews(ids) { return new Map(ids.map((id) => [id, { review: null, approval: null }])); },
 };
 
-const gates: GateReadAdapter = { async observeGate() { return 'passed'; } };
+const gates: GateReadAdapter = { async observeGate() { return { state: 'passed', note: null }; } };
 
 const git: GitReadAdapter = {
   async loadRepositoryId() { return repo; },

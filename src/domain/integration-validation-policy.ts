@@ -67,6 +67,9 @@ export type CompletedRebaseLineage = readonly CompletedRebaseStep[];
 
 type IntegrationGateCommand = { readonly key: string; readonly command: string };
 
+/** Recorded on a run that executed no gate because the repository configures none. */
+export const NO_INTEGRATION_GATES_NOTE = 'no gates configured';
+
 /** Gate keys name checks, and their commands identify what actually ran. */
 export function sameIntegrationGatePlan(recorded: readonly IntegrationGateCommand[],
   configured: readonly IntegrationGateCommand[]): boolean {
@@ -84,6 +87,22 @@ export interface PassingIntegrationGateReceipt {
   /** The plan in effect when the run began. Older records only have the executed gates. */
   readonly configured?: readonly IntegrationGateCommand[];
   readonly outcomes: readonly (IntegrationGateCommand & { readonly exitCode: number | null; readonly result?: string })[];
+  /** Present when the run executed no gate because the repository configures none. */
+  readonly note?: string;
+}
+
+function receiptRanNoGates(receipt: PassingIntegrationGateReceipt): boolean {
+  return receipt.gates.length === 0 && receipt.outcomes.length === 0
+    && (receipt.configured === undefined || receipt.configured.length === 0);
+}
+
+/** A settled passing receipt whose recorded revision still covers the candidate. */
+function settledPassingReceiptCovers(receipt: PassingIntegrationGateReceipt,
+  finalizedCommit: string | null | undefined, mode: 'exact' | 'equivalent'): boolean {
+  if (receipt.status !== 'passed' || !receipt.gateRunId || !finalizedCommit) { return false; }
+  return mode === 'exact'
+    ? receipt.current && receipt.revision === finalizedCommit
+    : receipt.current || Boolean(receipt.carried?.length);
 }
 
 /**
@@ -98,12 +117,15 @@ export function passingIntegrationReceiptApplies(
   finalizedCommit: string | null | undefined,
   configured: readonly IntegrationGateCommand[],
   mode: 'exact' | 'equivalent',
+  required = false,
 ): receipt is PassingIntegrationGateReceipt {
-  if (!receipt || receipt.status !== 'passed' || !receipt.gateRunId || !finalizedCommit || configured.length === 0) { return false; }
-  const revisionCovered = mode === 'exact'
-    ? receipt.current && receipt.revision === finalizedCommit
-    : receipt.current || Boolean(receipt.carried?.length);
-  if (!revisionCovered || !sameIntegrationGatePlan(receipt.gates, configured)
+  if (!receipt || !settledPassingReceiptCovers(receipt, finalizedCommit, mode)) { return false; }
+  // No configured gates is an explicit result: the empty plan passes on the
+  // tested head when its receipt proves it ran no gate. A repository that
+  // requires pre-integration gates never accepts that relaxation, so a branch
+  // that emptied its plan cannot borrow a no-gates receipt as coverage.
+  if (configured.length === 0) { return !required && receiptRanNoGates(receipt); }
+  if (!sameIntegrationGatePlan(receipt.gates, configured)
     || (receipt.configured && !sameIntegrationGatePlan(receipt.configured, configured))
     || receipt.outcomes.length !== configured.length) { return false; }
   return configured.every(gate =>

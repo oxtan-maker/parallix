@@ -1,11 +1,10 @@
 import { fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
 // Historical regression provenance: TASK-2294, TASK-2322, TASK-2322.09, TASK-2347.09.
-// Mission domain contract: pure Mission invariants, authority, and outcomes.
+// Mission domain contract: pure Mission invariants and outcomes.
 //
 // Behavior-owned suite (TASK-2622.06 pilot). Sections keep their historical
 // task provenance in the describe names; every legacy case name is unchanged.
 //   Mission lifecycle and review invariants: task-2294, task-2322, task-2322.09
-//   Mission field and legacy-path authority: TASK-2294
 //   Mission outcome and completed statistics: task-2294, task-2347.09
 
 import test, { describe } from 'node:test';
@@ -17,9 +16,6 @@ import { decideMission } from '../../../src/domain/mission-workflow.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { applyImplementerCommand, applyReviewerCommand, beginNextReviewRound, changeRevision, ConfiguredReviewerEligibility, currentReviewRound, requestReviewIntervention, reviewFindingId, revokeApprovedDecision, reviewStatus, resumeReview, startReview, type ReviewedChange, type ReviewRevocationCause } from '../../../src/domain/review.js';
 import { shouldResume } from '../../../src/domain/session.js';
-import { LEGACY_INVENTORY_AUTHORITY, MISSION_FIELD_AUTHORITY, missionMutationOwner, OPERATOR_CONCERN_AUTHORITY, reconcileMissionRead } from '../../../src/application/mission-authority.js';
-import { externalTaskRef } from '../../../src/domain/external-task.js';
-import { MACHINE_WRITTEN_PATH_INVENTORY } from '../../fixtures/durable-state-inventory.js';
 import { AGENT_WORK_STAGE_BY_ACTIVITY, AGENT_WORK_STAGES, ATTRIBUTED_AGENT_WORK_STAGES, completedMissionStatistics, modelInvolvement, sumMeasured, totalInputAndOutputTokens, type AgentRunMeasurement, type Measurement, type MissionOutcome } from '../../../src/domain/usage.js';
 import { missionOutcome } from '../../fixtures/mission-outcome.js';
 import { laneEvent, metricsAdapter } from '../../fixtures/metrics-adapter.js';
@@ -525,34 +521,6 @@ describe("Mission lifecycle and review invariants , ,", () => {
     const active = decideMission(legacy, { type: 'activate', agent: implementer });
     assert.equal(active.status, 'active');
     assert.equal(decideMission(active, { type: 'activate', agent: implementer }).status, 'active');
-  });
-});
-
-describe("Mission field and legacy-path authority", () => {
-  const repositoryMission: Mission = {
-    id: missionId('task-2294'), repositoryId: repositoryId('parallix'), title: 'authoritative',
-    labels: missionLabels(['user_value', 'bug']), status: 'active', rawStatus: 'active', closedAt: null, assignee: agentFamily('codex'),
-    checkpoints: [], brief: null, declaredGates: [], successCriteria: [], successCriterionIds: [], nextSuccessCriterionId: 1, completedSuccessCriteria: [], dependencies: [], wave: null, waveParentId: null, largeMissionRiskException: null, description: null, predictedNelBucket: null, reproductionTest: null, defectProvenance: null, review: null, reviewPreparationPending: undefined, netEngineeringLines: 10,
-    externalTaskRef: externalTaskRef('backlog', 'TASK-2294', 'backlog/tasks/task-2294.md'),
-  };
-
-  test('authority is exhaustive over mission fields and covers the legacy path inventory', () => {
-    assert.deepEqual(Object.keys(MISSION_FIELD_AUTHORITY).sort(), Object.keys(repositoryMission).sort());
-    assert.equal(missionMutationOwner('status'), 'target-repository');
-    assert.equal(OPERATOR_CONCERN_AUTHORITY.agentBlocks.owner, 'operator-local');
-    assert.equal(OPERATOR_CONCERN_AUTHORITY.agentSelectionPolicy.owner, 'tool-owned-asset');
-    const liveIds = MACHINE_WRITTEN_PATH_INVENTORY.map((entry) => entry.id).sort();
-    assert.deepEqual(Object.keys(LEGACY_INVENTORY_AUTHORITY).sort(), liveIds);
-  });
-
-  test('mission reads prefer repository truth and label cache fallback stale', () => {
-    const cached = { ...repositoryMission, title: 'cached', status: 'review' as const } satisfies { title: string; status: "review"; id: import("../../../src/domain/mission.js").MissionId; repositoryId: import("../../../src/domain/repository.js").RepositoryId; description?: string | null; labels: readonly import("../../../src/domain/mission.js").MissionLabel[]; assignee: import("../../../src/domain/agents.js").AgentFamily | null; checkpoints: readonly import("../../../src/domain/checkpoint.js").CheckpointData[]; brief?: import("../../../src/domain/mission-brief.js").MissionBrief | null; declaredGates?: readonly string[]; successCriteria?: readonly string[]; successCriterionIds?: readonly string[]; nextSuccessCriterionId?: number; completedSuccessCriteria?: readonly number[]; dependencies?: readonly import("../../../src/domain/mission.js").MissionId[]; predictedNelBucket?: import("../../../src/domain/net-engineering-lines.js").NelBucketLabel | null; reproductionTest?: string | null; review: import("../../../src/domain/review.js").Review | null; netEngineeringLines: number | null; rawStatus?: string; externalTaskRef?: import("../../../src/domain/external-task.js").ExternalTaskRef | null; closedAt: null; };
-    assert.deepEqual(reconcileMissionRead(repositoryMission, cached), {
-      mission: repositoryMission, source: 'target-repository', stale: false,
-    });
-    assert.deepEqual(reconcileMissionRead(null, cached), {
-      mission: cached, source: 'operator-cache', stale: true,
-    });
   });
 });
 

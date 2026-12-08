@@ -77,7 +77,13 @@ function observationFailure(scope: 'history' | 'belief',
 }
 
 /** The facts the policy needs to evaluate one mission; every action start supplies them. */
-export type PolicyEvaluationFacts = Pick<VerificationActionStartFacts, 'missionId' | 'revision'>;
+export type PolicyEvaluationFacts = Pick<VerificationActionStartFacts, 'missionId' | 'revision'> & {
+  /**
+   * Integration tests are configured and no recorded run covers the revision. The human turn waits on
+   * that run, so a human selection becomes the tests action first (task-2894).
+   */
+  readonly integrationTestsMissing?: boolean;
+};
 
 /** What the policy concluded for one mission at one moment, before an action's own facts are attached. */
 interface PolicyEvaluation {
@@ -261,8 +267,9 @@ async function selectAction(facts: PolicyEvaluationFacts, ports: ReviewStartPoli
   try {
     const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal, pinSource), timeout]);
     if (concluded === null) { return unusable(ports, lost); }
-    if ('action' in concluded) { return concluded; }
-    return { action: concluded.recommendedAction, failure: concluded.failureReason };
+    const selection: PolicySelection = 'action' in concluded ? concluded
+      : { action: concluded.recommendedAction, failure: concluded.failureReason };
+    return facts.integrationTestsMissing && selection.action === 'human' ? { ...selection, action: 'tests' } : selection;
   } catch (error) { return unusable(ports, policyException(error)); }
   finally { if (timer !== undefined) { clearTimeout(timer); } }
 }

@@ -603,10 +603,11 @@ describe("status projection of Mission brief and checkpoint", () => {
   });
 
   test('px status reports the repository title, never the intake placeholder', () => {
-    // `title` is target-repository authority (MISSION_FIELD_AUTHORITY). The
-    // aggregate's title is written at `px draft` intake while MISSION.md is still
-    // the scaffold, so it holds the literal `<Title> (slug)` placeholder; reading
-    // it from the store instead of the card published that placeholder to agents.
+    // The task card owns `title`. ADR 0053 keeps recorded Mission state in the
+    // operator database, but the aggregate's title is written at `px draft` intake
+    // while MISSION.md is still the scaffold, so it holds the literal
+    // `<Title> (slug)` placeholder; reading it from the store instead of the card
+    // published that placeholder to agents.
     const titled = missionData({ title: 'Mission 3 — Make the workflow first-class through px' });
     assert.match(render(titled), /Title: Mission 3 — Make the workflow first-class through px/);
     assert.doesNotMatch(render(titled), /<Title>/);

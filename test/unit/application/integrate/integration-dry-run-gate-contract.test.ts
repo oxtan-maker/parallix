@@ -18,6 +18,7 @@ import { MissionLifecycleService } from '../../../../src/application/mission-lif
 import { MissionCheckpointService } from '../../../../src/application/mission-checkpoint-service.js';
 import { RepairCheckpointService } from '../../../../src/application/repair-checkpoint-service.js';
 import { verifiedPolicyTestsReceipt } from '../../../../src/domain/repair-coverage.js';
+import { NO_INTEGRATION_GATES_NOTE } from '../../../../src/domain/integration-validation-policy.js';
 import { missionId, type Mission } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
 import { recordApprovalSuperseded } from '../../../../src/domain/approval-coverage.js';
@@ -52,10 +53,11 @@ function receipt(overrides: Partial<IntegrationGateRunResult> = {}): Integration
   };
 }
 
-async function fixture(result: IntegrationGateRunResult, configured = gates) {
+async function fixture(result: IntegrationGateRunResult, configured = gates, options: { required?: boolean } = {}) {
   let runnerDryRun: boolean | undefined;
   let targetBranch: string | undefined;
   const unsuccessful: unknown[] = [];
+  const emptyPasses: string[] = [];
   const services = integrationServices({ operationalHistory: {
     recordIntegrationValidation: async input => { unsuccessful.push(input); },
   } });
@@ -64,7 +66,8 @@ async function fixture(result: IntegrationGateRunResult, configured = gates) {
       resolveIntegrationVerificationWorktree: () => '/fixture/mission',
       captureFinalIntegrationTree: () => ({ ok: true, rootDir: '/fixture/mission', commit: 'a'.repeat(40), tree: 'b'.repeat(40) }),
       loadPhaseGates: () => configured,
-      loadRequirePreIntegration: () => true,
+      loadRequirePreIntegration: () => options.required ?? true,
+      recordEmptyIntegrationPass: rootDir => { emptyPasses.push(rootDir); return true; },
       runPhaseGates: async (_phase, options) => { runnerDryRun = options.dryRun; targetBranch = options.targetBranch; return result; },
     },
     verification: { formatVerificationCommand: () => 'npm test' },
@@ -74,7 +77,7 @@ async function fixture(result: IntegrationGateRunResult, configured = gates) {
     slug: 'px-dry-run', context: integrationContext({ slug: 'px-dry-run' }), missionServices: services,
     realAgent: null, realAgentModel: null,
   };
-  return { step, request, observations: () => ({ runnerDryRun, targetBranch, unsuccessful }) };
+  return { step, request, observations: () => ({ runnerDryRun, targetBranch, unsuccessful, emptyPasses }) };
 }
 
 async function quiet<T>(run: () => Promise<T>): Promise<T> {
@@ -480,9 +483,17 @@ test('gate step accepts a complete green receipt when optional reusable proof is
   assert.deepEqual(observations().unsuccessful, [], 'a green execution must not create failed validation history');
 });
 
-test('gate step fails closed when mandatory preIntegration is missing (PX-0031)', async () => {
-  const { step, request, observations } = await fixture(receipt({ ok: true, executed: 0, skipped: true, outcomes: [] }), []);
-  await assert.rejects(quiet(() => step.runRequiredLocalGates(request)), { name: 'IntegrationAbort' });
+test('gate step passes a skipped empty plan instead of aborting (TASK-2889)', async () => {
+  const { step, request } = await fixture(receipt({ executed: 0, skipped: true, gates: [], outcomes: [] }), [], { required: false });
+  assert.equal(await quiet(() => step.runRequiredLocalGates(request)), 'passed');
+});
+
+test('a repository with no integration gates records an explicit empty pass (TASK-2889)', async () => {
+  const { step, request, observations } = await fixture(receipt({ executed: 0, skipped: true, gates: [], outcomes: [] }), [], { required: false });
+  assert.equal(await quiet(() => step.runRequiredLocalGates(request)), 'passed');
+  assert.deepEqual(observations().emptyPasses, ['/fixture/mission'], 'the empty pass is recorded directly, not through the executor');
+  assert.equal(observations().runnerDryRun, undefined, 'the empty plan never reaches the gate executor');
+  assert.deepEqual(observations().unsuccessful, [], 'a no-gates pass is not failed validation history');
 });
 
 // ── Tests action in the review step (TASK-2859.14) ─────────────────────────
@@ -529,18 +540,29 @@ async function testsAction(options: { status?: Mission['status']; review?: Missi
         : { kind: 'stale', round: 1, approvedRevision: changeRevision(options.approvedHead),
           landedRevision: changeRevision(head), recorded: null },
       loadPhaseGates: () => options.configured ?? gates,
-      loadRequirePreIntegration: () => true,
+      loadRequirePreIntegration: () => false,
+      recordEmptyIntegrationPass: () => {
+        record = { gateRunId: `run-${++runs}`, revision: head, status: 'passed', current: true, carried: null,
+          gates: [], outcomes: [], note: NO_INTEGRATION_GATES_NOTE,
+          ...(options.store ? { startedAt: new Date(Date.now() + 1000).toISOString(), finishedAt: new Date(Date.now() + 1000).toISOString() } : {}) };
+        return true;
+      },
       runPhaseGates: async (_phase, runnerOptions) => {
         calls.push('gates');
         received.runner = runnerOptions;
         const result = options.results?.shift() ?? options.result ?? receipt();
+        const configured = options.configured ?? gates;
+        const gatePlan = configured.length === 0 ? [] : plan;
         const status = result.cancelled ? 'cancelled' : result.ok ? 'passed' : 'failed';
         // The single writer persists the outcomes the runner settled, with the run's input-identity currency.
-        record = options.redUnreadable && status === 'failed' ? null : { gateRunId: `run-${++runs}`, revision: head, status,
-          current: true, carried: null, gates: plan,
-          ...(options.store ? { startedAt: new Date(Date.now() + 1000).toISOString(), finishedAt: new Date(Date.now() + 1000).toISOString() } : {}),
-          outcomes: (result.outcomes ?? []).map(outcome => ({ key: outcome.key, command: outcome.command, exitCode: outcome.exitCode ?? null,
-            ...(outcome.stderr ? { diagnostics: outcome.stderr } : {}) })) };
+        // A skipped phase settles nothing: the empty-plan pass is recorded by the gate step itself.
+        if (!result.skipped) {
+          record = options.redUnreadable && status === 'failed' ? null : { gateRunId: `run-${++runs}`, revision: head, status,
+            current: true, carried: null, gates: gatePlan,
+            ...(options.store ? { startedAt: new Date(Date.now() + 1000).toISOString(), finishedAt: new Date(Date.now() + 1000).toISOString() } : {}),
+            outcomes: (result.outcomes ?? []).map(outcome => ({ key: outcome.key, command: outcome.command, exitCode: outcome.exitCode ?? null,
+              ...(outcome.stderr ? { diagnostics: outcome.stderr } : {}) })) };
+        }
         return result;
       },
     },
@@ -677,6 +699,25 @@ for (const [lane, review] of [['review', pendingReview('px-tests-action')], ['ac
     assert.deepEqual((fixture.received.rebase as { executionContext: unknown }).executionContext, fixture.executionContext);
   });
 }
+
+test('the review tests action completes a no-gates repository as a recorded pass with a no-gates note (TASK-2889)', async () => {
+  const fixture = await testsAction({ configured: [],
+    result: receipt({ executed: 0, skipped: true, gates: [], outcomes: [] }) });
+  const outcome = await fixture.run();
+  assert.deepEqual(fixture.calls, ['rebase', 'release'], 'the empty plan skips the gate executor entirely');
+  assert.deepEqual(outcome, { kind: 'completed', verdict: 'passed', recorded: false,
+    evidence: { gateRunId: 'run-2', revision: HEAD, outcomes: [], note: NO_INTEGRATION_GATES_NOTE } });
+});
+
+test('a recorded no-gates pass is reused on the next review tests action (TASK-2889)', async () => {
+  const emptyPass = { gateRunId: 'no-gates-run', revision: HEAD, status: 'passed' as const, current: true, carried: null,
+    gates: [], outcomes: [], note: NO_INTEGRATION_GATES_NOTE };
+  const fixture = await testsAction({ configured: [], previous: emptyPass });
+  const outcome = await fixture.run();
+  assert.deepEqual(fixture.calls, ['rebase', 'release'], 'the empty plan receipt already covers the tested head');
+  assert.equal(outcome.kind === 'completed' && outcome.recorded, true);
+  assert.equal(outcome.kind === 'completed' && outcome.evidence.note, NO_INTEGRATION_GATES_NOTE);
+});
 
 test('a prepared concurrent revision runs gates without rebasing the reviewer worktree (TASK-2867.08)', async () => {
   const fixture = await testsAction({ preparedRevision: HEAD });

@@ -464,6 +464,17 @@ test('unset policy artifact still recommends an eligible action (TASK-2887.01)',
   assert.deepEqual(await selectPolicyAction(SELECTION_FACTS, ports), { action: 'human', failure: null });
 });
 
+test('a human selection becomes the tests action while integration tests are missing for the revision (task-2894)', async () => {
+  const eligible = policyPorts({ configuration: {}, loadPolicy: createPolicyArtifactLoader('/repo', {}),
+    readHistory: async () => policyHistory([
+      { kind: 'verdict', check: 'agent', passed: true },
+      { kind: 'verdict', check: 'tests', passed: true },
+    ], 'passed') });
+  assert.deepEqual(await selectPolicyAction({ ...SELECTION_FACTS, integrationTestsMissing: true }, eligible.ports),
+    { action: 'tests', failure: null }, 'the human turn waits on the missing run');
+  assert.equal((await selectPolicyAction({ ...SELECTION_FACTS, integrationTestsMissing: false }, eligible.ports)).action, 'human');
+});
+
 test('active selection evaluates the policy (TASK-2859.19)', async () => {
   let work = 0;
   const counting = { readHistory: async () => { work++; return policyHistory(); },

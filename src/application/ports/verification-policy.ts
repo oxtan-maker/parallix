@@ -229,7 +229,7 @@ export type PolicyTestsOutcome =
   | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
     /** The gate owner's durable evidence identifies the revision actually tested after rebase. */
-    readonly evidence?: { readonly revision: string } | null;
+    readonly evidence?: { readonly revision: string; readonly note?: string } | null;
     /** Pinned failed-run identity included in the one joined repair prompt. */
     readonly repairBrief?: string }
   | { readonly kind: 'human-handoff'; readonly reason: string; readonly detail: string };
@@ -257,7 +257,7 @@ export interface PolicySelection {
 export interface PolicyActionPort {
   /** The policy's next action for the current change. */
   select(_facts: { readonly missionId: MissionId; readonly revision: string;
-  }): Promise<PolicySelection>;
+    readonly integrationTestsMissing?: boolean }): Promise<PolicySelection>;
   /** Static concurrent delivery tree carried by the pinned artifact; null starts no round. */
   selectRound?(_facts: { readonly missionId: MissionId; readonly revision: string }): Promise<{
     readonly plan: import('../verification-policy/policy-artifact.js').PolicyRoundPlan | null;

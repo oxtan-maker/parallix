@@ -69,7 +69,9 @@ export interface IntegrationGateEvidence {
   readonly running: RunningIntegrationGate | null;
   /** Executor verdict for this checkout and plan. A failure receipt requires the exact tested revision. */
   readonly receipt: { readonly id: string; readonly revision: string; readonly observedAt: string; readonly passed: boolean;
-    readonly startedAt?: string; readonly gates?: readonly { readonly key: string; readonly command: string }[] } | null;
+    readonly startedAt?: string; readonly gates?: readonly { readonly key: string; readonly command: string }[];
+    /** Present when the run executed no gate because the repository configures none. */
+    readonly note?: string } | null;
 }
 
 /** Latest sha-keyed integration validation row supplied by persistence. */

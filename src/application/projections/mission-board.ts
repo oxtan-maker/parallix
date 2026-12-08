@@ -75,6 +75,8 @@ export interface LiveMissionWork {
 
 export interface MissionOperationalFacts {
   readonly latestGate: GateState;
+  /** Visible note when the passed integration gate ran no gate because none is configured. */
+  readonly gateNote?: string | null;
   /**
    * The live agent session working this mission right now, or `null` when none
    * was observed. Absent means liveness was not observed at all, which is not
@@ -146,6 +148,7 @@ export interface MissionCard {
   readonly checkpointEvidence: readonly CheckpointEvidence[];
   readonly nextActionText: string | null;
   readonly gate: MissionOperationalFacts['latestGate'];
+  readonly gateNote?: string | null;
   readonly pullRequest: PullRequestReference | null;
   readonly reviewApproved: boolean;
   /**
@@ -335,6 +338,7 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
     agent: mission.assignee,
     ...cardCheckpoint(mission, checkpoint),
     gate: facts.latestGate,
+    ...(facts.gateNote ? { gateNote: facts.gateNote } : {}),
     ...cardReview(mission, facts, reviewedSubject, reviewedChange, currentRound),
     currentWork: facts.currentWork,
     activityOperationId: facts.activityOperationId,

@@ -396,7 +396,6 @@ describe("backlog drift retry", () => {
 
   function setupBaseMocks(gitMockFn: { (args: string|string[]): { status: number; stdout: string; stderr: string; }; (args: string|string[]): { status: number; stdout: string; stderr: string; }; (args: string|string[]): { status: number; stdout: string; stderr: string; }; (args: string|string[]): { status: number; stdout: string; stderr: string; }; }) {
     mock.method(repositoryGates, 'loadPhaseGates', () => []);
-    mock.method(repositoryGates, 'loadRequirePreIntegration', () => false);
     mock.method(integrateGates, 'captureFinalIntegrationTree', () => ({ ok: true, commit: 'deadbeef' }));
     mock.method(backlogCjs, 'getTaskClassification', () => 'ai_sdlc');
     mock.method(missionUtilsCjs, 'getPrimaryBranch', () => 'main');
@@ -897,7 +896,7 @@ describe("integrate work detection", () => {
         getSourceFacts() { return []; },
       },
       { async loadReviews() { return new Map([[id, { review: null, approval: null }]]); } },
-      { async observeGate() { return 'passed' as const; } },
+      { async observeGate() { return { state: 'passed', note: null }; } },
       {
         async loadAgentAvailability() { return []; },
         async loadAssignedAgent() { return agentFamily('codex'); },

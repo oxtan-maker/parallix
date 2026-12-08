@@ -340,11 +340,10 @@ describe("integrate orchestration and gates", () => {
     }
   });
 
-  // task-2457 F11 mirror: an unconfigured repository (no adapters.gates,
-  // requirePreIntegration unset) completes the integration path with no
-  // lifecycle gate and does NOT fail closed. This is the behaviour the mission's
-  // first success criterion guarantees; the F9 test above is the opt-in opposite.
-  test('integrate proceeds without a gate when the repository does not opt into requirePreIntegration', async (t) => {
+  // task-2889: an unconfigured repository (no adapters.gates, requirePreIntegration
+  // unset) completes the integration path with an always-passing no-gates result.
+  // The F9 test above is the opt-in opposite.
+  test('integrate proceeds without a gate when the repository configures no gates', async (t) => {
     setupMocks();
     const checkout = registeredMkdtemp('px-integ-uncfg-');
     try {

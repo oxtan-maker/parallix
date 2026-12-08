@@ -41,7 +41,7 @@ test('application import guard scans all canonical application modules', () => {
   for (const required of [
     'contracts.ts', 'ports.ts', 'execute-mission-service.ts', 'ports/execute-mission.ts',
     'stats-backfill-service.ts',
-    'domain-ports.ts', 'mission-authority.ts',
+    'domain-ports.ts',
     'controller/board-command.ts', 'controller/board-controller.ts',
     'projections/board.ts', 'projections/board-readers.ts',
     'projections/metrics.ts', 'projections/activity.ts',

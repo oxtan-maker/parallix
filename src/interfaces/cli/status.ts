@@ -340,6 +340,7 @@ function logMissionData(missionData: StatusMissionData | null, log: (_msg: strin
   }
   logProviderObservation(missionData, log);
   logHumanReviewDue(missionData, log);
+  if (missionData.gateNote) { log(`Integration gate: passed (${missionData.gateNote})`); }
   logBriefAndGates(missionData, log, slug);
   if (missionData.version !== null && missionData.version !== undefined) {
     log(`Version: ${missionData.version} (diagnostic only; writes resolve it automatically, or pass --expected-version to pin it)`);

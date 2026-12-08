@@ -27,3 +27,19 @@ test('a partial run cannot satisfy a smaller plan after a completed rebase (px-0
   };
   assert.equal(passingIntegrationReceiptApplies(run, 'rebased', [unit], 'equivalent'), false);
 });
+
+test('an empty plan passes only on a recorded run that executed no gate (TASK-2889)', () => {
+  const unit = { key: 'unit', command: 'npm test' };
+  const empty = { gateRunId: 'none', revision: 'tested', status: 'passed' as const, current: true, carried: null, configured: [], gates: [], outcomes: [] };
+  assert.equal(passingIntegrationReceiptApplies(empty, 'tested', [], 'exact'), true);
+  assert.equal(passingIntegrationReceiptApplies(empty, 'other', [], 'exact'), false);
+  assert.equal(passingIntegrationReceiptApplies({ ...empty, gates: [unit], outcomes: [{ ...unit, exitCode: 0 }] }, 'tested', [], 'exact'), false);
+  assert.equal(passingIntegrationReceiptApplies(empty, 'tested', [unit], 'exact'), false);
+  // The relaxation stays behind the not-required decision: a repository that
+  // opts into requirePreIntegration never accepts a no-gates receipt, even a
+  // carried one covering a later head.
+  const carried = { ...empty, current: false, carried: [{ from: 'tested', to: 'rebased' }] };
+  assert.equal(passingIntegrationReceiptApplies(carried, 'rebased', [], 'equivalent'), true);
+  assert.equal(passingIntegrationReceiptApplies(empty, 'tested', [], 'equivalent', true), false);
+  assert.equal(passingIntegrationReceiptApplies(carried, 'rebased', [], 'equivalent', true), false);
+});

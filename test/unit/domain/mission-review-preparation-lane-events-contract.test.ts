@@ -14,13 +14,16 @@ import { ExecuteReviewPreparationService } from '../../../src/application/execut
 import { classifyError, FailureClass, DispatchAction } from '../../../src/application/failure-classification.js';
 import { isRelaunchableError } from '../../../src/adapters/cli/commands/repair-review-preparation.js';
 import { AgentPoolExhaustedError } from '../../../src/domain/agents.js';
-import { missionId } from '../../../src/domain/mission.js';
+import { missionId, missionLabels } from '../../../src/domain/mission.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ConcreteMissionReadAdapter } from '../../../src/adapters/backlog/concrete-mission-read-adapter.js';
 import { buildBoardMetrics, buildBoardProjection } from '../../../src/application/projections/board.js';
 import { projectMissionCard } from '../../../src/application/projections/mission-board.js';
+import { createRepositoryMissionCatalog } from '../../../src/composition/board-projection.js';
+import { agentFamily } from '../../../src/domain/agents.js';
 import { repositoryId } from '../../../src/domain/repository.js';
+import { openMigratedMissionStore } from '../../fixtures/mission-sqlite-store.js';
+import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 
 interface ReviewPreparationTestOptions {
@@ -414,7 +417,6 @@ describe('Active lane projection', () => {
 
   test('task-2392: active task appears in active stage, not backlog', async () => {
     const root = registeredMkdtemp('px-2392-');
-    const base = path.join(root, 'base');
     const worktree = path.join(root, 'worktree');
     const writeTask = (dir: string, content: string) => {
       const file = path.join(dir, 'backlog', 'tasks', 'task-2392 - test.md');
@@ -422,30 +424,30 @@ describe('Active lane projection', () => {
       fs.writeFileSync(file, content, 'utf8');
       return file;
     };
-    writeTask(base, task('active', 'authoritative title', 'bug', 'codex'));
+    // The worktree Backlog copy still says backlog; the recorded Mission store
+    // is the authority for a started mission's lane.
     writeTask(worktree, task('backlog', 'worktree description wins', 'ai_sdlc, bug', 'custom'));
 
+    const store = await openMigratedMissionStore([fixtureMission('task-2392', {
+      repositoryId: repo,
+      status: 'active',
+      assignee: agentFamily('codex'),
+      labels: missionLabels(['bug']),
+    })]);
     try {
-      const adapter = new ConcreteMissionReadAdapter({
-        rootDir: worktree,
-        repositoryId: repo,
-        getTaskStorage: (dir = worktree) => ({
-          tasksDir: path.join(dir, 'backlog', 'tasks'),
-          completedDir: path.join(dir, 'backlog', 'completed'),
-          archiveTasksDir: path.join(dir, 'backlog', 'archive', 'tasks'),
-        }),
-        findMissionDir: () => null,
-        findCheckpoints: () => [],
-        resolveWorktree: () => worktree,
-        resolveBaseWorktree: () => base,
-      });
-      const materialized = await adapter.loadMission(id);
-      assert.ok(materialized, 'mission did not materialize');
+      const catalog = createRepositoryMissionCatalog({ rootDir: worktree, missionStore: store.store, repositoryId: repo });
+      const materializedList = await catalog.loadAllMissions();
+      assert.equal(materializedList.length, 1, 'the recorded mission wins over the un-ingested backlog copy');
+      const materialized = materializedList[0];
       assert.equal(materialized.status, 'active');
 
       const card = projectMissionCard(materialized, {
         latestGate: 'not-run', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
       });
+      // The mission's planned checkpoint and its recorded evidence survive the projection.
+      assert.deepEqual(card.checkpointEvidence.map(entry => entry.name), ['CP-1']);
+      assert.deepEqual(card.checkpointEvidence[0].goalCheck.map(row => ({ criterion: row.criterion, evidence: row.evidence })),
+        [{ criterion: 'criterion', evidence: 'evidence' }]);
       const projection = buildBoardProjection(
         repo, [card], [], [],
         buildBoardMetrics({
@@ -462,6 +464,7 @@ describe('Active lane projection', () => {
       assert.equal(idsIn('active').length, 1);
       assert.equal(idsIn('backlog').length, 0);
     } finally {
+      await store.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

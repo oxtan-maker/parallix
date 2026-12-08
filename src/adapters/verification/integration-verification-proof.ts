@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import type { IntegrationGateEvidenceOutcome, IntegrationTestsActionObservationPort,
+import type { IntegrationTestsActionObservationPort,
   IntegrationVerificationEvidencePort, RetainedIntegrationGatePass } from '../../application/ports/integration-verification-evidence.js';
 import type { IntegrationRunOwner } from '../../application/ports/integration-verification-evidence.js';
 import type { GateRunReport, GateRunReportPublisher } from '../../application/ports/gate-run-report.js';
@@ -18,41 +18,10 @@ import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
 import { createActiveVerificationIdentity } from './active-verification-identity.js';
 import { verificationDigest } from './verification-proof-inputs.js';
+import type { Gate, Identity, Coverage, RunDisposition, RunStatus, RunMeta, Evidence, Outcome } from './integration-run-record.js';
+import { runRecord } from './integration-run-record.js';
 import { gateRunReport, publishReport, retainGateReportEvidence } from './integration-gate-run-report.js';
 
-type Gate = { key: string; command: string };
-type Outcome = IntegrationGateEvidenceOutcome;
-type Identity = Extract<ReturnType<typeof createActiveVerificationIdentity>, { ok: true }>;
-interface Coverage { command: string; checks: Record<string, string[]> }
-type RunDisposition = 'passed' | 'failed' | 'cancelled';
-type RunStatus = 'running' | RunDisposition;
-/** The executor's own record of one integration gate phase attempt. */
-interface RunMeta { gateRunId: string; attempt: string | null; owner: IntegrationRunOwner | null; startedAt: string; finishedAt: string | null; inputIdentity: string | null; toolchain?: string | null; scope?: string | null }
-interface Evidence {
-  policy: 'integration-verification-v1';
-  scope: string;
-  inputFingerprint: string;
-  toolchain: string;
-  verifiedCommit: string;
-  coveredCommit: string;
-  verifiedAt: string;
-  status: 'passed';
-  plan: string;
-  checks: Record<string, string[]>;
-  outcomes: Outcome[];
-  run: RunMeta;
-}
-/** A settled or in-flight run that is not reusable success evidence. */
-interface RunRecord {
-  policy: 'integration-verification-v1';
-  status: RunStatus;
-  run: RunMeta;
-  revision: string;
-  gates: Gate[];
-  /** The whole configured plan as this run saw it, so a later config edit cannot rewrite its record. */
-  configured: Gate[];
-  outcomes: Outcome[];
-}
 interface Pending {
   root: string; file: string; coverage: Coverage | null; configured: readonly Gate[]; gates: readonly Gate[];
   identity: Identity | null; plan: string | null; revision: string; run: RunMeta;
@@ -195,15 +164,34 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
       root, file, gates, ...inputs, revision, run: startedRun(current, configuration, owner),
       retainedPasses: current?.commit === revision ? retainedIntegrationPasses(root, file, retainedFailedRunId, current, gates, inputs.configured) : [],
     };
-    writeJson(file, { policy: 'integration-verification-v1', status: 'running', run: pending.run, revision,
-      gates: [...gates], configured: [...pending.configured],
-      outcomes: [] } satisfies RunRecord, { mode: 0o600 });
+    writeJson(file, runRecord(pending, 'running', pending.run, []), { mode: 0o600 });
     return pending;
   } catch {
     // Prior evidence must not survive a run that could not be recorded.
     try { fs.rmSync(file, { force: true }); } catch { /* clearing is best effort */ }
     return null;
   }
+}
+
+/**
+ * Record one passed integration run for an empty configured plan without
+ * launching the gate executor. The receipt proves the empty plan ran on the
+ * tested head so readers observe a pass with the no-gates note.
+ */
+export function recordEmptyIntegrationPass(root: string, configuration?: ParallixConfiguration,
+  owner: IntegrationRunOwner | null = null): boolean {
+  try {
+    const result = git(['-C', root, 'rev-parse', '--git-path', RUN_FILE, 'HEAD']);
+    const output = result.stdout.trim();
+    const separator = output.lastIndexOf('\n');
+    const revision = output.slice(separator + 1);
+    if (result.status !== 0 || separator < 1 || !REVISION.test(revision)) { return false; }
+    const file = path.resolve(root, output.slice(0, separator).trim());
+    const current = runIdentity(root, [], configuration);
+    const run = { ...startedRun(current, configuration, owner), finishedAt: new Date().toISOString() };
+    writeJson(file, runRecord({ revision, gates: [], configured: [] }, 'passed', run, []), { mode: 0o600 });
+    return true;
+  } catch { return false; }
 }
 
 function reusableEvidence(pending: Pending, outcomes: readonly Outcome[], finishedAt: string,
@@ -235,10 +223,7 @@ function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], di
     // outcomes are what the board reports, and an unsettled record is what it
     // reports as running.
     const run = { ...pending.run, finishedAt, inputIdentity: sameInputs ? pending.run.inputIdentity : null };
-    writeJson(pending.file, { policy: 'integration-verification-v1',
-      status: disposition, run, revision: pending.revision,
-      gates: [...pending.gates], configured: [...pending.configured],
-      outcomes: [...outcomes] } satisfies RunRecord, { mode: 0o600 });
+    writeJson(pending.file, runRecord(pending, disposition, run, outcomes), { mode: 0o600 });
     return false;
   } catch { return null; }
 }
@@ -260,11 +245,16 @@ export interface IntegrationGateRun {
   /** Every gate configured for this run, whether or not it executed; equals `gates` for records written before this field existed. */
   readonly configured: readonly Gate[];
   readonly outcomes: readonly Outcome[];
+  /** Present when the run executed no gate because the repository configures none. */
+  readonly note?: string;
 }
 
 interface StoredRun {
-  policy?: unknown; status?: RunStatus; run?: Partial<RunMeta>; revision?: string;
+  policy?: unknown; status?: RunStatus; run?: Partial<RunMeta>; revision?: string; note?: string;
   coveredCommit?: string; verifiedAt?: string; gates?: Gate[]; configured?: Gate[]; outcomes?: Outcome[];
+}
+function storedNote(data: StoredRun): { note?: string } {
+  return typeof data.note === 'string' && data.note ? { note: data.note } : {};
 }
 function validStatus(status: unknown): status is RunStatus {
   return status === 'running' || status === 'passed' || status === 'failed' || status === 'cancelled';
@@ -365,6 +355,7 @@ function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { d
       gates: observedGates,
       configured: runConfiguredPlan(data, observedGates),
       outcomes,
+      ...storedNote(data),
     };
     return { data, run };
   } catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }

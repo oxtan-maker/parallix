@@ -83,6 +83,8 @@ export type ReviewLoopEvent =
   | { readonly kind: 'missing-review-outcome'; readonly reviewer: string; readonly providerEnabled: boolean; readonly branch: string }
   | { readonly kind: 'reviewer-timeout-exhausted'; readonly dossier: string | undefined; readonly reviewer: string; readonly attempts: number }
   | { readonly kind: 'human-review-guidance' }
+  /** The policy selected the human turn: the loop stops and says why (task-2894). */
+  | { readonly kind: 'human-turn-selected'; readonly slug: string; readonly reason: string }
   | { readonly kind: 'approval-transition-failed'; readonly slug: string; readonly diagnostic: string }
   | { readonly kind: 'approval-recovery-guidance'; readonly slug: string }
   | { readonly kind: 'reviewer-approved' }

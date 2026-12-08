@@ -172,7 +172,7 @@ test('settled MAX_ATTEMPTS review guides acknowledgment and never asks for anoth
   const builder = new BoardProjectionBuilder(
     { async loadAllMissions() { return [mission]; }, async loadMission() { return mission; }, getSourceFacts: () => [] },
     { async loadReviews(ids) { return new Map(ids.map(each => [each, { review, approval: null }])); } },
-    { async observeGate() { return 'passed'; } },
+    { async observeGate() { return { state: 'passed', note: null }; } },
     { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return null; }, async loadRunningSessions() { return []; } },
     { async loadRepositoryId() { return repo; }, async loadHeadCommit() { return 'abc123'; } },
     { async loadOperationLog() { return []; } },
@@ -229,7 +229,7 @@ test('status offers review after a settled repair moves the candidate (PX-0068.0
   const builder = new BoardProjectionBuilder(
     { async loadAllMissions() { return [mission]; }, async loadMission() { return mission; }, getSourceFacts: () => [] },
     { async loadReviews() { return new Map([[id, { review, approval: null }]]); } },
-    { async observeGate() { return 'passed'; } },
+    { async observeGate() { return { state: 'passed', note: null }; } },
     { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return implementer; }, async loadRunningSessions() { return []; } },
     { async loadRepositoryId() { return repo; }, async loadHeadCommit() { return after; } },
     { async loadOperationLog() { return []; } },

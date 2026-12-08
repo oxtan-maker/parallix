@@ -3,8 +3,8 @@ id: TASK-2894
 title: >-
   Let px integrate act as the human approval when POMDP selects human for a
   rebased candidate
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2026-12-08 07:51'
 labels:
   - bug

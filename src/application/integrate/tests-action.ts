@@ -41,7 +41,7 @@ export interface TestsActionRequest {
 }
 
 /** The gate-run writer's identity for the verdict: which run, on which revision, with which per-hook results. */
-export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'>;
+export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'> & { readonly note?: string };
 type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, 'status' | 'startedAt' | 'finishedAt'>;
 
 export type TestsActionHandoffReason =
@@ -68,7 +68,8 @@ function handoff(reason: TestsActionHandoffReason, detail: string): TestsActionO
 }
 
 function evidenceOf(run: RecordedGateResult): TestsActionEvidence {
-  return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes };
+  return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes,
+    ...(run.note ? { note: run.note } : {}) };
 }
 
 /** A run this action settled: identified, on the tested head, and not the record that existed before it. */
@@ -85,8 +86,8 @@ function freshRun(run: RecordedGateResult | null, head: string | null, previous:
  */
 export function completeCurrentTestsPass(run: IntegrationGateRunRecord | null, head: string | null,
   configured: readonly { key: string; command: string }[],
-  mode: 'exact' | 'equivalent' = 'exact'): run is IntegrationGateRunRecord {
-  return passingIntegrationReceiptApplies(run, head, configured, mode);
+  mode: 'exact' | 'equivalent' = 'exact', required = false): run is IntegrationGateRunRecord {
+  return passingIntegrationReceiptApplies(run, head, configured, mode, required);
 }
 
 function messageOf(error: unknown): string {
@@ -100,9 +101,6 @@ function stoppedByGateStep(ports: IntegrateWorkflowPorts, error: unknown): boole
 /** Map the gate step's own decision to a completion edge; the record never upgrades it. */
 function settle(slug: string, status: IntegrationTestsVerdict, run: RecordedGateResult | null, tested: string | null,
   previous: IntegrationGateRunRecord | null): TestsActionOutcome {
-  if (status === 'unconfigured') {
-    return handoff('gate-evidence-unavailable', `No integration gates were configured for ${slug}.`);
-  }
   if (!freshRun(run, tested, previous, status)) {
     return handoff(status === 'cancelled' ? 'gate-evidence-refused' : 'gate-evidence-unavailable',
       `The gate step returned ${status} for ${slug}, but no identified ${status} run was recorded for the tested head.`);
@@ -184,7 +182,7 @@ export function readIntegrationTestsForCandidate(ports: IntegrateWorkflowPorts, 
   if (configured.length === 0) {
     if (ports.gates.loadRequirePreIntegration(checkout)) {
       throw abortWith(ports.landing,
-        `\nIntegration tests are mandatory for ${slug}: no preIntegration gates are configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration, then run px review ${slug}.`,
+        `\nIntegration tests are mandatory for ${slug}: no pre-integration gates are configured in workflow.config.json, but adapters.gates.requirePreIntegration is set. Configure adapters.gates.preIntegration, then run px review ${slug}.`,
         'Aborting before merge.');
     }
     return { kind: 'not-required' as const, summary: 'no pre-integration tests configured' };
@@ -194,6 +192,11 @@ export function readIntegrationTestsForCandidate(ports: IntegrateWorkflowPorts, 
   return completeCurrentTestsPass(run, revision, configured, 'equivalent')
     ? { kind: 'passed' as const, summary: `${configured.length} integration test(s) passed in recorded run ${run.gateRunId}` }
     : { kind: 'missing' as const, detail };
+}
+
+/** True when integration tests are configured and no recorded run covers the revision; unreadable configuration is not a fact. */
+export function integrationTestsMissing(ports: IntegrateWorkflowPorts, slug: string, checkout: string, revision: string): boolean {
+  try { return readIntegrationTestsForCandidate(ports, slug, checkout, revision).kind === 'missing'; } catch { return false; }
 }
 
 /**
@@ -338,7 +341,8 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
   function currentPassForOrdinaryTests(request: TestsActionRequest, previous: IntegrationGateRunRecord | null,
     tested: string | null, checkout: string): previous is IntegrationGateRunRecord {
     return !request.retainedFailedRunId
-      && completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'), 'equivalent');
+      && completeCurrentTestsPass(previous, tested, ports.gates.loadPhaseGates(checkout, 'preIntegration'), 'equivalent',
+        ports.gates.loadRequirePreIntegration(checkout));
   }
 
   /** Run one policy-selected tests action under the mission's exclusive integration claim. */
@@ -357,7 +361,7 @@ export type PolicyTestsActionOptions = Pick<IntegrateOptions, 'configuration' | 
   readonly stillSelected?: TestsActionRequest['stillSelected'];
   readonly preparedRevision?: TestsActionRequest['preparedRevision'];
   readonly retainedFailedRunId?: TestsActionRequest['retainedFailedRunId'];
-  /** An enclosing `px integrate` already holds the mission's integration claim for this nested review. */
+  /** An enclosing `px integrate` already holds the mission's integration claim for this nested action. */
   readonly integrationClaimHeld?: boolean;
   readonly executionContext: MissionExecutionContext;
   readonly missionServicesFn: IntegrationMissionServicesFactory;

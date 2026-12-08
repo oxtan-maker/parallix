@@ -5,7 +5,8 @@
  * over the SQLite schema columns defined in `0001-initial-schema.sql` and
  * `0002-import-history.sql`.
  *
- * Authority owners mirror architecture migration `OPERATOR_CONCERN_AUTHORITY`:
+ * Authority owners follow ADR 0053, which makes the operator database the
+ * Mission persistence authority:
  * - `operator-local` — source of truth for operator-local state
  * - `operator-local-cache` — cached projection (repository state wins on conflict)
  *

@@ -3,8 +3,8 @@ id: TASK-2889
 title: >-
   Treat a repository with no integration gates as an always-passing integration
   test result
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2026-12-06 11:22'
 updated_date: '2026-12-06 11:23'
 labels:

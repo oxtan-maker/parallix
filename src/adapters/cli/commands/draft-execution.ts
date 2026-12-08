@@ -120,13 +120,22 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
   });
   debugFn(`Draft agent family: ${fmt.agent(actualAgent)}`);
 
+  // A failed run still holds the telemetry its launcher captured; record it
+  // before the command exits (best-effort, never alters the failure).
+  const recordFailedRunStats = () => recordDraftStatsFn({
+    configuration: merged.configuration, slug: ctx.slug, rootDir: ctx.targetWorktree,
+    agentFamily: actualAgent, result, log: plumbingLogFn, error: errorFn,
+  });
+
   if (result.error) {
+    recordFailedRunStats();
     errorFn(fmt.status('FAIL', `Could not start draft agent (${fmt.agent(actualAgent)}): ${commandErrorMessage(result.error)}`));
     safeExit(1);
     return exitedContext({ ...ctx, agent, actualAgent: actualAgent, agentResult: result });
   }
 
   if (typeof result.status === 'number' && result.status !== 0) {
+    recordFailedRunStats();
     errorFn(fmt.status('FAIL', `Draft agent (${fmt.agent(actualAgent)}) exited with status ${result.status}.`));
     safeExit(result.status || 1);
     return exitedContext({ ...ctx, agent, actualAgent: actualAgent, agentResult: result });

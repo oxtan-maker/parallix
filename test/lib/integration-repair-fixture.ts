@@ -164,7 +164,6 @@ function seedRepairCheckout(tempRoot: string, options: RepairFixtureOptions) {
         },
       } : {}),
       gates: {
-        requirePreIntegration: true,
         preIntegration: [
           { key: 'unit', command: options.gateCommand ?? GATE_COMMAND, order: 1 },
           ...(options.extraGates ?? []),

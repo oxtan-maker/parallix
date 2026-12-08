@@ -30,6 +30,7 @@ import { createMissionLanding } from './integrate/landing.js';
 import { createIntegrationPreflight } from './integrate/preflight.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
+import { createHeadResolution } from './integrate/head-resolution.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
 import { checkIntegrationVerification, recheckIntegrationAfterApproval, type VerifiedIntegrationCandidate } from './integrate/policy-admission.js';
 import { recordedLandedCommit, recoverLandedIntegration, provesStrandedInterruptedLanding } from './integrate/landed-recovery.js';
@@ -78,6 +79,8 @@ function composeIntegrateWorkflowDependencies(ports: IntegrateWorkflowPorts) {
 
   const { runIntegrationRebase, predictIntegrationRebase, recordIntegrationRebaseInapplicable } = createIntegrationRebase(ports);
 
+  const { resolveMissionHead, landingNeedsRebase } = createHeadResolution(ports, predictIntegrationRebase);
+
   const { printIntegrationPreflight } = createIntegrationPreflight(ports);
 
   // Only the policy tests action starts gates; integrate itself reads their recorded result.
@@ -86,7 +89,7 @@ function composeIntegrateWorkflowDependencies(ports: IntegrateWorkflowPorts) {
   const { publishMission } = createMissionLanding(ports, { promoteTaskForIntegrationIfNeeded });
   return { ports, landing, missionPaths, buildIntegrationContext, recoverMissionForIntegration, promoteTaskForIntegrationIfNeeded,
     runIntegrationRebase, predictIntegrationRebase, recordIntegrationRebaseInapplicable,
-    printIntegrationPreflight, runRequiredLocalGates, publishMission };
+    printIntegrationPreflight, runRequiredLocalGates, publishMission, resolveMissionHead, landingNeedsRebase };
 }
 
 export function createIntegrateWorkflow(ports: IntegrateWorkflowPorts) {
@@ -310,19 +313,11 @@ class IntegrateWorkflow {
   }
 
   private resolveMissionHead(slug: string, context: IntegrationContext): void {
-    const integrationCheckout = this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
-    const headResolution = this.dependencies.ports.git.git(['-C', integrationCheckout, 'rev-parse', 'HEAD']);
-    context.missionHeadSha = headResolution.status === 0 ? String(headResolution.stdout || '').trim() : null;
+    this.dependencies.resolveMissionHead(slug, context);
   }
 
   private landingNeedsRebase(slug: string, context: IntegrationContext): boolean {
-    // A squash does not preserve mission ancestry. An already-landed payload
-    // must reach the existing closeout path instead of retrying its landing.
-    if (this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(context.baseWorktree, slug,
-      { baseBranch: context.baseBranch, missionBranch: context.branch })) { return false; }
-    return this.dependencies.predictIntegrationRebase(slug, {
-      baseWorktree: context.baseWorktree, baseBranch: context.baseBranch, git: this.dependencies.ports.git.git,
-    }).needed;
+    return this.dependencies.landingNeedsRebase(slug, context);
   }
 
   /**
@@ -385,7 +380,12 @@ class IntegrateWorkflow {
     preflight('preview');
     const verify = (loaded: MissionLoadResult, record = false) => checkIntegrationVerification(context, loaded,
       this.dependencies.ports, missionServices.operationalHistory, options.verificationActionPolicy,
-      { record, dryRun, operatorInvocation: options.operatorInvocation, continueReview: options.continueVerification });
+      { record, dryRun, operatorInvocation: options.operatorInvocation, continueReview: options.continueVerification,
+        // task-2894: the operator's integrate is the human approval; it records current tests
+        // through the tests-action owner under the integration claim this run already holds.
+        runTests: () => runPolicyTestsAction({ ...this.dependencies.ports, process: { ...this.dependencies.ports.process,
+          claimIntegration: async () => async () => {} } }, this.dependencies, slug, {
+          executionContext: checkouts, configuration: options.configuration, missionServicesFn: async () => missionServices }) });
     if (!await verify(missionLoad, options.operatorInvocation === true)) { return 0; }
 
     preflight('landing');
