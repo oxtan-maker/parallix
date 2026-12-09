@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import { ConcreteMissionReadAdapter } from '../../../../src/adapters/backlog/concrete-mission-read-adapter.js';
 import { missionId, type MissionId } from '../../../../src/domain/mission.js';
 import { repositoryId } from '../../../../src/domain/repository.js';
+import { materializeBacklogMission, type BacklogMissionRecord, type BacklogMissionSnapshot } from '../../../../src/adapters/backlog/mission-materialization.js';
+import { fixtureMission } from '../../../fixtures/mission-builders.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 
 // ---------------------------------------------------------------------------
@@ -267,5 +269,52 @@ test('ConcreteMissionReadAdapter uses worktree content when worktree is present'
     assert.equal(mission.title, 'Worktree Title'); // worktree title
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+// Authority guard table re-homed from the retired domain materialization suite
+// (px-0088.14): the live per-Mission read still routes through these guards.
+test('Materialization: task-authority disagreements never materialize a mission', () => {
+  const record = (overrides: Partial<BacklogMissionRecord> = {}): BacklogMissionRecord =>
+    fixtureMission('task-2294', {
+      id: missionId('task-2294'),
+      repositoryId: repositoryId('parallix'),
+      status: 'active',
+      checkpoints: [],
+      review: null,
+      netEngineeringLines: null,
+      ...overrides,
+    });
+  const snapshot = (overrides: Partial<BacklogMissionSnapshot> = {}): BacklogMissionSnapshot => ({
+    integrationBase: { kind: 'found', mission: record(), completionRecorded: false },
+    missionWorktree: { kind: 'absent' },
+    closedAt: null,
+    ...overrides,
+  });
+  const done = { kind: 'found' as const, mission: record({ status: 'done' }), completionRecorded: true };
+  const cases: readonly [string, BacklogMissionSnapshot, string][] = [
+    ['base missing despite a worktree copy', snapshot({
+      integrationBase: { kind: 'missing' },
+      missionWorktree: { kind: 'found', mission: record() },
+    }), 'integration-base-missing'],
+    ['duplicate or ambiguous base task', snapshot({ integrationBase: { kind: 'conflict' } }), 'integration-base-conflict'],
+    ['completed placement before done status', snapshot({
+      integrationBase: { kind: 'found', mission: record({ status: 'review' }), completionRecorded: true },
+    }), 'completion-conflict'],
+    ['done status outside completed placement', snapshot({
+      integrationBase: { kind: 'found', mission: record({ status: 'done' }), completionRecorded: false },
+    }), 'completion-conflict'],
+    ['open worktree cannot be read', snapshot({ missionWorktree: { kind: 'unreadable' } }), 'worktree-unreadable'],
+    ['closed mission lacks a closure time', snapshot({ integrationBase: done }), 'closure-time-missing'],
+    ['closure is recorded before worktree removal', snapshot({
+      integrationBase: done,
+      missionWorktree: { kind: 'found', mission: record({ status: 'done' }) },
+      closedAt: '2026-07-23T10:00:00Z',
+    }), 'closure-before-worktree-removal'],
+    ['worktree belongs to another mission', snapshot({
+      missionWorktree: { kind: 'found', mission: record({ id: missionId('task-other') }) },
+    }), 'identity-conflict'],
+  ];
+  for (const [label, input, reason] of cases) {
+    assert.deepEqual(materializeBacklogMission(input), { kind: 'unavailable', reason }, label);
   }
 });

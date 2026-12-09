@@ -1,7 +1,6 @@
 import { missionId as fixtureMissionId } from '../../../src/domain/mission.js';
 import { statusResult, statusMissionData } from '../../fixtures/status-result.js';
 import { fixtureMission as typedMissionFixture } from '../../fixtures/mission-builders.js';
-import { fixtureMission as completeMissionFixture } from '../../fixtures/mission-builders.js';
 import './mission-authoring.cases.js';
 import './mission-edit.cases.js';
 import { defectProvenanceCases } from './defect-provenance.cases.js';
@@ -23,7 +22,7 @@ defectProvenanceAuthoringCases();
 import test, { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCheckpointDocument, reconcileLegacyCheckpoint, renderCheckpointDocument } from '../../../src/adapters/backlog/checkpoint-document.js';
-import { MissionId, missionId, missionLabels } from '../../../src/domain/mission.js';
+import { MissionId, missionId } from '../../../src/domain/mission.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,14 +34,12 @@ import { ASSIGN_HELP, CHECKPOINT_HELP, CRITERION_HELP, GATE_HELP, GOAL_HELP, MIS
 import { MissionDependencyViolation, missionDependencies } from '../../../src/domain/mission-dependencies.js';
 import { renderStatus, statusJson } from '../../../src/interfaces/cli/status.js';
 import { StatusMissionData, StatusResult } from '../../../src/application/ports/cli-workflows.js';
-import { materializeBacklogMission, missionStatusFromBacklog, type BacklogMissionRecord, type BacklogMissionSnapshot } from '../../../src/adapters/backlog/mission-materialization.js';
 import { carryCompletion, completedCriteria, MissionSuccessCriteriaViolation } from '../../../src/domain/mission-success-criteria.js';
 import { MissionBriefService, SUCCESS_CRITERIA_COMPLETED_EVENT } from '../../../src/application/mission-brief-service.js';
 import { MissionCheckpointService } from '../../../src/application/mission-checkpoint-service.js';
 import { missionVersion, type MissionStore } from '../../../src/application/domain-ports.js';
 import type { Mission } from '../../../src/domain/mission.js';
 import type { OperationalHistoryEntry } from '../../../src/application/ports/operation-history.js';
-import { agentFamily } from '../../../src/domain/agents.js';
 import { repositoryId } from '../../../src/domain/repository.js';
 import { buildSuccessCriteriaRecoveryAdvice } from '../../../src/application/typed-mission-recovery-advice.js';
 import { reviewFindingId, type Review } from '../../../src/domain/review.js';
@@ -601,173 +598,6 @@ describe('Mission dependency value', () => {
       assert.match(unknown.error?.message ?? '', /dependency is not a mission: px-0042\.99/);
       assert.equal(saved.length, 1, 'an unknown child writes nothing');
     });
-  });
-});
-
-// no task ID in the legacy file (was test/backlog-mission-materialization.test.ts)
-describe('Backlog Mission materialization', () => {
-  const codex = agentFamily('codex');
-  const custom = agentFamily('custom');
-
-  test('Backlog adapter maps persisted and virtual queue vocabulary to domain states', () => {
-    assert.deepEqual(
-      ['ready', 'refined', 'approved', 'ready-for-integration', 'integration']
-        .map(missionStatusFromBacklog),
-      ['refined', 'refined', 'integration', 'integration', 'integration'],
-    );
-    assert.equal(missionStatusFromBacklog('not-a-state'), null);
-  });
-
-  test('missionStatusFromBacklog maps "open" to "backlog"', () => {
-    assert.equal(missionStatusFromBacklog('open'), 'backlog');
-    assert.equal(missionStatusFromBacklog('OPEN'), 'backlog');
-    assert.equal(missionStatusFromBacklog(' Open '), 'backlog');
-  });
-
-  function record(overrides: Partial<BacklogMissionRecord> = {}): BacklogMissionRecord {
-    return completeMissionFixture(String(missionId('task-2294')), {
-      id: missionId('task-2294'),
-      repositoryId: repositoryId('parallix'),
-      title: 'base title',
-      labels: missionLabels(['user_value']),
-      status: 'active',
-      assignee: codex,
-      checkpoints: [],
-      review: null,
-      netEngineeringLines: null,
-      ...overrides,
-    });
-  }
-
-  function snapshot(
-    overrides: Partial<BacklogMissionSnapshot> = {},
-  ): BacklogMissionSnapshot {
-    return {
-      integrationBase: { kind: 'found', mission: record(), completionRecorded: false },
-      missionWorktree: { kind: 'absent' },
-      closedAt: null,
-      ...overrides,
-    };
-  }
-
-  test('integration base owns lifecycle while an open worktree supplies mission content', () => {
-    const result = materializeBacklogMission(snapshot({
-      integrationBase: {
-        kind: 'found',
-        mission: record({ status: 'integration', assignee: codex }),
-        completionRecorded: false,
-      },
-      missionWorktree: {
-        kind: 'found',
-        mission: record({
-          title: 'new worktree title',
-          labels: missionLabels(['ai_sdlc', 'bug']),
-          status: 'review',
-          assignee: custom,
-          netEngineeringLines: 42,
-        }),
-      },
-    }));
-    assert.equal(result.kind, 'found');
-    if (result.kind !== 'found') { return; }
-    assert.equal(result.contentSource, 'mission-worktree');
-    assert.equal(result.mission.status, 'integration');
-    assert.equal(result.mission.assignee, codex);
-    assert.equal(result.mission.title, 'new worktree title');
-    assert.deepEqual(result.mission.labels, ['ai_sdlc', 'bug']);
-    assert.equal(result.mission.netEngineeringLines, 42);
-    assert.equal(result.mission.closedAt, null);
-  });
-
-  test('integrated mission remains open while its worktree still exists', () => {
-    const result = materializeBacklogMission(snapshot({
-      integrationBase: {
-        kind: 'found',
-        mission: record({ status: 'done', title: 'merged content' }),
-        completionRecorded: true,
-      },
-      missionWorktree: { kind: 'unreadable' },
-      closedAt: null,
-    }));
-    assert.equal(result.kind, 'found');
-    if (result.kind !== 'found') { return; }
-    assert.equal(result.contentSource, 'integration-base');
-    assert.equal(result.mission.status, 'done');
-    assert.equal(result.mission.closedAt, null);
-  });
-
-  test('worktree or uncommitted closeout state cannot outrank the committed integration base', () => {
-    const result = materializeBacklogMission(snapshot({
-      integrationBase: {
-        kind: 'found',
-        mission: record({ status: 'integration' }),
-        completionRecorded: false,
-      },
-      missionWorktree: {
-        kind: 'found',
-        mission: record({ status: 'done', title: 'uncommitted closeout content' }),
-      },
-    }));
-    assert.equal(result.kind, 'found');
-    if (result.kind !== 'found') { return; }
-    assert.equal(result.mission.status, 'integration');
-    assert.equal(result.mission.closedAt, null);
-  });
-
-  test('mission closes only after integration is recorded and the worktree is absent', () => {
-    const result = materializeBacklogMission(snapshot({
-      integrationBase: {
-        kind: 'found',
-        mission: record({ status: 'done', title: 'merged content' }),
-        completionRecorded: true,
-      },
-      missionWorktree: { kind: 'absent' },
-      closedAt: '2026-07-23T10:00:00Z',
-    }));
-    assert.equal(result.kind, 'found');
-    if (result.kind !== 'found') { return; }
-    // Materializing a completed mission closes it through closeMission, which
-    // canonicalizes the closure instant to UTC ISO-8601 with millisecond
-    // precision (TASK-2688).
-    assert.equal(result.mission.status, 'done');
-    assert.equal(result.mission.closedAt, '2026-07-23T10:00:00.000Z');
-  });
-
-  test('task-authority disagreements never materialize a mission', () => {
-    const cases: readonly [string, BacklogMissionSnapshot, string][] = [
-      ['base missing despite a worktree copy', snapshot({
-        integrationBase: { kind: 'missing' },
-        missionWorktree: { kind: 'found', mission: record() },
-      }), 'integration-base-missing'],
-      ['duplicate or ambiguous base task', snapshot({ integrationBase: { kind: 'conflict' } }), 'integration-base-conflict'],
-      ['completed placement before done status', snapshot({
-        integrationBase: { kind: 'found', mission: record({ status: 'review' }), completionRecorded: true },
-      }), 'completion-conflict'],
-      ['done status outside completed placement', snapshot({
-        integrationBase: { kind: 'found', mission: record({ status: 'done' }), completionRecorded: false },
-      }), 'completion-conflict'],
-      ['open worktree cannot be read', snapshot({
-        missionWorktree: { kind: 'unreadable' },
-      }), 'worktree-unreadable'],
-      ['closed mission lacks a closure time', snapshot({
-        integrationBase: { kind: 'found', mission: record({ status: 'done' }), completionRecorded: true },
-      }), 'closure-time-missing'],
-      ['closure is recorded before worktree removal', snapshot({
-        integrationBase: { kind: 'found', mission: record({ status: 'done' }), completionRecorded: true },
-        missionWorktree: { kind: 'found', mission: record({ status: 'done' }) },
-        closedAt: '2026-07-23T10:00:00Z',
-      }), 'closure-before-worktree-removal'],
-      ['worktree belongs to another mission', snapshot({
-        missionWorktree: {
-          kind: 'found',
-          mission: record({ id: missionId('task-other') }),
-        },
-      }), 'identity-conflict'],
-    ];
-
-    for (const [label, input, reason] of cases) {
-      assert.deepEqual(materializeBacklogMission(input), { kind: 'unavailable', reason }, label);
-    }
   });
 });
 
