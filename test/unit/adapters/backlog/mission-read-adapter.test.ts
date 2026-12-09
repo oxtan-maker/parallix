@@ -16,16 +16,11 @@ import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 /** Create a temporary directory with a realistic backlog structure. */
 function createTempBacklog(files: Record<string, string>, rootDir?: string): string {
   const tmp = rootDir || registeredMkdtemp('px-mra-test-');
-  const tasksDir = path.join(tmp, 'backlog', 'tasks');
-  const completedDir = path.join(tmp, 'backlog', 'completed');
-  const archiveDir = path.join(tmp, 'backlog', 'archive', 'tasks');
-
   for (const [relPath, content] of Object.entries(files)) {
     const fullPath = path.join(tmp, relPath);
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
     fs.writeFileSync(fullPath, content, 'utf8');
   }
-
   return tmp;
 }
 
@@ -80,7 +75,7 @@ test('ConcreteMissionReadAdapter uses the shared assignee parser for empty inlin
 });
 
 // ---------------------------------------------------------------------------
-// materializeBacklogMission outcome coverage
+// materializeBacklogMission outcome coverage (via the per-Mission read)
 // ---------------------------------------------------------------------------
 
 test('Materialization: found with integration-base content and absent worktree', async () => {
@@ -96,20 +91,15 @@ test('Materialization: found with integration-base content and absent worktree',
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      getTaskStorage: () => ({
-        tasksDir: path.join(tmp, 'backlog', 'tasks'),
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
       findMissionDir: () => null,
       findCheckpoints: () => [],
       resolveWorktree: () => null, // absent worktree
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 1);
-    assert.equal(missions[0].status, 'refined');
-    assert.equal(missions[0].closedAt, null);
+    const mission = await adapter.loadMission(missionId('task-6001'));
+    assert.ok(mission !== null);
+    assert.equal(mission.status, 'refined');
+    assert.equal(mission.closedAt, null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -129,20 +119,18 @@ test('Materialization: completed task with closedAt becomes ClosedMission', asyn
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      getTaskStorage: () => ({
-        tasksDir: path.join(tmp, 'backlog', 'tasks'),
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
       findMissionDir: () => null,
       findCheckpoints: () => [],
       resolveWorktree: () => null,
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 1);
-    assert.equal(missions[0].status, 'done');
-    assert.equal(missions[0].closedAt, '2026-07-15T12:00:00.000Z');
+    const mission = await adapter.loadMission(missionId('task-7001'));
+    assert.ok(mission !== null);
+    assert.equal(mission.status, 'done');
+    // Materializing a completed task closes it through closeMission, which
+    // canonicalizes the closure instant to UTC ISO-8601 with millisecond
+    // precision (TASK-2688).
+    assert.equal(mission.closedAt, '2026-07-15T12:00:00.000Z');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -173,64 +161,24 @@ test('Materialization: status mapping from backlog vocabulary', async () => {
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      getTaskStorage: () => ({
-        tasksDir: path.join(tmp, 'backlog', 'tasks'),
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
       findMissionDir: () => null,
       findCheckpoints: () => [],
       resolveWorktree: () => null,
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 3);
-
-    const byId = new Map(missions.map((m) => [m.id, m]));
-    assert.equal(byId.get(missionId('task-8001'))!.status, 'refined'); // ready -> refined
-    assert.equal(byId.get(missionId('task-8002'))!.status, 'integration'); // approved -> integration
-    assert.equal(byId.get(missionId('task-8003'))!.status, 'integration');
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// unavailable source facts
-// ---------------------------------------------------------------------------
-
-test('ConcreteMissionReadAdapter records unavailable source fact for materialization failures', async () => {
-  const tmp = createTempBacklog({
-    'backlog/completed/task-9001 - done without closedAt.md': taskMd({
-      id: 'TASK-9001',
-      status: 'done',
-      assignee: 'codex',
-      title: 'Done Without ClosedAt',
-    }),
-  });
-  try {
-    const adapter = new ConcreteMissionReadAdapter({
-      rootDir: tmp,
-      repositoryId: repositoryId('test-repo'),
-      getTaskStorage: () => ({
-        tasksDir: path.join(tmp, 'backlog', 'tasks'),
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
-      resolveWorktree: () => null,
-    });
-
-    const missions = await adapter.loadAllMissions();
-    // A done task in completed store without closedAt fails materialization
-    // (closure-time-missing) because worktree is absent but no closedAt
-    assert.equal(missions.length, 0);
-
-    const facts = adapter.getSourceFacts();
-    assert.equal(facts.length, 1);
-    assert.equal(facts[0].status, 'unavailable');
-    assert.equal(facts[0].value, 'closure-time-missing');
+    const byId = new Map<MissionId, string>();
+    for (const [slug, expected] of [
+      ['task-8001', 'refined'], // ready -> refined
+      ['task-8002', 'integration'], // approved -> integration
+      ['task-8003', 'integration'],
+    ] as const) {
+      const mission = await adapter.loadMission(missionId(slug));
+      assert.ok(mission !== null, `${slug} did not materialize`);
+      byId.set(missionId(slug), mission.status);
+    }
+    assert.equal(byId.get(missionId('task-8001')), 'refined');
+    assert.equal(byId.get(missionId('task-8002')), 'integration');
+    assert.equal(byId.get(missionId('task-8003')), 'integration');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -268,11 +216,6 @@ test('ConcreteMissionReadAdapter uses worktree content when worktree is present'
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      getTaskStorage: () => ({
-        tasksDir: path.join(tmp, 'backlog', 'tasks'),
-        completedDir: path.join(tmp, 'backlog', 'completed'),
-        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
-      }),
       findMissionDir: () => null,
       findCheckpoints: () => [],
       resolveWorktree: (slug) => {
@@ -290,12 +233,12 @@ test('ConcreteMissionReadAdapter uses worktree content when worktree is present'
       },
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 1);
+    const mission = await adapter.loadMission(missionId('task-4001'));
+    assert.ok(mission !== null);
     // Integration base owns status; worktree provides content
-    assert.equal(missions[0].status, 'integration');
-    assert.equal(missions[0].assignee, 'codex'); // base assignee
-    assert.equal(missions[0].title, 'Worktree Title'); // worktree title
+    assert.equal(mission.status, 'integration');
+    assert.equal(mission.assignee, 'codex'); // base assignee
+    assert.equal(mission.title, 'Worktree Title'); // worktree title
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

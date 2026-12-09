@@ -383,13 +383,13 @@ test('Integration-base vs worktree reconciliation: base owns status, worktree pr
       },
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 1);
+    const mission = await adapter.loadMission(missionId('task-3001'));
+    assert.ok(mission !== null);
 
     // ADR 0051: integration base owns status and assignee; worktree provides content
-    assert.equal(missions[0].status, 'integration'); // from base
-    assert.equal(missions[0].assignee, 'codex'); // from base
-    assert.equal(missions[0].title, 'Worktree Title'); // from worktree
+    assert.equal(mission.status, 'integration'); // from base
+    assert.equal(mission.assignee, 'codex'); // from base
+    assert.equal(mission.title, 'Worktree Title'); // from worktree
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -433,20 +433,24 @@ test('Integration-base vs worktree reconciliation: done + worktree present = unc
       resolveWorktree: (slug) => slug === 'task-4001' ? worktreePath : null,
       resolveTaskFile: (slug, rootDir) => {
         const dir = rootDir || tmp;
-        const tasksDir = path.join(dir, 'backlog', 'tasks');
-        if (!fs.existsSync(tasksDir)) return { ok: false as const, matches: [] };
-        const files = fs.readdirSync(tasksDir).filter((f) => f.endsWith('.md'));
-        const file = files.find((f) => f.toLowerCase().startsWith(slug.toLowerCase()));
-        if (file) return { ok: true as const, taskFile: path.join(tasksDir, file), matches: [file] };
+        for (const tasksDir of [
+          path.join(dir, 'backlog', 'tasks'),
+          path.join(dir, 'backlog', 'completed'),
+        ]) {
+          if (!fs.existsSync(tasksDir)) continue;
+          const files = fs.readdirSync(tasksDir).filter((f) => f.endsWith('.md'));
+          const file = files.find((f) => f.toLowerCase().startsWith(slug.toLowerCase()));
+          if (file) return { ok: true as const, taskFile: path.join(tasksDir, file), matches: [file] };
+        }
         return { ok: false as const, matches: [] };
       },
     });
 
-    const missions = await adapter.loadAllMissions();
+    const mission = await adapter.loadMission(missionId('task-4001'));
     // done + worktree present = unclosed (open mission, not closed)
-    assert.equal(missions.length, 1);
-    assert.equal(missions[0].status, 'done');
-    assert.equal(missions[0].closedAt, null); // unclosed because worktree still exists
+    assert.ok(mission !== null);
+    assert.equal(mission.status, 'done');
+    assert.equal(mission.closedAt, null); // unclosed because worktree still exists
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -476,13 +480,13 @@ test('Integration-base vs worktree reconciliation: done + worktree absent + clos
       resolveWorktree: () => null, // worktree absent
     });
 
-    const missions = await adapter.loadAllMissions();
-    assert.equal(missions.length, 1);
-    assert.equal(missions[0].status, 'done');
+    const mission = await adapter.loadMission(missionId('task-5001'));
+    assert.ok(mission !== null);
+    assert.equal(mission.status, 'done');
     // Materializing a completed task closes it through closeMission, which
     // canonicalizes the closure instant to UTC ISO-8601 with millisecond
     // precision (TASK-2688).
-    assert.equal(missions[0].closedAt, '2026-07-15T12:00:00.000Z'); // closed
+    assert.equal(mission.closedAt, '2026-07-15T12:00:00.000Z'); // closed
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

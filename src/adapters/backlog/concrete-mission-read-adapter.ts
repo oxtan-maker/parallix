@@ -5,8 +5,6 @@ import type { CheckpointData } from '../../domain/checkpoint.js';
 import type { Mission, MissionId, MissionLabel, MissionStatus } from '../../domain/mission.js';
 import { agentFamily, type AgentFamily } from '../../domain/agents.js';
 import type { RepositoryId } from '../../domain/repository.js';
-import type { SourceFact } from '../../application/contracts.js';
-import type { MissionReadAdapter } from '../../application/projections/board-readers.js';
 import { getFirstLine, findCheckpoints, findMissionDir, resolveBaseWorktree, resolveWorktree } from '../filesystem/mission-utils.js';
 import type { WorktreeTopologySnapshot } from '../git/worktree.js';
 import { parseCheckpointDocument } from './checkpoint-document.js';
@@ -111,14 +109,15 @@ export interface ConcreteMissionReadAdapterOptions {
 }
 
 /**
- * Concrete `MissionReadAdapter` that reads from the live backlog Markdown
- * files and mission worktrees, then materialises domain `Mission` objects
- * through `materializeBacklogMission()`.
- *
- * Legacy compatibility materializer. Production board and status composition
- * use Mission state and the separate uningested Backlog input reader.
+ * Legacy compatibility materializer that reads live backlog Markdown files
+ * and mission worktrees, then materialises domain `Mission` objects through
+ * `materializeBacklogMission()`. It serves per-Mission lookups only; the
+ * retired bulk catalog enumeration and archive facts have no caller since the
+ * board and catalog tests moved to their live persisted-authority owners.
+ * Production board and status composition use Mission state and the separate
+ * uningested Backlog input reader.
  */
-export class ConcreteMissionReadAdapter implements MissionReadAdapter {
+export class ConcreteMissionReadAdapter {
   private readonly rootDir: string;
   private readonly repositoryId: RepositoryId;
   private readonly resolveTaskFile: ResolveTaskFileFn;
@@ -136,10 +135,6 @@ export class ConcreteMissionReadAdapter implements MissionReadAdapter {
   private readonly readCheckpointFile: ReadCheckpointFileFn;
   private worktreeTopology: WorktreeTopologySnapshot | null = null;
   private taskMetadata = new Map<string, TaskMetadata>();
-  private archivedMissionIds: Set<string> | null = null;
-
-  /** Cached source facts from the last loadAllMissions call. */
-  private _sourceFacts: SourceFact<string>[] = [];
 
   constructor(options: ConcreteMissionReadAdapterOptions) {
     this.rootDir = options.rootDir;
@@ -165,61 +160,8 @@ export class ConcreteMissionReadAdapter implements MissionReadAdapter {
   }
 
   // -----------------------------------------------------------------------
-  // MissionReadAdapter port
+  // Point read
   // -----------------------------------------------------------------------
-
-  async loadAllMissions(): Promise<readonly Mission[]> {
-    this.taskMetadata = new Map();
-    this.archivedMissionIds = null;
-    const { tasksDir, completedDir } = this.getTaskStorage(this.rootDir);
-    const storeDirs = [
-      { dir: tasksDir, priority: 0 },
-      { dir: completedDir, priority: 1 },
-    ];
-
-    // Scan all task files, keyed by frontmatter id for dedup
-    const taskMap = new Map<string, { taskFile: string; storeDir: string; priority: number }>();
-    for (const { dir, priority } of storeDirs) {
-      const files = this.readMdFiles(dir);
-      for (const file of files) {
-        const id = this.extractTaskId(file);
-        if (!id) {
-          continue;
-        }
-        const normalized = id.toLowerCase();
-        const existing = taskMap.get(normalized);
-        // Prefer lower priority number (tasks > completed).
-        if (!existing || priority < existing.priority) {
-          taskMap.set(normalized, { taskFile: file, storeDir: dir, priority });
-        }
-      }
-    }
-
-    const missions: Mission[] = [];
-    const facts: SourceFact<string>[] = [];
-
-    for (const [normalizedId, { taskFile }] of taskMap) {
-      const result = this.materializeOne(taskFile, normalizedId);
-      if (result.kind === 'found') {
-        missions.push(result.mission);
-        facts.push({
-          source: 'task-markdown',
-          status: 'fresh',
-          value: taskFile,
-        });
-      } else {
-        facts.push({
-          source: 'task-markdown',
-          status: 'unavailable',
-          value: result.reason,
-        });
-      }
-    }
-
-    missions.sort((a, b) => a.id.localeCompare(b.id));
-    this._sourceFacts = facts;
-    return missions;
-  }
 
   async loadMission(id: MissionId): Promise<Mission | null> {
     this.taskMetadata = new Map();
@@ -236,50 +178,9 @@ export class ConcreteMissionReadAdapter implements MissionReadAdapter {
     return materialized.mission;
   }
 
-  getSourceFacts(): readonly SourceFact<string>[] {
-    return this._sourceFacts;
-  }
-
-  /**
-   * Whether a persisted ID is archived in this checkout's task authority.
-   * Board callers load the catalog first, resetting this per-build cache.
-   */
-  isArchivedMission(id: MissionId): boolean {
-    this.archivedMissionIds ??= new Set(this.readMdFiles(this.getTaskStorage(this.rootDir).archiveTasksDir)
-      .flatMap((file) => {
-        const archivedId = this.extractTaskId(file);
-        return archivedId ? [archivedId.toLowerCase()] : [];
-      }));
-    return this.archivedMissionIds.has(id.toLowerCase());
-  }
-
   // -----------------------------------------------------------------------
   // Internal helpers
   // -----------------------------------------------------------------------
-
-  /** Read all .md files from a directory. Returns empty array if dir missing. */
-  private readMdFiles(dir: string): string[] {
-    if (!fs.existsSync(dir)) {
-      return [];
-    }
-    return fs.readdirSync(dir)
-      .filter((f: string) => f.endsWith('.md'))
-      .map((f: string) => path.join(dir, f));
-  }
-
-  /** Extract task id from frontmatter, falling back to filename prefix. */
-  private extractTaskId(taskFile: string): string | null {
-    // Try frontmatter first
-    const id = this.readTaskMetadata(taskFile).frontmatter('id');
-    if (id) {
-      return id;
-    }
-
-    // Fallback: filename prefix (task-NNN or task-NNN.suffix)
-    const basename = path.basename(taskFile, '.md');
-    const match = basename.match(/^(task-\d+(?:\.\d+)?)/i);
-    return match ? match[1].toUpperCase() : null;
-  }
 
   /** Determine if the task file lives in the completed or archive store. */
   private isInCompletedStore(taskFile: string, rootDir = this.rootDir): boolean {
