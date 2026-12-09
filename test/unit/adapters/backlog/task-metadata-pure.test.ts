@@ -29,6 +29,9 @@ test('parseAssigneeFamilies handles inline array, simple inline, and block forms
   const block = tm.parseAssigneeFamilies('assignee:\n  - codex\n  - @claude\n');
   assert.equal(block.matched, true);
   assert.deepEqual(block.families, ['codex', 'claude']);
+  // Empty inline entries are dropped rather than poisoning the list
+  // (carried from the retired mission-read-adapter assignee case).
+  assert.deepEqual(tm.parseAssigneeFamilies('assignee: [, codex]\n').families, ['codex']);
   assert.deepEqual(tm.parseAssigneeFamilies('no assignee here\n').families, []);
 });
 

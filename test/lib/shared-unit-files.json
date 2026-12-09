@@ -27,7 +27,7 @@
     "unit/adapters/backlog/backlog-completed-task-consistency.test.ts",
     "unit/adapters/backlog/concrete-adapters-cp2.test.ts",
     "unit/adapters/backlog/legacy-mission-import.test.ts",
-    "unit/adapters/backlog/mission-read-adapter.test.ts",
+    "unit/adapters/backlog/mission-materialization-authority-guards.test.ts",
     "unit/adapters/backlog/repository-wins.test.ts",
     "unit/adapters/cli/commands/integration-repair-approval-invalidation.test.ts",
     "unit/adapters/cli/commands/mission-directory-free-workflow.test.ts",
