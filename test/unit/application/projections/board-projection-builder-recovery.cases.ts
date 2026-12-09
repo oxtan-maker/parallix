@@ -369,8 +369,6 @@ test('Integration-base vs worktree reconciliation: base owns status, worktree pr
         completedDir: path.join(tmp, 'backlog', 'completed'),
         archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
       }),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: (slug) => slug === 'task-3001' ? worktreePath : null,
       resolveTaskFile: (slug, rootDir) => {
         const dir = rootDir || tmp;
@@ -428,8 +426,6 @@ test('Integration-base vs worktree reconciliation: done + worktree present = unc
         completedDir: path.join(tmp, 'backlog', 'completed'),
         archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
       }),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: (slug) => slug === 'task-4001' ? worktreePath : null,
       resolveTaskFile: (slug, rootDir) => {
         const dir = rootDir || tmp;
@@ -475,8 +471,6 @@ test('Integration-base vs worktree reconciliation: done + worktree absent + clos
         completedDir: path.join(tmp, 'backlog', 'completed'),
         archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
       }),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: () => null, // worktree absent
     });
 

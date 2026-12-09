@@ -91,8 +91,6 @@ test('Materialization: found with integration-base content and absent worktree',
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: () => null, // absent worktree
     });
 
@@ -119,8 +117,6 @@ test('Materialization: completed task with closedAt becomes ClosedMission', asyn
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: () => null,
     });
 
@@ -161,8 +157,6 @@ test('Materialization: status mapping from backlog vocabulary', async () => {
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: () => null,
     });
 
@@ -179,6 +173,40 @@ test('Materialization: status mapping from backlog vocabulary', async () => {
     assert.equal(byId.get(missionId('task-8001')), 'refined');
     assert.equal(byId.get(missionId('task-8002')), 'integration');
     assert.equal(byId.get(missionId('task-8003')), 'integration');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// checkpoint reconstruction retired
+// ---------------------------------------------------------------------------
+
+test('ConcreteMissionReadAdapter materializes records without Markdown-reconstructed checkpoint rows', async () => {
+  const tmp = createTempBacklog({
+    'backlog/tasks/task-5501 - base.md': taskMd({
+      id: 'TASK-5501',
+      status: 'active',
+      assignee: 'codex',
+      title: 'Checkpoint-free record',
+    }),
+    'docs/missions/2026/task-5501/CP-1.md': '# CP-1: Planned\n\n## Goal Check\n\n| Criterion | Evidence |\n| --- | --- |\n| Criterion | Evidence |\n',
+  });
+  try {
+    const adapter = new ConcreteMissionReadAdapter({
+      rootDir: tmp,
+      repositoryId: repositoryId('test-repo'),
+      getTaskStorage: () => ({
+        tasksDir: path.join(tmp, 'backlog', 'tasks'),
+        completedDir: path.join(tmp, 'backlog', 'completed'),
+        archiveTasksDir: path.join(tmp, 'backlog', 'archive', 'tasks'),
+      }),
+      resolveWorktree: () => null,
+    });
+
+    const mission = await adapter.loadMission(fixtureMissionId('task-5501') as MissionId);
+    assert.ok(mission);
+    assert.deepEqual(mission.checkpoints, []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -216,8 +244,6 @@ test('ConcreteMissionReadAdapter uses worktree content when worktree is present'
     const adapter = new ConcreteMissionReadAdapter({
       rootDir: tmp,
       repositoryId: repositoryId('test-repo'),
-      findMissionDir: () => null,
-      findCheckpoints: () => [],
       resolveWorktree: (slug) => {
         if (slug === 'task-4001') return worktreePath;
         return null;

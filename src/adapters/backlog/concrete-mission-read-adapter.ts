@@ -1,13 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import type { CheckpointData } from '../../domain/checkpoint.js';
 import type { Mission, MissionId, MissionLabel, MissionStatus } from '../../domain/mission.js';
 import { agentFamily, type AgentFamily } from '../../domain/agents.js';
 import type { RepositoryId } from '../../domain/repository.js';
-import { getFirstLine, findCheckpoints, findMissionDir, resolveBaseWorktree, resolveWorktree } from '../filesystem/mission-utils.js';
+import { resolveBaseWorktree, resolveWorktree } from '../filesystem/mission-utils.js';
 import type { WorktreeTopologySnapshot } from '../git/worktree.js';
-import { parseCheckpointDocument } from './checkpoint-document.js';
 import { getTaskAssignee, getTaskFrontmatterValue, getTaskLabels, getTaskStatus, getTaskStorage, resolveTaskFile } from './backlog.js';
 import { parseTaskFrontmatterValue } from './task-file-io.js';
 import { parseAssigneeFamilies, parseTaskLabels } from './task-metadata.js';
@@ -31,12 +29,8 @@ type GetTaskAssigneeFn = (_taskFilePath: string) => string | null;
 type GetTaskFrontmatterValueFn = (_taskFilePath: string, _field: string) => string | null;
 type GetTaskLabelsFn = (_taskFilePath: string) => string[];
 type GetTaskStorageFn = (_rootDir?: string) => { tasksDir: string; completedDir: string; archiveTasksDir: string };
-type FindMissionDirFn = (_slug: string, _rootDir?: string, _options?: { missionPath?: string }) => string | null;
-type FindCheckpointsFn = (_missionDir: string) => string[];
 type ResolveWorktreeFn = (_slug: string, _options?: { cwd?: string; gitFn?: import('../git/worktree.js').GitReader | null }) => string | null;
 type ResolveBaseWorktreeFn = (_slug: string, _options?: { rootDir?: string; gitFn?: import('../git/worktree.js').GitReader | null }) => string;
-type GetFirstLineFn = (_filePath: string) => string;
-type ReadCheckpointFileFn = (_filePath: string) => string;
 
 // ---------------------------------------------------------------------------
 // Defaults — use static imports (no circular deps with backlog/mission-utils)
@@ -55,28 +49,12 @@ function defaultGetTaskStorage(): GetTaskStorageFn {
   return getTaskStorage as GetTaskStorageFn;
 }
 
-function defaultFindMissionDir(): FindMissionDirFn {
-  return findMissionDir as FindMissionDirFn;
-}
-
-function defaultFindCheckpoints(): FindCheckpointsFn {
-  return findCheckpoints as FindCheckpointsFn;
-}
-
 function defaultResolveWorktree(): ResolveWorktreeFn {
   return resolveWorktree as ResolveWorktreeFn;
 }
 
 function defaultResolveBaseWorktree(): ResolveBaseWorktreeFn {
   return resolveBaseWorktree as ResolveBaseWorktreeFn;
-}
-
-function defaultGetFirstLine(): GetFirstLineFn {
-  return getFirstLine as GetFirstLineFn;
-}
-
-function defaultReadCheckpointFile(): ReadCheckpointFileFn {
-  return (filePath: string) => fs.readFileSync(filePath, 'utf8');
 }
 
 // ---------------------------------------------------------------------------
@@ -94,18 +72,10 @@ export interface ConcreteMissionReadAdapterOptions {
   readonly getTaskLabels?: GetTaskLabelsFn;
   /** Get backlog directory paths. */
   readonly getTaskStorage?: GetTaskStorageFn;
-  /** Find mission directory for a slug. */
-  readonly findMissionDir?: FindMissionDirFn;
-  /** Find checkpoint files in a mission directory. */
-  readonly findCheckpoints?: FindCheckpointsFn;
   /** Resolve mission worktree path. */
   readonly resolveWorktree?: ResolveWorktreeFn;
   /** Resolve the authoritative integration-base worktree for a mission. */
   readonly resolveBaseWorktree?: ResolveBaseWorktreeFn;
-  /** Get first line of a file (strips markdown heading markers). */
-  readonly getFirstLine?: GetFirstLineFn;
-  /** Read a checkpoint document's text. */
-  readonly readCheckpointFile?: ReadCheckpointFileFn;
 }
 
 /**
@@ -127,12 +97,8 @@ export class ConcreteMissionReadAdapter {
   private readonly getTaskLabels: GetTaskLabelsFn;
   private readonly usesCustomMetadataReaders: boolean;
   private readonly getTaskStorage: GetTaskStorageFn;
-  private readonly findMissionDir: FindMissionDirFn;
-  private readonly findCheckpoints: FindCheckpointsFn;
   private readonly resolveWorktree: ResolveWorktreeFn;
   private readonly resolveBaseWorktree: ResolveBaseWorktreeFn;
-  private readonly getFirstLine: GetFirstLineFn;
-  private readonly readCheckpointFile: ReadCheckpointFileFn;
   private worktreeTopology: WorktreeTopologySnapshot | null = null;
   private taskMetadata = new Map<string, TaskMetadata>();
 
@@ -146,12 +112,8 @@ export class ConcreteMissionReadAdapter {
     this.getTaskLabels = options.getTaskLabels ?? defaultGetTaskLabels();
     this.usesCustomMetadataReaders = hasCustomMetadataReaders(options);
     this.getTaskStorage = options.getTaskStorage ?? defaultGetTaskStorage();
-    this.findMissionDir = options.findMissionDir ?? defaultFindMissionDir();
-    this.findCheckpoints = options.findCheckpoints ?? defaultFindCheckpoints();
     this.resolveWorktree = options.resolveWorktree ?? defaultResolveWorktree();
     this.resolveBaseWorktree = options.resolveBaseWorktree ?? defaultResolveBaseWorktree();
-    this.getFirstLine = options.getFirstLine ?? defaultGetFirstLine();
-    this.readCheckpointFile = options.readCheckpointFile ?? defaultReadCheckpointFile();
   }
 
   /** Scoped by BoardProjectionBuilder to one build; never retained as a cache. */
@@ -190,7 +152,7 @@ export class ConcreteMissionReadAdapter {
   }
 
   /** Build a BacklogMissionRecord from a task file. */
-  private buildRecord(taskFile: string, _missionDir: string | null, id: MissionId): BacklogMissionRecord {
+  private buildRecord(taskFile: string, id: MissionId): BacklogMissionRecord {
     const metadata = this.readTaskMetadata(taskFile);
     const rawStatus = metadata.status || '';
     const status = missionStatusFromBacklog(rawStatus) || 'backlog';
@@ -207,54 +169,18 @@ export class ConcreteMissionReadAdapter {
     const rawLabels = metadata.labels;
     const labels: MissionLabel[] = rawLabels.map((l: string) => l as MissionLabel);
 
-    const checkpoints = _missionDir
-      ? this.findCheckpoints(_missionDir).map((cp) => this.readCheckpoint(cp, id))
-      : [];
-
     return {
       id,
       repositoryId: this.repositoryId,
       title,
       labels,
       assignee,
-      checkpoints,
+      checkpoints: [],
       review: null, // populated by ReviewReadAdapter
       netEngineeringLines: null,
       status: status as MissionStatus,
       rawStatus,
     };
-  }
-
-  /**
-   * Materialise one `CP-N.md` document into the checked `CheckpointData` shape.
-   *
-   * The document translation lives in `checkpoint-document.ts` — the same
-   * compatibility parser the checkpoint write path renders through — so the
-   * board and the application boundary agree on what a Goal Check row is.
-   * An unreadable or non-`CP-N` document degrades to the empty contract rather
-   * than dropping the checkpoint from the board.
-   */
-  private readCheckpoint(checkpointPath: string, id: MissionId): CheckpointData {
-    const rawFilename = path.basename(checkpointPath);
-    try {
-      return parseCheckpointDocument(id, rawFilename, this.readCheckpointFile(checkpointPath));
-    } catch {
-      // Use getFirstLine primitive for legacy output contract (strips markdown heading markers)
-      let firstLine = '';
-      try {
-        firstLine = this.getFirstLine(checkpointPath);
-      } catch {
-        firstLine = '';
-      }
-      return {
-        missionId: id,
-        name: path.basename(checkpointPath, '.md'),
-        rawFilename,
-        firstLine,
-        goalCheck: [],
-        nextActionText: '',
-      };
-    }
   }
 
   /** Build MissionWorktreeRead for a slug. */
@@ -267,7 +193,7 @@ export class ConcreteMissionReadAdapter {
     // Try to resolve the task file inside the worktree
     const result = this.resolveTaskFile(slug, worktreePath);
     if (result.ok && result.taskFile) {
-      const record = this.buildRecord(result.taskFile, null, slug as MissionId);
+      const record = this.buildRecord(result.taskFile, slug as MissionId);
       return { kind: 'found', mission: record };
     }
 
@@ -287,8 +213,7 @@ export class ConcreteMissionReadAdapter {
       if (!baseTaskFile) {
         return { kind: 'missing' };
       }
-      const missionDir = this.findMissionDir(slug, baseRoot);
-      const record = this.buildRecord(baseTaskFile, missionDir, slug as MissionId);
+      const record = this.buildRecord(baseTaskFile, slug as MissionId);
       const completionRecorded = this.isInCompletedStore(baseTaskFile, baseRoot);
       return { kind: 'found', mission: record, completionRecorded };
     } catch {
