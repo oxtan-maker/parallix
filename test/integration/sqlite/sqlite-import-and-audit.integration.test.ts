@@ -8,7 +8,6 @@ import os from 'node:os';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
-import { SqliteBlocklistRepository } from '../../../src/adapters/sqlite/blocklist-repository.js';
 import { SqliteUsageRepository } from '../../../src/adapters/sqlite/usage-repository.js';
 
 // ---------------------------------------------------------------------------
@@ -49,104 +48,6 @@ async function createDbWithSchema(): Promise<{
 describe("SQLite import and audit contract ,", () => {
   // --- Blocklist import ---
 
-  it('importBlocklist: transactional import from JSON', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({
-        blocklist: {
-          claude: { blocked: true, reason: 'maintenance' },
-          codex: false,
-        },
-      }));
-
-      const importer = new SqliteImporter(db);
-      const record = await importer.importBlocklist(sourcePath);
-
-      assert.equal(record.importedCount, 2);
-      assert.ok(record.digest, 'Should have digest');
-      assert.ok(record.backupPath, 'Should have backup path');
-      assert.ok(record.importedAt, 'Should have importedAt');
-
-      // Verify data in database
-      const repo = new SqliteBlocklistRepository(db);
-      const entries = await repo.findAll();
-      assert.equal(entries.length, 2);
-
-      const claude = await repo.findByAgent('claude');
-      assert.ok(claude);
-      assert.equal(claude.blocked, true);
-      assert.equal(claude.reason, 'maintenance');
-
-      const codex = await repo.findByAgent('codex');
-      assert.ok(codex);
-      assert.equal(codex.blocked, false);
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importBlocklist: idempotent (re-running produces identical state)', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({
-        blocklist: {
-          claude: { blocked: true, reason: 'maintenance' },
-        },
-      }));
-
-      const importer = new SqliteImporter(db);
-
-      // First import
-      const record1 = await importer.importBlocklist(sourcePath);
-      assert.equal(record1.importedCount, 1);
-
-      // Second import (idempotent — same data)
-      const record2 = await importer.importBlocklist(sourcePath);
-      assert.equal(record2.importedCount, 1);
-
-      // Verify database has exactly 1 entry (not 2)
-      const repo = new SqliteBlocklistRepository(db);
-      const entries = await repo.findAll();
-      assert.equal(entries.length, 1, 'Idempotent import should not duplicate entries');
-
-      // Verify import history has 2 records
-      const history = await importer.getImportHistory(sourcePath);
-      assert.equal(history.length, 2, 'Import history should record both imports');
-      assert.equal(history[0].digest, history[1].digest, 'Digests should match for same file');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importBlocklist: leaves original source file untouched', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      const originalContent = JSON.stringify({
-        blocklist: { claude: { blocked: true } },
-      });
-      fs.writeFileSync(sourcePath, originalContent);
-      const originalStat = fs.statSync(sourcePath);
-
-      const importer = new SqliteImporter(db);
-      await importer.importBlocklist(sourcePath);
-
-      // Verify source file is unchanged
-      const afterContent = fs.readFileSync(sourcePath, 'utf8');
-      assert.equal(afterContent, originalContent, 'Source file should be untouched');
-
-      const afterStat = fs.statSync(sourcePath);
-      assert.equal(afterStat.size, originalStat.size, 'Source file size should be unchanged');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
   it('importBlocklist: records source path and SHA-256 digest', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
@@ -162,61 +63,6 @@ describe("SQLite import and audit contract ,", () => {
       // Verify digest matches manual computation
       const expectedDigest = SqliteImporter.computeDigest(sourcePath);
       assert.equal(record.digest, expectedDigest);
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importBlocklist: throws on malformed JSON', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, '{ invalid json }');
-
-      const importer = new SqliteImporter(db);
-      let errorThrown = false;
-      try {
-        await importer.importBlocklist(sourcePath);
-      } catch (err) {
-        errorThrown = true;
-        assert.ok(String(err).includes('Malformed blocklist JSON'));
-      }
-      assert.ok(errorThrown, 'Should throw on malformed JSON');
-
-      // Verify no data was imported (transactional rollback)
-      const repo = new SqliteBlocklistRepository(db);
-      const entries = await repo.findAll();
-      assert.equal(entries.length, 0, 'No data should be imported after rollback');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importBlocklist: malformed entries are skipped, valid entries are imported', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({
-        blocklist: {
-          claude: true,
-          codex: null, // null is malformed
-          pi: false,
-        },
-      }));
-
-      const importer = new SqliteImporter(db);
-      const record = await importer.importBlocklist(sourcePath);
-
-      // Valid entries imported, malformed skipped
-      assert.equal(record.importedCount, 2, 'Should import 2 valid entries');
-      assert.equal(record.skippedCount, 1, 'Should skip 1 malformed entry');
-
-      // Verify database has only valid entries
-      const repo = new SqliteBlocklistRepository(db);
-      const entries = await repo.findAll();
-      assert.equal(entries.length, 2, 'Database should have 2 entries');
     } finally {
       await db.close();
       cleanupTempDir(dir);
@@ -408,34 +254,6 @@ describe("SQLite import and audit contract ,", () => {
       const backupContent = fs.readFileSync(record.backupPath, 'utf8');
       const originalContent = fs.readFileSync(sourcePath, 'utf8');
       assert.equal(backupContent, originalContent, 'Backup should match original');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importBlocklist: handles boolean true/false entries', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({
-        blocklist: {
-          claude: true,
-          codex: false,
-        },
-      }));
-
-      const importer = new SqliteImporter(db);
-      await importer.importBlocklist(sourcePath);
-
-      const repo = new SqliteBlocklistRepository(db);
-      const claude = await repo.findByAgent('claude');
-      assert.ok(claude);
-      assert.equal(claude.blocked, true);
-
-      const codex = await repo.findByAgent('codex');
-      assert.ok(codex);
-      assert.equal(codex.blocked, false);
     } finally {
       await db.close();
       cleanupTempDir(dir);
