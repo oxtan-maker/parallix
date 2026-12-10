@@ -35,6 +35,7 @@ import { missionId } from '../domain/mission.js';
 import * as agents from '../adapters/agents/agents.js';
 import type { AgentProcessResult } from '../adapters/agents/agent-process-types.js';
 import { recordStageStatsSafe, stageLaunchSinceMs } from '../adapters/review/review-agent-fallback.js';
+import { createCappedUsageRecorder } from '../adapters/cli/commands/stats.js';
 import { resolveAgentModel } from '../adapters/config/product-config.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
 import { liveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
@@ -178,6 +179,9 @@ function createCommandRegistry(rootDir: string, configuration: ParallixConfigura
           agent: assignedAgent,
           slug: request.missionId,
           role: 'implementer',
+          recordLimitedAttempt: live.ok ? createCappedUsageRecorder({
+            configuration, slug: request.missionId, rootDir: worktree, stage: 'recovery',
+          }).record : undefined,
           ...judgedRecoveryLaunch(request, supervisor, publish),
           // Without this the launcher would resume the implementer session
           // that got stuck. Recovery is a new context by definition.

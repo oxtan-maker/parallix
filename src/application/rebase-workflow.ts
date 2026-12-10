@@ -1,8 +1,6 @@
 import { failureReason } from '../domain/failure-reason.js';
 import { recoverRebaseLock } from './rebase-lock-recovery.js';
 import { resolveRecordedImplementer, recordImplementerLaunch } from './rebase-identity.js';
-import { replacementImplementer } from '../domain/rebase-policy.js';
-import { conflictResolverCapacityFailure } from './rebase-conflict-capacity.js';
 /**
  * Rebase workflow policy (TASK-2332.12).
  *
@@ -205,32 +203,7 @@ async function finishMissionConflictPhase(ctx: RebaseContext, outcome: ContinueO
   }
 }
 
-/**
- * Select an eligible replacement implementer family when mission policy permits
- * substitution. Uses policy key `active` (the config/agents.json key that owns
- * implementation work) so configured eligibility is consulted rather than every
- * workflow family (F1), excluding the pinned/blocked implementer.
- * `selectAgent` throws on pool exhaustion/unavailability; that is treated as no
- * replacement so the caller reaches the reset-time diagnostic (F2).
- */
-function selectReplacementFamily(ctx: RebaseContext, implementer: string): string | null {
-  let selected: string | null;
-  try {
-    selected = ctx.port.selectAgent?.('active', { exclude: new Set([implementer]) }) ?? null;
-  } catch {
-    selected = null;
-  }
-  const candidate = replacementImplementer(selected, implementer, true);
-  if (!candidate) { return null; }
-  const status = ctx.port.workflowLauncherStatus?.(candidate) ?? { supported: false, agent: candidate };
-  return replacementImplementer(candidate, implementer, status.supported, status.agent);
-}
-
-/**
- * Conflict resolution is implementation work owned by the mission's recorded
- * implementer (TASK-2294.01), so the family is pinned. A capacity refusal on
- * that family can select an eligible replacement through the Active policy.
- */
+/** Prefer the recorded implementer and let the launch loop apply Active eligibility. */
 async function launchConflictResolver(ctx: RebaseContext, implementer: string, prompt: () => Promise<string>): Promise<import('./ports/rebase-workflow.js').AgentLaunchResult | null> {
   const { port, executionRoot, slug } = ctx;
   const launchOptions = { worktree: executionRoot, slug, role: 'implementer', sessionPolicy: 'fresh-ephemeral' as const,
@@ -241,11 +214,18 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
       }
     },
   };
-  let task: string;
-  try {
-    task = await prompt();
-  } catch (err) {
-    fmt.log.fail(`Cannot construct conflict-resolution task: ${String(err)}`);
+  let initialTask: string | undefined;
+  let taskError: Error | undefined;
+  const buildTask = async () => {
+    try { return await prompt(); }
+    catch (error) {
+      taskError = new Error(`Cannot construct conflict-resolution task: ${String(error)}`);
+      throw taskError;
+    }
+  };
+  try { initialTask = await buildTask(); }
+  catch (error) {
+    fmt.log.fail((error as Error).message);
     port.exit(1);
     return null;
   }
@@ -260,38 +240,22 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
     }
   }
   try {
-    return await observeResolverLaunch(ctx, () => port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: implementer, pinnedAgent: true }));
+    return await observeResolverLaunch(ctx, () => port.startAgent('conflict-resolution', {
+      ...launchOptions, agent: implementer,
+      prompt: async actual => {
+        const firstTask = initialTask;
+        initialTask = undefined;
+        return actual === implementer && firstTask !== undefined ? firstTask : await buildTask();
+      },
+    }));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const capacityFailure = conflictResolverCapacityFailure(err, implementer);
-    if (!capacityFailure) {
+    if (err === taskError) {
+      fmt.log.fail(message);
+    } else {
       fmt.log.fail(`Implementer ${fmt.agent(implementer)} cannot run conflict resolution: ${message}`);
-      fmt.log.info(`You may need to abort the rebase: ${fmt.command('git rebase --abort')}`);
-      port.exit(1);
-      return null;
+      fmt.log.info(`Recovery: ${fmt.command('git rebase --abort')}`);
     }
-    // The pinned launch leaves replacement selection to the workflow.
-    const replacement = selectReplacementFamily(ctx, implementer);
-    if (replacement) {
-      fmt.log.info(`${capacityFailure.substitution}; substituting ${fmt.agent(replacement)} for conflict resolution.`);
-      try { task = await prompt(); }
-      catch (error) {
-        fmt.log.fail(`Cannot construct conflict-resolution task: ${String(error)}`);
-        port.exit(1);
-        return null;
-      }
-      try { return await observeResolverLaunch(ctx, () => port.startAgent('conflict-resolution', { ...launchOptions, prompt: task, agent: replacement })); }
-      catch (error) {
-        fmt.log.fail(`Implementer ${fmt.agent(replacement)} cannot run conflict resolution: ${String(error)}`);
-        port.exit(1);
-        return null;
-      }
-    }
-    const unavailable = 'No eligible replacement family is available under the current mission policy, so the rebase cannot continue automatically.';
-    port.onFailure?.({ kind: 'other', operation: 'rebase', output: `${capacityFailure.unavailable} ${unavailable}`, failureReason: capacityFailure.reason });
-    fmt.log.fail(capacityFailure.unavailable);
-    fmt.log.info(unavailable);
-    fmt.log.info(`Recovery: ${fmt.command('git rebase --abort')}`);
     port.exit(1);
     return null;
   }

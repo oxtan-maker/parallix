@@ -55,11 +55,10 @@ function runtimeRetiredPathCounts(rootDir: string) {
   let writers = 0;
   for (const file of sources) {
     const relative = path.relative(rootDir, file).split(path.sep).join('/');
-    if (relative.startsWith('src/adapters/backlog/legacy-')
-      || relative === 'src/adapters/backlog/concrete-mission-read-adapter.ts') { continue; }
+    if (relative.startsWith('src/adapters/backlog/legacy-')) { continue; }
     const code = fs.readFileSync(file, 'utf8').split('\n')
       .filter(line => !/^\s*(?:\/\/|\/\*|\*)/.test(line)).join('\n');
-    // The retired materializer reads completed catalogs and checkpoint files.
+    // A stale production caller of the retired Markdown Mission reader is a reader.
     if (/\bConcreteMissionReadAdapter\b|concrete-mission-read-adapter/.test(code)) { readers += 1; }
     // ponytail: lexical write check; the static-analysis workflow-path guard
     // owns indirect path regressions and is a mandatory mission gate.

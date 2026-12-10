@@ -5,6 +5,7 @@ export type ObservationDiagnosticState = typeof OBSERVATION_DIAGNOSTIC_STATES[nu
 
 /** A mission-scoped verification gap used to calculate FLOW completeness. */
 export interface ObservationDiagnostic {
+  readonly code?: 'rebase-operation-id-missing';
   readonly kind: ObservationDiagnosticKind;
   readonly state: ObservationDiagnosticState;
   readonly repositoryId: string;

@@ -257,6 +257,9 @@ until the step that produces it has run.
 | agent runtime | the `duration_minutes` column of the `usage_statistics` table, summed per mission over its recorded runs | an agent finishes a run and its measurement is written |
 | operations | the `operational_history` table | `px active`, `px review`, or `px integrate` |
 
+When a launch hits a provider limit, usage statistics credit the attempt's
+agent and model even if the workflow stops or switches agents.
+
 ### Gate states
 
 Before integration, the gate is the set of gates the mission declares; from

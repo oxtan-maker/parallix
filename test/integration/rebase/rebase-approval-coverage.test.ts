@@ -354,14 +354,13 @@ test('isolated active conflict repair verifies its tree while integration stays 
       isForgejoReviewEnabledFn: () => false,
       missionServicesFn: async () => ({ store, lifecycle: new MissionLifecycleService(store) }),
       startAgentFn: async (_step, options) => {
-        assert.equal(typeof options.prompt, 'string');
-        if (typeof options.prompt !== 'string') { throw new Error('Expected concrete repair prompt'); }
+        const prompt = typeof options.prompt === 'function' ? await options.prompt(options.agent!) : options.prompt;
         const during = await store.load(missionId(slug));
         if (during.kind !== 'found') { return assert.fail('active mission must be recorded'); }
         assert.equal(during.mission.status, 'active');
         assert.equal(during.mission.review, null);
-        assert.doesNotMatch(options.prompt, /px integrate .*--dry-run/);
-        assert.match(options.prompt, /node --check repaired.cjs/);
+        assert.doesNotMatch(prompt, /px integrate .*--dry-run/);
+        assert.match(prompt, /node --check repaired.cjs/);
         fs.writeFileSync(path.join(root, 'contract.txt'), 'base advanced with repaired mission\n');
         fs.writeFileSync(path.join(root, 'repaired.cjs'), 'module.exports = 42;\n');
         git(root, 'add', '.');

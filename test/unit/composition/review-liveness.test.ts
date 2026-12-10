@@ -133,7 +133,7 @@ test('review observation excludes its admitted legacy owner but retains other wo
     ({ pid, elapsedSeconds: 1, args: 'node build/px.mjs review task-one' })));
   t.mock.method(reviewLivenessSystem, 'detectRunningMissionSessions', (options: Parameters<typeof reviewLivenessSystem.detectRunningMissionSessions>[0]) => {
     const table = options.listProcesses?.() ?? [];
-    return table.map(() => ({ missionId: missionId('task-one'), role: null, startedAtMs: 0, worktree: '/unused', pinnedAgent: null }));
+    return table.map(() => ({ missionId: missionId('task-one'), role: null, startedAtMs: 0, worktree: '/unused', preferredAgent: null }));
   });
   assert.equal((await owned('task-one')).liveness.coordinator, false, 'the foreground waiter and wrapper observe the claimed operation');
   runs[1] = { ...ownWaiter, record: { ...ownWaiter.record, operationId: 'independent-review' } };

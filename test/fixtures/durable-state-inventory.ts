@@ -828,15 +828,6 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     cutoverTask: null,
   },
   {
-    id: 'task-intake-read-mission-adapter',
-    concept: 'TaskIntake',
-    pathType: 'default',
-    fileLocation: 'src/adapters/backlog/concrete-mission-read-adapter.ts',
-    operation: 'read',
-    classification: 'external-fact-or-intake',
-    cutoverTask: null,
-  },
-  {
     id: "task-intake-write-review preparation",
     concept: 'TaskIntake',
     pathType: 'compatibility',
@@ -1092,15 +1083,6 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     fileLocation: 'src/adapters/assets/asset-store.ts',
     operation: 'read',
     classification: 'generated-artifact',
-    cutoverTask: null,
-  },
-  {
-    id: 'artifacts-sqlite-importer-read',
-    concept: 'LargeArtifacts',
-    pathType: 'compatibility',
-    fileLocation: 'src/adapters/sqlite/importer.ts',
-    operation: 'read',
-    classification: 'database-owned-domain-state',
     cutoverTask: null,
   },
   {

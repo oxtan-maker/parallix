@@ -61,7 +61,7 @@ export class SqliteBlocklistRepository implements AgentBlocklistRepository {
   }
 
   async save(entry: AgentBlockEntry): Promise<void> {
-    if (!entry.route) { return this.writeFamily(entry, true); }
+    if (!entry.route) { return this.writeFamily(entry); }
     // Keep family names in the original primary key. Exact rows use an
     // opaque key there, while their unique index governs lookup and upsert.
     await this.db.execute(
@@ -72,18 +72,13 @@ export class SqliteBlocklistRepository implements AgentBlocklistRepository {
     );
   }
 
-  /** Strict legacy import must fail if a checked row won a concurrent write. */
-  async insertFamily(entry: AgentBlockEntry): Promise<void> {
-    await this.writeFamily(entry, false);
-  }
-
-  private async writeFamily(entry: AgentBlockEntry, upsert: boolean): Promise<void> {
-    const conflict = upsert ? `ON CONFLICT ${updateBlock} WHERE agent_blocklist.model = ''` : '';
+  private async writeFamily(entry: AgentBlockEntry): Promise<void> {
     const changed = await this.db.execute(
-      `INSERT INTO agent_blocklist (agent, blocked, until, reason) VALUES (?, ?, ?, ?) ${conflict};`,
+      `INSERT INTO agent_blocklist (agent, blocked, until, reason) VALUES (?, ?, ?, ?)
+       ON CONFLICT ${updateBlock} WHERE agent_blocklist.model = '';`,
       [entry.agent, ...blockValues(entry)],
     );
-    if (upsert && changed !== 1) { throw new Error('Agent family key conflicts with an exact block key'); }
+    if (changed !== 1) { throw new Error('Agent family key conflicts with an exact block key'); }
   }
 
   async deleteByAgent(agent: string, route?: AgentBlockRoute): Promise<void> {

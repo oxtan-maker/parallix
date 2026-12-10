@@ -312,9 +312,9 @@ describe("Hook bounce on the rebound kernel —", () => {
     assert.ok(capturedPrompt.includes('pre-commit'), 'prompt must contain hook type');
   });
 
-  it('transitions the task to the implementer phase before launching, and pins the agent', async () => {
+  it('transitions the task to the implementer phase before launching, and selects the implementer', async () => {
     let transitioned = '';
-    let pinnedAgent: unknown;
+    let preferredAgent: unknown;
     let fallbackCalled = false;
     await rebound(hookReason('pre-commit: error'), {
       slug: 'test-slug',
@@ -323,7 +323,7 @@ describe("Hook bounce on the rebound kernel —", () => {
       transitionToImplementer: async (slug: string) => { transitioned = slug; },
       startAgent: async (_step, opts: Record<string, unknown>) => {
         assert.ok(transitioned, 'task must transition before launch');
-        pinnedAgent = opts.agent;
+        preferredAgent = opts.agent;
         return { agent: opts.agent as string, result: { status: 0 } };
       },
       applyAgentFallback: async ({ original }: { original: string }) => { fallbackCalled = true; return original; },
@@ -333,7 +333,7 @@ describe("Hook bounce on the rebound kernel —", () => {
     });
 
     assert.equal(transitioned, 'test-slug');
-    assert.equal(pinnedAgent, 'claude', 'implementer agent must be pinned in the launch call');
+    assert.equal(preferredAgent, 'claude', 'launch prefers the implementer family');
     assert.ok(fallbackCalled, 'applyAgentFallback must be called after launch');
   });
 });

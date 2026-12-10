@@ -14,6 +14,7 @@ import { captureRecoveryEvidence, lookupRecoveryEvidence } from '../../../src/ap
 import { mkdtemp } from '../../helpers/temp-dir.js';
 import { rmSync } from 'node:fs';
 import { recoveryEvidenceFileSystem } from '../../../src/adapters/filesystem/recovery-evidence-fs.js';
+import { retainedFailureReader } from '../../../src/adapters/review/retained-repair.js';
 
 const slug = 'retained-gate-identity';
 const worktree = '/fixture/retained-gate-identity';
@@ -124,6 +125,85 @@ async function sameCommandRepairs() {
 }
 
 describe('retained review gate checkpoint identity', () => {
+  for (const ambiguous of [false, true]) {
+    test(ambiguous ? 'ambiguous legacy repair names each candidate and the recovery action (TASK-2900)'
+      : 'legacy repair resumes the unclaimed same-command capture (TASK-2900)', async t => {
+      const cwd = mkdtemp('px-legacy-retained-');
+      t.after(() => rmSync(cwd, { recursive: true, force: true }));
+      const command = commands[0];
+      const store = inMemoryTransitionStore(fixtureMission(slug, { assignee: agentFamily('codex'),
+        brief: { goal: criterion, why: 'repair', scope: 'review', outOfScope: [] },
+        declaredGates: [command], successCriteria: [criterion], completedSuccessCriteria: [0], review: pendingReview(slug) }));
+      const checkpoints = new RepairCheckpointService(store);
+      const capture = (stdout: string, capturedRevision: string | null) => {
+        const result = captureRecoveryEvidence({ cwd, missionId: slug, command, exitCode: 1, signal: null,
+          stdout, stderr: '', capturedRevision }, { fs: recoveryEvidenceFileSystem });
+        assert.ok(result.ok && result.ref);
+        return result.ref;
+      };
+      const record = async (name: string) => {
+        const result = await new MissionCheckpointService(store).record({ missionId: store.mission().id, operationId: `record-${name}`,
+          capabilities: new Set(['checkpoint:record']), checkpoint: { missionId: store.mission().id, name,
+            goalCheck: [{ criterion, evidence: 'test/unit/application/review-gate-retained-repair.cases.ts' }], nextActionText: 'rerun gate' } });
+        assert.equal(result.status, 'completed');
+      };
+      const older = capture('older failure', 'older-head');
+      const verified = await checkpoints.open({ slug, incidentId: 'older-repair', command, attempt: 1, worktree: cwd,
+        failureRevision: older.capturedRevision, failureEvidenceId: `${older.incidentId}:1` });
+      assert.ok(verified);
+      await record(verified.name);
+      await checkpoints.verify(slug, verified.name);
+      const historical = structuredClone(store.mission().checkpoints.find(cp => cp.name === verified.name));
+      const pendingCapture = capture('pending failure', null);
+      const other = ambiguous ? capture('another unmatched failure', 'other-head') : undefined;
+      const pending = await checkpoints.open({ slug, incidentId: 'pending-repair', command, attempt: 1 });
+      assert.ok(pending);
+      assert.equal(store.mission().checkpoints.find(cp => cp.name === pending.name)?.repair?.occurrence, undefined);
+      await record(pending.name);
+
+      let preparations = 0;
+      const fake = fakeReviewLoopPorts({ slug, worktree: cwd, missionStore: store, preReview: { head: () => executionRevision },
+        agents: { launch: async () => { await record(pending.name); return { result: { status: 0 } }; } },
+        reviewPreparation: { reviewPreparation: async () => { preparations++; return { gatekeeperPushedBack: true }; } } });
+      const read = retainedFailureReader(slug, cwd);
+      const captures: string[] = [];
+      const checks: string[] = [];
+      await runReviewLoop({ slug, isContinue: true, implementer: 'codex' }, { ...fake.ports, retainedRepair: {
+        checkpoints,
+        async read(...args) {
+          const failure = await read(...args);
+          captures.push(failure.evidence.incidentId);
+          return failure;
+        },
+        async verify(actual, root) { checks.push(actual); return exactPass(actual, root); },
+      } });
+
+      const after = store.mission().checkpoints;
+      assert.deepEqual(after.find(cp => cp.name === verified.name), historical);
+      if (other) {
+        assert.equal(after.find(cp => cp.name === pending.name)?.repair?.verified, false);
+        assert.deepEqual(checks, []);
+        assert.equal(preparations, 0);
+        assert.deepEqual(fake.exits, [1]);
+        const message = fake.errors.join('\n');
+        assert.match(message, /ambiguous/);
+        assert.ok(message.includes(`${pendingCapture.incidentId}:1`) && message.includes(pendingCapture.capturedAt), message);
+        assert.ok(message.includes(`${other.incidentId}:1`) && message.includes('other-head'), message);
+        assert.match(message, /Restore the checkpoint and its original capture from a backup/);
+        assert.deepEqual(fake.launches, []);
+      } else {
+        assert.equal(preparations, 1, fake.errors.join('\n'));
+        assert.deepEqual(captures, [pendingCapture.incidentId]);
+        assert.deepEqual(checks, [command]);
+        const resumed = after.find(cp => cp.name === pending.name)!;
+        const receipt = verifiedRepairReceipt(resumed);
+        assert.equal(receipt?.verifiedOccurrence.failureEvidenceId, `${pendingCapture.incidentId}:1`);
+        assert.equal(receipt?.verifiedOccurrence.failureRevision, null);
+        assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
+      }
+    });
+  }
+
   test('an older artifact-recovery checkpoint leaves both retained gate captures actionable (TASK-2859.02)', async () => {
     const f = await retainedGateFixture({ olderArtifactRepair: true });
     const artifact = (await f.read()).checkpoints.find(cp => cp.repair?.command === 'artifact-incomplete');

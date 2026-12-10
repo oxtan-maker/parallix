@@ -49,7 +49,6 @@ export interface ExecuteMissionRequest {
    * rule). CLI callers omit it and await the agent in-process.
    */
   readonly detached?: boolean;
-  readonly pinnedAgent?: boolean;
 }
 
 export interface ExecuteMissionResult {
@@ -111,7 +110,7 @@ export class ExecuteMissionService {
       if (!selection) { throw new Error('Could not select an execute agent.'); }
       const selectedRoute = parseAgentRoute(selection);
       const selectedAgent = selectedRoute?.agent ?? selection;
-      const launchRequest = selectedRoute ? { ...request, agentRoute: selectedRoute, pinnedAgent: Boolean(request.agent) } : request;
+      const launchRequest = selectedRoute ? { ...request, agentRoute: selectedRoute } : request;
       activation = await this.synchronizeLifecycle(request.slug, selectedAgent, request.operationId);
       activationAgent = selectedAgent;
       this.emit(request, 1, 'launch', 'preparing execute agent');
@@ -176,8 +175,7 @@ export class ExecuteMissionService {
   private async review(request: ExecuteMissionRequest, prepared: { worktree: string; taskResolution?: TaskFileResolution },
     launch: Pick<AgentLaunchOutcome, 'agent' | 'agentRoute' | 'mappedPrimary'>, resumeExistingReview = false): Promise<void> {
     const { agent } = launch;
-    const strictRoute = request.pinnedAgent !== false && request.agentRoute;
-    const agentRoute = strictRoute || launch.agentRoute;
+    const agentRoute = launch.agentRoute;
     this.emit(request, 3, 'review-preparation', "starting review preparation", agent);
     await this.publishWork(request, 'review', 'preparing agent review', null);
     let preparationFailure: string | null = null;
@@ -189,7 +187,6 @@ export class ExecuteMissionService {
       agentRoute,
       lastImplementerRoute: launch.agentRoute ?? null,
       mappedPrimary: launch.mappedPrimary,
-      ...(agentRoute && !strictRoute ? { pinnedAgent: false } : {}),
       beginReviewPreparation: async () => resumeExistingReview ? { resumeReview: true } : beginReviewPreparation(request.slug,
         { store: this._ports.missionTransitions, lifecycle: new MissionLifecycleService(this._ports.missionTransitions) }),
       prepareImplementationRepair: (diagnostic: string, reason: ReboundReason,
@@ -332,7 +329,6 @@ export class ExecuteMissionService {
       plan,
       taskResolution: prepared.taskResolution,
       preselectedAgent: selectedAgent,
-      pinnedAgent: request.pinnedAgent,
       agentRoute: request.agentRoute,
       detached: request.detached === true,
       // A usage block reroutes the same operation to the next eligible family.

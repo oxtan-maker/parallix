@@ -1,3 +1,4 @@
+import { resolveRebasePrompt } from '../../helpers/rebase-workflow-fixture.js';
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { sharedConflictHarness, run } from '../../helpers/rebase-conflict-fixture.js';
@@ -34,7 +35,7 @@ describe('rebase agent completion', () => {
       detectRebaseState: () => ({ inProgress: active, unmergedFiles: [...files] }),
       startAgent: async (_step, options) => {
         assert.equal(options.sessionPolicy, 'fresh-ephemeral');
-        prompts.push(typeof options.prompt === 'function' ? options.prompt('codex') : options.prompt);
+        prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
         files = prompts.length === 1 ? ['src/later.ts'] : [];
         active = prompts.length < 3;
         return { agent: 'codex', result: { status: 0 } };
@@ -77,7 +78,7 @@ describe('rebase agent completion', () => {
       detectRebaseState: () => ({ inProgress: active, unmergedFiles: [] }),
       getCurrentBranch: () => { if (launched) { active = false; } return 'mission/task-2503'; },
       startAgent: async (_step, options) => {
-        prompts.push(typeof options.prompt === 'function' ? options.prompt('codex') : options.prompt);
+        prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
         if (!launched) { active = true; launched = true; }
         return { agent: 'codex', result: { status: 0 } };
       } });
@@ -104,7 +105,7 @@ describe('rebase agent completion', () => {
         ? { ...OK, stdout: files.map(file => `UU ${file}`).join('\n') }
         : subcommand(args).join(' ') === 'rebase main' ? { failureReason: { version: 1, code: 'git-conflict', source: 'git' }, ...OK, status: 1, stderr: 'CONFLICT (content): Merge conflict in shared.ts' } : OK,
       startAgent: async (_step, options) => {
-        prompts.push(typeof options.prompt === 'function' ? options.prompt('codex') : options.prompt);
+        prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
         files = prompts.length === 2 ? [owned, 'shared.ts'] : [];
         active = prompts.length < 3;
         return { agent: 'codex', result: { status: 0 } };
@@ -131,7 +132,7 @@ describe('rebase agent completion', () => {
         getCurrentBranch: () => branch,
         detectRebaseState: () => ({ inProgress: active, unmergedFiles: files }),
         startAgent: async (_step, options) => {
-          prompts.push(typeof options.prompt === 'function' ? options.prompt('codex') : String(options.prompt));
+          prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
           launches++;
           active = launches === 1 && failure === 'active';
           files = launches === 1 && failure === 'unmerged' ? ['src/shared.ts'] : [];
@@ -164,7 +165,7 @@ describe('rebase agent completion', () => {
       getCurrentBranch: () => branch,
       startAgent: async (_step, options) => {
         launches++;
-        prompts.push(typeof options.prompt === 'function' ? options.prompt('codex') : String(options.prompt));
+        prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
         branch = 'main';
         return { agent: 'codex', result: { status: 0 } };
       },
@@ -201,7 +202,7 @@ describe('rebase agent completion', () => {
     const h = sharedConflictHarness({
       readReviewState: async () => ({ implementer: 'codex', status: 'active', metadata: {} }),
       startAgent: async (_step, options) => {
-        const prompt = String(options.prompt);
+        const prompt = await resolveRebasePrompt(options.prompt, options.agent);
         assert.match(prompt, /npm test/);
         repositoryChecks += 1; // Injected repository verifier succeeds on the repaired tree.
         if (/px integrate .*--dry-run/.test(prompt)) {
@@ -222,7 +223,7 @@ describe('rebase agent completion', () => {
     const h = sharedConflictHarness({
       readReviewState: async () => ({ implementer: 'codex', status: 'active' }),
       startAgent: async (_step, options) => {
-        assert.match(String(options.prompt), /do not report completion until it passes/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /do not report completion until it passes/);
         return { agent: 'codex', result: { status: 1 } };
       },
       isForgejoReviewEnabled: () => true,

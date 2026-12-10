@@ -1,15 +1,14 @@
 import type { AgentLaunchResult } from './agent-launch-result.js';
 
 /** The repair kernel's agent-launch boundary, supplied by composition. */
-export interface ReboundLaunchOptions extends Record<string, unknown> {
-  prompt: string | ((agent: string) => string);
+export interface ReboundLaunchOptions<PromptResult = string> extends Record<string, unknown> {
+  prompt: string | ((_agent: string) => PromptResult);
   agent?: string;
   agentRoute?: import('../../domain/agents.js').AgentRoute;
   worktree?: string;
   slug?: string;
   role?: string;
   exclude?: string[];
-  pinnedAgent?: boolean;
   sessionPolicy?: import('../../domain/session.js').SessionLaunchPolicy;
 }
 

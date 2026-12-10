@@ -12,7 +12,6 @@ import crypto from 'node:crypto';
 
 import { SqliteDatabaseAdapter, type Migration } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMeasurementStore } from '../../../src/adapters/sqlite/measurement-store.js';
-import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { resolveDatabasePath, verifyDatabasePathIsolation } from '../../../src/adapters/sqlite/database-path-resolver.js';
 import { initOperatorState, clearOperatorStateCache, clearOperatorStateCacheSync } from '../../../src/adapters/sqlite/adapter-factory.js';
@@ -23,8 +22,7 @@ import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 // ---------------------------------------------------------------------------
 
 function createTempDir(name: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `parallix-sqlite-test-${name}-`));
-  return dir;
+  return registeredMkdtemp(`parallix-sqlite-test-${name}-`);
 }
 
 function cleanupTempDir(dir: string): void {
@@ -39,8 +37,25 @@ function createTempDb(): { db: SqliteDatabaseAdapter; dir: string; dbPath: strin
   const dir = createTempDir('db');
   const dbPath = path.join(dir, 'test.db');
   const db = new SqliteDatabaseAdapter();
-  db.open({ path: dbPath }).catch(() => {});
+  db.openSync({ path: dbPath });
   return { db, dir, dbPath };
+}
+
+function openMemoryDb(): SqliteDatabaseAdapter {
+  const db = new SqliteDatabaseAdapter();
+  db.openSync({ path: ':memory:' });
+  return db;
+}
+
+async function writeMigrationFixture(dbPath: string, migrations: readonly Migration[]): Promise<void> {
+  // Build historical schema state in memory so only the upgrade under test incurs disk backups.
+  const db = openMemoryDb();
+  try {
+    await new SqliteMigrationRunner(db).applyPending(migrations);
+    await db.execute('VACUUM INTO ?;', [dbPath]);
+  } finally {
+    await db.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +258,7 @@ describe("SQLite schema and migration runner", () => {
   });
 
   it('applies clean-install migrations from scratch', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -281,12 +296,11 @@ describe("SQLite schema and migration runner", () => {
       assert.deepEqual(await columns('operational_history'), ['id', 'event_type', 'event_data', 'created_at']);
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
   it('idempotent re-run of already-applied migrations', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -300,12 +314,11 @@ describe("SQLite schema and migration runner", () => {
       assert.equal(applied2.length, applied1.length, 'Second run should apply no new migrations');
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
   it('detects checksum mismatch for modified migration', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -334,7 +347,6 @@ describe("SQLite schema and migration runner", () => {
       assert.ok(errorThrown, 'Should throw on checksum mismatch');
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
@@ -346,7 +358,7 @@ describe("SQLite schema and migration runner", () => {
     ['the pre-Sonar checksum for migration 0038 (TASK-2742)', '0038-success-criterion-identity', '674db493a344c3d3ffd5c0d9e4eca5f51672d442e9c591380a0ba0888ca9ed3c'],
   ] as const) {
     it(`accepts ${label} without rewriting it`, async () => {
-      const { db, dir } = createTempDb();
+      const db = openMemoryDb();
       try {
         const runner = new SqliteMigrationRunner(db);
         const migrations = loadDefaultMigrations();
@@ -366,13 +378,12 @@ describe("SQLite schema and migration runner", () => {
         }
       } finally {
         await db.close();
-        cleanupTempDir(dir);
       }
     });
   }
 
   it('previous-schema upgrade applies pending migrations only', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -389,18 +400,34 @@ describe("SQLite schema and migration runner", () => {
       assert.equal(applied2[1].id, '0002-import-history');
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
-  it('pre-retirement operator database drops retired provenance and keeps shared import history usable', async () => {
-    const { db, dir } = createTempDb();
+  it('pre-retirement operator database drops retired provenance and preserves historical import records', async () => {
+    const dir = createTempDir('pre-retirement');
+    const dbPath = path.join(dir, 'test.db');
+    const fixture = openMemoryDb();
+    const db = new SqliteDatabaseAdapter();
     try {
       const migrations = loadDefaultMigrations();
       const preRetirement = migrations.filter((migration) => migration.id !== '0017-retire-mission-import-provenance');
       assert.equal(preRetirement.length, migrations.length - 1, 'fixture withholds only the retirement migration');
-      await new SqliteMigrationRunner(db).applyPending(preRetirement);
-      await db.execute(
+      await new SqliteMigrationRunner(fixture).applyPending(preRetirement);
+      const historicalRecord = {
+        id: 1,
+        source_path: path.join(dir, 'agents.local.json'),
+        digest: 'a'.repeat(64),
+        imported_count: 2,
+        skipped_count: 1,
+        imported_at: '2026-07-20T12:00:00Z',
+        backup_path: path.join(dir, 'agents.local.json.bak'),
+      };
+      await fixture.execute(
+        `INSERT INTO import_history (id, source_path, digest, imported_count, skipped_count, imported_at, backup_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?);`,
+        Object.values(historicalRecord),
+      );
+      await fixture.execute(
         `CREATE TABLE import_mission_versions (
            import_id INTEGER NOT NULL REFERENCES import_history(id) ON DELETE CASCADE,
            mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
@@ -408,6 +435,8 @@ describe("SQLite schema and migration runner", () => {
            PRIMARY KEY (import_id, mission_id)
          );`,
       );
+      await fixture.execute('VACUUM INTO ?;', [dbPath]);
+      await db.open({ path: dbPath });
       assert.equal(
         (await db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='import_mission_versions';")).length,
         1,
@@ -421,18 +450,17 @@ describe("SQLite schema and migration runner", () => {
         'retired provenance is removed on upgrade',
       );
 
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({ blocklist: { codex: true } }));
-      await new SqliteImporter(db).importLegacyBlocklist(sourcePath);
-      assert.equal((await new SqliteImporter(db).getImportHistory(sourcePath)).length, 1, 'shared import history remains usable');
+      const history = await db.query('SELECT * FROM import_history;');
+      assert.deepEqual(history.map(row => ({ ...row })), [historicalRecord]);
     } finally {
+      await fixture.close();
       await db.close();
       cleanupTempDir(dir);
     }
   });
 
   it('migration ledger records version, checksum, and timestamp', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -452,12 +480,11 @@ describe("SQLite schema and migration runner", () => {
       }
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
   it('getCurrentVersion returns highest applied migration ID', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       const migrations = loadDefaultMigrations();
@@ -478,14 +505,13 @@ describe("SQLite schema and migration runner", () => {
       assert.equal(await runner.getCurrentVersion(), highestId);
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
   // --- Schema correctness ---
 
   it('schema maps all six operator-local domains', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       await runner.applyPending(loadDefaultMigrations());
@@ -507,12 +533,11 @@ describe("SQLite schema and migration runner", () => {
       assert.ok(tableNames.includes('missions'), 'Domain: Mission aggregate (from migration 0004)');
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
   it('schema contains no secret/credential/password/token/api_key columns', async () => {
-    const { db, dir } = createTempDb();
+    const db = openMemoryDb();
     try {
       const runner = new SqliteMigrationRunner(db);
       await runner.applyPending(loadDefaultMigrations());
@@ -542,7 +567,6 @@ describe("SQLite schema and migration runner", () => {
       }
     } finally {
       await db.close();
-      cleanupTempDir(dir);
     }
   });
 
@@ -607,39 +631,43 @@ describe("SQLite schema and migration runner", () => {
 
   it('initOperatorState opens database and applies migrations', async () => {
     const home = createTempDir('home');
+    const dbPath = resolveDatabasePath({ home });
+    const migrations = loadDefaultMigrations();
     try {
-      const adapter = await initOperatorState({ homeDir: home });
-      try {
-        assert.ok(adapter.db.isOpen(), 'Database should be open');
-        assert.ok(adapter.db.getPath(), 'Database should have a path');
-
-        const tables = await adapter.db.query<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
-        );
-        const tableNames = tables.map((t) => t.name);
-        assert.ok(tableNames.includes('agent_blocklist'), 'Schema should be applied');
-      } finally {
-        await adapter.db.close();
-      }
+      const pending = migrations.at(-1);
+      assert.ok(pending);
+      await writeMigrationFixture(dbPath, migrations.slice(0, -1));
+      const { db, migrations: runner } = await initOperatorState({ homeDir: home });
+      assert.ok(db.isOpen(), 'Database should be open');
+      assert.equal(db.getPath(), dbPath);
+      const applied = await runner.getAppliedMigrations();
+      assert.equal(applied.length, migrations.length);
+      assert.equal(applied.find(entry => entry.id === pending.id)?.checksum, pending.checksum);
+      const tables = await db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table';");
+      assert.ok(tables.some(table => table.name === 'agent_blocklist'), 'Schema should be applied');
     } finally {
+      await clearOperatorStateCache();
       cleanupTempDir(home);
     }
   });
 
   it('initOperatorState creates backup before irreversible migration', async () => {
     const home = createTempDir('home');
+    const dbPath = resolveDatabasePath({ home });
+    const migrations = loadDefaultMigrations().slice(0, 2);
+    const backup = new SqliteDatabaseAdapter();
     try {
-      const adapter = await initOperatorState({ homeDir: home });
-      try {
-        const dbPath = adapter.db.getPath()!;
-        // After first run, backup files should exist for irreversible migrations
-        const dirContents = fs.readdirSync(path.dirname(dbPath));
-        const backupFiles = dirContents.filter((f) => f.includes('.bak.'));
-        assert.ok(backupFiles.length > 0, 'Should have created backup files for irreversible migrations');
-      } finally {
-        await adapter.db.close();
-      }
+      await writeMigrationFixture(dbPath, migrations.slice(0, 1));
+      const { migrations: runner } = await initOperatorState({ homeDir: home, migrations });
+      assert.equal((await runner.getAppliedMigrations()).length, 2);
+      const backups = fs.readdirSync(home).filter(file => file.startsWith(`${path.basename(dbPath)}.bak.`));
+      assert.equal(backups.length, 1);
+      await backup.open({ path: path.join(home, backups[0]), readOnly: true });
+      const ledger = await new SqliteMigrationRunner(backup).getAppliedMigrations();
+      assert.deepEqual(ledger.map(entry => entry.id), [migrations[0].id]);
     } finally {
+      await backup.close();
+      await clearOperatorStateCache();
       cleanupTempDir(home);
     }
   });
@@ -672,6 +700,7 @@ describe("SQLite schema and migration runner", () => {
         }
       };
       try {
+        await writeMigrationFixture(dbPath, migrations.slice(0, -1));
         await initialize(migrations);
         await db.open({ path: dbPath });
         assert.equal((await new SqliteMigrationRunner(db).getAppliedMigrations()).length, migrations.length);
@@ -703,45 +732,39 @@ describe("SQLite schema and migration runner", () => {
   // --- Singleton cache: shared connection per database path ---
 
   it('initOperatorState returns the same cached adapter for repeated calls on the same path', async () => {
-    await clearOperatorStateCache();
     const home = createTempDir('home');
     try {
-      const first = await initOperatorState({ homeDir: home });
-      const second = await initOperatorState({ homeDir: home });
+      const first = await initOperatorState({ homeDir: home, migrations: [] });
+      const second = await initOperatorState({ homeDir: home, migrations: [] });
       assert.strictEqual(first, second, 'Repeated calls must return the same cached instance');
       assert.strictEqual(first.db.getPath(), second.db.getPath(), 'Cached adapter must share database path');
     } finally {
+      await clearOperatorStateCache();
       cleanupTempDir(home);
     }
   });
 
   it('clearOperatorStateCacheSync closes initialized cached adapters for process exit', async () => {
-    await clearOperatorStateCache();
     const home = createTempDir('sync-close');
     try {
-      const adapter = await initOperatorState({ homeDir: home });
+      const adapter = await initOperatorState({ homeDir: home, migrations: [] });
       assert.ok(adapter.db.isOpen(), 'Database should be open before process-exit close');
 
       clearOperatorStateCacheSync();
 
       assert.equal(adapter.db.isOpen(), false, 'Synchronous cache close must close the initialized database');
     } finally {
+      await clearOperatorStateCache();
       cleanupTempDir(home);
     }
   });
 
   it('initOperatorState creates separate cached adapters for different home directories', async () => {
-    await clearOperatorStateCache();
     const homeA = createTempDir('home-a');
     const homeB = createTempDir('home-b');
     try {
-      const adapterA = await initOperatorState({ homeDir: homeA });
-      // Cache identity needs two real databases, not two full schema builds.
-      // Back up the freshly migrated first database into the second home;
-      // initialization still opens and validates that independent database.
-      const snapshot = await adapterA.db.backup();
-      fs.copyFileSync(snapshot, resolveDatabasePath({ home: homeB }));
-      const adapterB = await initOperatorState({ homeDir: homeB });
+      const adapterA = await initOperatorState({ homeDir: homeA, migrations: [] });
+      const adapterB = await initOperatorState({ homeDir: homeB, migrations: [] });
       assert.notStrictEqual(adapterA, adapterB, 'Different home dirs must yield different adapters');
       assert.notStrictEqual(adapterA.db.getPath(), adapterB.db.getPath(), 'Different home dirs must have different database paths');
     } finally {
@@ -752,26 +775,19 @@ describe("SQLite schema and migration runner", () => {
   });
 
   it('initOperatorState evicts cache entry on initialization failure', async () => {
-    await clearOperatorStateCache();
-    // Use a file path as homeDir — resolveDatabasePath treats it as a directory
-    // and the database open fails because the path is a file, not a directory.
-    const badHome = path.join(os.tmpdir(), `parallix-bad-home-${Date.now()}`);
-    fs.writeFileSync(badHome, 'not a directory');
+    const dir = createTempDir('cache-failure');
+    const home = path.join(dir, 'home');
     try {
-      await assert.rejects(
-        initOperatorState({ homeDir: badHome }),
-        /database|open|path/i,
-      );
-      // Cache must be evicted so a subsequent call with a valid path works.
-      const goodHome = createTempDir('good-home');
-      try {
-        const adapter = await initOperatorState({ homeDir: goodHome });
-        assert.ok(adapter.db.isOpen(), 'Subsequent call with valid path must succeed after cache eviction');
-      } finally {
-        cleanupTempDir(goodHome);
-      }
+      // A file at the home path prevents SQLite from creating the database inside it.
+      fs.writeFileSync(home, 'not a directory');
+      await assert.rejects(initOperatorState({ homeDir: home, migrations: [] }), /database|open|path/i);
+      fs.rmSync(home);
+
+      const adapter = await initOperatorState({ homeDir: home, migrations: [] });
+      assert.ok(adapter.db.isOpen(), 'Retry of the same path should succeed after cache eviction');
     } finally {
-      fs.rmSync(badHome, { force: true });
+      await clearOperatorStateCache();
+      cleanupTempDir(dir);
     }
   });
 
@@ -850,7 +866,7 @@ describe("SQLite schema and migration runner", () => {
 });
 
 it('migrates checkpoint evidence losslessly with unknown legacy metadata (TASK-2742)', async () => {
-  const { db, dir } = createTempDb();
+  const db = openMemoryDb();
   try {
     const migrations = loadDefaultMigrations();
     const runner = new SqliteMigrationRunner(db);
@@ -872,11 +888,11 @@ it('migrates checkpoint evidence losslessly with unknown legacy metadata (TASK-2
     assert.equal(rows[0]!.mission_revision, null);
     await runner.applyPending(migrations);
     assert.equal((await db.query("SELECT * FROM mission_checkpoint_versions WHERE mission_id = 'legacy'")).length, 1);
-  } finally { await db.close(); cleanupTempDir(dir); }
+  } finally { await db.close(); }
 });
 
 it('assigns legacy criterion IDs only on exact text matches (TASK-2742)', async () => {
-  const { db, dir } = createTempDb();
+  const db = openMemoryDb();
   try {
     const migrations = loadDefaultMigrations();
     const runner = new SqliteMigrationRunner(db);
@@ -905,11 +921,11 @@ it('assigns legacy criterion IDs only on exact text matches (TASK-2742)', async 
     assert.equal(JSON.parse(state[0]!.state_json).successCriteria, null, 'round-time criteria cannot be reconstructed from current text');
     await runner.applyPending(migrations);
     assert.deepEqual(await db.query("SELECT criterion_id FROM mission_success_criteria WHERE mission_id = 'identity'"), criteria);
-  } finally { await db.close(); cleanupTempDir(dir); }
+  } finally { await db.close(); }
 });
 
 it('cuts execution activity over once while preserving correlated history (TASK-2822)', async () => {
-  const { db, dir } = createTempDb();
+  const db = openMemoryDb();
   try {
     const migrations = loadDefaultMigrations().filter(m => m.id <= '0042-execution-activity');
     const runner = new SqliteMigrationRunner(db);
@@ -973,5 +989,5 @@ it('cuts execution activity over once while preserving correlated history (TASK-
     await db.execute('INSERT INTO workflow_operations VALUES (?, ?, ?, ?, ?, ?, ?)', ['new', 'repo', operation.missionId, 'new', 0, 'executing', '{}']);
     await assert.rejects(() => db.execute('INSERT INTO workflow_operations VALUES (?, ?, ?, ?, ?, ?, ?)',
       ['competing', 'repo', operation.missionId, 'other', 0, 'accepted', '{}']), /UNIQUE/);
-  } finally { await db.close(); cleanupTempDir(dir); }
+  } finally { await db.close(); }
 });

@@ -1,5 +1,5 @@
 // Historical regression provenance: TASK-2294.
-import { describe, it } from 'node:test';
+import { before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import os from 'node:os';
 import { SqliteDatabaseAdapter, type SqlParameter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteBlocklistRepository } from '../../../src/adapters/sqlite/blocklist-repository.js';
-import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
+import { copyMigratedSchema, prepareMigratedSchema } from '../../fixtures/migrated-database.js';
 import { SqliteUsageRepository } from '../../../src/adapters/sqlite/usage-repository.js';
 import { SqliteKnownRepositoriesRepository } from '../../../src/adapters/sqlite/repository-repository.js';
 import { SqliteUIPreferencesRepository } from '../../../src/adapters/sqlite/ui-preferences-repository.js';
@@ -56,10 +56,12 @@ async function createDbWithSchema(options?: { migrations?: ReturnType<typeof loa
   // Repository contracts use real SQLite. Use a file when the case needs
   // to reopen it, attach a second connection, or exercise the upgrade path.
   const dbPath = options?.fileBacked ? path.join(dir, 'test.db') : ':memory:';
+  // A file-backed case on the current schema copies it instead of migrating again.
+  const copied = options?.fileBacked && !options.migrations;
+  if (copied) copyMigratedSchema(dbPath);
   const db = new SqliteDatabaseAdapter();
   await db.open({ path: dbPath });
-  const runner = new SqliteMigrationRunner(db);
-  await runner.applyPending(options?.migrations ?? loadDefaultMigrations());
+  if (!copied) await new SqliteMigrationRunner(db).applyPending(options?.migrations ?? loadDefaultMigrations());
   return { db, dir, dbPath };
 }
 
@@ -79,6 +81,8 @@ async function seedUsage(db: SqliteDatabaseAdapter, records: readonly UsageRecor
 // ---------------------------------------------------------------------------
 
 describe("SQLite repository contract", () => {
+  before(prepareMigratedSchema);
+
   it('implements the six application-owned capability contracts', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
@@ -258,12 +262,7 @@ describe("SQLite repository contract", () => {
         await repo.save({ agent: 'codex', blocked: true, route });
       }
 
-      const legacyFile = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(legacyFile, JSON.stringify({ blocklist: { codex: true } }));
-      const importer = new SqliteImporter(db);
-      assert.deepEqual((await importer.importLegacyBlocklist(legacyFile)).imported, ['codex']);
-      assert.deepEqual((await importer.importLegacyBlocklist(legacyFile)).unchanged, ['codex']);
-      await importer.importBlocklist(legacyFile);
+      await repo.save({ agent: 'codex', blocked: true });
       await repo.save({ agent: 'Codex', blocked: true });
 
       await repo.deleteByAgent('codex', primary);
@@ -835,7 +834,7 @@ describe("SQLite repository contract", () => {
 
   // --- Domain entity mapping ---
 
-  it('blocklist maps to AgentBlock domain entity fields', async () => {
+  it('blocklist maps AgentBlock fields and preserves sub-hour expiry (TASK-2871)', async () => {
     const { db, dir } = await createDbWithSchema();
     try {
       const repo = new SqliteBlocklistRepository(db);
@@ -844,10 +843,11 @@ describe("SQLite repository contract", () => {
       // SQL stores: blocked (bool), until (string), reason (string)
       // Mapping: blocked=false -> kind='none'; blocked=true, no until -> kind='indefinite';
       //          blocked=true, with until -> kind='until'
+      const until = '2026-08-01T12:05:00.250Z';
       await repo.save({
         agent: 'claude',
         blocked: true,
-        until: '2026-08-01 12',
+        until,
         reason: 'scheduled maintenance',
       });
 
@@ -855,7 +855,7 @@ describe("SQLite repository contract", () => {
       assert.ok(entry);
       assert.equal(entry.agent, 'claude');
       assert.equal(entry.blocked, true);
-      assert.equal(entry.until, '2026-08-01 12');
+      assert.equal(entry.until, until);
       assert.equal(entry.reason, 'scheduled maintenance');
     } finally {
       await db.close();

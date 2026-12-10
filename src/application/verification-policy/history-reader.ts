@@ -41,8 +41,9 @@ export async function readVerificationHistory(ports: PolicyHistoryPorts, scope: 
     }
     const unknowns = new Set<string>(), diagnostics: ObservationDiagnostic[] = [];
     observedRebases({ repositoryId: scope.repositoryId, history: rebaseRows, operations }, unknowns, diagnostics);
-    if (unknowns.size || diagnostics.length) {
-      return { ok: false, failure: { kind: 'unmodelled-history', message: [...unknowns, ...diagnostics.map(item => item.message)].join('; ') } };
+    const blocking = diagnostics.filter(item => item.code !== 'rebase-operation-id-missing');
+    if (unknowns.size || blocking.length) {
+      return { ok: false, failure: { kind: 'unmodelled-history', message: [...unknowns, ...blocking.map(item => item.message)].join('; ') } };
     }
     const review = loaded.mission.review ?? null;
     const testsRuns = settledTestsRuns(scope, testStarts, testOutcomes);

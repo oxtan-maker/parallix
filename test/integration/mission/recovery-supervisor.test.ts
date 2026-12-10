@@ -639,7 +639,7 @@ test('a recovery launch is attributed, so mission usage does not under-report it
     'recovery uses the common mutating-agent confinement path');
   assert.match(launchRecovery, /services\.mission\?\.store\.load\(missionId\(request\.missionId\)\)[\s\S]*?agent: assignedAgent/,
     'recovery starts with the mission authority\'s assigned implementer family');
-  assert.doesNotMatch(launchRecovery, /pinnedAgent:\s*true/,
+  assert.doesNotMatch(launchRecovery, /requireMutatingOwner:\s*true/,
     'the normal unavailable and usage-limit family fallback remains available');
   assert.doesNotMatch(launchRecovery, /allowUnsandboxedMutation/,
     'lead recovery cannot bypass bubblewrap or the native-sandbox fallback policy');

@@ -5,11 +5,13 @@ import { workflowFailureSummary, type WorkflowFailureFacts } from '../applicatio
 import { stripTerminalControl } from '../application/run-history.js';
 import { parseReviewCliRequest } from '../interfaces/cli/review.js';
 import { parseIntegrateCliRequest } from '../interfaces/cli/integrate.js';
+import { parseRebaseCliRequest } from '../interfaces/cli/rebase.js';
 import { randomUUID } from 'node:crypto';
 import type { Command } from '../interfaces/cli/runtime.js';
 import type { ProductionApplicationServices } from './application-services.js';
 import type { ProductionCapabilities } from './production-capabilities.js';
-import { assertWorkflowControl, hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
+import { assertWorkflowControl, authorizeMissionWrite, authorizedOperationGeneration, authorizedOperationId,
+  hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { inferSlug } from '../adapters/filesystem/mission-utils.js';
 import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from '../application/controller/board-command.js';
 import { correlateReviewAdmissionCapture } from './mission-terminal.js';
@@ -24,8 +26,12 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
       if (bypassOwnership(command, args)) {
         return original(args, options);
       }
-      const slug = inferSlug(command === 'review' ? reviewRequest?.explicitSlug : args[0]?.startsWith('-') ? undefined : args[0]);
+      const slug = workflowCliSlug(command, args, reviewRequest?.explicitSlug);
       if (!slug) { return original(args, options); }
+      if (command === 'rebase' && hasMissionWriteAuthorization()) {
+        await assertDirectRebaseOwner(slug);
+        return original(args, options);
+      }
       // Review runs under a detached owner. Losing its observer must not fence
       // the reviewer; explicit stop retains shutdown authority.
       const cancellation = { requested: false, stopOwnedWorkflow: command !== 'review' };
@@ -38,6 +44,12 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
       let failed = true;
       try {
         graph = await open();
+        if (command === 'rebase' && hasMissionWriteAuthorization()) {
+          await assertDirectRebaseOwner(slug);
+          const result = await original(args, options);
+          failed = false;
+          return result;
+        }
         await dispatchOwnedCli(command, args, slug, graph, cancellation,
           operatorInvocation, options.operatorInvocation === false);
         failed = false;
@@ -64,6 +76,12 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
       finally { process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
     }
   };
+}
+
+function workflowCliSlug(command: string, args: string[], reviewSlug?: string): string | null {
+  if (command === 'review') { return inferSlug(reviewSlug); }
+  if (command === 'rebase') { return inferSlug(parseRebaseCliRequest(args).explicitSlug); }
+  return inferSlug(args[0]?.startsWith('-') ? undefined : args[0]);
 }
 
 async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integrate', args: string[], slug: string, graph: ProductionApplicationServices,
@@ -104,9 +122,22 @@ async function settleOwnedCliDispatch(presentation: ProductionCapabilities, slug
 }
 
 function bypassOwnership(command: string, args: readonly string[]): boolean {
+  if (command === 'rebase') { return args.includes('--help'); }
   return hasMissionWriteAuthorization() || args.includes('--help') || args.includes('--dry-run')
     || command === 'integrate' && args.includes('--recover-landed')
     || command === 'review' && !['enter', 'submit'].includes(reviewOperation(args));
+}
+
+async function assertDirectRebaseOwner(slug: string): Promise<void> {
+  const guidance = `Run px rebase ${slug} from the repository outside the inherited workflow, or inspect px status ${slug}.`;
+  const generation = authorizedOperationGeneration();
+  if (!authorizedOperationId()?.trim() || generation === null || !Number.isSafeInteger(generation) || generation < 1) {
+    throw new Error(`Rebase ${slug} requires a workflow operation ID and generation. ${guidance}`);
+  }
+  try { await authorizeMissionWrite(slug); }
+  catch (error) {
+    throw new Error(`Rebase ${slug} could not verify workflow ownership: ${error instanceof Error ? error.message : String(error)}. ${guidance}`);
+  }
 }
 function workflowKind(command: string): 'draft:create' | 'integrate:merge' | 'rebase:run' | 'review:submit' {
   if (command === 'draft') { return 'draft:create'; }

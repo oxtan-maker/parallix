@@ -51,8 +51,6 @@ function loopDeps(worktree: string, configuration: ParallixConfiguration, sessio
     step: 'review',
     opts: { prompt: 'continue the review' },
     exclude: [],
-    pinnedAgent: true,
-    agentOverride: undefined,
     log: () => {},
     // prepareLaunch never selects or gates; the selection is supplied directly.
     selectAgentFn: undefined as unknown as StartAgentLoopDeps['selectAgentFn'],
@@ -73,7 +71,6 @@ function loopDeps(worktree: string, configuration: ParallixConfiguration, sessio
     stdinPolicy: 'ignore',
     unrefChild: true,
     allowUnsandboxedMutation: false,
-    refuseFallbackWhenPinned: () => {},
     runtimeBlockContext: async () => ({ exclude: new Set<string>(), allEligibleBlocked: false, blockedEligible: [], eligible: [], blocked: new Set<string>() }),
   };
 }

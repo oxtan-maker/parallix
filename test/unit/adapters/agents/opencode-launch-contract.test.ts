@@ -694,7 +694,7 @@ test('a recommended route at draft and review assembles its provider/model and f
   let blocked = false;
   const options = {
     configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, prompt: 'route prompt', log: () => {},
-    agent: agentRoute.agent, agentRoute, pinnedAgent: false, assertAgentSupportedFn: () => {},
+    agent: agentRoute.agent, agentRoute, assertAgentSupportedFn: () => {},
     runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['opencode', 'claude'], tried, new Set()),
     selectAgentFn: () => 'claude',
     isAgentBlockedFn: (_family, route) => blocked && route?.model === agentRoute.model,

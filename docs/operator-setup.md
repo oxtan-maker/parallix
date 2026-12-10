@@ -672,6 +672,13 @@ branch, completed sequencer, no conflicts and the expected base ancestry. Nested
 hooks can reuse an active mutation resource; a nested wait on a different held
 resource stops with a diagnostic rather than deadlocking.
 
+Direct `px rebase <slug>` uses the Mission's workflow operation and records the
+operation ID and generation with each rebase observation. The same applies when
+you run `px rebase` from the Mission worktree. If Parallix cannot verify ownership,
+it stops before changing Git or recording a rebase observation. Inspect
+`px status <slug>` and retry from the repository outside any stale or ownerless
+inherited workflow.
+
 An ordinary failure after `px rebase` starts records a failed rebase outcome
 before the command exits. FLOW can distinguish that outcome from an interrupted
 rebase with unfinished recovery state. A preflight rejection before claim
@@ -710,13 +717,17 @@ Parallix withdraws that evidence and requires a fresh recording. Missing repair
 evidence or a contract blocker requires recovery before integration.
 
 When `px review` resumes a retained gate repair through its authorized verifier,
-it reads the checkpoint's original failure. A passing exact rerun can also
+it reads the checkpoint's original failure. For a legacy checkpoint without a
+failure identity, it uses the one matching capture that no other checkpoint
+claims. A passing exact rerun can also
 cover open checkpoints for the same command, worktree and repair authority
 when each checkpoint's own retained failure matches. Review reuses the receipt
 on later entries. If the implementer returns before recording fresh evidence,
 review names the checkpoint in its next repair attempt and waits for evidence
 before rerunning the gate. If a selected capture has expired, is ambiguous, or has a
-different identity, review stops and names the outstanding checkpoint.
+different identity, review stops and names the outstanding checkpoint. If several
+captures still match, review lists their incident IDs and revisions or timestamps
+to help the operator restore the original evidence from backup.
 
 This resume behavior also applies to captured repairs for configured gates
 outside the Mission's declared gates. Review preparation requires fix
@@ -787,6 +798,14 @@ When the pinned policy cannot select a verification action, `px review` stops
 before starting tests, a reviewer, a human review request, or integration
 admission. It reports `POMDP could not select verification` with the available
 failure reason and exits with status 1.
+
+Older rebase observations without an operation ID stay in retained history and
+appear in FLOW diagnostics with their Mission, rebase stage and source. The policy
+can still select an action with those observations present. A named operation
+whose generation is missing or mismatched can still cause
+`history-unmodelled-history`. Each autonomous entry that encounters that failure
+stops before charging a review action. Use the diagnostic to locate the retained
+observation. Once the issue is resolved, retry `px review <slug>`.
 
 `px review <slug> --submit-review approve` records the human pass on the current
 round and revision and returns to POMDP. `px integrate <slug>` can record the same

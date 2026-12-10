@@ -45,6 +45,7 @@ import {
   MAX_RECOVERY_EVIDENCE_INCIDENTS,
   RECOVERY_EVIDENCE_RETENTION_MS,
   parseRecoveryEvidenceId,
+  recoveryEvidenceId,
 } from './recovery-evidence-types.js';
 import type {
   RecoveryEvidenceErrorKind,
@@ -423,28 +424,32 @@ function lookupStoredCapture({ cwd, missionId, incidentId, attempt = 1, now = ()
 
 /** Resolve an exact capture, or read every incident's original for a legacy checkpoint. */
 export function lookupRetainedRecoveryEvidence(options: {
-  cwd: string; missionId: string; command: string; failureEvidenceId?: string;
+  cwd: string; missionId: string; command: string; failureEvidenceId?: string; claimedEvidenceIds?: readonly string[];
 }): RecoveryEvidenceLookup {
   const { cwd, missionId, command, failureEvidenceId } = options;
   const fs = requireFileSystem();
-  const identity = failureEvidenceId === undefined ? legacyOriginal(options, fs) : parseRecoveryEvidenceId(failureEvidenceId);
-  if (!identity || typeof identity === 'string') { return { ok: false, error: identity ?? 'malformed' }; }
-  const lookup = lookupStoredCapture({ cwd, missionId, ...identity }, fs);
+  const originals = failureEvidenceId === undefined ? legacyOriginals(options, fs) : [];
+  const unclaimed = originals.filter(ref => !options.claimedEvidenceIds?.includes(recoveryEvidenceId(ref)));
+  if (failureEvidenceId === undefined && unclaimed.length !== 1) {
+    return { ok: false, error: unclaimed.length ? 'ambiguous' : 'missing',
+      matchingOriginals: unclaimed.length ? unclaimed : originals };
+  }
+  const identity = failureEvidenceId === undefined ? unclaimed[0] : parseRecoveryEvidenceId(failureEvidenceId);
+  if (!identity) { return { ok: false, error: 'malformed' }; }
+  const lookup = lookupStoredCapture({ cwd, missionId, incidentId: identity.incidentId, attempt: identity.attempt }, fs);
   const evidence = lookup.evidence;
   if (evidence && (evidence.incidentId !== identity.incidentId || evidence.attempt !== identity.attempt
     || evidence.command !== command || evidence.cwd !== cwd)) { return { ok: false, error: 'malformed' }; }
-  return lookup;
+  return lookup.ok ? lookup : { ...lookup, matchingOriginals: unclaimed };
 }
 
-function legacyOriginal({ cwd, missionId, command }: { cwd: string; missionId: string; command: string }, fs: RecoveryFileSystem) {
-  const originals = listIncidentDirs(cwd, missionId, fs).flatMap(dir => {
+function legacyOriginals({ cwd, missionId, command }: { cwd: string; missionId: string; command: string }, fs: RecoveryFileSystem) {
+  return listIncidentDirs(cwd, missionId, fs).flatMap(dir => {
     const id = path.basename(dir);
     const original = readOneMetadata(metadataPath(cwd, missionId, id, 1), fs);
     return original?.incidentId === id && original.attempt === 1 && original.command === command && original.cwd === cwd
       ? [original] : [];
   });
-  return originals.length === 1 ? { incidentId: originals[0].incidentId, attempt: 1 }
-    : originals.length ? 'ambiguous' as const : 'missing' as const;
 }
 
 /** Bounded list of the most recent records across all incidents. */

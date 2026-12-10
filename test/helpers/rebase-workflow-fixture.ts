@@ -37,3 +37,8 @@ export function rebaseWorkflowFixture(overrides: Partial<RebaseWorkflowPort> = {
     ...overrides,
   };
 }
+
+/** Provider doubles resolve a per-attempt prompt at the same boundary as startAgent. */
+export async function resolveRebasePrompt(prompt: unknown, agent: unknown): Promise<string> {
+  return typeof prompt === 'function' ? await prompt(String(agent)) : String(prompt);
+}

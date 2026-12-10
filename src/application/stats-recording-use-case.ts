@@ -144,6 +144,7 @@ function mergeObserved(existing: unknown, incoming: unknown, combine: (a: string
 
 function mergeStageRows(existing: StatsRow, incoming: StatsRow): StatsRow {
   const merged = { ...existing, ...incoming,
+    runId: incoming.runId ?? existing.runId,
     provider: mergeLabel(observed(existing.provider) ? String(existing.provider) : '',
       observed(incoming.provider) ? String(incoming.provider) : ''),
     // Identity includes the model, so a merged pair always shares one concrete model.

@@ -302,17 +302,17 @@ test('DraftWorkflowAbortedError is the typed abort the use case throws', async (
 });
 
 
-test('board refinement carries explicit family through typed entry and pins its launch', async () => {
+test('board refinement carries explicit family through typed entry and requires it for launch', async () => {
   const { controller, workflow } = makeController();
-  const result = await controller.dispatch(makeRequest({ agent: 'custom-family', pinnedAgent: true }));
+  const result = await controller.dispatch(makeRequest({ agent: 'custom-family', preferredAgent: true }));
   assert.equal(result.status, 'completed');
-  assert.deepEqual(workflow.preflightArgs, [{ args: ['task-2427', '--agent', 'custom-family'], options: { pinnedAgent: true } }]);
+  assert.deepEqual(workflow.preflightArgs, [{ args: ['task-2427', '--agent', 'custom-family'], options: {} }]);
 });
 
-test('board refinement carries an exact route unpinned so a blocked route falls back to another agent (TASK-2892.02)', async () => {
+test('board refinement carries an exact route with fallback enabled so a blocked route falls back to another agent (TASK-2892.02)', async () => {
   const { controller, workflow } = makeController();
   const agentRoute = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
-  const result = await controller.dispatch(makeRequest({ agent: 'opencode', agentRoute, pinnedAgent: true }));
+  const result = await controller.dispatch(makeRequest({ agent: 'opencode', agentRoute, preferredAgent: true }));
   assert.equal(result.status, 'completed');
   assert.deepEqual(workflow.preflightArgs, [{ args: ['task-2427', '--agent', 'opencode:opencode/deepseek-v4.1-flash-free'], options: {} }]);
 });

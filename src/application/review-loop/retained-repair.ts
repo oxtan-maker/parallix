@@ -72,9 +72,11 @@ export async function readRetainedRepairFailure(checkpoint: CheckpointData, miss
   read?: NonNullable<ReviewLoopPorts['retainedRepair']>['read']) {
   if (!read) { throw new Error('Retained repair evidence port is unavailable'); }
   const { command, occurrence } = checkpoint.repair!;
-  const capture = await read(command, occurrence?.failureEvidenceId);
+  const claimed = occurrence ? [] : mission.checkpoints.flatMap(({ repair }) =>
+    repair?.occurrence ? [repair.occurrence.failureEvidenceId] : []);
+  const capture = await read(command, occurrence?.failureEvidenceId, claimed);
   assertRetainedFailure({ name: checkpoint.name, command, occurrence }, worktree, capture.evidence);
-  if (!occurrence && mission.checkpoints.some(cp => cp.repair?.occurrence?.failureEvidenceId === recoveryEvidenceId(capture.evidence))) {
+  if (claimed.includes(recoveryEvidenceId(capture.evidence))) {
     throw new Error('Legacy repair has no unclaimed original capture');
   }
   return capture;

@@ -7,6 +7,7 @@ import type { MissionIntakeService } from '../../../application/mission-intake-s
 import type { DraftFinalTransitionFailure, DraftWorkflowContext } from '../../../application/ports/cli-workflows.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 import { startDraftAgent, selectAgent, readAgentConfigOrExit } from '../../agents/agents.js';
+import { createCappedUsageRecorder } from './stats.js';
 import { resolveTaskFile, transitionTask, getTaskLabels } from '../../backlog/backlog.js';
 
 import { transitionVirtual } from '../../config/state-map.js';
@@ -103,12 +104,14 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
 
   const agentConfig = readAgentConfigOrExitFn(undefined, { configuration: merged.configuration });
   const requested = ctx.agent || selectAgentFn('draft', { config: agentConfig, configuration: merged.configuration });
-  // A requested route is preferred, not pinned: a blocked route falls back like a family.
   const requestedRoute = parseAgentRoute(requested);
   const agent = requestedRoute?.agent ?? requested;
   const prompt = buildDraftPrompt(ctx.slug, { rootDir: ctx.mainRepo, worktree: ctx.targetWorktree || '', dbOwnedNoMirror: ctx.dbOwned });
   logFn('');
   logFn(fmt.bold(`Running ${fmt.agent(agent)} to write the mission contract...`));
+  const limitedAttempts = createCappedUsageRecorder({
+    configuration: merged.configuration, slug: ctx.slug, rootDir: ctx.targetWorktree, stage: 'draft',
+  });
   const { agent: actualAgent, agentRoute, result } = await startDraftAgentFn({
     configuration: merged.configuration,
     prompt,
@@ -116,26 +119,27 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
     worktree: ctx.targetWorktree,
     agent,
     ...(requestedRoute ? { agentRoute: requestedRoute } : {}),
-    pinnedAgent: !requestedRoute && ctx.options.pinnedAgent === true,
+    recordLimitedAttempt: limitedAttempts.record,
   });
   debugFn(`Draft agent family: ${fmt.agent(actualAgent)}`);
 
   // A failed run still holds the telemetry its launcher captured; record it
   // before the command exits (best-effort, never alters the failure).
-  const recordFailedRunStats = () => recordDraftStatsFn({
+  const recordRunStats = () => recordDraftStatsFn({
     configuration: merged.configuration, slug: ctx.slug, rootDir: ctx.targetWorktree,
     agentFamily: actualAgent, result, log: plumbingLogFn, error: errorFn,
+    limitedAttemptModels: limitedAttempts.modelsFor(actualAgent),
   });
 
   if (result.error) {
-    recordFailedRunStats();
+    recordRunStats();
     errorFn(fmt.status('FAIL', `Could not start draft agent (${fmt.agent(actualAgent)}): ${commandErrorMessage(result.error)}`));
     safeExit(1);
     return exitedContext({ ...ctx, agent, actualAgent: actualAgent, agentResult: result });
   }
 
   if (typeof result.status === 'number' && result.status !== 0) {
-    recordFailedRunStats();
+    recordRunStats();
     errorFn(fmt.status('FAIL', `Draft agent (${fmt.agent(actualAgent)}) exited with status ${result.status}.`));
     safeExit(result.status || 1);
     return exitedContext({ ...ctx, agent, actualAgent: actualAgent, agentResult: result });
@@ -154,15 +158,7 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
     plumbingLog: plumbingLogFn
   });
 
-  recordDraftStatsFn({
-    configuration: merged.configuration,
-    slug: ctx.slug,
-    rootDir: ctx.targetWorktree,
-    agentFamily: actualAgent,
-    result,
-    log: plumbingLogFn,
-    error: errorFn
-  });
+  recordRunStats();
 
   return { ...ctx, agent, actualAgent: actualAgent, agentRoute, agentResult: result };
 }

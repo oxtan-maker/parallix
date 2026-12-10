@@ -69,11 +69,11 @@ export class SqliteWorkflowOperationStore implements WorkflowOperationStore {
   }
   async insert(operation: WorkflowOperation): Promise<void> {
     await this._db.execute('INSERT INTO workflow_operations (id, repository_id, mission_id, request_key, generation, phase, record_json) VALUES (?,?,?,?,?,?,?)',
-      [operation.id, this._repository, operation.missionId, operation.requestKey, operation.generation, operation.phase, JSON.stringify(operation)]);
+      [operation.id, this._repository, operation.missionId, operation.requestKey, operation.generation, operation.phase, writeOperation(operation)]);
   }
   async replace(operation: WorkflowOperation, generation: number): Promise<void> {
     const changed = await this._db.execute('UPDATE workflow_operations SET generation = ?, phase = ?, record_json = ? WHERE id = ? AND repository_id = ? AND generation = ?',
-      [operation.generation, operation.phase, JSON.stringify(operation), operation.id, this._repository, generation]);
+      [operation.generation, operation.phase, writeOperation(operation), operation.id, this._repository, generation]);
     if (changed !== 1) { throw new Error('Workflow ownership changed'); }
   }
   private async beginWrite(): Promise<void> {
@@ -116,10 +116,19 @@ function readOperation(json: string, repository: RepositoryId): WorkflowOperatio
   if (raw.owner && (!Number.isSafeInteger(raw.owner.pid) || raw.owner.pid < 1 || typeof raw.owner.identity !== 'string' || !raw.owner.identity.trim())) {
     throw new Error('Invalid stored workflow owner identity');
   }
-  return raw;
+  const { [STORED_AGENT_PREFERENCE]: preferredAgent, ...operation } = raw as WorkflowOperation & StoredAgentPreference;
+  return preferredAgent === undefined ? operation : { ...operation, preferredAgent };
 }
 
-type StoredWorkflowOperation = Omit<WorkflowOperation, 'command'> & { readonly command: string };
+// An admitted operation may be written and resumed by different CLI versions.
+const STORED_AGENT_PREFERENCE = 'pinnedAgent';
+type StoredAgentPreference = { readonly [STORED_AGENT_PREFERENCE]?: boolean };
+type StoredWorkflowOperation = Omit<WorkflowOperation, 'command' | 'preferredAgent'>
+  & StoredAgentPreference & { readonly command: string };
+
+function writeOperation({ preferredAgent, ...operation }: WorkflowOperation): string {
+  return JSON.stringify({ ...operation, [STORED_AGENT_PREFERENCE]: preferredAgent });
+}
 
 function normalizeSettledLegacyOperation(parsed: StoredWorkflowOperation): WorkflowOperation {
   // 0042 established this exact semantic successor, but an older executable

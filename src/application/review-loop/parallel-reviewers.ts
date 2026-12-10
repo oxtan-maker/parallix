@@ -137,7 +137,8 @@ export async function runParallelReviewerBatch(
   };
   const results = await runParallelReviewers(context, round, reviewers,
     async (isolated, isolatedRound) => {
-      try { return await runOne(isolated, isolatedRound, claimed, collaborators, serializeSettlement); }
+      const exclusions = (current: string) => [...claimed].filter(reviewer => reviewer !== current);
+      try { return await runOne({ ...isolated, parallelReviewerExclusions: exclusions }, isolatedRound, claimed, collaborators, serializeSettlement); }
       catch (error) { await observeSettlement(collaborators, isolated, isolatedRound, 'failed', 'unknown'); throw error; }
     });
   round.blockingFindings = results.flatMap(result => result.round.blockingFindings);

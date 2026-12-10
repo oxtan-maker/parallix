@@ -41,6 +41,12 @@ export interface StartAgentOptions {
   /** Skip the last-resort draw from excluded families when separation is required. */
   allowExcludedFallback?: boolean;
   onLimitHit?: (event: { agent: string; until: string; source?: string }) => unknown;
+  recordLimitedAttempt?: (attempt: {
+    agent: string;
+    model: string | null;
+    provider?: string;
+    result: AgentProcessResult;
+  }) => void | Promise<void>;
   launchAdmission?: import('../../application/ports/repair-agent-launch.js').AgentLaunchAdmission;
   launchHistory?: Pick<import('../../application/ports/operation-history.js').OperationalHistoryRepository, 'append'>;
   onLaunch?: (event: { agent: string; model: string | null; invocation: AgentInvocation | null | undefined; startedAtMs: number; runId?: string | null }) => unknown | Promise<unknown>;
@@ -76,17 +82,8 @@ export interface StartAgentOptions {
    * CLI callers leave this unset and keep the child ref'd until it exits.
    */
   unrefChild?: boolean;
-  /**
-   * Keep the pinned agent out of ordinary rerouting. A configured route
-   * mapping can still substitute a target for an actively blocked primary on
-   * implementation steps.
-   */
-  pinnedAgent?: boolean;
-  /**
-   * Attempt the explicit `agent` first, then retain the normal bounded fallback
-   * path. Review uses this contract; it never grants mutating ownership.
-   */
-  preferredAgent?: boolean;
+  /** Queue a capacity-limited launch assigned to a parallel reviewer slot. */
+  waitForCapacity?: boolean;
   /**
    * Task-2513 explicit consent: allow a mutating launch to run unsandboxed when
    * Bubblewrap is unavailable and the family exposes no native sandbox. Explicit
@@ -103,8 +100,6 @@ export type StartAgentLoopDeps = {
   step: string;
   opts: StartAgentOptions;
   exclude: string[] | Set<string>;
-  pinnedAgent: boolean;
-  agentOverride: string | undefined;
   log: AgentLog;
   selectAgentFn: typeof selectAgent;
   isAgentBlockedFn: NonNullable<StartAgentOptions['isAgentBlockedFn']>;
@@ -119,6 +114,7 @@ export type StartAgentLoopDeps = {
   launchAdmission?: StartAgentOptions['launchAdmission'];
   launchHistory?: () => Promise<NonNullable<StartAgentOptions['launchHistory']>>;
   onLimitHit: StartAgentOptions['onLimitHit'];
+  recordLimitedAttempt?: StartAgentOptions['recordLimitedAttempt'];
   sessionMarkerPort: SessionMarkerPort | undefined;
   worktree: string | undefined;
   slug: string | null;
@@ -128,8 +124,6 @@ export type StartAgentLoopDeps = {
   stdinPolicy: 'inherit' | 'ignore';
   unrefChild: boolean;
   allowUnsandboxedMutation: boolean;
-  refuseFallbackWhenPinned: (_detail: string, _reason?: import('../../domain/failure-reason.js').FailureReason,
-    _terminationSignal?: string | null) => void;
   runtimeBlockContext: (_step: string, _tried: ReadonlySet<string>) => Promise<BlockContext>;
 };
 
@@ -175,18 +169,3 @@ export type PreparedLaunch = {
 
 
 export type LaunchVerdict = { kind: 'continue' } | { kind: 'return'; invocation: AgentInvocation | null | undefined; result: AgentProcessResult };
-
-
-/** Thrown when `pinnedAgent` is set and the pinned family cannot run the step. */
-export class PinnedAgentUnavailableError extends Error {
-  code = 'PINNED_AGENT_UNAVAILABLE';
-  agent: string;
-  detail: string;
-  constructor(agent: string, detail: string, readonly failureReason?: import('../../domain/failure-reason.js').FailureReason,
-    readonly terminationSignal?: string | null) {
-    super(`Pinned agent "${agent}" cannot run this step: ${detail}`);
-    this.name = 'PinnedAgentUnavailableError';
-    this.agent = agent;
-    this.detail = detail;
-  }
-}

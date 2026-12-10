@@ -31,7 +31,8 @@ import os from 'os';
 import path from 'path';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
-import type { AgentBlockRoute } from '../../../../src/domain/agents.js';
+import { AgentPoolExhaustedError, type AgentBlockRoute } from '../../../../src/domain/agents.js';
+import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { normalizeProviderFailure } from '../../../../src/adapters/process/failure-normalization.js';
 
 const agentsModule = mockModule<typeof import('../../../../src/adapters/agents/agents.js')>(
@@ -46,13 +47,16 @@ test(`checked launches write and preflight the prepared route with ${injected ? 
   const worktree = registeredMkdtemp('px-exact-launch-block-');
   t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
   const blocks: Array<{ until: string; reason?: string; route?: AgentBlockRoute }> = [];
+  const recorded: Array<{ agent: string; status: number | null | undefined }> = [];
   let launches = 0;
   const run = (model: string, code?: 'agent-quota' | 'provider-unavailable', plainFailure = false) => startAgent('conflict-resolution', {
     prompt: 'resolve',
     worktree,
     agent: 'custom',
-    pinnedAgent: true,
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['custom'], tried, new Set()),
+    selectAgentFn: step => { throw new AgentPoolExhaustedError(step, 'fixture exhausted'); },
     ...(injected ? { detectLimitHitFn: () => null } : {}),
+    recordLimitedAttempt: ({ agent, result }) => { recorded.push({ agent, status: result.status }); },
     resolveAgentModelFn: () => model,
     isAgentBlockedFn: (_agent, route) => route !== undefined && blocks.some(block =>
       block.route?.provider === route.provider && block.route?.model === route.model),
@@ -78,23 +82,24 @@ test(`checked launches write and preflight the prepared route with ${injected ? 
   });
 
   const before = Date.now();
-  await assert.rejects(run('console/vendor/model', 'provider-unavailable'), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  await assert.rejects(run('console/vendor/model', 'provider-unavailable'), AgentPoolExhaustedError);
   assert.deepEqual(blocks[0].route, { provider: 'console', model: 'vendor/model' });
   assert.equal(blocks[0].reason, 'typed: provider-unavailable');
   assert.ok(Date.parse(blocks[0].until) >= before + 300_000 && Date.parse(blocks[0].until) <= Date.now() + 300_000);
-  await assert.rejects(run('console/vendor/model'), /route console\/vendor\/model currently blocked/);
+  await assert.rejects(run('console/vendor/model'), /route console\/vendor\/model blocked by the block authority/);
   assert.equal(launches, 1);
   assert.equal((await run('deepinfra/vendor/model')).result.status, 0);
-  assert.equal((await run('console/vendor/other', undefined, true)).result.status, 1);
+  await assert.rejects(run('console/vendor/other', undefined, true), /custom: exit 1/);
   assert.equal(blocks.length, 1);
-  await assert.rejects(run('deepinfra/vendor/model', 'agent-quota'), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  await assert.rejects(run('deepinfra/vendor/model', 'agent-quota'), AgentPoolExhaustedError);
   assert.deepEqual(blocks[1].route, { provider: 'deepinfra', model: 'vendor/model' });
   assert.equal(blocks[1].reason, 'typed: agent-quota');
   assert.match(blocks[1].until, /^2099-01-01 \d{2}$/);
+  assert.deepEqual(recorded, [{ agent: 'custom', status: 1 }, { agent: 'custom', status: 1 }]);
 });
 }
 
-test('a pinned free-route limit blocks that exact route with the recorded reset and refuses the retry (TASK-2891)', async t => {
+test('a free-route limit blocks that exact route with the recorded reset (TASK-2891)', async t => {
   const worktree = registeredMkdtemp('px-free-route-limit-');
   t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
   const freeRoute = { provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
@@ -105,7 +110,9 @@ test('a pinned free-route limit blocks that exact route with the recorded reset 
   const blocks: Array<{ agent: string; until: string; reason?: string; route?: AgentBlockRoute }> = [];
   let launches = 0;
   const run = (model: string) => startAgent('conflict-resolution', {
-    prompt: 'resolve', worktree, agent: 'opencode', pinnedAgent: true,
+    prompt: 'resolve', worktree, agent: 'opencode',
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['opencode'], tried, new Set()),
+    selectAgentFn: step => { throw new AgentPoolExhaustedError(step, 'fixture exhausted'); },
     resolveAgentModelFn: () => model,
     isAgentBlockedFn: (_agent, route) => route !== undefined && blocks.some(block =>
       block.route?.provider === route.provider && block.route?.model === route.model),
@@ -127,22 +134,21 @@ test('a pinned free-route limit blocks that exact route with the recorded reset 
   });
 
   await assert.rejects(run('opencode/deepseek-v4.1-flash-free'), {
-    code: 'PINNED_AGENT_UNAVAILABLE', message: /usage limit hit; blocked until/,
+    kind: 'agent-pool-exhausted', message: /agent-quota; blocked until/,
   });
   assert.equal(launches, 1);
   assert.deepEqual(blocks.map(({ agent, route, reason }) => ({ agent, route, reason })),
     [{ agent: 'opencode', route: freeRoute, reason: 'typed: agent-quota' }]);
   assert.match(blocks[0].until, /^\d{4}-\d{2}-\d{2} \d{2}$/);
-  await assert.rejects(run('opencode/deepseek-v4.1-flash-free'), /route opencode\/deepseek-v4\.1-flash-free currently blocked/);
+  await assert.rejects(run('opencode/deepseek-v4.1-flash-free'), /route opencode\/deepseek-v4\.1-flash-free blocked by the block authority/);
   assert.equal(launches, 1);
 });
 
-test('launch refusal and pool exhaustion carry the signal from the last launched child (px-0068.03 F12)', async t => {
+test('pool exhaustion carries the signal from the last launched child (px-0068.03 F12)', async t => {
   const worktree = registeredMkdtemp('px-launch-termination-');
   t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
-  const { AgentPoolExhaustedError } = await import('../../../../src/domain/agents.js');
   const { normalizeProcessFailure } = await import('../../../../src/domain/failure-reason.js');
-  for (const [pinnedAgent, signal] of [[true, 'SIGINT'], [false, 'SIGTERM']] as const) {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     const facts = { status: null, signal, stdout: '', stderr: '' };
     const result = { ...facts, failureReason: normalizeProcessFailure(facts) };
     const blocks: string[] = [];
@@ -150,7 +156,7 @@ test('launch refusal and pool exhaustion carry the signal from the last launched
       prompt: 'resolve',
       worktree,
       agent: 'codex',
-      pinnedAgent,
+      runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['codex'], tried, new Set()),
       isAgentBlockedFn: () => false,
       updateAgentBlockFn: agent => { blocks.push(agent); return { reason: 'recorded' }; },
       selectAgentFn: () => { throw new AgentPoolExhaustedError('conflict-resolution', 'No eligible family'); },
@@ -161,10 +167,10 @@ test('launch refusal and pool exhaustion carry the signal from the last launched
       assertAgentSupportedFn: () => {},
       log: () => {},
     }), {
-      ...(pinnedAgent ? { code: 'PINNED_AGENT_UNAVAILABLE' } : { kind: 'agent-pool-exhausted' }),
+      kind: 'agent-pool-exhausted',
       terminationSignal: signal,
     });
-    assert.deepEqual(blocks, pinnedAgent ? ['codex'] : []);
+    assert.deepEqual(blocks, signal === 'SIGINT' ? ['codex'] : []);
   }
 });
 
@@ -200,7 +206,6 @@ test('ambiguous preferred reviewer failure falls back in-run without a global bl
       prompt: 'repro',
       worktree: tmpRoot,
       agent: 'codex',
-      preferredAgent: true,
       exclude: ['custom'],
       isAgentBlockedFn: (agent: string) => blockCalls.includes(agent),
       detectLimitHitFn: () => null,

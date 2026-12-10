@@ -437,7 +437,6 @@ for (const [firstResponse, diagnostic] of [
     assert.ok(String(retry?.recovery?.prompt('codex')).includes(repairedHead));
     assert.ok(retry?.prompt?.responseId);
     assert.notEqual(retry.prompt.responseId, run.launches[0]?.prompt?.responseId);
-    assert.equal(retry.pinnedAgent, true);
     assert.equal(retry.agent, run.launches[0].agent);
     assert.ok(fixture.testRepairs().every(cp => cp.repair?.incidentId === 'run-1' && cp.repair.testsAction?.repairedRevision === repairedHead));
     assert.deepEqual(fixture.order.slice(3), [

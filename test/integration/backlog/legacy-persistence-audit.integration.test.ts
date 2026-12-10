@@ -27,7 +27,6 @@ test('task-2521.06: runtime audit permits Backlog mirrors but rejects live legac
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, content);
     };
-    write('adapters/backlog/concrete-mission-read-adapter.ts', 'export class ConcreteMissionReadAdapter {}');
     write('adapters/backlog/task-transitions.ts', 'fs.writeFileSync(taskFilePath, content);');
     const store = { loadByRepository: async () => [] } satisfies Pick<MissionStore, 'loadByRepository'>;
     const allowed = await auditLegacyFiles(root, repositoryId('parallix'), store);

@@ -8,11 +8,17 @@ import { randomUUID } from 'node:crypto';
 export function bindRebaseObservation(configuration: ParallixConfiguration): void {
   configureRebaseObservation({
     observeRebase: async observation => {
+      const authorizedId = authorizedOperationId();
+      const authorizedGeneration = authorizedOperationGeneration();
+      const direct = observation.stage === 'direct-rebase';
+      if (direct && (!authorizedId || authorizedGeneration === null)) {
+        throw new Error(`Direct rebase observation for ${observation.missionId} requires workflow ownership`);
+      }
       const { initOperatorState } = await import('../adapters/sqlite/adapter-factory.js');
       const { SqliteOperationalHistoryRepository } = await import('../adapters/sqlite/operational-history-repository.js');
       const { db } = await initOperatorState({ configuration });
-      const operationId = authorizedOperationId() ?? configuration.runtime.workflowOperation ?? null;
-      const generation = authorizedOperationGeneration() ?? configuration.runtime.workflowGeneration ?? null;
+      const operationId = authorizedId ?? configuration.runtime.workflowOperation ?? null;
+      const generation = authorizedGeneration ?? configuration.runtime.workflowGeneration ?? null;
       const value = { ...observation, repositoryId: resolveCanonicalRepositoryId(observation.root), operationId, generation,
         sourceId: observation.id };
       await new SqliteOperationalHistoryRepository(db).append({ eventType: 'flow.rebase',

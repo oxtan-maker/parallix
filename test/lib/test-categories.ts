@@ -126,7 +126,6 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   'integration/verification/sonarqube-cloud-wiring.test.ts',
   'integration/sqlite/sqlite-schema-and-migrations.integration.test.ts',
   'integration/sqlite/sqlite-operator-state.integration.test.ts',
-  'integration/sqlite/sqlite-import-and-audit.integration.test.ts',
   'integration/sqlite/sqlite-mission-store.integration.test.ts',
   'integration/sqlite/mission-review-round-compatibility.test.ts',
   // TASK-2706: exercises the transactional legacy adhoc id rewrite over real

@@ -11,12 +11,11 @@ import { resolveAgentModel } from "../config/product-config.js";
 import { selectAgent, assertAgentSupported, resolveConfiguredAgentRoute } from "./launcher-selection.js";
 import { defaultBlockContext, readAgentBlockSnapshot } from "./agent-block-selection.js";
 import type { AgentBlockWriter, StartAgentOptions, AgentFailureDetails, StartAgentLoopState, StartAgentLoopDeps } from './agent-launch-context.js';
-import { PinnedAgentUnavailableError } from './agent-launch-context.js';
 import { updateAgentBlockChecked, defaultIsAgentBlockedNow, recordSessionMarker, defaultLaunchHistory } from './agent-launch-authority.js';
 import { selectAndGateAgent, prepareLaunch, chosenRouteFallback, type GatedAgent } from './agent-launch-preparation.js';
 import { launchPrepared } from './agent-launch-process.js';
 import { classifyLaunchOutcome, launchErrorCode } from './agent-launch-outcome.js';
-import { agentPolicyStep, agentRouteKey, parseAgentRoute, type AgentBlockRoute } from '../../domain/agents.js';
+import { agentPolicyStep, agentRouteKey, type AgentBlockRoute } from '../../domain/agents.js';
 
 
 // Process-wide composition seam for hosts which supply an in-process agent
@@ -42,11 +41,10 @@ function resolveLoopOptions(opts: StartAgentOptions) {
     runtimeBlockContextFn = (step, tried) => defaultBlockContext(step, tried, opts.configuration, opts.worktree),
   } = opts;
   if (opts.agentRoute && agentOverride !== opts.agentRoute.agent) {
-    throw new PinnedAgentUnavailableError(agentOverride ?? opts.agentRoute.agent, `route ${agentRouteKey(opts.agentRoute)} belongs to ${opts.agentRoute.agent}`);
+    throw new Error(`Agent "${agentOverride}" does not match route ${agentRouteKey(opts.agentRoute)}.`);
   }
-  const pinnedAgent = opts.pinnedAgent ?? opts.agentRoute !== undefined;
 
-  return { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, sessionMarkerPort, log, pinnedAgent, runtimeBlockContextFn };
+  return { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, sessionMarkerPort, log, runtimeBlockContextFn };
 }
 
 function launchBlockChecks(opts: StartAgentOptions): Pick<StartAgentLoopDeps, 'isAgentBlockedFn' | 'readAgentBlockSnapshot'> {
@@ -94,14 +92,16 @@ function recordRouteAttempt(state: StartAgentLoopState, deps: StartAgentLoopDeps
 }
 
 async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }) {
-  const { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, sessionMarkerPort, log, pinnedAgent, runtimeBlockContextFn } = resolveLoopOptions(opts);
+  const { agentOverride, exclude, detectLimitHitFn, updateAgentBlockFn, selectAgentFn, resolveAgentModelFn, sessionMarkerPort, log, runtimeBlockContextFn } = resolveLoopOptions(opts);
   // `exclude` seeds the tried-set so callers can reserve agents (e.g. exclude
   // the current implementer from reviewer fallback to preserve family separation).
   const excludeIterable = exclude instanceof Set ? exclude : exclude;
   // Track per-agent failure details for accurate exhaustion diagnostics (SC 3)
   const agentErrors = new Map<string, AgentFailureDetails>();
   const requested = opts.agentRoute ? agentRouteKey(opts.agentRoute) : agentOverride;
-  const inheritedStandard = agentPolicyStep(step) === 'active' && !pinnedAgent && requested === DEEPINFRA_STANDARD_KEY;
+  const inheritedStandard = agentPolicyStep(step) === 'active' && requested === DEEPINFRA_STANDARD_KEY;
+  const excluded = new Set(excludeIterable);
+  const preferred = requested && !excluded.has(requested) && !(agentOverride && excluded.has(agentOverride));
   // Track agents actually launched (not just pre-excluded) for accurate reporting
   const state: StartAgentLoopState = {
     tried: new Set(excludeIterable),
@@ -110,17 +110,8 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     launched: new Set(),
     blocked: new Set(),
     agentErrors,
-    chosen: inheritedStandard ? undefined : requested,
+    chosen: preferred && !inheritedStandard ? requested : undefined,
     iteration: 0,
-  };
-
-  // Single explicit-fail branch for pinned work (TASK-2294.01). Every reroute
-  // point below calls it before clearing `chosen`, so a pinned agent never
-  // reaches `selectAgent` and the caller sees why the owner could not run.
-  const refuseFallbackWhenPinned: StartAgentLoopDeps['refuseFallbackWhenPinned'] = (detail, reason, terminationSignal) => {
-    if (pinnedAgent && agentOverride) {
-      throw new PinnedAgentUnavailableError(parseAgentRoute(state.chosen ?? '')?.agent ?? agentOverride, detail, reason, terminationSignal);
-    }
   };
 
   const deps: StartAgentLoopDeps = {
@@ -128,8 +119,6 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     step,
     opts,
     exclude: excludeIterable,
-    pinnedAgent,
-    agentOverride,
     log,
     selectAgentFn,
     ...launchBlockChecks(opts),
@@ -143,8 +132,8 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
     launchAdmission: opts.launchAdmission,
     launchHistory: resolveLaunchHistory(opts),
     onLimitHit: opts.onLimitHit,
+    recordLimitedAttempt: opts.recordLimitedAttempt,
     sessionMarkerPort,
-    refuseFallbackWhenPinned,
     runtimeBlockContext: runtimeBlockContextFn,
   };
   return runLaunchLoop(state, deps);
@@ -152,13 +141,12 @@ async function startAgent(step: string, opts: StartAgentOptions = { prompt: '' }
 
 async function retryUnstartedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps,
   { key, family: chosen, mappedPrimary, directMappedPrimary }: GatedAgent, result: AgentProcessResult): Promise<void> {
-  if (!result.signal && directMappedPrimary && deps.pinnedAgent && (await chosenRouteFallback(key, state, deps))?.target) {
+  if (!result.signal && directMappedPrimary && (await chosenRouteFallback(key, state, deps))?.target) {
     state.chosen = key;
     return;
   }
   const code = launchErrorCode(result.error);
   const detail = `launcher could not be started${code ? ` (${code})` : ''}`;
-  deps.refuseFallbackWhenPinned(detail, result.failureReason, result.signal);
   if (code !== 'ENOENT' && code !== 'EACCES' && code !== 'LAUNCHER_UNAVAILABLE') { throw result.error ?? new Error(detail); }
   state.agentErrors.set(state.chosen ?? chosen, { exitInfo: detail, stderr: result.stderr, stdout: result.stdout });
   deps.log(fmt.status('WARN', `Launcher for "${chosen}" could not be started (${code}); rerouting.`));
@@ -188,7 +176,7 @@ async function runLaunchLoop(state: StartAgentLoopState, deps: StartAgentLoopDep
     }
     retainedPrimary = mappedPrimary ?? retainedPrimary;
     state.lastLaunchSignal = result.signal;
-    const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result, prepared.blockRoute, async () =>
+    const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result, prepared, async () =>
       !mappedPrimary && Boolean((await chosenRouteFallback(key, state, deps))?.target));
     if (verdict.kind === 'continue') {
       freshRecovery ||= Boolean(mappedPrimary);
@@ -217,7 +205,6 @@ export {
   KNOWN_AGENT_NAMES,
   formatElapsed,
   WORKFLOW_AGENT_NAMES,
-  PinnedAgentUnavailableError,
   startAgent,
   startDraftAgent,
   selectAgent,

@@ -326,6 +326,7 @@ function matchesRepairReceipt(checkpoint: CheckpointData, changed: ChangedIntegr
   const exact = verifiedRepairReceipt(checkpoint);
   return Boolean(exact && exact.command === gate
     && exact.executionRevision === changed.revision
+    && exact.verifiedOccurrence.failureRevision
     && exact.executionRevision !== exact.verifiedOccurrence.failureRevision
     && recordedAt >= Date.parse(changed.approvedAt)
     && recordedAt <= Date.parse(exact.execution.startedAt)

@@ -83,14 +83,15 @@ async function launchReviewer(context: LoopContext, round: ReviewRound): Promise
     launch = await ports.agents.launch({
       role: 'reviewer',
       agent: identities.reviewer,
-      exclude: [identities.implementer],
+      exclude: [identities.implementer, ...(context.parallelReviewerExclusions?.(identities.reviewer) ?? [])]
+        .filter(family => family !== identities.reviewer),
       prompt: round.promptFacts(),
       sessionPolicy: 'fresh-ephemeral',
       onStarted: async ({ agent, runId }) => {
         await emitReviewerProgress(context, round, 'running', { reviewer: agent, runLabel: runId });
         await observeAgentReviewStart(context, round, agent, runId);
       },
-      ...(context.parallelReviewer ? { pinnedAgent: true } : {}),
+      ...(context.parallelReviewer ? { waitForCapacity: true } : {}),
     });
   } catch (err: unknown) {
     await emitReviewerProgress(context, round, 'failed', { blocker: (err as Error).message, nextAction: `Run px review ${context.slug}.` });
@@ -167,6 +168,7 @@ async function consumeReviewerOutput(context: LoopContext, round: ReviewRound): 
       ...collaborators,
       applyAgentFallback: async options => {
         round.reviewerLaunch = options.launchResult;
+        await reconcileReroutedReviewer(context, round, options.original, options.launchResult?.agent);
         return await collaborators.applyAgentFallback!(options);
       },
       implementer: identities.reviewer, step: 'review', role: 'reviewer', exclude: [identities.implementer], maxAttempts,
@@ -254,6 +256,7 @@ async function recoverReviewerTimeout(context: LoopContext, round: ReviewRound, 
     ...collaborators,
     applyAgentFallback: async options => {
       round.reviewerLaunch = options.launchResult;
+      await reconcileReroutedReviewer(context, round, options.original, options.launchResult?.agent);
       return await collaborators.applyAgentFallback!(options);
     },
     implementer: identities.reviewer, step: 'review', role: 'reviewer', exclude: [identities.implementer],

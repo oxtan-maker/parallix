@@ -113,6 +113,8 @@ export interface RecoveryEvidenceLookup {
   error?: RecoveryEvidenceErrorKind;
   /** The requested record when present and complete. */
   evidence?: RecoveryEvidenceRef;
+  /** Candidate originals when a legacy repair cannot be matched. */
+  matchingOriginals?: readonly RecoveryEvidenceRef[];
   /**
    * Related incidents when the requested record is missing, truncated, expired,
    * or access-denied — the actionable fallback so the next agent still has

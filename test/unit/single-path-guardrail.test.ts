@@ -14,13 +14,11 @@ import path from 'node:path';
 // ---------------------------------------------------------------------------
 
 const ALLOWED_ASSEMBLERS = new Set([
-  'src/adapters/backlog/concrete-mission-read-adapter.ts',
   'src/adapters/backlog/concrete-review-read-adapter.ts',
   'src/adapters/backlog/concrete-gate-read-adapter.ts',
   'src/adapters/backlog/concrete-agent-read-adapter.ts',
   'src/adapters/backlog/concrete-operation-log-read-adapter.ts',
   'src/adapters/backlog/concrete-git-read-adapter.ts',
-  'src/adapters/backlog/mission-materialization.ts',
   'src/application/projections/board-readers.ts',
   'src/composition/board-projection.ts',
 ]);
@@ -119,9 +117,7 @@ test('SC10: no module outside the allowed set assembles a board projection', () 
     const importsBuilder =
       content.includes('BoardProjectionBuilder') &&
       content.includes('new BoardProjectionBuilder');
-    const constructsMission =
-      content.includes('materializeBacklogMission') &&
-      !content.includes('import.*materializeBacklogMission.*from.*mission-materialization');
+    const constructsMission = content.includes('materializeBacklogMission');
 
     if (importsBuilder || constructsMission) {
       violators.push(relPath);

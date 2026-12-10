@@ -657,10 +657,8 @@ describe("completed controls", { concurrency: false }, () => {
   test('task-2483: a declared reproduction test is never reported as an executed gate (SC7)', () => {
     // TASK-2521.03: the block used to tell the reviewer "the red-to-green
     // reproduction gate ... already ran" whenever a `Reproduction-Test:` line was
-    // present in the mission document. Nothing ran it — `verifyRedGreenProof` has
-    // no production caller — so this block, which is explicitly the set of
-    // controls the workflow executed, was asserting a control that never ran on
-    // the strength of a string an agent wrote into a file.
+    // present in the mission document. This block reports executed controls.
+    // The reproduction reference is metadata for the reviewer.
     const withRepro = makeFixture({
       missionBody: `${MISSION_WITH_GATES}\nReproduction-Test: test/task-2483-repro.test.ts\n`,
     });

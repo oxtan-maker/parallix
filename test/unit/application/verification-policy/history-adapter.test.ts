@@ -6,6 +6,8 @@ import { parsePolicyArtifact } from '../../../../src/application/verification-po
 import { syntheticPolicyArtifactV2 } from './policy-artifact.fixture.js';
 import type { PolicyHistory, VerificationHistoryFacts } from '../../../../src/application/verification-policy/history-adapter.js';
 import { readVerificationHistory } from '../../../../src/application/verification-policy/history-reader.js';
+import { observedRebases } from '../../../../src/application/projections/verification-observation-reader.js';
+import type { ObservationDiagnostic } from '../../../../src/application/projections/verification-diagnostic.js';
 import { applyImplementerCommand, recordReviewerResult,
   reviewFindingId, invalidateBlocker, revokeApprovedDecision, type Review,
   type ReviewRound } from '../../../../src/domain/review.js';
@@ -94,6 +96,35 @@ function retryHistory(policy?: string) {
 
 const testsVerdicts = (value: Awaited<ReturnType<typeof readVerificationHistory>>) =>
   entries(value).filter(entry => entry.kind === 'verdict' && entry.check === 'tests');
+
+test('selects the same policy action after a retained ownerless direct rebase (TASK-2898)', async () => {
+  const control = await retryHistory().select();
+  assert.ok(control.action, JSON.stringify(control));
+  const fixture = retryHistory();
+  for (const outcome of ['running', 'no-op']) {
+    fixture.appended.push({ eventType: 'flow.rebase', createdAt: at(11), eventData: JSON.stringify({
+      ...runScope, id: 'legacy-rebase', sourceId: 'legacy-rebase-source', stage: 'direct-rebase',
+      operationId: null, generation: null, attempt: 1, outcome, baseBranch: 'main',
+      revisionBefore: fixture.revision, revisionAfter: fixture.revision, conflicts: [], occurredAt: at(11),
+    }) });
+  }
+  const selected = await fixture.select();
+  assert.equal(selected.action, control.action, JSON.stringify(selected));
+  assert.equal(selected.failure, null);
+  const retained = fixture.appended.filter(entry => entry.eventType === 'flow.rebase');
+  assert.equal(retained.length, 2);
+  const unknowns = new Set<string>(), diagnostics: ObservationDiagnostic[] = [];
+  assert.deepEqual(observedRebases({ ...runScope, history: retained, operations: [] }, unknowns, diagnostics), []);
+  assert.equal(unknowns.size, 0);
+  assert.deepEqual(diagnostics.map(({ code, missionId, stage, sourceId }) => ({ code, missionId, stage, sourceId })),
+    Array.from({ length: 2 }, () => ({ code: 'rebase-operation-id-missing', missionId: runScope.missionId,
+      stage: 'direct-rebase', sourceId: 'legacy-rebase-source' })));
+  for (const defect of [{ outcome: 'invalid' }, { sourceId: 7 }]) {
+    fixture.appended.push({ ...retained[0], eventData: JSON.stringify({ ...JSON.parse(retained[0].eventData), ...defect }) });
+    assert.equal((await fixture.select()).failure?.kind, 'history-unmodelled-history');
+    fixture.appended.pop();
+  }
+});
 
 test('two distinct settled tests failures move the pinned time policy from tests to repair-tests (TASK-2877.02)', async () => {
   const fixture = retryHistory();
@@ -848,10 +879,13 @@ test('persisted repair history joins its operation so the policy can still selec
   assert.equal(parsed.ok, true);
   const belief = joined.ok && parsed.ok ? deriveBelief(parsed.artifact, joined.entries) : null;
   assert.equal(belief?.ok, true, 'the repair history replays into a belief the policy can act on');
-  const broken = await readVerificationHistory(ports(null), scope);
-  assert.equal(broken.ok ? null : broken.failure.kind, 'unmodelled-history',
-    'a measurement that names no generation cannot join its operation');
-  assert.match(broken.ok ? '' : broken.failure.message, /Rebase workflow join missing for task-x/);
+  assert.equal(observedRebases({ ...scope, history: [rebaseRow(1)], operations: [operation] },
+    new Set())[0]?.operationId, operation.id);
+  for (const generation of [null, 2]) {
+    const broken = await readVerificationHistory(ports(generation), scope);
+    assert.equal(broken.ok ? null : broken.failure.kind, 'unmodelled-history');
+    assert.match(broken.ok ? '' : broken.failure.message, /Rebase workflow join missing for task-x/);
+  }
 });
 
 function rebuttal(review: Review, resultingRevision = rev('a')): Review {

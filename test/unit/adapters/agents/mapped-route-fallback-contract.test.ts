@@ -109,10 +109,10 @@ test('checked route blocks permit a same-family sibling but honor family exclusi
     return {};
   } });
   assert.deepEqual(f.launches, [['opencode', 'one/vendor/main'], ['opencode', 'two/alternate']]);
-  await assert.rejects(startAgent('act-on-review', { ...options, exclude: ['opencode'] }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  await assert.rejects(startAgent('act-on-review', { ...options, exclude: ['opencode'] }), AgentPoolExhaustedError);
   f.block(f.primary.agent);
-  await assert.rejects(startAgent('act-on-review', options), { code: 'PINNED_AGENT_UNAVAILABLE' });
-  await assert.rejects(startAgent('act-on-review', { ...options, agentRoute: f.sibling }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  await assert.rejects(startAgent('act-on-review', options), AgentPoolExhaustedError);
+  await assert.rejects(startAgent('act-on-review', { ...options, agentRoute: f.sibling }), AgentPoolExhaustedError);
   assert.equal(f.launches.length, 2);
 });
 
@@ -126,12 +126,20 @@ test('free-route usage limit writes a route block and keeps the mapped paid fall
   });
   assert.equal(failure?.code, 'agent-quota');
   const writes: Array<{ agent: string; until: string; route?: { provider: string; model: string }; reason?: string }> = [];
+  const recorded: unknown[] = [];
   const launch = f.options.launchAgentFn;
-  await startAgent('act-on-review', {
+  const result = await startAgent('act-on-review', {
     ...f.options, agentRoute: f.primary,
     launchAgentFn: input => {
-      if (!f.launches.length) { launch(input); return { result: { status: 1, failureReason: failure } }; }
+      if (!f.launches.length) {
+        launch(input);
+        return { result: { status: 1, failureReason: failure, telemetry: { inputTokens: 0 } } };
+      }
+      assert.equal(recorded.length, 1, 'limited usage is recorded before launching the mapped route');
       return launch(input);
+    },
+    recordLimitedAttempt: ({ agent, provider, model, result }) => {
+      recorded.push({ agent, provider, model, status: result.status, values: result.providerResources?.values });
     },
     updateAgentBlockFn: (agent, until, write) => {
       writes.push({ agent, until, ...write });
@@ -144,6 +152,11 @@ test('free-route usage limit writes a route block and keeps the mapped paid fall
   assert.match(writes[0].until, /^\d{4}-\d{2}-\d{2} \d{2}$/);
   assert.deepEqual(f.launches.map(([, model]) => model),
     ['opencode/deepseek-v4.1-flash-free', 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-0901']);
+  assert.equal(result.result.status, 0);
+  assert.deepEqual(recorded, [{
+    agent: 'opencode', provider: 'opencode', model: 'opencode/deepseek-v4.1-flash-free', status: 1,
+    values: [{ name: 'input', value: 0, unit: 'tokens' }],
+  }]);
 });
 
 test('a configured exact choice lends its draw to a fallback-only target (px-0097.07)', async t => {
@@ -174,7 +187,7 @@ test('repair cannot retry an excluded reviewer mapped from a retained non-defaul
   f.block(f.primary.agent);
   const eligible = [f.primary.agent, f.target.agent];
   await assert.rejects(startAgent('act-on-review', {
-    ...f.options, agentRoute: f.primary, pinnedAgent: false, exclude: [f.target.agent],
+    ...f.options, agentRoute: f.primary, exclude: [f.target.agent],
     runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(eligible, tried, new Set([f.primary.agent])),
     selectAgentFn: (step, options) => selectAgent(step, { ...options, checkAvailability: false,
       config: { steps: { active: { eligible } } } }),
@@ -184,19 +197,19 @@ test('repair cannot retry an excluded reviewer mapped from a retained non-defaul
 
 test('repair rechecks the primary and target after launch admission (px-0097.07)', async t => {
   const f = mappedLaunch(t);
-  const options = { ...f.options, agentRoute: f.primary, exclude: ['codex'] };
+  const options = { ...f.options, agentRoute: f.primary, exclude: ['codex'], allowExcludedFallback: false };
   f.block(f.primary);
-  await assert.rejects(startAgent('act-on-review', { ...options, exclude: [f.target.agent] }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  await assert.rejects(startAgent('act-on-review', { ...options, exclude: [f.target.agent] }), AgentPoolExhaustedError);
   await assert.rejects(startAgent('act-on-review', { ...options, launchAdmission: { async assert() { f.block(f.target); } } }),
-    { code: 'PINNED_AGENT_UNAVAILABLE' });
+    AgentPoolExhaustedError);
   assert.deepEqual(f.launches, []);
   f.blocks.delete(agentRouteKey(f.target));
   await startAgent('act-on-review', { ...options, launchAdmission: { async assert() { f.blocks.delete(agentRouteKey(f.primary)); } } });
   assert.deepEqual(f.launches, [['opencode', 'one/vendor/main']]);
-  await startAgent('act-on-review', { ...options, launchAgentFn: input => {
+  await assert.rejects(startAgent('act-on-review', { ...options, launchAgentFn: input => {
     f.options.launchAgentFn(input);
     return { result: { status: 1 } };
-  } });
+  } }), AgentPoolExhaustedError);
   assert.deepEqual(f.launches, [['opencode', 'one/vendor/main'], ['opencode', 'one/vendor/main']]);
 });
 
@@ -220,7 +233,7 @@ for (const change of ['primary clears', 'target blocks'] as const) {
       assert.deepEqual((await launch).agentRoute, f.primary);
       assert.deepEqual(f.launches, [['opencode', 'one/vendor/main']]);
     } else {
-      await assert.rejects(launch, { code: 'PINNED_AGENT_UNAVAILABLE' });
+      await assert.rejects(launch, AgentPoolExhaustedError);
       assert.deepEqual(f.launches, []);
     }
     const { repositoryId, runId } = JSON.parse(events[0]!.eventData);
@@ -315,7 +328,7 @@ test('an unavailable primary probe can report a newly checked block (px-0097.07 
     if (canBlock) { f.block(f.primary); }
     throw Object.assign(new Error('primary failed its health probe'), { code: 'LAUNCHER_UNAVAILABLE' });
   } };
-  await assert.rejects(startAgent('active', options), { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'primary failed its health probe' });
+  await assert.rejects(startAgent('active', options), { kind: 'agent-pool-exhausted', message: /primary failed its health probe/ });
   assert.deepEqual(f.launches, []);
   canBlock = true;
   const launch = await startAgent('active', options);
@@ -344,7 +357,7 @@ test('the active retry retains the mapped primary when a different route finishe
 });
 
 for (const blockOnRefusal of [false, true]) {
-  test(`a refused unpinned primary returns to the draw (checked block: ${blockOnRefusal}, px-0097.07 F43)`, async t => {
+  test(`a refused primary considers the mapped route or returns to the draw (checked block: ${blockOnRefusal}, px-0097.07 F43)`, async t => {
     t.mock.method(Math, 'random', () => 0);
     const f = mappedLaunch(t, 'pi', true);
     const primaryKey = agentRouteKey(f.primary);
@@ -369,7 +382,7 @@ for (const blockOnRefusal of [false, true]) {
       },
     });
     const expected = blockOnRefusal ? f.target.agent : 'codex';
-    assert.equal(draws, blockOnRefusal ? 2 : 3);
+    assert.equal(draws, blockOnRefusal ? 1 : 3);
     assert.deepEqual(launches, [f.primary.agent, expected]);
     assert.equal(launch.agent, expected);
   });
@@ -393,7 +406,7 @@ test('a refused mapped launch preserves the retained captures at capacity (px-00
   const options = { ...f.options, slug, agentRoute: f.primary };
   await assert.rejects(startAgent('active', { ...options, launchHistory: { async append(event) {
     if (event.eventType === FLOW_LAUNCH_PREPARED_EVENT) { f.block(f.target); }
-  } } }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  } } }), AgentPoolExhaustedError);
   assert.deepEqual(f.launches, []);
   assert.deepEqual(fs.readdirSync(runsDir).sort(), [...prior].sort());
 
@@ -415,7 +428,7 @@ for (const interim of [undefined, {}]) {
         status: null, error: Object.assign(new Error('launcher disappeared'), { code: 'ENOENT' }),
       }) }),
       onLaunch: () => assert.fail('an unstarted launcher must not publish the implementer'),
-    }), { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'launcher could not be started (ENOENT)' });
+    }), { kind: 'agent-pool-exhausted', message: /launcher could not be started \(ENOENT\)/ });
     assert.deepEqual(events.map(event => event.eventType), [FLOW_LAUNCH_PREPARED_EVENT, FLOW_LAUNCH_CANCELLED_EVENT]);
     const { runId } = JSON.parse(events[0]!.eventData);
     assert.ok(!fs.existsSync(path.join(missionRunsDir(f.options.worktree, slug), runId)));
@@ -444,7 +457,7 @@ test('a mapped spawn refusal throws without returning a repair implementer (px-0
   f.block(f.primary);
   const error = Object.assign(new Error('spawn temporarily unavailable'), { code: 'EAGAIN' });
   await assert.rejects(startAgent('act-on-review', {
-    ...f.options, slug, agentRoute: f.primary, pinnedAgent: false,
+    ...f.options, slug, agentRoute: f.primary,
     launchHistory: { async append(event) { events.push(event); } },
     launchAgentFn: input => {
       input.teeOptions?.capture?.write('stderr', Buffer.from('launcher diagnostic\n'));
@@ -579,8 +592,9 @@ for (const pane of ['refused', 'exec refused', 'primary cleared', 'target blocke
       assert.deepEqual(fs.readdirSync(runsDir), [result.result.runId]);
     } else if (refused || stale) {
       await assert.rejects(launch, (error: Error & { code?: string; detail?: string }) => {
-        assert.equal(error.code, 'PINNED_AGENT_UNAVAILABLE');
-        if (refused) { assert.equal(error.detail, pane === 'exec refused' ? 'launcher could not be started (ENOENT)' : 'launcher could not be started'); }
+        if (pane === 'exec refused') { assert.match(error.message, /launcher could not be started \(ENOENT\)/); }
+        else if (stale) { assert.ok(error instanceof AgentPoolExhaustedError); }
+        else { assert.ok(error instanceof Error); }
         return true;
       });
       assert.deepEqual(launches, []);
@@ -668,7 +682,7 @@ test('the supervisor handles a rejection while mapped launch confirmation is pen
 });
 
 for (const promptError of [false, true]) {
-  test(`an unpinned retry restores a cleared primary after a mapped exit (px-0097.07 ${promptError ? 'F22' : 'F17'})`, async t => {
+  test(`a retry with fallback enabled restores a cleared primary after a mapped exit (px-0097.07 ${promptError ? 'F22' : 'F17'})`, async t => {
     const f = mappedLaunch(t);
     f.block(f.primary);
     const sessionMarkerPort: SessionMarkerPort = {

@@ -211,7 +211,7 @@ test('guard 1 fixture: rejects a single-line write to a retired path in a new fi
 
   const hitLines = rogueWritesIn(rogue);
   assert.deepEqual(hitLines, [2], 'the single-line rogue write is detected');
-  assert.ok(!allowedWriters().has('src/adapters/verification/redgreen.ts'));
+  assert.ok(!allowedWriters().has('src/adapters/verification/synthetic-rogue-writer.ts'));
 });
 
 test('guard 1 fixture: rejects a variable-path write to a retired path in a new file', () => {
@@ -228,7 +228,7 @@ test('guard 1 fixture: rejects a variable-path write to a retired path in a new 
 
   const hitLines = fileScopedRogueWrites(rogue);
   assert.deepEqual(hitLines, [3], 'variable-path rogue write in an unregistered file is detected');
-  assert.ok(!allowedWriters().has('src/adapters/verification/redgreen.ts'));
+  assert.ok(!allowedWriters().has('src/adapters/verification/synthetic-rogue-writer.ts'));
 });
 
 test('guard 1 fixture: permits a registered writer even on a same-line write', () => {

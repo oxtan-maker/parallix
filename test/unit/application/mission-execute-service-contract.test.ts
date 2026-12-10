@@ -526,21 +526,20 @@ test('execute mission use case carries run state per call instead of holding it 
 import { ExecuteReviewPreparationService } from '../../../src/application/execute-review-preparation-service.js';
 import { validateCheckpointsBeforeReviewPreparation } from '../../../src/adapters/mission/checkpoint-validation.js';
 
-for (const selection of ['structured pin', 'named pin', 'policy selection'] as const) {
+for (const selection of ['structured preference', 'route-key preference', 'policy selection'] as const) {
   test(`execute carries a ${selection} through checkpoint repair and keeps review family-based (px-0097.06)`, async () => {
     const { ports } = strictPorts();
     const route = { agent: 'opencode', provider: 'provider', model: 'vendor/model' };
     const automatic = selection === 'policy selection';
     const actualRoute = automatic ? { ...route, model: 'sibling' } : route;
     ports.agentExecution.select = async () => agentRouteKey(route);
-    const choice = selection === 'structured pin' ? { agent: route.agent, agentRoute: route }
+    const choice = selection === 'structured preference' ? { agent: route.agent, agentRoute: route }
       : { agent: automatic ? null : agentRouteKey(route) };
     let repaired = false;
     const baseLaunch = ports.agentExecution.launch;
     ports.agentExecution.launch = async input => {
       assert.deepEqual(input.agentRoute, route);
       assert.equal(input.preselectedAgent, route.agent);
-      assert.equal(input.pinnedAgent, selection === 'structured pin' ? undefined : !automatic);
       return { ...await baseLaunch(input), agent: route.agent, agentRoute: actualRoute };
     };
     ports.checkpointValidation.validateBeforeReviewPreparation = async () => repaired
@@ -548,14 +547,12 @@ for (const selection of ['structured pin', 'named pin', 'policy selection'] as c
       : { ok: false, nextCheckpoint: 'CP-2', source: 'recorded', error: 'missing checkpoint' };
     ports.repairLaunch.launch = async input => {
       assert.deepEqual(input.agentRoute, actualRoute);
-      assert.equal(input.pinnedAgent, automatic ? false : undefined);
       assert.equal(input.agent, route.agent);
       repaired = true;
       return { agent: route.agent, agentRoute: actualRoute, result: { status: 0 } };
     };
     ports.reviewPreparationExecution.run = async input => {
       assert.deepEqual(input.agentRoute, actualRoute);
-      assert.equal(input.pinnedAgent, !automatic);
       return { ok: true };
     };
     ports.autonomousReview.start = async input => {
@@ -586,7 +583,7 @@ test('execute hands first review the actual same-family model and retains the re
   assert.equal(outcome.status, 'completed', outcome.error?.message ?? 'Mapped execute did not complete');
 });
 
-test('execute preserves explicit pin intent independently of the fallback family in preparation (px-0097.07 F16)', async () => {
+test('execute carries the actual fallback route and mapped primary into preparation (px-0097.07 F16)', async () => {
   const { ports } = strictPorts();
   const primary = { agent: 'codex', provider: 'openai', model: 'primary' };
   const target = { agent: 'opencode', provider: 'local', model: 'fallback' };
@@ -597,7 +594,7 @@ test('execute preserves explicit pin intent independently of the fallback family
   let prepared = false;
   ports.reviewPreparationExecution.run = async input => {
     assert.equal(input.agent, target.agent);
-    assert.equal(input.pinnedAgent, true);
+    assert.deepEqual(input.agentRoute, target);
     assert.deepEqual(input.mappedPrimary, primary);
     prepared = true;
     return { ok: true };

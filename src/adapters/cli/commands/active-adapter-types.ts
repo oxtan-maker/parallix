@@ -46,5 +46,5 @@ export interface LaunchOptions {
   selectAgentFn?: typeof agents.selectAgent;
   log?: Log; sessionMarkerPort?: SessionMarkerPort | null;
   onAgentLaunched?: ((_agent: string, _model?: string | null) => Promise<void>) | null;
-  unrefChild?: boolean; pinnedAgent?: boolean;
+  unrefChild?: boolean;
 }

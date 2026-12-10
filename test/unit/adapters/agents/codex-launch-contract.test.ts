@@ -1,5 +1,6 @@
 import type { SessionMarkerPort } from '../../../../src/application/domain-ports.js';
 import { missionId as fixtureMissionId } from '../../../../src/domain/mission.js';
+import { AgentPoolExhaustedError } from '../../../../src/domain/agents.js';
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 const environment: NodeJS.ProcessEnv = { ...process.env };
 // Historical regression provenance: TASK-1322, TASK-2328, TASK-2209, TASK-2211, TASK-2266.
@@ -25,6 +26,7 @@ import { mkdtemp as registeredMkdtemp } from '../../../helpers/temp-dir.js';
 import { mockModule, installModuleMocks } from '../../../lib/module-mock.js';
 import { detectLimitHit, formatBlockUntil, ceilToNextHour } from '../../../../src/application/services/agent-limit.js';
 import { startAgent } from '../../../../src/adapters/agents/agents.js';
+import { resolveBlockContext } from '../../../../src/adapters/agents/agent-block-selection.js';
 import { setBubblewrapProbeForTest, withSandboxProfile } from '../../../../src/adapters/process/bubblewrap.js';
 const codexModule = mockModule<typeof import('../../../../src/adapters/agents/codex.js')>('../../../../src/adapters/agents/codex.js', import.meta.url);
 await installModuleMocks();
@@ -95,14 +97,31 @@ describe("Codex launcher basics ,", () => {
   });
 
   test('headless Codex launches and resumes use top-level approval and project trust overrides', () => {
-    const worktree = '/tmp/codex-config-regression/mission';
+    // Dots in both parent and worktree: Codex 0.175 splits dotted override keys at them (PX-0108).
+    const worktree = '/tmp/codex.config-regression/mission.15';
     for (const options of [{}, { resume: true }, { resume: true, sessionId: 'session-1' }]) {
       const invocation = buildCodexDraftInvocation({ configuration: resolveConfiguration(environment), prompt: 'config check', worktree, interactive: false, ...options });
       const overrides = invocation.args.filter((_, index) => invocation.args[index - 1] === '--config');
       assert.equal(overrides.filter(arg => arg === 'approval_policy="never"').length, 1);
-      assert.ok(overrides.includes('projects."/tmp/codex-config-regression".trust_level="trusted"'));
-      assert.ok(overrides.includes('projects."/tmp/codex-config-regression/mission".trust_level="trusted"'));
+      assert.deepEqual(overrides.filter(arg => arg.startsWith('projects')), [
+        'projects={"/tmp/codex.config-regression"={trust_level="trusted"},"/tmp/codex.config-regression/mission.15"={trust_level="trusted"}}',
+      ]);
       assert.equal(overrides.some(arg => arg.includes('.approval_policy=')), false);
+    }
+  });
+
+  test('project trust stays one valid TOML table for the root worktree and control characters in paths (PX-0108)', () => {
+    const cases: [string, string][] = [
+      ['/', 'projects={"/"={trust_level="trusted"}}'],
+      ['/tmp/mission.15\n\u007f', 'projects={"/tmp"={trust_level="trusted"},"/tmp/mission.15\\n\\u007F"={trust_level="trusted"}}'],
+      // A lone surrogate reaches the filesystem and cwd as U+FFFD; TOML rejects its escape.
+      ['/tmp/mission\uD800', 'projects={"/tmp"={trust_level="trusted"},"/tmp/mission\uFFFD"={trust_level="trusted"}}'],
+    ];
+    for (const [worktree, expected] of cases) {
+      for (const options of [{}, { resume: true }, { resume: true, sessionId: 'session-1' }]) {
+        const { args } = buildCodexDraftInvocation({ configuration: resolveConfiguration(environment), prompt: 'p', worktree, interactive: false, ...options });
+        assert.deepEqual(args.filter(arg => arg.startsWith('projects')), [expected]);
+      }
     }
   });
 
@@ -458,6 +477,7 @@ describe("Codex operator-state isolation", () => {
       environment.CODEX_HOME = operatorCodexHome;
 
       codex.ensureCodexHome(worktree, resolveConfiguration(environment));
+      codex.ensureCodexHome(worktree, resolveConfiguration(environment)); // repeat setup keeps the links
 
       assert.ok(fs.lstatSync(codex.codexConfigPath(worktree)).isSymbolicLink(), 'config must be linked, not copied into the worktree');
       assert.ok(fs.lstatSync(codex.codexAuthPath(worktree)).isSymbolicLink(), 'auth must be linked, not copied into the worktree');
@@ -696,7 +716,7 @@ exec "$@"
     const launched: string[] = [];
     const blocks: Array<{ agent: string; until: string }> = [];
     const fallback = await startAgent('review', {
-      configuration: resolveConfiguration(environment), prompt: 'Review.', agent: 'codex', preferredAgent: true,
+      configuration: resolveConfiguration(environment), prompt: 'Review.', agent: 'codex',
       isAgentBlockedFn: agent => blocks.some(block => block.agent === agent),
       assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
       detectLimitHitFn: input => detectLimitHit({ ...input, agent: input?.agent ?? 'codex', now: quotaStopped }),
@@ -754,7 +774,9 @@ exec "$@"
       assert.deepEqual(blockAt(result), { until: formatBlockUntil(ceilToNextHour(new Date(1794412800 * 1000))), source: 'structured', reason: 'typed: agent-quota' });
       let checkedBlock: { agent: string; until: string; reason?: string } | null = null;
       await assert.rejects(startAgent('execute', {
-        prompt: 'Execute.', agent: 'codex', pinnedAgent: true, allowUnsandboxedMutation: true,
+        prompt: 'Execute.', agent: 'codex', allowUnsandboxedMutation: true,
+        runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['codex'], tried, new Set()),
+        selectAgentFn: step => { throw new AgentPoolExhaustedError(step, 'fixture exhausted'); },
         isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
         detectLimitHitFn: input => detectLimitHit({ ...input, agent: input?.agent ?? 'codex', now: quotaStopped }),
         updateAgentBlockFn: (agent, until, options) => {
@@ -762,7 +784,7 @@ exec "$@"
           return { reason: options?.reason };
         },
         launchAgentFn: () => ({ invocation: { command: 'scripted-codex', args: [] }, resultPromise: Promise.resolve(result) }),
-      }), /Pinned agent.*usage limit hit/);
+      }), { kind: 'agent-pool-exhausted', message: /codex: typed: agent-quota; blocked until/ });
       assert.deepEqual(checkedBlock, { agent: 'codex', until: formatBlockUntil(ceilToNextHour(new Date(1794412800 * 1000))), reason: 'typed: agent-quota' });
       const log = server.readLog();
       assert.equal(log.find(entry => entry.event === 'start')?.codexHome, expectedCodexHome);

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { createReviewStatisticsEvidenceReader, createWorkflowReturnReader } from '../../review/review-statistics-evidence.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
+import { providerResourceObservation } from '../../../application/run-history-types.js';
+import type { StartAgentOptions } from '../../agents/agent-launch-context.js';
 
 type StatisticsMeasurementStore = Pick<MeasurementStorePort, 'listMeasurements' | 'upsertMeasurement'>
   & Partial<Pick<MeasurementStorePort, 'findByMission'>>;
@@ -307,6 +309,7 @@ function upsertMeasurementRow(row: StatsRow, options: StatsOptions = {}) {
 }
 
 export interface StatsRecordingOptions extends StatsOptions {
+  accumulate?: boolean;
   runId?: string;
   slug?: string;
   stage?: string;
@@ -346,6 +349,34 @@ function stageRequest(options: StatsRecordingOptions): StageStatsRequest {
   };
 }
 
+export function createCappedUsageRecorder(options: Pick<StatsRecordingOptions, 'configuration' | 'slug' | 'rootDir' | 'stage' | 'implementer'>) {
+  const modelsByAgent = new Map<string, Set<string>>();
+  const record: NonNullable<StartAgentOptions['recordLimitedAttempt']> = ({ agent, provider, model, result }) => {
+    const { provider: observedProvider, model: observedModel, values = [] } =
+      result.providerResources ?? providerResourceObservation(result.telemetry) ?? {};
+    const telemetry: NonNullable<StageStatsRequest['telemetry']> = {
+      provenance: 'provider-reported',
+      provider: observedProvider ?? result.provider ?? provider ?? null,
+      model: observedModel ?? result.model ?? model,
+      values,
+    };
+    const reviewer = options.stage === 'review';
+    const { row } = accumulateStageStats({
+      ...options,
+      implementer: reviewer ? options.implementer : agent,
+      reviewer: reviewer ? agent : undefined,
+      runId: result.runId,
+      telemetry,
+      durationMinutes: result.startedAt && result.endedAt
+        ? (Date.parse(result.endedAt) - Date.parse(result.startedAt)) / 60000 : undefined,
+    });
+    const models = modelsByAgent.get(agent) ?? new Set<string>();
+    models.add(String(row.model ?? '').trim());
+    modelsByAgent.set(agent, models);
+  };
+  return { record, modelsFor: (agent: string) => [...(modelsByAgent.get(agent) ?? [])] };
+}
+
 async function recordIntegrationStats(options: StatsRecordingOptions = {}) {
   if (!options.slug) { throw new Error('recordIntegrationStats requires a mission slug.'); }
   if (!options.missionStore) {
@@ -373,6 +404,7 @@ function accumulateStageStats(options: StatsRecordingOptions) {
 }
 
 function recordActiveStats(options: StatsRecordingOptions = {}) {
+  if (options.accumulate) { return accumulateStageStats({ ...options, stage: options.stage ?? 'active' }); }
   return createStatsRecordingUseCase(options).recordActive({ ...stageRequest(options), stage: options.stage });
 }
 

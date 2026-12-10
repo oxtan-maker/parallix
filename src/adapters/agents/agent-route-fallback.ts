@@ -2,7 +2,7 @@ import type { ParallixConfiguration } from '../../application/ports/configuratio
 import { agentPolicyStep, agentRouteKey, parseAgentRoute, type AgentRoute } from '../../domain/agents.js';
 import { resolveAgentRouteFallbacks, type resolveAgentModel } from '../config/product-config.js';
 import { readAgentBlockSnapshot } from './agent-block-selection.js';
-import { PinnedAgentUnavailableError, type StartAgentOptions } from './agent-launch-context.js';
+import type { StartAgentOptions } from './agent-launch-context.js';
 import { assertAgentSupported, isDeepInfraStandardRoute, launcherProbeKey, resolveConfiguredAgentRoute } from './launcher-selection.js';
 
 export type RouteFallbackChoice = { primary: AgentRoute; mappedTarget: AgentRoute; blocked: boolean; target?: AgentRoute };
@@ -20,7 +20,7 @@ type RouteFallbackChecks = {
 function mappedPrimaryRoute(key: string, mappings: Readonly<Record<string, string>>, checks: RouteFallbackChecks): AgentRoute | undefined {
   const exact = parseAgentRoute(key);
   if (exact) { return Object.hasOwn(mappings, key) ? exact : undefined; }
-  if (!Object.keys(mappings).some(pin => pin.startsWith(`${key}:`))) { return undefined; }
+  if (!Object.keys(mappings).some(primary => primary.startsWith(`${key}:`))) { return undefined; }
   const { worktree, configuration, resolveAgentModelFn } = checks;
   const { blockRoute } = resolveConfiguredAgentRoute(key, worktree, configuration, resolveAgentModelFn);
   return blockRoute ? { ...blockRoute, agent: key } : undefined;
@@ -47,7 +47,7 @@ function isFallbackLaunchable(target: AgentRoute, checks: RouteFallbackChecks, p
     probeCache?.set(probeKey, supported);
     return supported;
   } catch (error) {
-    if (error instanceof PinnedAgentUnavailableError) { return false; }
+    if ((error as { code?: string }).code === 'INVALID_AGENT_ROUTE') { return false; }
     throw error;
   }
 }

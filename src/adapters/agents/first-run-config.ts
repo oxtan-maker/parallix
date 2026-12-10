@@ -103,7 +103,7 @@ export function ensureFirstRunAgentConfig(options: FirstRunAgentConfigOptions = 
   }
 
   // Never persist a fully-empty detection. A host where every launcher probe
-  // fails must not pin an empty eligible list that permanently bricks
+  // fails must not persist an empty eligible list that permanently bricks
   // selectAgent and defeats the WORKFLOW_AGENT escape hatch. Skip the write and
   // fall through to the shipped default (the pre-mission default-to-all).
   // ponytail: single anyAvailable scan over CONFIG_STEPS is O(steps); fine here.

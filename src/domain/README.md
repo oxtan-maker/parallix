@@ -148,33 +148,13 @@ aggregates. `ArtifactReference` carries a locator plus an observed size for
 generated evidence and rejects inlined content, so large artifacts stay
 references rather than database blobs (`net-engineering-lines.ts:60`).
 
-`materializeBacklogMission()` defines what the current Backlog/Git adapter must
-prove. Its
-`integrationBase` is the recorded feature base, or `main` for a normal mission.
-That committed view owns lifecycle status and assignment. While the mission is
-open, a readable mission worktree may supply newer labels, title, checkpoint,
-review, and NEL content. Once integration is committed, the merged integration
-base supplies all mission content; a stale worktree cannot reopen or overwrite
-it.
-
-For the current Backlog/Git adapter, `completionRecorded` means the committed
-integration-base task has both `status: done` and canonical placement in
-`backlog/completed/`. Closure is exposed only after that fact is durable and Git
-reports the mission worktree absent. Backlog Markdown stores the lifecycle
-status; it does not gain a second closure field. The ADR 0053 adapter may record
-closure only after the same integration and worktree-removal conditions.
-
-| Repository observation | Materialized result |
-|---|---|
-| Integration-base task is open; readable worktree exists | Open mission; base status/assignee plus worktree content |
-| Integration-base task is open; no worktree exists | Open mission from the integration base |
-| Integration-base task is committed as done/completed; worktree still exists | Open `done` mission in closeout-pending state |
-| Integration-base task is committed as done/completed; worktree is absent; closure time exists | Closed mission |
-| Any optional PR view says merged but the integration base is not done/completed | Still open; PR state is not mission authority |
-| Status and completed placement disagree | Unavailable: adapter conflict |
-| Duplicate/ambiguous integration-base task copies | Unavailable: adapter conflict |
-| Open worktree exists but cannot be read | Unavailable rather than stale reconstruction |
-| Integration base is missing, even if a worktree copy exists | Unavailable: lifecycle authority is missing |
+Lifecycle status and closure live only in persisted Mission state. The
+one-way legacy importer (`src/adapters/backlog/legacy-import-record.ts`) reads historical
+task files, maps their frontmatter vocabulary through
+`missionStatusFromBacklog()` in `src/adapters/backlog/legacy-import-types.ts`,
+and writes Missions through the intake and store ports. Records whose status
+has no domain equivalent stay reported conflicts; the importer never guesses a
+lane, and it never writes back to the task files.
 
 Agent selection consumes materialized configuration, block and launcher facts.
 The snapshot port loads asynchronous inputs before pure synchronous selection;

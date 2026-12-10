@@ -3,6 +3,7 @@ import type { RetainedRepairPort } from '../../application/ports/review-round.js
 import type { MissionStore } from '../../application/domain-ports.js';
 import { RepairCheckpointService } from '../../application/repair-checkpoint-service.js';
 import { lookupRetainedRecoveryEvidence } from '../../application/recovery-evidence.js';
+import { recoveryEvidenceId } from '../../application/recovery-evidence-types.js';
 import { gateFailureReason } from './review-gate-handling.js';
 import { isOutputLimitFailure, runToExit, type run } from '../git/git.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
@@ -10,9 +11,13 @@ import { verificationEnvironment } from '../config/verification-environment.js';
 
 /** Read both streams before launching; missing or unreadable evidence fails closed. */
 export function retainedFailureReader(slug: string, worktree: string): RetainedRepairPort['read'] {
-  return async (command, failureEvidenceId) => {
-    const lookup = lookupRetainedRecoveryEvidence({ missionId: slug, cwd: worktree, command, failureEvidenceId });
-    if (!lookup.ok || !lookup.evidence) { throw new Error(`Retained evidence unavailable: ${lookup.error}`); }
+  return async (command, failureEvidenceId, claimedEvidenceIds) => {
+    const lookup = lookupRetainedRecoveryEvidence({ missionId: slug, cwd: worktree, command, failureEvidenceId, claimedEvidenceIds });
+    if (!lookup.ok || !lookup.evidence) {
+      const matches = lookup.matchingOriginals?.map(ref => `${recoveryEvidenceId(ref)} (${ref.capturedRevision || ref.capturedAt})`).join(', ');
+      const captures = matches ? ` Matching captures: ${matches}.` : failureEvidenceId ? ` Expected capture: ${failureEvidenceId}.` : '';
+      throw new Error(`Retained evidence unavailable: ${lookup.error}.${captures} Restore the checkpoint and its original capture from a backup that identifies the failure before resuming.`);
+    }
     const evidence = lookup.evidence;
     return { evidence, stdout: fs.readFileSync(evidence.stdoutPath, 'utf8'), stderr: fs.readFileSync(evidence.stderrPath, 'utf8') };
   };

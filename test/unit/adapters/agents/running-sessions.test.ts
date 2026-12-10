@@ -60,10 +60,10 @@ function marker(missionId: string, role: 'execute' | 'review' | 'draft', agent: 
   };
 }
 
-test('parsePxInvocation reads subcommand, mission slug, and pinned family', () => {
-  assert.deepEqual(parsePxInvocation(REVIEW_PARENT), { subcommand: 'review', missionId: null, pinnedAgent: null });
-  assert.deepEqual(parsePxInvocation(DRAFT_FROM_MAIN), { subcommand: 'draft', missionId: 'task-2217', pinnedAgent: 'custom' });
-  assert.deepEqual(parsePxInvocation(BOARD), { subcommand: 'board', missionId: null, pinnedAgent: null });
+test('parsePxInvocation reads subcommand, mission slug, and preferred family', () => {
+  assert.deepEqual(parsePxInvocation(REVIEW_PARENT), { subcommand: 'review', missionId: null, preferredAgent: null });
+  assert.deepEqual(parsePxInvocation(DRAFT_FROM_MAIN), { subcommand: 'draft', missionId: 'task-2217', preferredAgent: 'custom' });
+  assert.deepEqual(parsePxInvocation(BOARD), { subcommand: 'board', missionId: null, preferredAgent: null });
   assert.equal(parsePxInvocation('/usr/bin/node server.js review'), null);
 });
 
@@ -95,7 +95,7 @@ test('detectRunningMissionSessions identifies a draft launched from the main rep
     role: 'draft',
     startedAtMs: NOW_MS - 30_000,
     worktree: null,
-    pinnedAgent: 'custom',
+    preferredAgent: 'custom',
   }], 'the slug on the command line identifies the mission before any worktree exists');
 });
 
@@ -129,7 +129,7 @@ test('detectRunningMissionSessions counts one session per mission and role', () 
     role: null,
     startedAtMs: NOW_MS - 60_000,
     worktree: '/home/dev/parallix-task-2328',
-    pinnedAgent: null,
+    preferredAgent: null,
   }]);
 });
 
@@ -244,7 +244,7 @@ test('loadRunningSessions leaves a live px review process unattributed', async (
       marker('task-2328', 'execute', 'custom'),
     ]),
     detectRunningSessions: () => [
-      { missionId: fixtureMissionId('task-2328') as MissionId, role: null, startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2328', pinnedAgent: null },
+      { missionId: fixtureMissionId('task-2328') as MissionId, role: null, startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2328', preferredAgent: null },
     ],
   });
 
@@ -253,7 +253,7 @@ test('loadRunningSessions leaves a live px review process unattributed', async (
   ], 'the reviewer marker must not be claimed while act-on-review may be the live phase');
 });
 
-test('loadRunningSessions falls back to the family pinned on the command line', async () => {
+test('loadRunningSessions falls back to the family selected on the command line', async () => {
   const adapter = new ConcreteAgentReadAdapter({
     rootDir: '/home/dev/parallix',
     blocklistRepo: new EmptyBlocklistRepo(),
@@ -262,7 +262,7 @@ test('loadRunningSessions falls back to the family pinned on the command line', 
     // A fresh `px draft <slug> --agent custom` has not written a marker yet.
     sessionMarkers: new StubSessionMarkers([]),
     detectRunningSessions: () => [
-      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'draft', startedAtMs: NOW_MS, worktree: null, pinnedAgent: 'custom' },
+      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'draft', startedAtMs: NOW_MS, worktree: null, preferredAgent: 'custom' },
     ],
   });
 
@@ -283,7 +283,7 @@ test('loadRunningSessions ignores a session marker older than the running proces
     getTaskAssignee: () => 'codex',
     sessionMarkers: new StubSessionMarkers([marker('task-2217', 'execute', 'codex')]),
     detectRunningSessions: () => [
-      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'execute', startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2217', pinnedAgent: null },
+      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'execute', startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2217', preferredAgent: null },
     ],
   });
 
@@ -304,13 +304,13 @@ test('loadRunningSessions uses a session marker written after the process starte
     resolveTaskFile: () => ({ ok: false as const, matches: [] }),
     sessionMarkers: new StubSessionMarkers([fresh]),
     detectRunningSessions: () => [
-      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'execute', startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2217', pinnedAgent: 'codex' },
+      { missionId: fixtureMissionId('task-2217') as MissionId, role: 'execute', startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2217', preferredAgent: 'codex' },
     ],
   });
 
   assert.deepEqual(await adapter.loadRunningSessions(), [
     { missionId: 'task-2217', family: 'custom' },
-  ], 'a launch inside this process outranks the family pinned on the command line');
+  ], 'a launch inside this process outranks the family selected on the command line');
 });
 
 test('detectRunningMissionSessions leaves px review and px resolve-conflict role-less', () => {
@@ -342,7 +342,7 @@ test('loadRunningSessions leaves a session unattributed when no source names a f
     resolveTaskFile: () => ({ ok: false as const, matches: [] }),
     sessionMarkers: null,
     detectRunningSessions: () => [
-      { missionId: fixtureMissionId('task-2328') as MissionId, role: null, startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2328', pinnedAgent: null },
+      { missionId: fixtureMissionId('task-2328') as MissionId, role: null, startedAtMs: NOW_MS, worktree: '/home/dev/parallix-task-2328', preferredAgent: null },
     ],
   });
 

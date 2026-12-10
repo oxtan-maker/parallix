@@ -65,7 +65,13 @@ function readRebase(eventData: string, repositoryId: string, operations: Readonl
     recordMalformedRebase(value, repositoryId, unknowns, diagnostics);
     return null;
   }
-  const operation = value.operationId ? operations.get(value.operationId) : null;
+  if (value.operationId === null || value.operationId === undefined) {
+    const message = `Rebase operation ID missing for ${value.missionId} stage ${value.stage} source ${value.sourceId}`;
+    diagnostics.push({ ...observationDiagnostic(value, 'identity', 'absent', value.stage, message,
+      'inspect retained workflow operation identity'), code: 'rebase-operation-id-missing' });
+    return null;
+  }
+  const operation = operations.get(value.operationId);
   if (!matchingRebaseOperation(value, operation)) {
     const message = `Rebase workflow join missing for ${value.missionId} source ${value.sourceId}`;
     diagnostics.push(observationDiagnostic(value, 'identity', 'absent', value.stage, message,
@@ -92,7 +98,10 @@ function matchingRebaseOperation(value: RebaseMeasurement, operation: WorkflowOp
 }
 
 function validRebase(value: RebaseMeasurement): boolean {
-  return Boolean(value.id && value.missionId && value.sourceId && value.operationId) && Number.isSafeInteger(value.attempt)
+  return [value.id, value.missionId, value.sourceId].every(field => typeof field === 'string' && field.trim().length > 0)
+    && Number.isSafeInteger(value.attempt)
+    && (value.operationId === null || value.operationId === undefined
+      || (typeof value.operationId === 'string' && value.operationId.trim().length > 0))
     && REBASE_OBSERVATION_STAGES.includes(value.stage)
     && REBASE_OBSERVATION_OUTCOMES.includes(value.outcome)
     && (value.baseBranch === undefined || value.baseBranch === null || typeof value.baseBranch === 'string')

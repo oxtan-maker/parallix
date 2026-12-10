@@ -15,6 +15,11 @@ import { rebound, type ReboundContext, type ReboundReason } from '../../../src/a
 import type { RepairCheckpointPort } from '../../../src/application/ports/repair-checkpoint.js';
 import { projectRepairBudget } from '../../../src/application/projections/repair-budget.js';
 import { effectiveRepairObligations } from '../../../src/domain/repair-coverage.js';
+import { agentFamily } from '../../../src/domain/agents.js';
+import { configureRepairCheckpoints } from '../../../src/application/ports/repair-checkpoint.js';
+import { preparationGateFailure } from '../../../src/application/review-preparation-failure.js';
+import { lookupRetainedRecoveryEvidence } from '../../../src/application/recovery-evidence.js';
+import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 
 /** Cases owned and executed by rebound-kernel-contract.test.ts. In-process ports only. */
 export function repairCheckpointCases(): void {
@@ -250,6 +255,36 @@ export function repairCheckpointCases(): void {
     });
     return { store, checkpoints, options };
   }
+
+  test('review preparation persists the captured failure revision and evidence ID (TASK-2900)', async t => {
+    const cwd = mkdtemp('px-preparation-capture-');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const slug = 'prep-gate-capture';
+    const store = inMemoryTransitionStore(fixtureMission(slug, { assignee: agentFamily('codex'), declaredGates: [reason.command],
+      brief: { goal: 'repair the failed gate', why: 'verify', scope: 'review preparation', outOfScope: [] } }));
+    configureRepairCheckpoints(new RepairCheckpointService(store));
+    t.after(() => configureRepairCheckpoints(undefined));
+    const revision = 'a'.repeat(40);
+    const ports = makePorts(makeRecorder(), { git: { git: args => {
+      assert.deepEqual(args, ['-C', cwd, 'rev-parse', 'HEAD']);
+      return { status: 0, signal: null, stdout: revision + '\n', stderr: '' };
+    } } });
+    const recovery = new ReviewPreparationGateRecovery(ports, new DeclaredGateRunner(ports));
+    const failure = preparationGateFailure('push gate failed', { ...reason, cwd, signal: null });
+    await recovery.repairPreparationFailure(slug, failure, {
+      root: cwd, attempts: 1, log() {}, error() {},
+      services: { ...await ports.missionServices!(cwd, { missionDir: cwd }), store, lifecycle: new MissionLifecycleService(store) },
+      startAgent: async () => ({ result: { status: 1 } }), verify: async () => failure,
+    });
+    const lookup = lookupRetainedRecoveryEvidence({ cwd, missionId: slug, command: reason.command });
+    assert.ok(lookup.evidence);
+    const repair = store.mission().checkpoints.find(cp => cp.repair?.command === reason.command)?.repair;
+    assert.ok(repair);
+    const occurrence = repair.occurrence;
+    assert.equal(lookup.evidence.capturedRevision, revision);
+    assert.equal(occurrence?.failureRevision, revision);
+    assert.equal(occurrence?.failureEvidenceId, `${lookup.evidence.incidentId}:1`);
+  });
 
   test('real checkpoint service without recorded evidence preserves reruns, relaunch and structured stop (TASK-2802 F1)', async t => {
     const f = realRepair(t);

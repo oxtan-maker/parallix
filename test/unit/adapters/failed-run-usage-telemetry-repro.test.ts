@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test, { after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,6 +10,8 @@ import { missionId, missionLabel } from '../../../src/domain/mission.js';
 import { clearOperatorStateCache } from '../../../src/adapters/sqlite/adapter-factory.js';
 import { closeMeasurementStores } from '../../../src/adapters/sqlite/measurement-store.js';
 import { draftLaunchAgent } from '../../../src/adapters/cli/commands/draft-execution.js';
+import { selectLaunchAndRecord } from '../../../src/adapters/cli/commands/active.js';
+import { selectAgent, startAgent } from '../../../src/adapters/agents/agents.js';
 import { stats } from '../../../src/adapters/cli/commands/stats.js';
 import { resolveStageTelemetry } from '../../../src/adapters/agents/stage-telemetry.js';
 import { ExecuteTelemetryAdapter, type ExecuteMissionRuntime } from '../../../src/adapters/mission/execute-mission-adapters.js';
@@ -35,11 +38,11 @@ function launcherRun(runId: string) {
 let sharedStore: ReturnType<typeof createUsageStore> | undefined;
 // One database for the file: each case reads only its own run id.
 function usageStore(_t: TestContext) { return (sharedStore ??= createUsageStore()); }
-after(async () => { if (sharedStore) { await sharedStore; closeMeasurementStores(); await clearOperatorStateCache(); } });
+after(async () => { if (sharedStore) { await (await sharedStore).close(); } });
 
 async function createUsageStore() {
   const worktree = mkdtemp('px-failed-run-usage-');
-  const configuration = resolveConfiguration({ PARALLIX_HOME: path.join(worktree, '.home') });
+  const configuration = resolveConfiguration({ PARALLIX_HOME: path.join(worktree, '.home'), PARALLIX_NO_BUBBLEWRAP: '1' });
   const databasePath = path.join(worktree, '.home', 'parallix.db');
   const services = await createMissionApplicationServices(worktree, { databasePath, configuration });
   const intake = await services.intake.execute({
@@ -50,10 +53,15 @@ async function createUsageStore() {
   const rows = (stage: string, runId: string) => {
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try {
-      return db.prepare('SELECT run_id, provider, model, input_tokens, output_tokens, cost_usd, duration_minutes FROM usage_statistics WHERE stage = ? AND run_id = ?').all(stage, runId);
+      return db.prepare('SELECT run_id, implementer_agent, provider, model, input_tokens, output_tokens, cost_usd, duration_minutes FROM usage_statistics WHERE stage = ? AND run_id = ?').all(stage, runId);
     } finally { db.close(); }
   };
-  return { worktree, configuration, rows };
+  const close = async () => {
+    closeMeasurementStores();
+    await clearOperatorStateCache();
+    rmSync(worktree, { recursive: true, force: true });
+  };
+  return { worktree, configuration, rows, close };
 }
 
 function assertCapturedRow(row: Record<string, unknown> | undefined, runId: string) {
@@ -99,12 +107,16 @@ test('a draft run that exits non-zero records its launcher-captured draft teleme
   assertCapturedRow(rows('draft', 'run-draft-status')[0], 'run-draft-status');
 });
 
-async function runExecute(t: TestContext, launch: Record<string, unknown>) {
-  const { worktree, configuration, rows } = await usageStore(t);
+function executeTelemetry(configuration: Awaited<ReturnType<typeof createUsageStore>>['configuration']) {
   const runtime = {
     recordActiveStats: (options: object) => stats.recordActiveStats({ ...options, configuration }),
     resolveStageTelemetry,
   } as unknown as ExecuteMissionRuntime;
+  return new ExecuteTelemetryAdapter(runtime);
+}
+
+async function runExecute(t: TestContext, launch: Record<string, unknown>) {
+  const { worktree, configuration, rows } = await usageStore(t);
   const { ports } = makeExecutePorts({
     workspace: { async resolveWorktree() { return worktree; } },
     agentExecution: {
@@ -112,7 +124,7 @@ async function runExecute(t: TestContext, launch: Record<string, unknown>) {
         return { agent: 'claude', rebaseDeferred: false, errored: false, errorMessage: null, exitStatus: 0, detail: null, ...launch };
       },
     },
-    telemetry: new ExecuteTelemetryAdapter(runtime),
+    telemetry: executeTelemetry(configuration),
   });
   const outcome = await new ExecuteMissionService(ports).execute({
     operationId: `active:${SLUG}`, slug: SLUG, agent: 'claude', capabilities: new Set(['active:execute'] as const),
@@ -131,3 +143,117 @@ test('an execute run that exits non-zero records its launcher-captured active te
   assert.equal(outcome.status, 'failed');
   assertCapturedRow(rows('active', 'run-exec-status')[0], 'run-exec-status');
 });
+
+for (const hasFallback of [false, true]) {
+  test(`an execute usage-limit hit records the discarded attempt (${hasFallback ? 'family reroute' : 'pool exhaustion'}, TASK-2893.02)`, async t => {
+    const { worktree, configuration, rows, close } = await createUsageStore();
+    t.after(close);
+    let failedRun: string | null = null;
+    const launches: string[] = [];
+    const eligible = hasFallback ? ['claude', 'codex'] : ['claude'];
+    const launch = selectLaunchAndRecord({
+      slug: SLUG, worktree, configuration, prompt: 'fixture', agentConfig: {},
+      preselectedAgent: 'claude', log() {},
+      startAgentFn: (step, options) => startAgent(step, {
+        ...options,
+        assertAgentSupportedFn() {},
+        isAgentBlockedFn: () => false,
+        updateAgentBlockFn: () => ({}),
+        selectAgentFn: (step, options) => selectAgent(step, {
+          ...options, checkAvailability: false, config: { steps: { active: { eligible } } },
+        }),
+        runtimeBlockContextFn: async (_step, tried) => ({
+          exclude: tried, allEligibleBlocked: false, eligible, blockedEligible: [], blocked: new Set(),
+        }),
+        onLaunch: async event => {
+          launches.push(event.agent);
+          if (event.agent === 'claude') { failedRun = event.runId ?? null; }
+          await options.onLaunch?.(event);
+        },
+        launchAgentFn: () => ({
+          result: !launches.length ? {
+            ...launcherRun('run-limit'),
+            status: 1,
+            failureReason: { version: 1, code: 'agent-quota', source: 'provider' },
+          } : {
+            status: 0,
+            telemetry: { provider: 'openai', model: 'codex-fixture', inputTokens: 50, outputTokens: 12 },
+          },
+        }),
+      }),
+    });
+    if (!hasFallback) {
+      await assert.rejects(launch, { kind: 'agent-pool-exhausted', message: /claude: typed: agent-quota/ });
+    } else {
+      const { agent, result } = await launch;
+      assert.equal(agent, 'codex');
+      assert.equal(result.status, 0);
+      assert.ok(result.runId);
+      await executeTelemetry(configuration).recordLaunchTelemetry({
+        slug: SLUG, worktree, agent, launch: { agent, detail: result, rebaseDeferred: false, errored: false, exitStatus: 0, errorMessage: null },
+      });
+      const [fallback] = rows('active', result.runId);
+      assert.equal(fallback.implementer_agent, 'codex');
+      assert.equal(fallback.model, 'codex-fixture');
+      assert.equal(fallback.input_tokens, 50);
+    }
+    assert.deepEqual(launches, hasFallback ? ['claude', 'codex'] : ['claude']);
+    assert.ok(failedRun, 'the capped launch has a captured run ID');
+    const failed = rows('active', failedRun);
+    assert.equal(failed.length, 1, 'one usage_statistics row for the capped attempt');
+    assertCapturedRow(failed[0], failedRun);
+    assert.equal(failed[0].implementer_agent, 'claude');
+  });
+}
+
+for (const sameModel of [true, false]) {
+  test(`a mapped retry retains partial and zero usage with ${sameModel ? 'the same model' : 'a distinct model'} (TASK-2893.02)`, async t => {
+    const { worktree, configuration, rows, close } = await createUsageStore();
+    t.after(close);
+    const primary = { agent: 'opencode', provider: 'fixture', model: 'primary' };
+    const fallback = { ...primary, model: 'fallback' };
+    writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
+      routes: [primary, fallback],
+      routeFallbacks: { 'opencode:fixture/primary': 'opencode:fixture/fallback' },
+    } } }));
+    let blocked = false;
+    let cappedRunId: string | null = null;
+    const retryModel = sameModel ? 'reported' : 'other-reported';
+    const launches: (string | null | undefined)[] = [];
+    const { agent, result } = await selectLaunchAndRecord({
+      slug: SLUG, worktree, configuration, prompt: 'fixture', agentConfig: {},
+      preselectedAgent: 'opencode', agentRoute: primary, log() {},
+      startAgentFn: (step, options) => startAgent(step, {
+        ...options,
+        assertAgentSupportedFn() {},
+        isAgentBlockedFn: (_agent, route) => route?.model === primary.model && blocked,
+        updateAgentBlockFn: () => { blocked = true; return {}; },
+        onLaunch: async event => {
+          if (!blocked) { cappedRunId = event.runId ?? null; }
+          await options.onLaunch?.(event);
+        },
+        launchAgentFn: ({ model }) => {
+          launches.push(model);
+          const telemetry = { provider: 'fixture', model: 'reported', inputTokens: 17 };
+          return model === 'fixture/primary'
+            ? { result: { status: 1, failureReason: { version: 1, code: 'agent-quota', source: 'provider' },
+              telemetry: { ...telemetry, outputTokens: 0 } } }
+            : { result: { status: 0, telemetry: { ...telemetry, model: retryModel } } };
+        },
+      }),
+    });
+    assert.deepEqual(launches, ['fixture/primary', 'fixture/fallback']);
+    assert.ok(result.runId);
+    await executeTelemetry(configuration).recordLaunchTelemetry({
+      slug: SLUG, worktree, agent, launch: { agent, detail: result, rebaseDeferred: false, errored: false, exitStatus: 0, errorMessage: null },
+    });
+    const row = { implementer_agent: 'opencode', provider: 'fixture', cost_usd: null, duration_minutes: null };
+    assert.deepEqual(rows('active', result.runId).map(row => ({ ...row })), [{
+      ...row, run_id: result.runId, model: retryModel, input_tokens: sameModel ? 34 : 17, output_tokens: sameModel ? 0 : null,
+    }]);
+    assert.ok(cappedRunId);
+    assert.deepEqual(rows('active', cappedRunId).map(row => ({ ...row })), sameModel ? [] : [{
+      ...row, run_id: cappedRunId, model: 'reported', input_tokens: 17, output_tokens: 0,
+    }]);
+  });
+}

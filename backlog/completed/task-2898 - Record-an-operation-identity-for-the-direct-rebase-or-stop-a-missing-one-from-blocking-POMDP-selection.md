@@ -3,8 +3,8 @@ id: TASK-2898
 title: >-
   Record an operation identity for the direct rebase, or stop a missing one from
   blocking POMDP selection
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-08 19:06'
 labels:
   - bug

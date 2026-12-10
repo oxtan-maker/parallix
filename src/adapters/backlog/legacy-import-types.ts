@@ -29,6 +29,30 @@ export const RETIRED_KEYS: readonly string[] = [
   'completed_date', 'operator_note', 'mission_contract',
 ];
 
+/**
+ * Map the historical Backlog frontmatter vocabulary into domain states.
+ * The importer is one-way: records whose status has no domain equivalent
+ * stay conflicts and are never rewritten into a guessed lane.
+ */
+export function missionStatusFromBacklog(value: string): MissionStatus | null {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'ready' || normalized === 'refined') { return 'refined'; }
+  if (
+    normalized === 'approved'
+    || normalized === 'ready-for-integration'
+    || normalized === 'integration'
+  ) {
+    return 'integration';
+  }
+  if (normalized === 'open') {
+    return 'backlog';
+  }
+  if (['backlog', 'active', 'review', 'done'].includes(normalized)) {
+    return normalized as MissionStatus;
+  }
+  return null;
+}
+
 /** Lanes whose live evidence cannot be inferred from historical task files. */
 export const UNIMPORTABLE_LANES: Readonly<Record<Exclude<MissionStatus, 'backlog'>, string>> = {
   refined: 'needs a recorded contract',

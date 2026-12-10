@@ -62,13 +62,13 @@ export class DraftCommandUseCase {
   }
 
   /** Typed board entry point: mission identity and optional explicit family
-   * (pinned) or exact route (preferred; a blocked route falls back).
+   * (required for this launch) or an exact route with fallback enabled.
    * Runs the exact same nine-step sequence through the port; a workflow
    * abort throws instead of returning, so the caller maps it to a typed
    * failure/rejection. */
   async executeForSlug(slug: string, agent?: AgentFamily | AgentRoute): Promise<void> {
     if (typeof agent === 'object') { return this.run([slug, '--agent', agentRouteKey(agent)], {}, true); }
-    await this.run(agent ? [slug, '--agent', agent] : [slug], agent ? { pinnedAgent: true } : {}, true);
+    await this.run(agent ? [slug, '--agent', agent] : [slug], {}, true);
   }
 
   private async run(args: string[], options: Record<string, unknown>, abortOnExit: boolean): Promise<void> {

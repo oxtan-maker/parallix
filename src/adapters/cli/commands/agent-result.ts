@@ -9,6 +9,8 @@ export interface CommandAgentResult {
   endedAt?: string;
   telemetry?: Record<string, unknown> | ProviderResourceObservation | null;
   providerResources?: ProviderResourceObservation | null;
+  /** Models whose capped attempts already contributed to this actor's stage totals. */
+  limitedAttemptModels?: readonly string[];
 }
 export interface CommandAgentLaunch {
   agent: string;

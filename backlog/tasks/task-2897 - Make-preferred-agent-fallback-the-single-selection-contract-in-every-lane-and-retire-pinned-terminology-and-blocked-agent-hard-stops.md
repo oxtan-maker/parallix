@@ -1,11 +1,12 @@
 ---
 id: TASK-2897
 title: >-
-  Make preferred-agent fallback the single selection contract in every lane
-  and retire pinned terminology and blocked-agent hard stops
+  Make preferred-agent fallback the single selection contract in every lane and
+  retire pinned terminology and blocked-agent hard stops
 status: backlog
 assignee: []
 created_date: '2026-12-08 09:57'
+updated_date: '2026-12-10 08:53'
 labels:
   - bug
   - agents
@@ -23,7 +24,9 @@ references:
   - README.md
   - docs/use-cases.md
   - docs/config.md
-  - backlog/completed/task-2837 - Treat-explicit-reviewers-as-preferred-with-runtime-fallback.md
+  - >-
+    backlog/completed/task-2837 -
+    Treat-explicit-reviewers-as-preferred-with-runtime-fallback.md
 priority: high
 ---
 
@@ -95,6 +98,12 @@ task-2837 (`b38e54252`, "Treat explicit reviewers as preferred with runtime fall
 - [ ] #7 Block authority still enforced: a quota/provider block still persists and is respected; failover does not clear or bypass it
 - [ ] #8 Docs (README, use-cases, config.md, operator-setup) describe preferred-first fallback and fail-over-on-blocked as current behaviour, with no `pin` terminology for a soft preference
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Second production reproduction on px-0088.13 (Forgejo PR #1084, Parallix 1.5.746). Round 1 was approved by Claude and custom. The integration-ci gate then hit a CPU limit and requested a TESTS-only repair. With opencode/deepseek-v4.1-flash-free quota-blocked and Codex available, three review resumes stopped before a launch with `Pinned agent "opencode" cannot run this step: excluded by active agent policy`. Reproduce the approved-round TESTS-only path as well as a generic route launch. The documented override `px review px-0088.13 --implementer codex` was refused with `Revoke the approved review before recording a different implementer`. Preserve reviewer independence, existing approval on unchanged code, and the original test receipt when retrying verification. Retained run: `px history px-0088.13 show run:workflow-62d151b8-9c3e-4385-8725-458b5a0881e6:stdout@0+1170`.
+<!-- SECTION:NOTES:END -->
 
 ## Definition of Done
 <!-- DOD:BEGIN -->

@@ -112,7 +112,6 @@ export const DOMAIN_CONCEPT_INVARIANTS: Readonly<
 /** Why a durable value is persistence machinery rather than a domain entity. */
 export type TechnicalMetadataKind =
   | 'schema-or-migration-identity'
-  | 'import-identity'
   | 'idempotency-key'
   | 'opaque-operator-setting';
 
@@ -139,14 +138,6 @@ export const TECHNICAL_PERSISTENCE_METADATA: readonly TechnicalPersistenceMetada
     anchor: 'export class SqliteMigrationRunner',
     whyNotDomain:
       'Ordered migration ids and their SHA-256 checksums describe the schema ledger. They have no mission, agent, or review meaning and no application command reads them as domain facts.',
-  },
-  {
-    id: 'sqlite-import-identity',
-    kind: 'import-identity',
-    fileLocation: 'src/adapters/sqlite/importer.ts',
-    anchor: 'export class SqliteImporter',
-    whyNotDomain:
-      'Source path plus content digest exist to make an import idempotent. They identify a file that was read, not a domain entity, and are never surfaced to a consumer.',
   },
   {
     id: 'stage-launch-fingerprint',
@@ -190,8 +181,7 @@ export const TECHNICAL_INVENTORY_RESOLUTIONS: readonly TechnicalInventoryResolut
   { entryId: 'ui-prefs-sqlite-read', metadataId: 'ui-preferences-key-value' },
   { entryId: 'ui-prefs-sqlite-write', metadataId: 'ui-preferences-key-value' },
 
-  // LargeArtifacts entries that are database-owned: schema and import identity.
-  { entryId: 'artifacts-sqlite-importer-read', metadataId: 'sqlite-import-identity' },
+  // LargeArtifacts entry for database schema identity.
   { entryId: 'artifacts-sqlite-migration-read', metadataId: 'sqlite-migration-identity' },
 ] as const;
 

@@ -121,7 +121,6 @@ because they are infrastructure, not domain-boundary readers or writers
 - `src/adapters/agents/opencode-export.ts` — writes temporary scratch files
 - `src/adapters/filesystem/mission-paths.ts`, `src/adapters/git/worktree.ts` — read mission files for path resolution
 - `src/adapters/verification/verification.ts` — reads/writes verification proofs (infrastructure metadata)
-- `src/adapters/verification/redgreen.ts` — reads mission docs for reproduction-test markers
 - `test/fixtures/durable-state-inventory.ts` — certification-only inventory data
 
 ## Cross-reference: MACHINE_WRITTEN_PATH_INVENTORY

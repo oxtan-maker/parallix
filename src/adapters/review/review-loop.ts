@@ -50,6 +50,7 @@ import { resolvePollIntervalMs, resolvePollTimeoutMs } from './review-polling.js
 import { buildMetadataFooter, resolveArtifactDir, consumeReviewerArtifacts, consumeImplementerArtifacts } from './review-artifacts.js';
 import { runPreReviewGate, gateFacts, preReviewRebaseFacts } from './review-gate-handling.js';
 import { recordStageStatsSafe, stageLaunchSinceMs } from './review-agent-fallback.js';
+import { createCappedUsageRecorder } from '../cli/commands/stats.js';
 import { persistReviewingRound } from './review-round-open.js';
 import { createEvent } from './review-events.js';
 import { approvalRevocationPort } from './review-approval-revocation.js';
@@ -71,7 +72,6 @@ export interface ReviewLoopBindings extends ReviewStartObservationBindings {
   readonly actionHistory?: ReviewLoopPorts['actionHistory'];
   /** True inside an admitted `px integrate`: that run already holds the mission's integration claim for this review. */
   readonly integrationClaimHeld?: boolean;
-  readonly preferredReviewer?: string;
   /** Exact route preferred when the selected reviewer is its family; blocked routes fall back. */
   readonly preferredReviewerRoute?: AgentRoute;
   readonly configuration?: ParallixConfiguration;
@@ -139,7 +139,7 @@ function retainedRepairRoute(route: AgentRoute | undefined, exclude: ReviewAgent
   if (!route) { return {}; }
   const key = agentRouteKey(route);
   if (exclude.includes(route.agent) || exclude.includes(key)) { return { allowExcludedFallback: false }; }
-  return { agentRoute: route, routeChanged: previous !== key };
+  return { agentRoute: route, routeChanged: previous !== key, allowExcludedFallback: false };
 }
 
 /** The exact route preferred for the selected reviewer family; otherwise none. */
@@ -157,26 +157,29 @@ function reviewLaunchSessionPolicy(role: ReviewAgentLaunch['role'], routeChanged
 function reviewLaunchParameters(input: {
   role: ReviewAgentLaunch['role']; agent: string;
   prompt: ReviewPromptFacts | undefined; recovery: ReviewAgentLaunch['recovery'];
-  pinnedAgent: ReviewAgentLaunch['pinnedAgent']; onStarted: ReviewAgentLaunch['onStarted'];
-  agentRoute: AgentRoute | undefined; reviewerRoute: AgentRoute | undefined;
+  waitForCapacity: ReviewAgentLaunch['waitForCapacity']; onStarted: ReviewAgentLaunch['onStarted'];
+  agentRoute: AgentRoute | undefined;
   allowExcludedFallback: boolean | undefined; launchSessionPolicy: SessionLaunchPolicy | undefined;
   exclude: string[]; primaryRoute: AgentRoute | undefined;
   bindings: ReviewLoopBindings; worktree: string; slug: string;
   rolePrompt: (role: ReviewAgentLaunch['role'], facts: ReviewPromptFacts, actual: string) => Promise<string>;
   onLaunch: (event: { agent: string; model: string | null; runId?: string | null }) => Promise<void>;
 }): StartAgentOptions {
-  const { role, agent, prompt, recovery, bindings, agentRoute, reviewerRoute, worktree, slug } = input;
+  const { role, agent, prompt, recovery, bindings, agentRoute, worktree, slug } = input;
   const options: StartAgentOptions = {
     configuration: reviewerLaunchConfiguration(bindings.configuration, role, prompt),
     agent: agentRoute?.agent ?? agent,
     agentRoute, retainedMappedPrimary: role === 'implementer' ? input.primaryRoute : undefined,
-    preferredAgent: role === 'reviewer' && bindings.preferredReviewer !== undefined,
-    pinnedAgent: !reviewerRoute && (input.pinnedAgent ?? false),
+    waitForCapacity: input.waitForCapacity,
     prompt: async (actual: string) => [prompt ? await input.rolePrompt(role, prompt, actual) : null, recovery ? String(recovery.prompt(actual)) : null].filter(part => part !== null).join('\n\n'),
-    worktree, slug, role, allowExcludedFallback: input.allowExcludedFallback,
+    worktree, slug, role, allowExcludedFallback: role === 'reviewer' ? false : input.allowExcludedFallback,
     exclude: input.exclude,
     stdinPolicy: role === 'reviewer' ? 'ignore' : 'inherit',
     onLaunch: input.onLaunch,
+    recordLimitedAttempt: createCappedUsageRecorder({
+      configuration: bindings.configuration, slug, rootDir: worktree,
+      stage: role === 'reviewer' ? 'review' : 'follow-up', implementer: prompt?.implementer,
+    }).record,
   };
   if (role === 'reviewer' && prompt) {
     options.authoritativeCompletion = async () => {
@@ -203,15 +206,15 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
     ].filter(Boolean).join('\n\n');
   };
   return {
-    async launch({ role, agent, exclude, prompt, recovery, sessionPolicy, pinnedAgent, onStarted }) {
+    async launch({ role, agent, exclude, prompt, recovery, sessionPolicy, waitForCapacity, onStarted }) {
       const phase = role === 'reviewer' ? 'review' : 'review-response';
       const { agentRoute: repairRoute, routeChanged, allowExcludedFallback } = retainedRepairRoute(role === 'implementer' ? primaryRoute : undefined, exclude, lastImplementer ?? agent);
       const reviewerRoute = preferredReviewerRouteFor(role, agent, bindings);
       const agentRoute = repairRoute ?? reviewerRoute;
       const launchSessionPolicy = reviewLaunchSessionPolicy(role, routeChanged, sessionPolicy, recovery);
       const launch = () => (bindings.startAgent ?? startAgent)(role === 'reviewer' ? 'review' : 'act-on-review', reviewLaunchParameters({
-        role, agent, prompt, recovery, pinnedAgent, onStarted,
-        agentRoute, reviewerRoute, allowExcludedFallback, launchSessionPolicy,
+        role, agent, prompt, recovery, waitForCapacity, onStarted,
+        agentRoute, allowExcludedFallback, launchSessionPolicy,
         exclude: exclude.filter((family): family is string => family !== undefined),
         primaryRoute, bindings, worktree, slug, rolePrompt,
         // A bare repair launch is not review work the board reports.

@@ -1,7 +1,23 @@
 import { sharedConflictHarness, run } from '../../helpers/rebase-conflict-fixture.js';
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import type { GitCommandResult, RebaseWorkflowPort } from '../../../src/application/ports/rebase-workflow.js';
+import { configureRebaseObservation, rebaseObservation, type GitCommandResult, type RebaseWorkflowPort } from '../../../src/application/ports/rebase-workflow.js';
+import { configureMissionWriteAuthorization } from '../../../src/application/ports/mission-write-authorization.js';
+import type { OperationalHistoryEntry } from '../../../src/application/ports/operation-history.js';
+import { installModuleMocks, mockModule } from '../../lib/module-mock.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
+import { repositoryId } from '../../../src/domain/repository.js';
+import { missionId } from '../../../src/domain/mission.js';
+import type { WorkflowOperation } from '../../../src/domain/workflow-operation.js';
+import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
+import { observedRebases } from '../../../src/application/projections/verification-observation-reader.js';
+
+const sqlite = mockModule<typeof import('../../../src/adapters/sqlite/adapter-factory.js')>(
+  '../../../src/adapters/sqlite/adapter-factory.js', import.meta.url);
+const repository = mockModule<typeof import('../../../src/adapters/git/repository-identity.js')>(
+  '../../../src/adapters/git/repository-identity.js', import.meta.url);
+await installModuleMocks();
+const { bindRebaseObservation } = await import('../../../src/composition/rebase-observation.js');
 
 // Behavior-owned suite: the direct `px rebase` command's terminal contract — every started attempt records its
 // terminal observation before the single terminating exit, and only a runner-observed cancellation replaces it.
@@ -9,6 +25,33 @@ import type { GitCommandResult, RebaseWorkflowPort } from '../../../src/applicat
 // test/unit/application/rebase-conflict-recovery-contract.test.ts.
 
 describe('direct rebase terminals precede the terminating exit', () => {
+  test('running, conflict and terminal direct rebase rows join the authorized operation (TASK-2898)', async t => {
+    const operation: WorkflowOperation = { id: 'owned-rebase', repositoryId: repositoryId('repo'),
+      missionId: missionId('task-2503'), generation: 2, phase: 'executing', requestKey: 'request',
+      command: 'rebase:run', providerStarted: false, agent: null, reviewer: null, originalStatus: 'active',
+      previousAssignee: null, owner: { pid: 1, identity: 'test' }, createdAt: '', updatedAt: '', reason: null };
+    const history: OperationalHistoryEntry[] = [];
+    t.mock.method(sqlite, 'initOperatorState', async () => ({ db: {} }));
+    t.mock.method(SqliteOperationalHistoryRepository.prototype, 'append',
+      async (entry: OperationalHistoryEntry) => { history.push(entry); });
+    t.mock.method(repository, 'resolveCanonicalRepositoryId', () => operation.repositoryId);
+    configureMissionWriteAuthorization({ operationId: operation.id, generation: operation.generation, assert: async () => {} });
+    t.after(() => { configureMissionWriteAuthorization(null); configureRebaseObservation(null); });
+    bindRebaseObservation(resolveConfiguration({}));
+    const h = sharedConflictHarness({ ...rebaseObservation(), readReviewState: async () => ({ implementer: 'codex' }),
+      startAgent: async () => ({ agent: 'codex', result: { status: 3 } }) });
+    await run(h);
+    assert.deepEqual(h.exitCodes, [3]);
+    const joined = observedRebases({ repositoryId: operation.repositoryId, history, operations: [operation] }, new Set());
+    assert.deepEqual(joined.map(row => row.outcome).sort(), ['conflict', 'failed', 'running']);
+    assert.equal(new Set(joined.map(row => row.sourceId)).size, 1);
+    for (const row of joined) {
+      assert.equal(row.operationId, operation.id);
+      assert.equal(row.generation, operation.generation);
+      assert.equal(row.missionId, operation.missionId);
+    }
+  });
+
   async function terminate(overrides: Partial<RebaseWorkflowPort>, adapt = (base: RebaseWorkflowPort) => base) {
     const events: string[] = [], exit = (code: number): never => { events.push(`exit:${code}`); throw new Error('process exited'); };
     const h = sharedConflictHarness({ readReviewState: async () => ({ implementer: 'codex' }), newRebaseObservationId: () => 'source-1',
@@ -47,11 +90,11 @@ describe('direct rebase terminals precede the terminating exit', () => {
     assert.deepEqual(await terminate(killedResolver), ['source-1:1:running', 'source-1:1:conflict', 'exit:1']);
     assert.deepEqual(await terminate(failedResolver), failedEvents);
   });
-  test('pinned resolver refusal retains cancellation evidence through the terminating exit (px-0068.03 F12)', async () => {
+  test('resolver exhaustion retains cancellation evidence through the terminating exit (px-0068.03 F12)', async () => {
     assert.deepEqual(await terminate({
       startAgent: async () => {
-        throw Object.assign(new Error('Pinned resolver blocked'), {
-          code: 'PINNED_AGENT_UNAVAILABLE',
+        throw Object.assign(new Error('All eligible conflict resolvers blocked'), {
+          kind: 'agent-pool-exhausted',
           failureReason: { version: 1, code: 'agent-quota', source: 'provider' },
           terminationSignal: 'SIGINT',
         });

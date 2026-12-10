@@ -191,8 +191,8 @@ export async function dispatchProjectedCommand(reply: FastifyReply, dispatcher: 
 }
 
 /** The transport exposes only a validated family or exact route, never launcher options. */
-export function selectedFamilyFields(agent?: string): Pick<BoardCommandRequest, 'agent' | 'agentRoute' | 'pinnedAgent'> {
+export function selectedFamilyFields(agent?: string): Pick<BoardCommandRequest, 'agent' | 'agentRoute' | 'preferredAgent'> {
   if (agent === undefined) { return {}; }
   const route = parseAgentRoute(agent);
-  return route ? { agent: route.agent, agentRoute: route, pinnedAgent: true } : { agent, pinnedAgent: true };
+  return route ? { agent: route.agent, agentRoute: route, preferredAgent: true } : { agent, preferredAgent: true };
 }

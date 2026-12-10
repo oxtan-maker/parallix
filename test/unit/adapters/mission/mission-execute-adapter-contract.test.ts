@@ -336,7 +336,7 @@ describe('Execute Mission adapters', () => {
       async performReviewPreparation(...args) { seen.push(args); return { ok: false as const }; },
     }));
     const executionContext = missionExecutionContext({ missionId: 'task-1', missionWorktree: '/worktree' });
-    for (const agentRoute of [undefined, { agent: 'codex', provider: 'openai', model: 'pinned-model' }]) {
+    for (const agentRoute of [undefined, { agent: 'codex', provider: 'openai', model: 'selected-model' }]) {
       const verdict = await ports.reviewPreparationExecution.run({ slug: 'task-1', worktree: '/worktree', agent: 'codex', agentRoute });
       assert.equal(verdict.ok, false);
       assert.deepEqual(seen.pop(), ['task-1', { forgejoUser: 'codex', agentRoute, executionContext, force: undefined, operatorInvocation: undefined }]);
@@ -347,18 +347,17 @@ describe('Execute Mission adapters', () => {
     assert.equal((seen.pop()![1] as { operatorInvocation?: boolean }).operatorInvocation, true);
   });
 
-  test('review preparation forwards explicit pin intent independently of the actual family (px-0097.07 F16)', async () => {
+  test('review preparation forwards the mapped primary independently of the actual family (px-0097.07 F16)', async () => {
     const primary = { agent: 'opencode', provider: 'local', model: 'primary' };
     const ports = createExecuteMissionPorts('/repo', { missionTransitionStore: transitionStore }, runtimeStub({
       async performReviewPreparation(_slug, options) {
         assert.equal(options.forgejoUser, 'pi');
-        assert.equal(options.pinnedAgent, true);
         assert.deepEqual(options.mappedPrimary, primary);
         return { ok: true };
       },
     }));
     assert.equal((await ports.reviewPreparationExecution.run({
-      slug: 'task-1', worktree: '/worktree', agent: 'pi', pinnedAgent: true, mappedPrimary: primary,
+      slug: 'task-1', worktree: '/worktree', agent: 'pi', mappedPrimary: primary,
     })).ok, true);
   });
 

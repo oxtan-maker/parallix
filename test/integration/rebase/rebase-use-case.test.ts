@@ -1,7 +1,7 @@
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { reviewStateWriterFixture } from '../../helpers/review-state-writer.js';
-import { rebaseWorkflowFixture } from '../../helpers/rebase-workflow-fixture.js';
+import { rebaseWorkflowFixture, resolveRebasePrompt } from '../../helpers/rebase-workflow-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
@@ -59,7 +59,7 @@ function harness(overrides: Partial<RebaseWorkflowPort> = {}): Harness {
     missionConflictPathPrefix: () => 'missions/task-2332.12/',
 
     startAgent: async (step: string, options: Record<string, unknown>) => {
-      agentLaunches.push({ step, options });
+      agentLaunches.push({ step, options: { ...options, prompt: await resolveRebasePrompt(options.prompt, options.agent) } });
       return { agent: 'test-agent', result: { status: 0 } };
     },
     selectAgent: () => 'test-agent',
@@ -424,7 +424,7 @@ function sharedConflictHarness(shared: string, overrides: Partial<RebaseWorkflow
   });
 }
 
-test('rebase use case pins the recorded mission implementer for shared-file conflicts', async () => {
+test('rebase use case prefers the recorded mission implementer for shared-file conflicts', async () => {
   const shared = 'src/adapters/git/git.ts';
   const h = sharedConflictHarness(shared, {
     getTaskImplementer: () => 'vibe',
@@ -440,7 +440,6 @@ test('rebase use case pins the recorded mission implementer for shared-file conf
   assert.equal(h.agentLaunches[0].options.slug, 'task-2332.12');
   assert.equal(h.agentLaunches[0].options.role, 'implementer');
   // AC #3: no substitute family may be selected after a failure.
-  assert.equal(h.agentLaunches[0].options.pinnedAgent, true);
 });
 
 test('rebase use case keeps the implementer recorded before rebase rewrites task metadata', async () => {
@@ -472,8 +471,8 @@ test('conflict resolution launch failures record terminal failed observations (T
     observeRebase: async observation => { observations.push(observation); },
     startAgent: async () => {
       throw Object.assign(
-        new Error('Pinned agent "vibe" cannot run this step: Agent "vibe" launcher is not available'),
-        { code: 'PINNED_AGENT_UNAVAILABLE' },
+        new Error('All eligible agents exhausted: Agent "vibe" launcher is not available'),
+        { kind: 'agent-pool-exhausted' },
       );
     },
   });

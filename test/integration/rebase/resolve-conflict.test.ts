@@ -477,7 +477,7 @@ test('resolveConflict spawns agent for mission-specific-only conflicts and exits
   assert.match(lines.join('\n'), /PASS.*codex/i);
 });
 
-test('resolveConflict pins the recorded mission implementer as the conflict agent', async () => {
+test('resolveConflict prefers the recorded mission implementer as the conflict agent', async () => {
   let agentOptions: { value: import("../../../src/adapters/agents/agent-launch-context.js").StartAgentOptions | undefined | null } = { value: null };
   let exitCode: { value: number | null } = { value: null };
   const origLog = console.log;
@@ -506,7 +506,6 @@ test('resolveConflict pins the recorded mission implementer as the conflict agen
   assert.equal(agentOptions.value.slug, 'task-108');
   assert.equal(agentOptions.value.role, 'implementer');
   // AC #3: no substitute family may be selected after a failure.
-  assert.equal(agentOptions.value.pinnedAgent, true);
 });
 
 test('resolveConflict accepts any configured implementer family without hardcoding names', async () => {
@@ -581,8 +580,8 @@ test('resolveConflict exits non-zero and names the implementer when its launcher
       resolveConflictsFn: MISSION_SPECIFIC_CONFLICTS,
       startAgentFn: async () => {
         throw Object.assign(
-          new Error('Pinned agent "vibe" cannot run this step: launcher "vibe" not found on PATH'),
-          { code: 'PINNED_AGENT_UNAVAILABLE' },
+          new Error('All eligible agents exhausted: launcher "vibe" not found on PATH'),
+          { kind: 'agent-pool-exhausted' },
         );
       },
       exitFn: code => { exitCode.value = code; },
@@ -596,7 +595,7 @@ test('resolveConflict exits non-zero and names the implementer when its launcher
   assert.equal(exitCode.value, 1);
   assert.match(errs.join('\n'), /vibe/);
   assert.match(errs.join('\n'), /not found on PATH/);
-  assert.match(lines.join('\n'), /does not substitute another agent family/i);
+  assert.match(lines.join('\n'), /restore an eligible launcher/i);
 });
 
 test('resolveConflict exits with agent status when agent fails', async () => {

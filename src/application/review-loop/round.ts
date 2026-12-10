@@ -87,6 +87,7 @@ export interface LoopContext {
   selectedTestsRepairRevision?: string;
   /** This private context owns one selected slot in a parallel reviewer batch. */
   readonly parallelReviewer?: boolean;
+  readonly parallelReviewerExclusions?: (_current: string) => string[];
   readonly state: ReviewLoopState;
   /** Current identities; a launcher fallback replaces them for every later round. */
   readonly identities: { implementer: string; reviewer: string };
@@ -220,7 +221,7 @@ function excludedFor(context: LoopContext, role: ReviewRole): string {
  * With `prompt` the relaunch carries the role prompt plus the kernel's recovery
  * instructions; without it the kernel's repair prompt is launched on its own.
  */
-export function reboundCollaborators(context: LoopContext, role: ReviewRole, prompt?: () => ReviewPromptFacts, pinnedAgent = role === 'reviewer'): Pick<ReboundContext, 'startAgent' | 'applyAgentFallback' | 'readHead' | 'slug' | 'worktree' | 'log' | 'error'> {
+export function reboundCollaborators(context: LoopContext, role: ReviewRole, prompt?: () => ReviewPromptFacts): Pick<ReboundContext, 'startAgent' | 'applyAgentFallback' | 'readHead' | 'slug' | 'worktree' | 'log' | 'error'> {
   const startAgent: ReboundStartAgent = async (_step, launchOptions) => {
     const agent = (prompt ? context.identities[role] : launchOptions.agent) as string;
     const admitted = await startReviewAction(context, 'repair',
@@ -230,10 +231,10 @@ export function reboundCollaborators(context: LoopContext, role: ReviewRole, pro
     const launch = await context.ports.agents.launch({
       role,
       agent,
-      exclude: prompt ? [excludedFor(context, role)] : (launchOptions.exclude as string[] | undefined) ?? [],
+      exclude: prompt ? [excludedFor(context, role), ...(role === 'reviewer' ? context.parallelReviewerExclusions?.(agent) ?? [] : [])]
+        .filter(family => role !== 'reviewer' || family !== agent) : (launchOptions.exclude as string[] | undefined) ?? [],
       ...(facts ? { prompt: facts } : {}),
       ...(role === 'reviewer' ? { sessionPolicy: 'fresh-ephemeral' as const } : {}),
-      ...(pinnedAgent ? { pinnedAgent: true } : {}),
       recovery: { prompt: launchOptions.prompt as (_actual: string) => unknown, sessionPolicy: launchOptions.sessionPolicy },
     });
     if (role === 'implementer' && facts?.responseId) { await recordImplementerRebound(context, launch); }
@@ -243,8 +244,7 @@ export function reboundCollaborators(context: LoopContext, role: ReviewRole, pro
     slug: context.slug,
     worktree: context.ports.worktree,
     startAgent,
-    applyAgentFallback: async ({ launchResult, original }) => pinnedAgent && role === 'implementer' && !launchResult?.mappedPrimary
-      ? original : await adoptLaunchedAgent(context, role, original, launchResult),
+    applyAgentFallback: ({ launchResult, original }) => adoptLaunchedAgent(context, role, original, launchResult),
     readHead: () => context.ports.preReview.head(),
     log: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'log', diagnostic }),
     error: diagnostic => context.emit({ kind: 'recovery-progress', channel: 'error', diagnostic }),
@@ -252,7 +252,7 @@ export function reboundCollaborators(context: LoopContext, role: ReviewRole, pro
 }
 
 async function recordImplementerRebound(context: LoopContext, launch: AgentLaunchResult | null | undefined): Promise<void> {
-  const actual = launch?.mappedPrimary ? launch.agent : undefined;
+  const actual = launch?.agent;
   const identities = actual ? { ...context.identities, implementer: actual } : context.identities;
   await context.ports.agents.recordStage('implementer', context.state, identities, launch);
 }

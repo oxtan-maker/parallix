@@ -40,7 +40,7 @@ export type {
   SessionMarkerWrite,
   SessionMarkerRepository,
 } from '../../application/ports/mission-store.js';
-export type { MigrationLedgerEntry, MigrationLedgerRepository, ImportRecord } from './ports.js';
+export type { MigrationLedgerEntry, MigrationLedgerRepository } from './ports.js';
 
 // Repository implementations
 export { SqliteBlocklistRepository } from './blocklist-repository.js';

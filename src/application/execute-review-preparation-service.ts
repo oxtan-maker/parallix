@@ -31,7 +31,6 @@ export interface ExecuteReviewPreparationRequest {
   readonly agentRoute?: import('../domain/agents.js').AgentRoute;
   readonly lastImplementerRoute?: AgentRoute | null;
   readonly mappedPrimary?: AgentRoute;
-  readonly pinnedAgent?: boolean;
   /** Explicit automatic-review family; carried unchanged through review preparation retries. */
   readonly reviewer?: string;
   readonly taskFile: string | null;
@@ -49,19 +48,15 @@ export class ExecuteReviewPreparationService {
 
   private trackImplementer(request: ExecuteReviewPreparationRequest): ExecuteReviewPreparationRequest {
     const original = request;
-    const pinnedAgent = request.pinnedAgent ?? (request.agentRoute ? true : undefined);
-    const strictRoute = pinnedAgent ? request.agentRoute : undefined;
     const actual = { agent: request.agent, route: request.lastImplementerRoute === undefined ? request.agentRoute : request.lastImplementerRoute };
     let mappedPrimary = request.mappedPrimary;
     let lastStop: string | null = null;
     request = { ...request, onAutonomousStop: async reason => { if (lastStop === reason) { return; } lastStop = reason; await original.onAutonomousStop?.(reason); }, get agent() { return actual.agent; },
       get agentRoute() {
-        const route = strictRoute || actual.route;
-        return route?.agent === actual.agent ? route : undefined;
+        return actual.route?.agent === actual.agent ? actual.route : undefined;
       },
       get lastImplementerRoute() { return actual.route?.agent === actual.agent ? actual.route : null; },
       get mappedPrimary() { return mappedPrimary; },
-      get pinnedAgent() { return pinnedAgent ?? (actual.route ? false : undefined); },
       onImplementerLaunched: async (agent, route, primary) => {
         await original.onImplementerLaunched?.(agent);
         actual.agent = agent;
@@ -229,7 +224,6 @@ export class ExecuteReviewPreparationService {
       startAgent: async (_step, options) => this._ports.repairLaunch.launch({
         slug: request.slug, worktree: request.worktree, agent: request.agent,
         agentRoute: request.mappedPrimary ?? request.agentRoute,
-        ...(request.pinnedAgent === false ? { pinnedAgent: false } : {}),
         prompt: typeof options.prompt === 'function' ? options.prompt(request.agent) : String(options.prompt ?? ''),
         sessionPolicy: options.sessionPolicy,
         onAgentChanged: async (agent, model) => { await request.onImplementerLaunched?.(agent); await request.onAgentLaunched?.(agent, 'review-response', model); },

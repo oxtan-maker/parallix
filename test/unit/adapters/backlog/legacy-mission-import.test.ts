@@ -275,6 +275,30 @@ describe("legacy Mission import into the existing aggregate", () => {
     assert.equal(store.missions.size, 0);
   });
 
+  it('defers historical integration aliases until checkpoint and review evidence exists (px-0088.15)', async () => {
+    const statuses = ['approved', 'ready-for-integration', 'integration'];
+    const root = workspace(statuses.map((status, index) => {
+      const id = `task-${9010 + index}`;
+      return {
+        name: `${id} - Integration record.md`,
+        body: frontmatter({ id: id.toUpperCase(), title: `Integration record ${index}`, status }),
+      };
+    }));
+    const store = new RecordingStore();
+
+    const report = await importLegacyMissions(services(store), { rootDir: root, commit: COMMIT });
+
+    assert.equal(report.importable, 0);
+    assert.equal(report.conflicting, 0);
+    assert.equal(report.deferred, 3);
+    assert.deepEqual(report.deferredRecords.toSorted(), [
+      'TASK-9010: legacy lane "integration" needs checkpoint and review evidence',
+      'TASK-9011: legacy lane "integration" needs checkpoint and review evidence',
+      'TASK-9012: legacy lane "integration" needs checkpoint and review evidence',
+    ]);
+    assert.equal(store.missions.size, 0);
+  });
+
   it('a dry run categorizes backlog, refined and done records without writing', async () => {
     const root = workspace([
       { name: 'task-9001 - Open.md', body: OPEN_TASK },

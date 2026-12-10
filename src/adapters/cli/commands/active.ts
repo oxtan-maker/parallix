@@ -13,6 +13,7 @@ import { assembleStagePrompt } from '../../assets/runtime-assets.js';
 import { resolvePromptConfiguration } from '../../config/product-config.js';
 import { isDbOwnedPxIdentity } from '../../../domain/mission.js';
 import { parseAgentRoute } from '../../../domain/agents.js';
+import { createCappedUsageRecorder } from './stats.js';
 
 function renderActiveProgress(event: { phase: string; agent?: string }, logFn: Log) {
   if (event.phase === 'review-preparation') {
@@ -145,6 +146,7 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
     slug, worktree, preselected, taskResolution: taskResolutionTyped,
     transitionTaskFn, log, onAgentLaunched
   });
+  const limitedAttempts = createCappedUsageRecorder({ configuration: opts.configuration, slug, rootDir: worktree, stage: 'active' });
 
   let actual;
   let agentRoute;
@@ -156,12 +158,12 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
       worktree,
       agent: preselected,
       agentRoute: opts.agentRoute ?? selectedRoute,
-      pinnedAgent: opts.pinnedAgent ?? (opts.agentRoute !== undefined),
       slug: slug,
       role: 'implementer',
       unrefChild,
       sessionMarkerPort: sessionMarkerPort ?? undefined,
       onLaunch: launch => recorder.record(launch),
+      recordLimitedAttempt: limitedAttempts.record,
       // The agent's own terminal stream is the progress record. Keep only
       // conditions an operator must act on; the normal launcher trace is debug detail.
       log
@@ -174,7 +176,10 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
     throw new Error(`Failed to record task ${fmt.slug(slug)} as active after execute launch.`);
   }
 
-  return { preselected, agent, ...(agentRoute ? { agentRoute } : {}), ...(mappedPrimary ? { mappedPrimary } : {}), result, rebaseDeferred: recorder.rebaseDeferred };
+  const limitedAttemptModels = limitedAttempts.modelsFor(agent);
+  return { preselected, agent, ...(agentRoute ? { agentRoute } : {}), ...(mappedPrimary ? { mappedPrimary } : {}),
+    result: limitedAttemptModels.length ? { ...result, limitedAttemptModels } : result,
+    rebaseDeferred: recorder.rebaseDeferred };
 }
 
 function buildCheckpointContext(slug: string) {

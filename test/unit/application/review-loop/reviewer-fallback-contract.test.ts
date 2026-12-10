@@ -425,7 +425,9 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
 
     assert.equal(overlapped, true, 'the second admitted reviewer starts before the first one completes');
     assert.deepEqual([...harness.reviewers].sort(), ['claude', 'vibe']);
-    assert.ok(harness.fake.launches.every(launch => launch.pinnedAgent), 'selected parallel slots queue instead of launcher rerouting');
+    assert.ok(harness.fake.launches.every(launch => launch.waitForCapacity), 'selected parallel slots queue for capacity');
+    assert.ok(harness.fake.launches.every(launch => launch.exclude.includes(launch.agent === 'claude' ? 'vibe' : 'claude')),
+      'each launch excludes the reviewer assigned to the other slot');
     assert.ok(harness.fake.launches.every(launch => launch.sessionPolicy === 'fresh-ephemeral'));
     assert.ok(harness.fake.launches.every(launch => launch.prompt?.reviewBaseline === 'baseline'));
     const round = currentReviewRound(harness.store.mission().review!);

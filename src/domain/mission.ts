@@ -258,10 +258,9 @@ export interface MissionData {
   /**
    * Path to the red-to-green reproduction test a bug mission declares.
    *
-   * Mission state rather than a `Reproduction-Test:` line in MISSION.md: the
-   * red-to-green gate is a live consumer, and a repository file was the only
-   * way to reach it, which is what kept the draft prompt telling agents to
-   * write one. Null for a mission with no reproduction test.
+   * `px repro set` records this reference and `px status` displays it for
+   * review. Execution evidence is recorded separately. Null for a mission
+   * with no reproduction test.
    */
   readonly reproductionTest?: string | null;
   /** Causal investigation recorded for a bug-labelled Mission. */

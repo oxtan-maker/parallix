@@ -23,7 +23,8 @@ export function retainedGateRepairIsActionable(mission: Pick<Mission, 'status' |
 export interface RepairOccurrence {
   readonly openedMissionRevision: number;
   readonly worktree: string;
-  readonly failureRevision: string;
+  /** Null only for retained legacy captures whose revision was never recorded. */
+  readonly failureRevision: string | null;
   readonly failureEvidenceId: string;
 }
 
@@ -76,7 +77,8 @@ export function repairOccurrence(checkpoint: CheckpointData): CoveredRepairOccur
   const repair = checkpoint.repair;
   const occurrence = repair?.occurrence;
   if (!repair || !occurrence || !Number.isSafeInteger(occurrence.openedMissionRevision)
-    || occurrence.openedMissionRevision < 1 || !occurrence.worktree || !occurrence.failureRevision || !occurrence.failureEvidenceId) { return undefined; }
+    || occurrence.openedMissionRevision < 1 || !occurrence.worktree
+    || (occurrence.failureRevision !== null && !occurrence.failureRevision) || !occurrence.failureEvidenceId) { return undefined; }
   return { ...occurrence, checkpoint: checkpoint.name, incidentId: repair.incidentId, attempt: repair.attempt };
 }
 
@@ -133,11 +135,12 @@ export function isUnpaidPolicyTestsRepair(checkpoint: CheckpointData, scope: Pol
 /** A checkpoint must name its failed executor run in both identity fields. */
 export function policyTestsRepairOccurrence(checkpoint: CheckpointData, scope: PolicyTestsRepairScope & {
   readonly runId: string; readonly failureRevision?: string;
-}): CoveredRepairOccurrence | undefined {
+}): (CoveredRepairOccurrence & { readonly failureRevision: string }) | undefined {
   if (!isPolicyTestsRepair(checkpoint, scope) || !checkpoint.repair?.gateKey) { return undefined; }
   const occurrence = repairOccurrence(checkpoint);
   return occurrence?.incidentId === scope.runId && occurrence.failureEvidenceId === scope.runId
-    && (scope.failureRevision === undefined || occurrence.failureRevision === scope.failureRevision) ? occurrence : undefined;
+    && occurrence.failureRevision && (scope.failureRevision === undefined || occurrence.failureRevision === scope.failureRevision)
+    ? { ...occurrence, failureRevision: occurrence.failureRevision } : undefined;
 }
 
 function isExactSuccessCoverage(proof: RepairSuccessReceipt): proof is ExactSuccessCoverage {

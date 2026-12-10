@@ -2,6 +2,7 @@
 import test from 'node:test';
 import './policy-action-retained-repair.cases.js';
 import './policy-action-evaluation.cases.js';
+import './policy-action-history-stop.cases.js';
 import assert from 'node:assert/strict';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { runPolicyTestsAction } from '../../../../src/application/review-loop/policy-action.js';
@@ -705,7 +706,6 @@ test('a selected repair receives the checkpoint rejection before policy selects 
   assert.match(prompt, /px checkpoint record[^\n]*--name CP-2/);
   assert.match(prompt, /px resolve[^\n]*--finding TESTS/);
   assert.deepEqual(stages, ['run-1', 'run-2']);
-  assert.equal(retry?.pinnedAgent, true);
   assert.deepEqual(fake.exits, []);
   assert.deepEqual(order, ['select repair-tests', 'implementer', 'retry', 'validated', 'handoff', 'select human']);
 });

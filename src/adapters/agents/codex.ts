@@ -356,8 +356,10 @@ function codexAuthPath(worktree: string) {
   return path.join(codexHomeRoot(worktree), '.codex', 'auth.json');
 }
 
+// JSON string escapes are valid TOML, except that TOML also forbids a raw DEL and
+// the escape of a lone surrogate. The UTF-8 round trip replaces one as Node does for paths.
 function tomlString(value: unknown) {
-  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return JSON.stringify(Buffer.from(String(value)).toString()).replaceAll('\x7f', '\\u007F');
 }
 
 function replaceWithLink(source: string, target: string) {
@@ -373,12 +375,17 @@ function replaceWithLink(source: string, target: string) {
 
 function headlessCodexOverrides(worktree: string, reasoningEffort: string | null = null) {
   const worktreeParent = path.dirname(path.resolve(worktree));
+  // Codex splits override keys at every dot, even inside quotes, so project paths
+  // must travel in the value. One inline table: a second `projects=` would replace
+  // the first. Codex merges it with the operator's own project entries.
+  // A Set: at the filesystem root the parent is the worktree, and TOML rejects a repeated key.
+  const trusted = [...new Set([worktreeParent, path.resolve(worktree)])]
+    .map(project => `${tomlString(project)}={trust_level="trusted"}`);
   return [
     ...(reasoningEffort ? ['--config', `model_reasoning_effort=${tomlString(reasoningEffort)}`] : []),
     '--config', 'features.multi_agent=true',
     '--config', 'approval_policy="never"',
-    '--config', `projects.${tomlString(worktreeParent)}.trust_level="trusted"`,
-    '--config', `projects.${tomlString(path.resolve(worktree))}.trust_level="trusted"`,
+    '--config', `projects={${trusted.join(',')}}`,
   ];
 }
 

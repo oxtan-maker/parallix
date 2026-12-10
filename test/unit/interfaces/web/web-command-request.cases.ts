@@ -177,7 +177,7 @@ test('web launch route checks server family availability before admitting explic
   for (const kind of ['draft:create', 'active:execute', 'review:submit']) {
     await handler!({ body: identityRequest(kind, { agent: 'custom-family' }) }, reply);
     assert.equal(admitted.at(-1)?.agent, 'custom-family');
-    assert.equal(admitted.at(-1)?.pinnedAgent, true);
+    assert.equal(admitted.at(-1)?.preferredAgent, true);
   }
   assert.equal(admitted.length, 3);
   available = false;
@@ -190,7 +190,7 @@ test('web launch route checks server family availability before admitting explic
   await handler!({ body: identityRequest('active:execute') }, reply);
   assert.equal(admitted.length, 4);
   assert.equal(admitted.at(-1)?.agent, undefined);
-  assert.equal(admitted.at(-1)?.pinnedAgent, undefined);
+  assert.equal(admitted.at(-1)?.preferredAgent, undefined);
 });
 
 test('web command request: exact routes are accepted for draft, execution and review (px-0097.11, TASK-2892.01)', () => {
@@ -237,5 +237,5 @@ test('web launch route admits only an available exact route and passes its ident
   assert.equal(admitted.length, 1);
   assert.deepEqual(admitted[0].agentRoute, { agent: 'codex', provider: 'openai', model: 'two' });
   assert.equal(admitted[0].agent, 'codex');
-  assert.equal(admitted[0].pinnedAgent, true);
+  assert.equal(admitted[0].preferredAgent, true);
 });

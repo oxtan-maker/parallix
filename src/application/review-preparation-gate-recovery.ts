@@ -61,6 +61,10 @@ export class ReviewPreparationGateRecovery {
       slug, worktree: context.root, implementer: loaded.mission.assignee, maxAttempts: context.attempts,
       returnStage: DECLARED_GATES_RETURN_STAGE,
       startAgent: context.startAgent,
+      readHead: () => {
+        const head = this.ports.git.git(['-C', context.root, 'rev-parse', 'HEAD']);
+        return head.status === 0 ? (head.stdout ?? '').trim() : null;
+      },
       get agentRoute() { return primaryRoute; },
       transitionToImplementer: async (missionSlug, returnStage) => {
         await transitionReviewRepair(missionSlug, { destination: 'active', sourceStage: returnStage },

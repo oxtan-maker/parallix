@@ -210,9 +210,9 @@ export async function recordDraftRefinement(ctx: DraftWorkflowContext): Promise<
   }
 }
 
-/** Relaunch the route the draft ran on; like the first launch it is preferred, not pinned. */
+/** Prefer the route that ran the draft on its next launch. */
 function routeRelaunch(agentRoute: AgentRoute | undefined) {
-  return agentRoute ? { agent: agentRoute.agent, agentRoute, pinnedAgent: false } : {};
+  return agentRoute ? { agent: agentRoute.agent, agentRoute } : {};
 }
 
 /**

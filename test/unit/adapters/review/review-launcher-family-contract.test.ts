@@ -82,24 +82,24 @@ test('an implementer response never completes the launched reviewer assignment (
   assert.equal(launched, 1, 'the production launch must exercise the completion assertions');
 });
 
-test('a reviewer route launches with its exact route unpinned and only for its own family (TASK-2892.02)', async t => {
+test('a reviewer route prefers its exact route only for its own family (TASK-2892.02)', async t => {
   const root = registeredMkdtemp('review-route-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const route = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
   const launches: Array<Record<string, unknown>> = [];
   const ports = createReviewLoopPorts('review-route', { executionContext: missionExecutionContext({ missionId: 'review-route', missionWorktree: root }) }, {
     isProviderEnabled: () => false, readReviewState: async () => null, log: () => {}, error: () => {},
-    preferredReviewer: 'opencode', preferredReviewerRoute: route,
+    preferredReviewerRoute: route,
     startAgent: async (_step, options) => {
-      launches.push({ agent: options?.agent, agentRoute: options?.agentRoute, pinnedAgent: options?.pinnedAgent });
+      launches.push({ agent: options?.agent, agentRoute: options?.agentRoute, waitForCapacity: options?.waitForCapacity });
       return { agent: String(options?.agent), invocation: null, result: { status: 0 } };
     },
   });
   for (const agent of ['opencode', 'claude']) {
-    await ports.agents.launch({ role: 'reviewer', agent, exclude: ['codex'], pinnedAgent: true });
+    await ports.agents.launch({ role: 'reviewer', agent, exclude: ['codex'], waitForCapacity: true });
   }
-  assert.deepEqual(launches, [{ agent: 'opencode', agentRoute: route, pinnedAgent: false },
-    { agent: 'claude', agentRoute: undefined, pinnedAgent: true }]);
+  assert.deepEqual(launches, [{ agent: 'opencode', agentRoute: route, waitForCapacity: true },
+    { agent: 'claude', agentRoute: undefined, waitForCapacity: true }]);
 });
 
 // Regression provenance: TASK-2335.

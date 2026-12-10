@@ -2,7 +2,8 @@
 // retained bytes and phases are visible without giving observation ownership.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ownWorkflowCli, workflowCliObserver } from '../../../src/composition/workflow-cli.js';
+import { installModuleMocks, mockModule } from '../../lib/module-mock.js';
+import { createRebaseCommand } from '../../../src/interfaces/cli/rebase.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
 import { continueVerdictThroughActionOwner } from '../../../src/composition/cli-authoring-commands.js';
@@ -18,6 +19,11 @@ import type { BoardCommandDispatcher, BoardCommandRequest } from '../../../src/a
 import { workflowOperationFixture as fixture } from '../../helpers/workflow-operation-service.js';
 import { fixtureMission, pendingReview } from '../../fixtures/mission-builders.js';
 import { requestReviewIntervention } from '../../../src/domain/review.js';
+
+const paths = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>(
+  '../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
+await installModuleMocks();
+const { ownWorkflowCli, workflowCliObserver } = await import('../../../src/composition/workflow-cli.js');
 
 test('review SIGTERM disconnects without fencing its detached reviewer (TASK-2826)', async () => {
   const before = process.listenerCount('SIGTERM');
@@ -62,25 +68,53 @@ test('CLI preserves review flags and reports stop diagnostics while closing its 
   assert.equal(closed, 3);
 });
 
-test('public rebase enters durable workflow ownership and the inherited worker runs it without readmission (TASK-2835)', async () => {
+test('public rebase admits explicit and inferred Missions and the inherited worker reuses ownership (TASK-2835, TASK-2898)', async t => {
   const requests: BoardCommandRequest[] = [];
   let directRuns = 0; let opened = 0;
+  const asserted: string[] = [];
+  t.mock.method(paths, 'inferSlug', (explicit?: string) => explicit ?? 'task-inferred');
   const registry = { rebase: async () => { directRuns++; } } as Record<string, Command>;
   const graph = { presentationCapabilities: { commandController: { dispatch: async (request: BoardCommandRequest) => {
     requests.push(request); return completed({});
   } } }, operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
   ownWorkflowCli(registry, async () => { opened++; return graph; });
-  await registry.rebase(['task-test', '--push']);
+  await registry.rebase(['--push', 'task-test']);
+  await registry.rebase([]);
   assert.equal(directRuns, 0);
-  assert.equal(opened, 1);
+  assert.equal(opened, 2);
   assert.equal(requests[0].kind, 'rebase:run');
-  assert.deepEqual(requests[0].invocation, { command: 'rebase', args: ['task-test', '--push'] });
+  assert.equal(requests[0].missionId, 'task-test');
+  assert.deepEqual(requests[0].invocation, { command: 'rebase', args: ['--push', 'task-test'] });
+  assert.equal(requests[1].missionId, 'task-inferred');
 
-  configureMissionWriteAuthorization({ operationId: 'owned-rebase', generation: 2, inherited: true, assert: async () => {} });
+  configureMissionWriteAuthorization({ operationId: 'owned-rebase', generation: 2, inherited: true,
+    assert: async slug => { asserted.push(slug); } });
   try {
     await registry.rebase(['task-test']);
-    assert.equal(directRuns, 1);
-    assert.equal(opened, 1);
+    await registry.rebase([]);
+    assert.deepEqual(asserted, ['task-test', 'task-inferred']);
+    assert.equal(directRuns, 2);
+    assert.equal(opened, 2);
+  } finally { configureMissionWriteAuthorization(null); }
+});
+
+test('direct rebase refuses unowned and stale inherited authority before running Git or appending observations (TASK-2898)', async () => {
+  let gitMutations = 0, appends = 0;
+  const registry = { rebase: createRebaseCommand(() => { gitMutations++; appends++; }) } as Record<string, Command>;
+  const ownerless = { operationId: null, inherited: true, assert: async () => {} };
+  const graph = { operatorState: { close: async () => {} } } as unknown as ProductionApplicationServices;
+  ownWorkflowCli(registry, async () => {
+    configureMissionWriteAuthorization(ownerless);
+    return graph;
+  });
+  try {
+    await assert.rejects(async () => registry.rebase(['--dry-run', 'task-test']), /requires a workflow operation ID and generation.*px status task-test/);
+    configureMissionWriteAuthorization({ ...ownerless, operationId: 'old-rebase', generation: 2,
+      assert: async () => { throw new Error('ownership superseded'); } });
+    await assert.rejects(async () => registry.rebase(['task-test']), /ownership superseded.*px status task-test/);
+    assert.equal(await registry.rebase(['task-test', '--help']), 0);
+    assert.equal(gitMutations, 0);
+    assert.equal(appends, 0);
   } finally { configureMissionWriteAuthorization(null); }
 });
 

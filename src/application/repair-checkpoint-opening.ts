@@ -9,8 +9,12 @@ export function priorRepairCheckpoint(checkpoints: readonly CheckpointData[], re
     const checkpoint = checkpoints.find(cp => cp.name === retained.name);
     assertRetainedRepair(checkpoint, retained);
     if (request.command !== retained.command || request.incidentId !== retained.incidentId || request.gateKey !== retained.gateKey
-      || (retained.occurrence && !sameFailureOccurrence(checkpoint, request))) {
+      || (checkpoint.repair?.occurrence && !sameFailureOccurrence(checkpoint, request))) {
       throw new Error(`Retained failure does not match the selected occurrence of ${retained.name}`);
+    }
+    if (!retained.occurrence && request.failureEvidenceId && checkpoints.some(cp => cp !== checkpoint
+      && cp.repair?.occurrence?.failureEvidenceId === request.failureEvidenceId)) {
+      throw new Error(`Retained capture ${request.failureEvidenceId} is already claimed by another repair checkpoint`);
     }
     return checkpoint;
   }
@@ -74,7 +78,7 @@ export function sameFailureOccurrence(prior: CheckpointData, request: Pick<OpenR
   const repair = prior.repair;
   const own = repair?.occurrence;
   return Boolean(repair && own && repair.command === request.command
-    && request.worktree && request.failureRevision && request.failureEvidenceId
+    && request.worktree && request.failureEvidenceId
     && own.worktree === request.worktree && own.failureRevision === request.failureRevision
     && own.failureEvidenceId === request.failureEvidenceId);
 }
@@ -96,6 +100,7 @@ function openRepairRow(request: OpenRepairCheckpoint, mission: Mission, prior: C
 }
 
 function newFailureOccurrence(request: OpenRepairCheckpoint, openedMissionRevision: number) {
-  if (!request.worktree || !request.failureRevision || !request.failureEvidenceId) { return undefined; }
+  if (!request.worktree || !request.failureEvidenceId
+    || (!request.failureRevision && !(request.retained && request.failureRevision === null))) { return undefined; }
   return { openedMissionRevision, worktree: request.worktree, failureRevision: request.failureRevision, failureEvidenceId: request.failureEvidenceId };
 }

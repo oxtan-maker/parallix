@@ -21,11 +21,14 @@ import { ReviewCommandUseCase } from '../../src/application/review-command-use-c
 import type { ReviewLoopPorts } from '../../src/application/ports/review-round.js';
 import type { ReviewWorkflowPort } from '../../src/application/ports/review-workflow.js';
 import { missionExecutionContext } from './mission-execution-context.js';
+import { verifiedRepairReceipt } from '../../src/domain/repair-coverage.js';
 
 setRecoveryEvidenceFileSystem(recoveryEvidenceFileSystem);
-for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
+const scenarios = process.argv.includes('--legacy-ambiguity') ? ['legacy-ambiguity'] : ['covered', 'uncovered', 'unrecorded'];
+for (const scenario of scenarios) {
   const covered = scenario === 'covered';
   const unrecorded = scenario === 'unrecorded';
+  const legacy = scenario === 'legacy-ambiguity';
   const slug = `${scenario}-manual`;
   const command = 'test -f repaired';
   const fixture = await openMigratedMissionStore([fixtureMission(slug, {
@@ -58,15 +61,17 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
             evidence: 'test/fixtures/retained-repair-continuation-manual.ts' }] } });
       assert.equal(result.status, 'completed', JSON.stringify(result));
     };
+    const originals = [];
     for (const [index, incidentId] of ['older-manual', 'newer-manual'].entries()) {
       const failure = spawnSync('bash', ['-lc', command], { cwd: root, encoding: 'utf8', timeout: 1000 });
       assert.equal(failure.status, 1);
-      const capture = captureRecoveryEvidence({ missionId: slug, command, cwd: root, capturedRevision: git('rev-parse', 'HEAD'),
+      const capture = captureRecoveryEvidence({ missionId: slug, command, cwd: root, capturedRevision: legacy && index === 1 ? null : git('rev-parse', 'HEAD'),
         exitCode: failure.status, signal: failure.signal, stdout: failure.stdout, stderr: failure.stderr, diagnostic: 'missing repaired file' });
       assert.equal(capture.ok, true);
       if (!capture.ok || !capture.ref) { throw new Error('failure capture failed'); }
+      originals.push(capture.ref);
       await repair.open({ slug, incidentId, command, attempt: 1, worktree: root,
-        failureRevision: capture.ref.capturedRevision, failureEvidenceId: `${capture.ref.incidentId}:${capture.ref.attempt}` });
+        ...(legacy ? {} : { failureRevision: capture.ref.capturedRevision, failureEvidenceId: `${capture.ref.incidentId}:${capture.ref.attempt}` }) });
       if (!unrecorded || index === 0) { await record(`CP-${index + 2}`); }
     }
     const retained = retainedRepairPort(slug, root, store);
@@ -74,7 +79,7 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       fs.writeFileSync(path.join(root, 'repaired'), 'fixed\n');
       git('add', 'repaired'); git('commit', '-qm', 'disposable repair');
     };
-    if (!unrecorded) {
+    if (!unrecorded && !legacy) {
       commitRepair();
       const current = await read();
       const verification = await runCheckpointVerification({ slug, worktree: root, implementer: 'codex', readHead: () => git('rev-parse', 'HEAD'),
@@ -95,6 +100,7 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       agents: { launch: async request => {
         if (request.role === 'implementer') {
           implementerLaunches++;
+          if (legacy) { await record('CP-3'); }
           if (unrecorded && implementerLaunches === 2) { commitRepair(); }
         }
         return { agent: request.agent, result: { status: 0 } };
@@ -107,7 +113,7 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       } },
     });
     const ports: ReviewLoopPorts = { ...fake.ports, retainedRepair: { ...retained,
-      read: async actual => { diagnosticReads++; return retained.read(actual); },
+      read: async (...args) => { diagnosticReads++; return legacy ? retained.read(...args) : retained.read(args[0]); },
       verify: async (actual, cwd) => { exactChecks++; return retained.verify(actual, cwd); },
     } };
     // Exercise the public review CLI parser and application command with agent/review fixtures.
@@ -117,8 +123,41 @@ for (const scenario of ['covered', 'uncovered', 'unrecorded']) {
       verify: unused, submit: unused, push: unused, comment: unused,
       readComments: unused, submitReview: unused, close: unused, status: unused,
       reconcileReview: unused };
-    await createReviewCommand(new ReviewCommandUseCase(workflow))([slug]);
-    if (unrecorded) {
+    const cli = createReviewCommand(new ReviewCommandUseCase(workflow));
+    if (legacy) {
+      await cli([slug]);
+      assert.deepEqual(fake.exits, [1]);
+      assert.equal(exactChecks, 0);
+      assert.equal(fake.launches.length, 0);
+      const blocked = fake.errors.join('\n');
+      for (const original of originals) { assert.ok(blocked.includes(`${original.incidentId}:1`), blocked); }
+      assert.match(blocked, /Restore the checkpoint and its original capture from a backup/);
+      const older = originals[0];
+      await repair.open({ slug, incidentId: 'older-manual', command, attempt: 1, worktree: root,
+        failureRevision: older.capturedRevision, failureEvidenceId: `${older.incidentId}:1` });
+      await record('CP-2');
+      await repair.verify(slug, 'CP-2');
+      const verified = structuredClone((await read()).mission.checkpoints.find(cp => cp.name === 'CP-2'));
+      commitRepair();
+      fake.exits.length = 0;
+      fake.errors.length = 0;
+      await cli([slug]);
+      assert.deepEqual(fake.exits, [], fake.errors.join('\n'));
+      assert.equal(exactChecks, 1);
+      assert.equal(reviewPreparations, 1);
+      assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer', 'reviewer']);
+      const after = (await read()).mission.checkpoints;
+      assert.deepEqual(after.find(cp => cp.name === 'CP-2'), verified);
+      const receipt = verifiedRepairReceipt(after.find(cp => cp.name === 'CP-3')!);
+      assert.equal(receipt?.verifiedOccurrence.failureEvidenceId, `${originals[1].incidentId}:1`);
+      assert.equal(receipt?.verifiedOccurrence.failureRevision, null);
+      for (const original of originals) { assert.ok(fs.existsSync(original.stdoutPath)); }
+      console.log('Blocked with both capture IDs, then resumed CP-3 through the exact verifier with both original captures intact.');
+    } else { await cli([slug]); }
+    if (legacy) {
+      assert.equal(diagnosticReads, 2);
+      assert.equal(fake.current()?.phase, 'approved');
+    } else if (unrecorded) {
       assert.deepEqual(fake.exits, [1]);
       assert.equal(reviewPreparations, 0);
       assert.equal(diagnosticReads, 1);

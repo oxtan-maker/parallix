@@ -282,17 +282,23 @@ test("execution runtime binds review preparation and repair-review preparation c
   assert.equal(calls, 2);
 });
 
-test('execute repair fallback probes the resolved checkout with composed launcher environment', async t => {
+test('execute repair passes the resolved checkout and preferred agent to the shared launcher', async t => {
   boundaries(t);
-  let probes = 0; t.mock.method(agents, 'workflowLauncherStatus', (_agent: string, root: string, resolved: unknown) => {
-    assert.equal(root, executionContext.missionWorktree); assert.strictEqual(resolved, configuration); probes++;
-    return { supported: true };
+  let launches = 0;
+  t.mock.method(agents, 'workflowLauncherStatus', () => assert.fail('launcher availability belongs to startAgent'));
+  t.mock.method(agents, 'startAgent', async (step: string, options: NonNullable<Parameters<typeof agents.startAgent>[1]>) => {
+    assert.equal(step, 'active');
+    assert.equal(options.worktree, executionContext.missionWorktree);
+    assert.strictEqual(options.configuration, configuration);
+    assert.equal(options.agent, 'codex');
+    launches++;
+    return { agent: 'custom', result: { status: 0 } };
   });
-  t.mock.method(agents, 'startAgent', async () => ({ agent: 'custom', status: 0 }));
   const store = { load: async () => ({ kind: 'missing' as const }), save: async () => { throw new Error('unused'); }, saveWithTransition: async () => { throw new Error('unused'); } };
   const ports = createExecuteMissionPorts('/web-host', { configuration, missionTransitionStore: store });
-  await ports.repairLaunch.launch({ slug: 'task-fixture', worktree: executionContext.missionWorktree, agent: 'codex', prompt: 'repair' });
-  assert.equal(probes, 1);
+  const launch = await ports.repairLaunch.launch({ slug: 'task-fixture', worktree: executionContext.missionWorktree, agent: 'codex', prompt: 'repair' });
+  assert.equal(launch?.agent, 'custom');
+  assert.equal(launches, 1);
 });
 
 test('an already composed integration Git port forwards to the current adapter with options', t => {

@@ -272,7 +272,7 @@ test('printUsage documents draft and active implementer-selection syntax', () =>
   assert.match(all, /--agent selects the draft agent family or a registered exact route/);
   assert.match(all, /active \[<slug>\] \[--implementer <family\|agent:provider\/model>\]/);
   assert.match(all, /--implementer accepts a family or an exact route registered in workflow\.config\.json/);
-  assert.match(all, /An exact route also pins review-preparation repairs/);
+  assert.match(all, /The launch prefers that selection and falls back to another eligible agent when needed/);
   assert.match(all, /--reviewer is the preferred first reviewer/);
   assert.match(all, /fall back to the next configured eligible independent family/);
   assert.match(all, /manual control/);

@@ -1,3 +1,4 @@
+import { resolveRebasePrompt } from '../../helpers/rebase-workflow-fixture.js';
 import { sharedConflictHarness, run } from '../../helpers/rebase-conflict-fixture.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { resumeRebaseReview, transitionRebaseRepair } from '../../../src/application/rebase-repair-lifecycle.js';
@@ -9,7 +10,7 @@ import { rebaseWorkflowFixture } from '../../helpers/rebase-workflow-fixture.js'
 import { rebaseHookRecoveryEligible, replacementImplementer, preContinueAction, postContinueAction, continueBudgetExceeded } from '../../../src/domain/rebase-policy.js';
 // Historical regression provenance: TASK-2294.01, TASK-2503, TASK-2506, TASK-2494.
 // Behavior-owned suite (TASK-2622.09): `px rebase`/`px resolve-conflict` conflict recovery over injected
-// workflow ports — pinned implementer dispatch (task-2294.01, task-2503), usage-blocked implementer
+// workflow ports — mutating-owner dispatch (task-2294.01, task-2503), usage-blocked implementer
 // handling (task-2494), and integration rebase prediction (task-2506). Legacy case names unchanged.
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,8 +20,8 @@ import { RebaseCommandUseCase } from '../../../src/application/rebase-command-us
 import type { GitCommandResult, RebaseWorkflowPort } from '../../../src/application/ports/rebase-workflow.js';
 import { predictIntegrationRebase } from '../../../src/adapters/cli/commands/integrate.js';
 
-// ---- task-2294.01 pinned conflict agent (consolidated from test/task-2294.01-repro.test.ts, TASK-2622.09) ----
-describe("pinned conflict agent", () => {
+// ---- task-2294.01 preferred conflict agent (consolidated from test/task-2294.01-repro.test.ts, TASK-2622.09) ----
+describe("preferred conflict agent", () => {
   const OK: GitCommandResult = { status: 0, stdout: '', stderr: '' };
   /** Strip the leading `-C <root>` / `-c <key=value>` globals so index 0 is the subcommand. */
   function subcommand(args: string[]): string[] {
@@ -45,7 +46,7 @@ describe("pinned conflict agent", () => {
     }
     return lines;
   }
-  test('TASK-2294.01 repro: px resolve-conflict pins the mission implementer as the conflict agent', async () => {
+  test('TASK-2294.01 repro: px resolve-conflict prefers the mission implementer as the conflict agent', async () => {
     const launches: Array<{ step: string; options: StartAgentOptions }> = [];
     let exitCode: { value: number | null } = { value: null };
     await captured(async () => {
@@ -73,7 +74,7 @@ describe("pinned conflict agent", () => {
     assert.equal(launches.length, 1);
     assert.equal(launches[0].step, 'conflict-resolution');
     assert.equal(launches[0].options.agent, 'codex',
-      'conflict resolution must launch as the mission implementer, not a pool-selected family');
+      'conflict resolution must prefer the mission implementer');
     assert.equal(launches[0].options.slug, 'task-2294.01');
     assert.equal(launches[0].options.role, 'implementer');
     assert.equal(launches[0].options.sessionPolicy, 'fresh-ephemeral');
@@ -100,7 +101,6 @@ describe("pinned conflict agent", () => {
       assert.deepEqual(exits, [status]);
       assert.equal(launches.length, 1);
       assert.equal(launches[0].sessionPolicy, 'fresh-ephemeral');
-      assert.equal(launches[0].pinnedAgent, true);
       const prompt = String(launches[0].prompt);
       for (const text of ['Preserve unique work', 'Users rely on it', 'owned file', 'outOfScope',
         'Keep current base behavior', 'Mission worktree: /isolated/worktree', `Captured mission branch: mission/${slug}`,
@@ -202,7 +202,7 @@ describe("pinned conflict agent", () => {
         ? { ...OK, stdout: files.map(file => `UU ${file}`).join('\n') }
         : subcommand(args).join(' ') === 'rebase main' ? { failureReason: { version: 1, code: 'git-conflict', source: 'git' }, ...OK, status: 1, stderr: 'CONFLICT (content): Merge conflict in shared.ts' } : OK,
       startAgent: async (_step, options) => {
-        prompts.push(String(options.prompt)); files = [];
+        prompts.push(await resolveRebasePrompt(options.prompt, options.agent)); files = [];
         return { agent: 'codex', result: { status: 0 } };
       } });
     await run(h);
@@ -228,13 +228,11 @@ describe("pinned conflict agent", () => {
           ? { ...OK, stdout: files.map(file => `UU ${file}`).join('\n') }
           : subcommand(args).join(' ') === 'rebase main' ? { failureReason: { version: 1, code: 'git-conflict', source: 'git' }, ...OK, status: 1, stderr: 'CONFLICT (content): Merge conflict in shared.ts' } : OK,
         startAgent: async (_step, options) => {
-          prompts.push(String(options.prompt)); agents.push(options.agent);
-          if (prompts.length === 1) {
-            if (refresh) { files = [owned[1], 'current.ts']; }
-            throw Object.assign(new Error('usage limit hit'), { failureReason: { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: '2026-09-12 13:00' } } });
-          }
+          prompts.push(await resolveRebasePrompt(options.prompt, options.agent)); agents.push(options.agent);
+          if (refresh) { files = [owned[1], 'current.ts']; }
+          prompts.push(await resolveRebasePrompt(options.prompt, 'pool-selected')); agents.push('pool-selected');
           files = [];
-          return { agent: String(options.agent), result: { status: 0 } };
+          return { agent: 'pool-selected', result: { status: 0 } };
         } });
       await run(h);
       assert.deepEqual(h.exitCodes, [0], h.lines.join('\n'));
@@ -254,7 +252,12 @@ describe("pinned conflict agent", () => {
       const h = sharedConflictHarness({ missionServices: async () => {
         if (++reads === failureAt) { throw new Error('Mission task read failed: usage limit field unreadable'); }
         return { store };
-      }, startAgent: async () => { launches++; throw Object.assign(new Error('usage limit hit; blocked until tomorrow'), { failureReason: { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: '2026-09-12 13:00' } } }); } });
+      }, startAgent: async (_step, options) => {
+        await resolveRebasePrompt(options.prompt, options.agent);
+        launches++;
+        await resolveRebasePrompt(options.prompt, 'pool-selected');
+        assert.fail('refresh must fail before the replacement launches');
+      } });
       await run(h);
       assert.equal(launches, failureAt - 2);
       assert.deepEqual(h.exitCodes, [1]);
@@ -273,8 +276,9 @@ describe("pinned conflict agent", () => {
           missionSpecificFiles: [owned], sharedFiles: ['shared.ts'] }),
         startAgent: async (_step, options) => {
           assert.equal(options.sessionPolicy, 'fresh-ephemeral');
-          prompts.push(String(options.prompt));
-          if (prompts.length === 1) { files = refresh ? ['current.ts'] : []; throw Object.assign(new Error('usage limit hit'), { failureReason: { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: '2026-09-12 13:00' } } }); }
+          prompts.push(await resolveRebasePrompt(options.prompt, options.agent));
+          files = refresh ? ['current.ts'] : [];
+          prompts.push(await resolveRebasePrompt(options.prompt, 'pool-selected'));
           files = [];
           return { agent: 'pool-selected', result: { status: 0 } };
         } });
@@ -303,7 +307,7 @@ describe("pinned conflict agent", () => {
     assert.match(prompt, /Step 2 — Resolve shared-file conflicts:\n  - shared\.ts/);
     assert.deepEqual(h.exitCodes, [0]);
   });
-  test('TASK-2294.01 repro: px rebase shared-file conflict path pins the mission implementer', async () => {
+  test('TASK-2294.01 repro: px rebase shared-file conflict path requires the mission implementer', async () => {
     const shared = 'src/adapters/git/git.ts';
     const launches: Array<{ step: string; options: Record<string, unknown> }> = [];
     const exitCodes: number[] = [];
@@ -363,7 +367,7 @@ describe("pinned conflict agent", () => {
     assert.equal(launches.length, 1);
     assert.equal(launches[0].step, 'conflict-resolution');
     assert.equal(launches[0].options.agent, 'codex',
-      'shared-file conflict resolution must launch as the mission implementer');
+      'shared-file conflict resolution must prefer the mission implementer');
     assert.equal(launches[0].options.sessionPolicy, 'fresh-ephemeral');
     assert.equal(launches[0].options.slug, 'task-2294.01');
     assert.equal(launches[0].options.role, 'implementer');
@@ -494,7 +498,6 @@ describe("recorded implementer dispatch", () => {
     assert.equal(h.agentLaunches[0].options.agent, 'claude',
       'recovery must dispatch the implementer recorded before commit replay, not the replayed task metadata');
     assert.equal(h.agentLaunches[0].options.role, 'implementer');
-    assert.equal(h.agentLaunches[0].options.pinnedAgent, true);
   });
   test('unavailable local mission metadata is reported as a local workflow condition, not an infrastructure blocker', async () => {
     const h = sharedConflictHarness({
@@ -629,7 +632,7 @@ describe("rebase through successive conflict stops", () => {
       missionConflictPathPrefix: () => 'missions/task-2672/',
       startAgent: async (step: string, options: Record<string, unknown>) => {
         agentLaunches.push({ step, options });
-        const prompt = String(options.prompt);
+        const prompt = await resolveRebasePrompt(options.prompt, options.agent);
         assert.equal(options.sessionPolicy, 'fresh-ephemeral', 'every successive resolver starts fresh');
         assert.match(prompt, /stage every resolved file before each git rebase --continue/);
         assert.match(prompt, /Repeat through successive conflict pauses/);

@@ -11,25 +11,24 @@ import { resolveSandboxProfile, withSandboxProfile } from "../process/bubblewrap
 import { selectConfinement, supportsNativeSandbox, ConfinementBlockedError, isBubblewrapDisabled, isBubblewrapAvailable, BUBBLEWRAP_COMMAND } from "../process/confinement.js";
 import { customReplicaPool, tryAcquireCustomCapacity, waitForCustomCapacity, type CustomCapacityReservation } from "./custom-capacity.js";
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
-import { PinnedAgentUnavailableError, type StartAgentLoopState, type StartAgentLoopDeps, type PreparedLaunch } from './agent-launch-context.js';
+import type { StartAgentLoopState, StartAgentLoopDeps, PreparedLaunch } from './agent-launch-context.js';
 import { isAgentPoolExhaustionError, agentPoolExhaustedError } from './agent-launch-outcome.js';
 import { normalizeSessionRole, defaultSessionMarkerPort, sessionMissionId, sessionAgentFamily, fingerprintSessionRoute } from './agent-launch-authority.js';
-import { agentPolicyStep, agentRouteKey, parseAgentRoute, splitProviderModel, type AgentRoute } from '../../domain/agents.js';
+import { agentPolicyStep, agentRouteKey, AgentPoolExhaustedError, parseAgentRoute, splitProviderModel, type AgentRoute } from '../../domain/agents.js';
 import { deepInfraDispatchObserver } from './deepinfra-dispatch.js';
 import { previousPiSessionModel } from './pi.js';
 import { FRESH_SESSION_MARKER_PORT } from '../../application/fresh-session-marker-port.js';
 import type { SessionMarkerPort } from '../../application/domain-ports.js';
 import type { ServingReplica } from '../../application/ports/custom-agent-admission.js';
 import type { SessionRole, SessionRouteKey } from '../../domain/session.js';
-import { failureReason } from '../../domain/failure-reason.js';
 
 function recoveryFallback(candidates: string[], eligible: readonly string[], step: string): string[] {
   return step === 'act-on-review' ? candidates.filter(family => eligible.includes(family)) : candidates;
 }
 
-function refuseBlockedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, scope: string): void {
+function rerouteBlockedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps, scope: string): void {
   const chosen = state.chosen!;
-  deps.refuseFallbackWhenPinned(`${scope} currently blocked by the block authority`, failureReason('agent-blocked', 'lifecycle'));
+  state.agentErrors.set(chosen, { exitInfo: `${scope} blocked by the block authority` });
   deps.log(fmt.status('WARN', `Agent "${fmt.agent(chosen)}" ${scope} is currently blocked; rerouting via selectAgent for step "${deps.step}".`));
   state.blocked.add(chosen);
   state.tried.add(chosen);
@@ -40,11 +39,10 @@ async function checkChosenRepairPolicy(state: StartAgentLoopState, deps: StartAg
   const policy = await deps.runtimeBlockContext(deps.step, state.tried);
   if (policy.eligible.includes(chosen)) { return; }
   const route = parseAgentRoute(chosen);
-  if (route && policy.eligible.includes(route.agent)
-    && (deps.pinnedAgent || Object.hasOwn(resolveAgentRouteFallbacks(deps.worktree), chosen))) {
+  if (route && policy.eligible.includes(route.agent)) {
     return;
   }
-  deps.refuseFallbackWhenPinned('excluded by active agent policy');
+  state.tried.add(chosen);
   state.chosen = undefined;
 }
 
@@ -82,7 +80,7 @@ function drawExclusions(blockedPool: BlockContext, deps: StartAgentLoopDeps,
 }
 
 async function selectNextAgent(state: StartAgentLoopState, deps: StartAgentLoopDeps, skipCustom: boolean): Promise<string | null> {
-  if (deps.step === 'act-on-review' && state.chosen && state.chosen !== DEEPINFRA_STANDARD_KEY) { await checkChosenRepairPolicy(state, deps, state.chosen); }
+  if ((deps.step === 'act-on-review' || deps.step === 'conflict-resolution') && state.chosen && state.chosen !== DEEPINFRA_STANDARD_KEY) { await checkChosenRepairPolicy(state, deps, state.chosen); }
   if (state.chosen) { return state.chosen; }
   // Refresh blocks on each selection so writes from the previous attempt take effect.
   const blockedPool = await deps.runtimeBlockContext(deps.step, state.tried);
@@ -102,12 +100,19 @@ async function selectNextAgent(state: StartAgentLoopState, deps: StartAgentLoopD
       state.chosen = fallbackAgent;
       return null;
     }
-    if (blockedPool.allEligibleBlocked && state.launched.size === 0 && state.agentErrors.size === 0) {
-      throw Object.assign(new Error(
-        `All eligible agents for step "${deps.step}" are blocked by the runtime blocklist: ${blockedPool.blockedEligible.join(', ')}. No agent started.`
-      ), { terminationSignal: state.lastLaunchSignal });
+    if (blockedPool.allEligibleBlocked && state.launched.size === 0) {
+      const blocked = blockedPool.blockedEligible.map(key => {
+        const detail = blockedPool.blockDetails?.get(key);
+        return detail ? `${key} (${detail})` : key;
+      });
+      throw new AgentPoolExhaustedError(deps.step,
+        `All eligible agents for step "${deps.step}" are blocked by the runtime blocklist: ${blocked.join(', ')}. No agent started.`, state.lastLaunchSignal);
     }
-    throw agentPoolExhaustedError(deps.step, state);
+    for (const key of blockedPool.blockedEligible) {
+      const exitInfo = blockedPool.blockDetails?.get(key) ?? 'blocked by the runtime blocklist';
+      if (!state.agentErrors.has(key)) { state.agentErrors.set(key, { exitInfo }); }
+    }
+    throw agentPoolExhaustedError(deps.step, state, err);
   }
   return state.chosen;
 }
@@ -142,13 +147,12 @@ async function gateBlockedChoice(state: StartAgentLoopState, deps: StartAgentLoo
     return { key, family: target.agent, route: target, configured, mappedPrimary: mapping.primary };
   }
   if (mapping?.blocked) { state.rejectedMappedTargets.add(agentRouteKey(mapping.mappedTarget)); }
-  refuseBlockedLaunch(state, deps, scope);
+  rerouteBlockedLaunch(state, deps, scope);
   return null;
 }
 
 /** Resolve and gate one choice before preparing a launch or switching capacity. */
 export async function selectAndGateAgent(state: StartAgentLoopState, deps: StartAgentLoopDeps, skipCustom = false): Promise<GatedAgent | null> {
-  const checkFamily = skipCustom || state.chosen !== undefined;
   const key = await selectNextAgent(state, deps, skipCustom);
   if (!key) { return null; }
   const route = parseAgentRoute(key);
@@ -159,13 +163,12 @@ export async function selectAndGateAgent(state: StartAgentLoopState, deps: Start
   }
   if (mapping && state.attemptedRoutes.has(agentRouteKey(mapping.primary))) {
     const detail = 'primary launcher was already attempted';
-    deps.refuseFallbackWhenPinned(detail);
     state.tried.add(key);
     if (!state.agentErrors.has(key)) { state.agentErrors.set(key, { exitInfo: detail }); }
     state.chosen = undefined;
     return null;
   }
-  if (checkFamily && await deps.isAgentBlockedFn(family)) {
+  if (await deps.isAgentBlockedFn(family)) {
     return gateBlockedChoice(state, deps, key, 'family', mapping);
   }
   return resolveLaunchableRoute(state, deps, key, family, route, mapping);
@@ -178,13 +181,12 @@ async function resolveLaunchableRoute(state: StartAgentLoopState, deps: StartAge
     deps.assertAgentSupportedFn(family, deps.worktree, deps.configuration);
     configured = resolveConfiguredAgentRoute(family, deps.worktree, deps.configuration, deps.resolveAgentModelFn, route);
   } catch (error) {
-    const failure = error as Error & { code?: string; detail?: string };
-    if (!(error instanceof PinnedAgentUnavailableError) && failure.code !== 'LAUNCHER_UNAVAILABLE') { throw error; }
+    const failure = error as Error & { code?: string };
+    if (failure.code !== 'INVALID_AGENT_ROUTE' && failure.code !== 'LAUNCHER_UNAVAILABLE') { throw error; }
     const current = mapping && await chosenRouteFallback(key, state, deps);
     if (current?.blocked) { return gateBlockedChoice(state, deps, key, 'primary route', current); }
-    const detail = failure.detail ?? failure.message;
-    deps.refuseFallbackWhenPinned(detail);
-    deps.log(fmt.status('WARN', detail));
+    state.agentErrors.set(key, { exitInfo: failure.message });
+    deps.log(fmt.status('WARN', failure.message));
     state.tried.add(key);
     state.chosen = undefined;
     return null;
@@ -192,9 +194,9 @@ async function resolveLaunchableRoute(state: StartAgentLoopState, deps: StartAge
   const { blockRoute } = configured;
   if (isDeepInfraStandardRoute(configured.runner, blockRoute) && key !== DEEPINFRA_STANDARD_KEY) {
     const detail = 'DeepInfra Standard is reserved for recovery through its registered exact route';
-    deps.refuseFallbackWhenPinned(detail);
     deps.log(fmt.status('WARN', detail));
     state.tried.add(key);
+    state.agentErrors.set(key, { exitInfo: detail });
     state.blocked.add(key);
     state.chosen = undefined;
     return null;
@@ -221,7 +223,6 @@ async function admitDeepInfraSpawn(state: StartAgentLoopState, deps: StartAgentL
 
 function refuseDeepInfraDispatch(deps: StartAgentLoopDeps): false {
   const detail = 'DeepInfra Standard requires opt-in, an active exact block on the free DeepSeek route, and an available Standard route';
-  deps.refuseFallbackWhenPinned(detail);
   deps.log(fmt.status('WARN', detail));
   return false;
 }
@@ -240,7 +241,7 @@ export type CustomCapacityAdmission =
  * alternative later fails.
  */
 export async function admitCustomCapacity(state: StartAgentLoopState, deps: StartAgentLoopDeps, model?: string | null, preferredReplica?: string): Promise<CustomCapacityAdmission> {
-  if (deps.pinnedAgent || !CAPACITY_SWITCH_STEPS.has(deps.step)) { return { kind: "wait" }; }
+  if (deps.opts.waitForCapacity || !CAPACITY_SWITCH_STEPS.has(deps.step)) { return { kind: "wait" }; }
   const reservation = await tryAcquireCustomCapacity(deps.worktree, deps.configuration, model ?? undefined, preferredReplica);
   if (reservation) { return { kind: "reserved", reservation }; }
 

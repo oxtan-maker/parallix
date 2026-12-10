@@ -1,6 +1,6 @@
 /** Recovery keeps its launch identity but shares the implementation policy. */
 export function agentPolicyStep(step: string): string {
-  return step === 'act-on-review' ? 'active' : step;
+  return step === 'act-on-review' || step === 'conflict-resolution' ? 'active' : step;
 }
 
 export type AgentFamily = string & { readonly __brand: 'AgentFamily' };

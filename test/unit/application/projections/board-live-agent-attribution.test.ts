@@ -117,7 +117,7 @@ test('a live null-agent review session attributes to the mission assignee family
       role: null,
       startedAtMs: Date.now(),
       worktree: '/home/dev/parallix-task-2498',
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
   assert.deepEqual(await adapter.loadRunningSessions(), [{ missionId, family: fixtureAgentFamily('custom') as AgentFamily }]);
@@ -135,7 +135,7 @@ test('a live non-null agent session still attributes to that agent (SC5)', async
       role: null,
       startedAtMs: Date.now(),
       worktree: '/home/dev/parallix-task-2498',
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
   assert.deepEqual(await adapter.loadRunningSessions(), [{ missionId, family: fixtureAgentFamily('claude') as AgentFamily }]);
@@ -158,7 +158,7 @@ test('a non-review null-agent session does NOT fall back to the assignee (F1)', 
       role: 'execute',
       startedAtMs: Date.now(),
       worktree: '/home/dev/parallix-task-2498',
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
   assert.deepEqual(await adapter.loadRunningSessions(), [{ missionId, family: null as AgentFamily | null }]);
@@ -178,11 +178,11 @@ for (const path of ['CLI', 'board'] as const) {
   });
 }
 
-test('CLI pinned wrapper during preparation contributes no provider (TASK-2769)', async () => {
+test('CLI wrapper with a preferred family during preparation contributes no provider (TASK-2769)', async () => {
   const { projectProviderExecution } = await import('../../../../src/application/projections/provider-execution.js');
   const adapter = new ConcreteAgentReadAdapter({
     rootDir: '/fixture', blocklistRepo: new EmptyBlocklistRepo(), knownAgentFamilies: [agentFamily('codex')],
-    detectRunningSessions: () => [{ missionId, role: 'execute', startedAtMs: Date.now(), worktree: '/fixture', pinnedAgent: agentFamily('codex') }],
+    detectRunningSessions: () => [{ missionId, role: 'execute', startedAtMs: Date.now(), worktree: '/fixture', preferredAgent: agentFamily('codex') }],
     currentWork: currentWork(nullAgentWork({ agent: agentFamily('codex'), summary: 'preparing workflow' })),
   });
   const wrappers = await adapter.loadRunningSessions();

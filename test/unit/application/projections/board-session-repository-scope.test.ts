@@ -65,7 +65,7 @@ test('SC1: an explicit-slug process inside the board repository is reported', ()
     listProcesses: () => [{ pid: 100, elapsedSeconds: 30, args: DRAFT_IN_BOARD_REPO }],
   });
 
-  assert.deepEqual(sessions?.map((session) => [session.missionId, session.pinnedAgent]), [
+  assert.deepEqual(sessions?.map((session) => [session.missionId, session.preferredAgent]), [
     ['task-5000', 'custom'],
   ], 'the process runs inside the board repository, so the explicit slug is trustworthy');
 });

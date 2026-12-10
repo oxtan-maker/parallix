@@ -578,8 +578,6 @@ test('SC1 reverse: all durable-IO files under src/ are present in the inventory'
     'src/adapters/process/spawn-tee.ts',
     // The exit observer's cancellation receipt has the same one-launch lifetime.
     'src/adapters/process/process-exit-observer.ts',
-    // Red-green reproduction test tracking — reads mission docs for test markers
-    'src/adapters/verification/redgreen.ts',
     // Gate planning reads pipeline configuration and observes worktrees; it
     // does not own an ADR 0053 durable-state concept.
     'src/adapters/cli/commands/integrate-gates.ts',
@@ -597,8 +595,8 @@ test('SC1 reverse: all durable-IO files under src/ are present in the inventory'
     'src/adapters/review/review-workflow-adapter.ts',
     // Review prompt assembly reads the mission document and the gitignored
     // `.workflow/gate-result.json` observation left by the verification gate
-    // (TASK-2483). Same category as `verification.ts` and `redgreen.ts`: gate
-    // metadata and mission markers, read-only, owning no ADR 0053 concept.
+    // (TASK-2483). Same category as `verification.ts`: gate metadata and
+    // mission markers, read-only, owning no ADR 0053 concept.
     'src/adapters/review/review-prompts.ts',
     // Review evidence (TASK-2704): the mission interdiff diffs two normalized patches
     // through short-lived scratch files in the temporary directory, removed before the

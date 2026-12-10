@@ -5,7 +5,7 @@ import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js"
 import { readAgentConfig } from '../agents/agents.js';
 import { selectAgent, eligibleAgentsForStep } from '../agents/agents.js';
 import { configuredAgentPolicy } from '../agents/agent-config.js';
-import { mappedRouteChoices, resolveBlockedRouteFallback } from '../agents/agent-route-fallback.js';
+import { mappedRouteChoices } from '../agents/agent-route-fallback.js';
 import { resolvePersistedAgentBlock } from '../agents/agent-block-authority.js';
 import { resolveWorktree } from '../filesystem/mission-utils.js';
 import startupPreflight from '../cli/startup-preflight.js';
@@ -219,7 +219,6 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
       slug: request.slug,
       worktree: request.worktree,
       preselectedAgent: request.preselectedAgent ?? request.plan.agent ?? null,
-      pinnedAgent: request.pinnedAgent,
       agentRoute: request.agentRoute,
       agentConfig: request.plan.agentConfig as object,
       runtimeBlocklist: this._operatorBlocklist,
@@ -262,6 +261,7 @@ interface AgentRunDetail {
   readonly endedAt?: string;
   readonly telemetry?: Record<string, unknown>;
   readonly providerResources?: import('../../application/run-history-types.js').ProviderResourceObservation | null;
+  readonly limitedAttemptModels?: readonly string[];
 }
 
 /** Execute statistics and stage telemetry writes. */
@@ -271,12 +271,15 @@ export class ExecuteTelemetryAdapter implements ExecuteTelemetryPort {
   async recordLaunchTelemetry(record: ExecuteTelemetryRecord): Promise<void> {
     const result = (record.launch.detail ?? undefined) as AgentRunDetail | undefined;
     const sinceMs = result?.startedAt ? Date.parse(result.startedAt) : 0;
+    const telemetry = this._runtime.resolveStageTelemetry({ worktree: record.worktree, result, sinceMs });
+    const accumulate = result?.limitedAttemptModels?.includes(telemetry?.model?.trim() ?? '');
     this._runtime.recordActiveStats({
       slug: record.slug,
       runId: result?.runId,
       rootDir: record.worktree,
       implementer: record.agent,
-      telemetry: this._runtime.resolveStageTelemetry({ worktree: record.worktree, result, sinceMs }),
+      telemetry,
+      ...(accumulate ? { accumulate } : {}),
       durationMinutes: result?.startedAt && result.endedAt
         ? (Date.parse(result.endedAt) - Date.parse(result.startedAt)) / 60000
         : undefined,
@@ -302,7 +305,6 @@ class ReviewPreparationExecutionAdapter implements ReviewPreparationExecutionPor
       operatorInvocation: request.operatorInvocation,
       ...(request.lastImplementerRoute !== undefined ? { lastImplementerRoute: request.lastImplementerRoute } : {}),
       ...(request.mappedPrimary ? { mappedPrimary: request.mappedPrimary } : {}),
-      ...(request.pinnedAgent !== undefined ? { pinnedAgent: request.pinnedAgent } : {}),
     });
     const { gateFailure, ...reviewPreparation } = result;
     return gateFailure
@@ -356,20 +358,9 @@ class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
     return result.status === 0 ? result.stdout.trim() : null;
   }
   async launch(request: Parameters<ExecuteRepairLaunchPort['launch']>[0]) {
-    if (!request.agentRoute) {
-      const status = this.available(request.agent, request.worktree);
-      if (!status.supported) {
-        const { agent, worktree } = request;
-        const mapping = await resolveBlockedRouteFallback(agent, resolveAgentRouteFallbacks(worktree), {
-          worktree, configuration: this._configuration,
-        });
-        if (!mapping?.target) { throw new Error(`Agent ${agent} is not available for relaunch: ${status.detail || status.reason || 'unknown'}`); }
-      }
-    }
     return agents.startAgent('active', { configuration: this._configuration,
       prompt: request.prompt, worktree: request.worktree, agent: request.agentRoute?.agent ?? request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
       agentRoute: request.agentRoute,
-      pinnedAgent: request.pinnedAgent,
       onLaunch: async ({ agent, model }: { agent: string; model: string | null }) => {
         await request.onAgentChanged?.(agent, model);
         fmt.log.plain(`Relaunched ${fmt.agent(agent)} for repair. Session persistence will be used if available.`);

@@ -34,8 +34,8 @@ export interface RunningMissionSession {
   readonly startedAtMs: number;
   /** The mission worktree the process runs in, when it runs in one. */
   readonly worktree: string | null;
-  /** The family pinned on the command line, when the command pins one. */
-  readonly pinnedAgent: string | null;
+  /** The family selected on the command line, if any. */
+  readonly preferredAgent: string | null;
 }
 
 /**
@@ -144,8 +144,8 @@ export interface PxInvocation {
   readonly subcommand: string;
   /** The mission slug named on the command line, when the command names one. */
   readonly missionId: MissionId | null;
-  /** The family pinned with `--agent`/`--implementer`/`--reviewer`, if any. */
-  readonly pinnedAgent: string | null;
+  /** The family selected with `--agent`/`--implementer`/`--reviewer`, if any. */
+  readonly preferredAgent: string | null;
 }
 
 /** npm/tsx may wrap one CLI in several processes naming the same invocation. */
@@ -165,12 +165,12 @@ export function currentInvocationProcessIds(pid = process.pid): ReadonlySet<numb
   return pids;
 }
 
-/** Flags that pin the family a command launches. */
+/** Flags that select the family a command launches. */
 const AGENT_FLAGS = Object.freeze(['--agent', '--implementer', '--reviewer']);
 
 /**
  * Parse a `px` command line: subcommand, the mission slug it names, and any
- * pinned agent family.
+ * preferred agent family.
  *
  * The slug comes from the command line rather than the process working
  * directory because `px draft task-2217` runs from the main repository — the
@@ -184,11 +184,11 @@ export function parsePxInvocation(args: string): PxInvocation | null {
   const rest = tokens.slice(entryIndex + 1).filter((token) => token.length > 0);
   let subcommand: string | null = null;
   let mission: MissionId | null = null;
-  let pinnedAgent: string | null = null;
+  let preferredAgent: string | null = null;
   for (let index = 0; index < rest.length; index += 1) {
     const token = rest[index] as string;
     if (AGENT_FLAGS.includes(token)) {
-      pinnedAgent = rest[index + 1] ?? null;
+      preferredAgent = rest[index + 1] ?? null;
       index += 1;
       continue;
     }
@@ -197,7 +197,7 @@ export function parsePxInvocation(args: string): PxInvocation | null {
     if (mission === null && MISSION_SLUG_PATTERN.test(token)) { mission = token as MissionId; }
   }
   if (subcommand === null) { return null; }
-  return { subcommand, missionId: mission, pinnedAgent };
+  return { subcommand, missionId: mission, preferredAgent };
 }
 
 /** Mission slug shape, mirroring `missionId()` in the domain. */
@@ -288,7 +288,7 @@ function runningMissionSession(
         role,
         startedAtMs: nowMs - process.elapsedSeconds * 1000,
         worktree,
-        pinnedAgent: invocation.pinnedAgent,
+        preferredAgent: invocation.preferredAgent,
       },
     };
 }

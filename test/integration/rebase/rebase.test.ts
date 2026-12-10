@@ -546,10 +546,8 @@ test('rebase task-1057 flow: sharedFiles and prompt contain only workflow/docs/a
     getTaskImplementerFn: () => 'claude',
     // merge-failed triggers the git status --porcelain fallback
     resolveConflictsFn: () => ({ ok: false as const, error: 'merge-failed', conflictFiles: [], missionSpecificFiles: [], sharedFiles: [] }),
-    startAgentFn: async (_mode, { prompt }) => {
-      assert.equal(typeof prompt, 'string');
-      assert.ok(typeof prompt === 'string');
-      capturedPrompt.value = prompt;
+    startAgentFn: async (_mode, { prompt, agent }) => {
+      capturedPrompt.value = typeof prompt === 'function' ? await prompt(agent!) : prompt;
       paused = false;
       return { agent: 'test-agent', result: { status: 0 } };
     },

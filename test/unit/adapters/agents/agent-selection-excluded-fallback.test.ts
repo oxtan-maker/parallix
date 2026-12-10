@@ -158,7 +158,7 @@ test('DeepInfra Standard is recovery-only for the exact active free DeepSeek blo
   assert.throws(() => select('active', [block]), /No agents are eligible/);
 });
 
-test('repair reselects an inherited Standard route and a blocked exact pin refuses to switch (px-0097.10)', async t => {
+test('repair reselects inherited Standard and checks eligibility before recovering from an exact block (px-0097.10)', async t => {
   const { worktree, configuration } = routeFixture(t);
   fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: {
     routes: [primary, standard], models: { custom: 'local/default' }, runners: { custom: 'pi' },
@@ -169,8 +169,8 @@ test('repair reselects an inherited Standard route and a blocked exact pin refus
   fs.writeFileSync(path.join(worktree, 'config/agents.json'), JSON.stringify(config));
   const enabled = { ...configuration, agents: { ...configuration.agents, readDeepInfraKey: () => undefined } };
   const models: Array<string | null | undefined> = [];
-  const launch = (step: string, route: typeof primary, pinnedAgent: boolean, blocked: boolean, customBlocked = true) => startAgent(step, {
-    configuration: enabled, worktree, agentRoute: route, pinnedAgent, prompt: 'fixture',
+  const launch = (step: string, route: typeof primary, blocked: boolean, customBlocked = true) => startAgent(step, {
+    configuration: enabled, worktree, agentRoute: route, prompt: 'fixture',
     selectAgentFn: (step, options) => selectAgent(step, { ...options, config, checkAvailability: false }),
     runtimeBlockContextFn: async (_step, tried) => ({
       ...resolveBlockContext(eligible, tried, new Set([
@@ -187,10 +187,9 @@ test('repair reselects an inherited Standard route and a blocked exact pin refus
   });
 
   for (const step of ['active', 'act-on-review']) {
-    await assert.rejects(launch(step, primary, true, true), { code: 'PINNED_AGENT_UNAVAILABLE' });
-    assert.deepEqual((await launch(step, primary, false, true)).agentRoute, standard);
-    assert.deepEqual((await launch(step, standard, false, false)).agentRoute, primary);
-    assert.equal((await launch(step, standard, false, true, false)).agent, 'custom');
+    assert.deepEqual((await launch(step, primary, true)).agentRoute, standard);
+    assert.deepEqual((await launch(step, standard, false)).agentRoute, primary);
+    assert.equal((await launch(step, standard, true, false)).agent, 'custom');
   }
   assert.deepEqual(models, [standardModel, freeModel, 'local/default', standardModel, freeModel, 'local/default']);
 });
@@ -524,7 +523,7 @@ test('a late Standard refusal leaves every retained run at the history cap (px-0
   assert.deepEqual(fs.readdirSync(runsDir).sort(), [...retained.slice(1), result.runId].sort());
 });
 
-test('a pinned Standard retry refusal survives a pending FLOW append (px-0097.10)', async t => {
+test('a Standard retry refusal survives a pending FLOW append (px-0097.10)', async t => {
   const { options, blocks, worktree } = standardFixture(t);
   const slug = 'px-4022';
   const enteredAppend = Promise.withResolvers<void>();
@@ -534,8 +533,11 @@ test('a pinned Standard retry refusal survives a pending FLOW append (px-0097.10
   let calls = 0;
   let starts = 0;
   const events: OperationalHistoryEntry[] = [];
-  mockOpencodeDispatch(async () => { calls++; return providerExit.promise; });
-  const attempt = assert.rejects(startAgent('active', {
+  mockOpencodeDispatch(async (_command, args) => {
+    calls++;
+    return args[args.indexOf('-m') + 1] === standardModel ? providerExit.promise : { status: 0 };
+  });
+  const attempt = startAgent('active', {
     ...options, slug, agentRoute: standard, onLaunch: () => { starts++; },
     runtimeBlockContextFn: async (_step, tried) => blocks(tried, clear ? [] : undefined),
     launchHistory: { async append(event) {
@@ -543,21 +545,19 @@ test('a pinned Standard retry refusal survives a pending FLOW append (px-0097.10
       await finishAppend.promise;
       events.push(event);
     } },
-  }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  });
   try {
     await Promise.race([enteredAppend.promise, attempt]);
     clear = true;
     providerExit.resolve({ status: 1, failureReason: { version: 1, code: 'provider-unavailable', source: 'provider' } });
     await setImmediate();
   } finally { finishAppend.resolve(); }
-  await attempt;
-  assert.equal(calls, 1);
-  assert.equal(starts, 1);
+  assert.deepEqual((await attempt).agentRoute, primary);
+  assert.deepEqual({ calls, starts }, { calls: 2, starts: 2 });
   const [run] = recordedLaunches(events, path.basename(worktree)).get(slug)?.launches ?? [];
   assert.equal(run.model, standardModel);
   const record = JSON.parse(fs.readFileSync(path.join(missionRunsDir(worktree, slug), run.sourceId, RUN_RECORD_FILE), 'utf8'));
-  assert.equal(record.state, 'exited');
-  assert.equal(record.exitCode, 1);
+  assert.deepEqual([record.state, record.exitCode], ['exited', 1]);
 });
 
 for (const trigger of ['launch callback failure', 'authoritative completion'] as const) {
@@ -731,7 +731,7 @@ test('an unavailable blocklist cannot clear Standard under a local free block (p
   await assert.rejects(startAgent('active', {
     configuration: enabled, worktree, agentRoute: standard, assertAgentSupportedFn: () => {}, log: () => {},
     isAgentBlockedFn: () => false, prompt: 'fixture', launchAgentFn: () => assert.fail('unexpected Standard launch'),
-  }), { code: 'PINNED_AGENT_UNAVAILABLE' });
+  }), AgentPoolExhaustedError);
 });
 
 test('normal draws distinguish registered combinations by runner and model (px-0097.06)', async t => {

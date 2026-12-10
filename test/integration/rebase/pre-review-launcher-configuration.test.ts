@@ -1,3 +1,4 @@
+import { resolveRebasePrompt } from '../../helpers/rebase-workflow-fixture.js';
 import { git as runGit } from '../../../src/adapters/git/git.js';
 import { fixtureMission, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { agentFamily } from '../../../src/domain/agents.js';
@@ -356,13 +357,13 @@ test('database-only replay preserves squashed work, relocation and completed tas
       startAgentFn: async (_step, options) => {
         launches++;
         assert.equal(options.agent, 'codex');
-        assert.match(String(options.prompt), /Review shared conflicts semantically/);
-        assert.match(String(options.prompt), /Diagnose unexpected inherited replay before editing files/);
-        assert.match(String(options.prompt), /Before dropping any commit or restarting, prove one boundary whose tree exactly equals the pinned target tree/);
-        assert.match(String(options.prompt), /git rebase --onto <target-sha> <boundary-sha> <mission-branch>/);
-        assert.match(String(options.prompt), /Preserve intended Mission changes and current base behavior/);
-        assert.match(String(options.prompt), /Do not restore obsolete code or task metadata merely to apply an old commit/);
-        assert.match(String(options.prompt), /Use ordinary Git rebase tools when the intended range is clear\. If unclear, explain the specific uncertainty with paths and evidence/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Review shared conflicts semantically/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Diagnose unexpected inherited replay before editing files/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Before dropping any commit or restarting, prove one boundary whose tree exactly equals the pinned target tree/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /git rebase --onto <target-sha> <boundary-sha> <mission-branch>/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Preserve intended Mission changes and current base behavior/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Do not restore obsolete code or task metadata merely to apply an old commit/);
+        assert.match(await resolveRebasePrompt(options.prompt, options.agent), /Use ordinary Git rebase tools when the intended range is clear\. If unclear, explain the specific uncertainty with paths and evidence/);
         // Explicit semantic review: carry unique intent to the relocated file;
         // keep newer main state and completed work, removing only stale paths.
         for (let pauses = 0; pauses < 5; pauses++) {

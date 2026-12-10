@@ -152,7 +152,8 @@ async function runKnownCommand(command: string, commandFn: Command | undefined, 
   exitFn: NonNullable<MainOptions['exitFn']>;
 }) {
   const { cwdFn, ensureStandaloneGitRepoFn, errorFn, logFn, exitFn } = options;
-  if (!READ_ONLY_COMMANDS.has(command)) {
+  // Rebase requires a registered Mission checkout and workflow owner.
+  if (!READ_ONLY_COMMANDS.has(command) && command !== 'rebase') {
     const initResult = ensureStandaloneGitRepoFn(cwdFn());
     if (initResult && initResult.failed) {
       errorFn(fmt.status('FAIL', `Git init: ${initResult.message}`));
@@ -277,8 +278,8 @@ Usage: px <command> [args]
 
 ${fmt.bold('Core Commands:')}
   draft [<slug>] [--agent <family|agent:provider/model>]  Mission setup automation; --agent selects the draft agent family or a registered exact route, which the draft repair relaunches keep. A blocked route falls back to another eligible agent.
-  active [<slug>] [--implementer <family|agent:provider/model>] [--reviewer <family>]  Run preflight and launch the execute agent. --implementer accepts a family or an exact route registered in workflow.config.json. An exact route also pins review-preparation repairs. --reviewer is the preferred first reviewer and may fall back to the next configured eligible independent family at runtime (omitted = automatic selection). Restrict review eligibility or resume with px review --reviewer <family> for manual control.
-  review [options]  From the mission worktree, create or resume review and retained repair from Mission state; --status inspects without running review. Review launches follow the exact route recorded for the mission (Board review start or a pinned implementer); a blocked route falls back to another eligible agent.
+  active [<slug>] [--implementer <family|agent:provider/model>] [--reviewer <family>]  Run preflight and launch the execute agent. --implementer accepts a family or an exact route registered in workflow.config.json. The launch prefers that selection and falls back to another eligible agent when needed. --reviewer is the preferred first reviewer and may fall back to the next configured eligible independent family at runtime (omitted = automatic selection). Restrict review eligibility or resume with px review --reviewer <family> for manual control.
+  review [options]  From the mission worktree, create or resume review and retained repair from Mission state; --status inspects without running review. Review launches follow the exact route recorded for the mission (Board review start or an explicitly selected implementer); a blocked route falls back to another eligible agent.
   integrate [<slug>] [--dry-run]  Record human approval and land when POMDP selects merge and recorded tests cover the candidate. Other verification actions return to the review workflow. --dry-run reports recorded readiness without writes.
 
 ${fmt.bold('Advanced Commands:')}

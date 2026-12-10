@@ -79,7 +79,6 @@ export interface AgentLaunchRequest {
    * unref'd so the host can exit on q/Ctrl+C while the action runs on.
    */
   readonly detached?: boolean;
-  readonly pinnedAgent?: boolean;
   readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   /**
    * Called once per family the launcher actually starts, including every
@@ -186,7 +185,6 @@ export interface ReviewPreparationRunRequest {
   readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
   readonly lastImplementerRoute?: import('../../domain/agents.js').AgentRoute | null;
   readonly mappedPrimary?: import('../../domain/agents.js').AgentRoute;
-  readonly pinnedAgent?: boolean;
   /** Retry after a repair without creating a second workflow authority. */
   readonly force?: boolean;
   /** A direct operator invocation reconciles a moved checkout under an open round (TASK-2888). */
@@ -256,7 +254,6 @@ export interface ExecuteRepairLaunchPort {
     readonly worktree: string;
     readonly agent: string;
     readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
-    readonly pinnedAgent?: boolean;
     readonly prompt: string;
     readonly sessionPolicy?: import('../../domain/session.js').SessionLaunchPolicy;
     readonly onAgentChanged?: (_agent: string, _model?: string | null) => Promise<void>;

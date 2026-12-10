@@ -698,7 +698,7 @@ test('selectAgent respects WORKFLOW_AGENT env override', () => {
 });
 
 test('selectAgent bypasses WORKFLOW_AGENT override when it is in the exclude set', () => {
-  // Regression: a pinned WORKFLOW_AGENT must not loop forever after a limit hit.
+  // Regression: an explicit WORKFLOW_AGENT must not loop forever after a limit hit.
   // Once the override agent is in the exclude set (already tried), selectAgent should
   // fall through to the regular eligible pool minus exclusions.
   const previous = process.env.WORKFLOW_AGENT;
@@ -714,7 +714,7 @@ test('selectAgent bypasses WORKFLOW_AGENT override when it is in the exclude set
             review: { eligible: ['claude', 'codex'], selection: 'random' }
           }
         } satisfies import("../../../src/adapters/agents/agent-config.js").AgentConfig;
-        // First call: no exclude → returns the pinned override.
+        // First call: no exclude → returns the explicit override.
         assert.equal(selectAgent('review', { configuration: resolveConfiguration(process.env), config }), 'claude');
         // Second call: claude in exclude (post-limit-hit) → must NOT return claude.
         const next = selectAgent('review', { configuration: resolveConfiguration(process.env), config, exclude: new Set(['claude']) });
@@ -727,8 +727,8 @@ test('selectAgent bypasses WORKFLOW_AGENT override when it is in the exclude set
   }
 });
 
-test('selectAgent ignores WORKFLOW_AGENT override when the pinned agent is not in the eligible-and-unblocked pool', () => {
-  // Regression: selectAgent must not return a pinned WORKFLOW_AGENT that is
+test('selectAgent ignores WORKFLOW_AGENT override when the selected agent is not in the eligible-and-unblocked pool', () => {
+  // Regression: selectAgent must not return an explicit WORKFLOW_AGENT that is
   // hard-blocked in agents.local.json or excluded by step eligibility.
   // workflow/docs/agents.md states that WORKFLOW_AGENT is honored alongside
   // the eligibility config and existing blocklist; an override that lives
@@ -1519,106 +1519,6 @@ test('startAgent reroutes when the selected agent fails its health probe', async
   }
 });
 
-// ---------- pinnedAgent: work an actor owns outright (TASK-2294.01) ----------
-
-test('startAgent with pinnedAgent fails instead of rerouting when the launcher is missing', async () => {
-  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-pinned-missing-'));
-  try {
-    let reselected = false;
-    await withCommandPathProbe(['claude'], async () => {
-      await assert.rejects(
-        () => startAgent('conflict-resolution', { configuration: resolveConfiguration(process.env),
-          prompt: 'Execute',
-          worktree,
-          agent: 'codex',
-          pinnedAgent: true,
-          selectAgentFn: () => { reselected = true; return 'claude'; },
-          isAgentBlockedFn: () => false,
-          log: () => {}
-        }),
-        (err) => {
-          assert.ok(err instanceof Error && "code" in err);
-          assert.equal(err.code, 'PINNED_AGENT_UNAVAILABLE');
-          assert.ok(err instanceof Error);
-          assert.match(err.message, /codex/);
-          assert.ok(err instanceof Error);
-          assert.match(err.message, /launcher is not available/);
-          return true;
-        },
-      );
-    });
-    assert.equal(reselected, false, 'a pinned agent must never fall through to selectAgent');
-  } finally {
-    fs.rmSync(worktree, { recursive: true, force: true });
-  }
-});
-
-test('startAgent with pinnedAgent fails instead of rerouting when the agent is blocked', async () => {
-  let reselected = false;
-  await assert.rejects(
-    () => startAgent('conflict-resolution', { configuration: resolveConfiguration(process.env),
-      prompt: 'Execute',
-      worktree: '/tmp/mission-task-2294',
-      agent: 'codex',
-      pinnedAgent: true,
-      selectAgentFn: () => { reselected = true; return 'claude'; },
-      isAgentBlockedFn: () => true,
-      log: () => {}
-    }),
-    (err) => {
-      assert.ok(err instanceof Error && "code" in err);
-      assert.equal(err.code, 'PINNED_AGENT_UNAVAILABLE');
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /codex/);
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /blocked/);
-      return true;
-    },
-  );
-  assert.equal(reselected, false);
-});
-
-test('startAgent with pinnedAgent returns the pinned agent failure instead of retrying another family', async () => {
-  const log: string[] = [];
-  let reselected = false;
-  const result = await startAgent('conflict-resolution', { configuration: resolveConfiguration(process.env),
-    prompt: 'Execute',
-    worktree: '/tmp/mission-task-2294',
-    agent: 'codex',
-    pinnedAgent: true,
-    selectAgentFn: () => { reselected = true; return 'claude'; },
-    isAgentBlockedFn: () => false,
-    detectLimitHitFn: () => null,
-    updateAgentBlockFn: async () => ({ reason: 'transient crash' as const }),
-    launchAgentFn: () => ({ invocation: null, result: { status: 3, stdout: '', stderr: 'boom' } }),
-    log: msg => log.push(msg)
-  });
-
-  assert.equal(result.agent, 'codex');
-  assert.equal(result.result.status, 3);
-  assert.equal(reselected, false);
-  assert.ok(log.some(m => m.includes('no fallback is permitted for this step')));
-});
-
-test('startAgent without pinnedAgent keeps rerouting a pinned-by-override agent', async () => {
-  // Guard: the explicit-fail branch is opt-in. Reviewer/implementer overrides
-  // elsewhere still get their one fallback retry.
-  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-unpinned-missing-'));
-  try {
-    const result = await withCommandPathProbe(['claude'], () => startAgent('draft', { configuration: resolveConfiguration(process.env),
-      prompt: 'Execute',
-      worktree,
-      agent: 'codex',
-      selectAgentFn: () => 'claude',
-      isAgentBlockedFn: () => false,
-      log: () => {}
-    }));
-    assert.equal(result.agent, 'claude');
-  } finally {
-    fs.rmSync(worktree, { recursive: true, force: true });
-  }
-});
-
 test('startAgent fails loudly when an unknown agent is requested', async () => {
   try {
     await startAgent('draft', { configuration: resolveConfiguration(process.env),
@@ -1666,9 +1566,7 @@ test('buildCodexDraftInvocation uses the native sandbox only when requested', ()
     '--config',
     'approval_policy="never"',
     '--config',
-    'projects."/tmp".trust_level="trusted"',
-    '--config',
-    'projects."/tmp/mission-task-088".trust_level="trusted"',
+    'projects={"/tmp"={trust_level="trusted"},"/tmp/mission-task-088"={trust_level="trusted"}}',
     'exec',
     '--sandbox',
     'workspace-write',
@@ -2900,7 +2798,7 @@ test('an argv launcher that hits E2BIG reports the spawn code and message once i
   const lines: string[] = [];
   let launches = 0;
   const result = await withPathLaunchers({ claude: 'process.exit(0);' }, () => startAgent('active', { configuration: resolveConfiguration(process.env),
-    prompt: OVERSIZED_RECOVERY_PROMPT, agent: 'claude', pinnedAgent: true,
+    prompt: OVERSIZED_RECOVERY_PROMPT, agent: 'claude',
     launchAgentFn: (opts) => {
       // Exercise the argv failure boundary explicitly: built-in launchers use stdin.
       const invocation = { command: 'claude', args: [opts.prompt], options: {} };

@@ -115,7 +115,7 @@ Add this entry to `adapters.agents.routes` in `workflow.config.json`.
 Add `opencode:opencode/deepseek-v4.1-flash-free` alongside the existing
 entries in `steps.active.eligible` in `config/agents.json`. For weighted
 selection, assign the same key a positive weight to include it in automatic
-selection. To pin both implementation and review-preparation repair, run
+selection. To prefer this route for implementation, run
 `px active <slug> --implementer opencode:opencode/deepseek-v4.1-flash-free`.
 
 OpenCode Console offers this route for a limited time and subject to provider
@@ -141,7 +141,6 @@ the DeepInfra route is unblocked. A repair that
 inherits Standard checks the normal pool again. Parallix rechecks the block
 when dispatching each paid launch or retry, after the launch wrappers are ready.
 Clearing the block or letting it expire returns the free route to normal selection.
-An exact pin to the free route still reports a block and stops.
 
 Set up the free route above, then add this entry to `adapters.agents.routes`
 in `workflow.config.json`.
@@ -507,16 +506,17 @@ presence check does not clear a usage block.
 A structured provider signal for unavailability applies a five-minute block.
 Examples include HTTP 529 and a terminal Pi connection failure reported by its
 SDK. When the SDK has exhausted its retries, Parallix proceeds to routing
-without opening another Pi session. A pinned launch refused during the block
-reports the provider as unavailable. Both usage and availability blocks require
-a structured provider signal.
+without opening another Pi session. If the eligible pool is exhausted, Parallix
+reports the provider availability block. Both usage and availability blocks
+require a structured provider signal.
 
 `adapters.agents.maxConcurrentCustom` is an optional positive integer enforced
 across local custom-agent processes that share `PARALLIX_HOME`; its default is
-unlimited custom-agent launches. When the custom pool is saturated, an unpinned
-draft, active, act-on-review or review launch goes to another eligible agent
-instead of waiting (for review, only an agent independent of the implementer);
-if no such agent exists, that launch waits for custom capacity. `subagents.maxParallel`
+unlimited custom-agent launches. When the custom pool is saturated, draft,
+active, act-on-review and review launches can switch to another eligible agent.
+Review switches only to a family independent of the implementer. An assigned
+parallel reviewer slot or a launch without an eligible alternative waits for
+custom capacity. `subagents.maxParallel`
 is separate: it is an
 advisory prompt limit for subagents created inside one agent, not process
 admission control. `models` is an object whose keys
@@ -542,21 +542,19 @@ choose a provider-qualified model. `custom` uses its configured runner.
 Codex accepts `openai` routes when Parallix can establish that Codex uses
 its built-in provider.
 
-Use `px active <slug> --implementer opencode:provider-a/vendor/model` to pin
-the first example below. The exact pin also applies to repair launches during
-review preparation. The active policy must admit the pin or its family for
-those repairs. Pass a family alone to use its configured default and normal
-fallback.
+Use `px active <slug> --implementer opencode:provider-a/vendor/model` to prefer
+the first route below. A family name prefers its configured default. When the
+preferred launcher is blocked or unavailable, Parallix tries the next eligible
+choice. Repair uses the implementation policy and the route that actually ran.
 
-`adapters.agents.routeFallbacks` maps a registered primary pin to a distinct
-registered target pin. The target can use a different agent, model, or provider
+`adapters.agents.routeFallbacks` maps a registered primary route to a distinct
+registered target route. The target can use a different agent, model, or provider
 and can sit outside the automatic eligibility pool. Parallix considers it only
 when the primary has an active family or exact-route block. The target needs a
 working launcher and must pass its own block and family exclusion checks,
-including the reviewer-family exclusion during repair. A blocked or unavailable
-pin reports a launch error when there is no eligible mapped target.
-If an unpinned launch would wait for a custom-agent slot, Parallix can switch to
-an eligible non-custom route. This also applies when either route was selected
+including the reviewer-family exclusion during repair. When neither the primary
+nor its mapped target can launch, Parallix tries other eligible routes.
+A launch waiting for a custom-agent slot can switch to an eligible non-custom route. This also applies when either route was selected
 through a mapping. While waiting for a mapped custom route, Parallix returns to
 selection if the mapping becomes ineligible.
 
@@ -644,7 +642,7 @@ step's `eligible` list (`draft`, `active`, `review`) to include them in automati
 selection for that step; repair and recovery use the `active` list. In a weighted
 policy, use those same keys in `weights`. The Board implementation picker shows
 the availability of each route, and the Board accepts a route key for draft,
-execution and review. Use `px active <slug> --implementer <route-key>` to pin one.
+execution and review. Use `px active <slug> --implementer <route-key>` to prefer one.
 
 When `workflow.config.json` exists, loading a working-tree `config/agents.json`
 refuses an eligible entry that cannot run: a family without an
@@ -655,9 +653,9 @@ never launches on its runner's own default model.
 
 Drafting and review also accept a registered route key:
 `px draft <slug> --agent <route-key>` and a Board draft or review start launch
-that exact provider and model, and draft repair relaunches keep it. Unlike an
-`active` pin, these choices are preferences: when the route is blocked or its
-launcher is unavailable, Parallix falls back to another eligible agent.
+prefer that exact provider and model. Draft repair prefers the route that last
+ran. When a preferred route is blocked or its launcher is unavailable, Parallix
+falls back to another eligible agent.
 
 ## Terminal sessions
 

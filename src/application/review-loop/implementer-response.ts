@@ -208,12 +208,12 @@ export async function recoverImplementerResponse(context: LoopContext, round: Re
   const collaborators = reboundCollaborators(context, 'implementer', () => {
     if (selected) { disposition.response = { ...selected, id: randomUUID() }; }
     return { ...round.promptFacts(reviewState), responseId: disposition.response?.id };
-  }, Boolean(selected));
+  });
   const recovery = await rebound(reason, {
     ...collaborators,
     applyAgentFallback: async input => {
       const actual = await collaborators.applyAgentFallback?.(input) ?? input.original;
-      if (input.launchResult?.mappedPrimary && actual !== input.original && disposition.responseAuthority) {
+      if (actual !== input.original && disposition.responseAuthority) {
         disposition.responseAuthority.assignee = agentFamily(actual);
         disposition.responseAuthority.implementer = agentFamily(actual);
       }

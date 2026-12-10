@@ -25,7 +25,7 @@ function pendingGate(checkpoint: CheckpointData): string {
   const occurred = repairOccurrence(checkpoint);
   const submitted = repair?.testsAction?.repairedRevision;
   const { state, next } = gateAction(checkpoint);
-  const evidence = occurred ? ` · failed revision \`${occurred.failureRevision}\` · evidence \`${occurred.failureEvidenceId}\`` : '';
+  const evidence = occurred ? ` · failed revision \`${occurred.failureRevision ?? 'unrecorded'}\` · evidence \`${occurred.failureEvidenceId}\`` : '';
   return `- ${checkpoint.name} · ${text(repair?.gateKey ?? repair?.command ?? '')}${evidence} · **${state}**`
     + `${submitted ? ` · repaired revision \`${submitted}\`` : ''}. ${text(next)}`;
 }
@@ -36,7 +36,7 @@ function settledGate(checkpoint: CheckpointData, mission: Mission): string[] {
   const receipt = verifiedPolicyTestsReceipt(checkpoint) ?? verifiedRepairReceipt(checkpoint)
     ?? verifiedCoveredReceipt(checkpoint, mission);
   if (!receipt) { return []; }
-  return [`- ${checkpoint.name} · ${text(checkpoint.repair!.gateKey ?? checkpoint.repair!.command)} · failed revision \`${occurrence.failureRevision}\` · evidence \`${occurrence.failureEvidenceId}\` · passed on \`${receipt.executionRevision}\` in verification \`${receipt.execution.id}\``];
+  return [`- ${checkpoint.name} · ${text(checkpoint.repair!.gateKey ?? checkpoint.repair!.command)} · failed revision \`${occurrence.failureRevision ?? 'unrecorded'}\` · evidence \`${occurrence.failureEvidenceId}\` · passed on \`${receipt.executionRevision}\` in verification \`${receipt.execution.id}\``];
 }
 
 function verifiedCoveredReceipt(checkpoint: CheckpointData, mission: Mission) {

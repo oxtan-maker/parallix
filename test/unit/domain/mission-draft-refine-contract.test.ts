@@ -584,6 +584,6 @@ test('a draft route launch keeps the route identity through the classification r
   assert.equal(await restartDraftAgent('task-x', '/repo-task-x', restart), true);
   assert.equal(await quietly(() => realRepairDraftContract('task-x', '/repo-task-x', 'opencode', 'missing gate',
     { startDraftAgentFn, agentRoute: launched.agentRoute })), true);
-  assert.deepEqual(launches.map(({ agent, agentRoute, pinnedAgent }) => ({ agent, agentRoute, pinnedAgent })),
-    Array.from({ length: 3 }, () => ({ agent: 'opencode', agentRoute: route, pinnedAgent: false })));
+  assert.deepEqual(launches.map(({ agent, agentRoute }) => ({ agent, agentRoute })),
+    Array.from({ length: 3 }, () => ({ agent: 'opencode', agentRoute: route })));
 });

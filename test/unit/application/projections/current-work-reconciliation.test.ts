@@ -235,7 +235,7 @@ describe("Live session attribution —", () => {
         role: null,
         startedAtMs: Date.now(),
         worktree: '/home/dev/parallix-task-2393',
-        pinnedAgent: null,
+        preferredAgent: null,
       }],
     });
 
@@ -253,13 +253,13 @@ describe("Live session attribution —", () => {
         knownAgentFamilies: [agentFamily('claude')],
         currentWork: reader,
         isProcessAlive,
-        detectRunningSessions: () => [{ missionId, role: null, startedAtMs: Date.now(), worktree: null, pinnedAgent: null }],
+        detectRunningSessions: () => [{ missionId, role: null, startedAtMs: Date.now(), worktree: null, preferredAgent: null }],
       });
       assert.deepEqual(await adapter.loadRunningSessions(), [{ missionId, family: null }]);
     }
   });
 
-  test('TASK-2393: live current-work outranks a fresh marker and pinned family', async () => {
+  test('TASK-2393: live current-work outranks a fresh marker and a command-line family', async () => {
     const adapter = new ConcreteAgentReadAdapter({
       rootDir: '/home/dev/parallix',
       blocklistRepo: new EmptyBlocklistRepo(),
@@ -269,7 +269,7 @@ describe("Live session attribution —", () => {
         repositoryId: fixtureRepositoryId('parallix') as SessionMarkerEntry['repositoryId'], missionId, role: 'execute', agent: agentFamily('custom'),
         lastLaunched: new Date(Date.now() + 1_000).toISOString(), sessionId: null, updatedAt: new Date().toISOString(),
       }]),
-      detectRunningSessions: () => [{ missionId, role: 'execute', startedAtMs: Date.now(), worktree: null, pinnedAgent: 'custom' }],
+      detectRunningSessions: () => [{ missionId, role: 'execute', startedAtMs: Date.now(), worktree: null, preferredAgent: 'custom' }],
     });
     assert.deepEqual(await adapter.loadRunningSessions(), [{ missionId, family: 'claude' }]);
   });

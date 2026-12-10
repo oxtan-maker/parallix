@@ -67,10 +67,10 @@ export interface BoardMissionServices {
   readonly cancel?: Pick<MissionCancelService, 'executeForSlug'>;
 }
 
-/** The operator's explicit choice: an exact route as selected, otherwise a pinned family. */
+/** The operator's explicit choice: an exact route as selected, otherwise a preferred family. */
 function explicitAgent(request: BoardCommandRequest): AgentFamily | AgentRoute | undefined {
   if (request.agentRoute) { return request.agentRoute; }
-  return request.pinnedAgent && request.agent ? agentFamily(request.agent) : undefined;
+  return request.preferredAgent && request.agent ? agentFamily(request.agent) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +335,6 @@ export class BoardCommandController implements BoardCommandDispatcher {
       // canonical lowercase so a card such as TASK-2375SHUT can launch.
       slug: request.missionId.toLowerCase(),
       agent: request.agent ?? undefined,
-      pinnedAgent: request.pinnedAgent,
       agentRoute: request.agentRoute,
       reviewer: request.reviewer ?? undefined,
       capabilities: request.capabilities,

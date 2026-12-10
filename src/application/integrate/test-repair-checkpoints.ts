@@ -59,7 +59,7 @@ export function completedTestsRepair(mission: Mission, round: ReviewRound, workt
   if (mission.assignee !== round.implementer || mission.review && currentImplementerPaused(mission.review, round.implementer)) { return null; }
   const latest = mission.checkpoints.findLast(cp => {
     const occurrence = cp.repair?.occurrence;
-    return cp.repair?.testsAction && occurrence?.worktree === worktree
+    return cp.repair?.testsAction && occurrence?.worktree === worktree && occurrence.failureRevision
       && (cp.recording ? recordingForTurn(cp, round) : coversFailure(occurrence.failureRevision));
   })?.repair;
   if (!latest) { return null; }
@@ -75,7 +75,7 @@ function sameCompletedRepairScope(mission: Mission, cp: CheckpointData, worktree
   coversFailure: (_revision: string) => boolean): boolean {
   const { occurrence, authorizedGates, authorizedCriteria, blocker } = cp.repair!;
   return cp.missionId === mission.id && !blocker && occurrence?.worktree === worktree
-    && coversFailure(occurrence.failureRevision)
+    && Boolean(occurrence.failureRevision && coversFailure(occurrence.failureRevision))
     && sameRepairAuthority(authorizedGates, mission.declaredGates ?? [])
     && sameRepairAuthority(authorizedCriteria, mission.successCriteria ?? []);
 }
@@ -180,7 +180,8 @@ function testRunMatchesRepair(git: IntegrateWorkflowPorts['git'], { checkout, re
       || git.sameReviewedChange?.(checkout, repaired, tested, target) === true;
   }
   // With no committed fix, only a fresh exact run on the failed candidate can settle the occurrence.
-  return tested === revision && commitInCandidate(git, checkout, occurrence!.failureRevision, tested) === tested;
+  return Boolean(tested === revision && occurrence?.failureRevision
+    && commitInCandidate(git, checkout, occurrence.failureRevision, tested) === tested);
 }
 
 function commitInCandidate(git: IntegrateWorkflowPorts['git'], checkout: string, original: string, candidate: string): string | null {

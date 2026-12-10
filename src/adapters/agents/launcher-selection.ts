@@ -17,7 +17,6 @@ import { startQwenAgent, resolveQwenCommand } from './qwen.js';
 import { CONFIG_PATH, DEEPINFRA_STANDARD_KEY, DEEPINFRA_STANDARD_ROUTE, configuredAgentPolicy, readAgentConfig, type AgentConfig, type ReadAgentConfigOptions } from './agent-config.js';
 import { isRegisteredAgentRoute, PROVIDER_QUALIFIED_RUNNERS, resolveAgentModel, resolveCustomRunner } from '../config/product-config.js';
 import type { LauncherProbeResult } from './launcher-availability.js';
-import { PinnedAgentUnavailableError } from './agent-launch-context.js';
 import { originatingCodexStateRoot } from '../config/state-homes.js';
 import { isPersistedAgentBlocked, resolvePersistedAgentBlock } from './agent-block-authority.js';
 import type { RouteFallbackChoice } from './agent-route-fallback.js';
@@ -101,10 +100,10 @@ export function assertReplicaLauncher({ runner, launcher }: { runner: string | n
 function assertExactAgentRoute(agent: string, worktree: string, exact: AgentRoute, blockRoute: AgentBlockRoute | undefined) {
   const identity = agentRouteKey(exact);
   if (agent !== exact.agent || !isRegisteredAgentRoute(worktree, exact)) {
-    throw new PinnedAgentUnavailableError(agent, `route ${identity} is not registered in workflow.config.json`);
+    throw Object.assign(new Error(`Route ${identity} is not registered in workflow.config.json.`), { code: 'INVALID_AGENT_ROUTE' });
   }
   if (blockRoute?.provider !== exact.provider || blockRoute.model !== exact.model) {
-    throw new PinnedAgentUnavailableError(agent, `launcher cannot establish provider ${exact.provider} for route ${identity}`);
+    throw Object.assign(new Error(`Launcher cannot establish provider ${exact.provider} for route ${identity}.`), { code: 'INVALID_AGENT_ROUTE' });
   }
 }
 
@@ -279,8 +278,8 @@ export function materializeAgentAvailability(keys: readonly string[], config: Ag
       try {
         resolveConfiguredAgentRoute(family, options.worktree, options.configuration, resolveAgentModel, exact);
       } catch (error) {
-        if (!(error instanceof PinnedAgentUnavailableError)) { throw error; }
-        launcherDetail = error.detail;
+        if ((error as { code?: string }).code !== 'INVALID_AGENT_ROUTE') { throw error; }
+        launcherDetail = (error as Error).message;
       }
     }
     return { family, route, launcherAvailable: launcherDetail === null, launcherDetail, block: agentBlockOf(state),
@@ -358,7 +357,7 @@ function selectNormalAgent(step: string, options: AgentSelectionOptions, config:
   });
   const eligible = agents.filter(agent => blockedForMs(agent.block, capturedAtMs) === 0);
   if (eligible.length === 0 && policy.strategy !== 'weighted') {
-    return recover(new Error(`No agents are eligible for workflow step: ${step}`));
+    return recover(new AgentPoolExhaustedError(step, `No agents are eligible for workflow step: ${step}`));
   }
   const excludedFamilies = options.excludeFamilies ?? excluded;
   const pool = eligible.filter(agent => !excludedFamilies.has(agent.family) && !excluded.has(availabilityKey(agent)));
@@ -376,7 +375,7 @@ function selectNormalAgent(step: string, options: AgentSelectionOptions, config:
     const message = `No eligible agents have a working launcher for step "${step}". ` +
       `Eligible but blocked: ${blockers.join(', ')}. ` +
       `Set WORKFLOW_AGENT=<name> to override or install a supported agent.`;
-    return recover(agentPolicyStep(step) === 'review' ? new AgentPoolExhaustedError(step, message) : new Error(message));
+    return recover(new AgentPoolExhaustedError(step, message));
   }
   try {
     return selectFromSnapshot({ ...snapshot, agents: available }, step);

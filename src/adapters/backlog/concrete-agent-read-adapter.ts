@@ -139,7 +139,7 @@ export class ConcreteAgentReadAdapter implements AgentReadAdapter {
    *     than the process describes a previous run and is ignored, because the
    *     launcher writes the marker after a launch exits, so the stored family
    *     lags by one launch and can name a family that already fell back;
-   *  3. otherwise the family pinned on the command line
+   *  3. otherwise the family selected on the command line
    *     (`--agent`/`--implementer`/`--reviewer`), which is what a fresh
    *     `px draft <slug> --agent <family>` has before any marker exists.
    *
@@ -197,7 +197,7 @@ export class ConcreteAgentReadAdapter implements AgentReadAdapter {
         missionId: session.missionId,
         family: fromWork
           ?? (launchedInThisProcess ? marker.agent : null)
-          ?? parseAgentFamily(session.pinnedAgent),
+          ?? parseAgentFamily(session.preferredAgent),
       };
     }));
   }

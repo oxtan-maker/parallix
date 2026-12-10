@@ -1,12 +1,10 @@
 import fs from 'node:fs';
 
-import { missionStatusFromBacklog } from './mission-materialization.js';
-
 import { readLegacyTaskContent } from './legacy-task-content.js';
 import { agentFamily, type AgentFamily } from '../../domain/agents.js';
 import { externalTaskRef } from '../../domain/external-task.js';
 import { missionId, missionLabels, type Mission, type MissionId, type MissionLabel } from '../../domain/mission.js';
-import { LEGACY_TASK_SOURCE, UNIMPORTABLE_LANES, INTAKE_CAPABILITY, type MissionImportServices, type LegacyImportOptions, type LegacyRecord } from './legacy-import-types.js';
+import { LEGACY_TASK_SOURCE, UNIMPORTABLE_LANES, missionStatusFromBacklog, INTAKE_CAPABILITY, type MissionImportServices, type LegacyImportOptions, type LegacyRecord } from './legacy-import-types.js';
 import { relative, sourceLocator, latestSourceCommit, historicalClosedAt, sameLabels, normalizedLegacyLabels } from './legacy-record-source.js';
 
 import { type DependencyCandidate } from './legacy-import-dependencies.js';

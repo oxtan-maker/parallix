@@ -243,7 +243,7 @@ function createBoardReviewPreparationWorkflow(
         reviewRecoveryRefused: (_mission, reason) => { throw new Error(`Review recovery refused for ${slug}: ${reason}`); },
         mechanisms: () => createPersistentReviewLoopPorts(slug, { executionContext: live.context }, {
           configuration,
-          preferredReviewer: agent, ...(typeof selected === 'object' ? { preferredReviewerRoute: selected } : {}),
+          ...(typeof selected === 'object' ? { preferredReviewerRoute: selected } : {}),
           performReviewPreparationFn: reviewReviewPreparation, exit,
           onAutonomousStop: reason => { blocker = reason; },
           classification: createReviewClassification(slug, worktree, configuration.decision, configuration),

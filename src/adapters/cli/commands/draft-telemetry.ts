@@ -41,20 +41,23 @@ export async function recordDraftImplementer({
  * provider did not report remain unavailable.
  * Best-effort: a failure here must never fail the draft.
  */
-export function recordDraftStats({ configuration, slug, rootDir, agentFamily, result, log = fmt.log.plain }: { configuration?: ParallixConfiguration; slug: string; rootDir: string; agentFamily: string; result?: { runId?: string; startedAt?: string; endedAt?: string; telemetry?: Record<string, unknown> | ProviderResourceObservation | null; providerResources?: ProviderResourceObservation | null } | null; log?: DraftLog; error?: DraftLog }) {
+export function recordDraftStats({ configuration, slug, rootDir, agentFamily, result, limitedAttemptModels, log = fmt.log.plain }: { configuration?: ParallixConfiguration; slug: string; rootDir: string; agentFamily: string; result?: { runId?: string; startedAt?: string; endedAt?: string; telemetry?: Record<string, unknown> | ProviderResourceObservation | null; providerResources?: ProviderResourceObservation | null } | null; limitedAttemptModels?: readonly string[]; log?: DraftLog; error?: DraftLog }) {
   if (!result) { return; }
   let durationMinutes: number | undefined;
   if (result.startedAt && result.endedAt) {
     durationMinutes = (Date.parse(result.endedAt) - Date.parse(result.startedAt)) / 60000;
   }
   try {
-    const { row } = stats.recordStageStats({
+    const telemetry = result.providerResources ?? providerResourceObservation(result.telemetry);
+    const record = limitedAttemptModels?.includes(telemetry?.model?.trim() ?? '')
+      ? stats.accumulateStageStats : stats.recordStageStats;
+    const { row } = record({
       configuration, slug,
       runId: result.runId,
       stage: 'draft',
       rootDir,
       implementer: agentFamily,
-      telemetry: result.providerResources ?? providerResourceObservation(result.telemetry),
+      telemetry,
       durationMinutes,
     });
     log(fmt.status('INFO', `Draft stats recorded: ${slug} stage=draft provider=${row.provider} model=${row.model} input_tokens=${row.input_tokens} tool_calls=${row.tool_calls}`));

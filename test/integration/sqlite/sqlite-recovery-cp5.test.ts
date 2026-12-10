@@ -9,8 +9,6 @@ import { promisify } from 'node:util';
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../../src/adapters/sqlite/migration-runner.js';
 import { SqliteBlocklistRepository } from '../../../src/adapters/sqlite/blocklist-repository.js';
-import { SqliteUsageRepository } from '../../../src/adapters/sqlite/usage-repository.js';
-import { SqliteImporter } from '../../../src/adapters/sqlite/importer.js';
 import { materializeBlocklistSnapshot } from '../../../src/adapters/sqlite/blocklist-snapshot.js';
 // Real production consumers, for the rollback / repository-wins proofs.
 import { eligibleAgentsForStep } from '../../../src/adapters/agents/launcher-selection.js';
@@ -313,63 +311,6 @@ describe('SQLite recovery, backup, concurrency, rollback — CP5', () => {
     assert.deepEqual(eligible, ['claude'], 'file-blocked codex excluded via the untouched reader');
 
     cleanupTempDir(dir);
-  });
-
-  // --- Importer: malformed records reported without aborting ---
-
-  it('importBlocklist: malformed entries are skipped, valid entries are imported', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'agents.local.json');
-      fs.writeFileSync(sourcePath, JSON.stringify({
-        blocklist: {
-          claude: true,
-          codex: null, // malformed: null
-          pi: false,
-        },
-      }));
-
-      const importer = new SqliteImporter(db);
-      const record = await importer.importBlocklist(sourcePath);
-
-      // Valid entries imported, malformed skipped
-      assert.equal(record.importedCount, 2, 'Should import 2 valid entries');
-      assert.equal(record.skippedCount, 1, 'Should skip 1 malformed entry');
-
-      // Verify database has only valid entries
-      const repo = new SqliteBlocklistRepository(db);
-      const entries = await repo.findAll();
-      assert.equal(entries.length, 2, 'Database should have 2 entries');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
-  });
-
-  it('importStats: malformed rows are skipped, valid rows are imported', async () => {
-    const { db, dir } = await createDbWithSchema();
-    try {
-      const sourcePath = path.join(dir, 'stats.csv');
-      fs.writeFileSync(sourcePath, [
-        'date,repo,mission',
-        '2026-07-20,parallix,task-2294',
-        '2026-07-21', // malformed: missing columns
-        '2026-07-22,parallix,task-2295',
-      ].join('\n'));
-
-      const importer = new SqliteImporter(db);
-      const record = await importer.importStats(sourcePath);
-
-      assert.equal(record.importedCount, 2, 'Should import 2 valid rows');
-      assert.equal(record.skippedCount, 1, 'Should skip 1 malformed row');
-
-      const repo = new SqliteUsageRepository(db);
-      const all = await repo.findAll();
-      assert.equal(all.length, 2, 'Database should have 2 entries');
-    } finally {
-      await db.close();
-      cleanupTempDir(dir);
-    }
   });
 
   // --- Busy timeout clamping ---

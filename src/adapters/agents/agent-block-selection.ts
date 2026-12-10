@@ -21,6 +21,7 @@ export interface BlockContext {
   readonly allEligibleBlocked: boolean;
   /** Runtime-blocked families that are actually eligible for this step. */
   readonly blockedEligible: readonly string[];
+  readonly blockDetails?: ReadonlyMap<string, string>;
   /** Families the step policy allows, intersected with the blocked set. */
   readonly eligible: readonly string[];
   /** The full runtime-blocked set, used to gate the last-resort fallback. */
@@ -80,11 +81,15 @@ export async function defaultBlockContext(
     : config?.steps?.[policyStep]?.eligible ?? WORKFLOW_AGENT_NAMES;
   const runtimeBlocklist = await readRuntimeBlocklist(configuration).catch(() => null);
   const nowMs = Date.now();
-  const blocked = new Set([...WORKFLOW_AGENT_NAMES, ...eligible, ...tried].filter(key => {
+  const blockDetails = new Map<string, string>();
+  for (const key of new Set([...WORKFLOW_AGENT_NAMES, ...eligible, ...tried])) {
     const route = parseAgentRoute(key);
-    return resolvePersistedAgentBlock(route?.agent ?? key, runtimeBlocklist ?? {}, config, nowMs, route).blocked;
-  }));
-  return { ...resolveBlockContext(eligible, tried, blocked), runtimeBlocklist };
+    const block = resolvePersistedAgentBlock(route?.agent ?? key, runtimeBlocklist ?? {}, config, nowMs, route);
+    if (!block.blocked) { continue; }
+    const reason = block.reason ?? 'blocked by the block authority';
+    blockDetails.set(key, block.until ? `${reason} until ${block.until}` : reason);
+  }
+  return { ...resolveBlockContext(eligible, tried, new Set(blockDetails.keys())), blockDetails, runtimeBlocklist };
 }
 
 /**

@@ -1,4 +1,4 @@
-import { rebaseImplementer } from '../../../application/rebase-identity.js';
+import { rebaseImplementer, recordImplementerLaunch } from '../../../application/rebase-identity.js';
 import { readAgentLaunchIntent } from '../../../application/agent-launch-context.js';
 import type { MissionStore } from '../../../application/domain-ports.js';
 import type { RebaseStateSnapshot } from '../../../application/ports/rebase-workflow.js';
@@ -82,7 +82,7 @@ type ResolveConflictOptions = {
   exitFn?: (_code: number) => void,
   resolveTaskFileFn?: typeof resolveTaskFile,
   getTaskImplementerFn?: typeof getTaskImplementer,
-  missionServicesFn?: (_root: string) => Promise<{ store: MissionStore | null }>,
+  missionServicesFn?: (_root: string) => Promise<{ store: MissionStore | null; lifecycle?: Parameters<typeof recordImplementerLaunch>[3] }>,
   detectRebaseStateFn?: (_root: string) => RebaseStateSnapshot,
   resolveMissionBaseBranchFn?: typeof resolveMissionBaseBranch,
   missionBranchNameFn?: typeof missionBranchName,
@@ -115,8 +115,8 @@ function resolveConflictBindings(options: ResolveConflictOptions) {
 
 async function resolutionIdentity(slug: string, worktreePath: string, options: ResolveConflictOptions) {
   if (options.missionServicesFn) {
-    const { store } = await options.missionServicesFn(worktreePath);
-    return { store, implementer: await rebaseImplementer(store, slug) };
+    const { store, lifecycle } = await options.missionServicesFn(worktreePath);
+    return { store, lifecycle, implementer: await rebaseImplementer(store, slug) };
   }
   const { rootDir, resolveTaskFileFn, getTaskImplementerFn } = resolveConflictBindings(options);
   return { store: null, implementer: recordedConflictImplementer(slug, rootDir, resolveTaskFileFn, getTaskImplementerFn) };
@@ -159,10 +159,8 @@ async function resolveConflict(args: string[], options: ResolveConflictOptions =
     return;
   }
 
-  // Conflict resolution is implementation work owned by the mission's recorded
-  // implementer (TASK-2294.01). Resolve that family before launching; there is
-  // no separate conflict-resolution pool to fall back on.
-  const { store, implementer } = await resolutionIdentity(slug, result.worktreePath, options);
+  // Prefer the recorded implementer under the shared implementation policy.
+  const { store, lifecycle, implementer } = await resolutionIdentity(slug, result.worktreePath, options);
   if (!implementer) {
     fmt.log.fail(`No recorded implementer for ${fmt.slug(slug)}; cannot launch conflict resolution.`);
     fmt.log.info('Conflict resolution runs as the mission implementer. Assign the Mission to a configured agent, then re-run.');
@@ -191,14 +189,15 @@ async function resolveConflict(args: string[], options: ResolveConflictOptions =
       agent: implementer,
       slug,
       role: 'implementer',
-      pinnedAgent: true,
       sessionPolicy: 'fresh-ephemeral',
+      onLaunch: async ({ agent }) => {
+        if (store) { await recordImplementerLaunch(slug, agent, store, lifecycle, 'rebase'); }
+      },
       configuration: options.configuration,
     }));
   } catch (err) {
     fmt.log.fail(`Implementer (${fmt.agent(implementer)}) cannot run conflict resolution: ${(err as { message?: string }).message || String(err)}`);
-    fmt.log.info('Parallix does not substitute another agent family for the mission implementer.');
-    fmt.log.info(`Recovery: clear the blocker for ${fmt.agent(implementer)}, then re-run ${fmt.command(`px resolve-conflict ${slug}`)}`);
+    fmt.log.info(`Recovery: restore an eligible launcher, then re-run ${fmt.command(`px resolve-conflict ${slug}`)}`);
     exitFn(1);
     return;
   }

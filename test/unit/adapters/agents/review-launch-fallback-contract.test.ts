@@ -1,7 +1,5 @@
 import { resolveConfiguration } from '../../../../src/composition/config.js';
 const environment: NodeJS.ProcessEnv = { ...process.env };
-// review launch fallback contract.
-// Related scenarios share imports; each contract keeps its own hooks and mutable fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -65,7 +63,7 @@ test('active draws skip clear mappings and share a fallback launcher probe (px-0
   assert.equal(probes, 2);
 });
 
-test('exact routes dispatch their registered model and provider without family fallback (px-0097.05)', async t => {
+test('exact routes dispatch their registered model and provider before eligible fallback (px-0097.05)', async t => {
   const worktree = registeredMkdtemp('explicit-routes-');
   const configuration = resolveConfiguration({ PARALLIX_HOME: worktree });
   setBubblewrapProbeForTest(() => true);
@@ -100,24 +98,64 @@ test('exact routes dispatch their registered model and provider without family f
     assert.equal((await startAgent('act-on-review', { ...options, agentRoute: route })).agent, route.agent);
   }
   const { runner: _runner, ...exact } = routes[0];
+  const fallback = { ...options, selectAgentFn: () => 'pi' };
   blockedModel = 'm2';
-  await assert.rejects(startAgent('act-on-review', { ...options, agentRoute: { ...exact, model: blockedModel } }),
-    { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'route p1/m2 currently blocked by the block authority',
-      failureReason: { version: 1, code: 'agent-blocked', source: 'lifecycle' } });
-  await assert.rejects(startAgent('active', { ...options, agentRoute: { ...exact, model: 'unregistered' } }),
-    { code: 'PINNED_AGENT_UNAVAILABLE', message: /not registered/ });
-  await assert.rejects(startAgent('active', {
-    ...options, agentRoute: exact, assertAgentSupportedFn: () => {
-      throw Object.assign(new Error('missing launcher fixture'), { code: 'LAUNCHER_UNAVAILABLE' });
+  assert.equal((await startAgent('act-on-review', { ...fallback, agentRoute: { ...exact, model: blockedModel } })).agent, 'pi');
+  assert.equal((await startAgent('active', { ...fallback, agentRoute: { ...exact, model: 'unregistered' } })).agent, 'pi');
+  assert.equal((await startAgent('active', {
+    ...fallback, agentRoute: exact, assertAgentSupportedFn: family => {
+      if (family === exact.agent) { throw Object.assign(new Error('missing launcher fixture'), { code: 'LAUNCHER_UNAVAILABLE' }); }
     },
-  }), { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'missing launcher fixture' });
+  })).agent, 'pi');
   await startAgent('active', { ...options, agent: 'opencode' });
   await startAgent('active', { ...options, agent: 'custom' });
-  assert.deepEqual(launched, ['p1/vendor/m1', 'p1/m2', 'p2/vendor/m1', 'p1/vendor/m1', 'p1/vendor/m1', 'p1/default', 'legacy/custom']);
+  assert.deepEqual(launched, ['p1/vendor/m1', 'p1/m2', 'p2/vendor/m1', 'p1/vendor/m1', 'p1/vendor/m1', null, null, null, 'p1/default', 'legacy/custom']);
 });
 
-test('repair refuses both family and exact pins outside active eligibility (px-0097.05)', async () => {
-  const worktree = registeredMkdtemp('excluded-route-pin-');
+test('act-on-review continues after quota blocks the preferred exact route (TASK-2897.02)', async t => {
+  const worktree = registeredMkdtemp('review-quota-fallback-');
+  const route = { agent: 'opencode', provider: 'fixture', model: 'preferred' };
+  const key = agentRouteKey(route);
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { routes: [route] } } }));
+  setBubblewrapProbeForTest(() => true);
+  t.after(() => setBubblewrapProbeForTest(null));
+  const eligible = [key, 'codex'];
+  const blocked = new Set<string>();
+  const launched: string[] = [];
+  const result = await startAgent('act-on-review', {
+    configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, agentRoute: route,
+    prompt: 'Address review', log: () => {}, assertAgentSupportedFn: () => {},
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(eligible, tried, blocked),
+    isAgentBlockedFn: (agent, exact) => Boolean(exact && blocked.has(agentRouteKey({ agent, ...exact }))),
+    updateAgentBlockFn: (agent, _until, options) => {
+      assert.deepEqual(options?.route, { provider: route.provider, model: route.model });
+      assert.equal(options?.reason, 'typed: agent-quota');
+      blocked.add(agentRouteKey({ agent, ...options.route }));
+      return { reason: options.reason };
+    },
+    selectAgentFn: (step, options) => {
+      assert.ok(blocked.has(key), 'fallback selection follows the checked quota write');
+      return selectAgent(step, { ...options, checkAvailability: false, config: { steps: { active: { eligible } } } });
+    },
+    launchAgentFn: input => {
+      const family = input.env!.FORGEJO_USER!;
+      launched.push(family);
+      if (family === route.agent) {
+        assert.equal(input.model, 'fixture/preferred');
+        return { result: { status: 1, stdout: '', stderr: '', failureReason: {
+          version: 1, code: 'agent-quota', source: 'provider',
+        } } };
+      }
+      return { result: { status: 0, stdout: '', stderr: '' } };
+    },
+  });
+  assert.deepEqual(launched, ['opencode', 'codex']);
+  assert.equal(result.agent, 'codex');
+  assert.equal(result.result.status, 0);
+});
+
+test('repair skips family and exact preferences outside active eligibility (px-0097.05)', async () => {
+  const worktree = registeredMkdtemp('excluded-route-preference-');
   const route = { agent: 'opencode', provider: 'p1', model: 'm1' };
   fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { agents: { routes: [route] } } }));
   const options = {
@@ -125,16 +163,13 @@ test('repair refuses both family and exact pins outside active eligibility (px-0
     runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['custom'], tried, new Set()),
     assertAgentSupportedFn: () => {},
     isAgentBlockedFn: () => false,
-    selectAgentFn: () => assert.fail('an excluded pin must not select a fallback'),
-    launchAgentFn: () => assert.fail('an excluded pin must not launch'),
+    selectAgentFn: () => 'custom',
+    launchAgentFn: fakeLauncher(),
   } satisfies StartAgentOptions;
-  for (const pin of [{ agent: route.agent, pinnedAgent: true }, { agentRoute: route }]) {
-    await assert.rejects(startAgent('act-on-review', { ...options, ...pin }),
-      { code: 'PINNED_AGENT_UNAVAILABLE', detail: 'excluded by active agent policy' });
+  for (const preference of [{ agent: route.agent }, { agentRoute: route }]) {
+    assert.equal((await startAgent('act-on-review', { ...options, ...preference })).agent, 'custom');
   }
 });
-
-// Regression provenance: TASK-1036.
 
 test('fresh conflict launches preserve the normal session on success and failure (px-0021)', async () => {
   const worktree = registeredMkdtemp('fresh-conflict-session-');
@@ -150,9 +185,11 @@ test('fresh conflict launches preserve the normal session on success and failure
   const launches: AgentLauncherInput[] = [];
   let status = 0;
   const common = { configuration: resolveConfiguration(environment), worktree, slug: 'px-0021',
-    role: 'implementer', agent: 'claude', pinnedAgent: true, prompt: 'current mission and Git context',
+    role: 'implementer', agent: 'claude', prompt: 'current mission and Git context',
     sessionMarkerPort, isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {},
     resolveAgentModelFn: () => null, detectLimitHitFn: () => null, log: () => {},
+    runtimeBlockContextFn: async (_step: string, tried: ReadonlySet<string>) => resolveBlockContext(['claude'], tried, new Set()),
+    selectAgentFn: (step: string) => { throw new AgentPoolExhaustedError(step, 'fixture exhausted'); },
     launchAgentFn: (input: AgentLauncherInput) => {
       launches.push(input);
       return { invocation: { command: 'claude', args: [], options: {} },
@@ -162,7 +199,9 @@ test('fresh conflict launches preserve the normal session on success and failure
   setBubblewrapProbeForTest(() => true);
   try {
     for (status of [0, 1, 0]) {
-      await startAgent('conflict-resolution', { ...common, sessionPolicy: 'fresh-ephemeral' });
+      const attempt = startAgent('conflict-resolution', { ...common, sessionPolicy: 'fresh-ephemeral' });
+      if (status) { await assert.rejects(attempt, AgentPoolExhaustedError); }
+      else { await attempt; }
       assert.deepEqual(calls, { checked: 0, find: 0, save: 0, delete: 0 });
     }
     for (const launch of launches) {
@@ -211,7 +250,7 @@ for (const [label, runner, model, priorId, expectedId] of [
     const launches: AgentLauncherInput[] = [];
     const options: StartAgentOptions = {
       configuration: resolveConfiguration({ PARALLIX_HOME: worktree }), worktree, slug: 'px-0097.02',
-      role: 'implementer', agent: 'custom', pinnedAgent: true, prompt: 'continue in this worktree',
+      role: 'implementer', agent: 'custom', prompt: 'continue in this worktree',
       sessionMarkerPort, isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {},
       runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(['custom'], tried, new Set()),
       detectLimitHitFn: () => null, log: () => {},
@@ -235,8 +274,6 @@ for (const [label, runner, model, priorId, expectedId] of [
     assert.equal(stored.marker?.routeKey, fingerprintSessionRoute(runner, model, model.split('/')[0]));
   });
 }
-
-// ---------- TASK-1036: review/act-on-review fallback pool tracks current launchers ----------
 
 test('review requires explicit eligibility instead of a generic launcher fallback (TASK-2788)', () => {
   assert.throws(() => eligibleAgentsForStep('review', { config: { steps: { active: { eligible: ['vibe'] } } } }), /review requires explicit/);
@@ -361,7 +398,6 @@ for (const [cause, failedResult, writesBlock] of preferredReviewerFailureCases) 
       configuration: resolveConfiguration(environment),
       prompt: 'Review',
       agent: 'claude',
-      preferredAgent: true,
       exclude: ['codex'],
       isAgentBlockedFn: family => blocked.includes(family),
       assertAgentSupportedFn: () => {},
@@ -452,126 +488,93 @@ test('startAgent act-on-review fallback selects vibe when implementer hits limit
   }
 });
 
-for (const pinned of [false, true]) {
-  test(`normalized Claude limit persists its reason before ${pinned ? 'pinned refusal' : 'eligible review fallback'} (TASK-2838)`, async () => {
-    const { detectLimitHit, formatBlockUntil, ceilToNextHour } = await import('../../../../src/application/services/agent-limit.js');
-    const { resolveBlockContext } = await import('../../../../src/adapters/agents/agent-block-selection.js');
-    const blocks = new Map<string, { until: string; reason?: string }>();
-    const launched: string[] = [];
-    const claudeStdout = fs.readFileSync(new URL('../../../fixtures/claude-quota-rejected.jsonl', import.meta.url), 'utf8');
-    const options: StartAgentOptions = {
-      configuration: resolveConfiguration(environment), prompt: 'Review', agent: 'claude', pinnedAgent: pinned,
-      isAgentBlockedFn: (family: string) => blocks.has(family),
-      assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
-      runtimeBlockContextFn: async (_step: string, tried: ReadonlySet<string>) => resolveBlockContext(['claude', 'vibe'], tried, new Set(blocks.keys())),
-      selectAgentFn: (_step, opts) => {
-        assert.ok(blocks.has('claude'), 'selection follows the checked write');
-        assert.ok(new Set(opts?.exclude).has('claude'), 'blocked family cannot be retried');
-        return 'vibe';
-      },
-      detectLimitHitFn: (input) => {
-        assert.ok(input, 'launch outcome supplies detector input');
-        return detectLimitHit({ ...input, now: new Date('2026-11-03T18:00:00Z') });
-      },
-      updateAgentBlockFn: (family: string, until: string, options?: { reason?: string }) => {
-        blocks.set(family, { until, reason: options?.reason }); return { reason: options?.reason };
-      },
-      launchAgentFn: (input: AgentLauncherInput) => {
-        const family = input.env!.FORGEJO_USER!;
-        launched.push(family);
-        return { invocation: { command: family, args: [] }, result: {
-          failureReason: family === 'claude' ? normalizeProviderFailure({ status: 1, stdout: claudeStdout }) : undefined,
-          status: family === 'claude' ? 1 : 0,
-          stdout: family === 'claude' ? claudeStdout : '',
-          stderr: '',
-        } };
-      },
-    };
-    if (pinned) {
-      await assert.rejects(startAgent('review', options), (error: Error & { failureReason?: unknown }) => {
-        assert.match(error.message, /Pinned agent.*usage limit hit/);
-        assert.deepEqual(error.failureReason, { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: blocks.get('claude')!.until } });
-        return true;
-      });
-      assert.deepEqual(launched, ['claude']);
-    } else {
-      assert.equal((await startAgent('review', options)).agent, 'vibe');
-      assert.deepEqual(launched, ['claude', 'vibe']);
-    }
-    assert.equal(blocks.size, 1);
-    assert.match(blocks.get('claude')!.reason!, /^typed: agent-quota/);
-    assert.equal(blocks.get('claude')!.until, formatBlockUntil(ceilToNextHour(new Date('2026-11-03T20:50:00.000Z'))));
-  });
-}
-
-test('a pinned launch reports the existing family block without launching (PX-0068.02)', async () => {
-  await assert.rejects(startAgent('conflict-resolution', {
-    configuration: resolveConfiguration(environment), prompt: 'Resolve conflict', agent: 'claude', pinnedAgent: true,
-    isAgentBlockedFn: family => family === 'claude', log: () => {},
-    selectAgentFn: () => assert.fail('a pinned launch cannot select an alternative'),
-    launchAgentFn: () => assert.fail('the block must prevent launch'),
-  }), (error: Error & { failureReason?: unknown }) => {
-    assert.match(error.message, /family currently blocked by the block authority/);
-    assert.deepEqual(error.failureReason, { version: 1, code: 'agent-blocked', source: 'lifecycle' });
-    return true;
-  });
+test('normalized Claude limit persists its reason before eligible review fallback (TASK-2838)', async () => {
+  const { detectLimitHit, formatBlockUntil, ceilToNextHour } = await import('../../../../src/application/services/agent-limit.js');
+  const { resolveBlockContext } = await import('../../../../src/adapters/agents/agent-block-selection.js');
+  const blocks = new Map<string, { until: string; reason?: string }>();
+  const launched: string[] = [];
+  const claudeStdout = fs.readFileSync(new URL('../../../fixtures/claude-quota-rejected.jsonl', import.meta.url), 'utf8');
+  const options: StartAgentOptions = {
+    configuration: resolveConfiguration(environment), prompt: 'Review', agent: 'claude',
+    isAgentBlockedFn: (family: string) => blocks.has(family),
+    assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
+    runtimeBlockContextFn: async (_step: string, tried: ReadonlySet<string>) => resolveBlockContext(['claude', 'vibe'], tried, new Set(blocks.keys())),
+    selectAgentFn: (_step, opts) => {
+      assert.ok(blocks.has('claude'), 'selection follows the checked write');
+      assert.ok(new Set(opts?.exclude).has('claude'), 'blocked family cannot be retried');
+      return 'vibe';
+    },
+    detectLimitHitFn: (input) => {
+      assert.ok(input, 'launch outcome supplies detector input');
+      return detectLimitHit({ ...input, now: new Date('2026-11-03T18:00:00Z') });
+    },
+    updateAgentBlockFn: (family: string, until: string, options?: { reason?: string }) => {
+      blocks.set(family, { until, reason: options?.reason }); return { reason: options?.reason };
+    },
+    launchAgentFn: (input: AgentLauncherInput) => {
+      const family = input.env!.FORGEJO_USER!;
+      launched.push(family);
+      return { invocation: { command: family, args: [] }, result: {
+        failureReason: family === 'claude' ? normalizeProviderFailure({ status: 1, stdout: claudeStdout }) : undefined,
+        status: family === 'claude' ? 1 : 0,
+        stdout: family === 'claude' ? claudeStdout : '',
+        stderr: '',
+      } };
+    },
+  };
+  assert.equal((await startAgent('review', options)).agent, 'vibe');
+  assert.deepEqual(launched, ['claude', 'vibe']);
+  assert.equal(blocks.size, 1);
+  assert.match(blocks.get('claude')!.reason!, /^typed: agent-quota/);
+  assert.equal(blocks.get('claude')!.until, formatBlockUntil(ceilToNextHour(new Date('2026-11-03T20:50:00.000Z'))));
 });
 
-test('pinned draft and execute launches retain the provider quota stop (PX-0095.11)', async () => {
-  for (const [step, agent] of [['active', 'claude'], ['active', 'codex'], ['draft', 'codex']] as const) {
-    const resetAt = '2099-01-01T10:00:00Z';
-    const written: Array<{ family: string; until: string; reason?: string }> = [];
-    const launches: string[] = [];
-    const options: StartAgentOptions = {
-      configuration: resolveConfiguration(environment), prompt: 'Prepare the mission', agent, pinnedAgent: true,
-      isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
-      selectAgentFn: () => assert.fail('quota must not replace the pinned family'),
-      updateAgentBlockFn: (family, until, block) => {
-        written.push({ family, until, reason: block?.reason });
-        return { reason: block?.reason };
-      },
-      launchAgentFn: input => {
-        launches.push(input.env!.FORGEJO_USER!);
-        return { invocation: { command: agent, args: [] }, result: { status: 1, stdout: '', stderr: '',
-          failureReason: { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt } } } };
-      },
-    };
-    const run = step === 'draft' ? startDraftAgent(options) : startAgent(step, options);
-    await assert.rejects(run, (error: Error & { failureReason?: unknown }) => {
-      assert.equal(written.length, 1);
-      assert.equal(written[0].family, agent);
-      assert.equal(written[0].reason, 'typed: agent-quota');
-      assert.equal(error.message, `Pinned agent "${agent}" cannot run this step: usage limit hit; blocked until ${written[0].until}`);
-      assert.deepEqual(error.failureReason, { version: 1, code: 'agent-quota', source: 'provider', context: { resetAt: written[0].until } });
-      return true;
-    });
-    assert.deepEqual(launches, [agent]);
-  }
+test('implementation, conflict resolution, and draft skip a blocked preference and report exhaustion (PX-0068.02)', async () => {
+  const tried: string[] = [];
+  const eligible = ['claude', 'codex'];
+  const blocked = new Set(['claude']);
+  const options: StartAgentOptions = {
+    configuration: resolveConfiguration(environment), prompt: 'Resolve conflict', agent: 'claude',
+    isAgentBlockedFn: family => blocked.has(family), assertAgentSupportedFn: () => {}, log: () => {},
+    runtimeBlockContextFn: async (_step, tried) => resolveBlockContext(eligible, tried, blocked),
+    selectAgentFn: (step, options) => selectAgent(step, { ...options, checkAvailability: false,
+      config: { steps: { active: { eligible }, draft: { eligible } } } }),
+    launchAgentFn: input => {
+      tried.push(input.env!.FORGEJO_USER!);
+      return { result: { status: 0 } };
+    },
+  };
+  assert.equal((await startAgent('active', options)).agent, 'codex');
+  assert.equal((await startAgent('conflict-resolution', options)).agent, 'codex');
+  assert.equal((await startDraftAgent(options)).agent, 'codex');
+  blocked.add('codex');
+  await assert.rejects(startAgent('conflict-resolution', options),
+    { kind: 'agent-pool-exhausted', message: /blocked by the runtime blocklist: claude, codex/ });
+  assert.deepEqual(tried, ['codex', 'codex', 'codex']);
 });
 
-test('pinned Claude refusal after a structured 529 reports provider availability, not usage quota (TASK-2871)', async () => {
+test('exhaustion after a structured Claude 529 retains the provider availability reason (TASK-2871)', async () => {
   const { detectLimitHit } = await import('../../../../src/application/services/agent-limit.js');
   const { resolveBlockContext } = await import('../../../../src/adapters/agents/agent-block-selection.js');
   const blocks = new Map<string, { until: string; reason?: string }>();
   const stdout = JSON.stringify({ type: 'result', is_error: true, api_error_status: 529, api_error: 'overloaded_error' });
   const now = new Date('2026-11-23T09:43:00Z');
   const options: StartAgentOptions = {
-    configuration: resolveConfiguration(environment), prompt: 'Review', agent: 'claude', pinnedAgent: true,
+    configuration: resolveConfiguration(environment), prompt: 'Review', agent: 'claude',
     isAgentBlockedFn: (family: string) => blocks.has(family),
     assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null, log: () => {},
     runtimeBlockContextFn: async (_step: string, tried: ReadonlySet<string>) => resolveBlockContext(['claude', 'vibe'], tried, new Set(blocks.keys())),
-    selectAgentFn: () => { throw new Error('a pinned agent never reselects'); },
+    selectAgentFn: step => { throw new AgentPoolExhaustedError(step, 'fixture exhausted'); },
     detectLimitHitFn: (input) => detectLimitHit({ ...input!, now }),
     updateAgentBlockFn: (family: string, until: string, writeOptions?: { reason?: string }) => {
       blocks.set(family, { until, reason: writeOptions?.reason }); return { reason: writeOptions?.reason };
     },
     launchAgentFn: () => ({ invocation: { command: 'claude', args: [] }, result: { failureReason: normalizeProviderFailure({ status: 1, stdout }), status: 1, stdout, stderr: '' } }),
   };
-  await assert.rejects(startAgent('review', options), (error: Error & { failureReason?: { code?: string; context?: unknown } }) => {
-    assert.match(error.message, /Pinned agent.*provider unavailable; blocked until 2026-11-23T09:48:00.000Z/);
+  await assert.rejects(startAgent('review', options), (error: Error) => {
+    assert.ok(error instanceof AgentPoolExhaustedError);
+    assert.match(error.message, /claude: typed: provider-unavailable; blocked until 2026-11-23T09:48:00.000Z/);
     assert.doesNotMatch(error.message, /usage limit/);
-    assert.equal(error.failureReason?.code, 'provider-unavailable');
-    assert.equal(error.failureReason?.context, undefined);
     return true;
   });
   assert.deepEqual(blocks.get('claude'), { until: '2026-11-23T09:48:00.000Z', reason: 'typed: provider-unavailable' });
@@ -600,7 +603,7 @@ type CapacityFixture = {
 
 /** One custom slot (maxConcurrentCustom 1), optionally held, with a recording launcher and ordered selection. */
 async function capacityFixture(t: { after(fn: () => Promise<void> | void): void }, order: string[], eligible: string[], opts: {
-  held?: boolean; unlimited?: boolean; exclude?: string[]; blocked?: string[]; failing?: string[]; pinned?: boolean; agent?: string;
+  held?: boolean; unlimited?: boolean; exclude?: string[]; blocked?: string[]; failing?: string[]; waitForCapacity?: boolean; agent?: string;
 } = {}): Promise<CapacityFixture> {
   const root = registeredMkdtemp('px-0051-capacity-');
   fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({ adapters: { agents: opts.unlimited ? {} : { maxConcurrentCustom: 1 } } }));
@@ -611,7 +614,7 @@ async function capacityFixture(t: { after(fn: () => Promise<void> | void): void 
   const blocked = new Set(opts.blocked ?? []);
   const failing = new Set(opts.failing ?? []);
   fixture.options = {
-    configuration, worktree: root, prompt: 'Work', exclude: opts.exclude ?? [], pinnedAgent: opts.pinned, ...(opts.agent ? { agent: opts.agent } : {}),
+    configuration, worktree: root, prompt: 'Work', exclude: opts.exclude ?? [], waitForCapacity: opts.waitForCapacity, ...(opts.agent ? { agent: opts.agent } : {}),
     isAgentBlockedFn: family => blocked.has(family), assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
     detectLimitHitFn: () => null, updateAgentBlockFn: () => ({ reason: null }), log: (line: string) => { fixture.logs.push(line); },
     runtimeBlockContextFn: async (_step: string, tried: ReadonlySet<string>) => resolveBlockContext(eligible, tried, blocked),
@@ -631,7 +634,7 @@ async function capacityFixture(t: { after(fn: () => Promise<void> | void): void 
 }
 
 for (const step of ['draft', 'active', 'act-on-review']) {
-  test(`saturated custom reroutes an unpinned ${step} launch to another eligible agent (px-0051)`, async (t) => {
+  test(`saturated custom reroutes a ${step} launch to another eligible agent (px-0051)`, async (t) => {
     const f = await capacityFixture(t, ['custom', 'codex'], ['custom', 'codex'], { held: true });
     const result = await startAgent(step, f.options);
     assert.equal(result.agent, 'codex');
@@ -686,7 +689,7 @@ test('saturated custom can draw a blocked custom sibling mapped outside the pool
   t.mock.method(customCapacity, 'waitForCustomCapacity', async () => assert.fail('Pi never needs a custom slot'));
   const { startAgent: launchWithCapacityDouble } = await importFresh<typeof import('../../../../src/adapters/agents/agents.js')>(
     '../../../../src/adapters/agents/agents.js', import.meta.url);
-  const launch = await launchWithCapacityDouble('active', { ...f.options, agentRoute: chosen, pinnedAgent: false });
+  const launch = await launchWithCapacityDouble('active', { ...f.options, agentRoute: chosen });
   assert.deepEqual(launch.agentRoute, target);
   assert.deepEqual(launch.mappedPrimary, primary);
   assert.deepEqual(f.launched, [target.agent]);
@@ -719,7 +722,7 @@ for (const hasAlternate of [true, false]) {
     });
     const { startAgent: launchWithCapacityDouble } = await importFresh<typeof import('../../../../src/adapters/agents/agents.js')>(
       '../../../../src/adapters/agents/agents.js', import.meta.url);
-    if (hasAlternate) { f.options.agentRoute = primary; f.options.pinnedAgent = false; }
+    if (hasAlternate) { f.options.agentRoute = primary; }
     const launch = await launchWithCapacityDouble('active', f.options);
     assert.equal(launch.agent, hasAlternate ? 'codex' : primary.agent);
     assert.deepEqual(f.launched, [launch.agent]);
@@ -771,15 +774,15 @@ test('unset maxConcurrentCustom launches custom immediately (px-0051)', async (t
 for (const [label, step, order, eligible, exclude] of [
   ['no alternative is eligible', 'draft', ['custom'], ['custom'], []],
   ['the only alternative is the implementer family', 'review', ['custom', 'codex'], ['custom', 'codex'], ['codex']],
-  ['pinned custom is saturated', 'active', ['custom', 'codex'], ['custom', 'codex'], []],
+  ['an assigned parallel reviewer slot is saturated', 'review', ['custom', 'codex'], ['custom', 'codex'], []],
   ['a step outside draft, active, act-on-review and review is saturated', 'conflict-resolution', ['custom', 'codex'], ['custom', 'codex'], []],
 ] as const) {
   test(`saturated custom still waits when ${label} (px-0051)`, async (t) => {
-    const pinned = label.startsWith('pinned');
-    const f = await capacityFixture(t, [...order], [...eligible], { held: true, exclude: [...exclude], pinned, agent: pinned ? 'custom' : undefined });
+    const waitForCapacity = label.includes('parallel reviewer');
+    const f = await capacityFixture(t, [...order], [...eligible], { held: true, exclude: [...exclude], waitForCapacity, agent: waitForCapacity ? 'custom' : undefined });
     const state = { chosen: 'custom', tried: new Set<string>(exclude), attemptedRoutes: new Set<string>(), launched: new Set<string>(),
       blocked: new Set<string>(), rejectedMappedTargets: new Set<string>(), agentErrors: new Map(), iteration: 1 };
-    const deps = { configuration: f.configuration, step, opts: f.options, pinnedAgent: pinned, worktree: f.options.worktree, exclude,
+    const deps = { configuration: f.configuration, step, opts: f.options, worktree: f.options.worktree, exclude,
       log: f.options.log!, selectAgentFn: f.options.selectAgentFn!, isAgentBlockedFn: f.options.isAgentBlockedFn!,
       assertAgentSupportedFn: f.options.assertAgentSupportedFn!, runtimeBlockContext: f.options.runtimeBlockContextFn! };
     assert.deepEqual(await admitCustomCapacity(state, deps as unknown as StartAgentLoopDeps), { kind: 'wait' });
@@ -795,7 +798,7 @@ test('saturated custom review waits when every independent alternative is usage 
   });
   const state = { chosen: 'custom', tried: new Set<string>(['codex']), attemptedRoutes: new Set<string>(), launched: new Set<string>(),
     blocked: new Set<string>(), rejectedMappedTargets: new Set<string>(), agentErrors: new Map(), iteration: 1 };
-  const deps = { configuration: f.configuration, step: 'review', opts: f.options, pinnedAgent: false, worktree: f.options.worktree,
+  const deps = { configuration: f.configuration, step: 'review', opts: f.options, worktree: f.options.worktree,
     log: f.options.log!, selectAgentFn: f.options.selectAgentFn!, isAgentBlockedFn: f.options.isAgentBlockedFn!, exclude: ['codex'],
     assertAgentSupportedFn: f.options.assertAgentSupportedFn!, runtimeBlockContext: f.options.runtimeBlockContextFn! };
   assert.deepEqual(await admitCustomCapacity(state, deps as unknown as StartAgentLoopDeps), { kind: 'wait' });
@@ -809,10 +812,10 @@ test('saturated custom skips blocked configured routes and waits when none are e
   const eligible = ['custom', 'codex', 'claude'];
   t.mock.method(customCapacity, 'tryAcquireCustomCapacity', async () => null);
   let claudeBlocked = true;
-  const deps: Pick<StartAgentLoopDeps, 'configuration' | 'step' | 'opts' | 'pinnedAgent' | 'worktree' | 'exclude' | 'log'
-    | 'selectAgentFn' | 'refuseFallbackWhenPinned' | 'assertAgentSupportedFn' | 'runtimeBlockContext'
+  const deps: Pick<StartAgentLoopDeps, 'configuration' | 'step' | 'opts' | 'worktree' | 'exclude' | 'log'
+    | 'selectAgentFn' | 'assertAgentSupportedFn' | 'runtimeBlockContext'
     | 'resolveAgentModelFn' | 'isAgentBlockedFn'> = {
-    configuration, step: 'review', opts: { prompt: '' }, pinnedAgent: false, worktree, exclude: [],
+    configuration, step: 'review', opts: { prompt: '' }, worktree, exclude: [],
     log: () => {},
     selectAgentFn: (step, options) => {
       const excluded = new Set(options?.exclude);
@@ -820,7 +823,6 @@ test('saturated custom skips blocked configured routes and waits when none are e
       if (!candidate) { throw new AgentPoolExhaustedError(step, 'No alternative'); }
       return candidate;
     },
-    refuseFallbackWhenPinned: () => {},
     assertAgentSupportedFn: () => {},
     runtimeBlockContext: async (_step, tried) => resolveBlockContext(eligible, tried, new Set()),
     resolveAgentModelFn: agent => agent === 'codex' ? 'model-a' : null,
@@ -856,7 +858,7 @@ test('every agent launch carries the agent-launch marker with or without a workf
     const seen: NodeJS.ProcessEnv[] = [];
     for (const extra of [{}, { PARALLIX_WORKFLOW_OPERATION: 'op-1', PARALLIX_WORKFLOW_GENERATION: '2' }]) {
       await startAgent('execute', {
-        configuration: resolveConfiguration({ ...extra }), worktree, prompt: 'work', agent: 'claude', pinnedAgent: true,
+        configuration: resolveConfiguration({ ...extra }), worktree, prompt: 'work', agent: 'claude',
         isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
         detectLimitHitFn: () => null, log: () => {},
         launchAgentFn: input => {
@@ -884,7 +886,7 @@ test('launch records identity before the provider, enriches its model once, and 
       const logs: string[] = [];
       const { result } = await startAgent('execute', {
         configuration: resolveConfiguration({ PARALLIX_WORKFLOW_OPERATION: 'op-1', PARALLIX_WORKFLOW_GENERATION: '2' }),
-        worktree, slug: 'task-9', prompt: 'work', agent: 'claude', pinnedAgent: true,
+        worktree, slug: 'task-9', prompt: 'work', agent: 'claude',
         isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
         detectLimitHitFn: () => null, log: line => logs.push(line),
         launchHistory: { async append(event) {
@@ -913,7 +915,7 @@ test('launch records identity before the provider, enriches its model once, and 
     }
     let invoked = false;
     await assert.rejects(startAgent('execute', {
-      configuration: resolveConfiguration({}), worktree, slug: 'task-9', prompt: 'work', agent: 'claude', pinnedAgent: true,
+      configuration: resolveConfiguration({}), worktree, slug: 'task-9', prompt: 'work', agent: 'claude',
       isAgentBlockedFn: () => false, assertAgentSupportedFn: () => {}, resolveAgentModelFn: () => null,
       detectLimitHitFn: () => null, log: () => {},
       launchHistory: { async append() { throw new Error('injected outage'); } },

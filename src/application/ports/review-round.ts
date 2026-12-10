@@ -324,7 +324,7 @@ export interface ReviewAgentLaunch {
   /** Native conversation policy for this invocation. */
   readonly sessionPolicy?: SessionLaunchPolicy;
   /** This family already owns a parallel policy slot; capacity waits instead of rerouting it. */
-  readonly pinnedAgent?: boolean;
+  readonly waitForCapacity?: boolean;
   /** Observational callback after the native run and durable run ID exist. */
   readonly onStarted?: (_event: { readonly agent: string; readonly runId: string | null }) => Promise<void> | void;
   /** The role prompt; absent for a bare repair launch that carries only `recovery`. */
@@ -462,7 +462,7 @@ export interface ReviewLoopRequest {
 
 /** Retained diagnostics and exact execution for an unfinished gate repair. */
 export interface RetainedRepairPort {
-  read(_command: string, _failureEvidenceId?: string): Promise<{ evidence: import('../recovery-evidence-types.js').RecoveryEvidenceRef; stdout: string; stderr: string }>;
+  read(_command: string, _failureEvidenceId?: string, _claimedEvidenceIds?: readonly string[]): Promise<{ evidence: import('../recovery-evidence-types.js').RecoveryEvidenceRef; stdout: string; stderr: string }>;
   verify(_command: string, _cwd: string): Promise<import('../rebound-kernel.js').VerifyResult>;
   readonly checkpoints: import('./repair-checkpoint.js').RepairCheckpointPort;
 }

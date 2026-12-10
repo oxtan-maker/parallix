@@ -354,26 +354,25 @@ test('controller forwards an explicit review family and rejects stale requests b
   const controller = new BoardCommandController(ports, undefined, {
     reviewPreparationWorkflow: { async executeForSlug(slug, agent) { calls.push({ slug, agent }); } },
   }, undefined, { async load() { return { kind: 'found', mission: fixtureMission('task-0001', { status: 'active' }), version: fixtureVersion(1) }; } });
-  const selected = makeRequest({ kind: 'review:submit', agent: 'custom-family', pinnedAgent: true, missionStatusAtRequest: 'active', capabilities: new Set(['review:submit']) });
+  const selected = makeRequest({ kind: 'review:submit', agent: 'custom-family', preferredAgent: true, missionStatusAtRequest: 'active', capabilities: new Set(['review:submit']) });
   assert.equal((await controller.dispatch(selected)).status, 'completed');
   assert.deepEqual(calls, [{ slug: 'task-0001', agent: 'custom-family' }]);
   assert.equal((await controller.dispatch({ ...selected, missionStatusAtRequest: 'review' })).error?.kind, 'conflict');
   assert.equal(calls.length, 1);
-  assert.equal((await controller.dispatch({ ...selected, pinnedAgent: undefined })).status, 'completed');
+  assert.equal((await controller.dispatch({ ...selected, preferredAgent: undefined })).status, 'completed');
   assert.deepEqual(calls[1], { slug: 'task-0001', agent: undefined });
   const agentRoute = { agent: 'opencode', provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
   assert.equal((await controller.dispatch({ ...selected, agent: 'opencode', agentRoute })).status, 'completed');
   assert.deepEqual(calls[2], { slug: 'task-0001', agent: agentRoute }, 'an exact reviewer route reaches review (TASK-2892.02)');
 });
 
-test('controller carries the selected execution family and pin to the launch port', async () => {
-  const launches: { preselectedAgent: string | null; pinnedAgent?: boolean }[] = [];
+test('controller carries the preferred execution family to the launch port', async () => {
+  const launches: { preselectedAgent: string | null }[] = [];
   const { ports } = makeExecutePorts({ agentExecution: { async launch(request) {
     launches.push(request);
     return { agent: request.preselectedAgent!, rebaseDeferred: false, errored: false, errorMessage: null, exitStatus: 0, detail: null };
   } } });
   const controller = new BoardCommandController(ports);
-  assert.equal((await controller.dispatch(makeRequest({ agent: 'custom', pinnedAgent: true }))).status, 'completed');
+  assert.equal((await controller.dispatch(makeRequest({ agent: 'custom', preferredAgent: true }))).status, 'completed');
   assert.equal(launches[0].preselectedAgent, 'custom');
-  assert.equal(launches[0].pinnedAgent, true);
 });

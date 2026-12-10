@@ -105,8 +105,7 @@ async function runImplementerLaunch(context: LoopContext, round: ReviewRound, re
   try {
     if (disposition.response) { disposition.responseAuthority = await selectedResponseAuthority(context); }
     launch = await ports.agents.launch({ role: 'implementer', agent: identities.implementer,
-      exclude: [identities.reviewer], prompt: { ...round.promptFacts(reviewState), responseId: disposition.response?.id },
-      ...(round.approvedTestsRepair ? { pinnedAgent: true } : {}) });
+      exclude: [identities.reviewer], prompt: { ...round.promptFacts(reviewState), responseId: disposition.response?.id } });
   } catch (err: unknown) {
     context.emit({ kind: 'implementer-launch-failed', implementer: identities.implementer, message: (err as Error).message });
     context.exit(1);

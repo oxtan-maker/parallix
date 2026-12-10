@@ -1,5 +1,5 @@
 import type { GitCommandResult, RebaseWorkflowPort } from '../../src/application/ports/rebase-workflow.js';
-import { rebaseWorkflowFixture } from './rebase-workflow-fixture.js';
+import { rebaseWorkflowFixture, resolveRebasePrompt } from './rebase-workflow-fixture.js';
 import { setLogger } from '../../src/application/presentation/cli-format.js';
 import { RebaseCommandUseCase } from '../../src/application/rebase-command-use-case.js';
 
@@ -41,7 +41,7 @@ export function sharedConflictHarness(overrides: Partial<RebaseWorkflowPort> = {
     missionBranchName: () => 'mission/task-2503',
     missionConflictPathPrefix: () => 'missions/task-2503/',
     startAgent: async (step: string, options: Record<string, unknown>) => {
-      agentLaunches.push({ step, options });
+      agentLaunches.push({ step, options: { ...options, prompt: await resolveRebasePrompt(options.prompt, options.agent) } });
       return { agent: String(options.agent ?? 'pool-selected'), result: { status: 0 } };
     },
     selectAgent: () => 'pool-selected',

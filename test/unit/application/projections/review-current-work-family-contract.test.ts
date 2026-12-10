@@ -134,7 +134,7 @@ test('TASK-2416 repro: a nested px review must not shadow the outer review famil
       role: null,
       startedAtMs: Date.now(),
       worktree: LIVE_WORKTREE,
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
 
@@ -173,7 +173,7 @@ test('TASK-2416 guard: a live non-agent operation that publishes a null current-
       role: 'draft',
       startedAtMs: Date.now(),
       worktree: LIVE_WORKTREE,
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
 
@@ -212,7 +212,7 @@ test('TASK-2416 guard: a dead recording process shows no family attribution', as
       role: null,
       startedAtMs: Date.now(),
       worktree: LIVE_WORKTREE,
-      pinnedAgent: null,
+      preferredAgent: null,
     }],
   });
 

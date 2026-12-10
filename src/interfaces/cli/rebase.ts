@@ -53,6 +53,7 @@ export type RebaseCliRunner = (_args: string[], _options: Record<string, unknown
  */
 export function createRebaseCommand(runner: RebaseCliRunner) {
   return async (args: string[], options: Record<string, unknown> & { configuration?: ParallixConfiguration } = {}): Promise<number> => {
+    if (args.includes('--help')) { fmt.log.plain(renderRebaseUsage()); return 0; }
     const request = parseRebaseCliRequest(args);
     // Debug-only: the pre-extraction command ignored unrecognized options
     // silently, so the default output stays byte-identical (SC7).
