@@ -501,7 +501,9 @@ test('this repository shares one test slot across test gates and leaves other st
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
   const gates = loadPhaseGates(repoRoot, 'preIntegration');
   const shared = gates.filter(gate => gate.resource === 'test').map(gate => gate.key).sort();
-  assert.deepEqual(shared, ['browser-e2e', 'integration-ci', 'integration-local', 'unit', 'workflow']);
+  assert.deepEqual(shared, ['browser-e2e', 'integration-local', 'unit', 'workflow']);
+  const earlyCi = gates.find(gate => gate.key === 'integration-ci');
+  assert.match(earlyCi?.command ?? '', /\bPARALLIX_LOCAL_TEST_WORKLOAD=1\b/);
   assert.equal(gates.some(gate => gate.resource && gate.resource !== 'test'), false);
   assert.equal(resolveGateResources(repoRoot).test, 1);
   assert.equal(resolveVerificationResource(repoRoot), 'test', "review preparation verification and declared gates share the slot");

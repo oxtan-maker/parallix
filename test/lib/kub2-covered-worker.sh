@@ -1,18 +1,16 @@
 set -euo pipefail
 umask 077
 
-# This process runs in its own session. The inherited lock stays live until
-# the guarded worker has settled and the checkout has been retired, even if
-# the SSH shell and the client have both disappeared.
+# This process runs in its own session and holds admission for the guarded
+# workload even if the SSH shell and client disappear.
 supervise() {
-  local root=$1 session=$2
-  shift 2
+  local root=$1 session=$2 worker_alias=$3
+  shift 3
   cleanup_root=$root
   cleanup_fixtures=${PARALLIX_TEST_FIXTURE_TMPDIR:?}
   trap 'rm -rf -- "$cleanup_root" "$cleanup_fixtures"' EXIT
-  local worker watcher status=0
-  timeout --kill-after=20s 620s bash -c 'exec 9>&-; exec "$@"' _ \
-    node --import tsx test/run-default-tests.ts --covered-ci-shard=4 "$@" &
+  local worker watcher status=0 acquired= released
+  timeout --kill-after=20s 620s node --import tsx test/run-default-tests.ts --covered-ci-shard=4 "$@" &
   worker=$!
   (
     while kill -0 "$worker" 2>/dev/null; do
@@ -22,11 +20,27 @@ supervise() {
       fi
       sleep .2
     done
-  ) 9>&- &
+  ) &
   watcher=$!
-  wait "$worker" || status=$?
-  kill "$watcher" 2>/dev/null || true
-  wait "$watcher" 2>/dev/null || true
+  while kill -0 "$worker" 2>/dev/null && [[ ! -f "$root/result/admitted" ]]; do sleep .05; done
+  if [[ -f "$root/result/admitted" ]] && kill -0 "$worker" 2>/dev/null; then
+    exec 9>"$XDG_RUNTIME_DIR/parallix-kub2-early-ci.lock"
+    until flock -n 9; do
+      if [[ "${PARALLIX_KUB2_WAIT_FOR_SLOT-}" != wait ]]; then
+        touch "$root/busy"
+        kill -TERM "$worker" 2>/dev/null || true
+        break
+      fi
+      if [[ -e "$root/cancel" ]] || ! kill -0 "$worker" 2>/dev/null; then break; fi
+      sleep .2 9>&-
+    done
+    if [[ ! -e "$root/busy" && ! -e "$root/cancel" ]] && kill -0 "$worker" 2>/dev/null; then
+      acquired=$(date +%s%3N)
+      printf '[early CI] %s workload admitted at=%s\n' "$worker_alias" "$acquired" >&2
+      touch "$root/locked"
+    fi
+    while kill -0 "$worker" 2>/dev/null && [[ ! -f "$root/result/test-settled" ]]; do sleep .05 9>&-; done
+  fi
   # GNU timeout waits for its immediate command. systemd owns the guarded
   # test descendants in a separate scope, which must also be empty before
   # deleting their coverage scratch or releasing the slot.
@@ -39,6 +53,14 @@ supervise() {
       [[ "$unit_state" == not-found ]]
     fi
   fi
+  exec 9>&-
+  if [[ -n "$acquired" ]]; then
+    released=$(date +%s%3N)
+    printf '[early CI] %s workload released at=%s heldMs=%s\n' "$worker_alias" "$released" "$((released - acquired))" >&2
+  fi
+  wait "$worker" || status=$?
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
   printf '%s\n' "$status" > "$root/status.tmp"
   mv "$root/status.tmp" "$root/status"
   # Keep the result available until the SSH shell sends it or cancels.
@@ -57,12 +79,10 @@ fi
 
 runtime="/run/user/$(id -u)"
 test -d "$runtime"
-exec 9>"$runtime/parallix-kub2-early-ci.lock"
-if ! flock -n 9; then
-  printf 'BUSY\n'
-  exit 0
-fi
+worker_alias="${1:-kub2}"
 root=$(mktemp -d /var/tmp/px-ci.XXXXXX)
+cache="$HOME/.cache/parallix/artifacts"
+incoming=
 fixtures=
 supervisor=
 watcher=
@@ -76,6 +96,7 @@ cleanup() {
     rm -rf -- "$root"
   fi
   if [[ -n "$fixtures" ]]; then rm -rf -- "$fixtures"; fi
+  if [[ -n "$incoming" ]]; then rm -f -- "$incoming"; fi
   for child in "$watcher" "$tailer"; do
     if [[ -n "$child" ]]; then
       kill "$child" 2>/dev/null || true
@@ -86,11 +107,45 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM PIPE
 printf 'READY %s\n' "$(uname -m)"
-IFS=' ' read -r size digest
-[[ "$size" =~ ^[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
-head -c "$size" > "$root/input.tar.zst"
-(cd "$root"; printf '%s  input.tar.zst\n' "$digest" | sha256sum --check --status; tar --zstd -xf input.tar.zst)
-rm -- "$root/input.tar.zst"
+arch=$(uname -m)
+if [[ "$arch" == x86_64 ]]; then arch=x64; fi
+receive_archive() {
+  local kind=$1 destination=$2 member size digest artifact label
+  IFS=' ' read -r member size digest
+  [[ "$size" =~ ^[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+  case "$kind" in
+    checkout) [[ "$member" == checkout ]]; label= ;;
+    dependencies) [[ "$member" == node_modules ]]; label="deps-linux-$arch" ;;
+    node)
+      [[ "$member" == toolchain || "$member" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      label="node-$member-linux-$arch"
+      ;;
+  esac
+  artifact="$root/input.tar.zst"
+  if [[ -n "$label" ]]; then
+    mkdir -p -- "$cache"
+    artifact="$cache/$label-$digest.tar.zst"
+  fi
+  if [[ -n "$label" && -f "$artifact" ]] &&
+      printf '%s  %s\n' "$digest" "$artifact" | sha256sum --check --status; then
+    printf 'CACHED\n'
+  else
+    printf 'SEND\n'
+    incoming=$(mktemp -- "${artifact%/*}/.incoming.XXXXXXXX")
+    head -c "$size" > "$incoming"
+    printf '%s  %s\n' "$digest" "$incoming" | sha256sum --check --status
+    mv -T -- "$incoming" "$artifact"
+    incoming=
+  fi
+  tar --zstd -xf "$artifact" -C "$destination"
+  if [[ -z "$label" ]]; then rm -- "$artifact"; fi
+  if [[ "$kind" == node && "$member" != toolchain ]]; then
+    mv -T -- "$root/$member" "$root/toolchain"
+  fi
+}
+receive_archive checkout "$root"
+receive_archive dependencies "$root/checkout"
+receive_archive node "$root"
 cd "$root/checkout"
 export PATH="$root/toolchain/bin:/usr/local/bin:/usr/bin:/bin"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -102,8 +157,9 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 # checkout and bulk V8 coverage stay on disk.
 fixtures=$(mktemp -d /tmp/px-fixtures.XXXXXX)
 printf 'STAGED\n'
-IFS=' ' read -r invocation admission
+IFS=' ' read -r invocation wait_for_slot
 [[ "$invocation" =~ ^[a-f0-9-]{36}$ ]]
+[[ -z "$wait_for_slot" || "$wait_for_slot" == wait ]]
 mkdir -p "$root/result" "$root/tmp" "$root/home"
 printf '%s' "$invocation" > "$root/result/invocation"
 IFS=' ' read -r -a suites
@@ -113,31 +169,35 @@ export PARALLIX_TEST_FIXTURE_TMPDIR="$fixtures"
 export PARALLIX_TEST_NODE="$root/toolchain/bin/node"
 export PARALLIX_TEST_COVERAGE=1 PARALLIX_PREBUILT_PACK=1 PARALLIX_EXECUTION_ROOT="$PWD"
 export PARALLIX_COVERED_CI_SHARD="$root/result" FORCE_COLOR=0
-if [[ "$admission" == admit ]]; then export PARALLIX_COVERED_CI_WAIT_FOR_START=1; fi
+export PARALLIX_COVERED_CI_WAIT_FOR_START=1 PARALLIX_KUB2_LEASE_MARKER=1 PARALLIX_KUB2_WAIT_FOR_SLOT="$wait_for_slot"
 
-# Only the SSH shell and the detached supervisor own the slot. Workers log
-# to disk so a broken SSH pipe cannot interrupt the runner's cleanup.
-setsid --wait bash test/lib/kub2-covered-worker.sh supervise "$root" "$$" "${suites[@]}" \
+# Workers log to disk so a broken SSH pipe cannot interrupt cleanup.
+setsid --wait bash test/lib/kub2-covered-worker.sh supervise "$root" "$$" "$worker_alias" "${suites[@]}" \
   </dev/null > "$root/worker.log" 2>&1 &
 supervisor=$!
-if [[ "$admission" == admit ]]; then
-  while [[ ! -f "$root/result/admitted" && ! -f "$root/status" ]]; do
-    kill -0 "$supervisor" 2>/dev/null || exit 1
-    sleep .05
-  done
-  if [[ ! -f "$root/result/admitted" ]]; then
-    cat "$root/worker.log" >&2
-    read -r status < "$root/status"
-    exit "$status"
-  fi
-  printf 'ADMITTED\n'
-  IFS= read -r start
-  [[ "$start" == START ]]
-  touch "$root/result/start"
-fi
 exec 3<&0
-(IFS= read -r _ <&3 || touch "$root/cancel" 2>/dev/null || true) 9>&- &
+(
+  if IFS= read -r start <&3 && [[ "$start" == START && -f "$root/locked" ]]; then
+    touch "$root/result/start"
+    IFS= read -r _ <&3 || true
+  fi
+  touch "$root/cancel" 2>/dev/null || true
+) &
 watcher=$!
+while [[ ! -f "$root/locked" && ! -f "$root/busy" && ! -f "$root/status" ]]; do
+  kill -0 "$supervisor" 2>/dev/null || exit 1
+  sleep .05
+done
+if [[ -f "$root/busy" ]]; then
+  printf 'BUSY\n'
+  exit 0
+fi
+if [[ -f "$root/status" ]]; then
+  cat "$root/worker.log" >&2
+  read -r status < "$root/status"
+  exit "$status"
+fi
+printf 'ADMITTED\n'
 tail -n +1 --pid="$supervisor" -s .2 -f "$root/worker.log" 9>&- >&2 &
 tailer=$!
 while [[ ! -f "$root/status" ]]; do

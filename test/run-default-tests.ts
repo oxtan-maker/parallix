@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildTestRunPlan, withCoverageReporters } from './lib/test-run-plan.js';
@@ -18,15 +19,20 @@ import { checkoutTestTmpdir, linkSharedTsxCache, planTestScratch, selectCoverage
 import { assertValidTestLayout } from './lib/test-layout-validation.js';
 import { MEMORY_BOUNDARY_ENV, MEMORY_LIMIT_ENV, classifyWorkload, formatBreachReport, MEMORY_SCOPE_ENV, resolveMemoryBoundaryPolicy } from '../src/adapters/process/test-memory-policy.js';
 import { assertRunnerHealth, RunnerHealthError, RUNNER_HEALTH_EXIT_STATUS, defaultUserRuntimeDir, forgetScope, scopeCgroupDir, scopeResult, watchScope, wrapInScope } from '../src/adapters/process/test-memory-cgroup.js';
-import { tryCoveredEarlyCi } from './lib/covered-early-ci-runner.js';
+import { KUB2_WHOLE_BATCH, tryCoveredEarlyCi } from './lib/covered-early-ci-runner.js';
+import { selectEarlyCiHost } from './lib/early-ci-host.js';
 import { KUB2_OPT_IN } from './lib/covered-early-ci.js';
-import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, waitForShardFile } from './lib/covered-shard-result.js';
+import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_QUEUED_START_TIMEOUT_MS, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, waitForShardFile } from './lib/covered-shard-result.js';
+import { localTestWorkloadAdmission, LOCAL_TEST_WORKLOAD_ENV } from './lib/local-test-workload.js';
 
 // A verifier may be launched from an operator checkout while it is validating
 // a mission worktree. Capture that selected root once and use it for every
 // build, test discovery, and nested Node process.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const executionRoot = path.resolve(process.env.PARALLIX_EXECUTION_ROOT || path.join(__dirname, '..'));
+// The workflow fixture bundle initializes a disposable test home during setup.
+const operatorHome = homedir();
+const admitWorkstation = localTestWorkloadAdmission(executionRoot);
 const testRoot = path.join(executionRoot, 'test');
 if (!fs.existsSync(path.join(executionRoot, 'package.json')) || !fs.existsSync(testRoot)) {
   throw new Error(`PARALLIX_EXECUTION_ROOT is not a Parallix checkout: ${executionRoot}`);
@@ -115,13 +121,11 @@ try {
   process.exit(RUNNER_HEALTH_EXIT_STATUS);
 }
 
-if (shardDir && process.env[SHARD_WAIT_FOR_START] === '1') {
-  fs.writeFileSync(path.join(shardDir, 'admitted'), '', { flag: 'wx' });
-  await waitForShardFile(path.join(shardDir, 'start'));
-}
-
+const wholeKub2 = memoryPolicy.mode === 'cgroup' && !onGitHubActions() && plan.coveredEarlyCi &&
+  parallixCheckout && process.env[KUB2_OPT_IN] === '1' && process.env[KUB2_WHOLE_BATCH] === '1' &&
+  process.env[LOCAL_TEST_WORKLOAD_ENV] === '1';
 try {
-  if (memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination, parallixCheckout)) {
+  if (!wholeKub2 && memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination, parallixCheckout)) {
     process.exit(0);
   }
 } catch (error) {
@@ -265,6 +269,22 @@ if (runsIntegrationSuite && fs.existsSync(path.join(testRoot, 'fixtures', 'workf
   await bundleWorkflowChild();
 }
 runnerRoots.prepareChild();
+if (shardDir && process.env[SHARD_WAIT_FOR_START] === '1') {
+  fs.writeFileSync(path.join(shardDir, 'admitted'), '', { flag: 'wx' });
+  const queued = process.env.PARALLIX_KUB2_WAIT_FOR_SLOT === 'wait';
+  await waitForShardFile(path.join(shardDir, 'start'), undefined, queued ? SHARD_QUEUED_START_TIMEOUT_MS : undefined);
+}
+const placement = wholeKub2 ? await selectEarlyCiHost(plan, coverageDestination, operatorHome, admitWorkstation) : null;
+if (placement?.kind === 'remote') {
+  try { await placement.run(); } finally { cleanupRunnerOwnedRoots(); }
+  process.exit(0);
+}
+const localWorkload = placement ? placement.workload : await admitWorkstation();
+if (localWorkload?.slot.signal.aborted) {
+  await localWorkload.release();
+  cleanupRunnerOwnedRoots();
+  localWorkload.slot.signal.throwIfAborted();
+}
 if (shardDir && launch.unit) {
   fs.writeFileSync(path.join(shardDir, 'scope'), launch.unit + '\n', { flag: 'wx' });
 }
@@ -274,6 +294,9 @@ const child = spawn(launch.command, launch.args, {
   cwd: executionRoot,
   env: {
     ...process.env,
+    ...localWorkload?.slot.environment,
+    [LOCAL_TEST_WORKLOAD_ENV]: '',
+    [KUB2_WHOLE_BATCH]: '',
     [KUB2_OPT_IN]: '',
     ...(shardRawDir ? { NODE_V8_COVERAGE: shardRawDir, [SHARD_RESULT_DIR]: '', [SHARD_WAIT_FOR_START]: '' } : {}),
     ...(launch.unit !== null ? { [MEMORY_SCOPE_ENV]: launch.unit } : {}),
@@ -306,6 +329,11 @@ if (child.pid !== undefined) {
   const childIdentity = { pid: child.pid, startId: processStartIdentity(child.pid) };
   runnerRoots.recordChild(childIdentity);
 }
+const leaseBinding = child.pid === undefined ? undefined
+  : Promise.resolve(localWorkload?.slot.bindProcessGroup(child.pid)).catch((error: unknown) => {
+    killSuite('SIGKILL');
+    return { error };
+  });
 let outputBytes = 0;
 child.stdout.on('data', (chunk: Buffer) => {
   outputBytes += chunk.length;
@@ -365,14 +393,16 @@ function cleanupRunnerOwnedRoots() {
 
 // Measure elapsed time for the suite-level budget check.
 const suiteStart = process.hrtime.bigint();
-child.on('error', (error) => {
+child.on('error', async (error) => {
   if (suiteSettled) { return; }
   suiteSettled = true;
   clearTimeout(watchdog);
+  await leaseBinding;
+  await localWorkload?.release();
   cleanupRunnerOwnedRoots();
   throw error;
 });
-child.on('close', (code, signal) => {
+child.on('close', async (code, signal) => {
   if (suiteSettled) { return; }
   suiteSettled = true;
   clearTimeout(watchdog);
@@ -385,6 +415,16 @@ child.on('close', (code, signal) => {
   // retained scope's terminal `oom-kill` Result when the scope vanished between
   // samples. A failure near the cap without either keeps its own outcome.
   const terminalResult = launch.unit !== null && memory && !memory.breached ? scopeResult(launch.unit) : null;
+  if (shardDir && process.env.PARALLIX_KUB2_LEASE_MARKER === '1') {
+    fs.writeFileSync(path.join(shardDir, 'test-settled'), '', { flag: 'wx' });
+  }
+  const bindingFailure = await leaseBinding;
+  await localWorkload?.release();
+  if (bindingFailure) {
+    cleanupRunnerOwnedRoots();
+    console.error(bindingFailure.error);
+    process.exit(1);
+  }
   if ((memory?.breached || terminalResult === 'oom-kill') && memoryPolicy.mode === 'cgroup') {
     console.error(formatBreachReport({
       command: process.env.npm_lifecycle_event ? `npm run ${process.env.npm_lifecycle_event}` : 'tsx test/run-default-tests.ts',

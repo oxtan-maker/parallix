@@ -11,7 +11,7 @@ export interface CoveredEarlyCiRemote {
 interface CoveredEarlyCiOperations {
   enabled: boolean;
   hosted: boolean;
-  admitRemote(): Promise<CoveredEarlyCiRemote | null>;
+  admitRemote(suites: string[]): Promise<CoveredEarlyCiRemote | null>;
   runLocal(suites: string[]): Promise<void>;
   publish(): Promise<void>;
 }
@@ -21,7 +21,7 @@ export async function runCoveredEarlyCi(plan: TestRunPlan, operations: CoveredEa
   if (!operations.enabled || operations.hosted || !plan.coveredEarlyCi) { return false; }
   const { local, remote } = splitEarlyCiSuites(plan.executionRoot, plan.testFiles);
   if (!local.length || !remote.length) { return false; }
-  const worker = await operations.admitRemote();
+  const worker = await operations.admitRemote(remote);
   if (!worker) { return false; }
   try {
     const results = await Promise.allSettled([

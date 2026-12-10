@@ -136,6 +136,8 @@ for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy
     let localDir = '';
     let localStarted = false;
     let remoteStarted = false;
+    let workstationAdmitted = false;
+    let workstationReleased = false;
     const stop = t.mock.method(child, 'kill', () => {
       localStarted = fs.existsSync(path.join(localDir, 'start'));
       Object.defineProperty(child, 'signalCode', { value: 'SIGTERM' });
@@ -152,7 +154,18 @@ for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy
     const run = tryCoveredEarlyCi(plan, false, destination, mode !== 'legacy', {
       gitText: (_root, command) => command === 'ls-files' ? 'src/example.ts' : '',
       shardIdentity: () => identity,
+      localTestWorkloadAdmission: () => async () => {
+        workstationAdmitted = true;
+        return {
+          slot: { signal: new AbortController().signal, environment: { PARALLIX_GATE_OWNER: 'test-lease' }, bindProcessGroup() {} },
+          async release() {
+            assert.equal(remoteClosed, true);
+            workstationReleased = true;
+          },
+        };
+      },
       async admitKub2({ invocation, receive }) {
+        assert.equal(workstationAdmitted, true);
         const manifest = (host: string, suite: string) => ({
           invocation, identity, host, suites: [suite], coveredSuites: [suite], lcov, startedAt: 1, settledAt: 2,
         });
@@ -185,6 +198,9 @@ for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy
         };
       },
       spawnLocal(_command, args, options) {
+        assert.equal(options.env?.PARALLIX_GATE_OWNER, 'test-lease');
+        assert.equal(options.env?.PARALLIX_LOCAL_TEST_WORKLOAD, '');
+        assert.equal(workstationReleased, false);
         localDir = options.env?.[SHARD_RESULT_DIR] ?? '';
         local.resolve(localDir);
         assert.deepEqual(args.slice(-1), [path.join(root, localSuite)]);
@@ -214,6 +230,7 @@ for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy
       assert.match(fs.readFileSync(destination, 'utf8'), /SF:src\/example\.ts/);
     }
     assert.equal(remoteClosed, true);
+    assert.equal(workstationReleased, true);
     assert.equal(fs.existsSync(localDir), false, 'the shard scratch is removed after settlement');
   });
 }

@@ -19,7 +19,7 @@
       "always": true
     },
     "integration-ci": {
-      "command": "PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt",
+      "command": "PARALLIX_LOCAL_TEST_WORKLOAD=1 PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt",
       "order": 4,
       "run_last": false,
       "always": true

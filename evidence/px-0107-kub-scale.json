@@ -1,0 +1,163 @@
+{
+  "mission": "px-0107",
+  "historicalTwoHost": {
+    "revision": "9d8bb3ba64a20292fa99b08d028edb16e3a00048",
+    "suitesPerBatch": 197,
+    "hosts": [
+      "workstation",
+      "kub2"
+    ],
+    "trials": [
+      {
+        "trial": 1,
+        "completed": 4,
+        "completionMs": [
+          97368,
+          132702,
+          190925,
+          257376
+        ]
+      },
+      {
+        "trial": 2,
+        "completed": 4,
+        "completionMs": [
+          82952,
+          125178,
+          166095,
+          252431
+        ]
+      },
+      {
+        "trial": 4,
+        "completed": 4,
+        "completionMs": [
+          93514,
+          158576,
+          188769,
+          293769
+        ]
+      }
+    ]
+  },
+  "standaloneKub": {
+    "start": "2026-12-10T19:27:34.844Z",
+    "finish": "2026-12-10T19:29:27.314Z",
+    "worker": "kub",
+    "identity": {
+      "revision": "bda05e1735da2c82f15f3659bccff0ae239a486e",
+      "dependencies": "24a1f96495435b3e547d91385e9c192bae4ad361ab3db6308990e4e6c5bd1747",
+      "testNode": "v26.10.0"
+    },
+    "assigned": 196,
+    "completed": 196,
+    "covered": 196,
+    "lcovSources": 836,
+    "elapsedMs": 112470,
+    "exit": 0,
+    "stagingMs": 3445,
+    "slotHeldMs": 85197,
+    "testScopePeakMiB": 2481
+  },
+  "threeHostTrial": {
+    "identity": {
+      "revision": "829d7eca3a2d66a1de94c35f9ef62e9b22900f3e",
+      "dependencies": "24a1f96495435b3e547d91385e9c192bae4ad361ab3db6308990e4e6c5bd1747",
+      "testNode": "v26.10.0"
+    },
+    "hosts": [
+      "workstation",
+      "kub2",
+      "kub"
+    ],
+    "initialLoad": {
+      "workstation": "7.73 7.90 6.57 5/3627 3190022",
+      "kub2": "0.39 0.79 0.54 1/833 433040",
+      "kub": "0.81 2.28 1.88 3/1708 1847093"
+    },
+    "batches": [
+      {
+        "batch": "t1-candidate-b4",
+        "host": "workstation",
+        "workloadStartMs": 1668,
+        "workloadEndMs": 98413,
+        "completionMs": 99359,
+        "suiteCount": 196,
+        "exit": 0,
+        "coverageSources": 836,
+        "coverageDigest": "9756b7fd299f1f61bc9ed63b33a0f0032fba62c5651d2f610ab404ceb7346790",
+        "normalizedHitSetDigest": "fc109321c2059d9e53184cf20e8731483f03464940af4bfe23f38acfea5d90bd"
+      },
+      {
+        "batch": "t1-candidate-b3",
+        "host": "kub2",
+        "workloadStartMs": 8579,
+        "workloadEndMs": 95631,
+        "completionMs": 121060,
+        "suiteCount": 196,
+        "exit": 0,
+        "coverageSources": 836,
+        "coverageDigest": "16909ff9860843736fccb56b8430c031e147e8cb0465882184362b359ecf6f42",
+        "normalizedHitSetDigest": "15e8cb21bc15c940322f3471a77b510df305ec9e8ce658aa172a781a4ac85122"
+      },
+      {
+        "batch": "t1-candidate-b2",
+        "host": "kub",
+        "workloadStartMs": 8771,
+        "workloadEndMs": 95166,
+        "completionMs": 123548,
+        "suiteCount": 196,
+        "exit": 0,
+        "coverageSources": 836,
+        "coverageDigest": "9260de791d8181b93e9448d44bf4f35284ebf8071a2c5ea639f332e25be34657",
+        "normalizedHitSetDigest": "8233d76b566f1e5c2e617901271a234042584c403697203c2574f7613188265b"
+      },
+      {
+        "batch": "t1-candidate-b1",
+        "host": "kub",
+        "workloadStartMs": 95210,
+        "workloadEndMs": 181890,
+        "completionMs": 204924,
+        "suiteCount": 196,
+        "exit": 0,
+        "coverageSources": 836,
+        "coverageDigest": "723ffc0b9b25b41812da26711d5fec80e9069f35ff044cb20bfff623c3362b46",
+        "normalizedHitSetDigest": "8617c83f5d28334b9dfc2facafa11977f30d0ffb16f27fac43e97501fefa83a4"
+      }
+    ],
+    "overlappingHosts": 3,
+    "completionMs": [
+      99359,
+      121060,
+      123548,
+      204924
+    ],
+    "finalTailMs": 81376,
+    "identicalCoverageSourceRoster": true,
+    "exactSourceLineHitParity": false
+  },
+  "exploratoryComparisons": [
+    {
+      "completedBatches": 3,
+      "historicalTwoHostMs": 188769,
+      "threeHostMs": 123548,
+      "historicalTwoHostBatchesPerMinute": 0.953546,
+      "threeHostBatchesPerMinute": 1.456924,
+      "relativeThroughputGainPercent": 52.79
+    },
+    {
+      "completedBatches": 4,
+      "historicalTwoHostMs": 257376,
+      "threeHostMs": 204924,
+      "historicalTwoHostBatchesPerMinute": 0.932488,
+      "threeHostBatchesPerMinute": 1.171166,
+      "relativeThroughputGainPercent": 25.596
+    }
+  ],
+  "limitations": [
+    "Historical data uses an earlier revision and suite roster.",
+    "First-three timings come from the same four-ready-batch queues.",
+    "The three-host arm produced fresh coverage for all batches with exact suite completion. The strict hit-parity comparison did not qualify.",
+    "The approved scope is operator-local opt-in."
+  ]
+}

@@ -85,8 +85,13 @@ The split requires a clean, committed Linux checkout and a compatible
 coverage runtime (Node 26.7 or later). Define `kub2` in the operator's SSH
 configuration with batch authentication and a known host key. Both hosts need
 matching architecture, a working user systemd memory boundary, `tar` and
-`zstd`. The workstation stages the checkout, installed dependencies, build
-and test runtime in a temporary directory on kub2.
+`zstd`. The workstation sends the checkout and build. kub2 verifies and
+reuses matching dependency and Node archives from
+`~/.cache/parallix/artifacts`, filling missing entries over SSH. Each run
+unpacks into its own temporary checkout. NFS can seed the artifact directory.
+Set `PARALLIX_KUB2_ARTIFACT_DIR` on the workstation to an operator-managed
+directory of digest-named Node archives to reuse a pinned toolchain without
+packing it for each invocation.
 
 The workstation runs the complement of the kub2 assignment. A busy or
 unavailable kub2 leaves the full run local before dispatch. After dispatch,
@@ -95,6 +100,21 @@ partial coverage publication. The runner publishes integration coverage after
 both shards report matching inputs, complete suite manifests and fresh
 coverage. Unconfigured runs, hosted CI and other tiers run locally without
 probing kub2.
+
+For operator-local whole-batch scheduling, also set
+`PARALLIX_KUB2_WHOLE_BATCH=1` and set `PARALLIX_EARLY_CI_REMOTE_HOSTS=kub2,kub`
+to enable both SSH workers. With the host list unset, the opt-in uses
+`kub2` as its sole SSH worker. The pre-integration gate prepares the batch,
+waits for the workstation and configured SSH workers, and runs it once on
+the first available host. Each host holds one test slot and releases it
+after the test processes settle, before coverage processing, result return
+and teardown. To exercise the same scheduling from a clean, built checkout,
+run `PARALLIX_LOCAL_TEST_WORKLOAD=1 PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt`.
+
+With only `PARALLIX_KUB2_EARLY_CI=1` set, the pre-integration gate holds the
+workstation's shared test slot when it probes kub2 for the split. Changing
+the repository default requires a qualifying paired comparison with complete
+suite and coverage evidence.
 
 At `b62c34194`, splitting covered early CI across five local and four remote
 workers saved 11–15 seconds in three paired runs. All three splits produced the

@@ -10,13 +10,14 @@ import { COVERAGE_EXCLUDES, COVERAGE_INCLUDES } from './test-run-plan.js';
 
 export const SHARD_RESULT_DIR = 'PARALLIX_COVERED_CI_SHARD';
 export const SHARD_WAIT_FOR_START = 'PARALLIX_COVERED_CI_WAIT_FOR_START';
+export const SHARD_QUEUED_START_TIMEOUT_MS = 620_000;
 export const SHARD_ARG = '--covered-ci-shard';
 export const SHARD_MANIFEST = 'manifest.json';
 export const SHARD_PROFILE = 'suites.jsonl';
 export const SHARD_NATIVE_LCOV = 'native.lcov';
 
-export async function waitForShardFile(file: string, signal?: AbortSignal): Promise<void> {
-  const timeout = AbortSignal.timeout(45_000);
+export async function waitForShardFile(file: string, signal?: AbortSignal, timeoutMs = 45_000): Promise<void> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
   while (!fs.existsSync(file)) { await pause(50, undefined, { signal: deadline }); }
   deadline.throwIfAborted();
