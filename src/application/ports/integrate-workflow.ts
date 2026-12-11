@@ -224,15 +224,13 @@ export interface IntegrationGateRunRecord {
   readonly gates: readonly { readonly key: string; readonly command: string }[];
   readonly configured?: readonly { readonly key: string; readonly command: string }[];
   readonly outcomes: readonly import('./integration-verification-evidence.js').IntegrationGateEvidenceOutcome[];
-  /** Present when the run executed no gate because the repository configures none. */
-  readonly note?: string;
 }
 
 export interface IntegrateGatesPort {
   /** Read the latest recorded gate run of a checkout; an observation, never landing authority. */
   readGateRun?(_checkout: string): IntegrationGateRunRecord | null;
   /** Read the executor's settled result without judging coverage of the current checkout. */
-  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt' | 'note'> | null;
+  readGateResult?(_checkout: string): Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'status' | 'outcomes' | 'startedAt' | 'finishedAt'> | null;
   /** Existing approval-coverage authority for the checkout's current landed change. */
   approvalCoverage?(_checkout: string, _review: import('../../domain/review.js').Review | null, _revision?: string): import('../../domain/approval-coverage.js').ApprovalCoverage | null;
   invalidateApproval?: (_options: { slug: string; branch: string; approval: IntegrationApproval; summary: string; approvedRevision?: string; executionContext?: LiveMissionExecutionContext; missionStore?: MissionStore }) => Promise<{ ok: boolean; dismissed: string[]; errors: string[] }>;

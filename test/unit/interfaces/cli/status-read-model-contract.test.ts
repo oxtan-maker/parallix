@@ -241,7 +241,7 @@ describe("focused Mission status reads only the selected Mission", () => {
     };
 
     const gates: GateReadAdapter = {
-      async observeGate(mission) { ledger.gateRequests.push(mission.id); return { state: 'passed', note: null }; },
+      async observeGate(mission) { ledger.gateRequests.push(mission.id); return 'passed'; },
     };
 
     const agents: AgentReadAdapter = {
@@ -784,14 +784,11 @@ test('status renders ordered verification-policy history, a fixed fallback, and 
   assert.match(await render((async () => ({ fallback: 'missing' })) as never), /Verification policy history: fixed policy \(missing\)/);
 });
 
-test('status names a no-gates integration pass so it differs from a pass by running gates (TASK-2889)', () => {
+test('status emits no gate note for a gate-less integration pass, even from a historical receipt (PX-0110)', () => {
   const lines: string[] = [];
-  renderStatus(statusResult({ slug: 'task-px-2889', missionData: { backlogStatus: 'integration', reviewHistory: [],
+  renderStatus(statusResult({ slug: 'task-px-0110', missionData: { backlogStatus: 'integration', reviewHistory: [],
     gateNote: 'no gates configured' } as never }), line => lines.push(line));
-  assert.match(lines.join('\n'), /Integration gate: passed \(no gates configured\)/);
-  const plain: string[] = [];
-  renderStatus(statusResult({ slug: 'task-px-2889', missionData: { backlogStatus: 'integration', reviewHistory: [] } as never }), line => plain.push(line));
-  assert.doesNotMatch(plain.join('\n'), /Integration gate:/);
+  assert.doesNotMatch(lines.join('\n'), /Integration gate:/);
 });
 
 test('status reports integration tests only from the durable gate run for the current change, naming the human wait (PX-0072)', () => {

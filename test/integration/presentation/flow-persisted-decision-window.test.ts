@@ -142,7 +142,7 @@ describe("production certification: persisted weekly FLOW decision surface", () 
         const builder = new BoardProjectionBuilder(
           missionReader,
           new ConcreteReviewReadAdapter({ missionStore: null }),
-          { observeGate: async () => ({ state: 'not-run', note: null }) },
+          { observeGate: async () => 'not-run' },
           {
             loadAgentAvailability: async () => [],
             loadAssignedAgent: async () => null,

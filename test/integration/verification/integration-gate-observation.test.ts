@@ -61,34 +61,41 @@ test('the integration gate executor is observable on the board from start to res
   try {
     const { configuration, observer } = gateBoardObserver(checkout);
     const evidence = () => createIntegrationVerificationEvidencePort(configuration);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'not-run', 'before the gate phase runs');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'not-run', 'before the gate phase runs');
     running = runPhaseGates('integration', { slug: 'task-2775', checkoutPath: checkout, log: () => {}, error: () => {},
       configuration, verificationEvidence: evidence() });
     for (let waited = 0; waited < 2000 && !fs.existsSync(path.join(checkout, '.git/started')); waited += 20) { await delay(20); }
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'running', 'the executor records the run it started');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, { ...GATE_BOARD_ATTEMPT, generation: 2 })).state, 'not-run', 'a later attempt does not inherit the run');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'running', 'the executor records the run it started');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, { ...GATE_BOARD_ATTEMPT, generation: 2 }), 'not-run', 'a later attempt does not inherit the run');
     fs.writeFileSync(path.join(checkout, '.git/go'), '');
     assert.equal((await running).ok, true);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'passed', 'the settled run is the board result');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'passed', 'the settled run is the board result');
   } finally { fs.writeFileSync(path.join(checkout, '.git/go'), ''); await running; fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
-test('a repository with no integration gates records a pass the board shows with a no-gates note (TASK-2889)', async () => {
+test('a repository with no integration gates records a pass the board observes without a gate note (PX-0110)', async () => {
   const checkout = gateBoardCheckout([]);
   try {
     const { configuration, observer } = gateBoardObserver(checkout);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, null)).state, 'unconfigured', 'before any run nothing is claimed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, null), 'unconfigured', 'before any run nothing is claimed');
     // The executor skips an empty plan without recording it; the gate step
     // records the always-passing run directly through the proof recorder.
     const result = await runPhaseGates('integration', { slug: 'task-2889', checkoutPath: checkout, log: () => {}, error: () => {},
       configuration, verificationEvidence: createIntegrationVerificationEvidencePort(configuration) });
     assert.equal(result.ok, true);
     assert.equal(result.skipped, true, 'the executor does not settle an empty plan itself');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, null)).state, 'unconfigured', 'a skipped phase records nothing');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, null), 'unconfigured', 'a skipped phase records nothing');
     assert.equal(recordEmptyIntegrationPass(checkout, configuration), true);
-    const observation = await observer.observeGate(GATE_BOARD_MISSION, null);
-    assert.equal(observation.state, 'passed');
-    assert.equal(observation.note, 'no gates configured');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, null), 'passed', 'the recorded empty-plan run passes the board gate');
+    // The fresh receipt itself must carry no note key (PX-0110).
+    const file = path.join(checkout, '.git', 'integration-verification-proof.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal('note' in stored, false, 'a new no-gates receipt writes no note');
+    // Historical receipts that carry a legacy note stay readable and never
+    // surface a gate note again (PX-0110).
+    stored.note = 'no gates configured';
+    fs.writeFileSync(file, JSON.stringify(stored));
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, null), 'passed', 'a legacy note on a stored receipt changes nothing');
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
@@ -108,7 +115,7 @@ test('an unlimited integration dry-run is observable while its real executor run
   running = runPhaseGates('integration', { slug: 'px-0052', checkoutPath: checkout, log: () => {}, error: () => {},
     configuration, verificationEvidence: createIntegrationVerificationEvidencePort(configuration, owner) });
   for (let waited = 0; waited < 2000 && !fs.existsSync(path.join(checkout, '.git/started')); waited += 20) { await delay(20); }
-  assert.equal((await observer.observeGate({ ...GATE_BOARD_MISSION, id: missionId('px-0052') }, null)).state, 'running',
+  assert.equal(await observer.observeGate({ ...GATE_BOARD_MISSION, id: missionId('px-0052') }, null), 'running',
     'omitting maxConcurrent must not hide the live dry-run');
   fs.writeFileSync(path.join(checkout, '.git/go'), '');
   assert.equal((await running).ok, true);
@@ -121,7 +128,7 @@ test('a failing integration gate settles the board run instead of leaving it run
     const result = await runPhaseGates('integration', { slug: 'task-2775', checkoutPath: checkout, log: () => {}, error: () => {},
       configuration, verificationEvidence: createIntegrationVerificationEvidencePort(configuration) });
     assert.equal(result.ok, false);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'failed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'failed');
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
@@ -311,23 +318,23 @@ test('cancelled and interrupted integration attempts cannot inherit a prior pass
     const passed = (await port.start(checkout, gates,
       { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false }))!;
     passed.complete([{ ...gates[0], exitCode: 0 }], 'passed');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'passed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'passed');
     const retry = (await port.start(checkout, gates,
       { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false }))!;
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'running');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, { ...GATE_BOARD_ATTEMPT, phase: 'interrupted' })).state, 'not-run');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'running');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, { ...GATE_BOARD_ATTEMPT, phase: 'interrupted' }), 'not-run');
     retry.complete([{ ...gates[0], exitCode: null }], 'cancelled');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'failed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'failed');
     const repair = (await port.start(checkout, gates,
       { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false }))!;
     repair.complete([{ ...gates[0], exitCode: 0 }], 'passed');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'passed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'passed');
     const { spawnSync } = await import('node:child_process');
     assert.equal(spawnSync('git', ['-C', checkout, 'checkout', '-b', 'mission/other'], { encoding: 'utf8' }).status, 0);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'stale', 'another mission branch cannot inherit the result');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'stale', 'another mission branch cannot inherit the result');
     assert.equal(spawnSync('git', ['-C', checkout, 'checkout', 'main'], { encoding: 'utf8' }).status, 0);
     fs.writeFileSync(path.join(checkout, 'changed'), 'new input');
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'stale');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'stale');
   } finally { fs.rmSync(checkout, { recursive: true, force: true }); }
 });
 
@@ -414,7 +421,7 @@ test('an aggregate integration run persists every failure, blocked and cancelled
     assert.deepEqual([byKey.lint.result, byKey.lint.exitCode, byKey.lint.diagnostics], ['failed', 4, 'lint-defect']);
     assert.equal(byKey.good.result, 'passed');
     assert.deepEqual([byKey.sonar.result, byKey.sonar.exitCode, byKey.sonar.blockedBy], ['blocked', null, ['unit']]);
-    assert.equal((await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT)).state, 'failed');
+    assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'failed');
 
     const reader = new VerificationGateEvidenceReader({ configuration, resolveWorktree: () => checkout, integrationValidation: async () => null });
     const plan = ['unit', 'lint', 'good', 'sonar'].map(key => ({ key, command: byKey[key].command }));

@@ -3,7 +3,6 @@ import type { IntegrationMissionServices } from '../ports/integration-records.js
 import type { IntegrationContext } from './context.js';
 import type { ParallixConfiguration } from '../ports/configuration.js';
 import { integrationGateDisposition } from '../../domain/integration-gate-policy.js';
-import { NO_INTEGRATION_GATES_NOTE } from '../../domain/integration-validation-policy.js';
 import * as fmt from '../presentation/cli-format.js';
 import { abortWith, type BounceSeams } from './support.js';
 import type { IntegrateWorkflowPorts } from '../ports/integrate-workflow.js';
@@ -65,8 +64,8 @@ class IntegrationGateStep {
 
     if (configured.length === 0 && !requirePreIntegration) {
       // The empty plan is the single always-passing path: record one passed run
-      // with the no-gates note directly and skip the gate-execution machinery
-      // (admission, coverage, dashboard) entirely.
+      // directly and skip the gate-execution machinery (admission, coverage,
+      // dashboard) entirely.
       if (!this.dependencies.gates.recordEmptyIntegrationPass(checkout)) {
         throw abortWith(this.dependencies.landing,
           `Integration gates could not record the no-gates pass for ${slug}.`,
@@ -99,7 +98,7 @@ class IntegrationGateStep {
     if (!result) {
       // The empty plan already recorded its always-passing run; the
       // gate-execution machinery never started for it.
-      fmt.log.info(`Integration gates for ${slug}: none configured — integration tests pass (${NO_INTEGRATION_GATES_NOTE}).`);
+      fmt.log.info(`Integration gates for ${slug}: none configured — integration tests pass.`);
       return 'passed';
     }
 

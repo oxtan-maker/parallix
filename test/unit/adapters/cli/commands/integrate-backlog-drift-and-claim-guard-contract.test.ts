@@ -896,7 +896,7 @@ describe("integrate work detection", () => {
         getSourceFacts() { return []; },
       },
       { async loadReviews() { return new Map([[id, { review: null, approval: null }]]); } },
-      { async observeGate() { return { state: 'passed', note: null }; } },
+      { async observeGate() { return 'passed'; } },
       {
         async loadAgentAvailability() { return []; },
         async loadAssignedAgent() { return agentFamily('codex'); },

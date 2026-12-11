@@ -151,7 +151,6 @@ function reviewFields({ recorded, card }: StatusSources) {
 
 function reviewCardFields(card: MissionCard | null) {
   return {
-    gateNote: statusGateNote(card),
     humanReviewDue: statusHumanReviewDue(card),
     reviewPhase: card?.reviewPhase,
     reviewRound: card?.reviewRound,
@@ -170,7 +169,6 @@ function reviewCardFields(card: MissionCard | null) {
   };
 }
 
-function statusGateNote(card: MissionCard | null) { return card?.gateNote ?? null; }
 function statusHumanReviewDue(card: MissionCard | null) { return card?.humanReviewDue ?? null; }
 
 function statusReviewPublicationGaps(recorded: RecordedMission) {

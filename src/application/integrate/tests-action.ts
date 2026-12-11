@@ -41,7 +41,7 @@ export interface TestsActionRequest {
 }
 
 /** The gate-run writer's identity for the verdict: which run, on which revision, with which per-hook results. */
-export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'> & { readonly note?: string };
+export type TestsActionEvidence = Pick<IntegrationGateRunRecord, 'gateRunId' | 'revision' | 'outcomes'>;
 type RecordedGateResult = TestsActionEvidence & Pick<IntegrationGateRunRecord, 'status' | 'startedAt' | 'finishedAt'>;
 
 export type TestsActionHandoffReason =
@@ -68,8 +68,7 @@ function handoff(reason: TestsActionHandoffReason, detail: string): TestsActionO
 }
 
 function evidenceOf(run: RecordedGateResult): TestsActionEvidence {
-  return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes,
-    ...(run.note ? { note: run.note } : {}) };
+  return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes };
 }
 
 /** A run this action settled: identified, on the tested head, and not the record that existed before it. */

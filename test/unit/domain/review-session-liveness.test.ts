@@ -156,7 +156,7 @@ function makeBuilder(runningSessions: readonly RunningAgentSession[] | null, rev
   const reviews: ReviewReadAdapter = {
     async loadReviews(ids) { return new Map(ids.map((id) => [id, { review, approval: null }])); },
   };
-  const gates: GateReadAdapter = { async observeGate() { return { state: 'passed', note: null }; } };
+  const gates: GateReadAdapter = { async observeGate() { return 'passed'; } };
   const agents: AgentReadAdapter = {
     async loadAgentAvailability() {
       return [{ family: agentFamily('claude'), launcherAvailable: true, launcherDetail: null, block: { kind: 'none' } }];

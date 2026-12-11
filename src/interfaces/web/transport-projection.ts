@@ -117,7 +117,6 @@ function toWebMissionCard(card: MissionCard): WebMissionCard {
     checkpointEvidence: card.checkpointEvidence.map(checkpointSummary),
     nextActionText: card.nextActionText,
     gate: card.gate,
-    ...(card.gateNote ? { gateNote: card.gateNote } : {}),
     pullRequest: card.pullRequest === null ? null : {
       kind: 'pull-request',
       provider: card.pullRequest.provider,

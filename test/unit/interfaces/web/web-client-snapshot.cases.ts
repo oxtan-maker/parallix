@@ -3,7 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { COMMANDS_PATH, loadMissionDetail, loadSnapshot, sendCommand, SNAPSHOT_PATH } from '../../../../web/src/board-data.js';
 import { toWebBoardSnapshot, toWebMissionDetail, validateWebBoardSnapshot, WEB_TRANSPORT_VERSION } from '../../../../src/interfaces/web/transport.js';
+import { projectMissionCard } from '../../../../src/application/projections/mission-board.js';
 import { makeCard, makeJevReviewCard, makeProjection } from '../../../fixtures/board-projection.js';
+import { fixtureMission } from '../../../fixtures/mission-builders.js';
 
 const validSnapshot = (): unknown => JSON.parse(JSON.stringify(webProjection.snapshot(makeProjection())));
 
@@ -33,6 +35,36 @@ const jsonResponse = (payload: unknown, status = 200): Response =>
 test('a validated snapshot response becomes the ready state', async () => {
   const state = await withFetch(() => jsonResponse(validSnapshot()), async () => loadSnapshot());
   assert.equal(state.kind, 'ready');
+});
+
+type MissionCardFacts = Parameters<typeof projectMissionCard>[1];
+
+/**
+ * Producer facts as the pre-removal (parent) commit emitted them. The card
+ * projection must never carry gateNote onto the wire again, so the regression
+ * feeds the legacy shape through a typed variable instead of an excess
+ * property on the current facts type.
+ */
+type LegacyGateNoteFacts = Omit<MissionCardFacts, 'gateNote'> & { readonly gateNote?: string | null };
+
+test('a gate-less repository snapshot renders every card with no gate note (PX-0110)', async () => {
+  // The real card projection for a repository whose integration gates are empty
+  // settles its gate as passed from the empty-plan proof; the wire must carry
+  // that ordinary state and no gate note, and loadSnapshot must accept it.
+  const legacyFacts: LegacyGateNoteFacts = {
+    latestGate: 'passed', gateNote: 'no gates configured',
+    reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+  };
+  const card = projectMissionCard(fixtureMission('task-no-gates', { status: 'integration' }), legacyFacts);
+  const snapshot = webProjection.snapshot(makeProjection({ integration: [card] }));
+  const state = await withFetch(() => jsonResponse(snapshot), async () => loadSnapshot());
+  assert.equal(state.kind, 'ready', JSON.stringify(state));
+  if (state.kind !== 'ready') { return; }
+  const cards = state.snapshot.stages.flatMap(stage => stage.cards);
+  const rendered = cards.find(entry => entry.id === card.id);
+  assert.ok(rendered, 'the gate-less repository card renders');
+  assert.equal(rendered?.gate, 'passed');
+  assert.doesNotMatch(JSON.stringify(snapshot), /gateNote/, 'the wire carries no gate note');
 });
 
 test('web transport carries shared review progress without deriving UI policy (PX-0046.06)', () => {

@@ -62,8 +62,6 @@ export interface StatusMissionData {
   /** Current review phase. */
   readonly reviewPhase?: string | null;
   /** The board projection's authoritative human turn, carried without re-derivation. */
-  /** Set when the passed integration gate ran no gate because the repository configures none. */
-  readonly gateNote?: string | null;
   readonly humanReviewDue?: import('../verification-policy/fixed-next-action.js').HumanReviewDue | null;
   /** Current review round. */
   readonly reviewRound?: number | null;

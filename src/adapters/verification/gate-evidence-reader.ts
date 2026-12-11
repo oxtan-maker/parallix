@@ -123,7 +123,7 @@ function integrationReceipt(run: IntegrationGateRun | null, configured: Integrat
     : passingIntegrationReceiptApplies(run, checkout.revision, configured, 'equivalent', required);
   if (!applies) { return null; }
   return { id: run.gateRunId, revision: run.revision, observedAt: run.finishedAt, passed: !failed,
-    startedAt: run.startedAt, gates: run.gates, ...(run.note ? { note: run.note } : {}) };
+    startedAt: run.startedAt, gates: run.gates };
 }
 
 /**

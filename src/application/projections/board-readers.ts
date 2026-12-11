@@ -265,17 +265,15 @@ export class BoardProjectionBuilder {
     // Build mission cards with operational facts
     const cards = await Promise.all(visibleMissions.map(async (mission) => {
       const owner = operations.find(operation => operation.repositoryId === mission.repositoryId && operation.missionId === mission.id) ?? null;
-      const gate = await this._gates.observeGate(mission, owner);
       return this.composeCard(
         mission,
         reviews.get(mission.id) ?? { review: null, approval: null },
-        gate.state,
+        await this._gates.observeGate(mission, owner),
         currentWorkByMission.get(mission.id) ?? NO_CURRENT_WORK,
         runningSessions === null ? undefined : sessionByMission.get(mission.id) ?? null,
         owner,
         actions?.(mission.id),
         false,
-        gate.note,
       );
     }));
 
@@ -325,7 +323,7 @@ export class BoardProjectionBuilder {
     if (mission === null) { return null; }
 
     const owner = await this._options?.workflowOperations?.latest(mission.id) ?? null;
-    const [reviews, gate, runningSessions, activitySnapshots, actions] = await Promise.all([
+    const [reviews, gateState, runningSessions, activitySnapshots, actions] = await Promise.all([
       this._reviews.loadReviews([mission.id]),
       this._gates.observeGate(mission, owner),
       this.runningSessions(),
@@ -343,13 +341,12 @@ export class BoardProjectionBuilder {
     const card = await this.composeCard(
       mission,
       reviews.get(mission.id) ?? { review: null, approval: null },
-      gate.state,
+      gateState,
       work,
       liveSession,
       owner,
       actions?.(mission.id),
       freshReviewEntry,
-      gate.note,
     );
     return projectReviewRecoveryCard(this.observeCardExecution(card, owner), this._options?.reviewExecution);
   }
@@ -417,14 +414,12 @@ export class BoardProjectionBuilder {
     owner: WorkflowOperation | null,
     reviewActions: ReviewActionFacts | null | undefined,
     freshReviewEntry = false,
-    gateNote: string | null = null,
   ): Promise<MissionCard> {
     const projectedMission = { ...mission, review: reviewFact.review };
     const contractStop = isClosedMission(mission) ? null
       : repairContractFailure(mission.checkpoints, mission.declaredGates, mission.successCriteria);
     const facts: MissionOperationalFacts = {
       latestGate,
-      gateNote,
       reviewApproval: reviewFact.approval,
       currentWork: work.currentWork,
       activityOperationId: work.operationId,

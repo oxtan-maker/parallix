@@ -67,9 +67,6 @@ export type CompletedRebaseLineage = readonly CompletedRebaseStep[];
 
 type IntegrationGateCommand = { readonly key: string; readonly command: string };
 
-/** Recorded on a run that executed no gate because the repository configures none. */
-export const NO_INTEGRATION_GATES_NOTE = 'no gates configured';
-
 /** Gate keys name checks, and their commands identify what actually ran. */
 export function sameIntegrationGatePlan(recorded: readonly IntegrationGateCommand[],
   configured: readonly IntegrationGateCommand[]): boolean {
@@ -87,8 +84,6 @@ export interface PassingIntegrationGateReceipt {
   /** The plan in effect when the run began. Older records only have the executed gates. */
   readonly configured?: readonly IntegrationGateCommand[];
   readonly outcomes: readonly (IntegrationGateCommand & { readonly exitCode: number | null; readonly result?: string })[];
-  /** Present when the run executed no gate because the repository configures none. */
-  readonly note?: string;
 }
 
 function receiptRanNoGates(receipt: PassingIntegrationGateReceipt): boolean {

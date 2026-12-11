@@ -100,7 +100,7 @@ test('a selected tests action runs before the agent round and returns control to
   assert.deepEqual(calls.select[0], { missionId: SLUG, revision: 'head-1' });
 });
 test('a no-gates tests pass returns control to the policy without an escalation (TASK-2889)', async () => {
-  const noGates: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1', note: 'no gates configured' } };
+  const noGates: PolicyTestsOutcome = { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1' } };
   const { actions, calls } = scripted(['tests', 'agent', 'agent', 'human'], () => noGates);
   const { fake, run } = loop(actions);
   await run();

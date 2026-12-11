@@ -524,7 +524,7 @@ describe("board readers worktree amplification", () => {
       await new BoardProjectionBuilder(
         missions,
         { async loadReviews(ids) { return new Map(ids.map((id) => [id, { review: null, approval: null }])); } },
-        { async observeGate() { return { state: 'not-run', note: null }; } },
+        { async observeGate() { return 'not-run'; } },
         { async loadAgentAvailability() { return []; }, async loadAssignedAgent() { return null; } },
         { async loadRepositoryId() { return repositoryId('test-repo'); }, async loadHeadCommit() { return 'head'; } },
         { async loadOperationLog() { return []; } },

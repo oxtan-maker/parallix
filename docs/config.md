@@ -1044,12 +1044,12 @@ Publication failures leave verification and review authority with the
 recorded workflow.
 
 A repository with no `preIntegration` gates has nothing to run, so its
-integration tests pass. The tests action records that pass with a "no gates
-configured" note, which board, status and metrics show so it reads differently
-from a pass by running gates. `requirePreIntegration` opts the repository into
-a fail-closed integration merge instead: it defaults to `false`, so an
-unconfigured repository completes the integration path with the always-passing
-no-gates result above; set `"requirePreIntegration": true` to make an empty or
+integration tests pass: the tests action records that pass against the tested
+revision, and board, status and metrics show it as an ordinary passing gate
+result. `requirePreIntegration` opts the repository into a fail-closed
+integration merge instead: it defaults to `false`, so an unconfigured
+repository completes the integration path with the always-passing no-gates
+result above; set `"requirePreIntegration": true` to make an empty or
 missing `preIntegration` list abort the merge instead — the equivalent of the
 historical mandatory-gate invariant. It is repository configuration, not
 hardcoded product policy: one repository can fail closed while another selects

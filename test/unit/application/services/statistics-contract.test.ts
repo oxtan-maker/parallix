@@ -837,7 +837,7 @@ function reviewAdapter(): ReviewReadAdapter {
 }
 
 function gateAdapter(): GateReadAdapter {
-  return { async observeGate() { return { state: 'not-run', note: null }; } };
+  return { async observeGate() { return 'not-run'; } };
 }
 
 function agentAdapter(): AgentReadAdapter {

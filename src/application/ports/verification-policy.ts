@@ -229,7 +229,7 @@ export type PolicyTestsOutcome =
   | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
     /** The gate owner's durable evidence identifies the revision actually tested after rebase. */
-    readonly evidence?: { readonly revision: string; readonly note?: string } | null;
+    readonly evidence?: { readonly revision: string } | null;
     /** Pinned failed-run identity included in the one joined repair prompt. */
     readonly repairBrief?: string }
   | { readonly kind: 'human-handoff'; readonly reason: string; readonly detail: string };

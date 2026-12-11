@@ -479,7 +479,7 @@ test('concurrent no-gates tests settle as a pass and retain the human request (T
   const fake = fakeReviewLoopPorts({ slug: SLUG, policyActions: concurrentActions({
     runConcurrentTests: async () => {
       order.push('no-gates pass');
-      return { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1', note: 'no gates configured' } };
+      return { kind: 'completed', verdict: 'passed', evidence: { revision: 'head-1' } };
     },
     withdrawHuman: async () => { order.push('withdraw'); return true; },
   }) });

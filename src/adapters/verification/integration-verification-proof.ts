@@ -175,8 +175,8 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
 
 /**
  * Record one passed integration run for an empty configured plan without
- * launching the gate executor. The receipt proves the empty plan ran on the
- * tested head so readers observe a pass with the no-gates note.
+ * launching the gate executor. The receipt proves the empty plan passed on
+ * the tested head.
  */
 export function recordEmptyIntegrationPass(root: string, configuration?: ParallixConfiguration,
   owner: IntegrationRunOwner | null = null): boolean {
@@ -245,16 +245,11 @@ export interface IntegrationGateRun {
   /** Every gate configured for this run, whether or not it executed; equals `gates` for records written before this field existed. */
   readonly configured: readonly Gate[];
   readonly outcomes: readonly Outcome[];
-  /** Present when the run executed no gate because the repository configures none. */
-  readonly note?: string;
 }
 
 interface StoredRun {
-  policy?: unknown; status?: RunStatus; run?: Partial<RunMeta>; revision?: string; note?: string;
+  policy?: unknown; status?: RunStatus; run?: Partial<RunMeta>; revision?: string;
   coveredCommit?: string; verifiedAt?: string; gates?: Gate[]; configured?: Gate[]; outcomes?: Outcome[];
-}
-function storedNote(data: StoredRun): { note?: string } {
-  return typeof data.note === 'string' && data.note ? { note: data.note } : {};
 }
 function validStatus(status: unknown): status is RunStatus {
   return status === 'running' || status === 'passed' || status === 'failed' || status === 'cancelled';
@@ -355,7 +350,6 @@ function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { d
       gates: observedGates,
       configured: runConfiguredPlan(data, observedGates),
       outcomes,
-      ...storedNote(data),
     };
     return { data, run };
   } catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }

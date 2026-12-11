@@ -59,7 +59,7 @@ function makeReviewAdapter(review: Review | null = null): ReviewReadAdapter {
 
 function makeGateAdapter(status: GateState = 'passed'): GateReadAdapter {
   return {
-    async observeGate() { return { state: status, note: null }; },
+    async observeGate() { return status; },
   };
 }
 
@@ -408,7 +408,7 @@ test('BoardProjectionBuilder queues a gate-failed mission behind its runnable re
   ];
   const gateAdapter: GateReadAdapter = {
     async observeGate(mission) {
-      return mission.id === id1 ? { state: 'failed', note: null } : { state: 'passed', note: null };
+      return mission.id === id1 ? 'failed' : 'passed';
     },
   };
   const builder = new BoardProjectionBuilder(
@@ -598,7 +598,7 @@ describe("Slow metrics cache reuse — SC4", () => {
         loadReviews: async (ids) => new Map(ids.map((id) => [id, { review: null, approval: null }])),
       },
       gates: {
-        observeGate: async () => ({ state: 'not-run', note: null }),
+        observeGate: async () => 'not-run',
       },
       agents: {
         loadAgentAvailability: async () => [] as readonly AgentAvailability[],
