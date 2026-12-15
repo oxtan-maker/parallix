@@ -6,7 +6,7 @@ import type { SourceFact } from '../contracts.js';
 import type { BoardCommandKind } from '../controller/board-command.js';
 import { isOpenWorkflow } from '../../domain/workflow-operation.js';
 import type { BoardLane, CommandAvailability, MissionCard } from './mission-board.js';
-import { fixedVerificationNextAction, type FixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
+import { verificationHardStop } from '../verification-policy/hard-stop.js';
 
 // ---------------------------------------------------------------------------
 // BoardProjection — versioned read model consumed by Ink and web clients
@@ -291,7 +291,7 @@ export function attentionReason(card: MissionCard): AttentionReason {
     return { kind: 'blocking', detail: recovery.guidance };
   }
   if (card.blockingReason) { return { kind: 'blocking', detail: card.blocker && card.nextActionText ? `${card.blockingReason}\n${card.nextActionText}` : card.blockingReason }; }
-  if (card.gate === 'failed' && (card.status === 'active' || card.status === 'review' || card.status === 'integration')) {
+  if (card.gate === 'failed' && !card.policySelection && ['active', 'review', 'integration'].includes(card.status)) {
     return { kind: 'gate-failed', detail: `Gate ${card.gate}` };
   }
   if (agentIsWorking(card)) { return { kind: 'none' }; }
@@ -305,9 +305,11 @@ function idleAttentionReason(card: MissionCard): AttentionReason {
   if (card.humanReviewDue) {
     return { kind: 'human-review', detail: card.humanReviewDue.detail, reason: card.humanReviewDue.reason };
   }
-  if (card.lane === 'review') { return { kind: 'review-lane', detail: 'Awaiting review decision' }; }
-  if (card.lane === 'integration') { return { kind: 'integrate-lane', detail: 'Awaiting integration' }; }
-  if (card.lane === 'active') { return { kind: 'orphaned-active', detail: 'Active mission has no live work' }; }
+  const { action, failure } = card.policySelection ?? {};
+  const detail = failure ? `Verification policy selected no action (${failure.kind}: ${failure.message})` : action ? `Policy selected ${action}.` : undefined;
+  if (card.lane === 'review') { return { kind: 'review-lane', detail: detail ?? 'Awaiting review decision' }; }
+  if (card.lane === 'integration') { return { kind: 'integrate-lane', detail: detail ?? 'Awaiting integration' }; }
+  if (card.lane === 'active') { return { kind: 'orphaned-active', detail: detail ?? 'Active mission has no live work' }; }
   return { kind: 'none' };
 }
 function hasHumanOnlyAttentionBlocker(card: MissionCard, reason: AttentionReason): boolean {
@@ -322,34 +324,36 @@ function manualAttentionReason(card: MissionCard, reason: AttentionReason): stri
   return manualBlocker ? reason.kind === 'none' ? 'operator action required' : reason.detail
     : card.verificationFacts.humanOnlyReason;
 }
-function commandForAttention(card: MissionCard, next: FixedVerificationNextAction): 'active' | 'integrate' | 'review' | null {
-  if (next.reason === 'review-recovery') { return 'review'; }
-  if (next.kind === 'integration-handoff') { return 'integrate'; }
-  if (next.kind === 'repair') { return card.commands.some(action => action.command === 'active' && action.enabled) ? 'active'
-    : card.commands.some(action => action.command === 'review' && action.enabled) ? 'review' : null; }
+const repairCommand = (card: MissionCard): 'active' | 'review' | null => card.commands.some(action => action.command === 'active' && action.enabled) ? 'active'
+  : card.commands.some(action => action.command === 'review' && action.enabled) ? 'review' : null;
+function commandForAttention(card: MissionCard): 'active' | 'integrate' | 'review' | null {
+  const { reviewRecovery: recovery, policySelection: selection } = card;
+  if (recovery?.action === 'acknowledge-and-resume' && recovery.restartCommand !== 'active:execute') { return 'review'; }
+  if (selection?.action?.startsWith('repair-')) { return repairCommand(card); }
+  if (selection?.action) { return selection.action === 'merge' ? 'integrate' : 'review'; }
   if (card.reviewPreparationPending && card.reviewPhase === null) { return 'review'; }
-  return card.lane === 'review' || card.lane === 'integration' ? 'review' : 'active';
+  return card.lane === 'integration' ? 'integrate' : card.lane === 'review' ? 'review' : 'active';
+}
+
+function hardStopAction(card: MissionCard, reason: AttentionReason): AttentionAction | null | undefined {
+  const stop = verificationHardStop({ ...card.verificationFacts, humanOnlyReason: manualAttentionReason(card, reason),
+    reviewRecovery: card.reviewRecovery ?? undefined });
+  if (stop?.kind === 'wait') { return null; }
+  return stop ? card.reviewRecovery ? null : { kind: 'manual', display: `px lead ${card.id} --once` } : undefined;
 }
 
 /** Resolve one typed command so displayed `px review` cannot dispatch `active:execute`. */
 export function attentionAction(card: MissionCard, reason: AttentionReason): AttentionAction | null {
-  if (card.closed || isOpenWorkflow(card.workflowOperation) || agentIsWorking(card)) { return null; }
-  const recovery = card.reviewRecovery;
-  if (reason.kind === 'human-review') { return null; }
-  const next = fixedVerificationNextAction({
-    ...card.verificationFacts,
-    humanOnlyReason: manualAttentionReason(card, reason),
-    reviewRecovery: recovery ?? undefined,
-  });
-  if (next.kind === 'wait') { return null; }
-  if (next.kind === 'human-handoff') {
-    return recovery ? null : { kind: 'manual', display: `px lead ${card.id} --once` };
-  }
-  const command = commandForAttention(card, next);
-  if (!command) { return { kind: 'manual', display: `px lead ${card.id} --once` }; }
+  if (card.closed || isOpenWorkflow(card.workflowOperation) || agentIsWorking(card) || reason.kind === 'human-review') { return null; }
+  const stopped = hardStopAction(card, reason);
+  if (stopped !== undefined) { return stopped; }
+  // An unanswered preview provides attention without authorizing a dispatch.
+  if (card.policySelection && !card.policySelection.action) { return null; }
+  const command = commandForAttention(card);
+  if (!command) { return null; }
   if (!card.commands.some(action => action.command === command && action.enabled)) { return null; }
   const kind = command === 'integrate' ? 'integrate:merge' : command === 'review' ? 'review:submit' : 'active:execute';
-  return { kind, display: `px ${command} ${card.id}`, ...(recovery?.humanStop ? { operatorOnly: true } : {}) };
+  return { kind, display: `px ${command} ${card.id}`, ...(card.reviewRecovery?.humanStop ? { operatorOnly: true } : {}) };
 }
 
 // Name required source facts even when a refresh could not read them (ADR 0053).
@@ -455,7 +459,7 @@ export function buildBoardProjection(
     const reason = attentionReason(card);
     if (reason.kind === 'none') { return []; }
     const action = attentionAction(card, reason);
-    if (action === null && !isOpenWorkflow(card.workflowOperation) && !card.reviewRecovery && reason.kind !== 'human-review') { return []; }
+    if (action === null && !(card.policySelection?.action || card.policySelection?.failure) && !isOpenWorkflow(card.workflowOperation) && !card.reviewRecovery && reason.kind !== 'human-review') { return []; }
     return [{
       missionId: card.id,
       rank: attentionRank(card),

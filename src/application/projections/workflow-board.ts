@@ -6,7 +6,7 @@ import { attentionAction, attentionReason, buildBoardProjection, type BoardProje
 import { reviewRoundLiveness, type ReviewLivenessFacts, type ReviewLivenessReader } from './review-liveness.js';
 import { decideReviewRecovery, reviewRecoveryApplies, type ReviewRecoveryFacts, type ReviewRecoveryReason } from '../review-recovery.js';
 import { approvalRecoveryRequirement } from '../approval-coverage.js';
-import { approvedReviewRepairPending, fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
+import { approvedReviewRepairPending } from '../verification-policy/hard-stop.js';
 import { reviewActionLimitReached } from '../review-loop/action-limit.js';
 
 /** Ownership fences actions. Activity and observed liveness describe actual work. */
@@ -95,9 +95,10 @@ function reviewOwnerGuidance(card: MissionCard): string | null {
 
 function reviewAttentionGuidance(card: MissionCard): string {
   const reason = attentionReason(card);
+  if (card.policySelection && reason.kind !== 'none') { return reason.detail; }
   const action = attentionAction(card, reason);
   if (action && action.kind !== 'manual') { return `${action.operatorOnly ? 'Operator: run' : 'Run'} ${action.display}.`; }
-  if (reason.kind === 'human-review' || reason.kind === 'blocking') { return reason.detail; }
+  if (reason.kind !== 'none' && (reason.kind === 'human-review' || reason.kind === 'blocking')) { return reason.detail; }
   return `Inspect px status ${card.id} and resolve what is blocking review before restarting.`;
 }
 
@@ -145,7 +146,7 @@ function reviewAvailabilityReason(card: MissionCard): ReviewRecoveryReason | nul
     && !card.humanReviewDue && (card.lane === 'review' || card.reviewPreparationPending)) {
     return { kind: 'autonomous-budget', used: budget.used, limit: budget.limit };
   }
-  if (card.reviewPhase && fixedVerificationNextAction(card.verificationFacts).kind === 'repair'
+  if (card.reviewPhase && card.policySelection?.action?.startsWith('repair-')
     && card.commands.some(command => command.command === 'active' && command.enabled)) {
     return { kind: 'implementation-repair' };
   }

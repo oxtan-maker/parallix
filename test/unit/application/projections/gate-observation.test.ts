@@ -154,6 +154,7 @@ test('approved review keeps tests actionable and enables Integrate only after th
       latestGate, reviewApproval: { subject: approval, approvedAt: receipt.observedAt },
       currentWork: null, blockingReason: null, flags: [],
       approvalCoverage: { kind: 'covers', round: 1, approvedRevision: approval.revision },
+      policySelection: { action: outcome.humanDue ? 'human' : 'tests', failure: null },
     });
     assert.equal(card.gate, outcome.gate);
     assert.equal(Boolean(card.humanReviewDue), outcome.humanDue);

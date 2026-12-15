@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { failureReason, recognizedFailureReason } from '../../domain/failure-reason.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { GitOptions, GitResult } from '../git/git.js';
@@ -127,12 +128,65 @@ function pushReviewRef(sourceRef: string, destinationRef: string, rootDir: strin
     pushArgs.push('--force');
   }
   pushArgs.push(`${sourceRef}:${destinationRef}`);
-  let result = git(pushArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let result = pushWithReviewTracking(pushArgs, remote, sourceRef, destinationRef, rootDir);
   if (result.status !== 0 && forceWithLease) {
     result = annotateLeaseFailure(result, destinationRef, lease, rootDir, remote);
   }
   writeReviewPushOutput(result);
   return result;
+}
+
+const REVIEW_TRACKING_PREFIX = 'refs/remotes/review/';
+
+/** Give the URL a fetch mapping for this invocation. Git updates tracking refs
+ * from the receive-pack result inside the push's existing mutation admission. */
+function pushWithReviewTracking(args: string[], remote: string, source: string, destination: string, rootDir: string): GitResult {
+  const stdio: GitOptions['stdio'] = ['ignore', 'pipe', 'pipe'];
+  if (remote === 'review' || (destination && !source.replace(/^\+/, ''))) { return git(args, { stdio }); }
+  const symbolic = symbolicReviewTrackingRefs(destination, rootDir);
+  const scratch = symbolic.length ? `refs/parallix/review-push/${randomUUID()}/` : '';
+  // Git's native tracking update dereferences symrefs. Capture those updates
+  // under private refs so the published SHA can replace the symref itself safely.
+  const mappings = symbolic.map(branch => `+refs/heads/${branch}:${scratch}${branch}`);
+  mappings.push(`+refs/heads/*:${REVIEW_TRACKING_PREFIX}*`);
+  const configArgs = mappings.flatMap(mapping => ['-c', `remote.${remote}.fetch=${mapping}`]);
+  try {
+    return git([...configArgs, ...args], { stdio });
+  } finally {
+    for (const branch of symbolic) { finishSymbolicReviewTracking(branch, scratch, rootDir); }
+  }
+}
+
+function symbolicReviewTrackingRefs(destination: string, rootDir: string): string[] {
+  if (!destination || destination.includes('*')) {
+    const listing = git(['-C', rootDir, 'for-each-ref', '--format=%(if)%(symref)%(then)%(refname)%(end)', REVIEW_TRACKING_PREFIX]);
+    return listing.stdout.split('\n').filter(ref => ref.startsWith(REVIEW_TRACKING_PREFIX))
+      .map(ref => ref.slice(REVIEW_TRACKING_PREFIX.length));
+  }
+  if (destination.startsWith('refs/') && !destination.startsWith('refs/heads/')) { return []; }
+  const candidates = destination.startsWith('heads/')
+    ? [destination, destination.slice('heads/'.length)]
+    : [destination.replace(/^refs\/heads\//, '')];
+  return candidates.filter(branch =>
+    git(['-C', rootDir, 'symbolic-ref', '--quiet', `${REVIEW_TRACKING_PREFIX}${branch}`]).status === 0);
+}
+
+function finishSymbolicReviewTracking(branch: string, scratch: string, rootDir: string): void {
+  const source = `${scratch}${branch}`;
+  const target = `${REVIEW_TRACKING_PREFIX}${branch}`;
+  try {
+    const recorded = git(['-C', rootDir, 'rev-parse', '--verify', '--quiet', source]);
+    if (recorded.status !== 0) { return; }
+    try {
+      const updated = git(['-C', rootDir, 'update-ref', '--no-deref', target, recorded.stdout.trim()]);
+      if (updated.status !== 0) { process.stderr.write(updated.stderr); }
+    } finally {
+      const removed = git(['-C', rootDir, 'update-ref', '--no-deref', '-d', source]);
+      if (removed.status !== 0) { process.stderr.write(removed.stderr); }
+    }
+  } catch {
+    process.stderr.write(`warning: could not finish review tracking update for ${target}\n`);
+  }
 }
 
 function writeReviewPushOutput(result: GitResult): void {

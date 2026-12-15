@@ -78,8 +78,9 @@ test('integration retains human integration action without a redundant review bu
 test('integration offers review for missing, stale or failed gate evidence (PX-0095.10)', () => {
   const integration = fixtureMission('task-integration-gate', { status: 'integration' });
   for (const latestGate of ['failed', 'stale', 'not-run', 'passed', 'unavailable', 'running', 'unconfigured'] as const) {
-    const card = projectMissionCard(integration, { latestGate, reviewApproval: null, currentWork: null, blockingReason: null, flags: [] });
     const needsReview = ['failed', 'stale', 'not-run'].includes(latestGate);
+    const card = projectMissionCard(integration, { latestGate, reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+      policySelection: { action: needsReview ? 'tests' : 'merge', failure: null } });
     assert.equal(card.commands.find(action => action.command === 'review')?.enabled, needsReview, latestGate);
     assert.equal(attentionAction(card, attentionReason(card))?.kind, needsReview ? 'review:submit' : 'integrate:merge', latestGate);
   }
@@ -226,6 +227,7 @@ test('mission card projects degraded reviewer availability, failed runs, blocker
   }] };
   const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-review-repair', { status: 'review', review: degraded }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: 'review owner disconnected', flags: [],
+    policySelection: { action: 'repair-agent', failure: null },
   }), confirmedAbsence);
 
   assert.deepEqual((card as unknown as { reviewProgress: unknown }).reviewProgress, {
@@ -331,6 +333,7 @@ test('review progress keeps blockers bounded while round history owns finding su
   });
   const card = await projectReviewRecoveryCard(projectMissionCard(fixtureMission('task-bounded-review-progress', { status: 'active', review: requested }), {
     latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: 'review owner disconnected', flags: [],
+    policySelection: { action: 'repair-agent', failure: null },
   }), confirmedAbsence);
 
   assert.deepEqual(card.reviewProgress?.blockers, ['review owner disconnected']);
@@ -425,7 +428,6 @@ test('a mission with reviewer findings can be resumed with px active', () => {
   } satisfies Partial<NonNullable<Parameters<typeof availableBoardCommands>[0]>>;
   const fixing = availableBoardCommands(base, { reviewApproval: null }).find(({ command }) => command === 'active');
   assert.equal(fixing?.enabled, true, 'findings to act on make px active the runnable next step');
-  assert.equal(fixing?.label, 'findings ↩');
 
   // Waiting on the reviewer is not a resume: the action stays disabled, and its
   // reason describes the review, not the refined lane it is not in.

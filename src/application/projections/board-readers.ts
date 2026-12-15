@@ -17,6 +17,7 @@ import type { Review, ReviewedRevision } from '../../domain/review.js';
 import type { SourceFact } from '../contracts.js';
 import { buildBoardProjection, type BoardProjection, type BoardMetrics } from './board.js';
 import {
+  previewMissionPolicy,
   projectMissionCard,
   type CommandAvailability,
   type MissionCard,
@@ -156,6 +157,8 @@ export interface BoardProjectionOptions {
    */
   changeIdentity?: ChangeIdentityPort;
   changeIdentityForMission?: (_mission: MissionId) => ChangeIdentityPort | null;
+  /** Read-only policy preview, called once per open reviewed Mission per snapshot; omitted keeps lane advice. */
+  policyPreview?: (_mission: Mission) => Promise<import('../ports/verification-policy.js').PolicySelection | null>;
   reviewEntryBlock?: (_mission: Mission, _fresh: boolean, _latestOperation: WorkflowOperation | null) => ReturnType<ReviewEntryBlockReader>;
   freshReviewCard?: (_mission: MissionId) => Promise<MissionCard | null>;
   /** Recorded review actions and the configured limit; omitted means actions used are unknown, never zero. */
@@ -431,9 +434,10 @@ export class BoardProjectionBuilder {
       ownedAction: actionInProgress(owner, work, liveSession),
       reviewActions,
     };
+    const policySelection = await previewMissionPolicy(this._options?.policyPreview, projectedMission);
     const reviewEntryBlock = facts.ownedAction || contractStop ? null : reviewActionHistoryBlock(projectedMission, reviewActions)
       ?? await this._options?.reviewEntryBlock?.(projectedMission, freshReviewEntry, owner);
-    return { ...projectMissionCard(projectedMission, facts), reviewEntryBlock, missionVersion: this._options?.missionVersion?.(mission) };
+    return { ...projectMissionCard(projectedMission, { ...facts, policySelection }), reviewEntryBlock, missionVersion: this._options?.missionVersion?.(mission) };
   }
 
   private approvalFacts(mission: Mission): Pick<MissionOperationalFacts, 'approvalCoverage' | 'approvalRepairReady'> {

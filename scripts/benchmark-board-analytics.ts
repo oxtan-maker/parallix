@@ -29,8 +29,11 @@ import { SqliteOperationalHistoryRepository } from '../src/adapters/sqlite/opera
 import { SqliteUsageRepository } from '../src/adapters/sqlite/usage-repository.js';
 import type { SqliteDatabaseAdapter } from '../src/adapters/sqlite/database-adapter.js';
 import type { SQLInputValue } from 'node:sqlite';
-import type { OperationalHistoryEntry, OperationalHistoryRepository }
+import type { IdempotentOperationalHistoryRepository, OperationalHistoryEntry, OperationalHistoryRepository }
   from '../src/application/ports/operation-history.js';
+import { pendingReview } from '../test/fixtures/mission-builders.js';
+import { DEFAULT_CONFIGURATION } from '../src/application/ports/configuration.js';
+import { missionId } from '../src/domain/mission.js';
 import { git as realGit, type GitOptions, type GitResult } from '../src/adapters/git/git.js';
 
 /** Declared bound for one historical analytics completion or refresh. */
@@ -39,8 +42,8 @@ export const ANALYTICS_REFRESH_LIMIT_MS = 3_000;
 export const STEADY_OBSERVER_RSS_LIMIT_MIB = 512;
 
 export interface AnalyticsMeasurement {
-  readonly workload: { readonly missions: number; readonly repairRows: number; readonly repairFingerprintChars: number;
-    readonly missionWorktrees: number };
+  readonly workload: { readonly missions: number; readonly reviewedMissions: number; readonly repairRows: number;
+    readonly repairFingerprintChars: number; readonly missionWorktrees: number };
   readonly builds: readonly { readonly label: string; readonly ms: number; readonly freshness: string | null;
     readonly reason: string | null;
     readonly rows: number; readonly bytes: number; readonly compactRepairRows: number; readonly queries: number;
@@ -135,7 +138,7 @@ function instrumentDatabase(db: SqliteDatabaseAdapter, counts: ReadCounts): Sqli
   return wrapped;
 }
 
-function instrumentHistory(repo: OperationalHistoryRepository, counts: ReadCounts): OperationalHistoryRepository {
+function instrumentHistory(repo: IdempotentOperationalHistoryRepository, counts: ReadCounts): IdempotentOperationalHistoryRepository {
   const tally = (rows: readonly OperationalHistoryEntry[]) => {
     counts.rows += rows.length;
     for (const row of rows) {
@@ -144,7 +147,7 @@ function instrumentHistory(repo: OperationalHistoryRepository, counts: ReadCount
     }
     return rows;
   };
-  const wrapped: OperationalHistoryRepository = {
+  const wrapped: IdempotentOperationalHistoryRepository = {
     findAll: () => counts.timed('history.findAll', () => repo.findAll(), r => r.length),
     findByTypes: types => counts.timed('history.findByTypes', () => repo.findByTypes!(types), r => r.length).then(tally),
     revisionForTypes: types => counts.timed('history.revisionForTypes', () => repo.revisionForTypes!(types)),
@@ -156,6 +159,8 @@ function instrumentHistory(repo: OperationalHistoryRepository, counts: ReadCount
     findByTypeForMission: (type, id) => counts.timed(`history.findByTypeForMission.${type}`,
       () => repo.findByTypeForMission!(type, id), r => r.length).then(tally),
     append: entry => repo.append(entry),
+    // The board's policy preview needs the idempotent writer its production history repository provides.
+    appendIdempotent: (entry, key) => repo.appendIdempotent(entry, key),
     clear: () => repo.clear(),
   };
   return wrapped;
@@ -183,8 +188,17 @@ async function measure(): Promise<AnalyticsMeasurement> {
     const { db } = await initOperatorState({ homeDir: seeded.home });
     const counted = instrumentDatabase(db, counts);
     const history = instrumentHistory(new SqliteOperationalHistoryRepository(counted), counts);
+    // Every open Mission on a checkout is reviewed, so each build evaluates the policy preview once per such Mission.
+    const store = new SqliteMissionStore(counted);
+    let reviewed = 0;
+    for (let index = 1; index <= missions && reviewed < workload.missionWorktrees; index++) {
+      const loaded = await store.load(missionId(`task-${9000 + index}`));
+      if (loaded.kind !== 'found' || loaded.mission.status !== 'active') { continue; }
+      await store.save({ ...loaded.mission, status: 'review', review: pendingReview(loaded.mission.id) }, loaded.version);
+      reviewed += 1;
+    }
     const board = composeBoardProjection({
-      rootDir: seeded.root, missionStore: new SqliteMissionStore(counted), database: counted, gitFn: instrumentGit(counts),
+      rootDir: seeded.root, configuration: DEFAULT_CONFIGURATION, missionStore: store, database: counted, gitFn: instrumentGit(counts),
       repositoryId: repositoryId('repository'), blocklistRepo: new SqliteBlocklistRepository(counted),
       historyRepo: history, laneEventRepo: new SqliteBoardLaneEventRepository(counted),
       usageRepo: new SqliteUsageRepository(counted), knownAgentFamilies: [agentFamily('codex')],
@@ -213,7 +227,7 @@ async function measure(): Promise<AnalyticsMeasurement> {
       eventData: JSON.stringify({ repositoryId: 'repository', missionId: 'task-9001', state: 'passed' }) });
     await run('warm-refresh');
     return {
-      workload: { missions, repairRows: workload.repairRows!, repairFingerprintChars: workload.repairFingerprintChars!,
+      workload: { missions, reviewedMissions: reviewed, repairRows: workload.repairRows!, repairFingerprintChars: workload.repairFingerprintChars!,
         missionWorktrees: seeded.worktrees },
       builds: samples,
       coldAnalyticsMs: samples[0]!.ms,

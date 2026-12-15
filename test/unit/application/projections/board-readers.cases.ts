@@ -280,16 +280,19 @@ test('BoardProjectionBuilder preserves populated reviews and projects a human tu
     [ids[3], { review: approvedReview, approval: { subject: approvedSubject, approvedAt: '2026-08-23T09:00:00.000Z' } }],
   ]);
   let batchCalls = 0;
+  const previewed: string[] = [];
   const missions = ids.map((id) => ({ id, repositoryId: repo, title: id, labels: missionLabels([]), status: 'review' as const, closedAt: null, assignee: agentFamily('custom'), checkpoints: [], review: null, netEngineeringLines: null }));
   const builder = new BoardProjectionBuilder(
     makeMissionAdapter(missions),
     { async loadReviews(requested) { batchCalls += 1; assert.deepEqual(requested, ids); return reviews; } },
     makeGateAdapter(), makeAgentAdapter(), makeGitAdapter(), makeOperationLogAdapter(),
+    { policyPreview: async mission => { previewed.push(mission.id); return { action: mission.id === ids[3] ? 'human' : 'agent', failure: null }; } },
   );
 
   const projection = await builder.build();
   const cards = new Map(projection.stages.flatMap((stage) => stage.cards).map((card) => [card.id, card]));
   assert.equal(batchCalls, 1);
+  assert.deepEqual(previewed, ids.slice(1), 'one preview per open reviewed Mission; a Mission without a review is not previewed');
   assert.equal(cards.get(ids[0])?.reviewRound, null);
   assert.equal(cards.get(ids[1])?.reviewPhase, 'reviewing');
   assert.equal(cards.get(ids[1])?.reviewHistory[0].reviewer, agentFamily('codex'));
@@ -304,13 +307,13 @@ test('BoardProjectionBuilder preserves populated reviews and projects a human tu
   assert.equal(cards.get(ids[3])?.pullRequest?.id, '42');
   assert.equal(cards.get(ids[3])?.reviewApproved, true);
   assert.deepEqual(cards.get(ids[3])?.humanReviewDue, {
-    reason: 'agent-review-approved',
-    detail: 'Human review is due because agent review approved the current change.',
+    reason: 'policy-selected',
+    detail: 'Human review is due because the verification policy selected it.',
   });
   const humanAttention = projection.attentionQueue.find(item => item.missionId === ids[3]);
   assert.deepEqual(humanAttention?.reason, {
-    kind: 'human-review', reason: 'agent-review-approved',
-    detail: 'Human review is due because agent review approved the current change.',
+    kind: 'human-review', reason: 'policy-selected',
+    detail: 'Human review is due because the verification policy selected it.',
   });
   assert.equal(humanAttention?.action, null, 'lead and board automation cannot manufacture the human verdict');
   assert.equal(cards.get(ids[3])?.commands.find(({ command }) => command === 'integrate')?.enabled, true);

@@ -19,9 +19,7 @@ import { checkoutTestTmpdir, linkSharedTsxCache, planTestScratch, selectCoverage
 import { assertValidTestLayout } from './lib/test-layout-validation.js';
 import { MEMORY_BOUNDARY_ENV, MEMORY_LIMIT_ENV, classifyWorkload, formatBreachReport, MEMORY_SCOPE_ENV, resolveMemoryBoundaryPolicy } from '../src/adapters/process/test-memory-policy.js';
 import { assertRunnerHealth, RunnerHealthError, RUNNER_HEALTH_EXIT_STATUS, defaultUserRuntimeDir, forgetScope, scopeCgroupDir, scopeResult, watchScope, wrapInScope } from '../src/adapters/process/test-memory-cgroup.js';
-import { KUB2_WHOLE_BATCH, tryCoveredEarlyCi } from './lib/covered-early-ci-runner.js';
-import { selectEarlyCiHost } from './lib/early-ci-host.js';
-import { KUB2_OPT_IN } from './lib/covered-early-ci.js';
+import { earlyCiOffloadEligible, selectEarlyCiHost } from './lib/early-ci-host.js';
 import { finishCoveredShard, SHARD_ARG, SHARD_NATIVE_LCOV, SHARD_PROFILE, SHARD_QUEUED_START_TIMEOUT_MS, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, waitForShardFile } from './lib/covered-shard-result.js';
 import { localTestWorkloadAdmission, LOCAL_TEST_WORKLOAD_ENV } from './lib/local-test-workload.js';
 
@@ -59,7 +57,7 @@ const coverageEnabled = process.env.PARALLIX_TEST_COVERAGE === '1'
   || process.env.PARALLIX_TEST_COVERAGE === 'true';
 const incomingArgs = process.argv.slice(2);
 const shardFlag = incomingArgs[0];
-const shardWorkers = shardFlag === `${SHARD_ARG}=5` ? 5 : shardFlag === `${SHARD_ARG}=4` ? 4 : undefined;
+const shardWorkers = shardFlag === `${SHARD_ARG}=4` ? 4 : undefined;
 const shardDir = shardWorkers !== undefined ? process.env[SHARD_RESULT_DIR] : undefined;
 if (shardWorkers !== undefined && (!shardDir || !coverageEnabled || incomingArgs.length < 2)) {
   throw new Error('Covered CI shard is missing coverage, result destination or suite assignment');
@@ -121,19 +119,11 @@ try {
   process.exit(RUNNER_HEALTH_EXIT_STATUS);
 }
 
-const wholeKub2 = memoryPolicy.mode === 'cgroup' && !onGitHubActions() && plan.coveredEarlyCi &&
-  parallixCheckout && process.env[KUB2_OPT_IN] === '1' && process.env[KUB2_WHOLE_BATCH] === '1' &&
-  process.env[LOCAL_TEST_WORKLOAD_ENV] === '1';
-try {
-  if (!wholeKub2 && memoryPolicy.mode === 'cgroup' && await tryCoveredEarlyCi(plan, onGitHubActions(), coverageDestination, parallixCheckout)) {
-    process.exit(0);
-  }
-} catch (error) {
-  console.error(error);
-  const shardHealthFailure = error instanceof AggregateError
-    && error.errors.some(failure => failure?.status === RUNNER_HEALTH_EXIT_STATUS);
-  process.exit(parallixCheckout && shardHealthFailure ? RUNNER_HEALTH_EXIT_STATUS : 1);
-}
+const offloadEarlyCi = earlyCiOffloadEligible({
+  cgroup: memoryPolicy.mode === 'cgroup', hosted: onGitHubActions(),
+  coveredEarlyCi: plan.coveredEarlyCi, parallixCheckout,
+  timingProfile: Boolean(process.env[PROFILE_ENV]?.trim()),
+});
 if (shardRawDir) { fs.mkdirSync(shardRawDir); }
 const nodeArgsWithCoverage = coverageEnabled
   ? withCoverageReporters(nodeArgs, coverageDestination)
@@ -271,10 +261,9 @@ if (runsIntegrationSuite && fs.existsSync(path.join(testRoot, 'fixtures', 'workf
 runnerRoots.prepareChild();
 if (shardDir && process.env[SHARD_WAIT_FOR_START] === '1') {
   fs.writeFileSync(path.join(shardDir, 'admitted'), '', { flag: 'wx' });
-  const queued = process.env.PARALLIX_KUB2_WAIT_FOR_SLOT === 'wait';
-  await waitForShardFile(path.join(shardDir, 'start'), undefined, queued ? SHARD_QUEUED_START_TIMEOUT_MS : undefined);
+  await waitForShardFile(path.join(shardDir, 'start'), undefined, SHARD_QUEUED_START_TIMEOUT_MS);
 }
-const placement = wholeKub2 ? await selectEarlyCiHost(plan, coverageDestination, operatorHome, admitWorkstation) : null;
+const placement = offloadEarlyCi ? await selectEarlyCiHost(plan, coverageDestination, operatorHome, admitWorkstation) : null;
 if (placement?.kind === 'remote') {
   try { await placement.run(); } finally { cleanupRunnerOwnedRoots(); }
   process.exit(0);
@@ -282,6 +271,7 @@ if (placement?.kind === 'remote') {
 const localWorkload = placement ? placement.workload : await admitWorkstation();
 if (localWorkload?.slot.signal.aborted) {
   await localWorkload.release();
+  await placement?.settled;
   cleanupRunnerOwnedRoots();
   localWorkload.slot.signal.throwIfAborted();
 }
@@ -296,8 +286,6 @@ const child = spawn(launch.command, launch.args, {
     ...process.env,
     ...localWorkload?.slot.environment,
     [LOCAL_TEST_WORKLOAD_ENV]: '',
-    [KUB2_WHOLE_BATCH]: '',
-    [KUB2_OPT_IN]: '',
     ...(shardRawDir ? { NODE_V8_COVERAGE: shardRawDir, [SHARD_RESULT_DIR]: '', [SHARD_WAIT_FOR_START]: '' } : {}),
     ...(launch.unit !== null ? { [MEMORY_SCOPE_ENV]: launch.unit } : {}),
     // Coverage is a reporting profile for the pre-integration population.
@@ -399,6 +387,7 @@ child.on('error', async (error) => {
   clearTimeout(watchdog);
   await leaseBinding;
   await localWorkload?.release();
+  await placement?.settled;
   cleanupRunnerOwnedRoots();
   throw error;
 });
@@ -420,6 +409,7 @@ child.on('close', async (code, signal) => {
   }
   const bindingFailure = await leaseBinding;
   await localWorkload?.release();
+  await placement?.settled;
   if (bindingFailure) {
     cleanupRunnerOwnedRoots();
     console.error(bindingFailure.error);

@@ -9,7 +9,8 @@ import { runPhaseGates } from '../../../src/adapters/config/repository-gates.js'
 import { runPreReviewGate } from '../../../src/adapters/review/review-gate-handling.js';
 import { readActiveVerificationProof } from '../../../src/adapters/verification/active-verification-proof.js';
 import { VerificationGateEvidenceReader } from '../../../src/adapters/verification/gate-evidence-reader.js';
-import { createIntegrationVerificationEvidencePort, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
+import { verificationInputIdentity } from '../../../src/adapters/verification/active-verification-identity.js';
+import { createIntegrationVerificationEvidencePort, readIntegrationGateResult, readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import runWorkflow, {
   captureVerifiedTreeProof,
 } from '../../../src/adapters/verification/verification.js';
@@ -92,7 +93,7 @@ for (const scenario of ['green', 'partial', 'failed', 'uncovered']) {
     try {
       const command = 'printf x >> .git/all-runs';
       const gates = ['docs', 'build', 'unit'].map((key, order) => ({ key, order, command: 'true' }));
-      initCommittedRepository(root, { 'workflow.config.json': JSON.stringify({ adapters: {
+      const repo = initCommittedRepository(root, { 'workflow.config.json': JSON.stringify({ adapters: {
         verification: { command, defaultArea: 'all', integrationCoverage: {
           command, checks: { docs: ['docs'], build: ['build'], unit: [scenario === 'uncovered' ? 'absent' : 'unit'] },
         } }, gates: { preIntegration: gates },
@@ -106,7 +107,16 @@ for (const scenario of ['green', 'partial', 'failed', 'uncovered']) {
       assert.equal(result.ok, scenario !== 'failed');
       const proof = readActiveVerificationProof(command, root, { configuration });
       assert.equal(proof.ok, scenario === 'green');
-      if (scenario === 'green') {
+      if (proof.ok) {
+        assert.ok('run' in proof.proof);
+        const revision = repo.git('rev-parse', 'HEAD').trim();
+        const { run } = proof.proof;
+        const observed = readIntegrationGateRun(root, configuration);
+        assert.deepEqual([proof.proof.revision, proof.proof.verifiedCommit, proof.proof.coveredCommit], Array(3).fill(revision));
+        assert.deepEqual([observed?.revision, observed?.gateRunId, observed?.startedAt, observed?.finishedAt],
+          [revision, run.gateRunId, run.startedAt, run.finishedAt]);
+        assert.deepEqual([observed?.status, observed?.current, observed?.attempt, observed?.owner], ['passed', true, null, null]);
+        assert.ok(run.inputIdentity && run.scope && run.toolchain && run.finishedAt);
         const previous = process.cwd();
         try { process.chdir(root); assert.equal((await runWorkflow(['all'], { configuration, log: () => {} })).status, 0); }
         finally { process.chdir(previous); }
@@ -123,8 +133,9 @@ for (const scenario of ['green', 'partial', 'failed', 'uncovered']) {
   });
 }
 
+const absentReceipt = ['missing-run-start', 'missing-revision', 'conflicting-revision', 'conflicting-input-revision'];
 for (const scenario of ['bookkeeping', 'source', 'test', 'config', 'manifest', 'dirty', 'malformed', 'partial-record',
-  'failed-record', 'toolchain', 'git-failure', 'failed-retry', 'partial-retry', 'mid-gate-change', 'foreign-scope']) {
+  'failed-record', 'toolchain', 'git-failure', 'failed-retry', 'partial-retry', 'mid-gate-change', 'foreign-scope', ...absentReceipt]) {
   test('integration-backed verification invalidation: ' + scenario + ' (TASK-2740)', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'integration-invalidation-'));
     try {
@@ -150,14 +161,21 @@ for (const scenario of ['bookkeeping', 'source', 'test', 'config', 'manifest', '
       } else if (scenario === 'malformed') { fs.writeFileSync(file, '{'); }
       else if (scenario === 'git-failure') {
         // A well-shaped but unavailable revision forces the real diff boundary to fail.
-        const proof = JSON.parse(original); proof.verifiedCommit = proof.coveredCommit = 'a'.repeat(40);
+        const proof = JSON.parse(original);
+        proof.revision = proof.verifiedCommit = proof.coveredCommit = 'a'.repeat(40);
+        proof.run.inputIdentity = verificationInputIdentity(proof.run.scope, proof.inputFingerprint, proof.revision);
         fs.writeFileSync(file, JSON.stringify(proof));
-      } else if (['partial-record', 'failed-record', 'toolchain', 'foreign-scope'].includes(scenario)) {
+      } else if (['partial-record', 'failed-record', 'toolchain', 'foreign-scope', ...absentReceipt].includes(scenario)) {
         const proof = JSON.parse(original);
         if (scenario === 'partial-record') { proof.outcomes.pop(); }
         if (scenario === 'failed-record') { proof.outcomes[0].exitCode = 7; }
-        if (scenario === 'toolchain') { proof.toolchain = 'changed'; }
-        if (scenario === 'foreign-scope') { proof.scope = 'another-mission'; }
+        if (scenario === 'toolchain') { proof.toolchain = proof.run.toolchain = 'changed'; }
+        if (scenario === 'foreign-scope') { proof.scope = 'a'.repeat(64); }
+        // The writer always stores run.startedAt, so a passed proof without it is absent evidence (TASK-2884).
+        if (scenario === 'missing-run-start') { delete proof.run.startedAt; }
+        if (scenario === 'missing-revision') { delete proof.revision; }
+        if (scenario === 'conflicting-revision') { proof.coveredCommit = 'a'.repeat(40); }
+        if (scenario === 'conflicting-input-revision') { proof.revision = proof.verifiedCommit = proof.coveredCommit = 'a'.repeat(40); }
         fs.writeFileSync(file, JSON.stringify(proof));
       } else if (scenario === 'failed-retry') {
         assert.equal((await runPhaseGates('integration', { ...options,
@@ -169,6 +187,10 @@ for (const scenario of ['bookkeeping', 'source', 'test', 'config', 'manifest', '
           fs.appendFileSync(path.join(root, 'src/input.ts'), '// changed while running\n');
           return { status: 0, stdout: '', stderr: '' };
         } });
+      }
+      if (absentReceipt.includes(scenario)) {
+        assert.equal(readIntegrationGateResult(root), null);
+        assert.equal(readIntegrationGateRun(root), null);
       }
       const reusable = readActiveVerificationProof(command, root);
       assert.equal(reusable.ok, scenario === 'bookkeeping');

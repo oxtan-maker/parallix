@@ -14,7 +14,7 @@ import type { IntegrationMissionServices, IntegrationMissionServicesFactory } fr
 import type { IntegrateWorkflowPorts, IntegrationGateRunRecord } from '../ports/integrate-workflow.js';
 import type { RetainedTestsFailure } from '../ports/verification-policy.js';
 import type { LiveMissionExecutionContext, MissionExecutionContext } from '../ports/mission-execution-context.js';
-import { fixedVerificationNextAction } from '../verification-policy/fixed-next-action.js';
+import { verificationHardStop, verificationHardStopFacts } from '../verification-policy/hard-stop.js';
 import type { IntegrationContext, IntegrationContextOptions } from './context.js';
 import type { GateStepRequest, IntegrationTestsVerdict } from './gates.js';
 import { IntegrationStopsForHuman } from './review-before-integration.js';
@@ -247,7 +247,9 @@ type PreparedTestsAction = {
 
 /** The lifecycle guard for a policy-selected run: never during repair, intervention, a recorded blocker or a closed lane. */
 function lifecycleAllowsTests(mission: Mission): boolean {
-  return fixedVerificationNextAction({ mission, policySelection: 'tests' }).kind === 'tests';
+  const facts = verificationHardStopFacts({ mission });
+  return verificationHardStop(facts) === null && !facts.checkpointRepairPending
+    && (facts.status === 'review' || facts.status === 'active' || facts.status === 'integration') && facts.reviewPhase !== 'fixing';
 }
 
 /** A tests action reports coverage blockers to its caller without mutating review authority. */

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
@@ -10,6 +10,7 @@ import type { ReviewAgentLaunch, ReviewLoopRequest } from '../../../src/applicat
 import type { PullRequestReference } from '../../../src/domain/review.js';
 import { fakeProvider, fakeReviewLoopPorts } from '../../helpers/review-loop-ports.js';
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
+import { registerFixtureCleanup } from '../../helpers/fixture-cleanup.js';
 const forgejo = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
 const reviewAdapter = mockModule<typeof import('../../../src/adapters/review/review-adapter.js')>('../../../src/adapters/review/review-adapter.js', import.meta.url);
 const reviewLoopModule = mockModule<typeof import('../../../src/adapters/review/review-loop.js')>('../../../src/adapters/review/review-loop.js', import.meta.url);
@@ -237,8 +238,9 @@ test('Forgejo PR round sync: no push when CHANGES_MADE but hasNewCommittedChange
 // Real-Git reproduction (SC1–SC3): the bound Forgejo provider and the real
 // branch HEAD drive the round-boundary publication into a bare review remote.
 // ---------------------------------------------------------------------------
-function realGitWorktree(slug: string, prefix: string, withRemote: boolean) {
+function realGitWorktree(slug: string, prefix: string, withRemote: boolean, t?: TestContext) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (t) { registerFixtureCleanup(t, () => fs.rmSync(tmpDir, { recursive: true, force: true })); }
   const branch = `mission/${slug}`;
   const sh = (cmd: string, cwd: string) => childProcess.execSync(cmd, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
   const remoteDir = path.join(tmpDir, 'remote.git');
@@ -259,6 +261,117 @@ function realGitWorktree(slug: string, prefix: string, withRemote: boolean) {
   }
   return { tmpDir, branch, sh, remoteDir, worktree };
 }
+
+function authenticatedReviewFixture(t: TestContext) {
+  const { sh, worktree, remoteDir, branch } = realGitWorktree(TEST_SLUG, 'forgejo-tracking-', true, t);
+  sh('git config core.hooksPath /dev/null', worktree);
+  const reviewUrl = 'http://127.0.0.1:1/parallix/fixture.git';
+  sh(`git remote set-url review ${reviewUrl}`, worktree);
+  for (const url of [reviewUrl, 'http://human:token@127.0.0.1:1/parallix/fixture.git']) {
+    sh(`git config --add url.file://${remoteDir}.insteadOf ${url}`, worktree);
+  }
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({
+    adapters: { review: { provider: 'forgejo', baseUrl: 'http://127.0.0.1:1', repo: 'parallix/fixture' } },
+  }));
+  return {
+    branch,
+    worktree,
+    remoteDir,
+    local: (command: string) => sh(`git ${command}`, worktree),
+    bare: (command: string) => sh(`git ${command}`, remoteDir),
+    push: (source: string, destination: string, options: { force?: boolean } = {}) =>
+      forgejo.pushReviewRef(source, destination, worktree, { user: 'human', token: 'token', ...options }),
+  };
+}
+
+test('TASK-2896: an abbreviated commit creates and repairs tracking for a hidden branch', (t) => {
+  const { local, bare, push, branch } = authenticatedReviewFixture(t);
+  const older = local('rev-parse HEAD');
+  local('commit --allow-empty -m Advance');
+  bare('config uploadpack.hideRefs refs/heads/topic');
+  local(`branch topic ${branch}`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    local('update-ref -d refs/remotes/review/topic');
+    const result = push(older.slice(0, 12), 'refs/heads/topic');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(local('rev-parse refs/remotes/review/topic'), older);
+    assert.equal(bare('rev-parse refs/heads/topic'), older);
+    assert.notEqual(local('rev-parse refs/heads/topic'), older);
+  }
+});
+
+test('TASK-2896: a partial wildcard tracks only the destinations selected by receive-pack', (t) => {
+  const { local, bare, push } = authenticatedReviewFixture(t);
+  const tip = local('rev-parse HEAD');
+  local('branch release-one');
+  bare('config uploadpack.hideRefs refs/heads/copied/one');
+  bare(`update-ref refs/heads/copied/side ${tip}`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    local('update-ref -d refs/remotes/review/copied/one');
+    const result = push('refs/heads/release-*', 'refs/heads/copied/*');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(local('rev-parse refs/remotes/review/copied/one'), tip);
+    assert.equal(bare('rev-parse refs/heads/copied/one'), tip);
+    assert.equal(local("for-each-ref --format='%(refname)' refs/remotes/review/copied"), 'refs/remotes/review/copied/one');
+  }
+});
+
+test('TASK-2896: the selected source survives the pre-push hook moving its branch', (t) => {
+  const { local, bare, push, worktree, branch } = authenticatedReviewFixture(t);
+  const selected = local('rev-parse HEAD');
+  const moved = local('commit-tree HEAD^{tree} -p HEAD -m Move');
+  const hook = path.join(worktree, '.git', 'hooks', 'pre-push');
+  fs.writeFileSync(hook, `#!/bin/sh\nread -r local_ref rest\ntest "$local_ref" = "refs/heads/${branch}" || exit 1\ngit update-ref "$local_ref" ${moved}\n`, { mode: 0o755 });
+  local('config --unset core.hooksPath');
+  bare('config uploadpack.hideRefs refs/heads/topic');
+  const result = push(branch, 'refs/heads/topic');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(local('rev-parse HEAD'), moved);
+  assert.equal(local('rev-parse refs/remotes/review/topic'), selected);
+  assert.equal(bare('rev-parse refs/heads/topic'), selected);
+});
+
+test('TASK-2896: a hidden remote tag retains Git namespace and object selection', (t) => {
+  const { local, bare, push, branch } = authenticatedReviewFixture(t);
+  bare('tag topic refs/heads/' + branch);
+  bare('config uploadpack.hideRefs refs/tags/topic');
+  local('commit --allow-empty -m Advance');
+  local('tag -a annotated -m Annotated');
+  const result = push(branch, 'topic', { force: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(bare('rev-parse refs/tags/topic'), local('rev-parse HEAD'));
+  assert.equal(bare('for-each-ref refs/heads/topic'), '');
+  assert.equal(local('for-each-ref refs/remotes/review/topic'), '');
+  const rejected = push(local('rev-parse refs/tags/annotated').slice(0, 12), 'refs/heads/topic');
+  assert.notEqual(rejected.status, 0);
+  assert.equal(bare('for-each-ref refs/heads/topic'), '');
+});
+
+test('TASK-2896: a symbolic tracking ref is replaced without changing its local target', (t) => {
+  const { local, push, branch } = authenticatedReviewFixture(t);
+  const published = local('rev-parse HEAD');
+  local('commit --allow-empty -m Unpublished');
+  const unpublished = local('rev-parse HEAD');
+  local(`symbolic-ref refs/remotes/review/topic refs/heads/${branch}`);
+  const result = push(published, 'refs/heads/topic');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(local('rev-parse HEAD'), unpublished);
+  assert.equal(local('rev-parse refs/remotes/review/topic'), published);
+  assert.equal(local("for-each-ref --format='%(symref)' refs/remotes/review/topic"), '');
+  assert.equal(local('for-each-ref refs/parallix/review-push'), '');
+});
+
+test('TASK-2896: publication returns Git’s pre-receive rejection reason', (t) => {
+  const { bare, local, remoteDir, worktree, branch } = authenticatedReviewFixture(t);
+  const published = bare(`rev-parse refs/heads/${branch}`);
+  fs.writeFileSync(path.join(remoteDir, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  local('commit --allow-empty -m Rejected');
+  const provider = boundProvider(worktree);
+  const result = provider.publishRevision();
+  assert.equal(result?.ok, false);
+  assert.match(result?.detail ?? '', /pre-receive hook declined/);
+  assert.equal(local(`rev-parse refs/remotes/review/${branch}`), published);
+});
 
 /** The real provider and branch HEAD over fake ports for everything else. */
 function realGitLoop(slug: string, worktree: string, branch: string, reviews: string[], dispositions: string[], launch: (_launch: ReviewAgentLaunch) => void) {

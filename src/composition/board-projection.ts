@@ -49,6 +49,7 @@ import { SqliteIntegrationValidationReader } from '../adapters/sqlite/integratio
 import { VerificationGateEvidenceReader } from '../adapters/verification/gate-evidence-reader.js';
 import { VerificationGateObserver } from '../application/projections/gate-observation.js';
 import type { GateEvidenceReader } from '../application/ports/gate-evidence.js';
+import { createBoardPolicyPreview } from './review-start-observation.js';
 import { bindBoardReviewEntryAvailability } from './review-entry-availability.js';
 
 export interface BoardProjectionCompositionDeps {
@@ -409,6 +410,7 @@ function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherPro
       workflowOperations,
       reviewExecution: deps.reviewExecution,
       freshReviewCard,
+      policyPreview: createBoardPolicyPreview(deps, missionWorktree, path => topology?.headForWorktree(path) ?? null),
       reviewEntryBlock: bindBoardReviewEntryAvailability(missionWorktree, {
         configuration: deps.configuration, gitFn: deps.gitFn ?? undefined, launcherProbe, changeIdentityForMission,
         headForWorktree: path => topology?.headForWorktree(path) ?? null,

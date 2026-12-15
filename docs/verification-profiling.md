@@ -73,62 +73,36 @@ set `PARALLIX_INTEGRATION_TEST_CONCURRENCY` to an integer from 1 through 8.
 Invalid values use the automatic default. Set
 `PARALLIX_TEST_PROFILE` to a file path to collect per-suite timings.
 
-Routine repository integration runs locally with the existing npm commands and
-requires no SSH setup.
+Covered early integration CI run through the gate command
+(`npm run test:integration:ci:prebuilt`, which the
+Parallix pre-integration gate uses) offloads automatically. It needs no
+environment variable, configuration or special command: the SSH aliases `kub`
+and `kub2` are tried on every run, so a restart or host recovery needs no
+operator action. Other tiers and hosted CI run locally without probing a host.
 
-To persist the opt-in, add `export PARALLIX_KUB2_EARLY_CI=1` to the operator's
-shell startup file, such as `~/.profile` for Bash login shells, then open a
-fresh session. The Parallix pre-integration gate and
-`PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci` both inherit the setting.
+The runner prepares the whole batch on both hosts at once and runs it, once, on
+the first host that accepts it; the other host is released. The workstation
+slot is requested only after both hosts decline or neither accepts within two
+minutes, so an idle workstation never takes work from an available remote.
+Concurrent missions spread over the two hosts, since each host holds one test
+slot and releases it after the test processes settle, before coverage
+processing, result return and teardown. The gate output reports
+`selected host=<name>`, and for the workstation a `fallback=` reason per host,
+such as a busy slot, an unreachable host or an unclean checkout. Each later
+run reconsiders both hosts.
 
-The split requires a clean, committed Linux checkout and a compatible
-coverage runtime (Node 26.7 or later). Define `kub2` in the operator's SSH
-configuration with batch authentication and a known host key. Both hosts need
-matching architecture, a working user systemd memory boundary, `tar` and
-`zstd`. The workstation sends the checkout and build. kub2 verifies and
-reuses matching dependency and Node archives from
-`~/.cache/parallix/artifacts`, filling missing entries over SSH. Each run
-unpacks into its own temporary checkout. NFS can seed the artifact directory.
-Set `PARALLIX_KUB2_ARTIFACT_DIR` on the workstation to an operator-managed
-directory of digest-named Node archives to reuse a pinned toolchain without
-packing it for each invocation.
-
-The workstation runs the complement of the kub2 assignment. A busy or
-unavailable kub2 leaves the full run local before dispatch. After dispatch,
-a failed or missing shard result fails the gate without a local retry or
-partial coverage publication. The runner publishes integration coverage after
-both shards report matching inputs, complete suite manifests and fresh
-coverage. Unconfigured runs, hosted CI and other tiers run locally without
-probing kub2.
-
-For operator-local whole-batch scheduling, also set
-`PARALLIX_KUB2_WHOLE_BATCH=1` and set `PARALLIX_EARLY_CI_REMOTE_HOSTS=kub2,kub`
-to enable both SSH workers. With the host list unset, the opt-in uses
-`kub2` as its sole SSH worker. The pre-integration gate prepares the batch,
-waits for the workstation and configured SSH workers, and runs it once on
-the first available host. Each host holds one test slot and releases it
-after the test processes settle, before coverage processing, result return
-and teardown. To exercise the same scheduling from a clean, built checkout,
-run `PARALLIX_LOCAL_TEST_WORKLOAD=1 PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt`.
-
-With only `PARALLIX_KUB2_EARLY_CI=1` set, the pre-integration gate holds the
-workstation's shared test slot when it probes kub2 for the split. Changing
-the repository default requires a qualifying paired comparison with complete
-suite and coverage evidence.
-
-At `b62c34194`, splitting covered early CI across five local and four remote
-workers saved 11–15 seconds in three paired runs. All three splits produced the
-same source-line coverage and matched two of the three full-local controls. The
-remaining control hit 31 extra lines while reading the live process table in a
-suite that also ran locally in the split. Qualification requires identical
-per-process source-line hit sets within each pair. The variable control
-prevented that experiment from qualifying.
-
-Earlier experiments in `px-0086.02` and `px-0086.03` used revisions `51269c232`
-and `509ea6b26`. The three-worker and smaller remote-cohort covered splits lack
-verified coverage parity. The covered split on a second SSH worker failed or
-took longer. Plain splits showed no repeatable speedup, and the whole-lane
-SSH trials yielded no qualified route.
+A host qualifies with a clean, committed Linux checkout, a coverage runtime
+(Node 26.7 or later), batch SSH authentication with a known host key, matching
+architecture, a working user systemd memory boundary, `tar` and `zstd`.
+The workstation sends the checkout and build; the host verifies and reuses
+matching dependency and Node archives from `~/.cache/parallix/artifacts`,
+filling missing entries over SSH, and unpacks each run into its own temporary
+checkout. Archives idle for an hour beyond the twelve newest are pruned. A run
+that sets `PARALLIX_TEST_PROFILE` stays on the workstation, which writes the
+per-suite timing report. After dispatch, a failed or missing result fails the gate without a
+local retry or partial coverage publication. The runner publishes coverage only
+after the result reports matching inputs, a complete suite manifest and fresh
+coverage.
 
 To reference a retained experiment in subsequent command measurements, set
 `PARALLIX_VERIFICATION_PROFILE_REPORT` to its existing report path. FLOW and

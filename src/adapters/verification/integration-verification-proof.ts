@@ -18,8 +18,8 @@ import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { readJson, writeJson } from '../storage/storage.js';
 import { createActiveVerificationIdentity } from './active-verification-identity.js';
 import { verificationDigest } from './verification-proof-inputs.js';
-import type { Gate, Identity, Coverage, RunDisposition, RunStatus, RunMeta, Evidence, Outcome } from './integration-run-record.js';
-import { runRecord } from './integration-run-record.js';
+import type { Gate, Identity, Coverage, RunDisposition, RunStatus, RunMeta, RunRecord, Evidence, Outcome } from './integration-run-record.js';
+import { isRevision, runRecord, validatedRunRecord } from './integration-run-record.js';
 import { gateRunReport, publishReport, retainGateReportEvidence } from './integration-gate-run-report.js';
 
 interface Pending {
@@ -28,7 +28,6 @@ interface Pending {
   retainedPasses: readonly RetainedIntegrationGatePass[];
 }
 
-const REVISION = /^[a-f0-9]{40,64}$/;
 const RUN_FILE = 'integration-verification-proof.json';
 
 /** The workflow attempt that started the run, when one owns it. */
@@ -102,39 +101,35 @@ function prepareRunInputs(root: string, gates: readonly Gate[], configuration?: 
     plan: coverage && configured ? planDigest(configured, coverage) : null, snapshot };
 }
 
-type RetainedFailure = StoredRun & { revision: string; outcomes: Outcome[] };
-
-function isRetainedFailure(prior: StoredRun | null, id: string): prior is RetainedFailure {
-  return prior?.policy === 'integration-verification-v1' && prior.status === 'failed' && storedGateRunId(prior) === id
-    && typeof prior.revision === 'string' && REVISION.test(prior.revision) && Array.isArray(prior.outcomes);
+function writeRun(file: string, record: RunRecord): void {
+  if (!validatedRunRecord(record)) { throw new Error('Incomplete integration execution evidence'); }
+  writeJson(file, record, { mode: 0o600 });
 }
 
-function retainedFailureCoversCandidate(root: string, prior: RetainedFailure, current: Identity): boolean {
-  const stored = prior?.run;
-  if (!stored?.finishedAt || !Number.isFinite(Date.parse(stored.finishedAt)) || stored.toolchain !== current.toolchain
-    || stored.scope !== current.scope || typeof stored.inputIdentity !== 'string' || !/^[a-f0-9]{64}$/.test(stored.inputIdentity)) { return false; }
+function retainedFailureCoversCandidate(root: string, prior: RunRecord, current: Identity): boolean {
+  const stored = prior.run;
+  if (stored.toolchain !== current.toolchain || stored.scope !== current.scope || stored.inputIdentity === null) { return false; }
   return prior.revision === current.commit ? stored.inputIdentity === current.identity
-    : verificationEquivalentRevision(root, prior.revision, current.commit);
+    : stored.inputIdentity !== current.identity && verificationEquivalentRevision(root, prior.revision, current.commit);
 }
 
 /** Use only the named failure still occupying the run slot before this retry replaces it. */
 function retainedIntegrationPasses(root: string, file: string, id: string | undefined, current: Identity | null,
   gates: readonly Gate[], configured: readonly Gate[]): RetainedIntegrationGatePass[] {
   if (!id || !current) { return []; }
-  const prior = readJson<StoredRun>(file).data;
-  if (!isRetainedFailure(prior, id) || !retainedFailureCoversCandidate(root, prior, current)) { return []; }
+  const prior = validatedRunRecord(readJson(file).data);
+  if (prior?.status !== 'failed' || prior.run.gateRunId !== id
+    || !retainedFailureCoversCandidate(root, prior, current)) { return []; }
   const plan = normalizeGates(gates);
   if (!sameIntegrationGatePlan(gates, configured) || ![configured, prior.gates, prior.configured].every(candidate =>
-    candidate?.length === gates.length && isDeepStrictEqual(plan, normalizeGates(candidate)))) { return []; }
-  const outcomes = runOutcomes(prior);
-  const rawOutcomes = prior.outcomes;
+    candidate.length === gates.length && isDeepStrictEqual(plan, normalizeGates(candidate)))) { return []; }
   const revision = prior.revision;
   return gates.flatMap(({ key, command }) => {
-    const pass = outcomes.find(outcome => outcome.key === key);
-    if (rawOutcomes.filter(outcome => outcome?.key === key).length !== 1 || !pass || pass.command !== command || pass.result !== 'passed' || pass.exitCode !== 0
+    const pass = prior.outcomes.find(outcome => outcome.key === key);
+    if (!pass || pass.command !== command || pass.result !== 'passed' || pass.exitCode !== 0
       || pass.signal || pass.blockedBy?.length || pass.failureReason) { return []; }
     const origin = pass.reusedFrom ?? { gateRunId: id, revision, result: 'passed' as const };
-    return typeof origin.gateRunId === 'string' && origin.gateRunId && REVISION.test(origin.revision) && origin.result === 'passed'
+    return typeof origin.gateRunId === 'string' && origin.gateRunId && isRevision(origin.revision) && origin.result === 'passed'
       ? [{ key, command, exitCode: 0, result: 'passed', reusedFrom: origin }] : [];
   });
 }
@@ -153,7 +148,7 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
   const output = result.stdout.trim();
   const separator = output.lastIndexOf('\n');
   const revision = output.slice(separator + 1);
-  if (result.status !== 0 || separator < 1 || !REVISION.test(revision)) { return null; }
+  if (result.status !== 0 || separator < 1 || !isRevision(revision)) { return null; }
   const file = path.resolve(root, output.slice(0, separator).trim());
   // Completed rebases can carry this run only when Git records them.
   try { ensureRebaseCompletionRecorder(root, { writeJson }); } catch { /* unusual layouts keep ordinary reruns */ }
@@ -161,10 +156,10 @@ function beginIntegrationRun(root: string, gates: readonly Gate[], configuration
     const { snapshot, ...inputs } = prepareRunInputs(root, gates, configuration);
     const current = runIdentity(root, gates, configuration, snapshot);
     const pending: Pending = {
-      root, file, gates, ...inputs, revision, run: startedRun(current, configuration, owner),
+      root, file, gates, ...inputs, revision, run: startedRun(current?.commit === revision ? current : null, configuration, owner),
       retainedPasses: current?.commit === revision ? retainedIntegrationPasses(root, file, retainedFailedRunId, current, gates, inputs.configured) : [],
     };
-    writeJson(file, runRecord(pending, 'running', pending.run, []), { mode: 0o600 });
+    writeRun(file, runRecord(pending, 'running', pending.run, []));
     return pending;
   } catch {
     // Prior evidence must not survive a run that could not be recorded.
@@ -185,11 +180,11 @@ export function recordEmptyIntegrationPass(root: string, configuration?: Paralli
     const output = result.stdout.trim();
     const separator = output.lastIndexOf('\n');
     const revision = output.slice(separator + 1);
-    if (result.status !== 0 || separator < 1 || !REVISION.test(revision)) { return false; }
+    if (result.status !== 0 || separator < 1 || !isRevision(revision)) { return false; }
     const file = path.resolve(root, output.slice(0, separator).trim());
     const current = runIdentity(root, [], configuration);
-    const run = { ...startedRun(current, configuration, owner), finishedAt: new Date().toISOString() };
-    writeJson(file, runRecord({ revision, gates: [], configured: [] }, 'passed', run, []), { mode: 0o600 });
+    const run = { ...startedRun(current?.commit === revision ? current : null, configuration, owner), finishedAt: new Date().toISOString() };
+    writeRun(file, runRecord({ revision, gates: [], configured: [] }, 'passed', run, []));
     return true;
   } catch { return false; }
 }
@@ -197,33 +192,35 @@ export function recordEmptyIntegrationPass(root: string, configuration?: Paralli
 function reusableEvidence(pending: Pending, outcomes: readonly Outcome[], finishedAt: string,
   configuration?: ParallixConfiguration): Evidence | null {
   const { identity, coverage, plan } = pending;
-  if (identity === null || coverage === null || plan === null || !successfulOutcomes(pending, outcomes)) { return null; }
+  if (identity?.commit !== pending.revision || !pending.run.inputIdentity
+    || coverage === null || plan === null || !successfulOutcomes(pending, outcomes)) { return null; }
   const current = createActiveVerificationIdentity(coverage.command, pending.root, { configuration });
   if (!current.ok || current.identity !== identity.identity) { return null; }
-  return { policy: 'integration-verification-v1', scope: current.scope,
+  const record = runRecord(pending, 'passed', { ...pending.run, finishedAt },
+    outcomes.map(({ key, command, exitCode, reusedFrom }) =>
+      ({ key, command, exitCode, ...(reusedFrom ? { result: 'passed' as const, reusedFrom } : {}) })));
+  return { ...record, scope: current.scope,
     inputFingerprint: current.inputFingerprint, toolchain: current.toolchain,
     verifiedCommit: current.commit, coveredCommit: current.commit, verifiedAt: finishedAt,
-    status: 'passed', plan, checks: coverage.checks,
-    outcomes: outcomes.map(({ key, command, exitCode, reusedFrom }) =>
-      ({ key, command, exitCode, ...(reusedFrom ? { result: 'passed' as const, reusedFrom } : {}) })),
-    run: { ...pending.run, finishedAt } };
+    status: 'passed', plan, checks: coverage.checks };
 }
 
 function finishIntegrationRun(pending: Pending, outcomes: readonly Outcome[], disposition: RunDisposition,
   finishedAt: string, sameInputs: boolean, configuration?: ParallixConfiguration): boolean | null {
   try {
-    const active = readJson<StoredRun>(pending.file).data;
-    if (active?.status !== 'running' || storedGateRunId(active) !== pending.run.gateRunId) { return null; }
+    const active = validatedRunRecord(readJson(pending.file).data);
+    if (active?.status !== 'running' || active.run.gateRunId !== pending.run.gateRunId
+      || active.revision !== pending.revision) { return null; }
     const evidence = disposition === 'passed' ? reusableEvidence(pending, outcomes, finishedAt, configuration) : null;
     if (evidence) {
-      writeJson(pending.file, evidence, { mode: 0o600 });
+      writeRun(pending.file, evidence);
       return true;
     }
     // A run that is not reusable success evidence still settles: its per-gate
     // outcomes are what the board reports, and an unsettled record is what it
     // reports as running.
     const run = { ...pending.run, finishedAt, inputIdentity: sameInputs ? pending.run.inputIdentity : null };
-    writeJson(pending.file, runRecord(pending, disposition, run, outcomes), { mode: 0o600 });
+    writeRun(pending.file, runRecord(pending, disposition, run, outcomes));
     return false;
   } catch { return null; }
 }
@@ -237,83 +234,26 @@ export interface IntegrationGateRun {
   readonly gateRunId: string | null;
   readonly attempt: string | null;
   readonly owner: IntegrationRunOwner | null;
-  /** Older proofs can have an observation time without a recorded executor start. */
-  readonly startedAt?: string;
+  readonly startedAt: string;
   readonly finishedAt: string | null;
   readonly revision: string;
   readonly gates: readonly Gate[];
-  /** Every gate configured for this run, whether or not it executed; equals `gates` for records written before this field existed. */
+  /** Every gate configured for this run, whether or not it executed. */
   readonly configured: readonly Gate[];
   readonly outcomes: readonly Outcome[];
 }
 
-interface StoredRun {
-  policy?: unknown; status?: RunStatus; run?: Partial<RunMeta>; revision?: string;
-  coveredCommit?: string; verifiedAt?: string; gates?: Gate[]; configured?: Gate[]; outcomes?: Outcome[];
-}
-function validStatus(status: unknown): status is RunStatus {
-  return status === 'running' || status === 'passed' || status === 'failed' || status === 'cancelled';
-}
-function runOutcomes(data: StoredRun): Outcome[] {
-  return (Array.isArray(data.outcomes) ? data.outcomes : []).filter((outcome): outcome is Outcome =>
-    !!outcome && typeof outcome.key === 'string' && typeof outcome.command === 'string'
-    && (outcome.exitCode === null || typeof outcome.exitCode === 'number')
-    && (outcome.result === undefined || ['passed', 'failed', 'blocked', 'cancelled'].includes(outcome.result)));
-}
-function runGates(data: StoredRun, outcomes: Outcome[]): Gate[] {
-  const gates = (Array.isArray(data.gates) ? data.gates : []).filter((gate): gate is Gate =>
-    !!gate && typeof gate.key === 'string' && typeof gate.command === 'string');
-  return (gates.length ? gates : outcomes).map(({ key, command }) => ({ key, command }));
-}
-
-/**
- * The plan the run itself was started against. Reading the current checkout
- * instead would let a later config edit drop the prior run's keys and credit
- * gates it never had on the revision it tested.
- */
-function runConfiguredPlan(data: StoredRun, observed: Gate[]): Gate[] {
-  const configured = (Array.isArray(data.configured) ? data.configured : []).filter((gate): gate is Gate =>
-    !!gate && typeof gate.key === 'string' && typeof gate.command === 'string');
-  return configured.length ? configured.map(({ key, command }) => ({ key, command })) : observed;
-}
-function runTimes(data: StoredRun, status: RunStatus) {
-  const stored = data.run;
-  const verifiedAt = typeof data.verifiedAt === 'string' ? data.verifiedAt : null;
-  const startedAt = typeof stored?.startedAt === 'string' ? stored.startedAt : undefined;
-  const finishedAt = status === 'running' ? null
-    : typeof stored?.finishedAt === 'string' ? stored.finishedAt : verifiedAt ?? startedAt ?? null;
-  return { startedAt, finishedAt };
-}
-
-function runOwner(data: StoredRun): IntegrationRunOwner | null {
-  const owner = data.run?.owner;
-  return owner && Number.isInteger(owner.pid) && owner.pid > 0
-    && (typeof owner.startId === 'string' || owner.startId === null) ? owner : null;
-}
-
-function storedRevision(data: StoredRun): string {
-  if (typeof data.revision === 'string') { return data.revision; }
-  return typeof data.coveredCommit === 'string' ? data.coveredCommit : '';
-}
-
-function storedGateRunId(data: StoredRun): string | null {
-  const gateRunId = data.run?.gateRunId;
-  return typeof gateRunId === 'string' && gateRunId ? gateRunId : null;
-}
-
-function compatibleRunScope(data: StoredRun, inputs: Identity): boolean {
-  return data.run?.toolchain === inputs.toolchain && (data.run.scope === undefined || data.run.scope === inputs.scope);
-}
-
 /** Whether the run covers the current inputs, or completed rebases carried it there on the same toolchain. */
-function runCurrency(root: string, data: StoredRun, revision: string, gates: readonly Gate[],
+function runCurrency(root: string, data: RunRecord,
   configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot) {
+  const { revision, gates, run } = data;
   const inputs = runIdentity(root, gates, configuration, snapshot);
-  const storedIdentity = data.run?.inputIdentity;
-  const exact = typeof storedIdentity === 'string' && storedIdentity === inputs?.identity;
-  if (exact || typeof storedIdentity !== 'string' || !inputs || !compatibleRunScope(data, inputs) || inputs.commit === revision) {
-    return { current: exact, carried: null };
+  if (!inputs || run.inputIdentity === null) { return { current: false, carried: null }; }
+  const sameScope = run.toolchain === inputs.toolchain && run.scope === inputs.scope;
+  if (run.inputIdentity === inputs.identity) {
+    return revision === inputs.commit && sameScope ? { current: true, carried: null } : null;
   }
+  if (!sameScope || inputs.commit === revision) { return { current: false, carried: null }; }
   const target = inputs.commit;
   if (verificationEquivalentRevision(root, revision, target, snapshot?.git ?? git)) {
     return { current: true, carried: null };
@@ -324,33 +264,17 @@ function runCurrency(root: string, data: StoredRun, revision: string, gates: rea
 
 type RecordedIntegrationGateRun = Omit<IntegrationGateRun, 'current' | 'carried'>;
 
-function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { data: StoredRun; run: RecordedIntegrationGateRun } | null {
+function readRecordedRun(root: string, snapshot?: VerificationReadSnapshot): { data: RunRecord; run: RecordedIntegrationGateRun } | null {
   try {
     const file = evidencePath(root, snapshot);
     if (!file) { return null; }
-    const result = readJson<StoredRun>(file);
+    const result = readJson(file);
     if (!result.ok && result.error) { throw result.error; }
-    const data = result.ok ? result.data : null;
-    if (!data || data.policy !== 'integration-verification-v1') { return null; }
-    const status = data.status;
-    if (!validStatus(status)) { return null; }
-    const revision = storedRevision(data);
-    if (!REVISION.test(revision)) { return null; }
-    const outcomes = runOutcomes(data);
-    const observedGates = runGates(data, outcomes);
-    const stored = data.run;
-    const { startedAt, finishedAt } = runTimes(data, status);
-    if (!startedAt && !finishedAt) { return null; }
-    const run: RecordedIntegrationGateRun = {
-      status, attempt: typeof stored?.attempt === 'string' ? stored.attempt : null,
-      gateRunId: storedGateRunId(data),
-      owner: runOwner(data),
-      startedAt, finishedAt,
-      revision,
-      gates: observedGates,
-      configured: runConfiguredPlan(data, observedGates),
-      outcomes,
-    };
+    const data = validatedRunRecord(result.data);
+    if (!data) { return null; }
+    const { status, revision, gates, configured, outcomes } = data;
+    const { attempt, gateRunId, owner, startedAt, finishedAt } = data.run;
+    const run = { status, revision, gates, configured, outcomes, attempt, gateRunId, owner, startedAt, finishedAt };
     return { data, run };
   } catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }
 }
@@ -365,16 +289,11 @@ export function readIntegrationGateRun(root: string, configuration?: ParallixCon
   const observed = readRecordedRun(root, snapshot);
   if (!observed) { return null; }
   const { data, run } = observed;
-  try { return { ...run, ...runCurrency(root, data, run.revision, run.gates, configuration, snapshot) }; }
+  try {
+    const currency = runCurrency(root, data, configuration, snapshot);
+    return currency ? { ...run, ...currency } : null;
+  }
   catch (error) { throw new Error('Integration execution evidence is unreadable', { cause: error }); }
-}
-
-function matchesIdentity(proof: Evidence, current: Identity): boolean {
-  return proof.policy === 'integration-verification-v1' && proof.status === 'passed'
-    && proof.scope === current.scope && proof.toolchain === current.toolchain
-    && typeof proof.verifiedCommit === 'string' && /^[a-f0-9]{40,64}$/.test(proof.verifiedCommit)
-    && proof.coveredCommit === proof.verifiedCommit && typeof proof.verifiedAt === 'string'
-    && Number.isFinite(Date.parse(proof.verifiedAt));
 }
 
 function matchesCoverage(proof: Evidence, gates: readonly Gate[], coverage: Coverage): boolean {
@@ -391,9 +310,9 @@ function storedProof(command: string, root: string, current: Identity, snapshot?
   if (!coverage || coverage.command !== command || !gates || !covers(coverage, gates)) { return null; }
   const file = evidencePath(root, snapshot);
   if (!file) { return null; }
-  const result = readJson<Evidence>(file);
-  const proof = result.data;
-  return result.ok && proof && matchesIdentity(proof, current) ? { coverage, gates, file, proof } : null;
+  const proof = validatedRunRecord(readJson(file).data);
+  return proof && 'plan' in proof && proof.scope === current.scope && proof.toolchain === current.toolchain
+    ? { coverage, gates, file, proof } : null;
 }
 
 /** Integration evidence covers its own inputs, bookkeeping-only movement, or

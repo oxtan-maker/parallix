@@ -8,7 +8,7 @@ import type { WorkflowCommand } from '../domain/workflow-operation.js';
 import type { ReviewRecoveryAction } from '../domain/workflow-command-policy.js';
 import type { ApprovalRecoveryRequirement } from './approval-coverage.js';
 import { isActionLimitDetail } from './review-loop/action-limit.js';
-import { approvedReviewRepairPending, fixedVerificationFacts } from './verification-policy/fixed-next-action.js';
+import { approvedReviewRepairPending, verificationHardStopFacts } from './verification-policy/hard-stop.js';
 import type { ReviewOperation } from '../domain/review-command-policy.js';
 import { retainedGateRepairIsActionable } from '../domain/repair-coverage.js';
 import { repairContractFailure } from './repair-checkpoint-service.js';
@@ -76,7 +76,7 @@ export function durableHumanHandoff(mission: Mission): string | null {
 
 /** A preparation request cannot withdraw approval to resume a retained gate. */
 export function retainedVerificationApprovalStop(mission: Mission): string | null {
-  return approvedReviewRepairPending(fixedVerificationFacts({ mission }))
+  return approvedReviewRepairPending(verificationHardStopFacts({ mission }))
     ? directOperatorGuidance(mission.id, { kind: 'retained-verification' }) : null;
 }
 

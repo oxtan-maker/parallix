@@ -3,6 +3,7 @@ import type { Mission } from '../../domain/mission.js';
 import { currentReviewRound } from '../../domain/review.js';
 import { currentClassifierApproval, generalReviewers } from '../../domain/reviewer-policy.js';
 import type { ReviewerMode, ReviewerPolicy, UnavailableReviewer } from '../../domain/reviewer-policy.js';
+import type { PolicySelection } from '../ports/verification-policy.js';
 import type { ReviewerResult, ReviewerResultDecision } from '../../domain/reviewer-result.js';
 
 export type ReviewerProgressState = 'queued' | 'running' | 'waiting' | 'completed' | 'failed';
@@ -63,7 +64,8 @@ function pendingReviewer(round: number, policy: ReviewerPolicy, reviewer: AgentF
 }
 
 /** Project current reviewer work without exposing a replaced family as outstanding. */
-export function projectReviewProgress(mission: Mission, reviewActive: boolean, blockingReason: string | null): ReviewProgress | null {
+export function projectReviewProgress(mission: Mission, reviewActive: boolean, blockingReason: string | null,
+  selection: PolicySelection | null = null): ReviewProgress | null {
   if (!mission.review) { return null; }
   const round = currentReviewRound(mission.review);
   const policy = round.reviewerPolicy;
@@ -81,5 +83,6 @@ export function projectReviewProgress(mission: Mission, reviewActive: boolean, b
     independentAvailable: policy.independentAvailable, requiredApprovals: policy.requiredApprovals,
     unavailable: policy.unavailable.map(entry => ({ ...entry })), degradedReason: policy.fallbackReason,
     ...(classifierContribution ? { classifierContribution } : {}),
-    reviewers, blockers, nextAction: `Inspect px status ${mission.id} for the current review action.` };
+    reviewers, blockers, nextAction: selection?.failure ? `${selection.failure.kind}: ${selection.failure.message}`
+      : selection?.action ? `Policy selected ${selection.action}.` : `Inspect px status ${mission.id} for the current review action.` };
 }

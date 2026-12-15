@@ -79,7 +79,7 @@ export function makeCard(overrides: Partial<MissionCard> = {}): MissionCard {
     reviewApproved: false,
     reviewRound: null,
     reviewPhase: null,
-    humanReviewDue: null,
+    humanReviewDue: null, policySelection: null,
     reviewProgress: null,
     reviewDisposition: null,
     reviewHistory: [],

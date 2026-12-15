@@ -16,224 +16,201 @@ import os from 'node:os';
 import { ChildProcess } from 'node:child_process';
 import { setImmediate } from 'node:timers/promises';
 import { RUNNER_HEALTH_EXIT_STATUS } from '../../../../src/adapters/process/test-memory-cgroup.js';
-import { tryCoveredEarlyCi } from '../../../lib/covered-early-ci-runner.js';
-import { KUB2_OPT_IN } from '../../../lib/covered-early-ci.js';
 import { SHARD_MANIFEST, SHARD_RESULT_DIR, SHARD_WAIT_FOR_START, validateShardManifest } from '../../../lib/covered-shard-result.js';
 import { mkdtemp } from '../../../helpers/temp-dir.js';
+import { earlyCiOffloadEligible, selectEarlyCiHost } from '../../../lib/early-ci-host.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..', '..', '..', '..');
 
-test('configured covered early CI dispatches assigned suites to kub2 (px-0096.02)', async () => {
-  const plan = buildTestRunPlan({
-    executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage: true,
-    probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
-  });
-  const remote: string[][] = [];
-  const local: string[][] = [];
-  type Operations = {
-    enabled: boolean;
-    hosted: boolean;
-    admitRemote: () => Promise<{ run: (suites: string[]) => Promise<void>; close: () => Promise<void> }>;
-    runLocal: (suites: string[]) => Promise<void>;
-    publish: () => Promise<void>;
-  };
-  const runLocal = async (suites: string[]) => { local.push(suites); };
-  // The parent has only the whole-population local route. Keep its behavior
-  // as the baseline so the regression fails on the empty remote assignment.
-  const { runCoveredEarlyCi = async () => { await runLocal(plan.testFiles); } } = runnerPlan as typeof runnerPlan & {
-    runCoveredEarlyCi?: (candidate: typeof plan, operations: Operations) => Promise<boolean | void>;
-  };
-  await runCoveredEarlyCi(plan, {
-    enabled: true, hosted: false,
-    admitRemote: async () => ({ run: async suites => { remote.push(suites); }, close: async () => {} }),
-    runLocal,
-    publish: async () => {},
-  });
-  assert.ok(remote[0]?.length, 'covered early CI must send a nonempty suite assignment to kub2');
-  assert.equal(remote.length, 1);
-  assert.equal(local.length, 1);
-  assert.deepEqual([...local[0], ...remote[0]].sort(), plan.testFiles.toSorted());
-});
+type Prepare = NonNullable<Parameters<typeof selectEarlyCiHost>[4]>['prepare'];
+type Batch = Awaited<ReturnType<NonNullable<Prepare>>>;
+const earlyPlan = { executionRoot: REPO_ROOT, testFiles: [] } as unknown as Parameters<typeof selectEarlyCiHost>[0];
+const idleWorkstation = () => ({ admitted: 0, admit: async () => ({ slot: {}, release: async () => {} }) as never });
 
-test('only configured workstation covered early CI probes for remote admission', async () => {
-  for (const [requestedArgs, coverage, enabled, hosted, probes] of [
-    [['--integration-ci'], true, false, false, 0],
-    [['--integration-ci'], true, true, true, 0],
-    [['--integration-ci-all'], true, true, false, 0],
-    [['--integration-ci'], false, true, false, 0],
-    [['--integration-ci'], true, true, false, 1],
-  ] as const) {
-    const plan = buildTestRunPlan({
-      executionRoot: REPO_ROOT, requestedArgs: [...requestedArgs], coverage,
-      probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
-    });
-    const admitRemote = test.mock.fn(async () => null);
-    const handled = await runnerPlan.runCoveredEarlyCi(plan, {
-      enabled, hosted, admitRemote,
-      runLocal: async () => { assert.fail('the caller owns ordinary local fallback'); },
-      publish: async () => { assert.fail('a split did not run'); },
-    });
-    assert.equal(handled, false);
-    assert.equal(admitRemote.mock.callCount(), probes);
+function remoteBatch(log: string[], host: string, fail = false): Batch {
+  return {
+    async close() { log.push(`close ${host}`); },
+    async run() {
+      log.push(`run ${host}`);
+      log.push(`close ${host}`);
+      if (fail) { throw new Error(`${host} connection interrupted`); }
+    },
+  };
+}
+
+/** Settle a placement the way the runner does, so listeners and workloads are released. */
+async function settle(placement: Awaited<ReturnType<typeof selectEarlyCiHost>>) {
+  if (placement.kind === 'remote') { await placement.run(); }
+}
+
+test('only gate-eligible covered early CI offloads and no workload marker is required (px-0115)', () => {
+  const eligible = { cgroup: true, hosted: false, coveredEarlyCi: true, parallixCheckout: true, timingProfile: false };
+  assert.equal(earlyCiOffloadEligible(eligible), true);
+  for (const key of Object.keys(eligible) as (keyof typeof eligible)[]) {
+    assert.equal(earlyCiOffloadEligible({ ...eligible, [key]: !eligible[key] }), false, `${key} gates offload`);
   }
 });
 
-test('covered early CI waits for both launched shards after remote failure and never retries locally', async () => {
-  const plan = buildTestRunPlan({
-    executionRoot: REPO_ROOT, requestedArgs: ['--integration-ci'], coverage: true,
-    probeNodeVersion: () => 'v26.10.0', probeTestConcurrency: () => true,
+test('covered early CI probes kub and kub2 without settings and prefers a ready remote over an idle workstation (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  process.env.PARALLIX_EARLY_CI_REMOTE_HOSTS = 'stale-host';
+  t.after(() => { delete process.env.PARALLIX_EARLY_CI_REMOTE_HOSTS; });
+  const log: string[] = [];
+  const probed: string[] = [];
+  const workstation = idleWorkstation();
+  const placement = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => { workstation.admitted++; return null; }, {
+    prepare: async (_plan, _dest, _home, host) => { probed.push(host); return remoteBatch(log, host); },
   });
-  const local = Promise.withResolvers<void>();
-  const remoteFailed = Promise.withResolvers<void>();
-  const close = test.mock.fn(async () => {});
-  const runLocal = test.mock.fn(async () => local.promise);
-  const run = runnerPlan.runCoveredEarlyCi(plan, {
-    enabled: true, hosted: false,
-    admitRemote: async () => ({
-      close,
-      run: async () => { remoteFailed.resolve(); throw new Error('kub2 connection interrupted'); },
-    }),
-    runLocal,
-    publish: async () => { assert.fail('failed shards must never publish'); },
-  });
-  const failed = assert.rejects(run, (error: AggregateError) => {
-    assert.match(error.errors[0].message, /kub2 connection interrupted/);
-    return true;
-  });
-  await remoteFailed.promise;
-  assert.equal(close.mock.callCount(), 0);
-  local.resolve();
-  await failed;
-  assert.equal(runLocal.mock.callCount(), 1);
-  assert.equal(close.mock.callCount(), 1);
+  try {
+    assert.deepEqual(probed.toSorted(), ['kub', 'kub2']);
+    assert.equal(placement.kind, 'remote');
+    assert.equal(workstation.admitted, 0, 'the workstation is never requested while a remote is ready');
+  } catch (error) { await settle(placement); throw error; }
+  await settle(placement);
+  assert.equal(log.filter(entry => entry.startsWith('run ')).length, 1, 'one whole batch per placement');
+  assert.deepEqual(log.filter(entry => entry.startsWith('close ')).length, 2, 'every prepared remote is released');
 });
 
-for (const mode of ['admitted', 'kub2 rejected', 'workstation rejected', 'legacy'] as const) {
-  test(`covered early CI coordinates shard start and cleanup when ${mode} (px-0091.01)`, async t => {
-    const root = mkdtemp('covered-admission-');
-    const previousOptIn = process.env[KUB2_OPT_IN];
-    t.after(() => {
-      if (previousOptIn === undefined) { delete process.env[KUB2_OPT_IN]; }
-      else { process.env[KUB2_OPT_IN] = previousOptIn; }
-      fs.rmSync(root, { recursive: true, force: true });
+test('either remote alone places the batch and a busy or unreachable peer cannot block it (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  const listeners = process.listenerCount('SIGINT');
+  for (const available of ['kub', 'kub2']) {
+    const log: string[] = [];
+    const placement = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => null, {
+      prepare: async (_plan, _dest, _home, host, signal, declined) => {
+        if (host === available) { return remoteBatch(log, host); }
+        declined?.(`${host} slot is busy`);
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return null;
+      },
     });
-    process.env[KUB2_OPT_IN] = '1';
-    t.mock.method(os, 'tmpdir', () => root);
+    try { assert.equal(placement.host, available); } finally { await settle(placement); }
+    assert.equal(process.listenerCount('SIGINT'), listeners, 'signal listeners are released after settlement');
+  }
+});
 
-    const localSuite = 'test/integration/config/fixture.test.ts';
-    const remoteSuite = 'test/integration/verification/fixture.test.ts';
-    const plan = {
-      executionRoot: root, testNode: process.execPath, testFiles: [path.join(root, localSuite), path.join(root, remoteSuite)],
-      coveredEarlyCi: true, nodeArgs: [], runsIntegrationSuite: true, runsIntegrationCiSuite: true,
-      runsIntegrationLocalSuite: false, unitTestCpuBudgetMs: 200_000, unitTestHeadroomMs: null,
-    };
-    const destination = path.join(root, 'coverage.lcov');
-    const identity = { revision: 'commit', dependencies: 'dependencies', testNode: 'test runtime' };
-    const lcov = 'SF:src/example.ts\nDA:1,1\nLF:1\nLH:1\nend_of_record\n';
-    const child = new ChildProcess();
-    const local = Promise.withResolvers<string>();
-    let remoteClosed = false;
-    let localDir = '';
-    let localStarted = false;
-    let remoteStarted = false;
-    let workstationAdmitted = false;
-    let workstationReleased = false;
-    const stop = t.mock.method(child, 'kill', () => {
-      localStarted = fs.existsSync(path.join(localDir, 'start'));
-      Object.defineProperty(child, 'signalCode', { value: 'SIGTERM' });
-      child.emit('close', null, 'SIGTERM');
-      return true;
-    });
-    const finishLocal = (code: number) => {
-      Object.defineProperty(child, 'exitCode', { value: code });
-      child.emit('close', code, null);
-    };
-    t.after(() => {
-      if (child.exitCode === null && child.signalCode === null) { finishLocal(1); }
-    });
-    const run = tryCoveredEarlyCi(plan, false, destination, mode !== 'legacy', {
-      gitText: (_root, command) => command === 'ls-files' ? 'src/example.ts' : '',
-      shardIdentity: () => identity,
-      localTestWorkloadAdmission: () => async () => {
-        workstationAdmitted = true;
-        return {
-          slot: { signal: new AbortController().signal, environment: { PARALLIX_GATE_OWNER: 'test-lease' }, bindProcessGroup() {} },
-          async release() {
-            assert.equal(remoteClosed, true);
-            workstationReleased = true;
-          },
-        };
-      },
-      async admitKub2({ invocation, receive }) {
-        assert.equal(workstationAdmitted, true);
-        const manifest = (host: string, suite: string) => ({
-          invocation, identity, host, suites: [suite], coveredSuites: [suite], lcov, startedAt: 1, settledAt: 2,
-        });
-        return {
-          async close() { remoteClosed = true; },
-          async run(suites, beforeTests) {
-            assert.deepEqual(suites, [path.join(root, remoteSuite)]);
-            const dir = await local.promise;
-            await setImmediate();
-            if (mode === 'legacy') {
-              assert.equal(beforeTests, undefined);
-              assert.equal(child.exitCode, 0, 'workstation can finish before kub2 without a handshake');
-            } else {
-              assert.equal(fs.existsSync(path.join(dir, 'start')), false, 'workstation waits for kub2 admission');
-              assert.ok(beforeTests);
-              if (mode === 'kub2 rejected') {
-                throw Object.assign(new Error('kub2 scratch probe failed'), { status: RUNNER_HEALTH_EXIT_STATUS });
-              }
-              const bothAdmitted = beforeTests();
-              if (mode === 'workstation rejected') { finishLocal(RUNNER_HEALTH_EXIT_STATUS); }
-              await bothAdmitted;
-              remoteStarted = true;
-              await setImmediate();
-              localStarted = fs.existsSync(path.join(dir, 'start'));
-            }
-            fs.writeFileSync(path.join(dir, SHARD_MANIFEST), JSON.stringify(manifest('workstation', localSuite)));
-            if (mode !== 'legacy') { finishLocal(0); }
-            receive(manifest('kub2', remoteSuite));
-          },
-        };
-      },
-      spawnLocal(_command, args, options) {
-        assert.equal(options.env?.PARALLIX_GATE_OWNER, 'test-lease');
-        assert.equal(options.env?.PARALLIX_LOCAL_TEST_WORKLOAD, '');
-        assert.equal(workstationReleased, false);
-        localDir = options.env?.[SHARD_RESULT_DIR] ?? '';
-        local.resolve(localDir);
-        assert.deepEqual(args.slice(-1), [path.join(root, localSuite)]);
-        assert.equal(options.env?.[SHARD_WAIT_FOR_START], mode === 'legacy' ? '' : '1');
-        if (mode === 'legacy') { queueMicrotask(() => finishLocal(0)); }
-        else if (mode !== 'workstation rejected') { fs.writeFileSync(path.join(localDir, 'admitted'), ''); }
-        return child;
-      },
-    });
-
-    if (mode === 'kub2 rejected' || mode === 'workstation rejected') {
-      await assert.rejects(run, (error: unknown) => {
-        assert.ok(error instanceof AggregateError);
-        assert.ok(error.errors.some(failure => failure.status === RUNNER_HEALTH_EXIT_STATUS));
-        return true;
-      });
-      assert.equal(localStarted, false);
-      assert.equal(remoteStarted, false);
-      assert.equal(stop.mock.callCount(), mode === 'kub2 rejected' ? 1 : 0);
-      if (mode === 'kub2 rejected') { assert.deepEqual(stop.mock.calls[0].arguments, ['SIGTERM']); }
-      assert.equal(fs.existsSync(destination), false);
-    } else {
-      assert.equal(await run, true);
-      assert.equal(localStarted, mode === 'admitted');
-      assert.equal(remoteStarted, mode === 'admitted');
-      assert.equal(stop.mock.callCount(), 0);
-      assert.match(fs.readFileSync(destination, 'utf8'), /SF:src\/example\.ts/);
+test('two concurrent batches use both remotes with one whole batch per host (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  const taken = new Set<string>();
+  const prepare: Prepare = async (_plan, _dest, _home, host, signal) => {
+    while (taken.has(host)) {
+      if (signal.aborted) { return null; }
+      await new Promise(resolve => setTimeout(resolve, 2));
     }
-    assert.equal(remoteClosed, true);
-    assert.equal(workstationReleased, true);
-    assert.equal(fs.existsSync(localDir), false, 'the shard scratch is removed after settlement');
+    taken.add(host);
+    return { async close() { taken.delete(host); }, async run() {} };
+  };
+  const options = { prepare, waitMs: 500 };
+  const placements = await Promise.all([1, 2].map(() => selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => null, options)));
+  try {
+    assert.deepEqual(placements.filter(placement => placement.kind === 'remote').map(placement => placement.host).toSorted(), ['kub', 'kub2']);
+  } finally { await Promise.all(placements.map(settle)); }
+});
+
+test('without an available remote the workstation runs after a bounded wait with a concrete reason and later batches reconsider remotes (px-0115)', async t => {
+  const messages: string[] = [];
+  t.mock.method(console, 'error', (message: string) => { messages.push(String(message)); });
+  let recovered = false;
+  const prepare: Prepare = async (_plan, _dest, _home, host, signal, declined) => {
+    if (recovered) { return remoteBatch([], host); }
+    if (host === 'kub') { declined?.('kub slot is busy'); return null; }
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return null;
+  };
+  const local = { slot: {}, release: async () => {} } as never;
+  const fallback = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => local, { prepare, waitMs: 30 });
+  assert.equal(fallback.kind, 'local');
+  assert.equal(fallback.workload, local);
+  const report = messages.find(message => message.includes('selected host=workstation'));
+  assert.equal(report, '[early CI] selected host=workstation fallback=kub: kub slot is busy; kub2: no answer within 30 ms');
+  recovered = true;
+  const next = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => local, { prepare, waitMs: 30 });
+  try { assert.equal(next.kind, 'remote'); } finally { await settle(next); }
+});
+
+test('the workstation dispatches without waiting for slow cancelled probes (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  let settledPrepare = false;
+  const prepare: Prepare = async (_plan, _dest, _home, _host, signal) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    settledPrepare = true;
+    return null;
+  };
+  const local = { slot: {}, release: async () => {} } as never;
+  const placement = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => local, { prepare, waitMs: 10 });
+  assert.equal(placement.kind, 'local');
+  assert.equal(settledPrepare, false, 'cancelled probe teardown does not delay local dispatch');
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(settledPrepare, true);
+});
+
+test('an interrupt during remote admission ends placement even when no workstation lease exists (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  const others = process.listeners('SIGTERM');
+  for (const listener of others) { process.off('SIGTERM', listener); }
+  t.after(() => { for (const listener of others) { process.on('SIGTERM', listener); } });
+  let localRequests = 0;
+  const prepare: Prepare = async (_plan, _dest, _home, _host, signal) => {
+    queueMicrotask(() => process.emit('SIGTERM'));
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return null;
+  };
+  const before = process.listenerCount('SIGTERM');
+  await assert.rejects(selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => { localRequests++; return null; }, { prepare, waitMs: 5_000 }),
+    /interrupted/);
+  assert.equal(localRequests, 0, 'the workstation is never requested after cancellation');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(process.listenerCount('SIGTERM'), before);
+});
+
+test('cancellation stays armed while a queued workstation admission settles after quick probe teardown (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  const others = process.listeners('SIGTERM');
+  for (const listener of others) { process.off('SIGTERM', listener); }
+  t.after(() => { for (const listener of others) { process.on('SIGTERM', listener); } });
+  let released = 0;
+  const lease = { slot: {}, release: async () => { released++; } } as never;
+  const admitLocal = async () => {
+    setTimeout(() => process.emit('SIGTERM'), 5);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    return lease;
+  };
+  const before = process.listenerCount('SIGTERM');
+  await assert.rejects(selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', admitLocal, {
+    prepare: async () => null, waitMs: 1_000,
+  }), /interrupted/);
+  assert.equal(released, 1, 'a lease granted after cancellation is released');
+  assert.equal(process.listenerCount('SIGTERM'), before);
+});
+
+test('a local placement exposes probe teardown so the runner can settle it before exiting (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  let closed = false;
+  const prepare: Prepare = async (_plan, _dest, _home, _host, signal) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    closed = true;
+    return null;
+  };
+  const placement = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => null, { prepare, waitMs: 10 });
+  assert.equal(placement.kind, 'local');
+  assert.equal(closed, false);
+  if (placement.kind === 'local') { await placement.settled; }
+  assert.equal(closed, true);
+});
+
+test('a remote failure after dispatch fails the placement without a local run (px-0115)', async t => {
+  t.mock.method(console, 'error', () => {});
+  const log: string[] = [];
+  let localRequests = 0;
+  const placement = await selectEarlyCiHost(earlyPlan, '/tmp/lcov', '/home/op', async () => { localRequests++; return null; }, {
+    prepare: async (_plan, _dest, _home, host) => host === 'kub' ? remoteBatch(log, host, true) : null,
   });
-}
+  await assert.rejects(() => placement.run?.() ?? Promise.resolve(), /kub connection interrupted/);
+  assert.equal(localRequests, 0);
+  assert.equal(log.filter(entry => entry.startsWith('run ')).length, 1);
+});
 
 test('covered shard validation requires fresh identity, exact suite completion and checkout-relative coverage', () => {
   const identity = { revision: 'revision', dependencies: 'dependency-inputs', testNode: 'v26.10.0' };

@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createReviewStartPolicyPorts, createTestsActionPolicyFactory } from '../../../src/composition/review-start-observation.js';
+import { createBoardPolicyPreview, createReviewStartPolicyPorts, createTestsActionPolicyFactory } from '../../../src/composition/review-start-observation.js';
 import { DEFAULT_CONFIGURATION } from '../../../src/application/ports/configuration.js';
 import type { ReviewStartObservationServices } from '../../../src/composition/review-start-observation.js';
 import { mkdtemp } from '../../helpers/temp-dir.js';
 import { createPolicyActionPort } from '../../../src/composition/review-policy-actions.js';
-import { missionId } from '../../../src/domain/mission.js';
+import { missionId, type Mission } from '../../../src/domain/mission.js';
 
 test('absent or legacy-off verification policy uses the shipped time policy (TASK-2887.01, TASK-2872.04)', () => {
   for (const configured of [false, true]) {
@@ -80,6 +80,20 @@ test('outcome facts read the stored review and fail loudly when either source is
   assert.equal(facts.review, review);
   assert.deepEqual(facts.runs, [], 'a mission with no retained run has an empty run list, read from the run history');
   await assert.rejects(portsFor({ kind: 'missing' }).readOutcomeFacts(missionId('task-2867.06')), /review rounds are unavailable/);
+});
+
+test('board policy preview contains an unreadable checkout or policy setup to the affected Mission (TASK-2887.05)', async () => {
+  const worktree = mkdtemp('board-preview-failure-');
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ verificationPolicy: { mode: 'active', artifact: 'missing-policy.json' } }));
+  const deps = { rootDir: worktree, configuration: DEFAULT_CONFIGURATION, database: {} as never, missionStore: {} as never,
+    historyRepo: { appendIdempotent: async () => true } as never, laneEventRepo: {} as never, repositoryId: 'repository-1' as never };
+  const mission = { id: missionId('task-board-preview') } as Mission;
+  const unreadable = createBoardPolicyPreview(deps, () => null, () => 'head')!;
+  assert.match((await unreadable(mission))?.failure?.message ?? '', /checkout head is unreadable/);
+  const badSetup = createBoardPolicyPreview(deps, () => worktree, () => 'head')!;
+  const selection = await badSetup(mission);
+  assert.equal(selection?.action, null, 'a policy setup failure is a typed failure, never a rejection');
+  assert.equal(selection?.failure?.kind, 'policy-exception');
 });
 
 /** Production sources that can compose the review scheduling port, found by walking src. */

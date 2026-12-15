@@ -157,6 +157,19 @@ test('lead carries the board human-review reason without running or inventing a 
   assert.deepEqual(lead.events, []);
 });
 
+test('lead leaves a visible policy failure idle without claiming recovery (TASK-2887.05)', async t => {
+  const card = makeCard({ lane: 'review', status: 'review', rawStatus: 'review', reviewPhase: 'approved',
+    gate: 'failed', commands: [reviewCommand], policySelection: { action: null,
+      failure: { kind: 'artifact-hash-mismatch', message: 'verification policy artifact is hash-mismatch' } } });
+  const lead = leadFixture(t, card, { approval: true });
+  const claimRecovery = mock.fn(async () => null);
+  const [result] = await superviseFleet({ ...lead.port, claimRecovery }, { once: true });
+  assert.equal(result.outcome, 'human');
+  assert.match(result.summary, /artifact-hash-mismatch/);
+  assert.equal(claimRecovery.mock.callCount(), 0);
+  assert.deepEqual(lead.events, []);
+});
+
 for (const diagnostic of ['blocking', 'gate-failed', 'stale-work'] as const) {
   test(`board ${diagnostic} recovery uses the typed review owner (TASK-2814)`, async t => {
     const card = makeCard({ lane: 'review', status: 'review', rawStatus: 'review',

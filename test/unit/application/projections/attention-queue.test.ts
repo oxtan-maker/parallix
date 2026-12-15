@@ -261,7 +261,7 @@ describe("Attention queue ranking and sources —", () => {
   function makeCard(
     id: string,
     lane: BoardLane,
-    opts: Partial<Pick<MissionCard, 'blockingReason' | 'gate' | 'currentWork' | 'commands'>> = {},
+    opts: Partial<Pick<MissionCard, 'blockingReason' | 'gate' | 'currentWork' | 'commands' | 'policySelection'>> = {},
   ): MissionCard {
     return {
       id: missionId(id), repositoryId: repo, title: id, labels: missionLabels(['user_value']),
@@ -270,7 +270,7 @@ describe("Attention queue ranking and sources —", () => {
       gate: opts.gate ?? 'passed', pullRequest: null, reviewApproved: false,
       reviewRound: null, reviewPhase: null, reviewDisposition: null, reviewHistory: [],
       currentWork: opts.currentWork ?? null, blockingReason: opts.blockingReason ?? null,
-      humanReviewDue: null,
+      humanReviewDue: null, policySelection: opts.policySelection ?? null,
       verificationFacts: { status: lane, reviewPhase: null, checkpointRepairPending: false,
         humanIntervention: false, ownedAction: false, humanOnlyReason: null },
       flags: [], commands: opts.commands ?? [{ command: lane === 'integration' ? 'integrate' : lane === 'review' ? 'review' : 'active', enabled: true, reason: null }],
@@ -586,6 +586,7 @@ describe("Attention queue ranking and sources —", () => {
     for (const review of [requested, reopened, resolved]) {
       const card = projectMissionCard({ ...mission(slug, 'review'), review }, {
         latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+        policySelection: { action: review === resolved ? 'agent' : 'repair-agent', failure: null },
       });
       assert.equal(card.reviewPreparationPending, review !== requested, 'the retained response is a preparation fact in either phase');
       const observed = await projectReviewRecoveryCard(card, async () => ({
@@ -614,6 +615,26 @@ describe("Attention queue ranking and sources —", () => {
       assert.deepEqual(item.dependsOnSources, diagnostics[index]!.sources);
       assert.deepEqual(item.action, { kind: 'review:submit', display: `px review ${item.missionId}` });
     });
+  });
+
+  test('a reviewed policy selection stays visible when its shared command is disabled (TASK-2887.05)', () => {
+    for (const [lane, gate] of [['integration', 'passed'], ['review', 'failed']] as const) {
+      for (const action of ['tests', 'agent'] as const) {
+        const card = makeCard(`task-selected-${lane}`, lane, {
+          gate,
+          commands: [
+            { command: 'review', enabled: false, reason: 'review unavailable' },
+            { command: 'integrate', enabled: false, reason: 'integration unavailable' },
+          ],
+          policySelection: { action, failure: null },
+        });
+        const [item] = project([card]).attentionQueue;
+        assert.ok(item, `${lane} ${action} selection stays in attention`);
+        assert.equal(item.action, null, `${lane} offers no command when review is disabled`);
+        assert.notEqual(item.reason.kind, 'none');
+        assert.equal(item.reason.kind === 'none' ? null : item.reason.detail, `Policy selected ${action}.`);
+      }
+    }
   });
 
   test('diagnostic recovery respects lane availability and live review work (TASK-2814)', () => {

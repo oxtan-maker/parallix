@@ -167,7 +167,17 @@ test('gate evidence reader scopes integration execution to its owning attempt (T
     assert.deepEqual(equivalent.checkout, { kind: 'present', clean: true, revision: moved });
     assert.equal(equivalent.receipt, null, 'an equivalent revision cannot reuse a failure receipt (TASK-2882)');
 
-    fs.writeFileSync(path.join(root, '.git', 'integration-verification-proof.json'), '{malformed');
+    const file = path.join(root, '.git', 'integration-verification-proof.json');
+    marker = { sha: moved, hooks: ['docs'], createdAt: '2020-01-01T00:00:00.000Z' };
+    const incomplete = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete incomplete.run.startedAt;
+    fs.writeFileSync(file, JSON.stringify(incomplete));
+    const absent = await runReader.readIntegrationGates(scope, null);
+    assert.equal(absent.receipt, null);
+    assert.deepEqual(absent.gates.map(gate => gate.proof.state), ['absent', 'current'],
+      'an incomplete run cannot supersede the validation marker (TASK-2884)');
+
+    fs.writeFileSync(file, '{malformed');
     await assert.rejects(runReader.readIntegrationGates(scope, null), /evidence is unreadable/);
 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

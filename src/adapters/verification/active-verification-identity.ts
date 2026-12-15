@@ -49,7 +49,11 @@ function readIdentity(command: string, root: string, options: ActiveVerification
   const scope = activeVerificationScope(inputs.root, inputs.branch, command, inputs.toolchain, options.context);
   return { ok: true as const, scope, inputFingerprint, toolchain: inputs.toolchain,
     branch: inputs.branch, commit: inputs.commit,
-    identity: verificationDigest(JSON.stringify({ scope, inputFingerprint, commit: inputs.commit })) };
+    identity: verificationInputIdentity(scope, inputFingerprint, inputs.commit) };
+}
+
+export function verificationInputIdentity(scope: string, inputFingerprint: string, commit: string): string {
+  return verificationDigest(JSON.stringify({ scope, inputFingerprint, commit }));
 }
 
 /** The proof slot one command occupies for one checkout branch and toolchain. */

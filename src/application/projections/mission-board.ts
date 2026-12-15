@@ -1,4 +1,5 @@
-import { fixedVerificationFacts, fixedVerificationNextAction, humanReviewDue, type FixedVerificationNextActionFacts, type HumanReviewDue } from '../verification-policy/fixed-next-action.js';
+import { verificationHardStop, verificationHardStopFacts, humanReviewDue, type VerificationHardStopFacts, type HumanReviewDue } from '../verification-policy/hard-stop.js';
+import type { PolicySelection } from '../ports/verification-policy.js';
 import { invalidContractRecoveryCommands } from '../checkpoint-recovery-commands.js';
 import { workflowEligible, type WorkflowRecoveryControl } from '../../domain/workflow-command-policy.js';
 import { isOpenWorkflow } from '../../domain/workflow-operation.js';
@@ -75,6 +76,8 @@ export interface LiveMissionWork {
 
 export interface MissionOperationalFacts {
   readonly latestGate: GateState;
+  /** The read-only policy preview for this snapshot; absent when none was taken. */
+  readonly policySelection?: PolicySelection | null;
   /**
    * The live agent session working this mission right now, or `null` when none
    * was observed. Absent means liveness was not observed at all, which is not
@@ -163,7 +166,9 @@ export interface MissionCard {
   /** The one recovery decision for an orphaned or human-stopped Review; absent when not observed. */
   readonly reviewRecovery?: import('../review-recovery.js').ReviewRecovery | null;
   readonly reviewEntryBlock?: ReviewEntryBlock | null;
-  readonly verificationFacts: FixedVerificationNextActionFacts;
+  readonly verificationFacts: VerificationHardStopFacts;
+  /** The policy's previewed selection; null when no preview applies (never reviewed, closed or hard-stopped). */
+  readonly policySelection?: PolicySelection | null;
   readonly humanReviewDue: HumanReviewDue | null;
   readonly reviewDisposition: ReviewDisposition | null;
   /** Advisory approval debt recorded by the provider workflow. */
@@ -271,8 +276,7 @@ export function availableBoardCommands(
   const eligible = (command: import('../../domain/workflow-operation.js').WorkflowCommand) =>
     workflowEligible(command, mission, reviewMode, false, facts.reviewApproval?.subject ?? null);
   const reviewNeedsTests = reviewNeedsPassingTests(mission, facts.latestGate);
-  const resumesFindings = mission.status === 'review' && mission.review?.rounds.at(-1)?.phase === 'fixing';
-  const activeLabel = resumesFindings ? 'findings ↩' : facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
+  const activeLabel = facts.latestGate === 'failed' ? 'resume ▸' : mission.status === 'active' ? 'restart ▸' : 'power ▸';
   return [
     availability('active', eligible('active:execute') && (!facts.currentWork || facts.currentWork.freshness === 'stale'), mission.status === 'backlog' ? 'Mission must be refined before it can be activated' : 'Execution requires refined or active work, or review findings', 'active', activeLabel),
     availability('review', eligible('review:submit'), 'Review requires an active mission or an existing review', 'review', 'review ▸'),
@@ -296,10 +300,16 @@ function gateNeedsRun(gate: GateState | null | undefined): boolean {
   return gate === 'failed' || gate === 'not-run' || gate === 'stale';
 }
 
+/** One read-only preview for an open reviewed Mission; a Mission that never had a review keeps lane advice. */
+export async function previewMissionPolicy(preview: ((_mission: Mission) => Promise<PolicySelection | null>) | undefined,
+  mission: Mission): Promise<PolicySelection | null> {
+  return preview && !isClosedMission(mission) && mission.review?.rounds.length ? await preview(mission) : null;
+}
+
 function cardVerificationFacts(mission: Mission, facts: MissionOperationalFacts) {
   const integrationGate = mission.status === 'integration' || isApprovedReviewLane(mission) ? facts.latestGate : null;
   const coverage = facts.approvalCoverage?.kind;
-  return fixedVerificationFacts({
+  return verificationHardStopFacts({
     mission, ownedAction: facts.ownedAction,
     agentReviewCurrent: coverage === 'covers' ? true : coverage === 'stale' ? false : null,
     testsConfigured: integrationGate === null ? null : !['unavailable', 'unconfigured'].includes(integrationGate),
@@ -348,8 +358,9 @@ export function projectMissionCard(mission: Mission, facts: MissionOperationalFa
       : facts.flags,
     commands: availableBoardCommands(mission, facts),
     verificationFacts,
-    humanReviewDue: reviewNeedsPassingTests(mission, facts.latestGate)
-      ? null : humanReviewDue(fixedVerificationNextAction(verificationFacts)),
+    policySelection: facts.policySelection ?? null,
+    humanReviewDue: facts.policySelection?.action === 'human' && verificationHardStop(verificationFacts) === null
+      ? humanReviewDue(verificationFacts) : null,
   });
 }
 
@@ -463,7 +474,7 @@ function cardReview(mission: Mission, facts: MissionOperationalFacts, reviewedSu
     approvalOwed: reviewApprovalOwed(mission.review),
     approvalCoverage: facts.approvalCoverage ?? null,
     approvalRepairReady: facts.approvalRepairReady,
-    reviewProgress: projectReviewProgress(mission, reviewActive, facts.blockingReason),
+    reviewProgress: projectReviewProgress(mission, reviewActive, facts.blockingReason, facts.policySelection ?? null),
     reviewHistory: projectReviewHistory(mission.review),
     reviewActions: facts.reviewActions ?? null,
     repairBudget: projectRepairBudget(mission.checkpoints),

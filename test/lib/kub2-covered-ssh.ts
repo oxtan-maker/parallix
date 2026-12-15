@@ -6,17 +6,13 @@ import { createInterface } from 'node:readline';
 import { finished } from 'node:stream/promises';
 import { homedir, machine } from 'node:os';
 import { setTimeout as pause } from 'node:timers/promises';
-import type { CoveredEarlyCiRemote } from './covered-early-ci.js';
 
-export const KUB2_ARTIFACT_DIRECTORY = 'PARALLIX_KUB2_ARTIFACT_DIR';
-export const EARLY_CI_REMOTE_HOSTS = 'PARALLIX_EARLY_CI_REMOTE_HOSTS';
+/** Fixed trusted SSH aliases that receive whole early-CI batches. */
+export const EARLY_CI_REMOTE_HOSTS = ['kub', 'kub2'] as const;
 
-export function remoteHostAliases(value: string) {
-  const aliases = [...new Set(value.split(',').map(alias => alias.trim()))];
-  if (aliases.some(alias => !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(alias) || alias === 'workstation')) {
-    throw new Error('Early CI remote workers must be comma-separated SSH host aliases');
-  }
-  return aliases;
+export interface CoveredEarlyCiRemote {
+  run(suites: string[]): Promise<void>;
+  close(): Promise<void>;
 }
 
 function settled(child: ChildProcess): Promise<number> {
@@ -54,8 +50,6 @@ async function prepareToolchain(testNode: string, stage: string, operatorHome: s
   if (/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(version) &&
       path.dirname(nodePrefix) === path.join(operatorHome, '.nvm', 'versions', 'node') &&
       fs.existsSync(path.join(nodePrefix, 'bin', 'npm'))) {
-    const seeded = await seededToolchain(version, process.env[KUB2_ARTIFACT_DIRECTORY], signal);
-    if (seeded) { return { member: version, ...seeded }; }
     return { member: version, ...await archiveInputs(stage, 'node', ['-C', path.dirname(nodePrefix), version], signal) };
   }
   fs.mkdirSync(path.join(toolchain, 'bin'), { recursive: true });
@@ -66,20 +60,6 @@ async function prepareToolchain(testNode: string, stage: string, operatorHome: s
   fs.symlinkSync('../lib/npm/bin/npm-cli.js', path.join(toolchain, 'bin', 'npm'));
   fs.symlinkSync('../lib/npm/bin/npx-cli.js', path.join(toolchain, 'bin', 'npx'));
   return { member: 'toolchain', ...await archiveInputs(stage, 'node', ['-C', stage, 'toolchain'], signal) };
-}
-
-async function seededToolchain(version: string, directory: string | undefined, signal: AbortSignal) {
-  if (!directory || !fs.existsSync(directory)) { return null; }
-  const arch = machine() === 'x86_64' ? 'x64' : machine();
-  const prefix = `node-${version}-linux-${arch}-`;
-  const names = fs.readdirSync(directory).filter(name =>
-    name.startsWith(prefix) && /^[a-f0-9]{64}\.tar\.zst$/.test(name.slice(prefix.length)));
-  if (names.length !== 1) { return null; }
-  const candidate = await archiveIdentity(path.join(directory, names[0]), signal);
-  if (names[0] !== prefix + candidate.digest + '.tar.zst') {
-    throw new Error('Configured kub2 Node archive did not match its digest');
-  }
-  return candidate;
 }
 
 async function archiveInputs(stage: string, kind: string, entries: string[], signal: AbortSignal) {
@@ -102,15 +82,19 @@ export async function admitKub2(options: {
   testNode: string;
   invocation: string;
   suites: readonly string[];
-  host?: string;
+  host: string;
   operatorHome?: string;
-  waitForSlot?: boolean;
+  declined?: (reason: string) => void;
   signal: AbortSignal;
   receive: (result: unknown) => void;
 }): Promise<CoveredEarlyCiRemote | null> {
   const { root, scratch, testNode, invocation, suites, signal, receive } = options;
-  const host = remoteHostAliases(options.host ?? 'kub2')[0];
-  if (options.host && host !== options.host) { throw new Error('Expected one SSH worker alias'); }
+  const { host } = options;
+  const decline = (reason: string) => {
+    console.error(`[covered early CI] ${host} declined: ${reason}`);
+    options.declined?.(reason);
+    return null;
+  };
   // Explicit user config preserves host aliases but avoids machine-wide SSH
   // defaults. Host key verification and batch authentication are mandatory.
   const operatorHome = options.operatorHome ?? homedir();
@@ -141,7 +125,7 @@ export async function admitKub2(options: {
     signal.throwIfAborted();
     const first = await until(lines.next(), 8_000, `${host} did not answer admission`, signal);
     if (first.value !== `READY ${machine()}`) {
-      throw new Error(first.value === 'BUSY' ? `${host} slot is busy` : `${host} is unavailable or uses a different architecture`);
+      throw new Error(`${host} is unavailable or uses a different architecture`);
     }
     const staging = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
     const checkout = await prepareCheckout(root, scratch, staging);
@@ -165,18 +149,12 @@ export async function admitKub2(options: {
   } catch (error) {
     await close();
     signal.throwIfAborted();
-    console.error(`[covered early CI] running locally: ${error instanceof Error ? error.message : error}`);
-    return null;
+    return decline(error instanceof Error ? error.message : String(error));
   }
 
   try {
-    child.stdin.write(`${invocation}${options.waitForSlot ? ' wait' : ''}\n${suites.map(suite => path.relative(root, suite)).join(' ')}\n`);
-    const admission = await until(lines.next(), options.waitForSlot ? 630_000 : 45_000, `${host} shard did not finish admission`, signal);
-    if (admission.value === 'BUSY') {
-      await close();
-      console.error(`[covered early CI] running locally: ${host} slot is busy`);
-      return null;
-    }
+    child.stdin.write(`${invocation}\n${suites.map(suite => path.relative(root, suite)).join(' ')}\n`);
+    const admission = await until(lines.next(), 630_000, `${host} shard did not finish admission`, signal);
     if (admission.value !== 'ADMITTED') {
       const status = await until(closed, 25_000, `${host} shard did not settle`, signal);
       throw new Error(`${host} shard setup failed (status ${status})`);
@@ -184,18 +162,16 @@ export async function admitKub2(options: {
   } catch (error) {
     await close();
     signal.throwIfAborted();
-    console.error(`[covered early CI] running locally: ${error instanceof Error ? error.message : error}`);
-    return null;
+    return decline(error instanceof Error ? error.message : String(error));
   }
 
   return {
     close,
-    async run(assignment, beforeTests) {
+    async run(assignment) {
       signal.throwIfAborted();
       if (assignment.length !== suites.length || assignment.some((suite, index) => suite !== suites[index])) {
         throw new Error(`${host} shard assignment changed after setup`);
       }
-      await beforeTests?.();
       signal.throwIfAborted();
       child.stdin.write('START\n');
       const marker = await until(lines.next(), 750_000, `${host} shard did not return a result`, signal);

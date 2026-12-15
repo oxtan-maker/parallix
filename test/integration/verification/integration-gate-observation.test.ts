@@ -230,6 +230,9 @@ test('incomplete or changed inputs cannot settle a retained recheck as passed (T
   fs.writeFileSync(path.join(checkout, 'untracked-input'), 'new verification input');
   const handle = await port.start(checkout, gates, retry);
   assert.deepEqual(handle?.retainedPasses, []);
+  const unidentified = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual([unidentified.run.inputIdentity, unidentified.run.toolchain, unidentified.run.scope], [null, null, null]);
+  assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'running', 'explicit null identity is observable');
   await handle?.complete([], 'cancelled');
 
   fs.unlinkSync(path.join(checkout, 'untracked-input'));
@@ -283,6 +286,20 @@ test('a stopped retained recheck requires fresh execution on restart (TASK-2883.
   assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'passed');
 });
 
+test('a record missing a field the writer always stores is absent evidence (TASK-2884)', async t => {
+  const { checkout, configuration, gates, file, port, prior, retry } = await retainedRetryFixture(t);
+  assert.equal(readIntegrationGateRun(checkout, configuration)?.status, 'failed');
+  for (const field of ['startedAt', 'finishedAt', 'gateRunId', 'inputIdentity', 'toolchain', 'scope', 'attempt', 'owner']) {
+    const run = { ...prior.run };
+    delete run[field];
+    fs.writeFileSync(file, JSON.stringify({ ...prior, run }));
+    assert.equal(readIntegrationGateRun(checkout, configuration), null, field);
+    const handle = await port.start(checkout, gates, retry);
+    assert.deepEqual(handle?.retainedPasses, [], `no pass is retained without run.${field}`);
+    await handle?.complete([], 'cancelled');
+  }
+});
+
 test('integration start and authoritative settlement share one gate run correlation (TASK-2859.10)', async () => {
   const checkout = gateBoardCheckout(['true']);
   try {
@@ -321,9 +338,14 @@ test('cancelled and interrupted integration attempts cannot inherit a prior pass
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'passed');
     const retry = (await port.start(checkout, gates,
       { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false }))!;
+    const running = readIntegrationGateRun(checkout, configuration);
+    assert.deepEqual([running?.status, running?.finishedAt, running?.attempt, running?.owner], ['running', null, 'op-7:1', null]);
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'running');
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, { ...GATE_BOARD_ATTEMPT, phase: 'interrupted' }), 'not-run');
     retry.complete([{ ...gates[0], exitCode: null }], 'cancelled');
+    const cancelled = readIntegrationGateRun(checkout, configuration);
+    assert.ok(cancelled?.finishedAt);
+    assert.equal(cancelled.gateRunId, running?.gateRunId);
     assert.equal(await observer.observeGate(GATE_BOARD_MISSION, GATE_BOARD_ATTEMPT), 'failed');
     const repair = (await port.start(checkout, gates,
       { missionId: GATE_BOARD_MISSION.id, operatorInvocation: false }))!;

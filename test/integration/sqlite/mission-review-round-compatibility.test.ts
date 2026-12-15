@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
 import { SqliteMissionStore } from '../../../src/adapters/sqlite/mission-store.js';
-import { fixedVerificationNextAction } from '../../../src/application/verification-policy/fixed-next-action.js';
+import { verificationHardStop } from '../../../src/application/verification-policy/hard-stop.js';
 import { agentFamily } from '../../../src/domain/agents.js';
 import { missionLabels } from '../../../src/domain/mission.js';
 import { approvedReview, fixtureMission } from '../../fixtures/mission-builders.js';
@@ -61,7 +61,7 @@ test('ignores legacy repair assessment rows and routes from current facts (TASK-
     assert.equal(loaded.kind, 'found');
     assert.deepEqual({
       assessment: Object.hasOwn(loaded.mission.review?.rounds[0] ?? {}, 'integrationRepairAssessment'),
-      action: fixedVerificationNextAction({
+      hardStop: verificationHardStop({
         mission: loaded.mission,
         agentReviewCurrent: false,
         testsConfigured: true,
@@ -69,7 +69,7 @@ test('ignores legacy repair assessment rows and routes from current facts (TASK-
       }),
     }, {
       assessment: false,
-      action: { kind: 'agent-review', reason: 'review-unfinished' },
+      hardStop: null,
     });
     // PX-0083: saving unrelated Mission labels must preserve the retained opaque assessment.
     await store.save({ ...loaded.mission, labels: missionLabels(['bug']) }, loaded.version);

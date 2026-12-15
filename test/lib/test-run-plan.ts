@@ -16,7 +16,6 @@ import { pathToFileURL } from 'node:url';
 import { UNIT_TEST_BUDGET_MS, UNIT_TEST_HEADROOM_MS, onGitHubActions } from './unit-test-budget-reporter.mjs';
 import { readCpuBudgetPolicy, positiveCpuBudget } from './test-cpu-policy.mjs';
 import { selectTierFiles, suiteIdentity, type TierFileSelection } from './test-tier-selection.js';
-export { runCoveredEarlyCi } from './covered-early-ci.js';
 // Re-export so the test/lib surface stays the single authority entry point for
 // coverage and the regression test.
 export { selectTierFiles };
@@ -52,7 +51,7 @@ export interface TestRunPlanOptions {
   availableParallelism?: number;
   /** Reuse a single filesystem snapshot when comparing multiple suite plans. */
   tierFiles?: TierFileSelection;
-  coveredCiShardWorkers?: 4 | 5;
+  coveredCiShardWorkers?: 4;
 }
 
 export interface TestRunPlan {

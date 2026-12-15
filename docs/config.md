@@ -343,9 +343,11 @@ review step's tests action can establish reusable evidence when
 starts no gate. Without that optional mapping, the same
 complete green execution remains successful and visible as gate-run evidence,
 but cannot prove verification-command coverage or be reused by `px verify`.
-A partial, failed, cancelled or malformed run cannot establish success. Review,
-handoff and `px verify all` report the integration evidence location and both
-the validated and covered revisions when reusing it.
+A partial, failed, cancelled or malformed run cannot establish success. Older
+records missing executor timing or the tested revision are ignored. When no
+other valid evidence applies, verification runs again. Review, handoff and
+`px verify all` report the integration evidence location and both the validated
+and covered revisions when reusing it.
 
 Integration-backed reuse requires the same checkout, branch, resolved command
 and runtime/npm toolchain. Configuration and tracked substantive inputs must

@@ -1,8 +1,15 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
-import type { ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
+import type { PolicySelection, ReviewStartPolicyPorts } from '../application/ports/verification-policy.js';
+import type { Mission, MissionId } from '../domain/mission.js';
+import { previewPolicyAction } from '../application/verification-policy/review-start-decision.js';
+import { OperationalHistoryService } from '../application/services/operational-history-service.js';
+import type { IdempotentOperationalHistoryRepository, OperationalHistoryRepository } from '../application/ports/operation-history.js';
+import { resolveMissionBaseBranch } from '../adapters/git/worktree.js';
 import { missionId as toMissionId } from '../domain/mission.js';
+import { createIntegratePorts } from '../adapters/cli/commands/integrate.js';
+import { integrationTestsMissing } from '../application/integrate/tests-action.js';
 import { missionBranchName } from '../adapters/filesystem/mission-paths.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import { createVerificationPolicyReaders,
@@ -65,4 +72,38 @@ export function createTestsActionPolicyFactory(configuration: ParallixConfigurat
   services: ReviewStartObservationServices) {
   return ({ rootDir, targetBranch, slug }: { rootDir: string; targetBranch: string; slug: string }) =>
     createVerificationActionPolicyPorts(rootDir, targetBranch, slug, configuration, services);
+}
+
+const isIdempotent = (repo: OperationalHistoryRepository): repo is IdempotentOperationalHistoryRepository => 'appendIdempotent' in repo;
+
+const previewFailure = (message: string): PolicySelection => ({ action: null, failure: { kind: 'policy-exception', message } });
+
+/**
+ * The board's read-only policy preview: what the policy would select now for one Mission's checkout head.
+ * It elects and records nothing. Candidate test evidence is read as execution reads it. A reviewed Mission
+ * whose checkout head or policy setup cannot be read gets a typed failure, never a thrown error.
+ */
+export function createBoardPolicyPreview(deps: { readonly rootDir: string; readonly configuration?: ParallixConfiguration;
+  readonly database?: ReviewStartObservationServices['db'] | null; readonly missionStore: ReviewStartObservationServices['store'] | null;
+  readonly historyRepo: OperationalHistoryRepository; readonly laneEventRepo: ReviewStartObservationServices['lifecycle'];
+  readonly repositoryId: ReviewStartObservationServices['repositoryId'] }, missionWorktree: (_id: MissionId) => string | null,
+headForWorktree: (_worktree: string) => string | null): ((_mission: Mission) => Promise<PolicySelection | null>) | undefined {
+  const { rootDir, configuration } = deps;
+  const { historyRepo } = deps;
+  if (!configuration || !deps.database || !deps.missionStore || !isIdempotent(historyRepo)) { return undefined; }
+  const services: ReviewStartObservationServices = { db: deps.database, store: deps.missionStore,
+    history: new OperationalHistoryService(historyRepo), lifecycle: deps.laneEventRepo, repositoryId: deps.repositoryId };
+  const integration = createIntegratePorts(configuration);
+  return async (mission: Mission): Promise<PolicySelection | null> => {
+    const worktree = missionWorktree(mission.id);
+    const head = worktree ? headForWorktree(worktree) : null;
+    if (!worktree || !head) { return previewFailure(`mission ${mission.id} checkout head is unreadable`); }
+    try {
+      const ports = createReviewStartPolicyPorts({ missionWorktree: worktree, baseBranch: resolveMissionBaseBranch(mission.id, rootDir) },
+        mission.id, configuration, services);
+      return await previewPolicyAction({ missionId: mission.id, revision: head,
+        integrationTestsMissing: integrationTestsMissing(integration, mission.id, worktree, head) },
+      { ...ports, diagnostic: () => undefined });
+    } catch (error) { return previewFailure(error instanceof Error ? error.message : String(error)); }
+  };
 }

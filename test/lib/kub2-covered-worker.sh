@@ -26,15 +26,10 @@ supervise() {
   if [[ -f "$root/result/admitted" ]] && kill -0 "$worker" 2>/dev/null; then
     exec 9>"$XDG_RUNTIME_DIR/parallix-kub2-early-ci.lock"
     until flock -n 9; do
-      if [[ "${PARALLIX_KUB2_WAIT_FOR_SLOT-}" != wait ]]; then
-        touch "$root/busy"
-        kill -TERM "$worker" 2>/dev/null || true
-        break
-      fi
       if [[ -e "$root/cancel" ]] || ! kill -0 "$worker" 2>/dev/null; then break; fi
       sleep .2 9>&-
     done
-    if [[ ! -e "$root/busy" && ! -e "$root/cancel" ]] && kill -0 "$worker" 2>/dev/null; then
+    if [[ ! -e "$root/cancel" ]] && kill -0 "$worker" 2>/dev/null; then
       acquired=$(date +%s%3N)
       printf '[early CI] %s workload admitted at=%s\n' "$worker_alias" "$acquired" >&2
       touch "$root/locked"
@@ -109,6 +104,20 @@ trap 'exit 1' HUP INT TERM PIPE
 printf 'READY %s\n' "$(uname -m)"
 arch=$(uname -m)
 if [[ "$arch" == x86_64 ]]; then arch=x64; fi
+# Hold the cache lock while choosing eviction candidates, verifying archives
+# and unpacking them. Reserve one of the twelve slots for the requested archive.
+prune_cache() {
+  local keep=$1 limit=$2 stale
+  find "$cache" -maxdepth 1 -type f -name '*.tar.zst' ! -path "$keep" -printf '%T@ %p\n' |
+    sort -rn | tail -n "+$((limit + 1))" | cut -d' ' -f2- |
+    while IFS= read -r stale; do rm -f -- "$stale"; done
+}
+mkdir -p -- "$cache"
+exec 8>"$cache/.lock"
+flock -x 8
+prune_cache '' 12
+flock -u 8
+
 receive_archive() {
   local kind=$1 destination=$2 member size digest artifact label
   IFS=' ' read -r member size digest
@@ -123,8 +132,9 @@ receive_archive() {
   esac
   artifact="$root/input.tar.zst"
   if [[ -n "$label" ]]; then
-    mkdir -p -- "$cache"
     artifact="$cache/$label-$digest.tar.zst"
+    flock -x 8
+    prune_cache "$artifact" 11
   fi
   if [[ -n "$label" && -f "$artifact" ]] &&
       printf '%s  %s\n' "$digest" "$artifact" | sha256sum --check --status; then
@@ -137,8 +147,9 @@ receive_archive() {
     mv -T -- "$incoming" "$artifact"
     incoming=
   fi
+  if [[ -n "$label" ]]; then touch -- "$artifact"; fi
   tar --zstd -xf "$artifact" -C "$destination"
-  if [[ -z "$label" ]]; then rm -- "$artifact"; fi
+  if [[ -z "$label" ]]; then rm -- "$artifact"; else flock -u 8; fi
   if [[ "$kind" == node && "$member" != toolchain ]]; then
     mv -T -- "$root/$member" "$root/toolchain"
   fi
@@ -146,6 +157,7 @@ receive_archive() {
 receive_archive checkout "$root"
 receive_archive dependencies "$root/checkout"
 receive_archive node "$root"
+exec 8>&-
 cd "$root/checkout"
 export PATH="$root/toolchain/bin:/usr/local/bin:/usr/bin:/bin"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -157,9 +169,8 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 # checkout and bulk V8 coverage stay on disk.
 fixtures=$(mktemp -d /tmp/px-fixtures.XXXXXX)
 printf 'STAGED\n'
-IFS=' ' read -r invocation wait_for_slot
+IFS= read -r invocation
 [[ "$invocation" =~ ^[a-f0-9-]{36}$ ]]
-[[ -z "$wait_for_slot" || "$wait_for_slot" == wait ]]
 mkdir -p "$root/result" "$root/tmp" "$root/home"
 printf '%s' "$invocation" > "$root/result/invocation"
 IFS=' ' read -r -a suites
@@ -169,7 +180,7 @@ export PARALLIX_TEST_FIXTURE_TMPDIR="$fixtures"
 export PARALLIX_TEST_NODE="$root/toolchain/bin/node"
 export PARALLIX_TEST_COVERAGE=1 PARALLIX_PREBUILT_PACK=1 PARALLIX_EXECUTION_ROOT="$PWD"
 export PARALLIX_COVERED_CI_SHARD="$root/result" FORCE_COLOR=0
-export PARALLIX_COVERED_CI_WAIT_FOR_START=1 PARALLIX_KUB2_LEASE_MARKER=1 PARALLIX_KUB2_WAIT_FOR_SLOT="$wait_for_slot"
+export PARALLIX_COVERED_CI_WAIT_FOR_START=1 PARALLIX_KUB2_LEASE_MARKER=1
 
 # Workers log to disk so a broken SSH pipe cannot interrupt cleanup.
 setsid --wait bash test/lib/kub2-covered-worker.sh supervise "$root" "$$" "$worker_alias" "${suites[@]}" \
@@ -184,14 +195,10 @@ exec 3<&0
   touch "$root/cancel" 2>/dev/null || true
 ) &
 watcher=$!
-while [[ ! -f "$root/locked" && ! -f "$root/busy" && ! -f "$root/status" ]]; do
+while [[ ! -f "$root/locked" && ! -f "$root/status" ]]; do
   kill -0 "$supervisor" 2>/dev/null || exit 1
   sleep .05
 done
-if [[ -f "$root/busy" ]]; then
-  printf 'BUSY\n'
-  exit 0
-fi
 if [[ -f "$root/status" ]]; then
   cat "$root/worker.log" >&2
   read -r status < "$root/status"

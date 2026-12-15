@@ -34,6 +34,7 @@ await installModuleMocks();
 const { createSquashLanding } = await import('../../../src/application/integrate/squash.js');
 const fmt = await import('../../../src/application/presentation/cli-format.js');
 const { checkBacklogIntegrity } = await import('../../../src/adapters/backlog/task-file-io.js');
+const { pushReviewRef } = await import('../../../src/adapters/forgejo/forgejo.js');
 
 // ---- task-2533 squash payload pathspec quoting (consolidated from test/task-2533-squash-payload-pathspec-quotes.test.ts, TASK-2622.09) ----
 describe("squash payload pathspec quoting", () => {
@@ -703,20 +704,51 @@ describe("backlog noise reduction", () => {
     const previous = process.cwd();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'noise-reduction-test-'));
 
-    // Initialize git repo
-    git(['init'], root);
-    git(['config', 'user.email', 'test@example.com'], root);
-    git(['config', 'user.name', 'Test User'], root);
-
-    process.chdir(root);
-
     try {
+      // Initialize git repo
+      git(['init'], root);
+      git(['config', 'user.email', 'test@example.com'], root);
+      git(['config', 'user.name', 'Test User'], root);
+      process.chdir(root);
       fn(root);
     } finally {
       process.chdir(previous);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+
+  test('TASK-2896: the noise squash leaves a commit published through pushReviewRef untouched (px-0088.05 B1)', () => {
+    withTempRepo((root) => {
+      git(['symbolic-ref', 'HEAD', 'refs/heads/main'], root);
+      git(['config', 'core.hooksPath', '/dev/null'], root);
+      const bare = path.join(root, '.git', 'review.git');
+      git(['init', '--bare', bare], root);
+      git(['config', `url.${bare}.insteadOf`, 'http://human:token@127.0.0.1:1/parallix/fixture.git'], root);
+      fs.writeFileSync('workflow.config.json', JSON.stringify({
+        adapters: { review: { provider: 'forgejo', baseUrl: 'http://127.0.0.1:1', repo: 'parallix/fixture' } },
+      }));
+      git(['add', 'workflow.config.json'], root);
+      git(['commit', '-m', 'Initial commit'], root);
+      fs.writeFileSync('app.js', 'export const value = 42;\n');
+      git(['add', 'app.js'], root);
+      git(['commit', '-m', 'mission: implement app'], root);
+      const published = git(['rev-parse', 'HEAD'], root).trim();
+      const push = pushReviewRef('main', 'main', root, { user: 'human', token: 'token' });
+      assert.equal(push.status, 0, push.stderr);
+      fs.mkdirSync('backlog/tasks', { recursive: true });
+      fs.writeFileSync('backlog/tasks/task-2896.md', 'status: backlog\n');
+      git(['add', 'backlog'], root);
+      git(['commit', '-m', 'backlog: add task'], root);
+      const noisyHead = git(['rev-parse', 'HEAD'], root).trim();
+      const target = findLastNonNoiseCommit(root);
+      const squashed = squashTrailingBacklogNoiseIntoPreviousMission(root);
+      assert.equal(target, null, 'the published commit is shared');
+      assert.equal(squashed, false);
+      assert.equal(git(['rev-parse', 'HEAD'], root).trim(), noisyHead);
+      assert.equal(git(['rev-parse', 'refs/remotes/review/main'], root).trim(), published);
+      assert.equal(git(['--git-dir', bare, 'rev-parse', 'refs/heads/main'], root).trim(), published);
+    });
+  });
 
   test('findLastNonNoiseCommit identifies non-noise commits correctly', () => {
     withTempRepo((root) => {

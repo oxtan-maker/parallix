@@ -48,6 +48,13 @@ evidence, ADR 0064 presentation and ADR 0066 fresh-context reconstruction.
   policy across mechanisms; simple rendering and parsing remain interface work.
 - Composition becomes the sole location that assembles the complete object
   graph.
+- After a Mission's first review handoff only the verification policy chooses
+  the next action. Board attention, `px status`, `px lead` and review progress
+  show the policy's read-only preview, and with no selection they show its
+  failure reason. Only hard stops (owned running work, human intervention, a
+  recorded repair blocker, a non-verifying lane, rebase in progress), explicit
+  operator commands and integration admission are not policy choices. A
+  Mission that never had a review keeps its lane's advice.
 
 
 ## Links

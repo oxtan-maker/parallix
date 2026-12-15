@@ -6,7 +6,7 @@ import { currentReviewIntervention, currentReviewRound } from '../../domain/revi
 import { HUMAN_REVIEW_PASS_EVENT, type VerificationActionPolicyFactory } from '../ports/verification-policy.js';
 import { agentReviewCoversRevision } from '../approval-coverage.js';
 import { isActionLimitDetail } from '../review-loop/action-limit.js';
-import { fixedVerificationFacts } from '../verification-policy/fixed-next-action.js';
+import { verificationHardStopFacts } from '../verification-policy/hard-stop.js';
 import { currentHumanReviewPass, recordHumanReviewPass } from '../verification-policy/human-review-pass.js';
 import { previewPolicyAction, selectPolicyAction } from '../verification-policy/review-start-decision.js';
 import * as fmt from '../presentation/cli-format.js';
@@ -140,7 +140,7 @@ function requireShortcutVerification(context: IntegrationContext, mission: Missi
   if (stopReason !== undefined && !isActionLimitDetail(stopReason)) {
     throw abortWith(ports.landing, `Review stopped for ${context.slug}: ${stopReason}. Run px review ${context.slug} to resume verification.`);
   }
-  const facts = fixedVerificationFacts({ mission });
+  const facts = verificationHardStopFacts({ mission });
   if (facts.humanOnlyReason || facts.checkpointRepairPending) {
     throw abortWith(ports.landing, `Integration of ${context.slug} has an outstanding repair: ${facts.humanOnlyReason ?? 'checkpoint repair pending'}. Run px review ${context.slug} to continue.`);
   }

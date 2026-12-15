@@ -40,7 +40,7 @@ import { unknownReviewFlags } from '../../../src/adapters/review/review-cli-flag
 import { applyReviewStateToReview, reviewStateDataFrom } from '../../../src/adapters/review/review-state-mapping.js';
 import { readAllEvents } from '../../../src/adapters/review/review-events.js';
 import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
-import { fixedVerificationNextAction, humanReviewDue } from '../../../src/application/verification-policy/fixed-next-action.js';
+import { humanReviewDue, verificationHardStop, verificationHardStopFacts } from '../../../src/application/verification-policy/hard-stop.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { reviewStatistics } from '../../../src/application/services/review-statistics.js';
 import { createVerdictCommand } from '../../../src/interfaces/cli/review-verbs.js';
@@ -558,7 +558,7 @@ it('human-first request changes records once and returns to repair (TASK-2859.15
   assert.equal(recorded.mission.status, 'active');
   assert.deepEqual(currentReviewRound(recorded.mission.review!).decision?.source,
     { kind: 'operator', author: 'operator-alice' });
-  assert.deepEqual(fixedVerificationNextAction({ mission: recorded.mission }), { kind: 'repair', reason: 'findings-pending' });
+  assert.deepEqual([verificationHardStop({ mission: recorded.mission }), currentReviewRound(recorded.mission.review!).phase], [null, 'fixing']);
 
   const beforeReplay = reviewStatistics(recorded.mission.review!);
   assert.equal((await recordRequestedChanges(SLUG, input, { missionStore: store, lifecycleService: lifecycle })).outcome, 'unchanged');
@@ -639,7 +639,7 @@ it('mid-sequence human request revokes approval, survives restart and remains id
     && recorded.mission.review!.rounds[0].decision.revocation?.revokedBy, 'operator-alice');
   assert.deepEqual(currentReviewRound(recorded.mission.review!).decision?.source,
     { kind: 'operator', author: 'operator-alice' });
-  assert.deepEqual(fixedVerificationNextAction({ mission: recorded.mission }), { kind: 'repair', reason: 'findings-pending' });
+  assert.deepEqual([verificationHardStop({ mission: recorded.mission }), currentReviewRound(recorded.mission.review!).phase], [null, 'fixing']);
   const beforeRestart = reviewStatistics(recorded.mission.review!);
 
   for (const database of databases.splice(0)) { await database.close(); }
@@ -753,8 +753,10 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
   } satisfies CliCommandContext;
   const waiting = await store.load(missionId(SLUG));
   if (waiting.kind !== 'found') { throw new Error('Missing waiting mission'); }
-  const wait = fixedVerificationNextAction({ mission: waiting.mission });
-  assert.deepEqual(humanReviewDue(wait), { reason: 'agent-review-approved', detail: 'Human review is due because agent review approved the current change.' });
+  assert.equal(verificationHardStop({ mission: waiting.mission }), null);
+  assert.equal(currentReviewRound(waiting.mission.review!).decision?.kind, 'approved');
+  assert.deepEqual(humanReviewDue(verificationHardStopFacts({ mission: waiting.mission })),
+    { reason: 'policy-selected', detail: 'Human review is due because the verification policy selected it.' });
   assert.deepEqual([dispatched, testsStarted], [[], []], 'the wait for the human dispatches no automatic work');
 
   // The supported human-verdict path is the operator verdict command: it records the verdict and
@@ -782,11 +784,9 @@ import { copyRepairSchema } from '../../lib/integration-repair-fixture.js';
 import { registerRetainedRepairCases, retainedRepairCase } from '../../fixtures/review-repair-recovery.js';
 registerRetainedRepairCases(['acknowledgment']);
 
-
 it('first review recovers acknowledged criteria correction without a persisted Review (TASK-2810)', { timeout: 10000 }, async t => {
   await retainedRepairCase('acknowledgment', true, t, true);
 });
-
 
 it('inferred recovery stops for a newly reported blocker (TASK-2810)', { timeout: 10000 }, async t => {
   await retainedRepairCase('new-blocker', false, t);
