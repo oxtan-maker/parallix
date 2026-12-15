@@ -1,7 +1,7 @@
 ---
 id: TASK-2904
 title: Schedule missing tests when agent approval covers a moved candidate
-status: backlog
+status: done
 assignee:
   - codex
 created_date: '2026-12-15 19:10'

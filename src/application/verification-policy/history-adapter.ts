@@ -434,10 +434,14 @@ function currentHumanPass(review: Review | null, gates: IntegrationGateEvidence 
 /** A current verdict stays visible while checkpoint certification still defers policy convergence. */
 function currentRecord(entries: readonly VerificationHistoryEntry[], review: Review | null, gates: IntegrationGateEvidence | null,
   identity: ChangeIdentityPort | undefined, testsReady: boolean): BeliefRecord {
-  const record = verificationHistoryRecord(entries);
   const approved = review?.rounds.at(-1)?.decision?.kind === 'approved';
   const agentCurrent = approved && gates?.checkout.kind === 'present' && gates.checkout.clean && identity
     && missionApprovalCoverage(review, identity, gates.checkout.revision)?.kind === 'covers';
+  // Test repairs reset replayed verdicts. Carry a still-covered approval into scheduling
+  // without counting a second reviewer observation in the belief.
+  const reset = entries.findLast(entry => entry.kind === 'repair' || entry.kind === 'unmodelled-change');
+  const retainApproval = agentCurrent && reset?.kind === 'repair' && reset.check === 'tests';
+  const record = verificationHistoryRecord(retainApproval ? [...entries, { kind: 'retained-pass', check: 'agent' }] : entries);
   return { ...record, passed: record.passed.filter(check => (check !== 'tests' || testsReady)
     && (check !== 'agent' || !gates || !approved || agentCurrent)) };
 }

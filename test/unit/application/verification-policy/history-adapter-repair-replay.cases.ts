@@ -64,6 +64,23 @@ test('a policy tests repair joins its failed run before replaying the eligible v
   assert.deepEqual(entries(mapped(review, evidence, [mixed], [completed], facts)), [
     { kind: 'verdict', check: 'agent', passed: true }, testVerdict(false), { kind: 'repair', check: 'tests' }, testVerdict(true),
   ]);
+  // TASK-2904: a repair followed by a clean rebase can retain review while losing the tests receipt.
+  const covered = { ...facts, identity: { ...facts.identity, completedRebaseCovers: () => true } };
+  const stale = { ...evidence, receipt: null };
+  const rerun = mapped(review, stale, [], [completed], covered);
+  assert.ok(rerun.ok);
+  assert.deepEqual(rerun.record, { passed: ['agent'], failed: [] });
+  assert.deepEqual(rerun.entries, entries(mapped(review, stale, [], [completed], facts)));
+  const verified = mapped(review, evidence, [], [completed], covered);
+  assert.ok(verified.ok);
+  assert.deepEqual(verified.record, { passed: ['tests', 'agent'], failed: [] });
+  for (const uncovered of [
+    mapped(review, stale, [], [completed], facts),
+    mapped(review, { ...stale, checkout: { kind: 'present', revision: repaired, clean: false } }, [], [completed], covered),
+  ]) {
+    assert.ok(uncovered.ok);
+    assert.deepEqual(uncovered.record.passed, []);
+  }
   const interrupted = { ...completed, repair: { ...completed.repair, verified: false, testsAction: {}, exactSuccessCoverage: undefined } };
   const pending = mapped(review, evidence, [mixed], [interrupted], facts);
   assert.ok(pending.ok);
