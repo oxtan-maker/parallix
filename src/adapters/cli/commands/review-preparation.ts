@@ -31,9 +31,10 @@ import { resolveReviewIdentity } from '../../review/review-state.js';
 import * as setupReview from '../../review/setup-review.js';
 import * as gatekeeper from '../../verification/gatekeeper.js';
 import { formatVerificationCommand, isTransientVerificationFailure, resolveEffectiveArea, resolveVerificationAdapter, runVerificationGate, readCleanTreeGateProof, writeCleanTreeGateProof } from '../../verification/verification.js';
+import { recordGateResult, recordDeclaredGatePreparationReuse, clearDeclaredGatePreparationReuse } from '../../verification/gate-result-record.js';
 import { createActiveVerificationIdentity as createVerificationProofIdentity, readActiveVerificationProof as readReusableVerificationProof, writeActiveVerificationProof as writeReusableVerificationProof } from '../../verification/active-verification-proof.js';
 import { isForgejoReviewEnabled } from '../../config/product-config.js';
-import { loadPhaseGates, runPhaseGates, runGateCommand, type GateCommandRunner } from '../../config/repository-gates.js';
+import { loadPhaseGates, runPhaseGates, runGateCommand, type GateCommandRunner, type GateRunOutcome, type PhaseGateRunResult } from '../../config/repository-gates.js';
 import type { GateCommandResult } from '../../config/gate-command-runner.js';
 import { declaredGateContext } from '../../config/phase-gate-plan.js';
 import { rebaseBeforeReviewRound } from '../../review/rebase.js';
@@ -69,6 +70,16 @@ function createReviewPreparationFileSystemPorts(): ReviewPreparationWorkflowPort
   };
 }
 
+/** The settled result when a proof lookup accepts reuse, carrying the candidate
+ * the lookup accepted (the checkout it verified against) separately from the
+ * proof's original revision, so recording pins the accepted candidate even when
+ * the proof was verified on an earlier one (PX-0109 F97/F98). */
+function reusedGateResult(before: { candidateRevision?: string }): GateCommandResult {
+  const candidateRevision = before.candidateRevision;
+  return { status: 0, stdout: '', stderr: '', reused: true,
+    ...(candidateRevision ? { candidateRevision } : {}) };
+}
+
 /** Both transports capture inputs before launching and record the same declared proof. */
 async function runDeclaredCommand(command: string, cwd: string, environment: NodeJS.ProcessEnv,
   configuration: ParallixConfiguration | undefined, log: ReviewPreparationLog,
@@ -79,7 +90,7 @@ async function runDeclaredCommand(command: string, cwd: string, environment: Nod
     : readReusableVerificationProof(command, cwd, { configuration });
   if (before.ok) {
     log(`  Gate already verified: ${command}`);
-    return { status: 0, stdout: '', stderr: '', reused: true };
+    return reusedGateResult(before);
   }
 
   log(`  Gate: ${command}`);
@@ -99,17 +110,74 @@ async function runDeclaredCommand(command: string, cwd: string, environment: Nod
 async function runUnadmittedDeclaredGates(commands: string[], cwd: string, log: ReviewPreparationLog, configuration?: ParallixConfiguration) {
   const env = verificationEnvironment(configuration?.forwardedEnvironment ?? { ...process.env });
   const batchId = randomUUID();
+  let launched = false;
+  const reusedCommands: string[] = [];
+  // A failed or cancelled batch stops before the later declarations: only the
+  // commands actually launched may reach the receipt (PX-0109).
+  const launchedCommands: string[] = [];
+  const reusedCandidateRevisions: (string | undefined)[] = [];
   for (const command of commands) {
     const result = await observeVerificationCommand({ root: cwd, mission: '', batchId, gate: command, command, phase: 'handoff', after: null },
       () => runDeclaredCommand(command, cwd, env, configuration, log, () => git.runToExit('bash', ['-c', command], { cwd, env })));
+    if (!result.reused) { launched = true; launchedCommands.push(command); }
+    else { reusedCommands.push(command); reusedCandidateRevisions.push(result.candidateRevision); }
     if (result.status === 0) { continue; }
     const stdout = result.stdout.trim();
     const stderr = result.stderr.trim();
     return { ok: false, gate: command, stdout, stderr, exitCode: result.status,
       error: stderr || `Gate exited with status ${result.status}`, signal: result.signal ?? null,
-      failureReason: gateFailureReasonFromProcess(result) };
+      failureReason: gateFailureReasonFromProcess(result), reusedCommands, launchedCommands };
   }
-  return { ok: true };
+  const reusedCandidateRevision = uniformReuseCandidateRevision(reusedCandidateRevisions);
+  return { ok: true, reused: !launched, reusedCommands, launchedCommands,
+    ...(reusedCandidateRevision ? { reusedCandidateRevision } : {}) };
+}
+
+function allOutcomesReused(outcomes: { reused?: boolean }[] | undefined): boolean {
+  return (outcomes?.length ?? 0) > 0 && (outcomes ?? []).every(gate => gate.reused === true);
+}
+
+/** The single candidate a fully-reused batch covers: the accepted revision only
+ * when every reused gate names the same one. Unknown or spanning provenance
+ * withholds a current claim rather than pinning a candidate the proof lookup
+ * never accepted (PX-0109 F97). */
+export function uniformReuseCandidateRevision(revisions: readonly (string | undefined)[]): string | undefined {
+  const defined = revisions.filter((revision): revision is string => typeof revision === 'string' && revision.length > 0);
+  return defined.length === revisions.length && new Set(defined).size === 1 ? defined[0] : undefined;
+}
+
+/** The declared commands with affirmative per-occurrence provenance (PX-0109):
+ * only outcomes carrying affirmative launch provenance count — a gate refused
+ * before launch (resource admission closed) or reused from proof never
+ * launched, and its command must not reach the receipt. */
+function declaredGateCommandProvenance(outcomes: GateRunOutcome[]): { reusedCommands: string[]; launchedCommands: string[]; reusedCandidateRevision?: string } {
+  const reused = outcomes.filter(gate => gate.reused === true);
+  const reusedCandidateRevision = uniformReuseCandidateRevision(reused.map(gate => gate.candidateRevision));
+  return {
+    reusedCommands: reused.map(gate => gate.command),
+    launchedCommands: outcomes.filter(gate => gate.launched === true).map(gate => gate.command),
+    ...(reusedCandidateRevision ? { reusedCandidateRevision } : {}),
+  };
+}
+
+/** The outcome the failure report settles on: the failed gate, or the
+ * interrupted one when the phase recorded a cancellation (PX-0109). */
+function selectedGateOutcome(result: PhaseGateRunResult): GateRunOutcome | undefined {
+  return result.failedGate ?? result.outcomes?.find(gate => gate.interrupted);
+}
+
+/** Projects a phase run into the declared-gate transport result. An
+ * interrupted outcome keeps its observed exit code for the failure report,
+ * but the flag travels with it: the receipt decision withholds an
+ * interrupted batch instead of attesting a pass (PX-0109). */
+function admittedGateTransportResult(result: PhaseGateRunResult, commands: string[]) {
+  const outcome = selectedGateOutcome(result);
+  const provenance = declaredGateCommandProvenance(result.outcomes ?? []);
+  return { ok: result.ok, error: result.error ?? undefined, gate: outcome?.command ?? commands[0],
+    stdout: outcome?.stdout, stderr: outcome?.stderr, exitCode: outcome?.exitCode ?? null,
+    signal: outcome?.signal, failureReason: outcome?.failureReason,
+    reused: result.ok && allOutcomesReused(result.outcomes), ...provenance,
+    ...(outcome?.interrupted === true ? { interrupted: true } : {}) };
 }
 
 function createDeclaredGateExecution(configuration?: ParallixConfiguration): ReviewPreparationWorkflowPorts['declaredGateExecution'] {
@@ -125,10 +193,7 @@ function createDeclaredGateExecution(configuration?: ParallixConfiguration): Rev
         maxParallel: 1, commandRunner: runner,
         gates: commands.map((command, order) => ({ key: `declared-${order}`, command, order, resource })),
       });
-      const outcome = result.failedGate ?? result.outcomes?.find(gate => gate.interrupted);
-      return { ok: result.ok, error: result.error ?? undefined, gate: outcome?.command ?? commands[0],
-        stdout: outcome?.stdout, stderr: outcome?.stderr, exitCode: outcome?.exitCode ?? null,
-        signal: outcome?.signal, failureReason: outcome?.failureReason };
+      return admittedGateTransportResult(result, commands);
     },
   };
 }
@@ -150,7 +215,48 @@ function createVerificationPorts(configuration?: ParallixConfiguration): ReviewP
   };
 }
 
+function createForgejoPorts(configuration?: ParallixConfiguration): ReviewPreparationWorkflowPorts['forgejo'] {
+  return {
+    readToken: (user) => forgejo.readToken(user, undefined, configuration),
+    resolveForgejoSettings: (rootDir) => forgejo.resolveForgejoSettings(rootDir, configuration),
+    createPr: (branch, user, token, options) => forgejo.createPr(branch, user, token, { ...options, configuration }),
+    authenticatedReviewUrl: (user, token, rootDir) => forgejo.authenticatedReviewUrl(user, token, rootDir, configuration),
+    resolveTrackingBranchSha: (branch, rootDir) => forgejo.resolveTrackingBranchSha(branch, rootDir),
+  };
+}
+
 type ImplementerLaunch = NonNullable<import('../../../application/ports/execute-mission.js').ReviewPreparationRunResult['implementerLaunch']>;
+
+/** The declared-gate recording ports: the execution receipt and the latest
+ * preparation's reuse claim are the two mutually exclusive machine records the
+ * review controls read (PX-0109). Both live operator-local under the parallix
+ * data root, so no artifact can ever dirty a candidate checkout whose Git
+ * rules do not ignore the mission directory (PX-0109). */
+function createDeclaredGateRecordingPorts(configuration?: ParallixConfiguration): Pick<ReviewPreparationWorkflowPorts, 'recordDeclaredGateResult' | 'recordDeclaredGateReuse' | 'clearDeclaredGateReuse'> {
+  return {
+    recordDeclaredGateResult: (slug, rootDir, outcome) => {
+      // A fresh execution receipt supersedes any earlier preparation-reuse
+      // claim: the latest preparation launched, so a stale reuse record would
+      // misreport it (PX-0109). The evidence stays scoped to this repository's
+      // canonical identity, so another repository carrying the same slug never
+      // shares, overwrites or invalidates it (PX-0109).
+      clearDeclaredGatePreparationReuse(slug, { rootDir, configuration });
+      recordGateResult(slug,
+        { area: 'declared-gate', command: outcome.command, exitCode: outcome.exitCode,
+          executedCommands: outcome.executedCommands, reusedCommands: outcome.reusedCommands },
+        { rootDir, configuration });
+    },
+    recordDeclaredGateReuse: (slug, rootDir, reuse) => {
+      recordDeclaredGatePreparationReuse(slug, reuse, { rootDir, configuration });
+    },
+    clearDeclaredGateReuse: (slug, rootDir) => {
+      // A preparation that supersedes the claim without recording one
+      // invalidates it, so a stopped preparation never leaves a prior
+      // preparation's reuse reported as the latest (PX-0109).
+      clearDeclaredGatePreparationReuse(slug, { rootDir, configuration });
+    },
+  };
+}
 
 export function createReviewPreparationPorts(configuration?: ParallixConfiguration, missionServices?: ReviewPreparationMissionServicesPort,
   executionContext?: LiveMissionExecutionContext, agentRoute?: import('../../../domain/agents.js').AgentRoute,
@@ -159,6 +265,7 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
   const routeFor = (agent?: string) => agent !== agentRoute?.agent ? undefined : agentRoute;
   return {
     declaredGateExecution: createDeclaredGateExecution(configuration),
+    ...createDeclaredGateRecordingPorts(configuration),
     fileSystem: createReviewPreparationFileSystemPorts(),
     git: {
       commitMissionChanges: (rootDir, slug, log, error) => commitDirtyFiles(rootDir, slug, args => git.git(args), log, error),
@@ -181,13 +288,7 @@ export function createReviewPreparationPorts(configuration?: ParallixConfigurati
       getTaskImplementer: (taskFile) => backlog.getTaskImplementer(taskFile),
       transitionTask: (slug, status, options) => backlog.transitionTask(slug, status, options),
     },
-    forgejo: {
-      readToken: (user) => forgejo.readToken(user, undefined, configuration),
-      resolveForgejoSettings: (rootDir) => forgejo.resolveForgejoSettings(rootDir, configuration),
-      createPr: (branch, user, token, options) => forgejo.createPr(branch, user, token, { ...options, configuration }),
-      authenticatedReviewUrl: (user, token, rootDir) => forgejo.authenticatedReviewUrl(user, token, rootDir, configuration),
-      resolveTrackingBranchSha: (branch, rootDir) => forgejo.resolveTrackingBranchSha(branch, rootDir),
-    },
+    forgejo: createForgejoPorts(configuration),
     reviewIdentity: {
       resolveReviewIdentity: (slug, rootDir) => resolveReviewIdentity(slug, rootDir),
     },

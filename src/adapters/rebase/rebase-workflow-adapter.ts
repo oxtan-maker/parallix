@@ -64,6 +64,8 @@ export interface RebaseCommandOptions {
   detectRebaseStateFn?: (...args: Parameters<typeof detectRebaseState>) => ReturnType<RebaseWorkflowPort['detectRebaseState']>;
   gitFn?: GitRunner;
   exitFn?: (_code: number) => void;
+  /** The invocation's error channel; entry refusals must reach its capture (PX-0109). */
+  errorFn?: (_msg: string) => void;
   isForgejoReviewEnabledFn?: typeof isForgejoReviewEnabled;
   fetchReviewBranchFn?: typeof fetchReviewBranch;
   missionServicesFn?: (_root: string) => Promise<import('../../application/ports/rebase-workflow.js').RebaseMissionServices>;
@@ -225,6 +227,7 @@ export function createRebaseWorkflowPort(options: RebaseCommandOptions): RebaseW
     // No hook-bounce seam: `runRebaseWorkflow` bounces hook failures through the
     // rebound kernel (TASK-2377.05), using the `startAgent` port above.
     exit: exitFn,
+    error: options.errorFn,
   };
 }
 

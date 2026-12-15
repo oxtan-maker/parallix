@@ -7,6 +7,7 @@ import {
   type ExecutionActivityPort,
 } from './recording/execution-activity-recorder.js';
 import * as fmt from './presentation/cli-format.js';
+import { isBoundedCommandExit } from './command-exit.js';
 
 export type DraftImplementerLog = (_message: string) => void;
 
@@ -71,6 +72,14 @@ export class DraftCommandUseCase {
     await this.run(agent ? [slug, '--agent', agent] : [slug], {}, true);
   }
 
+  /** Publishes the failure frame for a rejection that is not a bounded exit
+   * token (PX-0109). */
+  private async publishFailureFrame(
+    publication: ReturnType<typeof executionActivityIntent>, error: unknown): Promise<void> {
+    const reason = error instanceof Error ? error.message : 'draft operation cannot continue autonomously';
+    if (publication) { await bestEffort(() => this._currentWork.blocked(publication, reason)); }
+  }
+
   private async run(args: string[], options: Record<string, unknown>, abortOnExit: boolean): Promise<void> {
     const abort = (context: DraftWorkflowContext): void => {
       if (abortOnExit) { throw new DraftWorkflowAbortedError(context.slug); }
@@ -127,8 +136,13 @@ export class DraftCommandUseCase {
       const failure = await this._workflow.finalTransition(ctx);
       if (failure) { throw new DraftWorkflowAbortedError(ctx.slug, failure.reason); }
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'draft operation cannot continue autonomously';
-      if (publication) { await bestEffort(() => this._currentWork.blocked(publication, reason)); }
+      // A bounded invocation exit throws the invocation-owned frozen control
+      // token after the step already published its refusal on the error
+      // channel (PX-0109): settling retains that refusal, so a generic abort
+      // frame must not displace it. Recognition is by object identity — an
+      // independent rejection that merely carries the token's kind is an
+      // ordinary error and keeps its own failure publication.
+      if (!isBoundedCommandExit(error)) { await this.publishFailureFrame(publication, error); }
       throw error;
     }
     if (publication) { await bestEffort(() => this._currentWork.ended(publication)); }

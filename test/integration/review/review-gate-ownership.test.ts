@@ -45,6 +45,9 @@ test("review preparation, declared gates and pre-review share candidate verifica
     childProcess.execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
     childProcess.execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root });
     fs.writeFileSync(path.join(root, 'README.md'), 'fixture\n');
+    // Intentionally no .gitignore: the fixture keeps the original no-ignore
+    // contract, and the declared-gate evidence stays operator-local under the
+    // parallix data root, so it can never dirty this checkout (PX-0109).
     childProcess.execFileSync('git', ['add', '.'], { cwd: root });
     childProcess.execFileSync('git', ['commit', '-m', 'fixture'], { cwd: root, stdio: 'pipe' });
     fs.mkdirSync(path.dirname(taskFile), { recursive: true });

@@ -9,6 +9,7 @@ import type { WorkflowOperation } from '../../../src/domain/workflow-operation.j
 import { runWorkflowRecovery, startWorkflowRecovery } from '../../../src/composition/workflow-recovery.js';
 import { workflowProcessSystem } from '../../../src/adapters/process/workflow-process.js';
 import { setLogger } from '../../../src/application/presentation/cli-format.js';
+import { moduleMockOptions } from '../../lib/module-mock.js';
 
 function fixture(reserved = true, claimed = false, settled = true, liveness: false | null = false) {
   const events: string[] = [];

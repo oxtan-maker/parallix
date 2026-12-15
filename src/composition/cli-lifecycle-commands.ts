@@ -31,6 +31,8 @@ import { createIntegrateCommand } from '../interfaces/cli/integrate.js';
 import { createCancelCommand } from '../interfaces/cli/cancel.js';
 
 import { missionId, type Mission } from '../domain/mission.js';
+import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
+import { stripTerminalControl } from '../application/run-history.js';
 import { currentReviewIntervention } from '../domain/review.js';
 import { createReviewCommand } from '../interfaces/cli/review.js';
 
@@ -149,8 +151,15 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       });
     }),
     draft: (args, options) => withMissionAndGraph((missionServicesFn, services) => {
-      // Create adapter with missionServicesFn injected via withMissionFactories
-      const adapter = createDraftWorkflowAdapter({ missionServicesFn, configuration, ensureStandaloneMissionBaselineFn: createBootstrapGitBindings(configuration).ensureStandaloneMissionBaseline });
+      // Create adapter with missionServicesFn injected via withMissionFactories.
+      // The invocation's error and exit callbacks must reach the adapter too:
+      // the executor retains a published refusal through its RunOptions.error
+      // capture, and the bounded exit keeps settlement alive instead of
+      // process.exit killing the worker before it can settle (PX-0109).
+      const invocation = options as { errorFn?: (_msg: string) => void; exitFn?: (_code?: number) => void };
+      const adapter = createDraftWorkflowAdapter({ missionServicesFn, configuration,
+        ensureStandaloneMissionBaselineFn: createBootstrapGitBindings(configuration).ensureStandaloneMissionBaseline,
+        errorFn: invocation.errorFn, exitFn: invocation.exitFn });
       const useCase = new DraftCommandUseCase(adapter, services.currentWork);
       const cmd = createDraftCommand(useCase);
       return cmd(args, { ...options, missionServicesFn });
@@ -260,23 +269,43 @@ function createIntegrationRunner(context: CliCommandContext, runReview: (args: s
         if (code !== 0) { throw new Error(reason ?? `Integration exited with status ${code}`); }
       }),
       missionServicesFn,
+      // The delegated Review publishes its provider refusal on the invocation
+      // error channel; carrying the owned capture keeps that refusal attributable
+      // through the parent integration failure instead of the default formatter
+      // (PX-0109, F104).
       continueVerification: slug => continueIntegrationVerification(slug,
-        (args, options = {}) => runReview(args, options, services), innerOptions.nestedWork),
-      reReviewFn: (slug: string) => reReviewRepairedRevision(slug, services, innerOptions.nestedWork),
+        (args, options = {}) => runReview(args, { ...options, errorFn: innerOptions.errorFn }, services), innerOptions.nestedWork),
+      reReviewFn: (slug: string) => reReviewRepairedRevision(slug, services, innerOptions.nestedWork,
+        innerOptions.errorFn as ((message: string) => void) | undefined),
     }), services);
-  const reReviewRepairedRevision = async (slug: string, services: Awaited<ReturnType<typeof createProductionApplicationServices>>, nestedWork?: unknown) => {
+  const reReviewRepairedRevision = async (slug: string, services: Awaited<ReturnType<typeof createProductionApplicationServices>>,
+    nestedWork?: unknown, forwardError?: (message: string) => void) => {
     if (!services.mission) { throw new Error('mission services are unavailable'); }
     const before = await services.mission.store.load(missionId(slug));
     const roundBefore = before.kind === 'found' ? before.mission.review?.rounds.at(-1) : null;
     const owned = hasMissionWriteAuthorization();
+    // The nested Review publishes provider and bootstrap refusals on the
+    // invocation error channel, so carry the owned capture; the outcome keeps
+    // the refusal too, so the parent blocked frame cannot win with a
+    // causeless "not approved" (PX-0109 F115).
+    const refusals: string[] = [];
     const status = await commandInvocation(exit => {
-      const options = { integrationOwnsReview: owned, nestedWork, exit };
+      const options = { integrationOwnsReview: owned, nestedWork, exit,
+        errorFn: (message: string) => { refusals.push(message); forwardError?.(message); } };
       // Reuse the owner's graph only inside an admitted integration. Internal
       // callers without authority must enter through the public review wrapper.
       return owned ? runReview([slug], options, services)
         : context.commands().review([slug], options);
     });
-    if (status !== 0) { return false; }
+    if (status !== 0) {
+      // The refusal reaches durable activity through the abort reason, so
+      // normalise and redact it before throwing, matching the nested executor
+      // outcome scrub (PX-0109 F117).
+      const redactor = resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor);
+      const retained = refusals.map(stripTerminalControl).map(text => (redactor ? redactor(text) : text))
+        .map(text => text.trim()).filter(text => text.length > 0);
+      throw new Error(retained.join('; ') || `Review verification for ${slug} exited with status ${status}.`);
+    }
     const after = await services.mission.store.load(missionId(slug));
     if (after.kind !== 'found' || !['review', 'integration'].includes(after.mission.status) || !after.mission.review) { return false; }
     const rounds = after.mission.review.rounds;

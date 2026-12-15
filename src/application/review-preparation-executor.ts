@@ -67,6 +67,9 @@ export class ReviewPreparationExecutor {
     const refusal = validateReviewPreparationRequest(options, bindings);
     if (refusal) { return refusal; }
     const root = options.executionContext.missionWorktree;
+    // The attempt boundary supersedes the prior reuse claim before any refusal
+    // return, so a stopped preparation never leaves it labeled the latest (PX-0109).
+    this.ports.clearDeclaredGateReuse?.(slug, root);
     if (!bindings.missionServicesFn) { return preparationFailure('mission services are not configured. Review preparation fails closed.', 'state-machine', 'lifecycle'); }
     let services: Awaited<ReturnType<NonNullable<ReviewPreparationBindings['missionServicesFn']>>>;
     let checkHandoffCandidate: ReviewPreparationPublicationCheck | undefined;
@@ -137,9 +140,8 @@ export class ReviewPreparationExecutor {
     const { forgejoUser } = rebased;
     prepared.forgejoUser = forgejoUser;
 
-    // NEL is persisted once through the checked Mission
-    // use case; nel-record.json is no longer staged or committed because the SQLite
-    // database is the sole durable authority for Mission state.
+    // NEL is persisted once through the checked Mission use case; nel-record.json is no
+    // longer staged because the SQLite database is the sole durable authority for Mission state.
     const nelResult = await captureNel(slug, { rootDir, missionDir: missionDirPath, log: internalLog, error, missionServicesFn });
     if (nelResult.ok === false && nelResult.persistenceFailed) {
       const msg = `NEL persistence failed; review preparation stopped before review state advanced: ${nelResult.error}`;
@@ -153,9 +155,8 @@ export class ReviewPreparationExecutor {
     const published = await this.forgejo.publishReviewPreparationPr(slug, { forgejoEnabled, rootDir, forgejoUser, branch, forceWithLease, area, log, error, internalLog, executionContext, checkHandoffCandidate });
     if (!('token' in published)) { return published; }
 
-    // Step 2.5: Gatekeeper pre-review validation
-    // Run before transitioning Backlog to 'review' so missing artifacts are
-    // flagged as a request-changes review instead of consuming a reviewer cycle.
+    // Step 2.5: Gatekeeper pre-review validation runs before the Backlog
+    // transition, so missing artifacts become a request-changes review, not a consumed reviewer cycle.
     const gatekeeperResult = runGatekeeperFn(slug, { rootDir, log: internalLog, checkpointsRecorded: contract.draftedInDb });
     const gatekeeperVerdict = gatekeeperOutcome(gatekeeperResult, slug, log, error);
     if (gatekeeperVerdict.blocked) { return gatekeeperVerdict.blocked; }
@@ -194,9 +195,8 @@ export class ReviewPreparationExecutor {
     });
     if (declaredGateOutcome) { return declaredGateOutcome; }
 
-    // architecture invariant: Transition Mission state through SqliteMissionStore FIRST.
-    // The durable Mission state must commit before any external Backlog effect.
-    // Database unavailability fails the operation (architecture invariant: fail-closed).
+    // architecture invariant: the durable Mission state commits through SqliteMissionStore FIRST,
+    // before any external Backlog effect; database unavailability fails the operation (fail-closed).
     return this.completeReview(slug, prepared, published, bindings, internalLog, gatekeeperPushedBack, options);
   }
 

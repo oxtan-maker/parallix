@@ -165,7 +165,10 @@ async function runKnownCommand(command: string, commandFn: Command | undefined, 
     }
   }
   if (typeof commandFn === 'function') {
-    await commandFn(args.slice(1), { command, exitFn, exit: exitFn });
+    // Forward the dispatcher's error function so a nested command's published
+    // refusal reaches the caller's RunOptions.error capture instead of the
+    // command's default formatter (PX-0109).
+    await commandFn(args.slice(1), { command, exitFn, exit: exitFn, errorFn });
     return;
   }
   errorFn(fmt.status('FAIL', `Command module '${command}' does not export a function.`));

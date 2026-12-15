@@ -236,9 +236,13 @@ export async function submitForReview(
     /** A direct operator invocation reconciles a moved checkout under an open round (TASK-2888). */
     operatorInvocation?: boolean;
     log?: (_msg: string) => void;
+    /** The dispatcher forwards its error callback as errorFn; a refusal must
+     * reach the executor's error capture, not just the log channel (PX-0109). */
+    error?: (_msg: string) => void;
+    errorFn?: (_msg: string) => void;
 }
 ): Promise<void> {
-  const { exit, resolveTaskFileFn, getTaskImplementerFn, performReviewPreparationFn, readReviewStateFn, transitionTaskFn, isReviewProviderEnabledFn, log } = submitForReviewBindings(options);
+  const { exit, resolveTaskFileFn, getTaskImplementerFn, performReviewPreparationFn, readReviewStateFn, transitionTaskFn, isReviewProviderEnabledFn, log, error } = submitForReviewBindings(options);
   const worktree = options.executionContext.missionWorktree;
   const providerEnabled = isReviewProviderEnabledFn(worktree);
 
@@ -258,7 +262,7 @@ export async function submitForReview(
   // 3. Mode-specific final fallback: named identity (provider-backed) vs "autonomous" (provider=none) (SC 6)
   if (!reviewIdentity) {
     if (providerEnabled) {
-      log(fmt.status('FAIL', `No review identity resolved for ${slug}. Start the review with px review ${slug}, or set the task implementer, before submitting for review.`));
+      error(fmt.status('FAIL', `No review identity resolved for ${slug}. Start the review with px review ${slug}, or set the task implementer, before submitting for review.`));
       exit(1);
       return;
     } else {
@@ -267,9 +271,15 @@ export async function submitForReview(
     }
   }
 
+  // Preparation diagnostics (a paused rebase, a drift refusal) must reach the
+  // executor's error capture, not only the default formatter; a preparation
+  // that only returns its refusal still publishes it (PX-0109).
+  const reported = new Set<string>();
   const result = await performReviewPreparationFn(slug, { configuration: options.configuration, skipGate, reviewIdentity, forgejoUser: reviewIdentity, executionContext: options.executionContext, missionServicesFn: options.missionServicesFn, occurredAt: options.occurredAt, recoverGateFailure: true,
-    operatorInvocation: options.operatorInvocation });
+    operatorInvocation: options.operatorInvocation,
+    error: (msg: string) => { reported.add(msg); error(msg); } });
   if (!result.ok) {
+    if (result.error && !reported.has(result.error)) { error(result.error); }
     const failurePort: ReviewReviewPreparationFailurePort = {
       repairMission: async () => {
         if (options.missionStore) { await transitionReviewRepair(slug,
@@ -315,8 +325,9 @@ function submitForReviewBindings(options: NonNullable<Parameters<typeof submitFo
   const transitionTaskFn = options.transitionTaskFn || transitionTask;
   const isReviewProviderEnabledFn = options.isReviewProviderEnabledFn || options.isForgejoReviewEnabledFn || isProviderEnabled;
   const log = options.log || fmt.log.plain;
+  const error = options.error || options.errorFn || fmt.log.plainError;
 
-  return { exit, resolveTaskFileFn, getTaskImplementerFn, performReviewPreparationFn, readReviewStateFn, transitionTaskFn, isReviewProviderEnabledFn, log };
+  return { exit, resolveTaskFileFn, getTaskImplementerFn, performReviewPreparationFn, readReviewStateFn, transitionTaskFn, isReviewProviderEnabledFn, log, error };
 }
 
 function reviewVerificationBindings(options: NonNullable<Parameters<typeof verifyReview>[2]>) {

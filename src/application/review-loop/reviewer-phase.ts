@@ -63,14 +63,14 @@ async function existingReviewOnContinue(context: LoopContext, round: ReviewRound
   return isPollTimeout(existing) ? null : existing;
 }
 
-function dryRunReviewerPrompt(context: LoopContext, round: ReviewRound): void {
+async function dryRunReviewerPrompt(context: LoopContext, round: ReviewRound): Promise<void> {
   const reviewer = context.identities.reviewer;
   if (reviewer === 'autonomous') {
     context.emit({ kind: 'autonomous-reviewer-dry-run', attempt: round.attempt });
     return;
   }
   context.emit({ kind: 'reviewer-dry-run-header', reviewer: reviewer });
-  context.emit({ kind: 'reviewer-dry-run-prompt', prompt: context.ports.agents.dryRunPrompt('reviewer', round.promptFacts()) });
+  context.emit({ kind: 'reviewer-dry-run-prompt', prompt: await context.ports.agents.dryRunPrompt('reviewer', round.promptFacts()) });
 }
 
 async function launchReviewer(context: LoopContext, round: ReviewRound): Promise<RoundStep | 'replaced' | 'approved'> {
@@ -331,7 +331,7 @@ export async function runReviewerPhase(context: LoopContext, round: ReviewRound,
   let reviewState = dismissedApproval ? null : await existingReviewOnContinue(context, round);
   const resumedApproval = reviewState === 'APPROVED';
   if (context.dryRun) {
-    if (!reviewState) { dryRunReviewerPrompt(context, round); }
+    if (!reviewState) { await dryRunReviewerPrompt(context, round); }
     return { outcome: 'stop' };
   }
   if (!reviewState) {

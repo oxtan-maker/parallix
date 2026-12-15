@@ -40,12 +40,15 @@ function completedRebaseCovers(root: string, branch: string, from: string, to: s
   return completedRebaseLineage(root, branch, from, to, gitRunner) !== null;
 }
 
-/** Active/review scheduling evidence, with completed-rebase coverage. */
+/** Active/review scheduling evidence, with completed-rebase coverage. Each accepted
+ * result carries the checkout revision it accepted reuse for (`candidateRevision`)
+ * beside the proof's original provenance, so a reuse accepted across a commit pins
+ * the candidate it was accepted for (PX-0109 F98). */
 export function readActiveVerificationProof(command: string, root: string, options: Options = {}) {
   const current = createActiveVerificationIdentity(command, root, options);
   if (current.ok === false) { return current; }
   const integration = readIntegrationVerificationProof(command, root, current);
-  if (integration.ok) { return { ...integration, identity: current.identity, rebased: 'lineage' in integration }; }
+  if (integration.ok) { return { ...integration, identity: current.identity, candidateRevision: current.commit, rebased: 'lineage' in integration }; }
   const file = proofPath(current.scope, options);
   const cached = readJson<ActiveProof>(file);
   const proof = cached.data;
@@ -61,7 +64,7 @@ export function readActiveVerificationProof(command: string, root: string, optio
     try { writeJson(file, updated, { mode: 0o600 }); }
     catch { return { ok: false as const, error: 'Could not advance active verification proof' }; }
   }
-  return { ok: true as const, identity: current.identity, proof: updated, rebased, diagnostic: 'Active/review verification: reused successful proof.' };
+  return { ok: true as const, identity: current.identity, proof: updated, candidateRevision: current.commit, rebased, diagnostic: 'Active/review verification: reused successful proof.' };
 }
 
 type ActiveProofWriteOptions = Options & {
@@ -98,7 +101,10 @@ function equivalentGateOutcome(root: string, scope: string, current: ActiveVerif
 }
 
 /** Per-gate evidence accepts the Git equivalence rule, without the wider
- * completed-rebase coverage used by active review and integration receipts. */
+ * completed-rebase coverage used by active review and integration receipts.
+ * `candidateRevision` is the checkout the lookup accepted reuse for; `judgedRevision`
+ * is the revision the proof originally verified. A proof accepted across a commit
+ * carries the candidate it was accepted for, not the original (PX-0109 F98). */
 export function readCleanTreeGateProof(command: string, root: string, options: ReusableGateProofOptions & {
   declared?: boolean;
 }) {
@@ -113,7 +119,7 @@ export function readCleanTreeGateProof(command: string, root: string, options: R
     const outcome = options.declared ? declared
       : latestGateOutcome(equivalentGateOutcome(root, current.scope, current, options), declared);
     return outcome?.status === 'passed'
-      ? { ok: true as const, identity: current.identity, judgedRevision: outcome.verifiedCommit }
+      ? { ok: true as const, identity: current.identity, judgedRevision: outcome.verifiedCommit, candidateRevision: current.commit }
       : { ok: false as const, identity: current.identity, error: 'No matching successful clean-tree gate proof' };
   } catch {
     return { ok: false as const, error: 'Clean-tree gate proof is unverifiable' };

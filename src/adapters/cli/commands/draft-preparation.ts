@@ -1,7 +1,7 @@
 
 import { performance } from 'node:perf_hooks';
 
-import { type DraftAdapterDependencies } from './draft-adapter-types.js';
+import { type DraftAdapterDependencies, type DraftLog } from './draft-adapter-types.js';
 
 import type { DraftWorkflowContext } from '../../../application/ports/cli-workflows.js';
 import * as path from 'node:path';
@@ -141,7 +141,16 @@ export function draftSetup(environment: DraftWorkflowEnvironment, ctx: DraftWork
   ]));
   debugFn(fmt.bold(`Step 2: Ensuring dedicated worktree at ${fmt.path(targetWorktree)}...`));
   const prepareStartedAt = performance.now();
-  ensureWorktreeFn(ctx.mainRepo, targetWorktree, branchName, { logFn: plumbingLogFn, errorFn });
+  // A throwing worktree setup must exit through the invocation's bounded exit:
+  // the default process.exit would kill the executor before it can settle the
+  // refusal it just published (PX-0109).
+  let worktreeExitRequested = false;
+  ensureWorktreeFn(ctx.mainRepo, targetWorktree, branchName, { logFn: plumbingLogFn, errorFn,
+    exitFn: code => { worktreeExitRequested = true; return safeExit(code ?? 1); } });
+  // When the bounded exit binding returns instead of throwing, stop setup
+  // explicitly: a returning DraftExit must not fall through to the pre-draft
+  // hook or scaffold steps at a failed checkout path (PX-0109).
+  if (worktreeExitRequested) { return exitedContext({ ...ctx, targetWorktree, branchName }); }
   const worktreeMs = Math.round(performance.now() - prepareStartedAt);
   // Prepare the worktree before any agent or gate runs in it. A failure is
   // the environment's, not the implementer's: stop here instead of letting
@@ -161,6 +170,13 @@ export function draftSetup(environment: DraftWorkflowEnvironment, ctx: DraftWork
   ensureGraphifyWorkspaceFn(targetWorktree, ctx.mainRepo, { logFn: plumbingLogFn });
   ensureGraphifyIgnoreFn(targetWorktree, { logFn: plumbingLogFn });
 
+  recordGitignorePreparation(targetWorktree, plumbingLogFn, logFn, debugFn);
+
+  return { ...ctx, targetWorktree, branchName, missionFile: ctx.missionFile };
+}
+
+/** Log the gitignore preparation outcome on the appropriate channel. */
+function recordGitignorePreparation(targetWorktree: string, plumbingLogFn: DraftLog, logFn: DraftLog, debugFn: DraftLog): void {
   const gitignoreResult = ensureWorkflowGitignore(targetWorktree, { logFn: plumbingLogFn });
   if (gitignoreResult.created) {
     debugFn(fmt.status('PASS', `Created .gitignore with ${gitignoreResult.appended} workflow entries in ${fmt.path(targetWorktree)}`));
@@ -171,8 +187,6 @@ export function draftSetup(environment: DraftWorkflowEnvironment, ctx: DraftWork
   } else {
     debugFn(fmt.status('PASS', `.gitignore in ${fmt.path(targetWorktree)} already contains all workflow entries`));
   }
-
-  return { ...ctx, targetWorktree, branchName, missionFile: ctx.missionFile };
 }
 
 export function draftScaffold(environment: DraftWorkflowEnvironment, ctx: DraftWorkflowContext): DraftWorkflowContext {

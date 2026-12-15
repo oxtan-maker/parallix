@@ -16,7 +16,7 @@ import { bindReviewPersistence } from '../../../../src/composition/review-persis
 import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
 import { fakeReviewLoopPorts } from '../../../helpers/review-loop-ports.js';
-import { showReviewStatus } from '../../../../src/adapters/review/review-commands.js';
+import { showReviewStatus, submitForReview } from '../../../../src/adapters/review/review-commands.js';
 import { submitReviewRound } from '../../../../src/adapters/review/review-submit-round.js';
 import { reviewStateDataFrom } from '../../../../src/adapters/review/review-state-mapping.js';
 import { requestReviewIntervention } from '../../../../src/domain/review.js';
@@ -131,6 +131,30 @@ test('review mutation fails before dispatch when the live execution context is u
   assert.equal(dispatched, 0);
   assert.deepEqual(exits, [1]);
   assert.match(errors.join('\n'), /mission checkout is unavailable/);
+});
+
+test('submit-for-review without a resolved identity publishes the refusal on the error channel (PX-0109)', async () => {
+  const errors: string[] = [];
+  const logs: string[] = [];
+  const exits: number[] = [];
+  // The dispatcher forwards its error callback as errorFn; the refusal must
+  // reach that capture so settlement retains it instead of only the child exit.
+  await submitForReview('task-identity', false, {
+    executionContext: missionExecutionContext({ missionId: 'task-identity', missionWorktree: '/mission/task-identity' }),
+    readReviewStateFn: () => null,
+    resolveTaskFileFn: () => ({ ok: false as const, reason: 'missing' as const, matches: [] }),
+    isReviewProviderEnabledFn: () => true,
+    isForgejoReviewEnabledFn: () => true,
+    log: (message: string) => { logs.push(message); },
+    errorFn: (message: string) => { errors.push(message); },
+    exit: (code: number) => { exits.push(code); },
+    performReviewPreparationFn: async () => assert.fail('the identity refusal must stop before review preparation'),
+  });
+  assert.deepEqual(exits, [1]);
+  assert.ok(errors.some(line => /No review identity resolved for task-identity/.test(line)),
+    'the refusal reaches the invocation error capture, not just the log channel');
+  assert.ok(!logs.some(line => /No review identity resolved/.test(line)),
+    'the refusal is not demoted to the log channel');
 });
 
 // ============================================================================

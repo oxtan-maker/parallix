@@ -271,6 +271,21 @@ export interface ReviewPreparationDeclaredGatePort {
   run(_commands: string[], _root: string, _log: ReviewPreparationLog): Promise<{
     ok: boolean; error?: string; gate?: string; stdout?: string; stderr?: string; exitCode?: number | null;
     signal?: string | null; failureReason?: import('../../domain/failure-reason.js').FailureReason;
+    /** True when no command launched: every gate settled from a reusable proof (PX-0109). */
+    reused?: boolean;
+    /** Commands that settled from a reusable proof instead of launching (PX-0109). */
+    reusedCommands?: string[];
+    /** The single candidate revision the reused proofs covered, carried only when
+     * every reused gate settled on the same candidate; unknown or spanning
+     * provenance withholds it so no current claim is made (PX-0109 F97). */
+    reusedCandidateRevision?: string;
+    /** Commands actually launched, in declaration order; a failed or cancelled
+     * batch never launches the declarations after it (PX-0109). */
+    launchedCommands?: string[];
+    /** True when the selected outcome was interrupted: a cancellation may race
+     * a normal child exit, and an interrupted batch has no completed execution
+     * to attest (PX-0109). */
+    interrupted?: boolean;
   }>;
 }
 
@@ -323,6 +338,29 @@ export interface ReviewPreparationWorkflowPorts {
   readonly productConfig: ReviewPreparationProductConfigPort;
   readonly agents: ReviewPreparationAgentLaunchPort;
   readonly agentSelection: ReviewPreparationAgentSelectionPort;
+  /**
+   * Persist the machine outcome of an executed declared-gate run beside the
+   * mission (ADR 0048: a control is reported from its recorded exit code,
+   * never from agent prose). Optional so repair fixtures that do not exercise
+   * recording may omit it.
+   */
+  readonly recordDeclaredGateResult?: (slug: string, rootDir: string,
+    outcome: { command: string; exitCode: number; executedCommands?: string[]; reusedCommands?: string[] }) => void;
+  /**
+   * Persist that the latest review preparation settled its declared gates from
+   * reusable proof without launching them (PX-0109): the receipt stays at the
+   * last real execution, and the review controls report the current
+   * preparation's reuse beside it. Optional so repair fixtures that do not
+   * exercise recording may omit it.
+   */
+  readonly recordDeclaredGateReuse?: (slug: string, rootDir: string,
+    reuse: { reusedCommands: string[]; source: 'recorded' | 'document'; candidateRevision?: string }) => void;
+  /**
+   * Invalidates the preparation-reuse claim when a preparation supersedes it
+   * without recording one: a stopped preparation that launches nothing must
+   * never leave a prior preparation's reuse reported as the latest (PX-0109).
+   */
+  readonly clearDeclaredGateReuse?: (slug: string, rootDir: string) => void;
   readonly missionServices?: ReviewPreparationMissionServicesPort;
 }
 

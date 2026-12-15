@@ -205,7 +205,7 @@ export class ReviewPreparationGateRecovery {
       return preparationFailure(msg, 'state-machine', 'verification');
     }
     log(fmt.status('INFO', `Running mission-declared gates for ${fmt.slug(slug)}.`));
-    const gatesResult = await gates.runDeclaredGates(missionDir, rootDir, { log: internalLog, error, recordedGates });
+    const gatesResult = await gates.runDeclaredGates(missionDir, rootDir, { log: internalLog, error, recordedGates, slug });
     if (gatesResult.ok === false) {
       const msg = `Declared gate "${gatesResult.gate}" failed for ${fmt.slug(slug)}: ${gatesResult.error || gatesResult.reason}. Blocking review preparation — task remains in active.`;
       error(msg);

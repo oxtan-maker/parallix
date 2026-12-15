@@ -337,7 +337,7 @@ export interface ReviewAgentPort {
   /** Launch a role; throws when the launcher cannot start it. */
   launch(_launch: ReviewAgentLaunch): Promise<AgentLaunchResult | null | undefined>;
   /** The full prompt a dry run prints for a role. */
-  dryRunPrompt(_role: ReviewRole, _facts: ReviewPromptFacts): string;
+  dryRunPrompt(_role: ReviewRole, _facts: ReviewPromptFacts): Promise<string>;
   /** Best-effort stage telemetry for a completed launch. */
   recordStage(_role: ReviewRole, _state: ReviewLoopState, _identity: { reviewer?: string; implementer?: string }, _launch: AgentLaunchResult | null | undefined): Promise<void>;
 }

@@ -9,7 +9,14 @@ import type { GateLog, GatePhase } from './repository-gates.js';
 /** Result of running a configured gate. */
 export interface GateRunOutcome {
   cpu?: VerificationMeasurement['cpu'];
+  /** True when the gate's command actually ran as a process. Outcomes from a
+   * pre-launch admission refusal, a failed spawn, or proof reuse carry no
+   * affirmative launch (PX-0109). */
+  launched?: boolean;
   reused?: boolean;
+  /** The candidate revision the accepted proof covered, when the gate settled
+   * from a reusable proof (PX-0109 F97). */
+  candidateRevision?: string;
   reusedFrom?: IntegrationGateEvidenceOutcome['reusedFrom'];
   interrupted?: boolean;
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
@@ -37,11 +44,17 @@ export function gateProcessOutcome(gate: Pick<RepositoryGate, 'key' | 'command'>
     command: gate.command,
     exitCode,
     interrupted,
+    // The runner's own launch evidence decides: wallMs is null when the launch
+    // failed before a child existed (a spawn error or a cancellation before
+    // launch), and the runner settles reused commands without spawning them.
+    // Neither is an affirmative launch (PX-0109).
+    launched: result.reused !== true && result.wallMs !== null,
     durationMs,
     stdout: String(result.stdout ?? ''),
     stderr: String(result.stderr ?? ''),
     cpu: result.cpu,
     reused: result.reused,
+    ...(result.candidateRevision ? { candidateRevision: result.candidateRevision } : {}),
     signal: result.signal ?? null,
     failureReason: interrupted ? failureReason('process-terminated', 'process') : result.failureReason ?? gateFailureReasonFromProcess(result),
   };

@@ -198,8 +198,13 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
   const rolePrompt = async (role: ReviewAgentLaunch['role'], facts: ReviewPromptFacts, actual: string): Promise<string> => {
     const snapshot = bindings.missionStore
       ? await readAgentLaunchContext(bindings.missionStore, slug, promptArtifacts(worktree)) : '';
+    // The mission's current recorded gate contract scopes the recorded-source
+    // reuse claim in the reviewer controls (PX-0109 F111): a same-HEAD gate edit
+    // must not let a stale preparation claim a removed gate as verified.
+    const missionLoad = bindings.missionStore ? await bindings.missionStore.load(missionId(slug)) : null;
+    const recordedGates = missionLoad?.kind === 'found' ? missionLoad.mission.declaredGates : undefined;
     const stage = role === 'reviewer'
-    ? `${buildCompactReviewPrompt({ reviewer: facts.reviewer, branch, implementer: facts.implementer, focus, attempt: facts.attempt, repoRoot: worktree, missionPath, actualReviewer: actual, reviewBaseline: facts.reviewBaseline, integrationRepair: typeof facts.integrationRepair === 'string' ? facts.integrationRepair : undefined })}${facts.humanFeedback ? `\n\nHuman review correction (authoritative): ${facts.humanFeedback}` : ''}`
+    ? `${buildCompactReviewPrompt({ reviewer: facts.reviewer, branch, implementer: facts.implementer, focus, attempt: facts.attempt, repoRoot: worktree, missionPath, actualReviewer: actual, reviewBaseline: facts.reviewBaseline, integrationRepair: typeof facts.integrationRepair === 'string' ? facts.integrationRepair : undefined, configuration: bindings.configuration, slug, recordedGates })}${facts.humanFeedback ? `\n\nHuman review correction (authoritative): ${facts.humanFeedback}` : ''}`
     : `${buildCompactActOnReviewPrompt({ implementer: facts.implementer, branch, attempt: facts.attempt, reviewOutcome: facts.reviewOutcome === undefined ? undefined : `${facts.reviewOutcome}`, repoRoot: worktree, missionPath, actualImplementer: actual, reviewBaseline: facts.reviewBaseline })}${facts.humanFeedback ? `\n\nHuman review correction (authoritative): ${facts.humanFeedback}` : ''}${facts.jointRepair ? `\n\nJoint automated repair evidence (address in this same implementer attempt): ${facts.jointRepair}` : ''}`;
     return [snapshot, stage, role === 'reviewer' ? facts.preReviewRepair : null,
       role === 'reviewer' ? rejectedVerdictContext(worktree, slug) : null,
@@ -234,10 +239,15 @@ function agentPort(slug: string, branch: string, worktree: string, missionPath: 
       }
       return repairRoute && !result.mappedPrimary ? { ...result, mappedPrimary: repairRoute } : result;
     },
-    dryRunPrompt(role, facts) {
-      return role === 'reviewer'
-        ? buildReviewPrompt({ reviewer: facts.reviewer, branch, implementer: facts.implementer, focus, attempt: facts.attempt, repoRoot: worktree, missionPath, actualReviewer: facts.reviewer, reviewBaseline: facts.reviewBaseline, integrationRepair: facts.integrationRepair })
-        : buildActOnReviewPrompt({ implementer: facts.implementer, branch, attempt: facts.attempt, repoRoot: worktree, missionPath, reviewBaseline: facts.reviewBaseline });
+    async dryRunPrompt(role, facts) {
+      if (role !== 'reviewer') {
+        return buildActOnReviewPrompt({ implementer: facts.implementer, branch, attempt: facts.attempt, repoRoot: worktree, missionPath, reviewBaseline: facts.reviewBaseline });
+      }
+      // A dry-run preview reconciles the live recorded gate contract exactly as the launched
+      // reviewer does, so a same-HEAD gate edit never misstates the preview (PX-0109 F114).
+      const missionLoad = bindings.missionStore ? await bindings.missionStore.load(missionId(slug)) : null;
+      const recordedGates = missionLoad?.kind === 'found' ? missionLoad.mission.declaredGates : undefined;
+      return buildReviewPrompt({ reviewer: facts.reviewer, branch, implementer: facts.implementer, focus, attempt: facts.attempt, repoRoot: worktree, missionPath, actualReviewer: facts.reviewer, reviewBaseline: facts.reviewBaseline, integrationRepair: facts.integrationRepair, configuration: bindings.configuration, slug, recordedGates });
     },
     async recordStage(role, state, identity, launch) {
       const reviewer = role === 'reviewer';

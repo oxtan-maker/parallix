@@ -19,7 +19,13 @@ import { draftMissionServicesFixture } from '../../helpers/draft-mission-service
 
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { DraftCommandUseCase } from '../../../src/application/draft-command-use-case.js';
+import { createCommandExitToken } from '../../../src/application/command-exit.js';
+import { createDraftWorkflowAdapter } from '../../../src/adapters/cli/commands/draft-workflow-adapter.js';
+import { commandInvocation } from '../../../src/composition/command-invocation.js';
+import { mkdtemp } from '../../helpers/temp-dir.js';
 import { MissionCreationService } from '../../../src/application/mission-creation-service.js';
 import { main, KNOWN_COMMANDS, suggestCommand } from '../../../src/interfaces/cli/runtime.js';
 
@@ -373,6 +379,186 @@ describe('Draft current-work publication', () => {
       failure,
     );
     assert.deepEqual(calls, ['preflight', 'running', 'setup', 'scaffold', 'intake', 'transition', 'blocked:draft agent failed']);
+  });
+
+  test('draft rethrows a bounded exit control token without a generic blocked frame (PX-0109)', async () => {
+    const calls: string[] = [];
+    const currentWork = {
+      running: async () => { calls.push('running'); },
+      blocked: async (_publication, reason: string) => { calls.push(`blocked:${reason}`); },
+      ended: async () => { calls.push('ended'); },
+    } satisfies NonNullable<ConstructorParameters<typeof DraftCommandUseCase>[1]>;
+    // The composition root's bounded exit throws a freshly issued
+    // invocation-owned control token after the step published its refusal on
+    // the error channel.
+    const exitToken = createCommandExitToken();
+    await assert.rejects(
+      new DraftCommandUseCase(workflow(calls, { setup: () => { calls.push('setup'); throw exitToken; } }), currentWork).execute(['task-2406']),
+      (error: unknown) => error === exitToken,
+    );
+    assert.deepEqual(calls, ['preflight', 'running', 'setup'],
+      'a generic abort frame must not displace the refusal the step published (PX-0109)');
+  });
+
+  test('draft publishes a blocked frame for an independent rejection that only mimics the exit token (PX-0109)', async () => {
+    // A typed workflow port can reject with a lookalike of the bounded-exit
+    // token. The invocation owner recognizes bounded exits by object identity,
+    // so the lookalike is an ordinary rejection: it keeps its own failure
+    // publication instead of stranding the running activity (PX-0109).
+    const calls: string[] = [];
+    const currentWork = {
+      running: async () => { calls.push('running'); },
+      blocked: async (_publication, reason: string) => { calls.push(`blocked:${reason}`); },
+      ended: async () => { calls.push('ended'); },
+    } satisfies NonNullable<ConstructorParameters<typeof DraftCommandUseCase>[1]>;
+    const lookalike = Object.freeze({ kind: 'command-exit', message: 'launcher refused' });
+
+    await assert.rejects(
+      new DraftCommandUseCase(workflow(calls, { setup: () => { calls.push('setup'); throw lookalike; } }), currentWork).executeForSlug('task-2406'),
+      (error: unknown) => error === lookalike,
+    );
+    assert.deepEqual(calls, ['preflight', 'running', 'setup', 'blocked:draft operation cannot continue autonomously'],
+      'an ordinary rejection keeps its blocked publication (PX-0109)');
+  });
+
+  test('a malformed agent config at launch settles with the published refusal, not owner loss (PX-0109)', async () => {
+    const calls: string[] = [];
+    const errors: string[] = [];
+    const currentWork = {
+      running: async () => { calls.push('running'); },
+      blocked: async (_publication, reason: string) => { calls.push(`blocked:${reason}`); },
+      ended: async () => { calls.push('ended'); },
+    } satisfies NonNullable<ConstructorParameters<typeof DraftCommandUseCase>[1]>;
+    // The launch checkout carries a malformed config/agents.json when the
+    // admitted draft reaches agent launch: the refusal routes through the
+    // invocation error channel and the bounded exit instead of the default
+    // formatter's process.exit, so the settlement retains it (PX-0109).
+    const checkout = mkdtemp('px-draft-config-');
+    fs.mkdirSync(path.join(checkout, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'config', 'agents.json'), '{ not json');
+    const exitToken = createCommandExitToken();
+    const adapter = createDraftWorkflowAdapter({
+      errorFn: (msg: string) => { errors.push(msg); },
+      exitFn: () => { throw exitToken; },
+    });
+    const previousCwd = process.cwd();
+    process.chdir(checkout);
+    try {
+      await assert.rejects(
+        new DraftCommandUseCase(workflow(calls, { launchAgent: adapter.launchAgent }), currentWork).execute(['task-2406']),
+        (error: unknown) => error === exitToken,
+      );
+    } finally {
+      process.chdir(previousCwd);
+      fs.rmSync(checkout, { recursive: true, force: true });
+    }
+    assert.ok(errors.some((line) => /Invalid workflow agent config/.test(line)),
+      'the invalid-config refusal publishes through the invocation error channel');
+    assert.ok(!calls.some((call) => call.startsWith('blocked:')),
+      'a generic abort frame must not displace the refusal the launch step published (PX-0109)');
+  });
+
+  test('a bounded exit from an enclosing invocation propagates through the draft launch step (PX-0109)', async () => {
+    // Two nested invocations: the reader surfaces the outer invocation's
+    // bounded exit while Draft runs with the inner exit callback. The launch
+    // step must not consume the foreign token as a failure — it propagates
+    // unchanged, so the outer invocation still returns its own exit instead
+    // of continuing (PX-0109).
+    const errors: string[] = [];
+    const outerStatus = await commandInvocation(async (outerExit) => {
+      const innerStatus = await commandInvocation(async (innerExit) => {
+        const adapter = createDraftWorkflowAdapter({
+          errorFn: (msg: string) => { errors.push(msg); },
+          exitFn: innerExit,
+        });
+        const ctx = {
+          slug: 'task-2406', mainRepo: '/repo', targetWorktree: '/repo/task-2406',
+          options: { readAgentConfigOrExitFn: () => outerExit(7) },
+        };
+        return adapter.launchAgent(ctx as never);
+      });
+      assert.fail(`the inner invocation must not complete, it returned ${innerStatus}`);
+    });
+    assert.equal(outerStatus, 7, 'the outer invocation returns its own bounded exit, not a consumed failure');
+    assert.deepEqual(errors, [], 'a foreign bounded exit is never formatted as a step failure');
+  });
+
+  test('a classification repair restart with a malformed agent config settles with the published refusal, not owner loss (PX-0109)', async t => {
+    const calls: string[] = [];
+    const errors: string[] = [];
+    const exited: Array<number | undefined> = [];
+    const launched: string[] = [];
+    const currentWork = {
+      running: async () => { calls.push('running'); },
+      blocked: async (_publication, reason: string) => { calls.push(`blocked:${reason}`); },
+      ended: async () => { calls.push('ended'); },
+    } satisfies NonNullable<ConstructorParameters<typeof DraftCommandUseCase>[1]>;
+    // The launch checkout carries a malformed config/agents.json when the admitted
+    // draft reaches classification repair: a plain family has no exact agent route,
+    // so the restart rereads the config. The refusal routes through the invocation
+    // error channel and the bounded exit instead of the exiting reader's process.exit,
+    // so the settlement retains it (PX-0109).
+    const checkout = mkdtemp('px-draft-restart-config-');
+    fs.mkdirSync(path.join(checkout, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'config', 'agents.json'), '{ not json');
+    const exitToken = createCommandExitToken();
+    const adapter = createDraftWorkflowAdapter({
+      errorFn: (msg: string) => { errors.push(msg); },
+      exitFn: () => { throw exitToken; },
+    });
+    t.mock.method(process, 'exit', (code?: number) => { exited.push(code); });
+    const previousCwd = process.cwd();
+    process.chdir(checkout);
+    try {
+      await assert.rejects(
+        new DraftCommandUseCase(workflow(calls, {
+          postProcess: async (ctx) => {
+            calls.push('postProcess');
+            return adapter.postProcess({ ...ctx, targetWorktree: checkout, options: {
+              normalizeDraftClassificationFn: () => ({ ok: false, reason: 'invalid mission type labels' }),
+              startDraftAgentFn: async () => { launched.push('codex'); return { agent: 'codex', result: { status: 0 } }; },
+            } } as never);
+          },
+        }), currentWork).execute(['task-2406']),
+        (error: unknown) => error === exitToken,
+      );
+    } finally {
+      process.chdir(previousCwd);
+      fs.rmSync(checkout, { recursive: true, force: true });
+    }
+    assert.deepEqual(exited, [], 'the exiting config reader never kills the worker (PX-0109)');
+    assert.deepEqual(launched, [], 'the restart never reaches agent launch behind a malformed config');
+    assert.ok(errors.some((line) => /Invalid workflow agent config/.test(line)),
+      'the restart config refusal publishes through the invocation error channel');
+    assert.ok(!calls.some((call) => call.startsWith('blocked:')),
+      'a generic abort frame must not displace the refusal the restart step published (PX-0109)');
+  });
+
+  test('a bounded exit from an enclosing invocation propagates through the classification repair restart (PX-0109)', async () => {
+    // Two nested invocations: the repair launch surfaces the outer invocation's
+    // bounded exit while the draft runs with the inner exit callback. The restart
+    // step must not consume the foreign token as a failure — it propagates
+    // unchanged, so the outer invocation still returns its own exit (PX-0109).
+    const errors: string[] = [];
+    const outerStatus = await commandInvocation(async (outerExit) => {
+      const innerStatus = await commandInvocation(async (innerExit) => {
+        const adapter = createDraftWorkflowAdapter({
+          errorFn: (msg: string) => { errors.push(msg); },
+          exitFn: innerExit,
+        });
+        const ctx = {
+          slug: 'task-2406', mainRepo: '/repo', targetWorktree: '/repo/task-2406',
+          options: {
+            normalizeDraftClassificationFn: () => ({ ok: false, reason: 'invalid mission type labels' }),
+            readAgentConfigOrExitFn: () => outerExit(7),
+          },
+        };
+        return adapter.postProcess(ctx as never);
+      });
+      assert.fail(`the inner invocation must not complete, it returned ${innerStatus}`);
+    });
+    assert.equal(outerStatus, 7, 'the outer invocation returns its own bounded exit, not a consumed failure');
+    assert.deepEqual(errors, [], 'a foreign bounded exit is never formatted as a step failure');
   });
 
   test('draft skips current-work publication for an unparseable slug', async () => {

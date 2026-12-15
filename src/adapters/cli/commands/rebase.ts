@@ -34,12 +34,17 @@ export type RebaseEntryOptions = Omit<RebaseCommandOptions, 'cwd' | 'executionCo
   resolveExecutionContextFn?: (_slug: string, _root: string) => MissionExecutionContextResolution;
 };
 
+/** Entry refusals reach the invocation's error capture so settlement retains them (PX-0109). */
+function refuseEntry(options: RebaseEntryOptions, message: string): void {
+  (options.errorFn ?? fmt.log.fail)(message);
+  (options.exitFn ?? process.exit)(1);
+}
+
 async function rebase(args: string[], options: RebaseEntryOptions = {}): Promise<void> {
   const explicitSlug = args.find(arg => !arg.startsWith('--'));
   const slug = (options.inferSlugFn ?? inferSlug)(explicitSlug);
   if (!slug) {
-    fmt.log.fail('Usage: px rebase [<slug>] [--push]');
-    (options.exitFn ?? process.exit)(1);
+    refuseEntry(options, 'Usage: px rebase [<slug>] [--push]');
     return;
   }
   const launchRoot = options.rootDir ?? process.cwd();
@@ -50,8 +55,7 @@ async function rebase(args: string[], options: RebaseEntryOptions = {}): Promise
       : { ok: false as const, reason: `Mission ${slug}: mutation configuration is unavailable; composition must resolve the execution context.` };
   const live = liveMissionExecutionContext(slug, resolution);
   if (!live.ok) {
-    fmt.log.fail(live.reason);
-    (options.exitFn ?? process.exit)(1);
+    refuseEntry(options, live.reason);
     return;
   }
   const { rootDir: _rootDir, resolveExecutionContextFn: _resolveExecutionContextFn, currentWork, ...mutationOptions } = options;

@@ -16,6 +16,9 @@ export interface GateCommandResult {
   interrupted?: boolean;
   failureReason?: import('../../domain/failure-reason.js').FailureReason;
   reused?: boolean;
+  /** The candidate revision the accepted proof covered, when this result settled
+   * from a reusable proof instead of launching (PX-0109 F97). */
+  candidateRevision?: string;
 }
 
 export interface GateCommandOptions {

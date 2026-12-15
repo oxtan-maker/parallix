@@ -688,10 +688,12 @@ describe("rebase through successive conflict stops", () => {
     h.port.missionServices = null;
     h.port.detectRebaseState = () => ({ inProgress: h.state.inProgress, unmergedFiles: h.state.inProgress && !staged ? [HANDOFF] : [] });
     h.port.resolveConflictsForMission = () => ({ ok: true as const, conflictFiles: [HANDOFF], missionSpecificFiles: [HANDOFF], sharedFiles: [] });
+    const errors: string[] = [];
+    h.port.error = (message: string) => { errors.push(message); };
     await runSuccessive(h);
     assert.equal(continueCalls, 3, 'the finite continue budget is preserved across successive conflicts');
     assert.ok(h.exitCodes.some((c) => c !== 0), 'budget exhaustion fails closed');
-    assert.match(h.lines.join('\n'), /after 3 failed --continue attempt/, 'reports the exhausted continue budget');
+    assert.match(errors.join('\n'), /after 3 failed --continue attempt/, 'the exhausted-budget diagnostic reaches the invocation error channel so settlement retains it (PX-0109)');
     assert.match(h.lines.join('\n'), /git rebase --skip/, 'preserves the operator recovery command');
   });
   for (const filesRemain of [true, false]) { test(`TASK-2672: zero resolver exit with unfinished re-entry cannot publish (unmerged=${filesRemain})`, async () => {

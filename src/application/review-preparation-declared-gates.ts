@@ -20,9 +20,9 @@ type GateValidationResult =
 /** Outcome of running a mission's declared gates, from either gate source. */
 type DeclaredGatesResult =
   | { ok: true; skipped: true; reason: 'no-mission-file' | 'no-gates-section' | 'no-gates-declared' }
-  | { ok: true; skipped: false; count: number; reason: 'all-gates-passed' }
+  | { ok: true; skipped: false; count: number; reason: 'all-gates-passed'; reused?: boolean; reusedCommands?: string[]; launchedCommands?: string[]; reusedCandidateRevision?: string }
   | GateValidationFailure
-  | { ok: false; reason: 'gate-failed'; gate: string; error: string; stdout: string; stderr: string; exitCode: number | null; signal?: string | null; failureReason?: import('../domain/failure-reason.js').FailureReason };
+  | { ok: false; reason: 'gate-failed'; gate: string; error: string; stdout: string; stderr: string; exitCode: number | null; signal?: string | null; failureReason?: import('../domain/failure-reason.js').FailureReason; interrupted?: boolean; reusedCommands?: string[]; launchedCommands?: string[] };
 
 /** Validates and executes the gates a Mission declares. */
 export class DeclaredGateRunner {
@@ -310,7 +310,7 @@ export class DeclaredGateRunner {
   async runDeclaredGates(
     missionDir: string,
     rootDir: string,
-    options: { log?: ReviewPreparationLog; error?: ReviewPreparationLog; recordedGates?: readonly string[] } = {},
+    options: { log?: ReviewPreparationLog; error?: ReviewPreparationLog; recordedGates?: readonly string[]; slug?: string } = {},
   ): Promise<DeclaredGatesResult> {
     const { fileSystem } = this.ports;
     const { log = fmt.log.plain } = options;
@@ -320,7 +320,8 @@ export class DeclaredGateRunner {
     // fallback for missions drafted before the gates were recorded.
     const recorded = options.recordedGates ?? [];
     if (recorded.length > 0) {
-      return this.executeGateCommands([...recorded], rootDir, { log, source: 'recorded' });
+      return this.recordExecutedOutcome(options.slug, rootDir, [...recorded], 'recorded',
+        await this.executeGateCommands([...recorded], rootDir, { log, source: 'recorded' }));
     }
 
     const missionPath = path.join(missionDir, 'MISSION.md');
@@ -359,6 +360,8 @@ export class DeclaredGateRunner {
     // Check for any rejected entries (dash-suffix gates)
     const rejected = commands.find(entry => entry.reject);
     if (rejected) {
+      // A validation refusal supersedes any prior preparation-reuse claim (PX-0109).
+      if (options.slug) { this.ports.clearDeclaredGateReuse?.(options.slug, rootDir); }
       return {
         ok: false,
         reason: 'validation-failed',
@@ -367,7 +370,57 @@ export class DeclaredGateRunner {
       };
     }
 
-    return this.executeGateCommands(commands.map(entry => entry.cmd), rootDir, { log, source: 'document' });
+    const documentCommands = commands.map(entry => entry.cmd);
+    return this.recordExecutedOutcome(options.slug, rootDir, documentCommands, 'document',
+      await this.executeGateCommands(documentCommands, rootDir, { log, source: 'document' }));
+  }
+
+  /**
+   * Persist the machine outcome of an executed declared-gate run so review
+   * controls report it from a recorded exit code (ADR 0048). Outcomes that
+   * ran nothing — skipped runs and validation failures — record nothing, and
+   * an outcome that produced no receipt invalidates any prior preparation-
+   * reuse claim: a stopped preparation supersedes it (PX-0109).
+   */
+  private recordExecutedOutcome(
+    slug: string | undefined,
+    rootDir: string,
+    commands: string[],
+    source: 'recorded' | 'document',
+    result: DeclaredGatesResult,
+  ): DeclaredGatesResult {
+    if (!slug || commands.length === 0 || !this.ports.recordDeclaredGateResult) { return result; }
+    if (result.ok === false && result.reason === 'validation-failed') { this.ports.clearDeclaredGateReuse?.(slug, rootDir); return result; }
+    if (result.ok && result.skipped) { return result; }
+    // A proof-reused run launched nothing: the receipt must reflect an actual
+    // execution, so it stays at the last real run's record (PX-0109). The
+    // current preparation's reuse still persists, so the review controls can
+    // report it alongside the recorded history instead of rendering an
+    // identical block for both preparations (PX-0109).
+    if (result.ok && result.reused === true) {
+      // The reuse record carries the declaration's authority: a database-
+      // recorded gate is reported from the machine record even when the
+      // mission document declares nothing (PX-0109).
+      this.ports.recordDeclaredGateReuse?.(slug, rootDir, { reusedCommands: result.reusedCommands ?? commands, source, ...(result.reusedCandidateRevision ? { candidateRevision: result.reusedCandidateRevision } : {}) });
+      return result;
+    }
+    this.persistReceiptOrInvalidate(slug, rootDir, result);
+    return result;
+  }
+
+  /** Records the batch receipt or invalidates the prior preparation-reuse claim (PX-0109). */
+  private persistReceiptOrInvalidate(slug: string, rootDir: string, result: DeclaredGatesResult): void {
+    const launchedCommands = 'launchedCommands' in result ? result.launchedCommands : undefined;
+    const reusedCommands = 'reusedCommands' in result ? result.reusedCommands : undefined;
+    const exitCode = 'exitCode' in result ? result.exitCode : null;
+    const interrupted = 'interrupted' in result ? result.interrupted : undefined;
+    const failedGate = 'gate' in result ? result.gate : undefined;
+    const outcome = buildReceiptOutcome(launchedCommands, reusedCommands, result.ok,
+      result.ok ? null : exitCode, result.ok ? undefined : interrupted, result.ok ? undefined : failedGate);
+    // The caller's recording guard guarantees the receipt port; the optional
+    // invocation keeps the helper total for fixture port bags (PX-0109).
+    if (outcome) { this.ports.recordDeclaredGateResult?.(slug, rootDir, outcome); }
+    else { this.ports.clearDeclaredGateReuse?.(slug, rootDir); }
   }
 
   /**
@@ -399,12 +452,49 @@ export class DeclaredGateRunner {
   }
 }
 
+/**
+ * Builds the machine receipt outcome (PX-0109): the commands the batch
+ * actually launched. The launched declarations are affirmative evidence the
+ * transport must carry — an omitted list attests nothing — and an interrupted
+ * batch or a failure without an observed exit code never writes a receipt over
+ * work the run did not complete. Returns null when the receipt would claim an
+ * execution the evidence does not establish.
+ */
+function buildReceiptOutcome(launched: string[] | undefined, reusedCommands: string[] | undefined,
+  ok: boolean, exitCode: number | null, interrupted?: boolean, failedGate?: string): { command: string; exitCode: number; executedCommands?: string[]; reusedCommands?: string[] } | null {
+  if (!launched || launched.length === 0) { return null; }
+  // An interrupted batch — a cancellation that raced a normal child exit — has
+  // no completed execution to attest: forwarding its observed exit code would
+  // overwrite the receipt with a pass the run never completed (PX-0109).
+  if (interrupted) { return null; }
+  // A failed batch never attests a pass: a retained exit 0 rides an earlier child
+  // (a repeated declaration's first occurrence), never the failed gate. Withhold
+  // unless the failure retained a failing exit for its failed gate (PX-0109, F102/F103).
+  if (!ok && (exitCode === null || exitCode === 0 || (failedGate !== undefined && !launched.includes(failedGate)))) { return null; }
+  // Every launched declaration is an executed occurrence. A duplicate
+  // declaration that also proof-reuses another occurrence keeps its launch
+  // attestation: subtracting reuse by command text would conflate the two
+  // occurrences and drop the launch (PX-0109). The receipt carries the exact
+  // launched declarations as structured data: the joined display string is
+  // ambiguous whenever a command itself contains " && ", and per-command
+  // execution is never inferred from it.
+  const outcome: { command: string; exitCode: number; executedCommands?: string[]; reusedCommands?: string[] } =
+    { command: launched.join(' && '), exitCode: ok ? 0 : (exitCode ?? 1), executedCommands: launched };
+  if (reusedCommands) { outcome.reusedCommands = reusedCommands; }
+  return outcome;
+}
+
 type GateOutcome = Awaited<ReturnType<ReviewPreparationWorkflowPorts['declaredGateExecution']['run']>>;
 function declaredGateResult(result: GateOutcome, cleanCommands: string[]): DeclaredGatesResult {
   return result.ok
-    ? { ok: true, skipped: false, count: cleanCommands.length, reason: 'all-gates-passed' }
+    ? { ok: true, skipped: false, count: cleanCommands.length, reason: 'all-gates-passed', reused: result.reused,
+      ...(result.reusedCommands ? { reusedCommands: result.reusedCommands } : {}),
+      ...(result.launchedCommands ? { launchedCommands: result.launchedCommands } : {}), ...(result.reusedCandidateRevision ? { reusedCandidateRevision: result.reusedCandidateRevision } : {}) }
     : { ok: false, reason: 'gate-failed', gate: result.gate ?? cleanCommands[0],
       error: result.error ?? 'Declared verification failed', stdout: result.stdout ?? '',
       stderr: result.stderr ?? '', exitCode: result.exitCode ?? null,
-      signal: result.signal ?? null, failureReason: result.failureReason };
+      signal: result.signal ?? null, failureReason: result.failureReason,
+      ...(result.interrupted ? { interrupted: true } : {}),
+      ...(result.reusedCommands ? { reusedCommands: result.reusedCommands } : {}),
+      ...(result.launchedCommands ? { launchedCommands: result.launchedCommands } : {}) };
 }

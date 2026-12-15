@@ -46,8 +46,10 @@ export async function recoverAgentRebaseCompletion(
     },
   );
   if (outcome.outcome === 'fixed') { return { implementer: outcome.implementer, repaired: true }; }
-  fmt.log.fail(`Rebase completion recovery ${outcome.outcome}. Skipping automatic push.`);
-  fmt.log.fail(verify().diagnostic || outcome.diagnostic);
+  // The exhausted recovery diagnostic reaches the invocation's error channel
+  // so settlement retains it after capture rotation (PX-0109).
+  (port.error ?? fmt.log.fail)(`Rebase completion recovery ${outcome.outcome}. Skipping automatic push.`);
+  (port.error ?? fmt.log.fail)(verify().diagnostic || outcome.diagnostic);
   fmt.log.info(`Recovery: Resolve and stage remaining conflicts, then git rebase --continue; checkout ${expectedBranch} and inspect git status. To abandon the rebase, run git rebase --abort.`);
   port.exit(1);
   return null;

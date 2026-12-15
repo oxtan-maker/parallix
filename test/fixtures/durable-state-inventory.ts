@@ -380,7 +380,7 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     id: 'checkpoint-write-gate-result',
     concept: 'CheckpointData',
     pathType: 'default',
-    fileLocation: 'src/adapters/verification/verification.ts',
+    fileLocation: 'src/adapters/verification/gate-result-record.ts',
     operation: 'write',
     classification: 'generated-artifact',
     cutoverTask: null,
@@ -1390,11 +1390,16 @@ export const RETIRED_WORKFLOW_PATH_WRITERS: readonly RetiredWorkflowPathWriterEn
     authority: "ADR 0053 transaction rule 4 — this adapter binds the review preparation closeout writer; it does not own Mission state.",
   },
   {
-    id: 'retired-writer-verification-gate-result',
+    id: 'retired-writer-verification-proof-observation',
     fileLocation: 'src/adapters/verification/verification.ts',
-    pathPatterns: ['GATE_RESULT_RELATIVE_PATH', 'writeJson\\('],
+    // The entry keeps the file out of the file-scoped fallback; the file's
+    // remaining retired-path references are its read-side missionDir parameter
+    // declarations. The bare variable cannot exempt a guarded write line that
+    // merely mentions it, and the operator-local proof writer stays outside this
+    // retired-path exemption: it writes to the operator-local Parallix home.
+    pathPatterns: ['missionDir: string \\| null'],
     classification: 'operator-local-observation',
-    authority: 'ADR 0048 — .workflow/gate-result.json is ignored operator-local verification observation, not committed Mission persistence.',
+    authority: 'ADR 0048 — verification.ts resolves the verification area from an optional missionDir parameter and writes reusable proofs to the operator-local Parallix home; no write targets a retired workflow path.',
   },
 ] as const;
 

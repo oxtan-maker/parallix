@@ -1,4 +1,5 @@
 import { commandErrorMessage } from './agent-result.js';
+import { isBoundedCommandExit } from '../../../application/command-exit.js';
 
 import { draftMissionServices, type DraftAdapterDependencies } from './draft-adapter-types.js';
 
@@ -6,7 +7,7 @@ import type { MissionIntakeService } from '../../../application/mission-intake-s
 
 import type { DraftFinalTransitionFailure, DraftWorkflowContext } from '../../../application/ports/cli-workflows.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
-import { startDraftAgent, selectAgent, readAgentConfigOrExit } from '../../agents/agents.js';
+import { startDraftAgent, selectAgent, readAgentConfig } from '../../agents/agents.js';
 import { createCappedUsageRecorder } from './stats.js';
 import { resolveTaskFile, transitionTask, getTaskLabels } from '../../backlog/backlog.js';
 
@@ -88,7 +89,10 @@ export async function draftTransition(environment: DraftWorkflowEnvironment, ctx
 /** Resolved launch dependencies; extraction keeps draftLaunchAgent within the complexity cap. */
 function draftLaunchAgentFns(merged: DraftAdapterDependencies) {
   return {
-    readAgentConfigOrExitFn: merged.readAgentConfigOrExitFn || readAgentConfigOrExit,
+    // The non-exiting reader is the default: an invalid agent config must
+    // surface as a catchable refusal the launch step routes through the
+    // workflow failure callbacks, never a process death (PX-0109).
+    readAgentConfigOrExitFn: merged.readAgentConfigOrExitFn || readAgentConfig,
     selectAgentFn: merged.selectAgentFn || selectAgent,
     startDraftAgentFn: merged.startDraftAgentFn || startDraftAgent,
     resolveTaskFileFn: merged.resolveTaskFileFn || resolveTaskFile,
@@ -102,7 +106,21 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
   const merged = ctx.options as DraftAdapterDependencies;
   const { readAgentConfigOrExitFn, selectAgentFn, startDraftAgentFn, resolveTaskFileFn, recordDraftImplementerFn, recordDraftStatsFn } = draftLaunchAgentFns(merged);
 
-  const agentConfig = readAgentConfigOrExitFn(undefined, { configuration: merged.configuration });
+  let agentConfig;
+  try {
+    agentConfig = readAgentConfigOrExitFn(undefined, { configuration: merged.configuration });
+  } catch (error) {
+    // A bounded exit belongs to its issuing invocation: a foreign token from an
+    // enclosing invocation propagates unchanged instead of being consumed as a
+    // failure by this step (PX-0109).
+    if (isBoundedCommandExit(error)) { throw error; }
+    // The invalid-config refusal is a workflow failure, not a process death:
+    // it publishes through the invocation error channel and the bounded exit
+    // so the admitted settlement retains it instead of owner loss (PX-0109).
+    errorFn(fmt.status('FAIL', commandErrorMessage(error) ?? String(error)));
+    safeExit(1);
+    return exitedContext(ctx);
+  }
   const requested = ctx.agent || selectAgentFn('draft', { config: agentConfig, configuration: merged.configuration });
   const requestedRoute = parseAgentRoute(requested);
   const agent = requestedRoute?.agent ?? requested;
@@ -168,7 +186,10 @@ export async function draftPostProcess(environment: DraftWorkflowEnvironment, ct
   const merged = ctx.options as DraftAdapterDependencies;
   const normalizeDraftClassificationFn = merged.normalizeDraftClassificationFn || normalizeDraftClassification;
   const restartDraftAgentFn = merged.restartDraftAgentFn || restartDraftAgent;
-  const readAgentConfigOrExitFn = merged.readAgentConfigOrExitFn || readAgentConfigOrExit;
+  // The non-exiting reader is the default for the repair launch too: a malformed
+  // agent config must surface as a catchable refusal the restart step routes
+  // through the workflow failure callbacks, never a process death (PX-0109).
+  const readAgentConfigOrExitFn = merged.readAgentConfigOrExitFn || readAgentConfig;
 
   const normalizationResult = await validateStoredDraftClassification(ctx) ?? normalizeDraftClassificationFn(ctx.slug, ctx.targetWorktree, {
     configuration: merged.configuration,
@@ -176,16 +197,30 @@ export async function draftPostProcess(environment: DraftWorkflowEnvironment, ct
   });
   if (!normalizationResult.ok) {
     logFn(fmt.status('WARN', `Post-draft mission type labels are not valid (${normalizationResult.reason}). Relaunching draft agent to repair them.`));
-    const restartOk = await restartDraftAgentFn(ctx.slug, ctx.targetWorktree, {
-      logFn,
-      errorFn,
-      exitFn,
-      readAgentConfigOrExitFn,
-      configuration: merged.configuration,
-      selectAgentFn: merged.selectAgentFn,
-      startDraftAgentFn: merged.startDraftAgentFn,
-      agentRoute: ctx.agentRoute,
-    });
+    let restartOk: boolean;
+    try {
+      restartOk = await restartDraftAgentFn(ctx.slug, ctx.targetWorktree, {
+        logFn,
+        errorFn,
+        exitFn,
+        readAgentConfigOrExitFn,
+        configuration: merged.configuration,
+        selectAgentFn: merged.selectAgentFn,
+        startDraftAgentFn: merged.startDraftAgentFn,
+        agentRoute: ctx.agentRoute,
+      });
+    } catch (error) {
+      // A bounded exit belongs to its issuing invocation: a foreign token from an
+      // enclosing invocation propagates unchanged instead of being consumed as a
+      // failure by this step (PX-0109).
+      if (isBoundedCommandExit(error)) { throw error; }
+      // The restart's config refusal is a workflow failure, not a process death:
+      // it publishes through the invocation error channel and the bounded exit
+      // so the admitted settlement retains it instead of owner loss (PX-0109).
+      errorFn(fmt.status('FAIL', commandErrorMessage(error) ?? String(error)));
+      safeExit(1);
+      return exitedContext({ ...ctx });
+    }
     if (!restartOk) {
       safeExit(1);
       return exitedContext({ ...ctx });

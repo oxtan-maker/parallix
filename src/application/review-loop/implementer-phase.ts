@@ -68,7 +68,7 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
   const { ports, state, identities } = context;
   if (context.dryRun) {
     context.emit({ kind: 'implementer-dry-run-header', implementer: identities.implementer });
-    context.emit({ kind: 'implementer-dry-run-prompt', prompt: ports.agents.dryRunPrompt('implementer', round.promptFacts()) });
+    context.emit({ kind: 'implementer-dry-run-prompt', prompt: await ports.agents.dryRunPrompt('implementer', round.promptFacts()) });
     if (disposition.reLaunch) {
       context.emit({ kind: 'disposition-relaunched', attempt: round.attempt });
     }

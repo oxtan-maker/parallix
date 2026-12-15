@@ -28,6 +28,7 @@ import { findLandedSquashOnBaseBranch } from '../adapters/cli/commands/landed-sq
 import { openRunCapture } from '../adapters/filesystem/run-history-store.js';
 import { processLivenessObservation } from '../adapters/process/process-liveness.js';
 import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
+import { stripTerminalControl } from '../application/run-history.js';
 import type { createProductionApplicationServices } from './application-services.js';
 import { createMissionStore } from './mission-persistence.js';
 import { startWorkflowRecovery } from './workflow-recovery.js';
@@ -229,15 +230,37 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
     } });
     if (operation.invocation) {
       const { run } = await import('./create-cli.js');
-      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, configuration, operatorInvocation: request.actor === 'operator' });
-      return status === 0 ? completed({ operationId: id }) : failure('execution', `Workflow exited with status ${status}`, [],
-        failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: status }));
+      const captured: string[] = [];
+      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, configuration, operatorInvocation: request.actor === 'operator',
+        error: text => { captured.push(text); return log.plainError(text); } });
+      return status === 0 ? completed({ operationId: id })
+        : nestedCommandExitFailure(status, captured, resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor));
     }
     return await controller.dispatch(request);
   }
   finally { configureMissionWriteAuthorization(null); await graph.operatorState.close(); }
 }
 
+
+/**
+ * A nested workflow command's own refusal is the attributable cause: the generic
+ * exit status alone becomes unattributable once its terminal capture rotates away.
+ * Keep the structured process-failed marker so settlement still prefers a retained
+ * actionable activity blocker over this outcome.
+ */
+export function nestedCommandExitFailure(status: number, captured: readonly string[],
+  redactor: ((_: string) => string) | null = null): import('../application/contracts.js').ApplicationOutcome<unknown> {
+  // Normalize the controls the failure readback removes before redacting and
+  // retaining: a terminal control interrupting a credential would otherwise
+  // split it past the contiguous pattern, and the summary's broader stripping
+  // would reconstitute the unredacted credential in plain text (PX-0109).
+  const retained = captured.map(stripTerminalControl).map(text => (redactor ? redactor(text) : text)).map(text => text.trim()).filter(text => text.length > 0);
+  // The published narrative is the cause: a bounded diagnostic published
+  // before the hook's status summary rides along beside that context instead
+  // of the last message replacing it (PX-0109).
+  return failure('execution', retained.join('; ') || `Workflow exited with status ${status}`, [],
+    failureReason('process-failed', 'process', { workflowOperationExit: true, exitCode: status }));
+}
 
 export const workflowAttachmentSystem = { composeWorkflowOperations, startWorkflowRecovery };
 

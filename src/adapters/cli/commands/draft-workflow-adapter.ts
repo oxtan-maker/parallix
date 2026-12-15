@@ -65,9 +65,14 @@ export function createDraftWorkflowAdapter(deps: DraftAdapterDependencies = {}):
     };
   }
 
-  // Helper: safe exit — call exitFn but return (for testability)
+  // Helper: safe exit — call exitFn but return (for testability). A bounded
+  // invocation exit throws a frozen non-Error control token that must keep
+  // propagating so the command still fails its caller; an Error throw from a
+  // test double stays swallowed (PX-0109).
   function safeExit(code: number): boolean {
-    try { exitFn(code); } catch { /* exit may throw in tests */ }
+    try { exitFn(code); } catch (error) {
+      if (error instanceof Error) { /* exit may throw in tests */ } else { throw error; }
+    }
     return true;
   }
 

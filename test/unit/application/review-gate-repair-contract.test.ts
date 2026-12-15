@@ -28,6 +28,7 @@ import { submitForReview } from '../../../src/adapters/review/review-commands.js
 import { missionExecutionContext } from '../../fixtures/mission-execution-context.js';
 import vm from 'node:vm';
 import './review-gate-retained-repair.cases.js';
+import './review-submit-preparation-refusal.cases.js';
 
 // Regression provenance: TASK-1268.
 describe("pre review gate per round", { concurrency: false }, () => {

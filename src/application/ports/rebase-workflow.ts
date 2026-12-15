@@ -271,6 +271,13 @@ export interface RebaseWorkflowPort {
   ) => Promise<boolean> | boolean;
   /** Current non-gate failure facts for in-process workflow callers. */
   onFailure?: (_failure: Extract<PreReviewRebaseFailure, { kind: 'other' }>) => void;
+  /**
+   * The invocation's error channel: an entry refusal must reach the caller's
+   * error capture, not only the default formatter, so settlement retains it
+   * (PX-0109). Left unset by callers without a capture, which retain the
+   * default formatter.
+   */
+  error?: (message: string) => void;
   exit(_code: number): void;
 }
 

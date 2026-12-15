@@ -1,13 +1,14 @@
 import { executionActivity } from './workflow-execution-activity.js';
 import { workflowEligible, workflowStopRefusal } from '../domain/workflow-command-policy.js';
 import { failureReason } from '../domain/failure-reason.js';
-import type { ExecutionActivity, ExecutionActivitySnapshot } from '../domain/execution-activity.js';
+import type { ExecutionActivity } from '../domain/execution-activity.js';
+import { actionableBlocker, genericWorkflowExit } from './workflow-settlement-blockers.js';
 import { reviewOperation } from '../domain/review-command-policy.js';
 import { missionId } from '../domain/mission.js';
 import { parseAgentRoute } from '../domain/agents.js';
 import type { RepositoryId } from '../domain/repository.js';
 import { isOpenWorkflow, isWorkflowCommand, requireWorkflowOwner, workflowOperation, claimWorkflow, settleWorkflowStop, finishWorkflow, requestWorkflowStop, loseWorkflowOwner, type WorkflowCommand } from '../domain/workflow-operation.js';
-import { completed, failure, rejected, type ApplicationError, type ApplicationOutcome } from './contracts.js';
+import { completed, failure, rejected, type ApplicationOutcome } from './contracts.js';
 import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from './controller/board-command.js';
 import type { MissionTransitionStore, MissionLoadResult } from './domain-ports.js';
 import { ExecutionStartService, ExecutionStartRefusal } from './execution-start-service.js';
@@ -339,7 +340,7 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
     const outcomeReason = outcome.error?.message ?? null;
     let retainedBlocker: string | null = null;
     if (genericWorkflowExit(outcome.error)) {
-      try { retainedBlocker = actionableBlocker(await this._operations.activity.loadMissionCurrentWork(operation.missionId), operation.id); }
+      try { retainedBlocker = actionableBlocker(await this._operations.activity.loadMissionCurrentWork(operation.missionId), operation.id, outcome.error); }
       catch { /* Preserve the original failure when retained activity is unavailable. */ }
     }
     await this._operations.transaction(async () => {
@@ -479,16 +480,3 @@ export class WorkflowOperationService implements BoardCommandDispatcher {
 
 }
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
-
-function genericWorkflowExit(error: ApplicationError | undefined): boolean {
-  const reason = error?.failureReason;
-  return reason?.version === 1 && reason.code === 'process-failed' && reason.source === 'process'
-    && reason.context?.workflowOperationExit === true;
-}
-
-function actionableBlocker(snapshots: readonly ExecutionActivitySnapshot[], operationId: string): string | null {
-  const snapshot = snapshots.find(item => item.operationId === operationId);
-  const event = [...(snapshot?.frames ?? [])].reverse()
-    .find(frame => frame.event.state === 'blocked' && frame.event.blockedReason)?.event;
-  return event?.blockedReason?.trim() || null;
-}

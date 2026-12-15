@@ -252,6 +252,20 @@ test('guard 1 fixture: a write to a non-retired path is never flagged', () => {
   assert.deepEqual(rogueWritesIn(source), [], 'SQLite write is not a retired workflow path');
 });
 
+test('guard 1 fixture: a registered file cannot exempt a rogue mission-dir write (PX-0109)', () => {
+  // F94: verification.ts registers its operator-local proof writer outside the
+  // retired-path exemption. The entry names the file's read-side missionDir
+  // parameter declarations; a guarded write that only mentions the variable is
+  // still rejected by the production scan and the inventory sanity check, as
+  // the baseline patterns rejected it.
+  const entry = RETIRED_WORKFLOW_PATH_WRITERS.find((e) => e.fileLocation === 'src/adapters/verification/verification.ts');
+  assert.ok(entry, 'the registered verification.ts entry exists');
+  const rogue = 'fs.writeFileSync(path.join(missionDir, "MISSION.md"), content);';
+  assert.ok(hasWriteToken(rogue) && referencesRetiredPath(rogue), 'the rogue write is a guarded hit');
+  assert.ok(!lineMatchesRegisteredPatterns(rogue, [entry]),
+    'the read-side parameter pattern cannot exempt a rogue mission-dir write (PX-0109)');
+});
+
 // ---------------------------------------------------------------------------
 // Guard 1 inventory sanity
 // ---------------------------------------------------------------------------

@@ -32,7 +32,7 @@ import { recoverAgentRebaseCompletion } from './rebase-agent-completion.js';
 import { completedRebaseOutcome, currentRevision, observeRebase, settleUnfinishedRebase } from './rebase-observation.js';
 
 function reportRebaseAlreadyInProgress(existingRebase: ReturnType<RebaseWorkflowPort['detectRebaseState']>, branch: string, port: RebaseWorkflowPort): void {
-  fmt.log.fail(`Rebase already in progress for ${fmt.branch(branch)}.`);
+  (port.error ?? fmt.log.fail)(`Rebase already in progress for ${fmt.branch(branch)}.`);
   if (existingRebase.rebaseHead) { fmt.log.info(`Current rebase head: ${existingRebase.rebaseHead}`); }
   if (existingRebase.unmergedFiles.length > 0) {
     fmt.log.info('Unmerged files:');
@@ -58,7 +58,9 @@ async function performPush(ctx: RebaseContext): Promise<boolean> {
   const { user: forgejoUser, token } = port.publicationCredentials?.(preferredUser, executionRoot)
     ?? { user: preferredUser, token: port.readToken(preferredUser) };
   if (!token) {
-    fmt.log.fail(`No Forgejo token found for user "${fmt.agent(forgejoUser || 'default')}". Push failed.`);
+    // Publication refusals reach the invocation's error channel so settlement
+    // retains them after capture rotation (PX-0109).
+    (port.error ?? fmt.log.fail)(`No Forgejo token found for user "${fmt.agent(forgejoUser || 'default')}". Push failed.`);
     port.exit(1);
     return false;
   }
@@ -67,7 +69,7 @@ async function performPush(ctx: RebaseContext): Promise<boolean> {
   // defaultArea createPr falls back to when no area is given.
   const result = port.createPr(branch, forgejoUser || 'default', token, { rootDir: executionRoot, forceWithLease: true, verificationArea: area });
   if (!result.ok) {
-    fmt.log.fail(`Push to Forgejo failed: ${result.error}`);
+    (port.error ?? fmt.log.fail)(`Push to Forgejo failed: ${result.error}`);
     port.exit(1);
     return false;
   }
@@ -90,17 +92,28 @@ function reportFailedBaseAncestry(ctx: RebaseContext): void {
   port.exit(1);
 }
 
+/** Publication-path refusals reach the invocation's error channel so
+ * settlement retains them after capture rotation (PX-0109). */
+function refusePublication(ctx: RebaseContext, refusal: string): void {
+  (ctx.port.error ?? fmt.log.fail)(refusal);
+  ctx.port.exit(1);
+}
+
+/** Conflict-resolution refusals reach the invocation's error channel so
+ * settlement retains them after capture rotation (PX-0109). */
+function refuseConflictResolution(port: RebaseWorkflowPort, refusal: string): void {
+  (port.error ?? fmt.log.fail)(refusal);
+}
+
 /** The one success tail: verify ancestry, announce, push, then name what is next. */
 async function finishRebase(ctx: RebaseContext, message: string): Promise<void> {
   const state = ctx.port.detectRebaseState(ctx.executionRoot);
   if (state.inProgress || state.otherOperation || state.unmergedFiles.length > 0) {
-    fmt.log.fail('Rebase is unfinished. Skipping automatic push.');
-    ctx.port.exit(1);
+    refusePublication(ctx, 'Rebase is unfinished. Skipping automatic push.');
     return;
   }
   if (ctx.port.getCurrentBranch(ctx.executionRoot) !== ctx.branch) {
-    fmt.log.fail(`Rebase postcondition failed: expected branch ${ctx.branch}; inspect git status and refs before publication.`);
-    ctx.port.exit(1);
+    refusePublication(ctx, `Rebase postcondition failed: expected branch ${ctx.branch}; inspect git status and refs before publication.`);
     return;
   }
   const freshness = settleFreshRebase(ctx);
@@ -170,10 +183,13 @@ function classifyRebaseConflicts(ctx: RebaseContext, rebaseOutput: string | null
     });
   } else if (!conflictResult.ok) {
     if (conflictResult.error === 'worktree-missing') {
-      fmt.log.fail(`Mission worktree not found: ${fmt.path(executionRoot)}`);
+      // The classification refusal reaches the invocation's error channel so
+      // settlement retains it after capture rotation, not only the exit status
+      // (PX-0109).
+      (port.error ?? fmt.log.fail)(`Mission worktree not found: ${fmt.path(executionRoot)}`);
       fmt.log.info(`Ensure the worktree is registered: ${fmt.command(`git worktree add ${port.conventionalWorktreePath(slug, executionRoot)} ${branch}`)}`);
     } else {
-      fmt.log.fail('Conflict detection failed.');
+      (port.error ?? fmt.log.fail)('Conflict detection failed.');
       fmt.log.info(`Check rebase state: ${fmt.command('git status')}`);
     }
     port.exit(1);
@@ -225,7 +241,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
   };
   try { initialTask = await buildTask(); }
   catch (error) {
-    fmt.log.fail((error as Error).message);
+    refuseConflictResolution(port, (error as Error).message);
     port.exit(1);
     return null;
   }
@@ -234,7 +250,7 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
       await port.transitionTask(slug, 'active', { rootDir: executionRoot, log: fmt.log.plain });
       ctx.repairImplementer = implementer;
     } catch (err) {
-      fmt.log.fail(`Cannot activate mission for conflict resolution: ${String(err)}`);
+      refuseConflictResolution(port, `Cannot activate mission for conflict resolution: ${String(err)}`);
       port.exit(1);
       return null;
     }
@@ -251,9 +267,9 @@ async function launchConflictResolver(ctx: RebaseContext, implementer: string, p
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (err === taskError) {
-      fmt.log.fail(message);
+      refuseConflictResolution(port, message);
     } else {
-      fmt.log.fail(`Implementer ${fmt.agent(implementer)} cannot run conflict resolution: ${message}`);
+      refuseConflictResolution(port, `Implementer ${fmt.agent(implementer)} cannot run conflict resolution: ${message}`);
       fmt.log.info(`Recovery: ${fmt.command('git rebase --abort')}`);
     }
     port.exit(1);
@@ -283,7 +299,7 @@ async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: Missio
   };
 
   if (!recordedImplementer) {
-    fmt.log.fail(`No recorded implementer for ${fmt.slug(slug)}; cannot launch conflict resolution.`);
+    refuseConflictResolution(port, `No recorded implementer for ${fmt.slug(slug)}; cannot launch conflict resolution.`);
     fmt.log.info('Conflict resolution runs as the mission implementer. Assign the Mission to a configured agent, then re-run.');
     fmt.log.info(`Recovery: ${fmt.command('git rebase --abort')}`);
     port.exit(1);
@@ -300,7 +316,9 @@ async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: Missio
     if (isCancellationSignal(agentResult.signal)) { markRebaseInterrupted(ctx); }
     ctx.rebaseFailureReason = failureReason('git-conflict', 'git',
       { operation: 'rebase', resolver: agent, exitCode: agentResult.status ?? null });
-    fmt.log.fail(`Agent (${fmt.agent(agent)}) exited with status ${agentResult.status}.`);
+    // The resolver failure reaches the invocation's error channel so
+    // settlement retains it after capture rotation (PX-0109).
+    (port.error ?? fmt.log.fail)(`Agent (${fmt.agent(agent)}) exited with status ${agentResult.status}.`);
     fmt.log.info(`You may need to abort the rebase: ${fmt.command('git rebase --abort')}`);
     port.exit(agentResult.status || 1);
     return;
@@ -311,7 +329,7 @@ async function resolveSharedConflicts(ctx: RebaseContext, conflictResult: Missio
 
 function validateRebaseEntry(port: RebaseWorkflowPort, existingRebase: ReturnType<RebaseWorkflowPort['detectRebaseState']>, branch: string, executionRoot: string, opts?: { resumeInPlace?: boolean }): boolean | null {
   if (existingRebase.otherOperation) {
-    fmt.log.fail(`Cannot start rebase over active ${existingRebase.otherOperation}; inspect git status and continue with that operation owner.`);
+    (port.error ?? fmt.log.fail)(`Cannot start rebase over active ${existingRebase.otherOperation}; inspect git status and continue with that operation owner.`);
     port.exit(1); return null;
   }
   const resumeRecorded = existingRebase.inProgress && existingRebase.branch === branch && existingRebase.unmergedFiles.length === 0;
@@ -323,7 +341,7 @@ function validateRebaseEntry(port: RebaseWorkflowPort, existingRebase: ReturnTyp
   // Verify we are on the correct branch.
   const currentBranch = port.getCurrentBranch(executionRoot);
   if (currentBranch !== branch && !resumeRecorded && !opts?.resumeInPlace) {
-    fmt.log.fail(`Expected branch ${fmt.branch(branch)}, found ${fmt.branch(currentBranch)}`);
+    (port.error ?? fmt.log.fail)(`Expected branch ${fmt.branch(branch)}, found ${fmt.branch(currentBranch)}`);
     fmt.log.info(`Switch to the mission branch first: ${fmt.command(`git checkout ${branch}`)}`);
     port.exit(1);
     return null;
@@ -354,7 +372,7 @@ export async function runRebaseWorkflow(
   const explicitSlug = params[0];
   const slug = port.inferSlug(explicitSlug);
   if (!slug) {
-    fmt.log.fail('Usage: px rebase [<slug>] [--push]');
+    (port.error ?? fmt.log.fail)('Usage: px rebase [<slug>] [--push]');
     port.exit(1);
     return;
   }
@@ -362,7 +380,7 @@ export async function runRebaseWorkflow(
   // lifecycle, Git, proof, and publication calls use this value explicitly.
   const launchRoot = port.cwd();
   const location = resolveRebaseLocation(slug, launchRoot, port, opts?.context);
-  if (!location.ok) { fmt.log.fail(location.reason); port.exit(1); return; }
+  if (!location.ok) { (port.error ?? fmt.log.fail)(location.reason); port.exit(1); return; }
   const { executionRoot, baseBranch } = location;
   const missionDir = port.findMissionDir(slug, executionRoot);
   const branch = opts?.context?.branch ?? port.missionBranchName(slug, executionRoot);

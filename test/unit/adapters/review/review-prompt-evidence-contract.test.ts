@@ -45,6 +45,8 @@ import {
   COMPLETED_CONTROLS_MAX_CHARS,
   COMPLETED_CONTROLS_MAX_LINES,
 } from '../../../../src/adapters/review/review-prompts.js';
+import { declaredGateEvidenceFile, declaredGateEvidenceKey, GATE_RESULT_FILE_NAME } from '../../../../src/adapters/verification/gate-result-record.js';
+import { DEFAULT_CONFIGURATION, type ParallixConfiguration } from '../../../../src/application/ports/configuration.js';
 import { gateFailureReason } from '../../../../src/adapters/review/review-gate-handling.js';
 import { runReviewLoop } from '../../../../src/application/review-loop/review-loop.js';
 import { createReviewLoopPorts, reviewerLaunchConfiguration } from '../../../../src/adapters/review/review-loop.js';
@@ -495,7 +497,7 @@ describe("completed controls", { concurrency: false }, () => {
   // controls" block so a reviewer does not re-run gates the workflow already ran.
   // Every assertion here pins a mission success criterion (SC2-SC7).
 
-  type Fixture = { repoRoot: string; missionPath: string };
+  type Fixture = { repoRoot: string; missionPath: string; configuration: ParallixConfiguration };
 
   function makeFixture(options: {
     gateResult?: unknown;
@@ -503,18 +505,21 @@ describe("completed controls", { concurrency: false }, () => {
     missionBody?: string;
   } = {}): Fixture {
     const repoRoot = registeredMkdtemp('task-2483-');
+    const home = registeredMkdtemp('task-2483-home-');
+    const configuration = { ...DEFAULT_CONFIGURATION, storage: { ...DEFAULT_CONFIGURATION.storage, parallixHome: home } };
     const missionDir = path.join(repoRoot, 'missions', 'task-2483');
     fs.mkdirSync(missionDir, { recursive: true });
     const missionPath = path.join(missionDir, 'MISSION.md');
     fs.writeFileSync(missionPath, options.missionBody ?? '# Mission\n');
     if (options.gateResult !== undefined) {
-      fs.mkdirSync(path.join(missionDir, '.workflow'), { recursive: true });
-      fs.writeFileSync(path.join(missionDir, '.workflow', 'gate-result.json'), JSON.stringify(options.gateResult));
+      const evidenceFile = declaredGateEvidenceFile(declaredGateEvidenceKey(repoRoot), 'task-2483', GATE_RESULT_FILE_NAME, { configuration });
+      fs.mkdirSync(path.dirname(evidenceFile), { recursive: true });
+      fs.writeFileSync(evidenceFile, JSON.stringify(options.gateResult));
     }
     if (options.gates !== undefined) {
       fs.writeFileSync(path.join(repoRoot, 'workflow.config.json'), JSON.stringify({ adapters: { gates: options.gates } }));
     }
-    return { repoRoot, missionPath };
+    return { repoRoot, missionPath, configuration };
   }
 
   function nonBlankLines(block: string): string[] {
@@ -549,66 +554,66 @@ describe("completed controls", { concurrency: false }, () => {
   ].join('\n');
 
   test('task-2483: a recorded passing gate renders its command, status, exit code and timestamp (SC2)', () => {
-    const { repoRoot, missionPath } = makeFixture({ gateResult: PASSING_RECORD });
+    const { repoRoot, missionPath, configuration } = makeFixture({ gateResult: PASSING_RECORD });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /\.\/scripts\/verify-local\.sh all/);
       assert.match(block, /status passed/);
       assert.match(block, /exitCode 0/);
       assert.match(block, /recordedAt 2026-09-11T08:15:00\.000Z/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: a recorded failing gate is never reported as passed (ADR 0048)', () => {
     // The record deliberately lies: status says "passed" while exitCode is 2. The
     // block must trust the exit code, because only an exit code proves a run.
-    const { repoRoot, missionPath } = makeFixture({
+    const { repoRoot, missionPath, configuration } = makeFixture({
       gateResult: { ...PASSING_RECORD, exitCode: 2, status: 'passed' },
     });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /status failed/);
       assert.match(block, /exitCode 2/);
       assert.doesNotMatch(block, /status passed/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: no gate record, no configured gates and no mission gates degrade to one line (SC5)', () => {
-    const { repoRoot, missionPath } = makeFixture();
+    const { repoRoot, missionPath, configuration } = makeFixture();
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.equal(nonBlankLines(block).length, 1);
       assert.match(block, /No verification gate result is recorded/);
       assert.match(block, /report the missing evidence and do not execute verification yourself/);
       assert.doesNotMatch(block, /permitted|re-run/i);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: an unreadable gate-result artifact degrades instead of throwing', () => {
-    const { repoRoot, missionPath } = makeFixture({ gateResult: '{ not json', missionBody: MISSION_WITH_GATES });
+    const { repoRoot, missionPath, configuration } = makeFixture({ gateResult: '{ not json', missionBody: MISSION_WITH_GATES });
     try {
-      fs.writeFileSync(path.join(path.dirname(missionPath), '.workflow', 'gate-result.json'), '{ not json');
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      fs.writeFileSync(declaredGateEvidenceFile(declaredGateEvidenceKey(repoRoot), 'task-2483', GATE_RESULT_FILE_NAME, { configuration }), '{ not json');
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /No verification gate result is recorded/);
       assert.match(block, /do not execute verification yourself/);
       assert.match(block, /npm run typecheck/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test("task-2483: configured preHandoff and preReview gates render with their phase key (SC3)", () => {
-    const { repoRoot, missionPath } = makeFixture({
+    const { repoRoot, missionPath, configuration } = makeFixture({
       gateResult: PASSING_RECORD,
       gates: {
         preHandoff: [{ key: 'unit', command: 'npm test', order: 1 }],
@@ -617,40 +622,40 @@ describe("completed controls", { concurrency: false }, () => {
       },
     });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /preHandoff gates executed by review-preparation: unit `npm test`/);
       assert.match(block, /preReview gates NOT yet run[^\n]*lint `npm run lint`/);
       // preIntegration has not run at review time; claiming it would be a lie.
       assert.doesNotMatch(block, /npm run e2e/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test("the controls block reports review preparation checked every recorded checkpoint (TASK-2662)", () => {
-    const { repoRoot, missionPath } = makeFixture({ missionBody: MISSION_WITH_GATES });
+    const { repoRoot, missionPath, configuration } = makeFixture({ missionBody: MISSION_WITH_GATES });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /ReviewPreparation checked every recorded checkpoint/);
       assert.match(block, /name each completed success criterion by its `criterion` text/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: every mission `## Gates` command line appears in the block (SC4)', () => {
-    const { repoRoot, missionPath } = makeFixture({ missionBody: MISSION_WITH_GATES });
+    const { repoRoot, missionPath, configuration } = makeFixture({ missionBody: MISSION_WITH_GATES });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assert.match(block, /\.\/scripts\/verify-local\.sh all/);
       assert.match(block, /npm run typecheck/);
       // Lines from a later section must not be scraped in as gates.
       assert.doesNotMatch(block, /none/);
       assertWithinBudget(block);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
@@ -664,8 +669,8 @@ describe("completed controls", { concurrency: false }, () => {
     });
     const withoutRepro = makeFixture({ missionBody: MISSION_WITH_GATES });
     try {
-      const present = buildCompletedControlsBlock(withRepro.missionPath, withRepro.repoRoot);
-      const absent = buildCompletedControlsBlock(withoutRepro.missionPath, withoutRepro.repoRoot);
+      const present = buildCompletedControlsBlock(withRepro.missionPath, 'task-2483', withRepro.repoRoot);
+      const absent = buildCompletedControlsBlock(withoutRepro.missionPath, 'task-2483', withoutRepro.repoRoot);
       assert.doesNotMatch(present, /reproduction gate/i, 'a declared test is not an executed gate');
       assert.doesNotMatch(absent, /reproduction gate/i);
       assertWithinBudget(present);
@@ -682,7 +687,7 @@ describe("completed controls", { concurrency: false }, () => {
     // prompt is issued. Configuration is not an execution record, so the block
     // must present a preReview gate as pending, never as an already-run control
     // the reviewer may skip.
-    const { repoRoot, missionPath } = makeFixture({
+    const { repoRoot, missionPath, configuration } = makeFixture({
       gateResult: PASSING_RECORD,
       gates: {
         preHandoff: [{ key: 'unit', command: 'npm test', order: 1 }],
@@ -690,7 +695,7 @@ describe("completed controls", { concurrency: false }, () => {
       },
     });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       const preReviewLine = block.split('\n').find(l => /preReview/.test(l));
       assert.ok(preReviewLine, 'the configured preReview gate must still be listed with its phase key (SC3)');
       assert.match(preReviewLine, /npm run lint/);
@@ -703,12 +708,12 @@ describe("completed controls", { concurrency: false }, () => {
           `a post-review lifecycle phase was reported as executed: ${line}`);
       }
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: the fully-populated block stays within 12 non-blank lines and 900 characters (SC6)', () => {
-    const { repoRoot, missionPath } = makeFixture({
+    const { repoRoot, missionPath, configuration } = makeFixture({
       gateResult: PASSING_RECORD,
       gates: {
         preHandoff: [
@@ -721,32 +726,32 @@ describe("completed controls", { concurrency: false }, () => {
       missionBody: `${MISSION_WITH_GATES}\nReproduction-Test: test/task-2483-repro.test.ts\n`,
     });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assertWithinBudget(block);
       // Fully populated means every control family is actually present.
       for (const marker of [/Verification gate/, /Mission `## Gates`/, /preHandoff gates executed by review-preparation/, /preReview gates NOT yet run/, /Goal Check/]) {
         assert.match(block, marker);
       }
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: a long gate command is truncated rather than blowing the character budget', () => {
-    const { repoRoot, missionPath } = makeFixture({
+    const { repoRoot, missionPath, configuration } = makeFixture({
       gateResult: { ...PASSING_RECORD, command: `./scripts/verify-local.sh ${'x'.repeat(400)}` },
     });
     try {
-      const block = buildCompletedControlsBlock(missionPath, repoRoot);
+      const block = buildCompletedControlsBlock(missionPath, 'task-2483', repoRoot, configuration);
       assertWithinBudget(block);
       assert.match(block, /…/);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 
   test('task-2483: buildCompactReviewPrompt substitutes {{completedControls}} and leaks no placeholder (SC2)', () => {
-    const { repoRoot, missionPath } = makeFixture({ gateResult: PASSING_RECORD, missionBody: MISSION_WITH_GATES });
+    const { repoRoot, missionPath, configuration } = makeFixture({ gateResult: PASSING_RECORD, missionBody: MISSION_WITH_GATES });
     try {
       const prompt = buildCompactReviewPrompt({
         reviewer: 'codex',
@@ -755,6 +760,7 @@ describe("completed controls", { concurrency: false }, () => {
         attempt: 1,
         repoRoot,
         missionPath,
+        configuration,
       });
       assert.doesNotMatch(prompt, /\{\{completedControls\}\}/);
       assert.doesNotMatch(prompt, /\{\{/);
@@ -763,7 +769,7 @@ describe("completed controls", { concurrency: false }, () => {
       assert.match(prompt, /recordedAt 2026-09-11T08:15:00\.000Z/);
       assert.match(prompt, /\.\/scripts\/verify-local\.sh all/);
     } finally {
-      fs.rmSync(repoRoot, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true }); fs.rmSync(configuration.storage.parallixHome!, { recursive: true, force: true });
     }
   });
 });

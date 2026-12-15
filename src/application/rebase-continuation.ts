@@ -294,12 +294,16 @@ interface ContinueDriver {
   run: (_opts?: { stdio?: string }) => GitCommandResult;
 }
 
-function reportContinueFailure(result: GitCommandResult): void {
+function reportContinueFailure(ctx: RebaseContext, result: GitCommandResult): void {
   const output = combineOutput(result);
-  fmt.log.fail(`git rebase --continue failed (status ${result.status}).`);
+  // The terminal diagnostic reaches the invocation's error channel so
+  // settlement retains it after capture rotation (PX-0109).
+  (ctx.port.error ?? fmt.log.fail)(`git rebase --continue failed (status ${result.status}).`);
   if (output) {
     fmt.log.fail('--- Git Output ---');
-    fmt.log.fail(output);
+    // The cause-bearing Git diagnostic reaches the invocation error channel so
+    // settlement retains it after capture rotation (PX-0109).
+    (ctx.port.error ?? fmt.log.fail)(output);
     fmt.log.fail('------------------');
   }
   if (classifyHookFailure(result).isHookFailure) {
@@ -310,7 +314,9 @@ function reportContinueFailure(result: GitCommandResult): void {
 }
 
 function failContinueBudget(ctx: RebaseContext, driver: ContinueDriver, branchName: string): void {
-  fmt.log.fail(`Rebase still in progress on branch ${fmt.branch(branchName || ctx.slug)} after ${driver.attempts} failed --continue attempt(s).`);
+  // The terminal diagnostic reaches the invocation's error channel so
+  // settlement retains it after capture rotation (PX-0109).
+  (ctx.port.error ?? fmt.log.fail)(`Rebase still in progress on branch ${fmt.branch(branchName || ctx.slug)} after ${driver.attempts} failed --continue attempt(s).`);
   fmt.log.fail(`Check rebase state: ${fmt.command('git status')}`);
   fmt.log.fail(`Next: ${fmt.command('git rebase --continue')}`);
   fmt.log.fail(`If the current commit is empty: ${fmt.command('git rebase --skip')}`);
@@ -411,7 +417,7 @@ function classifyPostContinue(ctx: RebaseContext, driver: ContinueDriver, result
     return { action: 'exited' };
   }
   if (action === 'staged-failure') {
-    reportContinueFailure(result);
+    reportContinueFailure(ctx, result);
     ctx.port.exit(1);
     return { action: 'exited' };
   }

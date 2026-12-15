@@ -112,32 +112,6 @@ test('formatVerificationCommand substitutes the area and returns the no-gate not
   } finally { cleanup(noGate); }
 });
 
-test('recordGateResult writes a passed record for exit code 0 and a failed record otherwise', () => {
-  const dir = tempDir();
-  try {
-    const passed = v.recordGateResult(dir, { area: 'docs', command: 'npm check', exitCode: 0 }, { now: () => new Date('2026-09-17T00:00:00.000Z') });
-    assert.ok(passed != null);
-    assert.equal(passed.status, 'passed');
-    assert.equal(passed.exitCode, 0);
-    assert.equal(fs.existsSync(path.join(dir, '.workflow', 'gate-result.json')), true);
-
-    const failed = v.recordGateResult(dir, { area: 'docs', command: 'npm check', exitCode: 2 });
-    assert.ok(failed != null);
-    assert.equal(failed.status, 'failed');
-    assert.equal(failed.exitCode, 2);
-  } finally { cleanup(dir); }
-});
-
-test('recordGateResult coerces a non-number exit code to a failed status', () => {
-  const dir = tempDir();
-  try {
-    const rec = v.recordGateResult(dir, { area: 'docs', command: 'npm check', exitCode: null });
-    assert.ok(rec != null);
-    assert.equal(rec.status, 'failed');
-    assert.equal(rec.exitCode, 1);
-  } finally { cleanup(dir); }
-});
-
 
 test('verification inputs read clean branch and HEAD together and fail closed for dirty or malformed status (TASK-2762)', () => {
   const root = tempDir();

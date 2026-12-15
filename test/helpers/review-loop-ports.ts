@@ -166,7 +166,7 @@ export function fakeReviewLoopPorts(overrides: ReviewLoopFakeOverrides = {}): Re
       ...overrides.routing,
     },
     agents: {
-      dryRunPrompt: role => `${role} prompt`,
+      dryRunPrompt: async role => `${role} prompt`,
       recordStage: async () => {},
       ...overrides.agents,
       // Every launch is recorded; an override decides only what it reports.

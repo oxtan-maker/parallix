@@ -50,7 +50,9 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     resolveExecutionContextFn?: (_slug: string, _root: string) => MissionExecutionContextResolution;
     readFileSync?: ReadUtf8File;
     operatorInvocation?: boolean;
-    inferSlugFn?: typeof inferSlug; log?: (_msg: string) => void; error?: (_msg: string) => void; exit?: (_code: number) => void;
+    inferSlugFn?: typeof inferSlug; log?: (_msg: string) => void; error?: (_msg: string) => void;
+    /** The invocation's error channel: a nested dispatcher's capture rides it so a published refusal is retained (PX-0109). */
+    errorFn?: (_msg: string) => void; exit?: (_code: number) => void;
     verifyReviewFn?: ReviewCommandObserver<typeof verifyReview>; submitForReviewFn?: ReviewCommandObserver<typeof submitForReview>; pushRoundFn?: ReviewCommandObserver<typeof pushRound>; readCommentsFn?: ReviewCommandObserver<typeof readComments>; commentRoundFn?: ReviewCommandObserver<typeof commentRound>; submitReviewRoundFn?: ReviewCommandObserver<typeof submitReviewRound>; closeMissionPrFn?: ReviewCommandObserver<typeof closeMissionPr>; readReviewStateFn?: ReviewStateInstanceReader; resolveWorktreeFn?: typeof resolveWorktree; reconcileInterruptedReviewPreparationFn?: typeof reconcileInterruptedReviewPreparation;
     getPrStatusFn?: typeof getPrStatus; isReviewProviderEnabledFn?: typeof isProviderEnabled;
     operatorResume?: import('../../application/ports/review-round.js').ReviewOperatorResumePort;
@@ -72,14 +74,18 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     const options = { ...this._defaults, ...suppliedOptions,
       configuration: this._defaults.configuration, rootDir: this._defaults.rootDir,
       resolveExecutionContextFn: this._defaults.resolveExecutionContextFn,
-      operatorResume: this._defaults.operatorResume, checkAutomaticEntry: this._defaults.checkAutomaticEntry } as typeof this._defaults; const slug = (options.inferSlugFn || inferSlug)(reviewExplicitSlug(args));
-    if (!slug) { (options.error || fmt.log.plainError)(`Usage: ${REVIEW_USAGE}`); (options.exit || process.exit)(1); return null; }
-    if (await options.payloadLandedFn?.(slug)) { (options.error || fmt.log.plainError)(fmt.status('FAIL', `Mission ${slug} payload already landed on the base branch. Close it out with: px integrate ${slug} --recover-landed`)); (options.exit || process.exit)(1); return null; }
+      operatorResume: this._defaults.operatorResume, checkAutomaticEntry: this._defaults.checkAutomaticEntry } as typeof this._defaults;
+    // The invocation's error channel is the capture a nested executor retains:
+    // a preflight refusal publishes through it before any activity bracket (PX-0109).
+    const refuse = options.error || options.errorFn || fmt.log.plainError;
+    const slug = (options.inferSlugFn || inferSlug)(reviewExplicitSlug(args));
+    if (!slug) { refuse(`Usage: ${REVIEW_USAGE}`); (options.exit || process.exit)(1); return null; }
+    if (await options.payloadLandedFn?.(slug)) { refuse(fmt.status('FAIL', `Mission ${slug} payload already landed on the base branch. Close it out with: px integrate ${slug} --recover-landed`)); (options.exit || process.exit)(1); return null; }
     if (!reviewOperationRequiresMutationContext(reviewOperation(args))) { return { kind: 'read-only', slug, args, options }; }
     const resolution = resolveMutationContext(slug, options);
     const live = liveMissionExecutionContext(slug, resolution);
     if (!live.ok) {
-      (options.error || fmt.log.plainError)(fmt.status('FAIL', live.reason));
+      refuse(fmt.status('FAIL', live.reason));
       (options.exit || process.exit)(1);
       return null;
     }
@@ -117,7 +123,15 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
   }
   private roundUseCase(context: ReviewMutationWorkflowContext, helperExit?: (_code: number) => never): ReviewRoundUseCase {
     const o = context.options as typeof this._defaults;
-    const helperOptions = { ...o, executionContext: context.executionContext, exit: helperExit ?? o.exit, runFn: o.run };
+    // The invocation's error channel is the capture a nested executor retains:
+    // hosts supply it as `error` and the nested dispatcher as `errorFn`, while
+    // the loop mechanisms and the continuation helpers both consume `error`.
+    // Normalize the channel once at the round boundary so a refusal published
+    // inside the round reaches the capture instead of the default formatter,
+    // exactly as preflight does (PX-0109 F99, F101).
+    const errorChannel = o.error || o.errorFn;
+    const helperOptions = { ...o, error: errorChannel, executionContext: context.executionContext, exit: helperExit ?? o.exit, runFn: o.run };
+    const refuse = errorChannel || fmt.log.plainError;
     const port: ReviewRoundEntryPort = {
       checkAutomaticEntry: o.checkAutomaticEntry,
       operatorResume: o.operatorResume,
@@ -140,18 +154,18 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
       mechanisms: request => {
         if (!o.reviewLoopMechanisms) { throw new Error('review loop mechanisms are not bound by the composition root'); }
         const observers = context.options as ReviewLoopObservers;
-        return o.reviewLoopMechanisms(request, { log: observers.log, error: observers.error, exit: observers.exit || process.exit, onAgentLaunched: observers.onAgentLaunched, onAutonomousStop: observers.onAutonomousStop });
+        return o.reviewLoopMechanisms(request, { log: observers.log, error: errorChannel ?? fmt.log.plainError, exit: observers.exit || process.exit, onAgentLaunched: observers.onAgentLaunched, onAutonomousStop: observers.onAutonomousStop });
       },
       missingReviewAggregate: slug => {
-        (o.error || fmt.log.plainError)(fmt.status('FAIL', `Mission ${slug} is unknown or has no valid Review aggregate; load a known Mission before review.`));
+        refuse(fmt.status('FAIL', `Mission ${slug} is unknown or has no valid Review aggregate; load a known Mission before review.`));
         (o.exit || process.exit)(1);
       },
       missionUnavailable: (slug, reason) => {
-        (o.error || fmt.log.plainError)(fmt.status('FAIL', `Mission authority is unavailable for ${slug}: ${reason}`));
+        refuse(fmt.status('FAIL', `Mission authority is unavailable for ${slug}: ${reason}`));
         (o.exit || process.exit)(1);
       },
       reviewRecoveryRefused: (slug, reason) => {
-        (o.error || fmt.log.plainError)(fmt.status('FAIL', `Review recovery refused for ${slug}: ${reason}`));
+        refuse(fmt.status('FAIL', `Review recovery refused for ${slug}: ${reason}`));
         (o.exit || process.exit)(1);
       },
     };
