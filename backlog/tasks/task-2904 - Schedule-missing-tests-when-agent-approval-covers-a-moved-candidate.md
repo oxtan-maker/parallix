@@ -1,11 +1,11 @@
 ---
 id: TASK-2904
 title: Schedule missing tests when agent approval covers a moved candidate
-status: review
+status: backlog
 assignee:
   - codex
 created_date: '2026-12-15 19:10'
-updated_date: '2026-12-15 19:13'
+updated_date: '2026-12-15 19:25'
 labels:
   - bug
 dependencies: []
@@ -36,6 +36,8 @@ Goal check | Evidence
 Retain only covered agent approval after tests repair | src/application/verification-policy/history-adapter.ts:443 and test/unit/application/verification-policy/history-adapter-repair-replay.cases.ts:38, a policy tests repair joins its failed run before replaying the eligible verdict. Assertion at line 72 failed before the fix and passed afterward.
 Verify routing | Installed px integrate --dry-run selects tests before operator approval for both Workz checkouts. No landing attempted.
 Checks | 223 focused tests passed, typecheck, production lint, build and diff check passed. Repository ESLint excludes test cases. Applying production rules separately flags existing node:test registrations. Full gate pending.
+
+Drafting under Parallix for formal review. The previous status tracked local work only. The existing patch will be applied at activation.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
