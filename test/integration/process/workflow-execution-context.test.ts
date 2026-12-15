@@ -170,6 +170,24 @@ test('a detached paused rebase retains its mission execution identity from a nes
   if (nestedResolution.ok) { assert.equal(nestedResolution.context.missionWorktree, worktree); }
 });
 
+test('a rebase:run operation reaches the executor in the conventional mission checkout paused on a detached rebase (px-0109.17)', async t => {
+  const slug = 'task-97779-rebase';
+  const fixture = repository(t, [slug]);
+  const worktree = fixture.worktrees[slug];
+  const commit = (cwd: string, message: string) => git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', message);
+  fs.writeFileSync(path.join(worktree, 'conflict.txt'), 'mission\n');
+  git(worktree, 'add', 'conflict.txt');
+  commit(worktree, 'mission');
+  fs.writeFileSync(path.join(fixture.primary, 'conflict.txt'), 'main\n');
+  git(fixture.primary, 'add', 'conflict.txt');
+  commit(fixture.primary, 'main');
+  assert.throws(() => git(worktree, 'rebase', 'main'));
+  assert.equal(git(worktree, 'branch', '--show-current'), '');
+  const result = await supervise(slug, fixture.primary, fixture.configuration, 'rebase:run');
+  assert.equal(result.code, 0, String(result.operation().reason));
+  assert.deepEqual(result.executed, [worktree]);
+});
+
 test('an unresolvable receiving base settles the operation before any executor (TASK-2777)', async t => {
   const fixture = repository(t, ['task-97775']);
   git(fixture.primary, 'config', 'branch.mission/task-97775.parallixBase', 'feature/absent');
