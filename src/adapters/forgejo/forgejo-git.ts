@@ -331,22 +331,9 @@ function deleteReviewRef(branch: string, rootDir: string = process.cwd(), option
 }
 
 /**
- * Reconcile Forgejo's recorded base branch with the authoritative local base
- * before the landed commit is pushed (task-2520).
- *
- * Local base is the integration authority; Forgejo is a review mirror. Three
- * outcomes:
- *   - unchanged:  Forgejo base already equals the local base (no push).
- *   - fast-forward: the Forgejo base is an ancestor of the local base, so a
- *     normal push fast-forwards it (SC1).
- *   - force-with-lease: the local base rewrote the Forgejo base (non-ancestor).
- *     A forced update is allowed only when the rewritten tree still contains
- *     every byte of the remote base — commit ancestry alone cannot prove the
- *     discarded remote history had no unique content — and it is pinned to the
- *     freshly fetched SHA with `--force-with-lease=<base>:<fetched-sha>` so a
- *     remote SHA that changes between fetch and push is rejected (Risks).
- *   - overwrite-refused: the diverged Forgejo base holds tree content absent
- *     from the local base. Abort before any force push (SC3).
+ * Reconcile the Forgejo review mirror with the local base before landing (TASK-2520).
+ * A divergent base can be replaced when a clean merge produces the local tree.
+ * Pin the force push to the fetched SHA so a concurrent ref update rejects it.
  */
 function reconcileForgejoBase({
   primaryBranch, rootDir, forgejoUser, token, gitFetch, gitRunner, gitPush, log
@@ -359,16 +346,27 @@ function reconcileForgejoBase({
   gitRunner: typeof git;
   gitPush: typeof pushReviewRef;
   log: ForgejoLogFn;
-}): { ok: true, action: 'unchanged' | 'fast-forward' | 'force-with-lease', oldSha: string, newSha: string, diagnostic: string } | { ok: false, error: string, raw?: string, remoteSha?: string, localSha?: string, remoteTree?: string, localTree?: string, diagnostic: string } {
+}):
+  | { ok: true, action: 'unchanged' | 'fast-forward' | 'force-with-lease', oldSha: string, newSha: string, diagnostic: string }
+  | { ok: true, action: 'created', newSha: string }
+  | { ok: false, error: 'diverged-with-unique-content', remoteSha: string, localSha: string, diagnostic: string }
+  | { ok: false, error: 'forgejo-base-fetch-failed' | 'forgejo-base-sha-unresolved' | 'forgejo-base-push-failed' | 'forgejo-base-containment-failed', raw?: string, diagnostic: string } {
   const remoteRef = `refs/remotes/review/${primaryBranch}`;
-  // Refresh our view of Forgejo's base before reading or leasing it. A stale
-  // lease would let a concurrent base rewrite slip through.
+  const destination = `refs/heads/${primaryBranch}`;
+  // Refresh our view of Forgejo's base before reading or leasing it.
   const fetchResult = gitFetch(primaryBranch, rootDir, { user: forgejoUser, token });
-  if (fetchResult.status !== 0) {
+  const missing = fetchResult.status !== 0 && isMissingRemoteRef(fetchResult);
+  if (fetchResult.status !== 0 && !missing) {
     return { ok: false, error: 'forgejo-base-fetch-failed', raw: pushOutput(fetchResult), diagnostic: `Could not fetch Forgejo ${primaryBranch} to reconcile its base: ${pushOutput(fetchResult)}` };
   }
   const localSha = (gitRunner(['-C', rootDir, 'rev-parse', primaryBranch]).stdout || '').trim();
-  const fetchedSha = (gitRunner(['-C', rootDir, 'rev-parse', remoteRef]).stdout || '').trim();
+  if (missing && localSha) {
+    const push = gitPush(localSha, destination, rootDir, { user: forgejoUser, token });
+    return push.status === 0
+      ? { ok: true, action: 'created', newSha: localSha }
+      : { ok: false, error: 'forgejo-base-push-failed', raw: pushOutput(push), diagnostic: pushOutput(push) };
+  }
+  const fetchedSha = missing ? '' : (gitRunner(['-C', rootDir, 'rev-parse', remoteRef]).stdout || '').trim();
   if (!localSha || !fetchedSha) {
     return { ok: false, error: 'forgejo-base-sha-unresolved', diagnostic: `Could not resolve the Forgejo ${primaryBranch} base SHA to reconcile it.` };
   }
@@ -381,31 +379,43 @@ function reconcileForgejoBase({
   const ancestry = gitRunner(['-C', rootDir, 'merge-base', '--is-ancestor', fetchedSha, localSha]);
   if (ancestry.status === 0) {
     log(`Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} is an ancestor of local ${localSha.slice(0, 12)}; fast-forward push.`);
-    const push = gitPush(fetchedSha, `refs/heads/${primaryBranch}`, rootDir, { user: forgejoUser, token });
+    const push = gitPush(localSha, destination, rootDir, { user: forgejoUser, token });
     return push.status === 0
       ? { ok: true, action: 'fast-forward', oldSha: fetchedSha, newSha: localSha, diagnostic: `Fast-forwarded Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} to local ${localSha.slice(0, 12)}` }
       : { ok: false, error: 'forgejo-base-push-failed', raw: pushOutput(push), diagnostic: pushOutput(push) };
   }
-  // Diverged: the local base rewrote Forgejo's base. Force is required, but only
-  // when the rewritten tree still contains every byte of the remote base.
-  const remoteTree = (gitRunner(['-C', rootDir, 'rev-parse', `${fetchedSha}^{tree}`]).stdout || '').trim();
-  const localTree = (gitRunner(['-C', rootDir, 'rev-parse', `${localSha}^{tree}`]).stdout || '').trim();
-  if (remoteTree !== localTree) {
+  return reconcileDivergedForgejoBase({
+    primaryBranch, rootDir, forgejoUser, token, gitRunner, gitPush, log, localSha, fetchedSha, ancestry
+  });
+}
+
+function reconcileDivergedForgejoBase({
+  primaryBranch, rootDir, forgejoUser, token, gitRunner, gitPush, log, localSha, fetchedSha, ancestry
+}: Omit<Parameters<typeof reconcileForgejoBase>[0], 'gitFetch'> & {
+  localSha: string;
+  fetchedSha: string;
+  ancestry: GitResult;
+}): ReturnType<typeof reconcileForgejoBase> {
+  const localTree = gitRunner(['-C', rootDir, 'rev-parse', `${localSha}^{tree}`]);
+  const mergedTree = gitRunner(['-C', rootDir, 'merge-tree', '--write-tree', localSha, fetchedSha]);
+  const mergedSha = mergedTree.stdout.trim().split('\n', 1)[0];
+  const localTreeSha = localTree.stdout.trim();
+  if (ancestry.status !== 1 || localTree.status !== 0 || !localTreeSha || !mergedSha
+    || (mergedTree.status !== 0 && mergedTree.status !== 1)) {
+    const raw = [ancestry.stderr, localTree.stderr, mergedTree.stderr].filter(Boolean).join('\n').trim();
+    return { ok: false, error: 'forgejo-base-containment-failed', raw, diagnostic: `Could not compare Forgejo ${primaryBranch} ${fetchedSha} with local ${localSha}: ${raw}` };
+  }
+  if (mergedTree.status === 1 || mergedSha !== localTreeSha) {
     return {
       ok: false,
-      error: 'overwrite-refused',
+      error: 'diverged-with-unique-content',
       remoteSha: fetchedSha,
-      localSha: localSha,
-      remoteTree,
-      localTree,
-      raw: `Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} diverges from local ${localSha.slice(0, 12)} and holds tree content (${remoteTree}) absent from the local base (${localTree}); refusing force push.`,
-      diagnostic: `Refusing to overwrite Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)}: it holds tree content absent from local ${localSha.slice(0, 12)}. Abort before any force push.`
+      localSha,
+      diagnostic: `Forgejo ${primaryBranch} ${fetchedSha} diverges from local ${localSha} with incoming changes or merge conflicts.`
     };
   }
-  // ponytail: the diagnostic prints the full old/new SHAs so an operator can
-  // trace what the forced update replaced (SC2) without a separate lookup.
-  log(`Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} rewritten; tree-equivalent to local ${localSha.slice(0, 12)}; force-with-lease.`);
-  const push = gitPush(fetchedSha, `refs/heads/${primaryBranch}`, rootDir, {
+  log(`Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} rewritten; its changes are contained in local ${localSha.slice(0, 12)}; force-with-lease.`);
+  const push = gitPush(localSha, `refs/heads/${primaryBranch}`, rootDir, {
     user: forgejoUser,
     token,
     forceWithLease: true,
@@ -487,8 +497,7 @@ type SyncMergedResult = {
   diagnostic?: string;
   remoteSha?: string;
   localSha?: string;
-  remoteTree?: string;
-  localTree?: string;
+  classification?: 'diverged-with-unique-content';
 };
 
 type SyncMergedGitPorts = {
@@ -688,6 +697,11 @@ function reconcileMergedBase(prNumber: number, branch: string, primaryBranch: st
     gitPush: ports.gitPush,
     log: ports.log
   });
+  if (!reconcile.ok && reconcile.error === 'diverged-with-unique-content') {
+    const diagnostic = `${reconcile.diagnostic} Refusing force push.`;
+    ports.log(`PR #${prNumber} (${branch}): ${diagnostic}`);
+    return { ...reconcile, error: 'overwrite-refused', classification: reconcile.error, raw: diagnostic, diagnostic };
+  }
   if (!reconcile.ok) {
     ports.log(`PR #${prNumber} (${branch}): ${reconcile.diagnostic}`);
     return reconcile;
@@ -754,7 +768,7 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   // authority; Forgejo is a review mirror. A rewritten or diverged local base
   // otherwise leaves Forgejo's base stale, so the landed-commit push below is a
   // non-fast-forward and fails with `push-primary-failed`. Reconcile first so
-  // that push is always a fast-forward (SC1 / SC2). A content-different base is
+  // that push is always a fast-forward (SC1 / SC2). Divergence with unique remote content is
   // refused before any force push (SC3).
   const reconcileFailure = reconcileMergedBase(prNumber, branch, primaryBranch, token, ports);
   if (reconcileFailure) { return reconcileFailure; }

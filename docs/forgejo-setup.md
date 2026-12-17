@@ -76,3 +76,5 @@ If revision authority changes after Forgejo accepted an entry, recovery checks b
 Between review rounds, automatic publication retries a stale lease once after fetching the review branch. If another publisher advances the branch again, publication reports failure and preserves that remote commit; the review loop continues to the next round.
 
 When pre-review rebase finishes but publication fails, Parallix reports the publication error or missing token. Repair the reported credentials, remote or provider problem before retrying review. A failed verification gate remains a gate failure; resolved Git conflicts are not reported as still outstanding.
+
+When recording a landing on Forgejo, Parallix fetches the review base before reconciling it with the local base. If the histories diverged, Parallix updates the review base only when a clean merge produces the local tree, and pins the update to the fetched SHA. If the merge would change the local tree or conflict, Forgejo sync stops before pushing and reports both base SHAs.
