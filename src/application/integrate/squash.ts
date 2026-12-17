@@ -26,6 +26,7 @@ export interface IntegrateRunState {
 
 export interface LandingRun {
   configuration?: ParallixConfiguration;
+  verifiedRevision?: string;
   slug: string;
   context: IntegrationContext;
   missionServices: IntegrationMissionServices;
@@ -184,13 +185,14 @@ class SquashLanding {
   }
 
   /** Create the landed squash commit; a hook failure bounces through the rebound kernel. */
-  async commitLandedSquash(run: LandingRun, commitArgs: string[], intendedPayloadPaths: Set<string>) {
+  async commitLandedSquash(run: LandingRun, commitArgs: string[], intendedPayloadPaths: Set<string>, assertCommitReady: () => void) {
     const { slug, context, baseWorktree, seams, missionServices } = run;
     fmt.log.debug('Step 5: Creating the landed squash commit in the local integration checkout...', run.configuration?.runtime.debug);
+    assertCommitReady();
     const commitResult = this.dependencies.git(commitArgs);
     if (commitResult.status === 0) { return; }
     const output = [commitResult.stdout, commitResult.stderr].filter(Boolean).join('\n').trim();
-    if (this.dependencies.ports.gates.isIntendedPayloadAtHead(baseWorktree, intendedPayloadPaths, { gitRunner: this.dependencies.git })) {
+    if (intendedPayloadPaths.size > 0 && this.dependencies.ports.gates.isIntendedPayloadAtHead(baseWorktree, intendedPayloadPaths, { gitRunner: this.dependencies.git })) {
       fmt.log.pass(`Integration payload already landed in commit ${this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim()}.`);
       return;
     }
@@ -241,6 +243,7 @@ class SquashLanding {
           missionStore: missionServices.store,
         }),
         verify: () => {
+          assertCommitReady();
           const retryResult = this.dependencies.git(commitArgs);
           return { ok: retryResult.status === 0, diagnostic: [retryResult.stdout, retryResult.stderr].filter(Boolean).join('\n').trim() };
         },
@@ -252,6 +255,37 @@ class SquashLanding {
       throw this.dependencies.landing.createAbort();
     }
     fmt.log.pass('Squash commit created after hook fix.');
+  }
+
+  private guardFinalPayload(
+    { baseWorktree, baseBranch }: LandingRun,
+    intendedPayloadPaths: Set<string>,
+    rejectSquash: (message: string, paths: Iterable<string>, ...details: string[]) => never,
+  ): string {
+    const guardHead = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim();
+    const tierGuardResult = this.dependencies.ports.gates.runStagedTierGuards?.(baseWorktree, intendedPayloadPaths) ?? { ok: true };
+    if (!tierGuardResult.ok) {
+      rejectSquash(`Staged squash fails fast tier guards before commit: ${tierGuardResult.error || 'test-categories, default-test-suite, or file-size-cap failed'}`, intendedPayloadPaths);
+    }
+    const emptyLanding = intendedPayloadPaths.size === 0;
+    if (!emptyLanding && (this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim() !== guardHead
+      || this.dependencies.git(['-C', baseWorktree, 'diff', '--quiet', '--', ...intendedPayloadPaths]).status !== 0
+      || this.dependencies.git(['-C', baseWorktree, 'ls-files', '--others', '-z', '--', ...intendedPayloadPaths]).stdout.length > 0)) {
+      rejectSquash('Landing payload changed during final-tree guards; retry integration.', intendedPayloadPaths);
+    }
+    if (tierGuardResult.tree) { fmt.log.info(`Final landing tree guards passed: tree=${tierGuardResult.tree}`); }
+    // Fail-closed backstop: nothing may land while the repository still holds a
+    // `backlog/tasks/` copy of a completed or archived task (task-2534).
+    const remainingDuplicates = this.dependencies.backlog.checkBacklogIntegrity(baseWorktree)
+      .filter(issue => issue.type === 'duplicate-completed');
+    if (remainingDuplicates.length > 0) {
+      rejectSquash(
+        `Stale backlog copies remain after closeout: ${remainingDuplicates.map(issue => issue.file).join(', ')}`,
+        intendedPayloadPaths,
+        `Remove them on ${baseBranch} (git rm) and retry integrate.`,
+      );
+    }
+    return guardHead;
   }
 
   async squashAndLand(run: LandingRun, { branch, summary, landedFromSha, mainTaskFile }: { branch: string, summary: string, landedFromSha: string, mainTaskFile: string }) {
@@ -284,12 +318,13 @@ class SquashLanding {
       const cleanupError = abandonSquash(payloadPaths);
       throw abortWith(this.dependencies.landing, message, ...details, ...(cleanupError ? [cleanupError] : []));
     };
+    const receivingHead = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']);
     this.squashMerge(run, branch);
 
     // Capture the squash payload before closeout changes the checkout. The
     // final commit names this set, so a concurrent bare board commit never
     // inherits ambient index entries from an earlier `git add -A`.
-    const capturePayloadPaths = () => new Set(
+    const capturePayloadPaths = () => {
       // `-z` emits NUL-delimited RAW paths. Without it, git quotes and escapes
       // special filenames (backslash, non-ASCII) as `"...\342\200\224..."`; that
       // quoted form is not a valid `git commit --only` pathspec, so the landed
@@ -297,10 +332,9 @@ class SquashLanding {
       // Split on NUL so every captured path stays a literal pathspec. Do NOT
       // trim: filenames may legally start or end with whitespace, and trimming
       // would corrupt that pathspec (task-2533 codex review L206).
-      this.dependencies.git(['-C', baseWorktree, 'diff', '--cached', '--name-only', '-z', '--no-renames', '--']).stdout
-        .split('\0')
-        .filter(Boolean),
-    );
+      const result = this.dependencies.git(['-C', baseWorktree, 'diff', '--cached', '--name-only', '-z', '--no-renames', '--']);
+      return result.status === 0 ? new Set(result.stdout.split('\0').filter(Boolean)) : null;
+    };
     let removedStalePaths: Set<string>;
     try {
       removedStalePaths = context.mirrorOwnership.kind === 'none'
@@ -308,11 +342,20 @@ class SquashLanding {
         : prepareBacklogPayload(this.dependencies.ports, baseWorktree, 'HEAD');
     }
     catch (error) {
-      rejectSquash(`Could not prepare backlog payload: ${(error as Error).message}`, capturePayloadPaths());
+      rejectSquash(`Could not prepare backlog payload: ${(error as Error).message}`, capturePayloadPaths() ?? []);
       return;
     }
     const intendedPayloadPaths = capturePayloadPaths();
-    const treeMismatches = this.stagedPayloadTreeMismatches(baseWorktree, branch, new Set([...intendedPayloadPaths].filter(file => !removedStalePaths.has(file))));
+    if (!intendedPayloadPaths) {
+      return rejectSquash('Could not read the staged squash paths.');
+    }
+    const receivingSha = receivingHead.stdout.trim();
+    const candidate = run.verifiedRevision ?? branch;
+    if (intendedPayloadPaths.size === 0 && (receivingHead.status !== 0 || !receivingSha
+      || this.dependencies.git(['-C', baseWorktree, 'diff', '--quiet', '--no-ext-diff', '--ignore-submodules=none', receivingSha, candidate, '--']).status !== 0)) {
+      return rejectSquash('An empty staged squash does not match the verified candidate and receiving base.');
+    }
+    const treeMismatches = this.stagedPayloadTreeMismatches(baseWorktree, candidate, new Set([...intendedPayloadPaths].filter(file => !removedStalePaths.has(file))));
     if (treeMismatches.length > 0) {
       rejectSquash(
         `Staged squash payload does not match gated mission tip ${branch}: ${treeMismatches.join(', ')}`,
@@ -320,34 +363,27 @@ class SquashLanding {
       );
     }
     await this.stageCloseout(run, mainTaskFile, intendedPayloadPaths);
-    const guardHead = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim();
-    const tierGuardResult = this.dependencies.ports.gates.runStagedTierGuards?.(baseWorktree, intendedPayloadPaths) ?? { ok: true };
-    if (!tierGuardResult.ok) {
-      rejectSquash(`Staged squash fails fast tier guards before commit: ${tierGuardResult.error || 'test-categories, default-test-suite, or file-size-cap failed'}`, intendedPayloadPaths);
-    }
-    if (this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim() !== guardHead
-      || this.dependencies.git(['-C', baseWorktree, 'diff', '--quiet', '--', ...intendedPayloadPaths]).status !== 0
-      || this.dependencies.git(['-C', baseWorktree, 'ls-files', '--others', '-z', '--', ...intendedPayloadPaths]).stdout.length > 0) {
-      rejectSquash('Landing payload changed during final-tree guards; retry integration.', intendedPayloadPaths);
-    }
-    if (tierGuardResult.tree) { fmt.log.info(`Final landing tree guards passed: tree=${tierGuardResult.tree}`); }
-    // Fail-closed backstop: nothing may land while the repository still holds a
-    // `backlog/tasks/` copy of a completed or archived task (task-2534).
-    const remainingDuplicates = this.dependencies.backlog.checkBacklogIntegrity(baseWorktree)
-      .filter(issue => issue.type === 'duplicate-completed');
-    if (remainingDuplicates.length > 0) {
-      rejectSquash(
-        `Stale backlog copies remain after closeout: ${remainingDuplicates.map(issue => issue.file).join(', ')}`,
-        intendedPayloadPaths,
-        `Remove them on ${baseBranch} (git rm) and retry integrate.`,
-      );
-    }
+    const guardHead = this.guardFinalPayload(run, intendedPayloadPaths, rejectSquash);
+    const emptyLanding = intendedPayloadPaths.size === 0;
+    const assertEmptyCommitReady = () => {
+      if (!emptyLanding) { return; }
+      const head = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']);
+      if (head.status !== 0 || head.stdout.trim() !== receivingSha || guardHead !== receivingSha
+        || this.dependencies.git(['-C', baseWorktree, 'diff', '--cached', '--quiet', '--no-ext-diff', '--ignore-submodules=none', receivingSha, '--']).status !== 0) {
+        throw abortWith(this.dependencies.landing, 'The receiving HEAD or index changed before the empty squash commit; retry integration.');
+      }
+    };
     // TASK-2595: the landed commit reads like the mission, not the machinery —
     // the subject is the recorded mission title (`summary`) and the body
     // records the mission task reference. Landed-squash detectors key on the
     // `Task: <slug>` body line (isLandedSquashMessage), so keep the two in
     // step when the message shape ever changes again.
-    await this.commitLandedSquash(run, ['-C', baseWorktree, 'commit', '--only', '-m', summary, '-m', `Task: ${slug}`, '--', ...intendedPayloadPaths], intendedPayloadPaths);
+    // With no pathspec, --only --allow-empty builds the commit from HEAD
+    // instead of consuming ambient index changes between the check and Git.
+    const emptyOption = emptyLanding ? ['--allow-empty'] : [];
+    await this.commitLandedSquash(run, [
+      '-C', baseWorktree, 'commit', '--only', ...emptyOption, '-m', summary, '-m', `Task: ${slug}`, '--', ...intendedPayloadPaths,
+    ], intendedPayloadPaths, assertEmptyCommitReady);
 
     const mergedCommit = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim();
     await this.finishLanding(run, { branch, mergedCommit, stepLabel: 'Step 6', variant: 'variant-b' });

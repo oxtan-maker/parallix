@@ -385,6 +385,12 @@ restores its original payload paths stops recovery. After delivery is recorded,
 Parallix verifies the recorded commit is still on the receiving branch and can
 resume even after the mission checkout has been removed.
 
+An approved mission that leaves the receiving tree unchanged can land as an
+empty squash commit. It carries the mission's task reference and runs the normal
+commit hooks and closeout. If closeout is interrupted, retry
+`px integrate <slug>` to finish against the existing commit. A Backlog closeout
+that changes tracked files lands those files in the squash.
+
 If Git refuses to remove the mission checkout, preserve the remaining changes
 there before retrying. Closeout skips the statistics, post-integrate hook, and
 Graphify steps that were recorded as complete for that delivery. Keep any stash

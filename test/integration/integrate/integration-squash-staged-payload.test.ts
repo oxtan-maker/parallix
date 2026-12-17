@@ -27,7 +27,7 @@ function gitRun(args: string[]) {
   return { status: result.status ?? 1, stdout: String(result.stdout), stderr: String(result.stderr) };
 }
 
-function fixture(withEdit: boolean): { root: string, oldPath: string, newPath: string } {
+function fixture(withEdit: boolean, empty = false): { root: string, oldPath: string, newPath: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2627-'));
   const oldPath = 'test/old-name.test.ts';
   const newPath = 'test/new-name.test.ts';
@@ -37,13 +37,16 @@ function fixture(withEdit: boolean): { root: string, oldPath: string, newPath: s
   git(root, ['config', 'core.hooksPath', '/dev/null']);
   fs.mkdirSync(path.join(root, 'test'), { recursive: true });
   fs.writeFileSync(path.join(root, oldPath), 'original\n');
+  fs.writeFileSync(path.join(root, '.gitignore'), '/build/\n');
   git(root, ['add', '.']);
   git(root, ['commit', '-qm', 'base']);
   git(root, ['checkout', '-q', '-b', 'mission/task-2627']);
-  fs.renameSync(path.join(root, oldPath), path.join(root, newPath));
-  if (withEdit) { fs.appendFileSync(path.join(root, newPath), 'edited\n'); }
+  if (!empty) {
+    fs.renameSync(path.join(root, oldPath), path.join(root, newPath));
+    if (withEdit) { fs.appendFileSync(path.join(root, newPath), 'edited\n'); }
+  }
   git(root, ['add', '-A']);
-  git(root, ['commit', '-qm', 'rename payload']);
+  git(root, ['commit', '--allow-empty', '-qm', empty ? 'empty review repair' : 'rename payload']);
   git(root, ['checkout', '-q', 'main']);
   return { root, oldPath, newPath };
 }
@@ -54,12 +57,14 @@ async function land(
   tierGuards: { ok: boolean, error?: string } = { ok: true },
   failCleanup = false,
   duringGuard?: () => void,
+  observeGit?: (args: string[]) => void,
 ): Promise<void> {
   let stagedTreeRead = false;
   let hookRuns = 0;
   const { squashAndLand } = createSquashLanding(stubIntegrateWorkflowPorts({
     git: {
       git: (args: string[]) => {
+        observeGit?.(args);
         if (!stagedTreeRead && args.includes('ls-files') && args.includes('-s')) {
           stagedTreeRead = true;
           beforeStagedTreeRead?.();
@@ -92,7 +97,7 @@ async function land(
     slug: 'task-2627', context: integrationContext({ area: 'all' }),
     missionServices: integrationServices({ store: { load: async () => ({ kind: 'found' as const, mission: fixtureMission('task-2627', { status: 'integration' }), version: fixtureVersion(1) }) } }),
     baseWorktree: root, baseBranch: 'main', seams: integrationBounceSeams(), state: { temporaryStash: null, nextActionMessage: null },
-  }, { branch: 'mission/task-2627', summary: 'land', landedFromSha: 'base', mainTaskFile: path.join(root, 'absent-task.md') });
+  }, { branch: 'mission/task-2627', summary: 'land', landedFromSha: git(root, ['rev-parse', 'main']).trim(), mainTaskFile: path.join(root, 'absent-task.md') });
   assert.equal(hookRuns, 1, 'the configured post-squash hook still runs exactly once (TASK-2715)');
 }
 
@@ -166,4 +171,77 @@ test('a payload path resurrected during final guards cannot land (TASK-2712)', a
     fs.writeFileSync(path.join(root, oldPath), 'resurrected\n');
   }), /abort/);
   assert.equal(git(root, ['rev-parse', 'HEAD']), before);
+});
+
+for (const checkout of ['clean', 'one unrelated path', 'ignored output'] as const) {
+  test(`an empty review repair lands with ${checkout} (px-0114)`, async (t) => {
+    for (const method of ['debug', 'pass', 'plain', 'fail', 'info'] as const) { t.mock.method(fmt.log, method, () => {}); }
+    const { root } = fixture(false, true);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    if (checkout === 'clean') {
+      git(root, ['config', '--unset', 'core.hooksPath']);
+      fs.writeFileSync(path.join(root, '.git/hooks/pre-commit'), '#!/bin/sh\nprintf ran > .git/pre-commit-ran\n', { mode: 0o755 });
+    }
+    let generatedPath: string | undefined;
+    if (checkout === 'one unrelated path') {
+      fs.writeFileSync(path.join(root, 'operator-note.txt'), 'retain exactly\n');
+    }
+    if (checkout === 'ignored output') {
+      const prefix = 'build/' + ('nested-directory-for-ignored-output/'.repeat(70));
+      fs.mkdirSync(path.join(root, prefix), { recursive: true });
+      const count = 430;
+      assert.ok(count * (prefix.length + 5) > 1024 * 1024);
+      for (let index = 0; index < count; index++) {
+        generatedPath = path.join(root, prefix, String(index).padStart(4, '0'));
+        fs.writeFileSync(generatedPath, 'generated\n');
+      }
+    }
+    const base = git(root, ['rev-parse', 'HEAD']).trim();
+    await land(root, undefined, { ok: true }, false, undefined, args => {
+      if (args.includes('ls-files') && args.includes('--others')) {
+        assert.ok(args.indexOf('--') >= 0 && args.indexOf('--') < args.length - 1,
+          'landing must never list untracked paths without a pathspec');
+      }
+    });
+    assert.equal(git(root, ['rev-parse', 'HEAD^']).trim(), base);
+    assert.equal(git(root, ['rev-parse', 'HEAD^{tree}']), git(root, ['rev-parse', `${base}^{tree}`]));
+    assert.match(git(root, ['log', '-1', '--format=%B']), /^Task: task-2627$/m);
+    if (generatedPath) {
+      assert.equal(fs.readFileSync(generatedPath, 'utf8'), 'generated\n');
+      assert.equal(fs.readdirSync(path.dirname(generatedPath)).length, 430);
+    }
+    if (checkout === 'clean') {
+      assert.equal(fs.readFileSync(path.join(root, '.git/pre-commit-ran'), 'utf8'), 'ran');
+    }
+    if (checkout === 'one unrelated path') {
+      assert.equal(fs.readFileSync(path.join(root, 'operator-note.txt'), 'utf8'), 'retain exactly\n');
+      assert.equal(git(root, ['status', '--porcelain']).trim(), '?? operator-note.txt');
+    }
+  });
+}
+
+test('an empty squash rejects staged interference during final guards (px-0114)', async (t) => {
+  for (const method of ['debug', 'pass', 'plain', 'fail', 'info'] as const) { t.mock.method(fmt.log, method, () => {}); }
+  const { root } = fixture(false, true);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = git(root, ['rev-parse', 'HEAD']);
+  await assert.rejects(() => land(root, undefined, { ok: true }, false, () => {
+    fs.writeFileSync(path.join(root, 'operator-note.txt'), 'retain exactly\n');
+    git(root, ['add', '--', 'operator-note.txt']);
+  }), /abort/);
+  assert.equal(git(root, ['rev-parse', 'HEAD']), base);
+  assert.equal(git(root, ['show', ':operator-note.txt']), 'retain exactly\n');
+});
+
+test('missing staged paths cannot make a nonempty candidate land empty (px-0114)', async (t) => {
+  for (const method of ['debug', 'pass', 'plain', 'fail', 'info'] as const) { t.mock.method(fmt.log, method, () => {}); }
+  const { root } = fixture(false);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = git(root, ['rev-parse', 'HEAD']);
+  await assert.rejects(() => land(root, undefined, { ok: true }, false, undefined, args => {
+    if (args.includes('--cached') && args.includes('--name-only')) {
+      git(root, ['reset', '-q', '--hard', 'HEAD']);
+    }
+  }), /abort/);
+  assert.equal(git(root, ['rev-parse', 'HEAD']), base);
 });

@@ -438,7 +438,7 @@ class IntegrateWorkflow {
           requireVerifiedHead();
           await this.dependencies.publishMission({
             slug, context, missionServices, missionServicesFn,
-            ...landingBase, seams, state, configuration: options.configuration,
+            ...landingBase, seams, state, configuration: options.configuration, verifiedRevision: verified?.revision,
           });
           return true;
         });

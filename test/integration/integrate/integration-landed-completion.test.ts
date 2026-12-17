@@ -196,10 +196,9 @@ async function runIntegrate(scenario: Scenario) {
     const joined = args.join(' ');
     if (joined.includes('branch --show-current')) { return ok(scenario.graphify ? 'feature/base\n' : 'main\n'); }
     if (args.includes('log') && args.includes('--ancestry-path')) { return ok(); }
-    if (args.includes('log') && args.includes('--format=%x00%H%x00%B')) {
-      return ok(scenario.resume ? `\0${LANDED_SHA}\0mission/${SLUG}: fixture\n` : '\0other0\0unrelated subject\n');
+    if (args.includes('log') && args.includes('--format=%x00%H %P%x00%B')) {
+      return ok(scenario.resume ? `\0${LANDED_SHA} parent\0mission/${SLUG}: fixture\n` : '\0other0\0unrelated subject\n');
     }
-    if (scenario.resume && args.includes('rev-list') && args.includes('--parents')) { return ok(`${LANDED_SHA} parent\n`); }
     if (scenario.resume && args.includes('--name-only') && args.includes(LANDED_SHA)) { return ok('fixture.ts\0'); }
     // Landed-commit metadata read: the timestamp must come from this commit.
     if (args.includes('show')) {

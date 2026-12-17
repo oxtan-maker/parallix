@@ -206,16 +206,17 @@ describe("squash landing commit message", () => {
    * subject + `Task: task-9103` body line), with mission dirs recording the
    * base branch so the base-branch-scoped detector can resolve it.
    */
-  function buildDetectionFixture(): string {
+  function buildDetectionFixture(initialReadme = 'base\n'): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-2595-detect-'));
     git(root, ['init', '-q', '-b', 'main']);
-    git(root, ['config', 'user.email', 'test@parallix.test']);
-    git(root, ['config', 'user.name', 'Test']);
+    fs.appendFileSync(path.join(root, '.git/config'), [
+      '[user]', '  name = Test', '  email = test@parallix.test', '[core]', '  hooksPath = /dev/null', '',
+    ].join('\n'));
     fs.mkdirSync(path.join(root, 'missions', 'task-9102'), { recursive: true });
     fs.mkdirSync(path.join(root, 'missions', 'task-9103'), { recursive: true });
     fs.writeFileSync(path.join(root, 'missions', 'task-9102', 'MISSION.md'), '# Mission: Legacy shape\n\nBase-Branch: main\n');
     fs.writeFileSync(path.join(root, 'missions', 'task-9103', 'MISSION.md'), `# Mission: ${TITLE}\n\nBase-Branch: main\n`);
-    fs.writeFileSync(path.join(root, 'README.md'), 'base\n');
+    fs.writeFileSync(path.join(root, 'README.md'), initialReadme);
     git(root, ['add', '.']);
     git(root, ['commit', '-qm', 'base']);
     git(root, ['commit', '-qm', 'mission/task-9102: old style', '--allow-empty']);
@@ -229,6 +230,30 @@ describe("squash landing commit message", () => {
       const head = git(root, ['rev-parse', 'HEAD']).trim();
       assert.equal(findExistingSquashCommit(root, 'task-9103'), head, 'the HEAD-scoped scan finds the new-shape squash by its task reference body line');
       assert.equal(findLandedSquashOnBaseBranch(root, 'task-9103'), head, 'the base-branch scan finds the new-shape squash by its task reference body line');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('landed recovery finds the original empty squash with the mission ref still present (px-0114)', () => {
+    const root = buildDetectionFixture();
+    const slug = 'task-9103';
+    const proof = { baseBranch: 'main', missionBranch: `mission/${slug}` };
+    try {
+      const landed = git(root, ['rev-parse', 'HEAD']).trim();
+      git(root, ['switch', '-qc', proof.missionBranch, `${landed}^`]);
+      git(root, ['commit', '-qm', 'empty review repair', '--allow-empty']);
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['commit', '-qm', 'later unrelated commit', '--allow-empty']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), landed);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug), landed);
+
+      git(root, ['switch', '-q', proof.missionBranch]);
+      fs.mkdirSync(path.join(root, 'backlog/tasks'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'backlog/tasks/task-9103.md'), 'mission bookkeeping change\n');
+      git(root, ['add', '--', 'backlog/tasks']);
+      git(root, ['commit', '-qm', 'change the mission tree']);
+      assert.equal(findLandedSquashOnBaseBranch(root, slug, proof), null);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -260,14 +285,12 @@ describe("squash landing commit message", () => {
   });
 
   test('landed recovery survives a later edit to a payload path and refuses a subsequent revert (px-0095.07)', () => {
-    const root = buildDetectionFixture();
+    const context = Array.from({ length: 10 }, (_, index) => `paragraph ${index + 1}\n`).join('');
+    const root = buildDetectionFixture(`old introduction\n${context}old ending\n`);
     const slug = 'task-9103';
     const proof = { baseBranch: 'main', missionBranch: `mission/${slug}` };
     const file = path.join(root, 'README.md');
-    const context = Array.from({ length: 10 }, (_, index) => `paragraph ${index + 1}\n`).join('');
     try {
-      fs.writeFileSync(file, `old introduction\n${context}old ending\n`);
-      git(root, ['commit', '-qam', 'establish the shared document']);
       git(root, ['switch', '-qc', proof.missionBranch]);
       fs.writeFileSync(file, `mission introduction\n${context}old ending\n`);
       git(root, ['commit', '-qam', 'update the introduction']);

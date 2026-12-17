@@ -23,26 +23,32 @@ function payloadSurvives(root: string, squash: string, parent: string, base: str
 
 type SquashEvidence = 'landed' | 'unproven' | 'undone';
 
-function squashEvidence(root: string, squash: string, base: string, mission: string | null): SquashEvidence {
-  const parents = git(['-C', root, 'rev-list', '--parents', '-1', squash]);
-  const [, parent, extra] = parents.stdout.trim().split(' ');
-  if (parents.status !== 0) { return 'unproven'; }
+function squashEvidence(root: string, squash: string, parents: string[], base: string, mission: string | null): SquashEvidence {
+  const [parent, extra] = parents;
   if (!parent) { return mission ? 'unproven' : 'landed'; }
   if (mission && (extra || git(['-C', root, 'merge-base', '--is-ancestor', parent, mission]).status !== 0
     || git(['-C', root, 'diff', '--quiet', '--no-ext-diff', squash, mission, ...payload]).status !== 0)) { return 'unproven'; }
   const changed = git(['-C', root, 'diff', '--name-only', '--no-renames', '-z', parent, squash, ...payload]);
   if (changed.status !== 0) { return 'unproven'; }
   const paths = changed.stdout.split('\0').filter(Boolean);
-  if (paths.length === 0) { return mission ? 'unproven' : 'landed'; }
+  if (paths.length === 0) {
+    if (!mission) { return 'landed'; }
+    // A Task marker can identify an empty squash only when the parent,
+    // squash and surviving mission agree on the complete tree.
+    const treeMatchesParent = (revision: string) =>
+      git(['-C', root, 'diff', '--quiet', '--no-ext-diff', '--ignore-submodules=none', parent, revision, '--']).status === 0;
+    return treeMatchesParent(squash) && treeMatchesParent(mission) ? 'landed' : 'unproven';
+  }
   return payloadSurvives(root, squash, parent, base, paths) ? 'landed' : 'undone';
 }
 
 function findHistoricalSquash(root: string, slug: string, base: string, mission: string | null): string | null {
-  const log = git(['-C', root, 'log', ...(mission ? ['--first-parent'] : []), base, '--format=%x00%H%x00%B', '-200']);
+  const log = git(['-C', root, 'log', ...(mission ? ['--first-parent'] : []), base, '--format=%x00%H %P%x00%B', '-200']);
   if (log.status !== 0) { return null; }
-  for (const { hash, message } of parseCommitMessageRecords(log.stdout)) {
+  for (const { hash: commitAndParents, message } of parseCommitMessageRecords(log.stdout)) {
     if (!isLandedSquashMessage(message, slug, root)) { continue; }
-    const evidence = squashEvidence(root, hash, base, mission);
+    const [hash, ...parents] = commitAndParents.trim().split(' ');
+    const evidence = squashEvidence(root, hash, parents, base, mission);
     if (evidence === 'landed') { return hash; }
     if (evidence === 'undone') { return null; }
   }
