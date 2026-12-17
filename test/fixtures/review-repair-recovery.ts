@@ -321,8 +321,8 @@ export async function retainedRepairCase(phase: RetainedRepairPhase, inferred: b
       assert.match(prompt, /^Mode: review\./m, "only independent reviewer work is allowed after repaired review preparation");
       launches.push('review');
       const mission = await fixture.load();
-      assert.equal(await agentInvoke(['verdict', 'approve', '--slug', fixture.slug,
-        '--actor', mission.review!.rounds.at(-1)!.reviewer, '--comment', 'Fixture repair reviewed']), 0);
+      assert.equal(await agentInvoke(['review', '--submit-review', 'approve', '--slug', fixture.slug,
+        '--actor', mission.review!.rounds.at(-1)!.reviewer, '--message', 'Fixture repair reviewed']), 0);
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));
@@ -357,8 +357,8 @@ async function settledDescendantContinuation({ fixture, opened, before, launches
       assert.match(prompt, /^Mode: review\./m, 'only independent reviewer work is allowed after repaired handoff');
       launches.push('review');
       const mission = await fixture.load();
-      assert.equal(await agentInvoke(['verdict', 'approve', '--slug', fixture.slug,
-        '--actor', mission.review!.rounds.at(-1)!.reviewer, '--comment', 'Fixture repair reviewed']), 0);
+      assert.equal(await agentInvoke(['review', '--submit-review', 'approve', '--slug', fixture.slug,
+        '--actor', mission.review!.rounds.at(-1)!.reviewer, '--message', 'Fixture repair reviewed']), 0);
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));

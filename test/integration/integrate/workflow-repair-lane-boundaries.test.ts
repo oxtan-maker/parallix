@@ -338,14 +338,15 @@ async function openPinnedReviewLane(t: TestContext) {
 test('pinned reviewer verdict records request-changes under the inherited workflow generation (TASK-2582)', async t => {
   const { fixture, wrapper, environment, worktree, slug } = await openPinnedReviewLane(t);
   assert.equal((await fixture.load()).status, 'review');
-  const result = spawnSync(wrapper, ['verdict', 'request-changes', '--slug', slug, '--actor', 'codex',
+  const result = spawnSync(wrapper, ['review', '--submit-review', 'request-changes', '--slug', slug, '--actor', 'codex',
     '--expected-version', String(await fixture.version()), '--finding', 'F1', '--summary', 'Repair the fixture deliverable',
-    '--comment', 'Request one fixture fix'], { cwd: worktree, env: environment, encoding: 'utf8', timeout: 10_000 });
+    '--message', 'Request one fixture fix'], { cwd: worktree, env: environment, encoding: 'utf8', timeout: 10_000 });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const mission = await fixture.load();
   assert.equal(mission.status, 'active');
   const decision = currentReviewRound(mission.review!).decision;
   assert.ok(decision?.kind === 'changes-requested');
+  assert.equal(decision.comment, 'Request one fixture fix');
   assert.deepEqual(decision.findings.map(finding => finding.id), ['F1']);
   assert.deepEqual((await fixture.laneEvents()).map(e => [e.from_status, e.to_status]), [['review', 'active']]);
 });

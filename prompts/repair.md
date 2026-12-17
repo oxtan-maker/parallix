@@ -107,5 +107,5 @@ Mission: {{slug}}; attempt {{attempt}}/{{maxAttempts}}.
 Original failure: {{originalDiagnostic}}
 Latest failure: {{latestDiagnostic}}
 Read px status {{slug}} --json and the current revision; complete the remaining independent review obligations.
-Submit your verdict through px verdict approve or px verdict request-changes with the assigned reviewer actor. You have authority to approve a correct fix.
+Submit your verdict through px review --submit-review approve or px review --submit-review request-changes with the assigned reviewer actor. You have authority to approve a correct fix.
 Read applicable AGENTS.md repository rules. Inspect the current branch revision and working-tree edits. If evidence is missing or stale, report it explicitly. This retry requires reviewer output only. Preserve the mission tree and report any workflow rejection with its cause and supported operator recovery action.

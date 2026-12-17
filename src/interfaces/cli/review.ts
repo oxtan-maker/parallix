@@ -2,7 +2,7 @@ import * as fmt from '../../application/presentation/cli-format.js';
 import { suggestFlag } from '../../application/presentation/cli-flags.js';
 import { ReviewCommandUseCase } from '../../application/review-command-use-case.js';
 
-import { REVIEW_FLAGS, REVIEW_VALUE_FLAGS } from '../../domain/review-cli-options.js';
+import { REVIEW_FLAGS, REVIEW_VALUE_FLAGS, reviewExplicitSlug } from '../../domain/review-cli-options.js';
 
 export interface ReviewCliRequest {
   readonly explicitSlug?: string;
@@ -12,10 +12,9 @@ export interface ReviewCliRequest {
 /** Parse review flags without consulting filesystem or adapters. */
 export function parseReviewCliRequest(args: string[]): ReviewCliRequest {
   const flags: string[] = [];
-  const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    if (!arg.startsWith('--')) { continue; }
     const equals = arg.indexOf('=');
     const flag = equals === -1 ? arg : arg.slice(0, equals);
     if (!REVIEW_FLAGS.has(flag)) {
@@ -25,7 +24,7 @@ export function parseReviewCliRequest(args: string[]): ReviewCliRequest {
     flags.push(flag);
     if (equals === -1 && REVIEW_VALUE_FLAGS.has(flag) && args[index + 1] !== undefined) { index += 1; }
   }
-  return { explicitSlug: positional[0], flags };
+  return { explicitSlug: reviewExplicitSlug(args), flags };
 }
 
 /** Render parser diagnostics and delegate valid requests to the application use case. */

@@ -219,7 +219,7 @@ ${exactCommand}
         assert.equal(fresh.number, 2);
         assert.equal(fresh.implementer, 'claude');
         assert.equal(fresh.decision, null);
-        assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: launchedWorktree }), 0);
+        assert.equal(await run(['review', '--submit-review', 'approve', '--actor', 'custom'], { baseCwd: launchedWorktree }), 0);
         return { status: 0, stdout: '', stderr: '' };
       })(),
     }));
@@ -299,7 +299,7 @@ ${exactCommand}
         const reviewer = /Mode: review\./.test(input.prompt);
         launches.push(reviewer ? 'reviewer' : 'implementer');
         assert.ok(reviewer, 'valid retained evidence goes straight to the exact verifier');
-        assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
+        assert.equal(await run(['review', '--submit-review', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
         return { status: 0, stdout: '', stderr: '' };
       })(),
     }));
@@ -385,7 +385,7 @@ ${exactCommand}
       resultPromise: (async () => {
         const reviewer = /Mode: review\./.test(input.prompt);
         launches.push({ kind: reviewer ? 'reviewer' : 'implementer', evidenceRecordedAtLaunch: (await repairOf()).repair?.evidenceRecorded });
-        if (reviewer) { assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0); }
+        if (reviewer) { assert.equal(await run(['review', '--submit-review', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0); }
         return { status: 0, stdout: '', stderr: '' };
       })(),
     }));
@@ -470,7 +470,7 @@ ${exactCommand}
       resultPromise: (async () => {
         if (/Mode: review\./.test(input.prompt)) {
           reviewers += 1;
-          assert.equal(await run(['verdict', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
+          assert.equal(await run(['review', '--submit-review', 'approve', '--actor', 'custom'], { baseCwd: input.worktree }), 0);
         } else {
           implementers += 1;
           gatesAtRepair = countGates();
@@ -636,7 +636,7 @@ ${exactCommand}
       console.log(JSON.stringify({ observation: 'independent reviewer launched', reviewer, implementer: current.implementer,
         round: current.number, revision: current.subject.revision, lane: loaded.mission.status, goal: loaded.mission.brief?.goal }));
       const verdict = verdictTail.then(async () => {
-        if (!parallelReviewers) { return await run(['verdict', 'approve', '--actor', reviewer], { baseCwd: worktree }); }
+        if (!parallelReviewers) { return await run(['review', '--submit-review', 'approve', '--actor', reviewer], { baseCwd: worktree }); }
         // Keep the stub verdict writes behind the real concurrent start observations.
         const deadline = Date.now() + 5000;
         while (true) {

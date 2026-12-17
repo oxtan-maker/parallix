@@ -76,11 +76,11 @@ if (/^Mode: review\./m.test(prompt) && slug === mainSlug) {
       promptHash: crypto.createHash('sha256').update(prompt).digest('hex') }));
   }
   waitFor(path.join(state, 'reviewers-release'), 30000);
-  writeCurrent(['verdict', 'approve', '--actor', family, '--comment', `${family} verified ${sha}`]);
+  writeCurrent(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} verified ${sha}`]);
 }
 
 if (/^Mode: review\./m.test(prompt) && slug === holderSlug) {
-  writeCurrent(['verdict', 'approve', '--actor', family, '--comment', `${family} released the capacity-holder candidate`]);
+  writeCurrent(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} released the capacity-holder candidate`]);
 }
 
 const sessionID = `${family}-parallel-${process.pid}`;

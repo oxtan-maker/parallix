@@ -185,7 +185,7 @@ async function ensureReviewerPolicy(state: Pick<ReviewStatePort, 'recordReviewer
 }
 
 /**
- * A reviewer that approved through `px verdict` has already been recorded by
+ * A reviewer that approved through `px review --submit-review` has already been recorded by
  * the Review authority; while the requirement is unmet that approval does not
  * move the round, so the runner reads it back as the reviewer's outcome
  * instead of mistaking the quiet exit for a missing verdict.

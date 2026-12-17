@@ -1,7 +1,9 @@
+import { submitReviewDecision } from '../interfaces/cli/review-verbs.js';
+import { reviewVerbPorts } from './cli-review-verbs.js';
 import { createBootstrapGitBindings } from './git-admission.js';
 import { bindAutomaticReviewEntry, bindReviewOperatorResume } from './review-operator-resume.js';
 import { commandInvocation } from './command-invocation.js';
-import { authorizeMissionWrite, hasMissionWriteAuthorization, inheritedMissionWrite } from '../application/ports/mission-write-authorization.js';
+import { hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { prepareHumanReviewPass } from '../application/verification-policy/human-review-pass.js';
 import { createReviewClassification } from './review-classification.js';
 
@@ -33,7 +35,6 @@ import { createCancelCommand } from '../interfaces/cli/cancel.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
 import { stripTerminalControl } from '../application/run-history.js';
-import { currentReviewIntervention } from '../domain/review.js';
 import { createReviewCommand } from '../interfaces/cli/review.js';
 
 import { postComment } from '../adapters/review/review-adapter.js';
@@ -84,12 +85,13 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
       const readEntryBlock = bindReviewEntryAvailability(slug => resolveWorktree(slug, { cwd: rootDir }), { configuration });
       const history = mission.operationalHistory;
       const countReviewActions = history ? (slug: string) => history.countReviewActions(slug, mission.repositoryId) : undefined;
+      const decision = reviewVerbPorts({ rootDir, configuration, mission, operatorInvocation,
+        prepareHumanApproval: (slug, version, actor) => prepareOperatorApproval(mission, slug, version, actor),
+      });
       const adapter = createReviewWorkflowAdapter({
         ...options,
         operatorInvocation,
-        prepareHumanApproval: operatorInvocation && !inheritedMissionWrite()
-          ? slug => prepareOperatorApproval(mission, slug, () => runReview([slug], { operatorInvocation: false }, services))
-          : undefined,
+        reviewDecision: input => submitReviewDecision(decision, input),
         configuration,
         rootDir,
         operatorResume: bindReviewOperatorResume(mission.store, context.operatorReview ?? false, { ...options, countReviewActions },
@@ -107,8 +109,6 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
         resetReviewStateFn: persistence.resetReviewState,
         createEventFn: persistence.createEvent,
         readAllEventsFn: persistence.readAllEvents,
-        // `px review --submit-review request-changes` records a reviewer
-        // decision, so it needs the same authority the loop paths use.
         missionStore: mission.store,
         lifecycleService: mission.lifecycle,
         // The composition root binds the review-loop mechanisms; the
@@ -180,21 +180,10 @@ export function createLifecycleCommands(context: CliCommandContext): Record<stri
   };
 }
 
-async function prepareOperatorApproval(mission: MissionApplicationServices, slug: string, continueReview: () => Promise<unknown>) {
-  await authorizeMissionWrite(slug);
+async function prepareOperatorApproval(mission: MissionApplicationServices, slug: string, expectedVersion?: number, actor?: string) {
   const history = mission.operationalHistory;
   if (!history) { throw new Error(`Human approval for ${slug} requires available verification history.`); }
-  const record = await prepareHumanReviewPass(mission.store, slug, pass => history.recordHumanReviewPass(pass));
-  return async (revision: string, comment: string) => {
-    await record(revision, comment);
-    const loaded = await mission.store.load(missionId(slug));
-    const intervention = loaded.kind === 'found' ? currentReviewIntervention(loaded.mission.review) : null;
-    if (intervention) {
-      fmt.log.info(`Human approval recorded for ${slug}. Review is stopped: ${intervention.reason}. Run px review ${slug} if verification still needs work.`);
-      return;
-    }
-    await continueReview();
-  };
+  return prepareHumanReviewPass(mission.store, slug, pass => history.recordHumanReviewPass(pass), expectedVersion, actor);
 }
 
 function createActiveService(context: CliCommandContext): Command {

@@ -74,12 +74,9 @@ async function runtimeOptions(rootDir: string, configuration: ParallixConfigurat
     loadAliasesFn: (options: { readonly rootDir?: string }) => deriveAliases(loadStateMap(options)),
     product: { name: packageJson.name, version: packageJson.version },
   };
-  const reviewerVerdict = command === 'verdict' && (!operatorInvocation || Boolean(configuration.runtime.workflowOperation));
-  if (command === 'resolve' || reviewerVerdict) {
-    // A reviewer can record a decision through the same short composition as
-    // an implementer. Only a direct operator can continue the workflow here.
-    const { createReviewVerbCommands } = await import('./cli-review-verbs.js');
-    return { ...base, commandFns: createReviewVerbCommands(rootDir, configuration) };
+  if (command === 'resolve') {
+    const { createResolveCli } = await import('./cli-review-verbs.js');
+    return { ...base, commandFns: { resolve: createResolveCli(rootDir, configuration) } };
   }
   // Brief writes need the Mission authority without loading execute or presentation composition.
   if (command === 'classification' || command === 'goal' || command === 'checkpoint') {

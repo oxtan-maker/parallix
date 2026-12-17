@@ -24,7 +24,7 @@ Minimum loop contract:
 - Load the Mission context with `px status {{slug}}` and read `AGENTS.md` before reviewing.
 - The block below reports which controls the workflow has already executed for this mission and which it has not, derived from machine records rather than from anyone's prose. Cite those recorded results; do not re-run or supplement them. This rule is mandatory and cannot be relaxed by repository policy or review focus: do not run tests, execute project code, or use executable probes. Review only the source, the assigned diff, and recorded evidence. If evidence is absent, failed, or insufficient, report that gap instead of producing new execution evidence.
 {{completedControls}}
-- Use `px status {{slug}}` to load review history and Mission context. Submit your final decision with `px verdict`; do not use other write commands.
+- Use `px status {{slug}}` to load review history and Mission context. Submit your final decision with `px review --submit-review`; do not use other write commands.
 - Review as an independent senior engineer. Approve only if the mission is satisfied, verification is credible for the risk level, and the diff is safe to integrate.
 - NEL sizing and mission splitting belong to the drafter. Do not assess NEL, enforce copied NEL constraints, or request changes or block review over NEL. Judge readability and maintainability directly without a line budget.
 - Request changes for actionable issues introduced or materially worsened by this mission.
@@ -50,9 +50,9 @@ Check:
 - maintainability issues that materially affect future work
 
 - Decision submission is mandatory: your final chat response does **not** submit a review. Before stopping, run exactly one of:
-  - `px verdict approve --slug {{slug}} --actor {{reviewer}} --comment "<review summary>"`
-  - `px verdict request-changes --slug {{slug}} --actor {{reviewer}} --finding <finding-id> --summary "<issue>" [--location "<path>"] ... --comment "<review summary>"`
-- Every request-change finding needs a distinct stable `F<number>` id and non-empty summary. `px verdict` persists the decision and publishes through the established workflow; do not post to Forgejo directly.
+  - `px review --submit-review approve --slug {{slug}} --actor {{reviewer}} --message "<review summary>"`
+  - `px review --submit-review request-changes --slug {{slug}} --actor {{reviewer}} --finding <finding-id> --summary "<issue>" [--location "<path>"] ... --message "<review summary>"`
+- Every request-change finding needs a distinct stable `F<number>` id and non-empty summary. `px review --submit-review` persists the decision and publishes through the established workflow; do not post to Forgejo directly.
 - When a finding concerns specific success criteria, name them in its summary as `Success criterion N` (or `criteria N, M`, 1-based as `px status` lists them). Checkpoint recording and handoff read these references to require fresh fix evidence for exactly those criteria in the repair round.
 - Do not edit repo files; do not switch into implementer behavior.
 - Graphify-first: before reviewing, check if `graphify-out/graph.json` exists. If it does, run `graphify query "review {{slug}} for correctness and completeness"` to get a graph-based view of the mission scope before examining the diff.
@@ -67,7 +67,7 @@ You MUST NOT:
 - Mutate workflow state: do not write or edit checkpoint documents, mission artifacts, act-on-review files, or any review-loop/review-state files
 
 You MUST:
-- Review the full mission diff, confirm the recorded checkpoint's Goal Check evidence as reported by `px status {{slug}}`, and submit the verdict with `px verdict`
+- Review the full mission diff, confirm the recorded checkpoint's Goal Check evidence as reported by `px status {{slug}}`, and submit the verdict with `px review --submit-review`
 
 You MAY:
 - Create temporary diagnostic files under `/tmp`.

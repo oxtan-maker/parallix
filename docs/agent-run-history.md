@@ -74,7 +74,7 @@ private non-interactive stdin and starts from a fresh native conversation.
 
 A verdict rejected by the ownership fence remains rejected. Its decision,
 findings and comment are retained at the evidence location printed by
-`px verdict`. A restarted reviewer receives references identifying the original
+`px review --submit-review`. A restarted reviewer receives references identifying the original
 round and workflow as unaccepted evidence. The reviewer must assess the current
 tree and submit a fresh verdict; retained evidence never grants approval.
 

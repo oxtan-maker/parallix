@@ -6,7 +6,6 @@ import { installModuleMocks, mockModule } from '../../lib/module-mock.js';
 import { createRebaseCommand } from '../../../src/interfaces/cli/rebase.js';
 import type { ProductionApplicationServices } from '../../../src/composition/application-services.js';
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
-import { continueVerdictThroughActionOwner } from '../../../src/composition/cli-authoring-commands.js';
 import type { CliCommandContext } from '../../../src/composition/cli-service-scope.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
 import { missionId } from '../../../src/domain/mission.js';
@@ -579,7 +578,7 @@ test('operator verdict continuation reaches owned review without a fresh-round o
     scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
   } satisfies CliCommandContext;
 
-  await continueVerdictThroughActionOwner(context, 'task-test');
+  await context.commands().review(['task-test'], { operatorInvocation: false });
   await registry.review(['task-test']);
 
   assert.deepEqual(requests.map(({ invocation, actor }) => ({ invocation, actor })), [
@@ -614,12 +613,12 @@ test('operator verdict continuation waits when the concurrent review still owns 
     scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
   } satisfies CliCommandContext;
 
-  await continueVerdictThroughActionOwner(context, 'task-test');
+  await context.commands().review(['task-test'], { operatorInvocation: false });
   assert.equal(starts, 0);
   assert.match(messages.join('\n'), /joining-tests/);
   await assert.rejects(async () => registry.review(['task-test']), /Another workflow owns/);
   owner = null;
-  await continueVerdictThroughActionOwner(context, 'task-test');
+  await context.commands().review(['task-test'], { operatorInvocation: false });
   assert.equal(starts, 1);
 });
 
@@ -648,10 +647,10 @@ test('operator verdict continuation reports an explicit restart after a settled 
     scope: {} as CliCommandContext['scope'], active: registry.active!, commands: () => registry,
   } satisfies CliCommandContext;
 
-  await continueVerdictThroughActionOwner(context, 'task-test');
+  await context.commands().review(['task-test'], { operatorInvocation: false });
   assert.deepEqual(messages, ['The operator must explicitly restart with px review task-test.']);
   stopped = false;
-  await assert.rejects(continueVerdictThroughActionOwner(context, 'task-test'), /Mission facts changed before admission/);
+  await assert.rejects(async () => context.commands().review(['task-test'], { operatorInvocation: false }), /Mission facts changed before admission/);
 });
 
 test('an agent-marked launch cannot start review preparation or integration through the workflow owner (TASK-2860)', async t => {

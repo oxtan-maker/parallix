@@ -31,7 +31,7 @@ if (/^Mode: draft/m.test(prompt) || /Mission Slug:/.test(prompt)) {
   px('mission', 'mark-complete', '--slug', slug, '--all');
 } else if (/^Mode: review/m.test(prompt)) {
   if (!fs.existsSync(root + '/allow-approval')) { process.exit(1); }
-  px('verdict', 'approve', '--slug', slug, '--actor', '${family}', '--comment', 'ok');
+  px('review', '--submit-review', 'approve', '--slug', slug, '--actor', '${family}', '--message', 'ok');
 }
 const model = 'stub-${family}-model';
 ${family === 'claude'

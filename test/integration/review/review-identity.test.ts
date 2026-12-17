@@ -206,8 +206,8 @@ describe("review identity placeholder", { concurrency: false }, () => {
     });
 
     // TASK-2521.03 replaced the artifact protocol: the reviewer's one write is
-    // `px verdict`, and the context read is `px status`.
-    assert.match(prompt, /Submit your final decision with `px verdict`/);
+    // `px review --submit-review`, and the context read is `px status`.
+    assert.match(prompt, /Submit your final decision with `px review --submit-review`/);
     assert.match(prompt, /px status/);
     assert.doesNotMatch(prompt, /Reviewer: claude/);
     assert.doesNotMatch(prompt, /Reviewer: vibe/);

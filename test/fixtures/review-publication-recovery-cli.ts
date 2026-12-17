@@ -1,3 +1,4 @@
+import { reviewDecisionCommand } from '../helpers/mission-mutation-context.js';
 /** Public-CLI publication recovery against disposable Git, SQLite and loopback Forgejo. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,7 +26,7 @@ import {
 import { parseReviewPublication } from '../../src/adapters/review/review-publication.js';
 import { reviewVerbPorts } from '../../src/composition/cli-review-verbs.js';
 import { resolveConfiguration } from '../../src/composition/config.js';
-import { createResolveCommand, createVerdictCommand } from '../../src/interfaces/cli/review-verbs.js';
+import { createResolveCommand } from '../../src/interfaces/cli/review-verbs.js';
 import { fixtureMission } from './mission-builders.js';
 import { seedGit } from './git-repository.js';
 import { copyMigratedSchema, prepareMigratedSchema } from './migrated-database.js';
@@ -214,7 +215,7 @@ esac
     });
     // Only recovery needs a new process. Arrange both rounds through the
     // production verb handlers with the already-open Mission authority.
-    const runInProcess = async (command: 'verdict' | 'resolve', args: string[]) => {
+    const runInProcess = async (command: 'review' | 'resolve', args: string[]) => {
       const output: string[] = [];
       const previousCwd = process.cwd();
       const collect = (line: unknown) => { output.push(String(line)); };
@@ -237,7 +238,7 @@ esac
         const ports = reviewVerbPorts({
           rootDir: worktree, configuration: resolveConfiguration(env), mission: { store, lifecycle },
         });
-        const createCommand = command === 'resolve' ? createResolveCommand : createVerdictCommand;
+        const createCommand = command === 'resolve' ? createResolveCommand : reviewDecisionCommand;
         await createCommand(ports)(args);
         return { code: 0, output: output.join('\n') };
       } catch (error) {
@@ -249,14 +250,14 @@ esac
         setLogger(previousLogger);
       }
     };
-    const verdict = ['request-changes', '--slug', slug, '--actor', 'claude', '--finding', 'F1',
-      '--summary', 'Repair the controlled fixture', '--comment', 'Changes required.'];
-    const interrupted = await runInProcess('verdict', verdict);
+    const verdict = ['--submit-review', 'request-changes', '--slug', slug, '--actor', 'claude', '--finding', 'F1',
+      '--summary', 'Repair the controlled fixture', '--message', 'Changes required.'];
+    const interrupted = await runInProcess('review', verdict);
     assert.notEqual(interrupted.code, 0, interrupted.output);
     assert.deepEqual([interruptNextComment, comments.length, reviews.length], [false, 1, 0],
       'the provider accepted exactly one comment before losing its response');
     env.PARALLIX_REVIEW_SOURCE_ROUND = '1';
-    const recovered = options.deferHistoricalReview ? null : await run(['verdict', ...verdict]);
+    const recovered = options.deferHistoricalReview ? null : await run(['review', ...verdict]);
     delete env.PARALLIX_REVIEW_SOURCE_ROUND;
     if (recovered) {
       assert.equal(recovered.code, 0, recovered.output);
@@ -288,8 +289,8 @@ esac
       assert.deepEqual([comments.length, reviews.length], [3, 0], 'dry-run resume retires stale recovery without provider mutation');
       assert.equal(fs.existsSync(unexpectedLaunch), false, 'dry-run resume launches no agent');
     }
-    const approved = await runInProcess('verdict',
-      ['approve', '--slug', slug, '--actor', 'claude', '--comment', 'Repair approved.']);
+    const approved = await runInProcess('review',
+      ['--submit-review', 'approve', '--slug', slug, '--actor', 'claude', '--message', 'Repair approved.']);
     assert.equal(approved.code, 0, approved.output);
     loaded = await store.load(missionId(slug));
     assert.equal(loaded.kind, 'found');

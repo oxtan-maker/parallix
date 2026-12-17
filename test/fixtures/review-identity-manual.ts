@@ -78,7 +78,7 @@ for (const scenario of ['publication', 'fallback-publication', 'fallback-pr-retr
       fs.writeFileSync(path.join(base, 'config/agents.json'), JSON.stringify({ steps: { review: { eligible: ['custom'], selection: 'random' } } }));
       // The running CLI launches a disposable executable that submits through
       // its pinned public verdict command. No model or operator state is used.
-      fs.writeFileSync(path.join(bin, 'opencode'), `#!/bin/sh\nif [ "$1" != run ]; then echo fixture; exit 0; fi\nexec '${process.execPath}' '${cli}' verdict approve --slug '${slug}' --actor custom --comment 'Manual independent review'\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(bin, 'opencode'), `#!/bin/sh\nif [ "$1" != run ]; then echo fixture; exit 0; fi\nexec '${process.execPath}' '${cli}' review --submit-review approve --slug '${slug}' --actor custom --message 'Manual independent review'\n`, { mode: 0o755 });
     }
     if (scenario === 'single-family') {
       fs.mkdirSync(path.join(base, 'backlog', 'tasks'), { recursive: true });

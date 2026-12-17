@@ -49,7 +49,7 @@ export type ReviewerArtifactOptions = {
   recordApprovalFn?: typeof recordApproval;
   verbose?: boolean;
   /**
-   * Typed inbound transport (`px verdict`). When present no artifact file is
+   * Typed inbound transport (`px review --submit-review`). When present no artifact file is
    * read or deleted, and the findings reach the domain as `ReviewFinding`
    * values. Markdown is rendered here, at the export boundary, for the review
    * event and the provider comment only — it is never parsed back.
@@ -79,7 +79,7 @@ export function resolveProviderEnabled(options: { providerEnabled?: boolean | nu
     : (options.forgejoEnabled !== null && options.forgejoEnabled !== undefined ? options.forgejoEnabled : isEnabled(worktree));
 }
 
-/** The same artifact set, supplied by `px verdict` in memory instead of read from files. */
+/** The same artifact set, supplied by `px review --submit-review` in memory instead of read from files. */
 function typedReviewerArtifactSet(slug: string, tmpDir: string, output: { findings: readonly ReviewFinding[]; comment: string | null; verdict: string; turn?: 'agent' | 'human'; authority?: 'reviewer' | 'operator' }): ResolvedArtifactSet {
   return {
     findings: renderFindings(output.findings),
@@ -250,7 +250,7 @@ async function admitReviewerArtifacts(
   const reviewFindings: string = artifacts.findings!;
   const reviewOutcome: string = artifacts.outcomeMessage!;
   const reviewVerdict: string = verdict!;
-  // `px verdict` already names each finding; only a file transport needs parsing.
+  // `px review --submit-review` already names each finding; only a file transport needs parsing.
   const parsed = parseReviewerArtifactFindings(reviewFindings, reviewVerdict, options);
   if (!parsed.ok) { return { ok: false, failure: parsed.failure }; }
 

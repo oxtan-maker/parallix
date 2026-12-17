@@ -1,3 +1,4 @@
+import { reviewDecisionCommand } from '../../helpers/mission-mutation-context.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bindInheritedWorkflowAuthorization, inheritWorkflowAuthorization } from '../../../src/composition/workflow-authorization.js';
@@ -8,7 +9,6 @@ import type { WorkflowOperation } from '../../../src/domain/workflow-operation.j
 import { WorkflowOwnershipError } from '../../../src/domain/workflow-operation.js';
 import { pendingReview, inMemoryTransitionStore } from '../../fixtures/mission-builders.js';
 import { reviewVerbPorts } from '../../../src/composition/cli-review-verbs.js';
-import { createVerdictCommand } from '../../../src/interfaces/cli/review-verbs.js';
 import { MissionLifecycleService } from '../../../src/application/mission-lifecycle-service.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,7 +23,7 @@ test('production verdict binding retains fenced output before authority or provi
   const ports = reviewVerbPorts({ rootDir: process.cwd(), configuration: resolveConfiguration({}), mission: { store, lifecycle: new MissionLifecycleService(store) } });
   const bound = { ...ports, resolveSlug: () => original.id, resolveExecutionContext: () => ({ ok: true as const, context: missionExecutionContext({ missionId: original.id, missionWorktree: root }) }) };
   configureMissionWriteAuthorization({ operationId: 'old-owner', assert: async () => { throw new WorkflowOwnershipError('Workflow ownership was fenced or stopped'); } });
-  await assert.rejects(() => createVerdictCommand(bound)(['approve', '--actor', 'claude', '--comment', 'keep original']), /Verdict rejected:.*retained at/);
+  await assert.rejects(async () => reviewDecisionCommand(bound)(['--submit-review', 'approve', '--actor', 'claude', '--message', 'keep original']), /Verdict rejected:.*retained at/);
   const loaded = await store.load(original.id);
   assert.equal(loaded.kind, 'found');
   if (loaded.kind !== 'found') { throw new Error('missing fixture'); }

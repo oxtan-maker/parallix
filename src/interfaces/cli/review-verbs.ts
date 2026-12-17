@@ -1,23 +1,4 @@
-/**
- * `px verdict` and `px resolve` — typed terminal UX over the existing review
- * recorders.
- *
- * These verbs add no review logic. They are an input transport: typed flags in
- * place of `review-findings.md` / `round-resolution.md`, handing the existing
- * consumers `ReviewFinding` and `ReviewItemDisposition` values directly. The
- * consumer renders Markdown for the review event and the provider comment, but
- * never parses it back, so no decision is round-tripped through prose. The
- * round, phase and lifecycle rules stay where they are tested; only the way a
- * human names a finding at the terminal is new.
- *
- * `px review` keeps the operator flags that steer the loop, including
- * `--implementer` and `--reviewer` for switching an agent that is not working
- * out. ReviewPreparation stays automatic inside `px review` and is not a command
- * (retired by TASK-2490).
- *
- * Every dependency is injected, so this interface module imports no adapter.
- */
-
+/** Terminal input for review decisions and implementer resolutions. */
 import * as fmt from '../../application/presentation/cli-format.js';
 import type { ReviewFinding, ReviewItemDisposition } from '../../domain/review.js';
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
@@ -56,8 +37,6 @@ export interface ReviewVerbPorts {
     _executionContext: LiveMissionExecutionContext,
     _expectedVersion?: number,
   ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null; advisory?: string | null }>;
-  /** Resume the shared policy scheduler after a direct operator verdict. */
-  readonly continueVerificationAction?: (_slug: string) => Promise<void>;
   readonly consumeImplementerOutput: (
     _slug: string,
     _implementer: string,
@@ -89,16 +68,19 @@ function expectedVersion(args: readonly string[]): number | undefined {
   // Absent flag resolves the current stored version; a present flag with no
   // value is a malformed pin and refused, so an invalid invocation never
   // becomes a silent automatic write.
-  if (!args.includes('--expected-version')) { return undefined; }
+  const pins = args.filter(arg => arg === '--expected-version' || arg.startsWith('--expected-version='));
+  if (!pins.length) { return undefined; }
   const raw = flag(args, '--expected-version');
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) { fail('--expected-version must be a positive integer'); }
+  if (pins.length !== 1 || !raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1) {
+    fail('--expected-version must be a positive integer');
+  }
   return parsed;
 }
 
 function flag(args: readonly string[], name: string): string | null {
   const index = args.lastIndexOf(name);
-  return index < 0 ? null : args[index + 1] ?? null;
+  return index < 0 ? args.find(arg => arg.startsWith(`${name}=`))?.slice(name.length + 1) ?? null : args[index + 1] ?? null;
 }
 
 function required(args: readonly string[], name: string): string {
@@ -134,6 +116,18 @@ function findings(args: readonly string[]): ReviewFinding[] {
   return collected;
 }
 
+function decisionFindings(
+  action: 'approve' | 'request-changes',
+  args: readonly string[],
+  messageFindings: readonly ReviewFinding[],
+): readonly ReviewFinding[] {
+  const collected = findings(args);
+  if (action === 'approve' && collected.length > 0) {
+    fail('approve takes no --finding: request changes instead of approving with findings');
+  }
+  return collected.length ? collected : messageFindings;
+}
+
 /** Same left-to-right pairing for `--finding` with its resolution answer. */
 function dispositions(args: readonly string[]): { items: ReviewItemDisposition[]; evidence: string[] } {
   const items: ReviewItemDisposition[] = [];
@@ -157,20 +151,6 @@ function dispositions(args: readonly string[]): { items: ReviewItemDisposition[]
   if (currentId !== null) { fail(`--finding ${currentId} needs a --fixed or --disputed answer`); }
   return { items, evidence };
 }
-
-export const VERDICT_HELP = `
-Usage:
-  px verdict approve [--slug <slug>] --actor <family> [--comment <text>]
-  px verdict request-changes [--slug <slug>] --actor <family>
-      --finding <id> --summary <text> [--location <text>]
-      [--finding <id> --summary <text> ...] [--comment <text>]
-
-Record this round's review decision. Each --finding owns the --summary and
-optional --location that follow it, so findings are named at the terminal
-instead of being written to a file. A decision recorded against a stale version
-is rejected and changes nothing; the current version is resolved automatically.
-Read the result back with \`px status\`.
-`.trimStart();
 
 export const RESOLVE_HELP = `
 Usage: px resolve [--slug <slug>] --actor <family>
@@ -196,31 +176,6 @@ function slugOf(args: readonly string[], ports: ReviewVerbPorts): { slug: string
   return { slug, executionContext: resolution.context };
 }
 
-async function reportVerdictCompletion(ports: ReviewVerbPorts, slug: string, worktree: string,
-  output: ReviewerVerdictOutput, originalRound: number): Promise<void> {
-  const recordedState = await ports.readReviewState(slug, worktree);
-  const round = recordedState ? recordedState.round : originalRound;
-  fmt.log.plain(fmt.status('PASS', `Recorded ${output.verdict} for ${slug} (round ${round}).`));
-  await ports.continueVerificationAction?.(slug);
-}
-
-function verdictAction(args: readonly string[]): 'approve' | 'request-changes' {
-  const action = args[0];
-  if (action !== 'approve' && action !== 'request-changes') { fail(VERDICT_HELP); }
-  return action;
-}
-
-function verdictFindings(action: 'approve' | 'request-changes', args: readonly string[]): ReviewFinding[] {
-  const collected = findings(args);
-  if (action === 'request-changes' && collected.length === 0) {
-    fail('request-changes requires at least one --finding with a --summary');
-  }
-  if (action === 'approve' && collected.length > 0) {
-    fail('approve takes no --finding: request changes instead of approving with findings');
-  }
-  return collected;
-}
-
 async function consumeVerdict(ports: ReviewVerbPorts, input: {
   slug: string;
   worktree: string;
@@ -230,8 +185,9 @@ async function consumeVerdict(ports: ReviewVerbPorts, input: {
   executionContext: LiveMissionExecutionContext;
   version?: number;
 }) {
+  let result: Awaited<ReturnType<ReviewVerbPorts['consumeReviewerOutput']>>;
   try {
-    return await ports.consumeReviewerOutput(input.slug, input.actor, input.output, input.executionContext, input.version);
+    result = await ports.consumeReviewerOutput(input.slug, input.actor, input.output, input.executionContext, input.version);
   } catch (error) {
     if (!(error instanceof WorkflowOwnershipError) || !ports.retainRejectedVerdict) { throw error; }
     const location = await ports.retainRejectedVerdict({
@@ -240,48 +196,50 @@ async function consumeVerdict(ports: ReviewVerbPorts, input: {
     });
     fail(`Verdict rejected: ${error.message}. Unaccepted evidence retained at ${location}`);
   }
+  if (!result.consumed || !result.ok) { fail(`could not record the reviewer verdict: ${result.diagnostic ?? 'unknown error'}`); }
+  return result;
 }
 
-/** `px verdict approve|request-changes` */
-export function createVerdictCommand(ports: ReviewVerbPorts) {
-  return async (args: string[] = []): Promise<void> => {
-    if (args.length === 0 || args.includes('--help') || args.includes('-h')) { fmt.log.plain(VERDICT_HELP); return; }
-    const action = verdictAction(args);
-    const actor = required(args, '--actor');
-    const comment = flag(args, '--comment');
-    const version = expectedVersion(args);
-    const { slug, executionContext } = slugOf(args, ports);
-    const worktree = executionContext.missionWorktree;
-    const state = await ports.readReviewState(slug, worktree);
-    if (!state) {
-      fail(`no review state for ${slug}: start a review with \`px review ${slug}\` before recording a verdict`);
-    }
-    const round = state.sourceRound ?? state.round;
-
-    const collected = verdictFindings(action, args);
-    const output: ReviewerVerdictOutput = {
-      findings: collected,
-      comment,
-      verdict: action,
-      turn: ports.verdictAuthority === 'operator' ? 'human' : 'agent',
-      authority: ports.verdictAuthority,
-    };
-    // Authorization is checked by the consumer before any provider effect.
-    const result = await consumeVerdict(ports, { slug, worktree, round, actor, output, executionContext, version });
-    if (!result.consumed || !result.ok) { fail(`could not record the reviewer verdict: ${result.diagnostic ?? 'unknown error'}`); }
-    if (result.advisory) {
-      fmt.log.plain(fmt.status(result.advisory.startsWith('provider was not updated') ? 'WARN' : 'INFO', result.advisory));
-    }
-    await reportVerdictCompletion(ports, slug, worktree, output, state.round);
+/** Record a decision through the existing typed reviewer consumer. */
+export async function submitReviewDecision(ports: ReviewVerbPorts, input: {
+  action: 'approve' | 'request-changes';
+  args: string[];
+  slug: string;
+  executionContext: LiveMissionExecutionContext;
+  defaultActor: string;
+  message: string | null;
+  messageFindings: readonly ReviewFinding[];
+  log?: (_message: string) => void;
+}): Promise<void> {
+  const { action, args, slug, executionContext } = input;
+  const actor = args.includes('--actor') ? required(args, '--actor')
+    : flag(args, '--actor') ?? (ports.verdictAuthority === 'operator' ? input.defaultActor : '');
+  if (!actor) { fail('--actor <value> is required'); }
+  const version = expectedVersion(args);
+  const submittedFindings = decisionFindings(action, args, input.messageFindings);
+  const worktree = executionContext.missionWorktree;
+  const state = await ports.readReviewState(slug, worktree);
+  if (!state) { fail(`no review state for ${slug}: start a review with px review ${slug} before recording a decision`); }
+  const output: ReviewerVerdictOutput = {
+    findings: submittedFindings,
+    comment: input.message,
+    verdict: action,
+    turn: ports.verdictAuthority === 'operator' ? 'human' : 'agent',
+    authority: ports.verdictAuthority,
   };
+  const result = await consumeVerdict(ports, { slug, worktree, round: state.sourceRound ?? state.round, actor, output, executionContext, version });
+  const log = input.log ?? fmt.log.plain;
+  if (result.advisory) { log(fmt.status(result.advisory.startsWith('provider was not updated') ? 'WARN' : 'INFO', result.advisory)); }
+  const recordedState = await ports.readReviewState(slug, worktree);
+  log(fmt.status('PASS', `Recorded ${action} for ${slug} (round ${recordedState?.round ?? state.round}).`));
+  if (ports.verdictAuthority === 'operator') { log(fmt.status('INFO', `Run px review ${slug} to resume verification.`)); }
 }
 
 /** `px resolve` */
 export function createResolveCommand(ports: ReviewVerbPorts) {
   return async (args: string[] = []): Promise<void> => {
     if (args.length === 0 || args.includes('--help') || args.includes('-h')) { fmt.log.plain(RESOLVE_HELP); return; }
-    // Required, as on `px verdict`: the review loop matches a resolution to the
-    // implementer family that recorded it, so a defaulted actor is never read.
+    // The review loop matches the resolution to the named implementer family.
     const actor = required(args, '--actor');
     const blocked = flag(args, '--blocked');
     const revision = flag(args, '--revision');

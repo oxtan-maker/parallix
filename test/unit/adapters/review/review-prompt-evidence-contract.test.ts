@@ -828,7 +828,7 @@ test('blank distributed review opinion preserves core and honors one explicit re
     has() { return true; },
   };
   const generic = assembleStagePrompt('review', { assets: blankReviewAssets });
-  assert.match(generic, /px verdict approve/);
+  assert.match(generic, /px review --submit-review approve/);
   assert.match(generic, /Every request-change finding needs a distinct stable/);
   assert.doesNotMatch(generic, /counterexample-pass-v1/);
 
@@ -837,7 +837,7 @@ test('blank distributed review opinion preserves core and honors one explicit re
     const overridePath = path.join(temp, 'review.md');
     fs.writeFileSync(overridePath, 'Repository-specific review instruction.\n');
     const customized = assembleStagePrompt('review', { assets: blankReviewAssets, overridePath });
-    assert.match(customized, /px verdict approve/);
+    assert.match(customized, /px review --submit-review approve/);
     assert.equal(customized.split('Repository-specific review instruction.').length - 1, 1);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
@@ -910,7 +910,7 @@ for (const kind of ['agent-timeout', 'artifact-incomplete'] as const) {
       });
       assert.equal(result.outcome, 'fixed');
       assert.match(combined, /authority to approve a correct fix/);
-      assert.match(combined, /px verdict approve/);
+      assert.match(combined, /px review --submit-review approve/);
       assert.doesNotMatch(combined, /Commit tracked repair|Harness-created repair checkpoint|do not self-approve|do not inherit.*review-approval authority/);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });

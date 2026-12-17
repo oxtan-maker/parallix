@@ -118,7 +118,7 @@ export async function repairPreReviewFailure(
     `Original failure: ${reboundDiagnostic(reason)}`,
     `Committed fix: ${before ?? 'unavailable'} -> ${ports.preReview.head() ?? 'unavailable'}`,
     `Successful prerequisite: ${successfulCheck ?? 'pre-review rebase and declared gate (no command reported)'}; result=passed.`,
-    'Review the committed fix and remaining mission obligations independently. You have authority to approve a correct fix through px verdict approve; request changes for any remaining blocking findings.',
+    'Review the committed fix and remaining mission obligations independently. You have authority to approve a correct fix through px review --submit-review approve; request changes for any remaining blocking findings.',
   ].join('\n') : '';
   return { reviewBrief, bounced: outcome.outcome === 'fixed', outcome: outcome.outcome, attempts: outcome.attempts, diagnostic: outcome.diagnostic, implementer: outcome.implementer };
 }

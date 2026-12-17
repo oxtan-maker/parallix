@@ -1,3 +1,4 @@
+import { reviewDecisionCommand } from '../../helpers/mission-mutation-context.js';
 // Related scenarios share imports; each contract keeps its own hooks and mutable fixtures.
 import { recordApproval, recordImplementerResolution, recordRequestedChanges } from '../../../src/adapters/review/review-round.js';
 import { readReviewState, ReviewState } from '../../../src/adapters/review/review-state.js';
@@ -43,9 +44,7 @@ import { mkdtemp as registeredMkdtemp } from '../../helpers/temp-dir.js';
 import { humanReviewDue, verificationHardStop, verificationHardStopFacts } from '../../../src/application/verification-policy/hard-stop.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { reviewStatistics } from '../../../src/application/services/review-statistics.js';
-import { createVerdictCommand } from '../../../src/interfaces/cli/review-verbs.js';
 import { reviewVerbPorts } from '../../../src/composition/cli-review-verbs.js';
-import { continueVerdictThroughActionOwner } from '../../../src/composition/cli-authoring-commands.js';
 import type { CliCommandContext } from '../../../src/composition/cli-service-scope.js';
 import type { Command } from '../../../src/interfaces/cli/runtime.js';
 import { resolveConfiguration } from '../../../src/composition/config.js';
@@ -612,18 +611,18 @@ it('mid-sequence human request revokes approval, survives restart and remains id
     configuration: continuationContext.configuration,
     mission: { store, lifecycle },
     operatorInvocation: true,
-    continueVerificationAction: slug => continueVerdictThroughActionOwner(continuationContext, slug),
   });
-  await createVerdictCommand({
+  await reviewDecisionCommand({
     ...composed,
     resolveSlug: () => missionId(SLUG),
     resolveExecutionContext: () => ({ ok: true, context: missionExecutionContext({ missionId: SLUG, missionWorktree: root }) }),
   })([
-    'request-changes', '--actor', input.source.author, '--comment', input.comment,
+    '--submit-review', 'request-changes', '--actor', input.source.author, '--message', input.comment,
     '--finding', input.findings[0].id, '--summary', input.findings[0].summary,
   ]);
-  assert.deepEqual(dispatched, [{ command: 'review', args: [SLUG] }],
-    'the verdict resumes the shared policy scheduler, which alone chooses the repair');
+  assert.deepEqual(dispatched, [], 'withdrawal leaves repair dispatch to the next review');
+  await continuationContext.commands().review([SLUG]);
+  assert.deepEqual(dispatched, [{ command: 'review', args: [SLUG] }]);
   assert.equal(approvedTaskMirror, true, 'the scheduler entry is the review owner');
   const reviewStarts = await database.query<{ event_data: string }>(
     'SELECT event_data FROM operational_history WHERE event_type = ? ORDER BY id', [REVIEW_START_DECISION_EVENT]);
@@ -680,14 +679,13 @@ it('reviewer verdict at a projected human turn retains evidence without withdraw
     }),
     mission: { store, lifecycle: new MissionLifecycleService(store) },
     operatorInvocation: true,
-    continueVerificationAction: async slug => { continued.push(slug); },
   });
-  await assert.rejects(() => createVerdictCommand({
+  await assert.rejects(async () => reviewDecisionCommand({
     ...composed,
     resolveSlug: () => missionId(SLUG),
     resolveExecutionContext: () => ({ ok: true, context: missionExecutionContext({ missionId: SLUG, missionWorktree: root }) }),
   })([
-    'request-changes', '--actor', 'codex', '--comment', 'Late agent objection',
+    '--submit-review', 'request-changes', '--actor', 'codex', '--message', 'Late agent objection',
     '--finding', 'F-agent', '--summary', 'Agent cannot withdraw the approval',
   ]), /standing approval remains authoritative.*late reviewer evidence was retained/);
   assert.deepEqual(continued, []);
@@ -759,25 +757,24 @@ it('a human wait dispatches nothing, and the operator verdict command resumes th
     { reason: 'policy-selected', detail: 'Human review is due because the verification policy selected it.' });
   assert.deepEqual([dispatched, testsStarted], [[], []], 'the wait for the human dispatches no automatic work');
 
-  // The supported human-verdict path is the operator verdict command: it records the verdict and
-  // continues the eligible work itself. A verdict that stops continuing eligible work fails here.
+  // The submission records the decision before the next review can schedule work.
   const lifecycle = new MissionLifecycleService(store);
   const composed = reviewVerbPorts({
     rootDir: root, configuration: context.configuration, mission: { store, lifecycle }, operatorInvocation: true,
-    continueVerificationAction: slug => continueVerdictThroughActionOwner(context, slug),
   });
-  await createVerdictCommand({
+  await reviewDecisionCommand({
     ...composed,
     resolveSlug: () => missionId(SLUG),
     resolveExecutionContext: () => ({ ok: true, context: missionExecutionContext({ missionId: SLUG, missionWorktree: root }) }),
-  })(['approve', '--actor', 'operator-alice', '--comment', 'Human approved']);
+  })(['--submit-review', 'approve', '--actor', 'operator-alice', '--message', 'Human approved']);
 
   const recorded = await store.load(missionId(SLUG));
   if (recorded.kind !== 'found') { throw new Error('Missing approved mission'); }
   assert.equal(recorded.mission.status, 'review', 'recording the verdict leaves promotion to the policy scheduler');
   assert.equal(currentReviewRound(recorded.mission.review!).decision?.kind, 'approved');
-  assert.deepEqual([dispatched, testsStarted], [[`review:${SLUG}`], []],
-    'the verdict command resumes only the shared policy scheduler, once; it starts no tests itself');
+  assert.deepEqual([dispatched, testsStarted], [[], []], 'decision submission leaves workflow dispatch to review');
+  await context.commands().review([SLUG], { operatorInvocation: false });
+  assert.deepEqual([dispatched, testsStarted], [[`review:${SLUG}`], []]);
 });
 
 import { copyRepairSchema } from '../../lib/integration-repair-fixture.js';
@@ -981,7 +978,7 @@ it('retries a persisted operator correction after failed revocation and a databa
   assert.equal(completed.mission.review!.reviewEvents.filter(e => e.followUpReference?.startsWith('forgejo:')).length, 2);
 });
 
-it('every operator verdict continues through the one policy scheduler without starting tests itself (PX-0077)', async () => {
+it('verification policy continuation enters the owned review without starting tests itself (PX-0077)', async () => {
   const dispatched: Array<{ command: string; args: string[]; options: unknown }> = [];
   const testsStarted: string[] = [];
   const registry: Record<string, Command> = {
@@ -993,7 +990,7 @@ it('every operator verdict continues through the one policy scheduler without st
     scope: { withMissionAndGraph: async () => { testsStarted.push(SLUG); } } as unknown as CliCommandContext['scope'],
     active: registry.active!, commands: () => registry,
   } satisfies CliCommandContext;
-  await continueVerdictThroughActionOwner(context, SLUG);
+  await context.commands().review([SLUG], { operatorInvocation: false });
   assert.deepEqual(dispatched, [{ command: 'review', args: [SLUG], options: { operatorInvocation: false } }],
     'the continuation re-enters review without the operator scheduling override');
   assert.deepEqual(testsStarted, [], 'only the policy scheduler may start tests');

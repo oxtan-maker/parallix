@@ -153,7 +153,7 @@ running agent never stops the rest of the queue from being worked.
 One exception, always: landing an item that asks for integration is left for
 you. `px lead` never runs integration gates on its own; the review step
 schedules the integration tests once you record your approval with
-`px verdict approve`, and a failed run
+`px review --submit-review approve`, and a failed run
 enters the retained integration-repair workflow: the implementer receives the
 failed command and bounded output, the failed check and complete gate plan
 rerun, and a changed candidate receives fresh independent review before

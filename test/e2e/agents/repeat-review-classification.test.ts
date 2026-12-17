@@ -257,11 +257,11 @@ const output = status === 'status=ready' ? 'Goodbye' : 'Hello';
           } else if (reviewing) {
             const actor = String(readDb('SELECT reviewer FROM mission_review_rounds ORDER BY position DESC LIMIT 1')[0].reviewer);
             if (reviewLaunches === 1) {
-              await px(options.worktree!, ['verdict', 'request-changes', '--slug', slug, '--actor', actor,
+              await px(options.worktree!, ['review', '--submit-review', 'request-changes', '--slug', slug, '--actor', actor,
                 '--finding', 'F1', '--summary', recorded ? 'answer.mjs must preserve Hello output with the review argument' : 'deliverable.txt must contain exactly status=ready',
                 '--location', recorded ? 'answer.mjs:1' : 'deliverable.txt:1', '--comment', recorded ? 'Fix output in answer.mjs' : 'Replace the placeholder in deliverable.txt with the single line status=ready.']);
             } else {
-              await px(options.worktree!, ['verdict', 'approve', '--slug', slug, '--actor', actor, '--comment', 'Remaining general reviewer approves the exact Jev-cleared revision.']);
+              await px(options.worktree!, ['review', '--submit-review', 'approve', '--slug', slug, '--actor', actor, '--message', 'Remaining general reviewer approves the exact Jev-cleared revision.']);
             }
           } else {
             if (recorded) { write(path.join(options.worktree!, 'answer.mjs'), "console.log('Hello');\n"); }

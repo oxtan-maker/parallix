@@ -1482,7 +1482,7 @@ test('consumeImplementerArtifacts with invalid JSON in resolution', async () => 
 // reach a recorded APPROVED verdict — not FAIL/exit(1).
 //
 // TASK-2521.03 retired the prompt half of this scenario: agents now record a
-// verdict with `px verdict`, so no prompt advertises an artifact path. The tmp
+// verdict with `px review --submit-review`, so no prompt advertises an artifact path. The tmp
 // transport itself stays supported for an operator replaying a round by hand,
 // and that is what this regression still pins — including the TMPDIR
 // divergence that caused the original bug.
@@ -1499,7 +1499,7 @@ test('REGRESSION task-1264: os.tmpdir() != /tmp + Forgejo off -> reviewer artifa
     // The prompt must no longer send an agent to a file for this.
     const prompt = buildCompactReviewPrompt({ reviewer: 'claude', branch, implementer: 'codex', attempt: 1, repoRoot: scratch });
     assert.doesNotMatch(prompt, /review-findings\.md/, 'the retired artifact protocol must not reappear in the prompt');
-    assert.match(prompt, /px verdict/);
+    assert.match(prompt, /px review --submit-review/);
 
     // The operator transport still resolves under a diverged TMPDIR.
     const consumerDir = resolveArtifactDir(scratch);

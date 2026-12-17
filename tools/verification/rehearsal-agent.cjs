@@ -132,9 +132,9 @@ if (/^Mode: review\./m.test(prompt)) {
   const marker = path.join(process.env.REHEARSAL_STATE, 'reviewed');
   if (!fs.existsSync(marker) && !process.env.REHEARSAL_DIRTY_HANDOFF_REPAIR) {
     fs.writeFileSync(marker, 'first review');
-    write(['verdict', 'request-changes', '--actor', family, '--finding', 'repair-value', '--summary', 'Set value to 2', '--location', 'src/value.js']);
+    write(['review', '--submit-review', 'request-changes', '--actor', family, '--finding', 'repair-value', '--summary', 'Set value to 2', '--location', 'src/value.js']);
   } else {
-    write(['verdict', 'approve', '--actor', family, '--comment', 'Repaired value and exact unit proof verified']);
+    write(['review', '--submit-review', 'approve', '--actor', family, '--message', 'Repaired value and exact unit proof verified']);
   }
   }
 }

@@ -67,8 +67,8 @@ const log = process.env.PARALLIX_MANUAL_AGENT_LOG;
 
 if (/^Mode: review\\./m.test(prompt)) {
   fs.appendFileSync(log, 'review\\n');
-  runPx(['verdict', 'approve', '--slug', slug, '--actor', 'codex',
-    '--expected-version', version(slug), '--comment', 'Manual repair probe verified']);
+  runPx(['review', '--submit-review', 'approve', '--slug', slug, '--actor', 'codex',
+    '--expected-version', version(slug), '--message', 'Manual repair probe verified']);
 } else {
   fs.appendFileSync(log, 'implementer\\n');
   const gateKeys = process.env.PARALLIX_MANUAL_GATE_KEYS.split(',');

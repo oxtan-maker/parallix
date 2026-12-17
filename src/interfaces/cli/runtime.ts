@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewOperation } from '../../domain/review-command-policy.js';
 import { REVIEW_USAGE } from '../../domain/review-cli-options.js';
 
 /**
@@ -42,7 +43,6 @@ export const KNOWN_COMMANDS: string[] = [
   'checkpoint',
   'assign',
   'unassign',
-  'verdict',
   'resolve',
   'review',
   'integrate',
@@ -153,7 +153,8 @@ async function runKnownCommand(command: string, commandFn: Command | undefined, 
 }) {
   const { cwdFn, ensureStandaloneGitRepoFn, errorFn, logFn, exitFn } = options;
   // Rebase requires a registered Mission checkout and workflow owner.
-  if (!READ_ONLY_COMMANDS.has(command) && command !== 'rebase') {
+  const reviewDecision = command === 'review' && reviewOperation(args.slice(1)) === 'submitReview';
+  if (!READ_ONLY_COMMANDS.has(command) && command !== 'rebase' && !reviewDecision) {
     const initResult = ensureStandaloneGitRepoFn(cwdFn());
     if (initResult && initResult.failed) {
       errorFn(fmt.status('FAIL', `Git init: ${initResult.message}`));
@@ -310,7 +311,6 @@ ${fmt.bold('Advanced Commands:')}
         Writes: plan, unplan, or record --name <CP-N> ... plans, drops an unevidenced checkpoint, or records Goal Check evidence.
   assign --agent <family>             Set the Mission's assignee.
   unassign                            Clear the Mission's assignee.
-  verdict approve|request-changes --actor <f> [--finding <id> --summary <t> ...]  Record this round's review decision.
   resolve --actor <f> --finding <id> --fixed <e>|--disputed <r>  Record the implementer's answer to each finding.
         Every write resolves its own current version; pass \`--expected-version <n>\` only to pin it.
   lead [<slug>...] [--once] [--poll <s>] [--budget <n>] [--dry-run]  Work active, review, and integration missions from the board's needs-attention queue; refined missions stay for operator activation. Press the action each item offers, then give a stuck mission a fresh agent in its worktree. Attempts are per failure; integration landing stays human-owned. Judgment consults the configured decision provider before fresh recovery, with finite budgets and current-state admission. Keeps watching until stopped (default poll 60 seconds); --once takes a single pass and exits.

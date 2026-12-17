@@ -384,7 +384,8 @@ test('review vocabulary has independent purposes and retires duplicate record sw
     assert.ok(!REVIEW_USAGE.includes(flag));
   }
   assert.ok(REVIEW_USAGE.split('\n').every(line => line.length <= 100));
-  assert.ok(!REVIEW_USAGE.includes('<slug>'), 'operator help uses the mission worktree (TASK-2810 H7)');
+  assert.match(REVIEW_USAGE, /^px review \[/, 'operator help requires no positional slug (TASK-2810 H7)');
+  assert.ok(REVIEW_USAGE.includes('[--slug <slug>]'), 'explicit Mission selection is optional');
   for (const [flag, option] of Object.entries(REVIEW_OPTIONS)) {
     assert.ok(REVIEW_USAGE.includes(flag));
     assert.ok(option.purpose.length > 10);

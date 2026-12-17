@@ -1,3 +1,4 @@
+import { reviewDecisionCommand } from '../../../helpers/mission-mutation-context.js';
 // review cli dispatch contract.
 // Related scenarios share imports; each contract keeps its own hooks and mutable fixtures.
 import test, { describe } from 'node:test';
@@ -5,7 +6,7 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {
   createResolveCommand,
-  createVerdictCommand,
+  submitReviewDecision,
   type ReviewVerbPorts,
 } from '../../../../src/interfaces/cli/review-verbs.js';
 import { inheritWorkflowAuthorization } from '../../../../src/composition/workflow-authorization.js';
@@ -73,7 +74,7 @@ describe('revoke-review CLI version contract', () => {
 // Regression provenance: TASK-2521-03.
 describe("review verbs", { concurrency: false }, () => {
   /**
-   * TASK-2521.03 — `px verdict` / `px resolve`.
+   * TASK-2521.03 — `px review --submit-review` / `px resolve`.
    *
    * The verbs add no review logic: they turn typed flags into the same calls the
    * review workflow already makes. These tests pin the part that is genuinely new
@@ -120,7 +121,7 @@ describe("review verbs", { concurrency: false }, () => {
         retainRejectedVerdict: async input => { retained.push(input); return '/retained/verdict.json'; },
       });
       const findings = action === 'approve' ? [] : ['--finding', 'F1', '--summary', 'keep me'];
-      await assert.rejects(() => createVerdictCommand(p)([action, '--actor', 'codex', '--comment', 'original comment', ...findings]), /rejected.*fenced.*retained.*\/retained\/verdict.json/i);
+      await assert.rejects(async () => reviewDecisionCommand(p)(['--submit-review', action, '--actor', 'codex', '--message', 'original comment', ...findings]), /rejected.*fenced.*retained.*\/retained\/verdict.json/i);
       assert.equal(retained.length, 1);
       assert.deepEqual(retained[0], { slug: 'task-2521.03', worktree: '/tmp/worktree', round: 1, reviewer: 'codex',
         output: { verdict: action, comment: 'original comment', findings: action === 'approve' ? [] : [{ id: 'F1', summary: 'keep me', location: null }], turn: 'agent', authority: 'reviewer' },
@@ -129,10 +130,10 @@ describe("review verbs", { concurrency: false }, () => {
     }
   });
 
-  test('px verdict request-changes pairs each finding with the summary that follows it', async () => {
+  test('px review --submit-review request-changes pairs each finding with the summary that follows it', async () => {
     const { ports: p, recorded } = ports();
-    await createVerdictCommand(p)([
-      'request-changes', '--actor', 'codex', '--expected-version', '7',
+    await reviewDecisionCommand(p)([
+      '--submit-review', 'request-changes', '--actor', 'codex', '--expected-version', '7',
       '--finding', 'F1', '--summary', 'first problem', '--location', 'src/a.ts:1',
       '--finding', 'F2', '--summary', 'second problem',
     ]);
@@ -144,9 +145,9 @@ describe("review verbs", { concurrency: false }, () => {
     ]);
   });
 
-  test('px verdict delegates typed output to the existing reviewer consumer', async () => {
+  test('px review --submit-review delegates typed output to the existing reviewer consumer', async () => {
     const { ports: p, recorded } = ports();
-    await createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version', '7', '--comment', 'looks good']);
+    await reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version', '7', '--message', 'looks good']);
     assert.deepEqual(recorded.reviewerOutputs, [{
       slug: 'task-2521.03', reviewer: 'codex',
       output: { findings: [], comment: 'looks good', verdict: 'approve', turn: 'agent', authority: 'reviewer' },
@@ -155,7 +156,24 @@ describe("review verbs", { concurrency: false }, () => {
     assert.equal(recorded.implementerOutputs.length, 0);
   });
 
-  test('px verdict surfaces a provider revocation diagnostic before reporting success (TASK-2859.15)', async t => {
+  test('px review resolves the default operator only when no actor is supplied (PX-0118)', async () => {
+    const { ports: p, recorded } = ports({ verdictAuthority: 'operator' });
+    let lookups = 0;
+    const request = {
+      args: ['--actor', 'named operator'],
+      action: 'approve' as const, slug: 'task-2521.03', executionContext: EXECUTION_CONTEXT,
+      get defaultActor() { lookups++; return 'configured operator'; },
+      message: null, messageFindings: [], log: () => {},
+    };
+    await submitReviewDecision(p, request);
+    assert.equal(lookups, 0);
+    request.args = [];
+    await submitReviewDecision(p, request);
+    assert.equal(lookups, 1);
+    assert.deepEqual(recorded.reviewerOutputs.map(output => output.reviewer), ['named operator', 'configured operator']);
+  });
+
+  test('px review --submit-review surfaces a provider revocation diagnostic before reporting success (TASK-2859.15)', async t => {
     const messages: string[] = [];
     t.mock.method(fmt.log, 'plain', (message: string) => { messages.push(message); });
     const { ports: p } = ports({
@@ -164,22 +182,22 @@ describe("review verbs", { concurrency: false }, () => {
         consumed: true, ok: true, advisory: 'provider was not updated: offline',
       }),
     });
-    await createVerdictCommand(p)(['request-changes', '--actor', 'operator',
+    await reviewDecisionCommand(p)(['--submit-review', 'request-changes', '--actor', 'operator',
       '--finding', 'F1', '--summary', 'repair this']);
     assert.match(messages.join('\n'), /WARN.*provider was not updated: offline/);
     assert.match(messages.join('\n'), /PASS.*Recorded request-changes/);
   });
 
-  test('px verdict refuses to approve while naming findings', async () => {
+  test('px review --submit-review refuses to approve while naming findings', async () => {
     const { ports: p, recorded } = ports();
     await assert.rejects(
-      () => createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version', '7', '--finding', 'F1', '--summary', 'still broken']),
+      async () => reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version', '7', '--finding', 'F1', '--summary', 'still broken']),
       /approve takes no --finding/,
     );
     assert.equal(recorded.reviewerOutputs.length, 0);
   });
 
-  test('human verdict records before resuming the one policy scheduler (TASK-2859.15, PX-0077)', async () => {
+  test('human decision records without starting the policy scheduler (TASK-2859.15, PX-0077)', async () => {
     for (const action of ['approve', 'request-changes'] as const) {
       const order: string[] = [];
       const { ports: p, recorded } = ports({
@@ -189,27 +207,26 @@ describe("review verbs", { concurrency: false }, () => {
           recorded.reviewerOutputs.push({ slug, reviewer, output, expectedVersion });
           return { consumed: true, ok: true };
         },
-        continueVerificationAction: async slug => { order.push(`continue:${slug}`); },
       });
       const findings = action === 'request-changes' ? ['--finding', 'F1', '--summary', 'repair this'] : [];
-      await createVerdictCommand(p)([action, '--actor', 'operator', ...findings]);
+      await reviewDecisionCommand(p)(['--submit-review', action, '--actor', 'operator', ...findings]);
       assert.equal(recorded.reviewerOutputs[0]?.output.turn, 'human');
-      assert.deepEqual(order, ['record', 'continue:task-2521.03']);
+      assert.deepEqual(order, ['record']);
     }
   });
 
-  test('px verdict refuses to fabricate a round when no review state exists', async () => {
+  test('px review --submit-review refuses to fabricate a round when no review state exists', async () => {
     const { ports: p } = ports({ readReviewState: async () => null });
     await assert.rejects(
-      () => createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version', '7']),
+      async () => reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version', '7']),
       /no review state/,
     );
   });
 
-  test('px verdict rejects a finding with no summary rather than recording a partial decision', async () => {
+  test('px review --submit-review rejects a finding with no summary rather than recording a partial decision', async () => {
     const { ports: p, recorded } = ports();
     await assert.rejects(
-      () => createVerdictCommand(p)(['request-changes', '--actor', 'codex', '--expected-version', '7', '--finding', 'F1']),
+      async () => reviewDecisionCommand(p)(['--submit-review', 'request-changes', '--actor', 'codex', '--expected-version', '7', '--finding', 'F1']),
       /--finding F1 needs a --summary/,
     );
     assert.equal(recorded.reviewerOutputs.length, 0, 'nothing is submitted when parsing fails');
@@ -302,9 +319,8 @@ describe("review verbs", { concurrency: false }, () => {
     assert.deepEqual(recorded.implementerOutputs[0]?.output.items, []);
   });
 
-  test('both verbs print help instead of writing when asked', async () => {
+  test('resolve prints help without writing', async () => {
     const { ports: p, recorded } = ports();
-    await createVerdictCommand(p)(['--help']);
     await createResolveCommand(p)(['--help']);
     assert.equal(recorded.reviewerOutputs.length, 0);
     assert.equal(recorded.implementerOutputs.length, 0);
@@ -317,7 +333,7 @@ describe("review verbs", { concurrency: false }, () => {
     // save still refuses a competing write. An explicit but invalid value is
     // still rejected.
     const { ports: p, recorded } = ports();
-    await createVerdictCommand(p)(['approve', '--actor', 'codex']);
+    await reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex']);
     assert.equal(recorded.reviewerOutputs.length, 1, 'approve without a version is accepted');
     assert.equal(recorded.reviewerOutputs[0]?.expectedVersion, undefined, 'the version is resolved internally');
 
@@ -326,7 +342,7 @@ describe("review verbs", { concurrency: false }, () => {
     assert.equal(recorded.implementerOutputs[0]?.expectedVersion, undefined);
 
     await assert.rejects(
-      () => createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version', 'nope']),
+      async () => reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version', 'nope']),
       /--expected-version must be a positive integer/,
     );
     assert.equal(recorded.reviewerOutputs.length, 1, 'an invalid value records nothing');
@@ -334,7 +350,7 @@ describe("review verbs", { concurrency: false }, () => {
     // A present flag with no value is a malformed pin, not an automatic write:
     // it is refused before any mutation, for both the review and resolve verbs.
     await assert.rejects(
-      () => createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version']),
+      async () => reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version']),
       /--expected-version must be a positive integer/,
     );
     await assert.rejects(
@@ -346,7 +362,7 @@ describe("review verbs", { concurrency: false }, () => {
 
   test('the version reaches the recorder so a stale decision can be refused', async () => {
     const { ports: p, recorded } = ports();
-    await createVerdictCommand(p)(['approve', '--actor', 'codex', '--expected-version', '42']);
+    await reviewDecisionCommand(p)(['--submit-review', 'approve', '--actor', 'codex', '--expected-version', '42']);
     assert.equal(recorded.reviewerOutputs[0]?.expectedVersion, 42);
     await createResolveCommand(p)(['--actor', 'codex', '--expected-version', '43', '--finding', 'F1', '--fixed', 'done']);
     assert.equal(recorded.implementerOutputs[0]?.expectedVersion, 43);
@@ -362,14 +378,14 @@ describe("review verbs", { concurrency: false }, () => {
   });
 
   /**
-   * Every `px verdict` / `px resolve` invocation the runtime prompts document is
+   * Every `px review --submit-review` / `px resolve` invocation the runtime prompts document is
    * run through the real parser with its placeholders filled. A prompt that
    * drops a required flag, or spells the slug another way, fails here instead of
    * failing the first real review round.
    */
   test('every review-verb invocation documented in the prompts parses', async () => {
     const invocations = ['prompts/review-core.md', 'prompts/act-on-review-core.md']
-      .flatMap((file) => [...fs.readFileSync(file, 'utf8').matchAll(/`(px (?:verdict|resolve) [^`]+)`/g)].map((match) => match[1] as string));
+      .flatMap((file) => [...fs.readFileSync(file, 'utf8').matchAll(/`(px (?:review --submit-review|resolve) [^`]+)`/g)].map((match) => match[1] as string));
     assert.ok(invocations.length >= 4, `expected the prompts to document the review verbs, found ${invocations.length}`);
     for (const invocation of invocations) {
       const filled = invocation
@@ -377,9 +393,11 @@ describe("review verbs", { concurrency: false }, () => {
         .replace(/<n>/g, '7').replace(/<finding-id>/g, 'F1')
         .replace(/\s*\[[^\]]*\]/g, '').replace(/\s\.\.\./g, '');
       const [, verb, ...args] = (filled.match(/"[^"]*"|\S+/g) ?? []).map((token) => token.replace(/^"|"$/g, ''));
-      const { ports: p, recorded } = ports();
-      await (verb === 'verdict' ? createVerdictCommand(p) : createResolveCommand(p))(args);
-      const [call] = verb === 'verdict' ? recorded.reviewerOutputs : recorded.implementerOutputs;
+      const { ports: p, recorded } = ports({
+        resolveExecutionContext: slug => ({ ok: true, context: missionExecutionContext({ missionId: slug, missionWorktree: "/tmp/worktree" }) }),
+      });
+      await (verb === 'review' ? reviewDecisionCommand(p) : createResolveCommand(p))(args);
+      const [call] = verb === 'review' ? recorded.reviewerOutputs : recorded.implementerOutputs;
       assert.ok(call, `${invocation} did not reach its recorder`);
       assert.equal(call.slug, 'task-9', `${invocation} must pass the slug with --slug`);
       assert.equal(call.expectedVersion, undefined, `${invocation} resolves the version internally instead of threading --expected-version`);

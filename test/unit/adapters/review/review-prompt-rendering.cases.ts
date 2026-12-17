@@ -70,7 +70,7 @@ test('buildReviewPrompt renders the runtime review prompt for dry-run output', (
   assert.match(prompt, /Attempt: 2\. Focus: security\./);
   assert.doesNotMatch(prompt, /MISSION\.md/);
   assert.match(prompt, /\$review all/); // codex entrypoint
-  assert.match(prompt, /px verdict/);
+  assert.match(prompt, /px review --submit-review/);
 });
 
 test('buildReviewPrompt includes claude entrypoint for claude reviewer', () => {
@@ -93,7 +93,7 @@ test('every self-development review builder carries the repository policy once, 
   for (const input of inputs) {
     for (const prompt of [buildReviewPrompt(input), buildCompactReviewPrompt(input)]) {
       assert.equal(prompt.split(REPOSITORY_REVIEW_POLICY).length - 1, 1);
-      assert.match(prompt, /px verdict approve/);
+      assert.match(prompt, /px review --submit-review approve/);
       assert.match(prompt, /Every request-change finding needs a distinct stable `F<number>` id/);
     }
   }
@@ -156,7 +156,7 @@ test('buildCompactReviewPrompt reads from template and substitutes all variables
     attempt: 2,
     repoRoot: '/tmp/project-task-089'
   });
-  assert.match(prompt, /px verdict/);
+  assert.match(prompt, /px review --submit-review/);
   assert.match(prompt, /2/);            // attempt substituted
   assert.match(prompt, /security/);     // focus substituted
   assert.match(prompt, /\$review all/); // codex entrypoint substituted
@@ -182,7 +182,7 @@ test('buildCompactReviewPrompt inlines the contract instead of redirecting to do
   // already-executed controls block; PX-0065.02 makes its evidence-only rule unconditional.
   assert.match(prompt, /which controls the workflow has already executed for this mission and which it has not/i);
   assert.match(prompt, /Cite those recorded results; do not re-run or supplement them/);
-  assert.match(prompt, /Submit your final decision with `px verdict`/);
+  assert.match(prompt, /Submit your final decision with `px review --submit-review`/);
   assert.match(prompt, /do not post to Forgejo directly/i);
   assert.match(prompt, /final chat response does \*\*not\*\* submit a review/);
   assert.match(prompt, /Every request-change finding needs a distinct stable `F<number>` id/);
@@ -206,7 +206,7 @@ test('buildCompactReviewPrompt enumerates separation-of-duties constraints keepi
   assert.match(prompt, /no merge, push/i);
   assert.match(prompt, /Mutate workflow state/i);
   // The only permitted writes are through the decision command and /tmp.
-  assert.match(prompt, /submit the verdict with `px verdict`/);
+  assert.match(prompt, /submit the verdict with `px review --submit-review`/);
   assert.match(prompt, /temporary diagnostic files under `\/tmp`/);
 });
 
@@ -224,7 +224,7 @@ test('dry-run review builder preserves runtime separation-of-duties constraints'
   assert.match(prompt, /no rebase, squash, amend/i);
   assert.match(prompt, /no merge, push/i);
   assert.match(prompt, /mutate workflow state/i);
-  assert.match(prompt, /submit the verdict with `px verdict`/);
+  assert.match(prompt, /submit the verdict with `px review --submit-review`/);
   assert.match(prompt, /temporary diagnostic files under `\/tmp`/);
 });
 
@@ -447,7 +447,7 @@ test('all four builders substitute {{artifactDir}} (no literal placeholder leaks
   }
 });
 
-test('task-2337: review prompt uses px status for history and px verdict for the decision', () => {
+test('task-2337: review prompt uses px status for history and px review --submit-review for the decision', () => {
   const prompt = buildCompactReviewPrompt({
     reviewer: 'codex',
     branch: 'mission/task-2337',
@@ -456,5 +456,5 @@ test('task-2337: review prompt uses px status for history and px verdict for the
   });
 
   assert.match(prompt, /review history: `px status task-2337`/);
-  assert.match(prompt, /px verdict request-changes --slug task-2337/);
+  assert.match(prompt, /px review --submit-review request-changes --slug task-2337/);
 });

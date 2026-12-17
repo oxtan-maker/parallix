@@ -24,7 +24,7 @@ const { openRepairFixture, seedGit, fixturePolicyBinding } = await import('../..
 const { run: runCli } = await import('../../../src/composition/create-cli.js');
 const { reviewVerbPorts } = await import('../../../src/composition/cli-review-verbs.js');
 const { resolveConfiguration } = await import('../../../src/composition/config.js');
-const { createVerdictCommand } = await import('../../../src/interfaces/cli/review-verbs.js');
+const { reviewDecisionCommand } = await import('../../helpers/mission-mutation-context.js');
 
 test('continued review reroutes a colliding persisted reviewer after Claude reassignment (TASK-2784, px-0054.01)', async t => {
   // POMDP owns verification scheduling, so the fixture pins a usable policy and a passing required check;
@@ -97,7 +97,7 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
   const invoke = (args: string[]) => runCli(args, { baseCwd: worktree, log: m => { messages.push(m); return m; }, error: m => { messages.push(m); return m; } });
   // The outer review enters through the public registry. Reuse the fixture's
   // open Mission authority for the agent's verdict parser and publication.
-  const verdict = createVerdictCommand(reviewVerbPorts({
+  const verdict = reviewDecisionCommand(reviewVerbPorts({
     rootDir: worktree, configuration: resolveConfiguration(process.env),
     mission: { store, lifecycle: new MissionLifecycleService(store) },
   }));
@@ -115,7 +115,7 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
       reviewedHead = git(worktree, ['rev-parse', 'HEAD']);
       assert.equal(round.implementer, 'claude');
       assert.equal(round.reviewer, 'custom');
-      await verdict(['approve', '--slug', slug, '--actor', 'custom', '--comment', 'Independent revision reviewed']);
+      await verdict(['--submit-review', 'approve', '--slug', slug, '--actor', 'custom', '--message', 'Independent revision reviewed']);
       return { status: 0, stdout: '', stderr: '' };
     })(),
   }));

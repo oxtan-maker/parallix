@@ -22,9 +22,9 @@ test('native child CLI wrapper forwards commands without repeating the executabl
     const binary = path.join(root, 'native-px');
     fs.writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
     const wrapper = pinChildCli(binary, { node: binary, native: true, stateHome: root, env: {} });
-    const result = spawnSync(wrapper, ['verdict', 'approve', '--actor', 'reviewer'], { encoding: 'utf8' });
+    const result = spawnSync(wrapper, ['review', '--submit-review', 'approve', '--actor', 'reviewer'], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(result.stdout.trim().split('\n'), ['verdict', 'approve', '--actor', 'reviewer']);
+    assert.deepEqual(result.stdout.trim().split('\n'), ['review', '--submit-review', 'approve', '--actor', 'reviewer']);
     const scriptWrapper = pinChildCli(binary, { node: '/node', nodeArgs: ['--import', 'tsx'], native: false, stateHome: root, env: {} });
     assert.ok(fs.readFileSync(scriptWrapper, 'utf8').includes(`'/node' '--import' 'tsx' '${binary}'`));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

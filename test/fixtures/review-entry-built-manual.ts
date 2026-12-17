@@ -57,7 +57,7 @@ function approvingReviewer(slug: string, reviewer = 'codex'): string {
     'if [ "$1" = --help ] || [ "$1" = --version ]; then echo "codex stub"; exit 0; fi',
     'mkdir -p .workflow',
     'git rev-parse HEAD >> .workflow/reviewer-dispatches',
-    `exec "${process.execPath}" "${BUILT}" verdict approve --slug "${slug}" --actor ${reviewer} --comment 'Disposable reviewer approval'`,
+    `exec "${process.execPath}" "${BUILT}" review --submit-review approve --slug "${slug}" --actor ${reviewer} --message 'Disposable reviewer approval'`,
   ].join('\n');
 }
 
@@ -666,7 +666,7 @@ if (process.argv[2] === '--workflow-execute') {
   });
 }
 
-test('built px verdict resumes the retained approval and reuses its current tests on replay (px-0082.07)', { timeout: 60000 }, async t => {
+test('built px review records one retained human approval and explicit review runs its current tests (px-0082.07)', { timeout: 60000 }, async t => {
   const artifact = reviewJoinPolicyArtifact();
   artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 100) });
   const fixture = await openRepairFixture({ slug: 'px-9876', recordBaseline: true,
@@ -687,8 +687,13 @@ test('built px verdict resumes the retained approval and reuses its current test
   assert.equal(priorDecision?.revision, revision);
   assert.equal(readIntegrationGateRun(fixture.worktree), null);
   px('review', fixture.slug, '--status');
-  const approve = () => px('verdict', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--comment', 'Disposable human approval');
-  assert.match(approve(), /Policy-selected integration tests passed/);
+  const approve = () => px('review', '--submit-review', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--message', 'Disposable human approval');
+  const gitHeadLog = fixture.git(fixture.worktree, ['reflog', '--format=%H:%gs']);
+  assert.match(approve(), /Recorded approve/);
+  assert.match(approve(), /Recorded approve/);
+  assert.equal(readIntegrationGateRun(fixture.worktree), null);
+  assert.equal(fixture.git(fixture.worktree, ['reflog', '--format=%H:%gs']), gitHeadLog);
+  assert.match(px('review', fixture.slug), /Policy-selected integration tests passed/);
   const run = readIntegrationGateRun(fixture.worktree);
   assert.ok(run?.gateRunId);
   assert.equal(run.revision, revision);
@@ -710,12 +715,13 @@ test('built px verdict resumes the retained approval and reuses its current test
     .map(row => JSON.parse(row.eventData) as HumanReviewPass);
   const actions = history.filter(row => row.eventType === REVIEW_START_DECISION_EVENT)
     .map(row => JSON.parse(row.eventData).actualAction as string);
-  assert.deepEqual(passes.map(pass => [pass.round, pass.revision]), [[1, revision]]);
+  assert.deepEqual(passes.map(pass => [pass.round, pass.revision, pass.actor]), [[1, revision, 'operator']]);
   assert.deepEqual(actions, ['tests']);
   t.diagnostic(JSON.stringify({ round: 1, revision, decision: priorDecision?.kind, lane: mission.status,
     dispatches, actions, humanPasses: passes.length, receipt: run.gateRunId }));
 
-  assert.match(px('review', fixture.slug, '--reviewer', 'codex'), /continuing in the fresh review round/);
+  px('revoke-review', '--slug', fixture.slug, '--decision', '1', '--reason', 'Start a fresh reviewer round', '--operator', 'operator');
+  px('review', fixture.slug, '--reviewer', 'codex');
   const fresh = (await fixture.load()).review?.rounds.at(-1);
   assert.equal(fresh?.number, 2);
   assert.equal(fresh.subject.revision, revision);
@@ -726,7 +732,7 @@ test('built px verdict resumes the retained approval and reuses its current test
     decision: fresh.decision.kind, reviewersDispatched: 1, testsDispatched: 1 }));
 });
 
-test('built px verdict waits for the owner of a concurrent review (px-0082.07)', { timeout: 45000 }, async t => {
+test('built px review --submit-review records approval without interrupting the concurrent review (px-0082.07)', { timeout: 45000 }, async t => {
   const artifact = reviewJoinPolicyArtifact();
   artifact.vectors.push({ action: 'merge', values: artifact.states.map(() => 100) });
   const fixture = await openRepairFixture({ slug: 'px-9877', state: 'undecided-review', recordBaseline: true,
@@ -758,7 +764,7 @@ test('built px verdict waits for the owner of a concurrent review (px-0082.07)',
     }
     assert.ok(fs.existsSync(tests), 'concurrent tests still hold the review');
     assert.equal((await fixture.load()).review?.rounds[0].decision?.revision, revision);
-    verdict = await run('verdict', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--comment', 'Approve while tests run');
+    verdict = await run('review', '--submit-review', 'approve', '--slug', fixture.slug, '--actor', 'operator', '--message', 'Approve while tests run');
     t.diagnostic(`verdict exit=${verdict.code}\n${verdict.output}`);
   } finally {
     fs.writeFileSync(path.join(files, 'release-tests'), '');
@@ -774,7 +780,8 @@ test('built px verdict waits for the owner of a concurrent review (px-0082.07)',
     receipt: receipt?.gateRunId, humanPasses: recorded.map(pass => [pass.round, pass.revision]),
     tests: fs.readFileSync(tests, 'utf8').trim(), reviewers: fs.readFileSync(path.join(files, 'reviewer-dispatches'), 'utf8').trim() }));
   assert.equal(verdict.code, 0, verdict.output);
-  assert.match(verdict.output, /Waiting for workflow/);
+  assert.match(verdict.output, /Recorded approve/);
+  assert.doesNotMatch(verdict.output, /Rebasing|Policy-selected integration tests passed/);
   assert.equal(mission.review?.rounds.length, 1);
   assert.equal(mission.review.rounds[0].decision?.revision, revision);
   assert.equal(mission.status, 'integration');
@@ -893,3 +900,60 @@ for (const sentBy of ['operator', 'reviewer'] as const) {
     [['review', 'active', sentBy === 'operator' ? 'human-review' : 'agent-review']]);
   });
 }
+
+test('built px review withdraws approval and dispatches the recorded operator feedback (PX-0118)', { timeout: 30000 }, async t => {
+  const fixture = await openRepairFixture({
+    slug: 'px-9875', state: 'approved-review', recordBaseline: true,
+    verificationPolicy: fixturePolicyBinding('agent-repair'),
+  });
+  t.after(() => fixture.close());
+  const { root, worktree, slug } = fixture;
+  const promptFile = path.join(root, 'repair-prompt.txt');
+  const statusFile = path.join(root, 'implementer-status.txt');
+  const env: NodeJS.ProcessEnv = {
+    ...builtEnvironment(t),
+    PARALLIX_CUSTOM_ADMISSION_HOME: fixture.stateHome,
+    PX_REVIEW_PROBE_PROMPT: promptFile,
+    PX_REVIEW_PROBE_STATUS: statusFile,
+  };
+  const opencode = path.join(env.PATH!.split(path.delimiter, 1)[0], 'opencode');
+  fs.writeFileSync(opencode, [
+    '#!/bin/sh',
+    'case "$*" in *--help*) echo "run --format json"; exit 0;; esac',
+    'if [ "$1" != run ]; then exit 0; fi',
+    'cat > "$PX_REVIEW_PROBE_PROMPT"',
+    `"${process.execPath}" "${BUILT}" status "${slug}" > "$PX_REVIEW_PROBE_STATUS" || exit 1`,
+    `"${process.execPath}" "${BUILT}" resolve --actor custom --blocked 'Disposable implementer captured the repair request' || exit 1`,
+    'echo \'{"sessionID":"ses_px_0118"}\'',
+  ].join('\n'), { mode: 0o755 });
+  const px = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [BUILT, ...args], { cwd: worktree, env, encoding: 'utf8', timeout: 15000 });
+    assert.ifError(result.error);
+    return { exit: result.status, output: result.stdout + result.stderr };
+  };
+
+  const original = px('status', slug);
+  assert.equal(original.exit, 0, original.output);
+  assert.match(original.output, /Review: round 1, phase .*disposition APPROVED/);
+  const feedback = 'Check the MCP documentation';
+  const submitted = px('review', '--submit-review', 'request-changes', '--actor', 'operator', '--message', feedback);
+  assert.equal(submitted.exit, 0, submitted.output);
+  assert.match(submitted.output, /Recorded request-changes/);
+  const changed = px('status', slug);
+  assert.equal(changed.exit, 0, changed.output);
+  assert.match(changed.output, /Mission status: active/);
+  assert.match(changed.output, /Review: round 2, phase fixing/);
+  assert.ok(changed.output.includes(feedback));
+  const review = (await fixture.load()).review!;
+  const prior = review.rounds[0].decision;
+  assert.equal(prior?.kind === 'approved' && prior.revocation?.revokedBy, 'operator');
+  assert.equal(review.rounds[1].decision?.comment, feedback);
+
+  const resumed = px('review', slug);
+  t.diagnostic(submitted.output + changed.output + resumed.output);
+  assert.equal(resumed.exit, 1, resumed.output);
+  assert.match(resumed.output, /implementer reported BLOCKED/);
+  assert.match(fs.readFileSync(promptFile, 'utf8'), /Mode: act-on-review\./);
+  assert.ok(fs.readFileSync(statusFile, 'utf8').includes(feedback));
+  t.diagnostic(`Stub implementer read exact feedback from public status: ${feedback}`);
+});

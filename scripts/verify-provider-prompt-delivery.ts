@@ -57,7 +57,7 @@ try {
         path.join(repository, 'src/entry/px.ts')].map(quote).join(' ');
       const selected = family === 'opencode' ? 'custom' : family;
       const writes = role === 'review'
-        ? `${cli} verdict approve --slug ${slug} --actor ${selected} --comment 'Disposable fake-provider smoke verdict'`
+        ? `${cli} review --submit-review approve --slug ${slug} --actor ${selected} --message 'Disposable fake-provider smoke verdict'`
         : `${cli} resolve --slug ${slug} --actor ${selected} --blocked 'Disposable smoke simulates an unavailable external fixture dependency'`;
       for (const executable of ['claude', 'opencode', 'qwen', 'codex', 'vibe', 'pi']) {
         const content = executable === 'pi'

@@ -237,8 +237,8 @@ As an agent holding a mission another agent is also touching, I want my write to
 be refused when the mission has moved on, so that I re-read and decide again
 rather than silently discarding a change I never saw.
 
-**Confidence:** Confirmed for the versioned mission writes. The review verbs
-record against the open round rather than a caller-supplied version.
+**Confidence:** Confirmed for the versioned mission writes. Review decisions and resolutions resolve the current version by default and
+accept an explicit `--expected-version` pin.
 
 ### UC-18 — Work on tasks without owning them
 

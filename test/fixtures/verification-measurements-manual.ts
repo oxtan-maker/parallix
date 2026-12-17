@@ -83,7 +83,7 @@ try {
           '--checkpoint', 'CP-1', '--checkpoint-text', 'Exercise the contract', '--gate', 'node --version',
           '--predicted', 'Small', '--classification', 'ai_sdlc']);
       } else if (/^Mode: review\./m.test(prompt)) {
-        await requireCommand(root, ['verdict', 'approve', '--slug', slug, '--actor', 'custom']);
+        await requireCommand(root, ['review', '--submit-review', 'approve', '--slug', slug, '--actor', 'custom']);
       } else {
         const repair = !/^Mode: execute after lock\./m.test(prompt);
         if (repair) fakeRepairs++;

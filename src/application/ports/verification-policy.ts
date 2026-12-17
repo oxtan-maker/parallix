@@ -142,6 +142,7 @@ export type HumanReviewWithdrawalInput = Pick<HumanReviewWithdrawal,
   'missionId' | 'repositoryId' | 'changeIdentity' | 'round' | 'reason'>;
 
 export interface HumanReviewPass {
+  readonly actor?: string;
   readonly missionId: MissionId;
   readonly repositoryId: RepositoryId;
   readonly round: number;

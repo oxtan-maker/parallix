@@ -110,7 +110,7 @@ describe('Context CLI', () => {
       await store.save(mission, null);
       await clearOperatorStateCache();
 
-      const invoke = async (args: string[], operatorInvocation = true) => {
+      const invoke = async (args: string[], operatorInvocation = true, baseCwd = repo) => {
         output.length = 0;
         errors.length = 0;
         const write = process.stdout.write.bind(process.stdout);
@@ -118,7 +118,7 @@ describe('Context CLI', () => {
           output.push(String(chunk));
           return true;
         };
-        try { return await run(args, { baseCwd: repo, operatorInvocation, error: (message) => { errors.push(message); return message; } }); }
+        try { return await run(args, { baseCwd, operatorInvocation, error: (message) => { errors.push(message); return message; } }); }
         finally { process.stdout.write = write; }
       };
       /** Re-read the Mission exactly as a later agent would: from the database. */
@@ -310,9 +310,9 @@ describe('Context CLI', () => {
 
       // --- review data: decision, then resolution, then re-read (AC #8, #15) --
       // The Mission needs an open round before a verdict has anywhere to land;
-      // `px verdict` must refuse rather than invent one.
+      // `px review --submit-review` must refuse rather than invent one.
       assert.equal(await invoke([
-        'verdict', 'request-changes', '--slug', SLUG, '--actor', 'reviewer',
+        'review', '--submit-review', 'request-changes', '--slug', SLUG, '--actor', 'reviewer',
         '--expected-version', String((await statusJson()).version),
         '--finding', 'F1', '--summary', 'needs coverage',
       ], false), 1);
@@ -338,16 +338,23 @@ describe('Context CLI', () => {
         .save(withReview, missionVersion(opened.version));
       await clearOperatorStateCache();
 
-      assert.equal(await invoke([
-        'verdict', 'request-changes', '--slug', SLUG, '--actor', 'reviewer',
-        '--expected-version', String((await statusJson()).version),
+      const feedbackFile = path.join(home, 'review-feedback.txt');
+      fs.writeFileSync(feedbackFile, 'Please exercise the generated output.\n');
+      const currentVersion = (await statusJson()).version;
+      const submit = [
+        'review', '--submit-review', 'request-changes', '--actor', 'reviewer', '--message-file', feedbackFile,
         '--finding', 'F1', '--summary', 'needs coverage', '--location', 'src/a.ts:1',
-      ], false), 0, errors.join('\n'));
+      ];
+      assert.equal(await invoke([...submit, '--slug', SLUG, '--expected-version', String(currentVersion + 1)], false), 1);
+      assert.match(errors.join('\n'), /version|stale/i);
+      assert.doesNotMatch(output.join(''), /Recorded request-changes/);
+      assert.equal(await invoke([...submit, '--expected-version', String(currentVersion)], false, missionRepo), 0, errors.join('\n'));
 
       const afterVerdict = await statusJson();
       const round = afterVerdict.review?.rounds[0];
       assert.ok(round?.decision, 'the decision must be readable from the database, not from a file');
       assert.equal(round.decision.kind, 'changes-requested');
+      assert.equal(round.decision.comment, 'Please exercise the generated output.');
       // The finding reaches the aggregate typed: id, summary and location
       // survive intact because nothing re-parsed them out of Markdown.
       const decision = round.decision as { kind: 'changes-requested'; findings: readonly { id: string; summary: string; location: string | null }[] };

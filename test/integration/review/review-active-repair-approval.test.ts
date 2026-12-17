@@ -1,3 +1,7 @@
+import { submitReviewDecision } from '../../../src/interfaces/cli/review-verbs.js';
+import { reviewVerbPorts } from '../../../src/composition/cli-review-verbs.js';
+import { resolveConfiguration } from '../../../src/composition/config.js';
+import { RevokeReviewDecisionUseCase } from '../../../src/application/revoke-review-decision-use-case.js';
 // TASK-2514 — human approve after an active-state repair.
 //
 // After an interrupted request-changes review is repaired by hand, the
@@ -40,6 +44,14 @@ import { recordApproval } from '../../../src/adapters/review/review-round.js';
 import { submitReviewRound } from '../../../src/adapters/review/review-commands.js';
 import { fixtureMission } from '../../fixtures/mission-builders.js';
 import { openMigratedMissionStore, type MigratedMissionStore } from '../../fixtures/mission-sqlite-store.js';
+import { prepareMigratedSchema } from '../../fixtures/migrated-database.js';
+
+import { createReviewWorkflowAdapter } from '../../../src/adapters/review/review-workflow-adapter.js';
+import { withReviewMutationContext } from '../../helpers/mission-mutation-context.js';
+import { pendingReview } from '../../fixtures/mission-builders.js';
+import { initCommittedRepository } from '../../fixtures/git-repository.js';
+import { ReviewCommandUseCase } from '../../../src/application/review-command-use-case.js';
+import { adaptVerificationHistory } from '../../../src/application/verification-policy/history-adapter.js';
 
 const SLUG = 'task-2514-repro';
 const HUMAN = agentFamily('magnus');
@@ -60,18 +72,15 @@ const RESOLVED_AT = '2026-09-20T12:00:00.000Z';
 const ROUND_2_AT = '2026-09-20T13:00:00.000Z';
 const APPROVED_AT = '2026-09-20T14:00:00.000Z';
 
-// Bootstrap the immutable schema once; approval cases exercise real writes on
-// private copied files rather than paying for every migration and backup again.
-let schemaFixture: MigratedMissionStore;
-let schemaTemplate: string;
-test.before(async () => {
-  schemaFixture = await openMigratedMissionStore();
-  schemaTemplate = await schemaFixture.database.backup();
-  await schemaFixture.database.close();
-});
-test.after(async () => { await schemaFixture?.close(); });
-
 const tempDirs: string[] = [];
+let decisionWorktree: string;
+test.before(async () => {
+  await prepareMigratedSchema();
+  decisionWorktree = tempDir();
+  initCommittedRepository(decisionWorktree, {
+    'workflow.config.json': JSON.stringify({ adapters: { review: { provider: 'none' } } }),
+  });
+});
 
 test.after(() => {
   for (const dir of tempDirs) {
@@ -89,8 +98,8 @@ interface Fixture extends MigratedMissionStore {
   readonly lifecycle: MissionLifecycleService;
 }
 
-async function openFixture(review: Review, status: 'active' | 'integration' = 'active'): Promise<Fixture> {
-  const migrated = await openMigratedMissionStore([fixtureMission(SLUG, { status, review, assignee: IMPLEMENTER })], schemaTemplate);
+async function openFixture(review: Review, status: 'active' | 'review' | 'integration' = 'active'): Promise<Fixture> {
+  const migrated = await openMigratedMissionStore([fixtureMission(SLUG, { status, review, assignee: IMPLEMENTER })]);
   return { ...migrated, lifecycle: new MissionLifecycleService(migrated.store) };
 }
 
@@ -293,4 +302,39 @@ test('px review --submit-review approve over an awaiting-implementation round ex
   } finally {
     await fixture.close();
   }
+});
+
+test('operator --submit-review request-changes withdraws approval and records a human failure for POMDP', async t => {
+  const rootDir = decisionWorktree;
+  const headLog = path.join(rootDir, ".git", "logs", "HEAD");
+  const previousHeadLog = fs.readFileSync(headLog, "utf8");
+  const fixture = await openFixture(applyReviewerCommand(pendingReview(SLUG), { type: 'approve',
+    revision: changeRevision('fixture-revision'), decidedAt: APPROVED_AT, comment: null, source: { kind: 'local' } }), 'review');
+  t.after(() => fixture.close());
+  const { store, lifecycle } = fixture;
+  const ports = () => reviewVerbPorts({ rootDir, configuration: resolveConfiguration({}),
+    mission: { store, lifecycle }, operatorInvocation: true, revokeDecision: new RevokeReviewDecisionUseCase(store, lifecycle) });
+  const command = new ReviewCommandUseCase(createReviewWorkflowAdapter(withReviewMutationContext({
+    rootDir, operatorInvocation: true,
+    reviewDecision: input => submitReviewDecision(ports(), input),
+    inferSlugFn: () => SLUG, missionStore: store, lifecycleService: lifecycle,
+    isReviewProviderEnabledFn: () => false, exit: code => assert.fail('Unexpected exit ' + code),
+  })));
+  const args = ['--submit-review', 'request-changes', '--message', 'Check the MCP documentation', '--actor', 'operator'];
+  await command.execute(args);
+  assert.equal((await loadMission(fixture)).status, 'active');
+  await command.execute(args);
+  const review = (await loadMission(fixture)).review!;
+  assert.equal(review.rounds.length, 2);
+  const [prior, next] = review.rounds;
+  assert.ok(prior.decision?.kind === 'approved' && prior.decision.revocation);
+  assert.equal(prior.decision.revocation.revokedBy, 'operator');
+  assert.equal((await laneEvents(fixture)).length, 1);
+  assert.equal(next.phase, 'fixing');
+  assert.ok(next.decision?.kind === 'changes-requested');
+  assert.equal(next.decision.findings[0].summary, args[3]);
+  assert.equal(fs.readFileSync(headLog, 'utf8'), previousHeadLog);
+  const history = adaptVerificationHistory(review, null);
+  assert.ok(history.ok, JSON.stringify(history));
+  assert.deepEqual(history.entries.at(-1), { kind: 'verdict', check: 'human', passed: false });
 });

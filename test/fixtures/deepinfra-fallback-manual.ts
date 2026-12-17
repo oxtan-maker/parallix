@@ -222,7 +222,7 @@ try {
   }));
   fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh
 case "$1" in --help|--version) exit 0 ;; esac
-exec "${process.execPath}" "${cli}" verdict approve --actor codex --comment 'Disposable reviewer approval'
+exec "${process.execPath}" "${cli}" review --submit-review approve --actor codex --message 'Disposable reviewer approval'
 `, { mode: 0o755 });
 
   await database.open({ path: path.join(operator, 'parallix.db') });

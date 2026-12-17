@@ -1,4 +1,4 @@
-import { createReviewDecisionRevocationUseCase, createReviewVerbCommands } from './cli-review-verbs.js';
+import { createReviewDecisionRevocationUseCase, createResolveCli } from './cli-review-verbs.js';
 import { createBriefWriteCommands } from './cli-brief-writes.js';
 
 import { validateDeclaredGates } from "../adapters/cli/commands/review-preparation.js";
@@ -25,17 +25,9 @@ import type { CliCommandContext } from './cli-service-scope.js';
 import { createDefectProvenanceCommand } from '../interfaces/cli/defect-provenance-write.js';
 import { readDefectProvenanceBackfillEntries } from '../adapters/cli/commands/defect-provenance-input.js';
 
-/** Return the recorded operator verdict to policy with the current review round intact. */
-export async function continueVerdictThroughActionOwner(context: CliCommandContext, slug: string): Promise<void> {
-  await context.commands().review([slug], { operatorInvocation: false });
-}
-
 export function createAuthoringCommands(context: CliCommandContext): Record<string, Command> {
   const { rootDir, scope } = context;
   const { withGraph } = scope;
-  const continueOperatorVerdict = context.operatorInvocation
-    ? (slug: string) => continueVerdictThroughActionOwner(context, slug)
-    : undefined;
   const revokeReview: Command = (args) => withGraph(services => {
     if (!services.mission) { throw new Error('mission services are unavailable'); }
     return createRevokeReviewCommand(
@@ -45,8 +37,7 @@ export function createAuthoringCommands(context: CliCommandContext): Record<stri
   });
   return {
     ...createBriefWriteCommands(rootDir, context.configuration),
-    ...createReviewVerbCommands(rootDir, context.configuration, continueOperatorVerdict,
-      context.operatorInvocation ?? false),
+    resolve: createResolveCli(rootDir, context.configuration),
     repro: (args) => withGraph(services => createReproCommand(missionWrites(services))(args)),
     provenance: (args) => withGraph(services => {
       const mission = missionWrites(services);

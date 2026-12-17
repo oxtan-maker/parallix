@@ -1,3 +1,4 @@
+import { reviewFindingsFromMessage } from './review-findings.js';
 import { REVIEW_USAGE, reviewExplicitSlug } from '../../domain/review-cli-options.js';
 import type { ReviewStateInstanceReader } from './review-state.js';
 import * as fmt from '../../application/presentation/cli-format.js';
@@ -64,7 +65,12 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     resetReviewStateFn?: typeof import('./review-state.js').resetReviewState;
     readAllEventsFn?: typeof import('./review-events.js').readAllEvents;
     lifecycleService?: import('../../application/mission-lifecycle-service.js').MissionLifecycleService | null;
-    prepareHumanApproval?: (_slug: string) => Promise<NonNullable<Parameters<typeof submitReviewRound>[3]['recordHumanPass']>>;
+    reviewDecision?: (_input: {
+      action: 'approve' | 'request-changes'; args: string[]; slug: string;
+      executionContext: ReviewMutationWorkflowContext['executionContext'];
+      defaultActor: string; message: string | null;
+      messageFindings: ReturnType<typeof reviewFindingsFromMessage>; log?: (_message: string) => void;
+    }) => Promise<void>;
     requireReviewAggregate?: boolean; missionStore?: MissionStore | null; run?: typeof run; missionPath?: string; continueReviewClearsInterventionFn?: ReviewInterventionClearer; createEventFn?: typeof createEvent; payloadLandedFn?: (_slug: string) => boolean | Promise<boolean>;
     /** The composition root binds the review-loop mechanisms for each request. */
     reviewLoopMechanisms?: (_request: StartReviewRound, _observers: ReviewLoopObservers) => Promise<ReviewLoopPorts> | ReviewLoopPorts;
@@ -181,10 +187,23 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
       (o.exit || process.exit)(1);
       return;
     }
-    const recordHumanPass = outcome === 'approve' ? await o.prepareHumanApproval?.(context.slug) : undefined;
-    const message = readTextFlag(context.args, '--message', '--message-file', 'review message', o) || '';
-    await (o.submitReviewRoundFn || submitReviewRound)(context.slug, outcome, message,
-      { ...o, executionContext: context.executionContext, recordHumanPass });
+    let messageReadFailed = false;
+    const message = readTextFlag(context.args, '--message', '--message-file', 'review message', {
+      ...o, exit: code => { messageReadFailed = true; (o.exit || process.exit)(code); },
+    });
+    if (messageReadFailed) { return; }
+    const decision = this._defaults.reviewDecision;
+    if (decision && (outcome === 'approve' || outcome === 'request-changes')) {
+      await decision({ action: outcome, args: context.args, slug: context.slug,
+        executionContext: context.executionContext, get defaultActor() {
+          return operatorFromGit(context.executionContext, o.run);
+        }, message,
+        messageFindings: outcome === 'request-changes' ? reviewFindingsFromMessage(message || `Changes requested for ${context.slug}`) : [],
+        log: o.log });
+      return;
+    }
+    await (o.submitReviewRoundFn || submitReviewRound)(context.slug, outcome, message ?? '',
+      { ...o, executionContext: context.executionContext });
   }
   async close(context: ReviewMutationWorkflowContext): Promise<void> { const o = context.options as typeof this._defaults; await (o.closeMissionPrFn || closeMissionPr)(context.slug, { ...o, executionContext: context.executionContext }); }
   async reconcileReview(context: ReviewMutationWorkflowContext): Promise<void> { await reconcileInterruptedReviewPreparationHandler(context.slug, context.args, context.options); }

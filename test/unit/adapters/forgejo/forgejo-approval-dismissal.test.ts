@@ -23,6 +23,7 @@ test('operator revocation uses the configured Parallix token and targets the app
   fs.writeFileSync(path.join(rootDir, 'workflow.config.json'), JSON.stringify({ adapters: { review: { provider: 'forgejo' } } }));
   const configuration = resolveConfiguration({ FORGEJO_HOME: home, FORGEJO_USER: 'human', FORGEJO_TOKEN: 'human-token' });
   const posted: string[] = [];
+  let rejectDismissal = false;
   const apiCall = forgejoApiFixture((method, route, token) => {
     assert.equal(token, 'parallix-token');
     if (route.endsWith('/mission/task-2620')) { return { ok: true as const, data: { number: 7, state: 'open' } }; }
@@ -30,12 +31,23 @@ test('operator revocation uses the configured Parallix token and targets the app
       { id: 1, state: 'APPROVED', commit_id: 'old', submitted_at: '2026-11-25T07:00:00Z' },
       { id: 2, state: 'APPROVED', commit_id: 'new', submitted_at: '2026-11-25T08:00:00Z' },
     ] }; }
+    if (rejectDismissal) { return { ok: false as const, statusCode: 403, error: "HTTP 403", data: null }; }
     posted.push(route);
     return { ok: true as const, data: {} };
   });
   dismissProviderApproval('mission/task-2620', '2026-11-25T08:00:00Z', 're-review',
     { rootDir, configuration, apiCall, expectedRevision: 'old' });
   assert.deepEqual(posted, ['/pulls/7/reviews/1/dismissals']);
+  const worktree = path.join(rootDir, 'mission-checkout');
+  fs.mkdirSync(worktree);
+  fs.writeFileSync(path.join(worktree, 'workflow.config.json'), JSON.stringify({ adapters: { review: { provider: 'none' } } }));
+  assert.throws(() => dismissProviderApproval('mission/task-2620', '2026-11-25T08:00:00Z', 're-review',
+    { rootDir: worktree, configuration, apiCall, expectedRevision: 'old' }), /provider is disabled/);
+  rejectDismissal = true;
+  assert.throws(() => dismissProviderApproval('mission/task-2620', '2026-11-25T08:00:00Z', 're-review',
+    { rootDir, configuration, apiCall, expectedRevision: 'old' }), /403/);
+  assert.equal(posted.length, 1);
+
 });
 
 test('every standing approval is dismissed with the reason; nothing is posted as a review', () => {

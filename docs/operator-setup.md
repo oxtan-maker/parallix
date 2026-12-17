@@ -564,16 +564,20 @@ attention queue show the same recorded reason. When an approved review still
 owes configured integration tests, the attention queue offers `px review`
 until the current candidate has a passing integration receipt.
 
-Complete an explicit human turn with `px verdict`. An approval records the
-human pass on the current round and returns that round to POMDP. When POMDP
-selects tests, review reuses a complete passing receipt that still covers the
-candidate and runs the configured tests when fresh evidence is required.
-See [verification](config.md#verification) for the coverage rules. If a workflow
-still owns the mission, the command records the verdict and identifies the
-workflow to wait for. After a manual workflow stop, the command records the
-verdict and reports the next operator decision or explicit restart. A request
-for changes after an approval records the revocation before the human-attributed
-findings.
+Run `px review <slug> --submit-review approve --message "<feedback>"` to complete
+a human approval. You can omit the slug in the Mission worktree or read feedback
+from a file with `--message-file <path>`. The approval records the human pass on
+the current round. Run `px review <slug>` to schedule the next verification
+action. See the [verification coverage rules](config.md#verification) for when
+the scheduler reuses a passing receipt.
+
+Use `px review <slug> --submit-review request-changes --message "<feedback>"` to
+send the Mission back for repair. If an approval stands, the command withdraws
+it and records the human-attributed findings in the same transition. Run
+`px review <slug>` to continue with the recorded feedback. To name individual
+findings, repeat `--finding <id> --summary "<issue>"` and add an optional
+`--location <path>` after each summary. `--actor <name>` attributes the decision
+and `--expected-version <n>` pins it to a Mission version.
 
 A direct `px review` can stand down a standing approval to start a fresh round.
 Landing stays an explicit operator handoff.
@@ -814,7 +818,7 @@ stops before charging a review action. Use the diagnostic to locate the retained
 observation. Once the issue is resolved, retry `px review <slug>`.
 
 `px review <slug> --submit-review approve` records the human pass on the current
-round and revision and returns to POMDP. `px integrate <slug>` can record the same
+round and revision for the next policy decision. `px integrate <slug>` can record the same
 human pass and lands when both approvals and the recorded tests cover the final
 candidate. Git supplies the revision evidence for rebases and version-only
 hooks. If verification evidence is missing or failed, return to `px review`

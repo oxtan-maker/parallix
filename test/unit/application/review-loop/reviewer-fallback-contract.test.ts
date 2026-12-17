@@ -171,7 +171,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
         const actual = options.spawnedReroute?.[launch.agent] ?? options.reroute?.[launch.agent] ?? launch.agent;
         reviewers.push(actual);
         if (options.outputLimited?.includes(actual)) {
-          // The retried child submits through px verdict, then also stops at its output limit.
+          // The retried child submits through px review --submit-review, then also stops at its output limit.
           if (options.verdictOnRetry && reviewers.filter(item => item === actual).length === 2) {
             await recordApproval(slug, { comment: null, decidedAt: new Date().toISOString(), revision: options.verdictOnRetry, source: { kind: 'local' }, result: reviewerResultAttribution(actual, { status: 0, sessionId: `${actual}-native-2` }) }, ports);
           }
@@ -190,7 +190,7 @@ describe('availability-aware reviewer policy (PX-0046.03)', { concurrency: false
         // reconcile its identity, then publish the other selected slot.
         if (options.verdictDuringLaunch && Object.values(options.reroute ?? {}).includes(launch.agent)
           && !options.reroute?.[launch.agent]) { await rerouteRecorded; }
-        // The child's `px verdict` lands while the launch is still running, attributed to the pre-reroute round reviewer.
+        // The child's `px review --submit-review` lands while the launch is still running, attributed to the pre-reroute round reviewer.
         if (options.verdictDuringLaunch) { verdictWrites.push({ requested: launch.agent, actual, result: await conflictSafe(() => recordApproval(slug, { comment: null, decidedAt: new Date().toISOString(), revision: 'head-1', source: { kind: 'local' }, result: reviewerResultAttribution(launch.agent, { status: 0, sessionId: options.nativePublication === false ? undefined : `${actual}-native-1` }) }, ports)) }); }
         return { agent: actual, result: { status: 0, sessionId: `${actual}-native-1` } };
       } },
