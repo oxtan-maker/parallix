@@ -356,23 +356,33 @@ rebase, `--continue`, `--abort` and `--skip` are listed with what each one
 discards. Parallix runs none of these commands. Once the blockers are cleared,
 retry with `px integrate <slug> --dry-run`.
 
-Preflight also stops when an uncommitted receiving-checkout path overlaps the
-landing payload or the files written during closeout. It names the exact paths
-so you can resolve the local edits before retrying. It preserves unrelated local
-changes by stashing them temporarily during landing.
+Preflight stops when an uncommitted receiving-checkout path collides with the
+files written during closeout (this mission's task file, its completed copy and
+the mission directory) or when a payload file carries a genuine region conflict:
+the mission and the local checkout edited the same lines. It names the exact
+paths so you can resolve the local edits before retrying. Independent edits in
+different regions of one file do not collide: preflight proves the merge with a
+read-only three-way check that never touches the checkout, and the local work is
+preserved by stashing it temporarily during landing. You do not need to clean
+main or change directories for a same-file scenario.
 
 When the squash landed but restoring the temporarily stashed checkout changes
 conflicted, the report confirms the landing from HEAD and names the one stash
-Parallix created, identified by reference, object and marker. Verify that
-everything in it is present in the checkout, then use the guarded command shown,
-which refuses to drop if the reference now names a different object. If the
-stash cannot be matched, every stash is kept and only `git stash list` is
-suggested. Parallix restores only that stash, found again by object and marker, so an
-unrelated stash above it is never applied; with no verified owner nothing is
-restored. After a restore collision, Parallix drops its temporary stash only
-after verifying the stashed index, tracked changes, and untracked file contents
-in the checkout. It checks the stash reference again before removing it. No bare
-`git stash drop` is recommended. Path commands use `--literal-pathspecs`, so a
+Parallix created, identified by reference, object and marker. Parallix restores
+only that stash, found again by object and marker, so an unrelated stash above
+it is never applied; with no verified owner nothing is restored. An ordinary
+clean restore consumes the temporary stash: the restore runs `git stash pop
+--index`, which drops the entry on success, so a clean landing leaves no
+retained stash behind. When the restore cannot complete cleanly — the
+patch-context fallback or a conflicted pop — the stash is retained, never
+dropped automatically: Git has no atomic ownership-checked deletion, so a drop
+racing a concurrent stash push from another worktree can delete the other
+entry. Once you have verified that the
+stashed index, tracked changes, and untracked file contents are all present in
+the checkout, drop the retained entry with the guarded command shown, which
+refuses to drop if the reference now names a different object. If the stash
+cannot be matched, every stash is kept and only `git stash list` is suggested.
+No bare `git stash drop` is recommended. Path commands use `--literal-pathspecs`, so a
 file named like pathspec magic names only itself. If the index cannot be read,
 only read-only inspection is suggested. A failed integration's closing summary
 states the blocker as its cause and the retry command as the next step.
@@ -596,9 +606,9 @@ why and tells you to run `px integrate <slug>`. A failed test run stops the
 command before any approval is recorded.
 
 `px integrate <slug>` can also complete that human turn when the current change
-already has both an agent approval and a complete passing integration-test
-action. The command records one human approval and moves the mission to
-integration before continuing the normal landing workflow. On the Web board,
+has an agent approval and either passing integration tests or an allowed empty
+integration plan. The command records one human approval and moves the mission
+to integration before continuing the normal landing workflow. On the Web board,
 Integrate from review becomes available once the current integration tests pass.
 Use Review to resume verification while the tests are outstanding. If an
 Integrate request resumes verification, human approval stays pending. Use
@@ -610,13 +620,15 @@ local rebase that preserves review and test coverage. The command records the
 human pass for the verified candidate after provider publication and then
 moves the mission to integration. A missing pull request or token, stale
 evidence, or a failed provider write leaves the mission in review.
-With the review provider disabled, approval is recorded locally. The refusal names the missing or stale fact;
-use `px review <slug>` to refresh agent review and record current integration
-tests, then retry; `px integrate <slug> --dry-run` only reports readiness and
-records no evidence. The shortcut requires
-at least one configured `preIntegration` gate; when none is configured, the
-refusal names that configuration requirement instead of claiming a dry run can
-produce evidence.
+With the review provider disabled, approval is recorded locally. If admission
+fails, the command names the missing or stale evidence. Use `px review <slug>`
+to refresh agent review and record current integration tests, then retry.
+`px integrate <slug> --dry-run` reports readiness without recording evidence.
+
+An omitted `adapters.gates` section or an empty `preIntegration` list is an
+allowed empty plan unless `adapters.gates.requirePreIntegration` is true.
+With an allowed empty plan, the current agent approval is enough for the
+operator to approve and land without running a gate command.
 
 The review action limit pauses automated verification. With current agent
 approval and passing integration tests, the operator can still approve and
@@ -868,7 +880,10 @@ that owned work has settled. The guidance says whether **Resume review** is
 available or whether you must run `px review <slug>` directly as the operator.
 The Mission worktree's configuration sets the autonomous action limit; an
 explicit operator continuation at that limit has bounded headroom and retains
-the prior approval and lifetime action count. Repair budgets and mandatory gates
+the prior approval and lifetime action count. For an active Mission with a
+settled fixing round, both **Resume review** and `px review <slug>` can use
+that headroom. Resolve any publication blocker named in the review output
+before resuming. Repair budgets and mandatory gates
 still apply. `px lead` and the Board recheck recovery before dispatch, and
 `px lead` leaves acknowledgment and operator decisions to you.
 

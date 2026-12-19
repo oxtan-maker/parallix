@@ -272,3 +272,34 @@ test('status offers review after a settled repair moves the candidate (PX-0068.0
   assert.deepEqual(driftItem?.reason, { kind: 'blocking', detail: drift?.reviewProgress?.nextAction });
 });
 
+
+test('CLI status and the Board offer bounded Resume review for an exhausted active fixing round (PX-0121)', async () => {
+  const { projectMissionCard } = await import('../../../../src/application/projections/mission-board.js');
+  const { projectReviewRecoveryCard } = await import('../../../../src/application/projections/workflow-board.js');
+  const { showReviewStatus } = await import('../../../../src/adapters/review/review-commands.js');
+  const { requestedChangesReview } = await import('../../../fixtures/mission-builders.js');
+  const slug = 'px-0121';
+  const mission = fixtureMission(slug, { status: 'active',
+    review: requestedChangesReview(slug, { startedAt: '2026-12-01', decidedAt: '2026-12-02' }) });
+  const projected = projectMissionCard(mission, {
+    latestGate: 'passed', reviewApproval: null, currentWork: null, blockingReason: null, flags: [],
+    reviewActions: { used: 46, limit: 40, limitHit: null },
+  });
+  const settled = { workflow: false, coordinator: false, execution: false, reviewer: false };
+  for (const [execution, action] of [[false, 'acknowledge-and-resume'], [true, undefined], [null, 'refuse-unconfirmed']] as const) {
+    const card = await projectReviewRecoveryCard(projected, async () => ({ workflow: null, liveness: { ...settled, execution } }));
+    assert.equal(card.reviewRecovery?.action, action);
+    assert.equal(card.commands.find(command => command.command === 'review')?.enabled, execution === false);
+    assert.equal(card.commands.find(command => command.command === 'integrate')?.enabled, false);
+    if (execution !== false) { continue; }
+    const status: string[] = [];
+    renderStatus(statusResult({ slug, missionData: { backlogStatus: 'active', reviewPhase: 'fixing', reviewRound: 1,
+      reviewHistory: [], reviewRecovery: card.reviewRecovery } }), line => status.push(line));
+    const reviewStatus: string[] = [];
+    await showReviewStatus(slug, { resolveWorktreeFn: () => '/unused', readReviewStateFn: async () => null,
+      readReviewCard: async () => card, log: line => reviewStatus.push(line) });
+    const advice = /46 used, configured limit 40.*px review px-0121.*Board's Resume review.*bounded headroom/;
+    assert.match(status.join('\n'), advice);
+    assert.match(reviewStatus.join('\n'), advice);
+  }
+});

@@ -1,8 +1,8 @@
 ---
 id: TASK-2863
 title: Resolve picomatch audit exception by 2026-11-24
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2026-11-17 18:33'
 labels:
   - security

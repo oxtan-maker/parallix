@@ -674,7 +674,7 @@ test('the shell renders a main landmark and marks itself busy while the snapshot
 
 test('every board region is a named landmark and every lane carries a heading', () => {
   const html = render(populated());
-  for (const region of ['Agent availability', 'Operation log']) {
+  for (const region of ['Agent availability', 'Activity']) {
     assert.ok(html.includes(`aria-label="${region}"`), `${region} is a named region`);
   }
   assert.match(html, /aria-labelledby="attention-heading"/);

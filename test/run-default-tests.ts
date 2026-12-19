@@ -349,21 +349,76 @@ function killSuite(signal: NodeJS.Signals) {
 // waits for that file indefinitely. The watchdog terminates the group and
 // fails the suite loudly instead of hanging the gate. Healthy runs finish
 // well under this bound (observed: < 5 min for the full integration suite).
-const SUITE_HANG_TIMEOUT_MS = Number(process.env.PARALLIX_SUITE_HANG_TIMEOUT_MS) || 10 * 60 * 1000;
+// A fixture that must prove work completed before the hang (descendant
+// spawned, PID recorded) can name PARALLIX_SUITE_READY_FILE; the watchdog then
+// waits a finite readiness grace before starting the hang deadline from that
+// observed boundary instead of from runner spawn.
+const DEFAULT_SUITE_HANG_TIMEOUT_MS = 10 * 60 * 1000;
+const SUITE_HANG_TIMEOUT_MS = Number(process.env.PARALLIX_SUITE_HANG_TIMEOUT_MS) || DEFAULT_SUITE_HANG_TIMEOUT_MS;
+const SUITE_READY_FILE = process.env.PARALLIX_SUITE_READY_FILE || null;
+const parsedReadyGraceMs = Number(process.env.PARALLIX_SUITE_READY_GRACE_MS);
+const isTimerDelay = (ms: number) => Number.isInteger(ms) && ms >= 1 && ms <= 0x7fff_ffff;
+const SUITE_READY_GRACE_MS = isTimerDelay(parsedReadyGraceMs)
+  ? parsedReadyGraceMs
+  : isTimerDelay(SUITE_HANG_TIMEOUT_MS) ? SUITE_HANG_TIMEOUT_MS : DEFAULT_SUITE_HANG_TIMEOUT_MS;
 let suiteSettled = false;
 let exitCodeAfterKill = 1;
-const watchdog = setTimeout(() => {
+let watchdog: NodeJS.Timeout | undefined;
+let readyPoll: NodeJS.Timeout | undefined;
+let readyGraceTimer: NodeJS.Timeout | undefined;
+let readinessObserved = false;
+
+function clearWatchdogTimers() {
+  if (watchdog !== undefined) { clearTimeout(watchdog); watchdog = undefined; }
+  if (readyGraceTimer !== undefined) { clearTimeout(readyGraceTimer); readyGraceTimer = undefined; }
+  if (readyPoll !== undefined) { clearInterval(readyPoll); readyPoll = undefined; }
+}
+
+function fireWatchdog(reason: string) {
   if (suiteSettled) { return; }
-  console.error(`[suite-watchdog] test suite did not finish within ${Math.round(SUITE_HANG_TIMEOUT_MS / 1000)}s; killing the test process group (a test file likely leaked a handle)`);
+  clearWatchdogTimers();
+  console.error(`[suite-watchdog] test suite did not finish ${reason}; killing the test process group (a test file likely leaked a handle)`);
   killSuite('SIGTERM');
   setTimeout(() => killSuite('SIGKILL'), 5000).unref();
-}, SUITE_HANG_TIMEOUT_MS);
-watchdog.unref();
+}
+
+function armHangWatchdog(phase: string) {
+  if (suiteSettled || watchdog !== undefined) { return; }
+  watchdog = setTimeout(() => {
+    fireWatchdog(`within ${Math.round(SUITE_HANG_TIMEOUT_MS / 1000)}s${phase}`);
+  }, SUITE_HANG_TIMEOUT_MS);
+  watchdog.unref();
+}
+
+function watchForReadiness() {
+  if (SUITE_READY_FILE === null) {
+    armHangWatchdog('');
+    return;
+  }
+  const observe = () => {
+    if (suiteSettled || readinessObserved || !fs.existsSync(SUITE_READY_FILE)) { return; }
+    readinessObserved = true;
+    if (readyPoll !== undefined) { clearInterval(readyPoll); readyPoll = undefined; }
+    if (readyGraceTimer !== undefined) { clearTimeout(readyGraceTimer); readyGraceTimer = undefined; }
+    armHangWatchdog(' after readiness');
+  };
+  readyGraceTimer = setTimeout(() => {
+    if (suiteSettled || readinessObserved) { return; }
+    clearWatchdogTimers();
+    fireWatchdog(`within readiness grace ${SUITE_READY_GRACE_MS}ms (readiness marker was not observed)`);
+  }, SUITE_READY_GRACE_MS);
+  readyGraceTimer.unref();
+  readyPoll = setInterval(observe, 25);
+  readyPoll.unref();
+  observe();
+}
+watchForReadiness();
 
 let forwardingSignal = false;
 function forwardSignal(signal: NodeJS.Signals) {
   if (forwardingSignal) { return; }
   forwardingSignal = true;
+  clearWatchdogTimers();
   exitCodeAfterKill = signalExitCode(signal);
   killSuite('SIGTERM');
   setTimeout(() => killSuite('SIGKILL'), 5000).unref();
@@ -371,6 +426,26 @@ function forwardSignal(signal: NodeJS.Signals) {
 
 process.on('SIGINT', () => forwardSignal('SIGINT'));
 process.on('SIGTERM', () => forwardSignal('SIGTERM'));
+
+// A readiness fixture may start this runner in its own group with an IPC
+// channel. It can then reclaim its suite even if the fixture worker is killed.
+if (SUITE_READY_FILE !== null && typeof process.send === 'function') {
+  const parentDisconnected = () => {
+    if (suiteSettled || forwardingSignal) { return; }
+    forwardingSignal = true;
+    clearWatchdogTimers();
+    killSuite('SIGKILL');
+  };
+  process.once('disconnect', parentDisconnected);
+  // The output pipes can report the same parent loss before IPC does.
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') { throw error; }
+      parentDisconnected();
+    });
+  }
+  if (!process.connected) { parentDisconnected(); }
+}
 
 // Every exit path (spawn error, watchdog or forwarded signal, normal close)
 // reclaims the worker manifests and the runner-owned fast unit scratch root.
@@ -384,7 +459,7 @@ const suiteStart = process.hrtime.bigint();
 child.on('error', async (error) => {
   if (suiteSettled) { return; }
   suiteSettled = true;
-  clearTimeout(watchdog);
+  clearWatchdogTimers();
   await leaseBinding;
   await localWorkload?.release();
   await placement?.settled;
@@ -394,7 +469,7 @@ child.on('error', async (error) => {
 child.on('close', async (code, signal) => {
   if (suiteSettled) { return; }
   suiteSettled = true;
-  clearTimeout(watchdog);
+  clearWatchdogTimers();
   const suiteElapsedMs = Number(process.hrtime.bigint() - suiteStart) / 1e6;
 
   // A memory breach outranks every other outcome: the killed tree's exit code

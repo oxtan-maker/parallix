@@ -73,6 +73,8 @@ describe("review ref force push", () => {
     let pushArgs: (string | string)[] = [];
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
       if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
       if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
         return { signal: null,  status: 0, stdout: 'lease-sha\n', stderr: '' };
       }
@@ -112,6 +114,8 @@ describe("review ref force push", () => {
     let pushArgs: (string | string)[] = [];
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
       if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
       if (args.includes('push') && args.includes(branch)) {
         pushArgs = args;
       }
@@ -383,6 +387,8 @@ describe("review ref force push", () => {
     let sawForcePush = false;
     mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
       if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
       if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
         return { signal: null,  status: 0, stdout: 'lease-sha\n', stderr: '' };
       }

@@ -41,7 +41,7 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
   // Repeating curl transport here adds a worker and a fork per provider read;
   // retain the provider state/mutation assertions at its existing API seam.
   const pr = { number: 739, html_url: url, state: 'open', user: { login: 'codex' },
-    head: { ref: branch }, base: { ref: 'main' } };
+    head: { ref: branch, sha: '' }, base: { ref: 'main' } };
   const snapshot = { pr, mutations: [] as Array<{ method: string; route: string; body: unknown }>,
     comments: [priorComment], reviews: [priorReview] };
   const respond = <T>(method: string, apiPath: string, _token?: string, body?: unknown): ForgejoApiResult<T> => {
@@ -115,6 +115,9 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
       reviewedHead = git(worktree, ['rev-parse', 'HEAD']);
       assert.equal(round.implementer, 'claude');
       assert.equal(round.reviewer, 'custom');
+      // A production PR exposes the head sha its publication guards read;
+      // keep the mock faithful so the strict revision guard can bind.
+      pr.head.sha = reviewedHead;
       await verdict(['--submit-review', 'approve', '--slug', slug, '--actor', 'custom', '--message', 'Independent revision reviewed']);
       return { status: 0, stdout: '', stderr: '' };
     })(),
@@ -154,7 +157,7 @@ test('continued review reroutes a colliding persisted reviewer after Claude reas
   assert.notEqual(head, oldHead);
   assert.equal(mergeBase, baseHead);
   assert.equal(publishedHead, reviewedHead);
-  assert.deepEqual(snapshot.pr, { number: 739, html_url: url, state: 'open', user: { login: 'codex' }, head: { ref: branch }, base: { ref: 'main' } });
+  assert.deepEqual(snapshot.pr, { number: 739, html_url: url, state: 'open', user: { login: 'codex' }, head: { ref: branch, sha: reviewedHead }, base: { ref: 'main' } });
   assert.deepEqual(snapshot.comments, [priorComment]);
   assert.deepEqual(snapshot.reviews, [priorReview]);
   assert.ok(snapshot.mutations.every(m => m.route !== '/pulls' && m.route !== '/pulls/739'), JSON.stringify(snapshot.mutations));

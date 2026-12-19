@@ -39,6 +39,8 @@ import * as repositoryGates from '../../config/repository-gates.js';
 import * as gates from './integrate-gates.js';
 import { invalidateApprovedPrReview } from '../../review/integration-approval-invalidation.js';
 import * as conflict from './integrate-conflict.js';
+import * as regionMergeProbe from '../../git/region-merge-probe.js';
+import * as stashRestore from '../../git/stash-restore.js';
 import * as execution from '../../git/mission-execution-context.js';
 import * as post from './integrate-post.js';
 import { composeIntegrationProcess } from './integrate-process.js';
@@ -197,11 +199,13 @@ function composeIntegrationCheckout(): IntegrateWorkflowPorts['checkout'] {
   return {
     stashMainCheckoutIfNeeded: options => conflict.stashMainCheckoutIfNeeded(options),
     restoreMainCheckoutStash: stash => conflict.restoreMainCheckoutStash(stash),
+    restoreStashAfterPatchFailure: stash => stashRestore.restoreStashAfterPatchFailure(stash),
     maybeDropStashAfterCollision: (restoreResult, rootDir, options) => conflict.maybeDropStashAfterCollision(restoreResult, rootDir, options),
     reportStashPopFailure: (slug, restoreResult, options) => conflict.reportStashPopFailure(slug, restoreResult, options),
     prepareNoisePatchForSquash: (rootDir, options) => conflict.prepareNoisePatchForSquash(rootDir, options),
     restoreNoisePatchAfterSquash: (rootDir, patchPath, options) => conflict.restoreNoisePatchAfterSquash(rootDir, patchPath, options),
     getUnresolvedIndexConflicts: rootDir => conflict.getUnresolvedIndexConflicts(rootDir),
+    regionMergeIsClean: (rootDir, ancestorSpec, missionSpec, filePath, staged) => regionMergeProbe.regionMergeIsClean(rootDir, ancestorSpec, missionSpec, filePath, staged),
     areAllBacklogOnlyConflicts: files => conflict.areAllBacklogOnlyConflicts(files),
     findExistingSquashCommit: (rootDir, slug) => conflict.findExistingSquashCommit(rootDir, slug),
     findLandedSquashOnBaseBranch: (rootDir, slug, proof) => conflict.findLandedSquashOnBaseBranch(rootDir, slug, proof),
@@ -327,6 +331,7 @@ function printIntegrationPreflight(context: Parameters<typeof workflow.printInte
   conventionalWorktreePathFn?: typeof missionUtils.conventionalWorktreePath,
   isForgejoReviewEnabledFn?: typeof productConfig.isForgejoReviewEnabled,
   gitFn?: typeof git.git,
+  regionMergeIsCleanFn?: typeof regionMergeProbe.regionMergeIsClean,
   // Matches `fmt.log.plain`, the production default the workflow uses.
   log?: (_text: string) => void,
 } = {}) {

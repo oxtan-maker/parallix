@@ -353,6 +353,8 @@ export const INTEGRATION_CI_TESTS: readonly string[] = [
   'integration/integrate/integrate-variant-b-landing-contract.test.ts',
   'integration/integrate/integrate-lifecycle-recovery-and-closeout-contract.test.ts',
   'integration/integrate/integrate-stale-state-and-stash-safety-contract.test.ts',
+  // PX-0122 region classification over disposable Git repositories only.
+  'integration/integrate/integrate-dirty-region-classification-contract.test.ts',
   'integration/rebase/rebase-before-review-contract.test.ts',
   'integration/rebase/pre-review-launcher-configuration.test.ts',
   'integration/forgejo/forgejo-sync-merged-force-push-contract.test.ts',

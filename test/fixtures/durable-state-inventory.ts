@@ -866,6 +866,34 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     classification: 'external-fact-or-intake',
     cutoverTask: 'TASK-2322.02',
   },
+  // PX-0122: the integration preflight region probe writes the three-way
+  // `git merge-file` inputs (working-tree copy, base blob, payload blob) into
+  // a private temporary directory and removes it in a finally block. The
+  // probe never reads or writes the operator's checkout; the scratch is a
+  // disposable observation of Git state, not a durable concept.
+  {
+    id: 'integrate-region-probe-scratch-write',
+    concept: 'GitObservations',
+    pathType: 'default',
+    fileLocation: 'src/adapters/git/region-merge-probe.ts',
+    operation: 'write',
+    classification: 'external-fact-or-intake',
+    cutoverTask: null,
+  },
+  // PX-0122: the post-failure stash restore writes the stash's index patch
+  // (`^1..^2`) into a private temporary directory, applies it to the landing
+  // checkout with `git apply --cached --3way`, and removes the scratch in a
+  // finally block. The scratch is a disposable carrier for a Git patch, not a
+  // durable concept.
+  {
+    id: 'integrate-stash-restore-scratch-write',
+    concept: 'GitObservations',
+    pathType: 'default',
+    fileLocation: 'src/adapters/git/stash-restore.ts',
+    operation: 'write',
+    classification: 'external-fact-or-intake',
+    cutoverTask: null,
+  },
   // -----------------------------------------------------------------------
   // Configuration — operator-authored policy
   // -----------------------------------------------------------------------

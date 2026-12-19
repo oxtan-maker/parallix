@@ -45,7 +45,7 @@ try {
       const scroller = node.lastElementChild!; scroller.scrollTop=200;
       const row = [...document.querySelectorAll<HTMLElement>('*')].find(element => element.style.overflowX === 'auto' && element.contains(node))!;
       row.scrollLeft=200;
-      return {lane:scroller.scrollTop,horizontal:row.scrollLeft,rowWidth:row.clientWidth,rowContent:row.scrollWidth,logBottom:document.querySelector('[aria-label="Operation log"]')!.getBoundingClientRect().bottom};
+      return {lane:scroller.scrollTop,horizontal:row.scrollLeft,rowWidth:row.clientWidth,rowContent:row.scrollWidth,logBottom:document.querySelector('[aria-label="Activity"]')!.getBoundingClientRect().bottom};
     });
     assert.equal(geometry.lane,200);
     if(viewport.width===800) assert.ok(geometry.horizontal>0);
@@ -69,8 +69,8 @@ try {
     await page.keyboard.press('Escape');
     assert.match(await selected.locator('footer [role="status"]').innerText(),/Cancelled/);
     // Timestamp uses native summary semantics rather than a custom button.
-    const summary=page.locator('[aria-label="Operation log"] summary');
-    await summary.click(); assert.match(await page.locator('[aria-label="Operation log"]').innerText(),/source: 2026-10-20T08:09:10Z/);
+    const summary=page.locator('[aria-label="Activity"] summary');
+    await summary.click(); assert.match(await page.locator('[aria-label="Activity"]').innerText(),/source: 2026-10-20T08:09:10Z/);
     await page.screenshot({path:`/tmp/board-manual-${viewport.width}.png`});
     console.log(JSON.stringify({viewport,geometry,observed:'lane/viewport scrolling, done disclosure, red blocked/failed borders, two-stage cancel and local timestamp disclosure pass'}));
     await fixture.render(webProjection.snapshot(makeProjection()));

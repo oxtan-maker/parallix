@@ -96,7 +96,7 @@ async function reportFailedStartReviewPreparation(start: Start, implementer: str
     return;
   }
   out.emit({ kind: "review-preparation-failed", branch: ports.branch, error: reviewPreparation.error });
-  out.emit({ kind: 'start-guidance', slug: slug });
+  if (reviewPreparation.failureReason?.source !== 'forgejo') { out.emit({ kind: 'start-guidance', slug }); }
 }
 
 /**

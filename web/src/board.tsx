@@ -87,6 +87,7 @@ function useBoardModel(snapshot: WebBoardSnapshot, onRefresh: () => Promise<void
   const [view, setView] = useState<BoardView>('board');
   const [pendingCommands, setPendingCommands] = useState<PendingCommands>(new Map());
   const [outcomes, setOutcomes] = useState<ReadonlyMap<string, string>>(new Map());
+  const [resultRevision, setResultRevision] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dragged, setDragged] = useState<WebMissionCard | null>(null);
   const [terminalMission, setTerminalMission] = useState<string | null>(null);
@@ -117,10 +118,13 @@ function useBoardModel(snapshot: WebBoardSnapshot, onRefresh: () => Promise<void
   useEffect(() => () => { mounted.current = false; }, []);
   const publishPending = () => { if (mounted.current) { setPendingCommands(new Map(pendingRef.current)); } };
   const publishOutcome = (missionId: string, text: string) => {
-    if (mounted.current) { setOutcomes((current) => new Map(current).set(missionId, text)); }
+    if (mounted.current) {
+      setOutcomes((current) => { const next = new Map(current); next.delete(missionId); return next.set(missionId, text); });
+      setResultRevision((current) => current + 1);
+    }
   };
   const clearOutcome = (missionId: string) => {
-    if (mounted.current) { setOutcomes((current) => { const next = new Map(current); next.delete(missionId); return next; }); }
+    if (mounted.current) { setOutcomes((current) => { if (!current.has(missionId)) { return current; } const next = new Map(current); next.delete(missionId); return next; }); }
   };
   const moveSelection = (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
@@ -131,7 +135,7 @@ function useBoardModel(snapshot: WebBoardSnapshot, onRefresh: () => Promise<void
       setTerminalMission(target.dataset.boardCard ?? null);
       return;
     }
-    if (target.closest('button,a,summary,details,input,textarea,select,[role="button"]')) { return; }
+    if (target.closest('button,a,summary,details,input,textarea,select,[role="button"],[data-board-activity]')) { return; }
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') { return; }
     const cards = [...(root.current?.querySelectorAll<HTMLElement>('[data-board-card]') ?? [])];
     if (cards.length === 0) { return; }
@@ -176,7 +180,7 @@ function useBoardModel(snapshot: WebBoardSnapshot, onRefresh: () => Promise<void
     const card = (event.target as HTMLElement).closest<HTMLElement>('[data-board-card]');
     if (card !== null) { terminalOpener.current = card; setSelectedId(card.dataset.boardCard ?? null); setTerminalMission(card.dataset.boardCard ?? null); }
   };
-  return { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal };
+  return { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, resultRevision, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal };
 }
 
 function BoardCancellation({ cancelPrompt, setCancelPrompt, snapshot, outcomes, pendingRef, publishOutcome, dispatch }: Pick<ReturnType<typeof useBoardModel>, 'cancelPrompt' | 'setCancelPrompt' | 'outcomes' | 'pendingRef' | 'publishOutcome' | 'dispatch'> & { snapshot: WebBoardSnapshot }) {
@@ -222,7 +226,7 @@ cancelPrompt !== null && (
 }
 
 export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onRefresh: () => Promise<void> }) {
-  const { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal } = useBoardModel(snapshot, onRefresh);
+  const { root, moveSelection, selectTerminal, pressedAction, publishOutcome, view, setView, setCreateFrom, selectedId, pendingCommands, setSelectedId, open, startDrag, dropAction, canDrop, cancelPrompt, setCancelPrompt, outcomes, resultRevision, pendingRef, dispatch, editRequest, setEditRequest, createFrom, closeCreate, terminalMission, closeTerminal } = useBoardModel(snapshot, onRefresh);
   const { clearingBlock, clearError, confirmClear } = useRuntimeBlockClear(onRefresh);
   // The historical analytics family is read on its own path, off the workflow
   // observation, and renders with its own freshness (TASK-2854.04).
@@ -319,8 +323,7 @@ export function Board({ snapshot, onRefresh }: { snapshot: WebBoardSnapshot; onR
         />
       )}
       {terminalMission !== null && <MissionHistory missionId={terminalMission} onClose={closeTerminal} />}
-      {[...outcomes.entries()].filter(([missionId]) => !visibleIds.has(missionId)).map(([missionId, outcome]) => <p key={missionId} data-command-fallback={missionId} role="status" aria-live="polite" style={{ margin: `0 ${SPACE.xl}px ${SPACE.lg}px`, color: MODAL.muted, overflowWrap: 'anywhere' }}>{missionId}: {outcome}</p>)}
-      <OperationLog snapshot={snapshot} />
+      <OperationLog snapshot={snapshot} published={resultRevision} results={[...outcomes.entries()].reverse().map(([missionId, text]) => [missionId, text, visibleIds.has(missionId)] as const)} />
       </>}
     </div>
     </AgentMenuContext.Provider>

@@ -27,6 +27,7 @@ export interface PreflightOptions {
   resolveTokenFileFn?: IntegrateForgejoPort['resolveTokenFile'];
   detectRebaseStateFn?: IntegrateGitPort['detectRebaseState'];
   getUnresolvedIndexConflictsFn?: IntegrateCheckoutPort['getUnresolvedIndexConflicts'];
+  regionMergeIsCleanFn?: IntegrateCheckoutPort['regionMergeIsClean'];
   findMissionDocInBranchesFn?: IntegrateMissionPathsPort['findMissionDocInBranches'];
   conventionalWorktreePathFn?: IntegrateMissionPathsPort['conventionalWorktreePath'];
   isForgejoReviewEnabledFn?: (_rootDir: string) => boolean;
@@ -152,17 +153,18 @@ class IntegrationPreflight {
       resolveTokenFileFn = this.ports.forgejo.resolveTokenFile,
       detectRebaseStateFn = this.ports.git.detectRebaseState,
       getUnresolvedIndexConflictsFn = this.ports.checkout.getUnresolvedIndexConflicts,
+      regionMergeIsCleanFn = this.ports.checkout.regionMergeIsClean,
       findMissionDocInBranchesFn = this.missionPaths.findMissionDocInBranches,
       conventionalWorktreePathFn = this.missionPaths.conventionalWorktreePath,
       isForgejoReviewEnabledFn = this.ports.productConfig.isForgejoReviewEnabled,
       gitFn = this.ports.git.git,
       log = fmt.log.plain,
     } = options;
-    return { readTokenFn, resolveTokenFileFn, detectRebaseStateFn, getUnresolvedIndexConflictsFn, findMissionDocInBranchesFn, conventionalWorktreePathFn, isForgejoReviewEnabledFn, gitFn, log };
+    return { readTokenFn, resolveTokenFileFn, detectRebaseStateFn, getUnresolvedIndexConflictsFn, regionMergeIsCleanFn, findMissionDocInBranchesFn, conventionalWorktreePathFn, isForgejoReviewEnabledFn, gitFn, log };
   }
 
   printIntegrationPreflight(context: IntegrationContext, options: PreflightOptions = {}) {
-    const { readTokenFn, resolveTokenFileFn, detectRebaseStateFn, getUnresolvedIndexConflictsFn, findMissionDocInBranchesFn, conventionalWorktreePathFn, isForgejoReviewEnabledFn, gitFn, log } = this.resolvedOptions(options);
+    const { readTokenFn, resolveTokenFileFn, detectRebaseStateFn, getUnresolvedIndexConflictsFn, findMissionDocInBranchesFn, conventionalWorktreePathFn, isForgejoReviewEnabledFn, gitFn, regionMergeIsCleanFn, log } = this.resolvedOptions(options);
     // A null/undefined slug means the caller failed to resolve a real mission
     // before building preflight context. Fail loudly here instead of letting
     // "null" leak into operator-facing branch/path expectations below.
@@ -206,7 +208,7 @@ class IntegrationPreflight {
       log(fmt.status('WARN', `${context.taskAssigneeWarning}`));
     }
 
-    checkIntegrationCheckout(report, context, this.ports, { baseWorktree, baseBranch, detectRebaseStateFn, getUnresolvedIndexConflictsFn, gitFn, conventionalWorktreePathFn });
+    checkIntegrationCheckout(report, context, this.ports, { baseWorktree, baseBranch, detectRebaseStateFn, getUnresolvedIndexConflictsFn, regionMergeIsCleanFn, gitFn, conventionalWorktreePathFn });
 
     report.detail('Forgejo configuration: allow_manual_merge assumed enabled');
 

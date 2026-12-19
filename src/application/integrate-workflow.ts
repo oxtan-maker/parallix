@@ -21,13 +21,15 @@ import { liveMissionExecutionContext } from './ports/mission-execution-context.j
  * module is imported here (ADR 0037, ADR 0051).
  */
 import * as fmt from './presentation/cli-format.js';
-import { backlogMirrorOwnership, missionId } from '../domain/mission.js';
+import { missionId } from '../domain/mission.js';
 import { integrationRepairNeedsReview } from './integration-repair-review.js';
 import { publishIntegrationApproval, evaluateTaskStatusForIntegration, recoveryEstablishesApproval, resolveAuthoritativeApprovalAt } from './integrate/approval.js';
 import { createIntegrationContextBuilder } from './integrate/context.js';
 import { createIntegrationGateStep, type IntegrateSeams } from './integrate/gates.js';
 import { createMissionLanding } from './integrate/landing.js';
 import { createIntegrationPreflight } from './integrate/preflight.js';
+import { revalidateDirtyPreservationOrThrow } from './integrate/dirty-preservation-revalidation.js';
+import { createMissionAuthorityAdmission } from './integrate/mission-authority-admission.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
 import { createHeadResolution } from './integrate/head-resolution.js';
@@ -98,7 +100,11 @@ export function createIntegrateWorkflow(ports: IntegrateWorkflowPorts) {
 
 class IntegrateWorkflow {
   private readonly dependencies: ReturnType<typeof composeIntegrateWorkflowDependencies>;
-  constructor(ports: IntegrateWorkflowPorts) { this.dependencies = composeIntegrateWorkflowDependencies(ports); }
+  private readonly authority: ReturnType<typeof createMissionAuthorityAdmission>;
+  constructor(ports: IntegrateWorkflowPorts) {
+    this.dependencies = composeIntegrateWorkflowDependencies(ports);
+    this.authority = createMissionAuthorityAdmission(ports.landing, ports.git.git);
+  }
 
   /** Reconcile an already-landed squash through the lifecycle owner (TASK-2517). */
   async recoverLandedCloseout(slug: string, missionServices: IntegrationMissionServices, execution: MissionExecutionContext,
@@ -139,46 +145,6 @@ class IntegrateWorkflow {
       },
     );
     return 0;
-  }
-
-  /**
-   * Read the authoritative Mission (SQLite) and fold its lifecycle facts into
-   * the context. Database unavailability fails the operation (fail-closed).
-   */
-  async loadMissionAuthority(slug: string, context: IntegrationContext, missionServices: IntegrationMissionServices) {
-    const missionLoad = await missionServices.store.load(missionId(slug));
-    if (missionLoad.kind === 'unavailable') {
-      throw abortWith(this.dependencies.landing, `Mission store unavailable: ${missionLoad.reason}. Integration cannot proceed on legacy files.`);
-    }
-    if (missionLoad.kind === 'missing') {
-      throw abortWith(this.dependencies.landing, `Mission ${missionId(slug)} not found in SQLite. Materialize through the intake boundary before integration.`);
-    }
-    const { mission } = missionLoad;
-    context.mirrorOwnership = backlogMirrorOwnership(mission);
-    context.missionStatus = mission.status;
-    context.missionBrief = mission.brief ?? null;
-    context.missionLabels = mission.labels;
-    context.recordedContract = Boolean(mission.brief);
-    context.missionReview = mission.review;
-    context.missionVersion = missionLoad.version;
-    if (context.approval.ok !== true && mission.review?.rounds.at(-1)?.decision?.kind === 'approved') {
-      // Recovery accepts a stored approval on its own when the provider is disabled.
-      const providerDisabled = context.approval.error === 'forgejo-off';
-      context.approval = { ok: true, reviewState: 'APPROVED', source: 'mission-store', providerDisabled };
-    }
-    return missionLoad;
-  }
-
-  /** Fail closed when the revision an approval names cannot be inspected. */
-  requireReadableApprovedRevision(context: IntegrationContext, missionLoad: MissionLoadResult) {
-    const round = missionLoad?.kind === 'found' ? missionLoad.mission.review?.rounds.at(-1) : null;
-    const revision = round?.decision?.kind === 'approved' ? round.decision.revision : null;
-    if (!revision) { return; }
-    const readable = this.dependencies.ports.git.git(['-C', context.baseWorktree, 'cat-file', '-e', `${revision}^{commit}`]);
-    if (readable.status === 0) { return; }
-    throw abortWith(this.dependencies.landing,
-      `Approved revision ${revision} cannot be read; integration cannot prove approval coverage for the landing payload.`,
-      `Fetch or restore revision ${revision}, then run px review ${context.slug} to establish review for the current branch before retrying integrate.`);
   }
 
   /**
@@ -254,18 +220,41 @@ class IntegrateWorkflow {
     if (!stash?.created) { return 0; }
     const restoreResult = this.dependencies.ports.checkout.restoreMainCheckoutStash(stash);
     if (restoreResult.status === 0) { return 0; }
+    // PX-0122 F1: `pop --index` re-applies the staged diff as a patch, so it can
+    // fail on context even though the staged and payload regions are independent.
+    // Retry a three-way restore before falling through to the collision proof.
+    const retryResult = this.dependencies.ports.checkout.restoreStashAfterPatchFailure(stash);
+    if (retryResult.status === 0) {
+      fmt.log.info('[RESTORE] Restored the stashed changes through a three-way merge after the patch-context pop failure; the integration stash was retained under its integration marker for the operator to drop.');
+      return 0;
+    }
     // A stash pop can fail on a pure file-collision when a stashed untracked
     // working-tree file (e.g. a first-run config/agents.json) was committed by
     // the landed squash merge and now already exists on disk. In that case the
-    // data is preserved and the temporary stash can be dropped; only a genuine
-    // conflict (or a missing file) should fail the run.
+    // combined state is proven preserved and the run keeps its exit code; the
+    // stash is retained because no atomic ownership-checked deletion exists
+    // (PX-0122 round 5 F15) and nothing retires marker entries automatically
+    // (round 6 F15): the operator drops it after verifying the restore. Only
+    // a genuine conflict (or a missing file) should fail the run.
     const stashRootDir = stash.rootDir as string;
     if (this.dependencies.ports.checkout.maybeDropStashAfterCollision(restoreResult, stashRootDir, { expectedObjectId: stash.objectId, marker: stash.message })) {
-      fmt.log.info('[RESTORE] Stashed working-tree change was preserved on disk by the landed commit; dropped the temporary stash.');
+      fmt.log.info('[RESTORE] Stashed working-tree change was preserved on disk by the landed commit; the temporary stash was retained under its integration marker for the operator to drop.');
       return 0;
     }
-    this.dependencies.ports.checkout.reportStashPopFailure(slug, restoreResult, { rootDir: stashRootDir, stash });
+    this.dependencies.ports.checkout.reportStashPopFailure(slug, restoreResult, { rootDir: stashRootDir, stash, retryResult });
     return 1;
+  }
+
+  /**
+   * A rebase or base refresh may have moved the landing candidate: re-prove preservation.
+   * The successful lossless live scan replaces the captured entries so the stash decision
+   * sees paths dirtied while verification or the claim was pending.
+   */
+  private revalidatePreservation(slug: string, context: IntegrationContext): void {
+    const liveEntries = revalidateDirtyPreservationOrThrow(slug, context,
+      this.dependencies.ports, reason => abortWith(this.dependencies.landing, reason));
+    context.mainDirtyEntries = liveEntries;
+    context.mainDirty = liveEntries.length > 0;
   }
 
   private async tryResumeIntegration(slug: string, request: IntegrateRequest, missionServices: IntegrationMissionServices, seams: IntegrateSeams, execution: MissionExecutionContext): Promise<0 | null> {
@@ -370,13 +359,14 @@ class IntegrateWorkflow {
       executionContext: checkouts,
       getCurrentBranchFn: () => this.dependencies.ports.git.getCurrentBranch(checkouts.missionWorktree),
     });
-    const missionLoad = await this.loadMissionAuthority(slug, context, missionServices);
+    const missionLoad = await this.authority.loadMissionAuthority(slug, context, missionServices);
     const landingBase = { baseWorktree: context.baseWorktree, baseBranch: context.baseBranch };
-    this.requireReadableApprovedRevision(context, missionLoad);
+    this.authority.requireReadableApprovedRevision(context, missionLoad);
     requireNonStaleIntegrationApproval(this.dependencies.ports, slug, context.missionWorktree, context.missionReview);
     const preflight = (phase: 'preview' | 'landing') => {
       if (dryRun === (phase === 'preview')) { this.requireIntegrationPreflight(context, options.configuration); }
     };
+    const revalidatePreservation = () => this.revalidatePreservation(slug, context);
     preflight('preview');
     const verify = (loaded: MissionLoadResult, record = false) => checkIntegrationVerification(context, loaded,
       this.dependencies.ports, missionServices.operationalHistory, options.verificationActionPolicy,
@@ -393,12 +383,13 @@ class IntegrateWorkflow {
     this.resolveMissionHead(slug, context);
 
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
+    revalidatePreservation();
 
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
     const readRecordedTests = (verified: VerifiedIntegrationCandidate) =>
       verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview);
-    let finalized = await this.loadMissionAuthority(slug, context, missionServices);
+    let finalized = await this.authority.loadMissionAuthority(slug, context, missionServices);
     let verified = await verify(finalized);
     if (!verified) { return 0; }
     let verificationEvidence = readRecordedTests(verified);
@@ -408,7 +399,8 @@ class IntegrateWorkflow {
     if (!dryRun && this.landingNeedsRebase(slug, context)) {
       fmt.log.info(`${context.baseBranch} advanced; rebasing and re-reading the recorded tests for the updated landing candidate.`);
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
-      finalized = await this.loadMissionAuthority(slug, context, missionServices);
+      revalidatePreservation();
+      finalized = await this.authority.loadMissionAuthority(slug, context, missionServices);
       verified = await verify(finalized);
       if (!verified) { return 0; }
       verificationEvidence = readRecordedTests(verified);
@@ -436,6 +428,9 @@ class IntegrateWorkflow {
         landed = await withBaseMutation(this.dependencies.ports.process, landingBase.baseWorktree, landingBase.baseBranch, async () => {
           if (this.landingNeedsRebase(slug, context)) { return false; }
           requireVerifiedHead();
+          // The claim holds: re-prove preservation against the live dirty state
+          // and the final candidate before any stash or squash write (PX-0122).
+          revalidatePreservation();
           await this.dependencies.publishMission({
             slug, context, missionServices, missionServicesFn,
             ...landingBase, seams, state, configuration: options.configuration, verifiedRevision: verified?.revision,
@@ -455,7 +450,8 @@ class IntegrateWorkflow {
       // A concurrent landing never forces an operator to restart the command.
       fmt.log.info('The base advanced before landing; reconciling and validating the updated candidate.');
       await this.rebaseForIntegration(slug, context, false, missionServicesFn);
-      verified = await verify(await this.loadMissionAuthority(slug, context, missionServices));
+      revalidatePreservation();
+      verified = await verify(await this.authority.loadMissionAuthority(slug, context, missionServices));
       if (!verified) { return 0; }
       readRecordedTests(verified);
       await this.dependencies.recoverMissionForIntegration(context, { missionServices });

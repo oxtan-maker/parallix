@@ -165,6 +165,7 @@ export interface ReviewTaskMirrorPort {
 
 /** What the review preparation mechanism observed. */
 export interface ReviewPreparationFacts {
+  readonly failureReason?: import('../../domain/failure-reason.js').FailureReason;
   readonly ok?: boolean;
   /** True only while gatekeeper pushback remains unresolved and blocks review. */
   readonly gatekeeperPushedBack?: boolean;

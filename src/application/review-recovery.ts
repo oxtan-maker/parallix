@@ -25,7 +25,7 @@ import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 export type ReviewRecoveryReason = ApprovalRecoveryRequirement
   | { readonly kind: 'contract-stop'; readonly detail: string }
   | { readonly kind: 'workflow-stopped'; readonly command: WorkflowCommand; readonly restart?: WorkflowCommand }
-  | { readonly kind: 'autonomous-budget'; readonly used: number; readonly limit: number }
+  | { readonly kind: 'autonomous-budget'; readonly used: number; readonly limit: number; readonly boardResume?: boolean }
   | { readonly kind: 'review-preparation' | 'implementation-repair' };
 
 export interface ReviewRecoveryFacts {
@@ -94,6 +94,11 @@ export function workflowApprovalRecoveryRefusal(command: WorkflowCommand, missio
   return retainedVerificationApprovalStop(enteringReview);
 }
 
+/** Active implementation repair is eligible for the Board operator allowance after settlement. */
+export function activeFixingReview(status: Mission['status'], phase: string | null | undefined): boolean {
+  return status === 'active' && phase === 'fixing';
+}
+
 /** Recovery concerns a human-stopped Review or an unsettled reviewing/fixing round. */
 export function reviewRecoveryApplies(phase: string | null | undefined, humanStop: string | null | undefined): boolean {
   return Boolean(phase && (humanStop?.trim() || phase === 'reviewing' || phase === 'fixing'));
@@ -159,6 +164,10 @@ function assessReviewOwnership(slug: string, facts: ReviewRecoveryFacts, humanSt
 
 function settledReviewRecovery(slug: string, facts: ReviewRecoveryFacts, humanStop: string | null, evidence: readonly string[]): ReviewRecovery {
   const reason = facts.reason;
+  if (!humanStop && reason?.kind === 'autonomous-budget' && reason.boardResume) {
+    return { action: 'acknowledge-and-resume', humanStop, evidence,
+      guidance: `The autonomous Review budget is exhausted (${reason.used} used, configured limit ${reason.limit}). Resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains the lifetime action count.` };
+  }
   const guidance = reason && operatorGuidance(slug, reason, humanStop);
   if (guidance) {
     return { action: 'operator-decision', humanStop, evidence, guidance,
@@ -168,15 +177,21 @@ function settledReviewRecovery(slug: string, facts: ReviewRecoveryFacts, humanSt
     return { action: 'acknowledge-and-resume', humanStop, evidence, restartCommand: 'active:execute',
       guidance: `Implementation repair can continue now that owned work has settled. Run px active ${slug}.` };
   }
+  return { action: 'acknowledge-and-resume', humanStop, evidence,
+    guidance: settledResumeGuidance(slug, humanStop, reason) };
+}
+
+function settledResumeGuidance(slug: string, humanStop: string | null, reason: ReviewRecoveryReason | null | undefined): string {
   if (humanStop && isActionLimitDetail(humanStop)) {
-    return { action: 'acknowledge-and-resume', humanStop, evidence,
-      guidance: `The autonomous Review stopped at its budget (${humanStop}). The operator can resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains prior approval and the lifetime action count.` };
+    return `The autonomous Review stopped at its budget (${humanStop}). The operator can resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains prior approval and the lifetime action count.`;
   }
-  return { action: 'acknowledge-and-resume', humanStop, evidence, guidance: humanStop
-    ? `Review stopped for human review (${humanStop}) and owned work has settled, so no further stop is required. Acknowledge the stop and resume with px review ${slug} or the board's Resume review action.`
-    : reason?.kind === 'review-preparation'
-      ? `Review preparation can continue now that owned work has settled. Run px review ${slug} or use the Board's Resume review action.`
-      : `Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review ${slug} or the board's Resume review action.` };
+  if (humanStop) {
+    return `Review stopped for human review (${humanStop}) and owned work has settled, so no further stop is required. Acknowledge the stop and resume with px review ${slug} or the board's Resume review action.`;
+  }
+  if (reason?.kind === 'review-preparation') {
+    return `Review preparation can continue now that owned work has settled. Run px review ${slug} or use the Board's Resume review action.`;
+  }
+  return `Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review ${slug} or the board's Resume review action.`;
 }
 
 function operatorGuidance(slug: string, reason: ReviewRecoveryReason, humanStop: string | null): string | null {

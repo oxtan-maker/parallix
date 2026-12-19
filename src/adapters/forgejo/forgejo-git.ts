@@ -28,82 +28,6 @@ export type CommitAncestryCheck = (commit: string, remoteRef?: string, rootDir?:
 export type CommitExistenceCheck = (commit: string, rootDir?: string) => GitResult;
 
 /**
- * @param {string} user
- * @param {string} token
- * @param {string} rootDir
- * @param {{gitRunner?: Function}} [opts]
- * @returns {{ok: boolean, skipped?: boolean, status?: number, stderr?: string, error?: string|null}}
- */
-function syncPrimaryBaseline(user: string, token: string, rootDir: string = process.cwd(), {
-  gitRunner = git
-}: { gitRunner?: GitRunner } = {}) {
-  let primaryBranchName = 'main';
-  try {
-    primaryBranchName = getPrimaryBranch(rootDir);
-  } catch (_) {
-    primaryBranchName = 'main';
-  }
-
-  const primaryExists = gitRunner(['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/heads/${primaryBranchName}`]);
-  if (primaryExists.status !== 0) {return { ok: true, skipped: true };}
-
-  const remoteUrl = authenticatedReviewUrl(user, token, rootDir);
-  // Force-push: the review remote's primary branch is a server-side mirror of our
-  // local primary that we intentionally overwrite to keep the review baseline in
-  // sync. Without --force a diverged remote primary (rebases, amended baseline
-  // commits) rejects this as a non-fast-forward, aborting the sync and breaking
-  // the review loop. See missions/architecture migration "Required Forgejo fix".
-  const result = gitRunner(['-C', rootDir, 'push', '--force', remoteUrl, `${primaryBranchName}:${primaryBranchName}`], {
-    stdio: 'pipe'
-  });
-
-  return {
-    ok: result.status === 0,
-    status: result.status,
-    stderr: result.stderr,
-    error: result.status === 0 ? null : `${result.stderr || 'git push failed'}${result.error ? ` (${result.error.message})` : ''}`
-  };
-}
-
-/**
- * @param {string} baseBranch
- * @param {string} user
- * @param {string} token
- * @param {string} rootDir
- * @param {{gitRunner?: Function}} [opts]
- * @returns {{ok: boolean, status?: number, stderr?: string, error?: string|null}}
- */
-function ensureRemoteBaseBranch(baseBranch: string, user: string, token: string, rootDir: string = process.cwd(), {
-  gitRunner = git
-}: { gitRunner?: GitRunner } = {}) {
-  // A feature-branch mission opens its PR against a non-primary base branch.
-  // syncPrimaryBaseline only mirrors the primary branch, so the PR base would
-  // not exist on the review remote and PR creation would fail server-side.
-  // Mirror the local feature base branch here before the PR is opened.
-  /** @type {{status: number}} */
-  const exists = gitRunner(['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]);
-  if (exists.status !== 0) {
-    return { ok: false, error: `PR base branch ${baseBranch} does not exist locally` };
-  }
-
-  const remoteUrl = authenticatedReviewUrl(user, token, rootDir);
-  // Force-push for the same reason syncPrimaryBaseline force-pushes the primary
-  // branch: the review remote's copy is an intentional server-side mirror of our
-  // local branch. A diverged remote (e.g. from a prior sub-mission integration)
-  // would otherwise reject a fast-forward push and break PR creation.
-  const result = gitRunner(['-C', rootDir, 'push', '--force', remoteUrl, `${baseBranch}:${baseBranch}`], {
-    stdio: 'pipe'
-  });
-
-  return {
-    ok: result.status === 0,
-    status: result.status,
-    stderr: result.stderr,
-    error: result.status === 0 ? null : `${result.stderr || 'git push failed'}${result.error ? ` (${result.error.message})` : ''}`
-  };
-}
-
-/**
  * @param {string} sourceRef
  * @param {string} destinationRef
  * @param {string} rootDir
@@ -132,7 +56,11 @@ function pushReviewRef(sourceRef: string, destinationRef: string, rootDir: strin
   if (result.status !== 0 && forceWithLease) {
     result = annotateLeaseFailure(result, destinationRef, lease, rootDir, remote);
   }
-  writeReviewPushOutput(result);
+  writeReviewPushOutput({
+    ...result,
+    stdout: withoutPushToken(result.stdout, token),
+    stderr: withoutPushToken(result.stderr, token)
+  });
   return result;
 }
 
@@ -187,6 +115,10 @@ function finishSymbolicReviewTracking(branch: string, scratch: string, rootDir: 
   } catch {
     process.stderr.write(`warning: could not finish review tracking update for ${target}\n`);
   }
+}
+
+function withoutPushToken(output: string, token: string | null | undefined): string {
+  return token ? output.replaceAll(token, '[redacted]') : output;
 }
 
 function writeReviewPushOutput(result: GitResult): void {
@@ -330,15 +262,16 @@ function deleteReviewRef(branch: string, rootDir: string = process.cwd(), option
   return result;
 }
 
-/**
- * Reconcile the Forgejo review mirror with the local base before landing (TASK-2520).
- * A divergent base can be replaced when a clean merge produces the local tree.
- * Pin the force push to the fetched SHA so a concurrent ref update rejects it.
- */
-function reconcileForgejoBase({
-  primaryBranch, rootDir, forgejoUser, token, gitFetch, gitRunner, gitPush, log
-}: {
-  primaryBranch: string;
+type ReconcileBasePolicy = 'landing' | 'pr-creation';
+
+type ReconcileForgejoBaseResult =
+  | { ok: true, action: 'unchanged' | 'fast-forward' | 'force-with-lease', oldSha: string, newSha: string, diagnostic: string }
+  | { ok: true, action: 'created', newSha: string }
+  | { ok: false, error: 'diverged-with-unique-content', remoteSha: string, localSha: string, diagnostic: string }
+  | { ok: false, error: 'forgejo-base-fetch-failed' | 'forgejo-base-sha-unresolved' | 'forgejo-base-push-failed' | 'forgejo-base-containment-failed', raw?: string, diagnostic: string, leaseRaced?: boolean };
+
+type ReconcileForgejoBaseParams = {
+  branch: string;
   rootDir: string;
   forgejoUser: string | undefined;
   token: string | undefined;
@@ -346,84 +279,188 @@ function reconcileForgejoBase({
   gitRunner: typeof git;
   gitPush: typeof pushReviewRef;
   log: ForgejoLogFn;
-}):
-  | { ok: true, action: 'unchanged' | 'fast-forward' | 'force-with-lease', oldSha: string, newSha: string, diagnostic: string }
-  | { ok: true, action: 'created', newSha: string }
-  | { ok: false, error: 'diverged-with-unique-content', remoteSha: string, localSha: string, diagnostic: string }
-  | { ok: false, error: 'forgejo-base-fetch-failed' | 'forgejo-base-sha-unresolved' | 'forgejo-base-push-failed' | 'forgejo-base-containment-failed', raw?: string, diagnostic: string } {
-  const remoteRef = `refs/remotes/review/${primaryBranch}`;
-  const destination = `refs/heads/${primaryBranch}`;
+  policy?: ReconcileBasePolicy;
+  configuration?: ParallixConfiguration;
+};
+
+/**
+ * Reconcile the Forgejo review mirror with the local base before landing (TASK-2520)
+ * or before PR creation. A divergent base can be replaced when a clean merge
+ * produces the local tree, and PR creation overwrites unique Forgejo content
+ * on operator policy. Pin every force push to the fetched SHA so a concurrent
+ * ref update rejects it.
+ */
+function reconcileForgejoBase(params: ReconcileForgejoBaseParams): ReconcileForgejoBaseResult {
+  const { branch, log, policy = 'landing' } = params;
+  // PR creation re-fetches and retries a raced lease until a stable base
+  // accepts the pinned update; it has no exhaustion refusal because a diverged
+  // base holding unique content must never block PR creation. Landing makes
+  // one attempt and surfaces any race as a failure.
+  for (let attempt = 1; ; attempt += 1) {
+    const result = reconcileForgejoBaseAttempt(params);
+    const leaseRaced = !result.ok && 'leaseRaced' in result && result.leaseRaced === true;
+    if (!leaseRaced || policy !== 'pr-creation') {
+      return result;
+    }
+    log(`Forgejo ${branch} lease raced during reconcile; re-fetching and retrying (attempt ${attempt + 1})...`);
+  }
+}
+
+type ResolvedBaseShas =
+  | { ok: true; missing: boolean; localSha: string; fetchedSha: string }
+  | { ok: false; result: ReconcileForgejoBaseResult };
+
+function resolveBaseShas(params: Pick<ReconcileForgejoBaseParams, 'branch' | 'rootDir' | 'forgejoUser' | 'token' | 'gitFetch' | 'gitRunner' | 'configuration'>): ResolvedBaseShas {
+  const { branch, rootDir, forgejoUser, token, gitFetch, gitRunner, configuration } = params;
+  const remoteRef = `refs/remotes/review/${branch}`;
   // Refresh our view of Forgejo's base before reading or leasing it.
-  const fetchResult = gitFetch(primaryBranch, rootDir, { user: forgejoUser, token });
+  const fetchResult = gitFetch(branch, rootDir, { user: forgejoUser, token, configuration });
   const missing = fetchResult.status !== 0 && isMissingRemoteRef(fetchResult);
   if (fetchResult.status !== 0 && !missing) {
-    return { ok: false, error: 'forgejo-base-fetch-failed', raw: pushOutput(fetchResult), diagnostic: `Could not fetch Forgejo ${primaryBranch} to reconcile its base: ${pushOutput(fetchResult)}` };
+    return { ok: false, result: { ok: false, error: 'forgejo-base-fetch-failed', raw: pushOutput(fetchResult), diagnostic: `Could not fetch Forgejo ${branch} to reconcile its base: ${pushOutput(fetchResult)}` } };
   }
-  const localSha = (gitRunner(['-C', rootDir, 'rev-parse', primaryBranch]).stdout || '').trim();
-  if (missing && localSha) {
-    const push = gitPush(localSha, destination, rootDir, { user: forgejoUser, token });
-    return push.status === 0
-      ? { ok: true, action: 'created', newSha: localSha }
-      : { ok: false, error: 'forgejo-base-push-failed', raw: pushOutput(push), diagnostic: pushOutput(push) };
+  const localResult = gitRunner(['-C', rootDir, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`]);
+  const localSha = localResult.status === 0 ? (localResult.stdout || '').trim() : '';
+  if (!localSha) {
+    return { ok: false, result: { ok: false, error: 'forgejo-base-sha-unresolved', diagnostic: `Could not resolve the Forgejo ${branch} base SHA to reconcile it. Local branch ${branch} does not exist.` } };
   }
-  const fetchedSha = missing ? '' : (gitRunner(['-C', rootDir, 'rev-parse', remoteRef]).stdout || '').trim();
-  if (!localSha || !fetchedSha) {
-    return { ok: false, error: 'forgejo-base-sha-unresolved', diagnostic: `Could not resolve the Forgejo ${primaryBranch} base SHA to reconcile it.` };
+  if (missing) {
+    return { ok: true, missing, localSha, fetchedSha: '' };
   }
-  // Already in sync: nothing to reconcile, and the landed-commit push below is a
-  // fast-forward onto the current Forgejo base.
+  const fetchedSha = (gitRunner(['-C', rootDir, 'rev-parse', remoteRef]).stdout || '').trim();
+  if (!fetchedSha) {
+    return { ok: false, result: { ok: false, error: 'forgejo-base-sha-unresolved', diagnostic: `Could not resolve the Forgejo ${branch} base SHA to reconcile it.` } };
+  }
+  return { ok: true, missing, localSha, fetchedSha };
+}
+
+function basePushRaced(push: GitResult, fetchedSha: string, params: Omit<ReconcileForgejoBaseParams, 'gitFetch'>): boolean {
+  if (params.policy !== 'pr-creation') { return false; }
+  if (isStaleInfoPushRejection(push)) { return true; }
+  if (!/^\s*!\s*\[remote rejected\].*\((?:failed to update ref|incorrect old value provided)\)\s*$/im.test(pushOutput(push))) { return false; }
+
+  // Receive-pack also reports ref storage failures this way. Confirm that the
+  // destination moved before re-fetching and attempting reconciliation again.
+  const actual = readForgejoBaseSha(params);
+  return actual !== null && actual !== fetchedSha;
+}
+
+/** An empty SHA means the destination is missing. Null means the read failed. */
+function readForgejoBaseSha({ branch, rootDir, forgejoUser, token, configuration, gitRunner }: Pick<ReconcileForgejoBaseParams, 'branch' | 'rootDir' | 'forgejoUser' | 'token' | 'configuration' | 'gitRunner'>): string | null {
+  const remote = reviewPushRemote(forgejoUser, token, rootDir, configuration);
+  const ref = `refs/heads/${branch}`;
+  const observed = gitRunner(['-C', rootDir, 'ls-remote', '--exit-code', '--refs', remote, ref]);
+  if (observed.status === 2) { return ''; }
+  if (observed.status !== 0) { return null; }
+  const matchingRef = observed.stdout.trim().split('\n').find(line => line.endsWith(`\t${ref}`));
+  return matchingRef?.split('\t')[0] ?? '';
+}
+
+function reconcileForgejoBaseAttempt(params: ReconcileForgejoBaseParams): ReconcileForgejoBaseResult {
+  const { branch, rootDir, forgejoUser, token, gitPush, gitRunner, log, policy = 'landing', configuration } = params;
+  const shas = resolveBaseShas(params);
+  if (!shas.ok) { return shas.result; }
+  const { missing, localSha, fetchedSha } = shas;
   if (fetchedSha === localSha) {
     return { ok: true, action: 'unchanged', oldSha: fetchedSha, newSha: localSha, diagnostic: 'Forgejo base already in sync' };
   }
-  // Ancestor: Forgejo base fast-forwards to the local base — a normal push.
-  const ancestry = gitRunner(['-C', rootDir, 'merge-base', '--is-ancestor', fetchedSha, localSha]);
-  if (ancestry.status === 0) {
-    log(`Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} is an ancestor of local ${localSha.slice(0, 12)}; fast-forward push.`);
-    const push = gitPush(localSha, destination, rootDir, { user: forgejoUser, token });
-    return push.status === 0
-      ? { ok: true, action: 'fast-forward', oldSha: fetchedSha, newSha: localSha, diagnostic: `Fast-forwarded Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} to local ${localSha.slice(0, 12)}` }
-      : { ok: false, error: 'forgejo-base-push-failed', raw: pushOutput(push), diagnostic: pushOutput(push) };
+
+  let forceWithLease = false;
+  let uniqueContent = false;
+  if (!missing) {
+    const ancestry = gitRunner(['-C', rootDir, 'merge-base', '--is-ancestor', fetchedSha, localSha]);
+    forceWithLease = ancestry.status !== 0;
+    if (forceWithLease) {
+      const comparison = compareDivergedTrees({ rootDir, gitRunner, localSha, fetchedSha, ancestry, policy });
+      if (!comparison.ok) {
+        return { ok: false, error: 'forgejo-base-containment-failed', raw: comparison.raw, diagnostic: `Could not compare Forgejo ${branch} ${fetchedSha} with local ${localSha}: ${comparison.raw}` };
+      }
+      uniqueContent = comparison.uniqueContent;
+      if (uniqueContent && policy !== 'pr-creation') {
+        return {
+          ok: false,
+          error: 'diverged-with-unique-content',
+          remoteSha: fetchedSha,
+          localSha,
+          diagnostic: `Forgejo ${branch} ${fetchedSha} diverges from local ${localSha} with incoming changes or merge conflicts.`
+        };
+      }
+    }
   }
-  return reconcileDivergedForgejoBase({
-    primaryBranch, rootDir, forgejoUser, token, gitRunner, gitPush, log, localSha, fetchedSha, ancestry
+
+  const push = gitPush(localSha, `refs/heads/${branch}`, rootDir, {
+    user: forgejoUser, token, configuration,
+    ...(forceWithLease ? { forceWithLease: true, forceWithLeaseRef: `${branch}:${fetchedSha}` } : {})
   });
+  const observedSha = push.status === 0 ? readForgejoBaseSha(params) : null;
+  if (observedSha !== localSha) {
+    return basePushFailure(params, localSha, fetchedSha, push, observedSha);
+  }
+  if (missing) { return { ok: true, action: 'created', newSha: localSha }; }
+  if (uniqueContent) {
+    log(`WARNING: overwrote Forgejo ${branch} SHA ${fetchedSha} which held content absent from local ${localSha}; the overwritten SHA is ${fetchedSha}.`);
+  }
+  return {
+    ok: true,
+    action: forceWithLease ? 'force-with-lease' : 'fast-forward',
+    oldSha: fetchedSha,
+    newSha: localSha,
+    diagnostic: `Updated Forgejo ${branch} ${fetchedSha.slice(0, 12)} to local ${localSha.slice(0, 12)}`
+  };
 }
 
-function reconcileDivergedForgejoBase({
-  primaryBranch, rootDir, forgejoUser, token, gitRunner, gitPush, log, localSha, fetchedSha, ancestry
-}: Omit<Parameters<typeof reconcileForgejoBase>[0], 'gitFetch'> & {
+function basePushFailure(
+  params: ReconcileForgejoBaseParams, localSha: string, fetchedSha: string, push: GitResult, observedSha: string | null
+): ReconcileForgejoBaseResult {
+  const { branch, forgejoUser, token, configuration, policy } = params;
+  const raw = withoutPushToken(pushOutput(push), token);
+  const observed = observedSha === null ? 'ref read failed' : observedSha || 'missing ref';
+  const reason = push.status !== 0 ? 'Git push failed' : `could not confirm ${localSha} on Forgejo (observed ${observed})`;
+  const identity = forgejoUser || (token ? resolveForgejoUser(undefined, configuration) : 'Git credentials for review');
+  const retry = policy === 'pr-creation' ? 'retry PR creation' : 'rerun px integrate';
+  const detail = policy === 'pr-creation' && raw ? ` (${raw})` : '';
+  return {
+    ok: false,
+    error: 'forgejo-base-push-failed',
+    raw,
+    diagnostic: `Forgejo ${branch} reconciliation failed using ${identity}: ${reason}${detail}. Recovery: verify write access for ${identity} and any branch protection on ${branch}, then ${retry}.`,
+    leaseRaced: push.status !== 0 && basePushRaced(push, fetchedSha, params)
+  };
+}
+
+type DivergedTreeComparison =
+  | { ok: false; raw: string }
+  | { ok: true; uniqueContent: boolean };
+
+/** Compare diverged tips; PR creation treats an uncomparable pair as unique content. */
+function compareDivergedTrees({
+  rootDir, gitRunner, localSha, fetchedSha, ancestry, policy
+}: {
+  rootDir: string;
+  gitRunner: typeof git;
   localSha: string;
   fetchedSha: string;
   ancestry: GitResult;
-}): ReturnType<typeof reconcileForgejoBase> {
+  policy: ReconcileBasePolicy;
+}): DivergedTreeComparison {
   const localTree = gitRunner(['-C', rootDir, 'rev-parse', `${localSha}^{tree}`]);
   const mergedTree = gitRunner(['-C', rootDir, 'merge-tree', '--write-tree', localSha, fetchedSha]);
   const mergedSha = mergedTree.stdout.trim().split('\n', 1)[0];
   const localTreeSha = localTree.stdout.trim();
-  if (ancestry.status !== 1 || localTree.status !== 0 || !localTreeSha || !mergedSha
-    || (mergedTree.status !== 0 && mergedTree.status !== 1)) {
+  // Unrelated histories make merge-tree refuse (status 128, empty stdout).
+  // PR creation owns the remote mirror and may overwrite that content under a
+  // pinned lease; landing cannot prove containment and keeps its safety stop.
+  const mergeTreeUnavailable = mergedTree.status !== 0 && mergedTree.status !== 1;
+  const prMayOverwriteUncontained = policy === 'pr-creation' && mergeTreeUnavailable;
+  if (ancestry.status !== 1 || localTree.status !== 0 || !localTreeSha
+    || (!prMayOverwriteUncontained && (!mergedSha || mergeTreeUnavailable))) {
     const raw = [ancestry.stderr, localTree.stderr, mergedTree.stderr].filter(Boolean).join('\n').trim();
-    return { ok: false, error: 'forgejo-base-containment-failed', raw, diagnostic: `Could not compare Forgejo ${primaryBranch} ${fetchedSha} with local ${localSha}: ${raw}` };
+    return { ok: false, raw };
   }
-  if (mergedTree.status === 1 || mergedSha !== localTreeSha) {
-    return {
-      ok: false,
-      error: 'diverged-with-unique-content',
-      remoteSha: fetchedSha,
-      localSha,
-      diagnostic: `Forgejo ${primaryBranch} ${fetchedSha} diverges from local ${localSha} with incoming changes or merge conflicts.`
-    };
-  }
-  log(`Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} rewritten; its changes are contained in local ${localSha.slice(0, 12)}; force-with-lease.`);
-  const push = gitPush(localSha, `refs/heads/${primaryBranch}`, rootDir, {
-    user: forgejoUser,
-    token,
-    forceWithLease: true,
-    forceWithLeaseRef: `${primaryBranch}:${fetchedSha}`
-  });
-  return push.status === 0
-    ? { ok: true, action: 'force-with-lease', oldSha: fetchedSha, newSha: localSha, diagnostic: `Force-pushed Forgejo ${primaryBranch} ${fetchedSha.slice(0, 12)} (force-with-lease) to local ${localSha.slice(0, 12)}` }
-    : { ok: false, error: 'forgejo-base-push-failed', raw: pushOutput(push), diagnostic: pushOutput(push) };
+  return {
+    ok: true,
+    uniqueContent: prMayOverwriteUncontained || mergedTree.status === 1 || mergedSha !== localTreeSha
+  };
 }
 
 /** @param {string} commit @param {string} rootDir @returns {*} */
@@ -461,7 +498,7 @@ function isMissingRemoteRef(result: { failureReason?: unknown }): boolean {
 function isStaleInfoPushRejection(result: { status: number | null; failureReason?: unknown; stderr?: string | null; stdout?: string | null }): boolean {
   if (result.status === 0) { return false; }
   return recognizedFailureReason(result.failureReason)?.code === 'git-behind'
-    || /^\s*!\s*\[rejected\].*\((?:stale info|stale ref|fetch first)\)\s*$/im.test(pushOutput(result));
+    || /^\s*!\s*\[rejected\].*\((?:stale info|stale ref|fetch first|non-fast-forward)\)\s*$/im.test(pushOutput(result));
 }
 
 /** Ports the sync-merged flow drives. Every one is a seam a test can replace. */
@@ -506,6 +543,7 @@ type SyncMergedGitPorts = {
   rootDir: string;
   gitPush: ReviewRefPush;
   gitFetch: ReviewRefFetch;
+  configuration?: ParallixConfiguration;
   log: ForgejoLogFn;
 };
 
@@ -522,10 +560,11 @@ function resolvePrimaryBranchForSync(rootDir: string): string {
 function resolveSyncMergedPr(
   branch: string,
   token: string,
-  ports: { rootDir: string; slug: string | null; resolvePrNumber: NonNullable<SyncMergedPorts['resolvePrNumber']> }
+  slug: string | null,
+  ports: ReturnType<typeof syncMergedPorts>
 ): { ok: true; prNumber: number } | { ok: false; error: string; raw?: string } {
-  const { rootDir, slug, resolvePrNumber } = ports;
-  const prNumber = resolvePrNumber(branch, token, { slug, rootDir });
+  const { rootDir, resolvePrNumber, apiCall, configuration } = ports;
+  const prNumber = resolvePrNumber(branch, token, { slug, rootDir, apiCall, configuration });
   if (isApiErrorResult(prNumber)) {
     const apiErr = prNumber._apiError || {};
     return {
@@ -550,12 +589,12 @@ function pushLandedCommitToBase(
   mergedCommit: string,
   ports: SyncMergedGitPorts & { gitContainsCommit: CommitAncestryCheck }
 ): SyncMergedResult | null {
-  const { forgejoUser, token, rootDir, gitPush, gitFetch, gitContainsCommit, log } = ports;
+  const { forgejoUser, token, rootDir, gitPush, gitFetch, gitContainsCommit, configuration, log } = ports;
   log(`PR #${prNumber} (${branch}): pushing landed commit ${mergedCommit} to Forgejo ${primaryBranch}...`);
-  const pushMasterResult = gitPush(mergedCommit, `refs/heads/${primaryBranch}`, rootDir, { user: forgejoUser, token });
+  const pushMasterResult = gitPush(mergedCommit, `refs/heads/${primaryBranch}`, rootDir, { user: forgejoUser, token, configuration });
   if (pushMasterResult.status === 0) { return null; }
   log(`PR #${prNumber} (${branch}): ${primaryBranch} push failed; checking whether review/${primaryBranch} already contains ${mergedCommit}`);
-  const fetchMasterResult = gitFetch(primaryBranch, rootDir, { user: forgejoUser, token });
+  const fetchMasterResult = gitFetch(primaryBranch, rootDir, { user: forgejoUser, token, configuration });
   const containsResult = fetchMasterResult.status === 0
     ? gitContainsCommit(mergedCommit, `refs/remotes/review/${primaryBranch}`, rootDir)
     : { status: 1 as number | null, signal: null, stdout: '', stderr: '', error: null };
@@ -577,9 +616,9 @@ function syncMergedBranchRef(
   mergedCommit: string,
   ports: SyncMergedGitPorts
 ): SyncMergedResult | null {
-  const { forgejoUser, token, rootDir, gitPush, gitFetch, log } = ports;
+  const { forgejoUser, token, rootDir, gitPush, gitFetch, configuration, log } = ports;
   log(`PR #${prNumber} (${branch}): updating remote branch to ${mergedCommit}...`);
-  const fetchBeforePushResult = gitFetch(branch, rootDir, { user: forgejoUser, token });
+  const fetchBeforePushResult = gitFetch(branch, rootDir, { user: forgejoUser, token, configuration });
   if (fetchBeforePushResult.status === 0) {
     log(`PR #${prNumber} (${branch}): refreshed review/${branch} before branch sync`);
   } else {
@@ -587,14 +626,14 @@ function syncMergedBranchRef(
   }
 
   // The squash commit is not a descendant of the mission branch tip, so a force push is required.
-  let pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { forceWithLease: true, user: forgejoUser, token });
+  let pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { forceWithLease: true, user: forgejoUser, token, configuration });
   if (isStaleInfoPushRejection(pushBranchResult)) {
     log(`PR #${prNumber} (${branch}): branch sync rejected as stale; fetching review/${branch} and retrying`);
-    gitFetch(branch, rootDir, { user: forgejoUser, token });
-    pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { forceWithLease: true, user: forgejoUser, token });
+    gitFetch(branch, rootDir, { user: forgejoUser, token, configuration });
+    pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { forceWithLease: true, user: forgejoUser, token, configuration });
     if (isStaleInfoPushRejection(pushBranchResult)) {
       log(`PR #${prNumber} (${branch}): force-with-lease still stale; using force push for landed squash commit`);
-      pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { force: true, user: forgejoUser, token });
+      pushBranchResult = gitPush(mergedCommit, `refs/heads/${branch}`, rootDir, { force: true, user: forgejoUser, token, configuration });
     }
   }
   if (pushBranchResult.status !== 0) {
@@ -612,12 +651,11 @@ function verifyMergeState(
   branch: string,
   mergedCommit: string,
   token: string,
-  rootDir: string,
-  apiCall: ForgejoApiCall,
-  log: ForgejoLogFn,
+  ports: ReturnType<typeof syncMergedPorts>,
   statusCode: number | null
 ): SyncMergedResult {
-  const prDetails = apiCall<ForgejoPullRequest>('GET', `/pulls/${prNumber}`, token, undefined, { rootDir });
+  const { rootDir, apiCall, log, configuration } = ports;
+  const prDetails = apiCall<ForgejoPullRequest>('GET', `/pulls/${prNumber}`, token, undefined, { rootDir, configuration });
   if (!prDetails.ok) {
     return { ok: false, error: 'merge-verify-failed', prNumber, statusCode: prDetails.statusCode };
   }
@@ -650,22 +688,23 @@ function recordForgejoMerge(
   prNumber: number,
   branch: string,
   mergedCommit: string,
-  ports: { token: string; rootDir: string; apiCall: ForgejoApiCall; log: ForgejoLogFn }
+  token: string,
+  ports: ReturnType<typeof syncMergedPorts>
 ): SyncMergedResult | null {
-  const { token, rootDir, apiCall, log } = ports;
+  const { rootDir, apiCall, log, configuration } = ports;
   const mergePayload = {
     Do: 'manually-merged',
     MergeCommitID: mergedCommit,
     head_commit_id: mergedCommit,
     delete_branch_after_merge: true
   };
-  const mergeResult = apiCall('POST', `/pulls/${prNumber}/merge`, token, mergePayload, { rootDir });
+  const mergeResult = apiCall('POST', `/pulls/${prNumber}/merge`, token, mergePayload, { rootDir, configuration });
   if (mergeResult.ok) { return null; }
   if (mergeResult.statusCode !== 409 && mergeResult.statusCode !== 405) {
     return { ok: false, error: 'merge-api-failed', prNumber, statusCode: mergeResult.statusCode };
   }
   log(`PR #${prNumber} (${branch}): received ${mergeResult.statusCode}${mergeResult.statusCode === 405 ? ' Method Not Allowed' : ' Conflict'}, verifying remote commit state...`);
-  const verification = verifyMergeState(prNumber, branch, mergedCommit, token, rootDir, apiCall, log, mergeResult.statusCode);
+  const verification = verifyMergeState(prNumber, branch, mergedCommit, token, ports, mergeResult.statusCode);
   return verification.ok ? null : verification;
 }
 
@@ -688,22 +727,25 @@ function syncMergedPorts(options: SyncMergedPorts) {
 function reconcileMergedBase(prNumber: number, branch: string, primaryBranch: string, token: string, ports: ReturnType<typeof syncMergedPorts>) {
   const { rootDir, forgejoUser } = ports;
   const reconcile = reconcileForgejoBase({
-    primaryBranch,
+    branch: primaryBranch,
     rootDir,
     forgejoUser,
     token,
     gitFetch: ports.gitFetch,
     gitRunner: ports.gitRunner,
     gitPush: ports.gitPush,
-    log: ports.log
+    log: ports.log,
+    configuration: ports.configuration
   });
   if (!reconcile.ok && reconcile.error === 'diverged-with-unique-content') {
-    const diagnostic = `${reconcile.diagnostic} Refusing force push.`;
+    const diagnostic = `${reconcile.diagnostic} Refusing force push. Recovery: fetch Forgejo ${primaryBranch}, merge its unique content into local ${primaryBranch}, and retry integration.`;
     ports.log(`PR #${prNumber} (${branch}): ${diagnostic}`);
     return { ...reconcile, error: 'overwrite-refused', classification: reconcile.error, raw: diagnostic, diagnostic };
   }
   if (!reconcile.ok) {
-    ports.log(`PR #${prNumber} (${branch}): ${reconcile.diagnostic}`);
+    if (reconcile.error !== 'forgejo-base-push-failed') {
+      ports.log(`PR #${prNumber} (${branch}): ${reconcile.diagnostic}`);
+    }
     return reconcile;
   }
   if (reconcile.action === 'force-with-lease' || reconcile.action === 'fast-forward') {
@@ -714,8 +756,8 @@ function reconcileMergedBase(prNumber: number, branch: string, primaryBranch: st
 }
 
 function deleteMergedBranch(prNumber: number, branch: string, token: string, ports: ReturnType<typeof syncMergedPorts>) {
-  const { rootDir, forgejoUser } = ports;
-  const deleteResult = ports.gitDelete(branch, rootDir, { user: forgejoUser, token });
+  const { rootDir, forgejoUser, configuration } = ports;
+  const deleteResult = ports.gitDelete(branch, rootDir, { user: forgejoUser, token, configuration });
   const branchDeleted = deleteResult.status === 0;
   if (branchDeleted) {
     ports.log(`PR #${prNumber} (${branch}): remote branch deleted`);
@@ -747,7 +789,7 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
 
   const slug = branch.match(/^mission\/(task-\d+)/)?.[1] ?? null;
 
-  const target = resolveSyncMergedPr(branch, token, { rootDir, slug, resolvePrNumber: ports.resolvePrNumber });
+  const target = resolveSyncMergedPr(branch, token, slug, ports);
   if (!target.ok) {
     return target;
   }
@@ -774,20 +816,19 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   if (reconcileFailure) { return reconcileFailure; }
 
   const pushFailure = pushLandedCommitToBase(prNumber, branch, primaryBranch, mergedCommit, {
-    forgejoUser, token, rootDir,
+    forgejoUser, token, rootDir, configuration: ports.configuration,
     gitPush: ports.gitPush, gitFetch: ports.gitFetch,
     gitContainsCommit: ports.gitContainsCommit, log: ports.log
   });
   if (pushFailure) { return pushFailure; }
 
   const branchFailure = syncMergedBranchRef(prNumber, branch, mergedCommit, {
-    forgejoUser, token, rootDir, gitPush: ports.gitPush, gitFetch: ports.gitFetch, log: ports.log
+    forgejoUser, token, rootDir, configuration: ports.configuration,
+    gitPush: ports.gitPush, gitFetch: ports.gitFetch, log: ports.log
   });
   if (branchFailure) { return branchFailure; }
 
-  const mergeFailure = recordForgejoMerge(prNumber, branch, mergedCommit, {
-    token, rootDir, apiCall: ports.apiCall, log: ports.log
-  });
+  const mergeFailure = recordForgejoMerge(prNumber, branch, mergedCommit, token, ports);
   if (mergeFailure) { return mergeFailure; }
 
   const branchDeleted = deleteMergedBranch(prNumber, branch, token, ports);
@@ -800,8 +841,7 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   };
 }
 
-export { syncPrimaryBaseline };
-export { ensureRemoteBaseBranch };
+export { reconcileForgejoBase };
 export { pushReviewRef };
 export { fetchReviewBranch };
 export { resolveTrackingBranchSha };

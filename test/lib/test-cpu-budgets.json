@@ -210,7 +210,8 @@
       "integration/process/workflow-observation-isolation.test.ts": 3400,
       "integration/process/workflow-cli-exclusion.test.ts": 3400,
       "integration/test-harness/standard-analysis-tools.test.ts": 2000,
-      "integration/review/review-repair-recovery.test.ts": 3200
+      "integration/review/review-repair-recovery.test.ts": 3200,
+      "integration/integrate/integrate-dirty-region-classification-contract.test.ts": 2400
     },
     "covered": {
       "integration/cli/active-invocation-contract.test.ts": 700,
@@ -404,7 +405,8 @@
       "integration/process/workflow-observation-isolation.test.ts": 3400,
       "integration/process/workflow-cli-exclusion.test.ts": 3400,
       "integration/test-harness/standard-analysis-tools.test.ts": 2000,
-      "integration/review/review-repair-recovery.test.ts": 3400
+      "integration/review/review-repair-recovery.test.ts": 3400,
+      "integration/integrate/integrate-dirty-region-classification-contract.test.ts": 2800
     }
   }
 }

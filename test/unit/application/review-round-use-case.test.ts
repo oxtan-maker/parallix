@@ -425,3 +425,17 @@ test('invocation options cannot grant or replace the composed operator acknowled
   const direct = createReviewWorkflowAdapter({ rootDir: '/fixture', inferSlugFn: () => base.slug, operatorResume: bound, resolveExecutionContextFn: resolveExecutionContext });
   assert.equal((await direct.preflight([], { operatorResume: forged }))?.options.operatorResume, bound);
 });
+
+test('review reports a Forgejo publication refusal without suggesting a bare retry (PX-0121)', async () => {
+  const { preparationFailure } = await import('../../../src/application/review-preparation-failure.js');
+  const diagnostic = 'Forgejo PR creation/update failed: fixture publication permission denied';
+  const events: import('../../../src/application/ports/review-loop-output.js').ReviewLoopEvent[] = [];
+  const { fake, useCase } = fixture(null, true, {
+    reviewPreparation: { reviewPreparation: async () => preparationFailure(diagnostic, 'infrastructure', 'forgejo') },
+    output: { emit: event => { events.push(event); } },
+  });
+  await useCase.enter({ ...base, operatorInvocation: true });
+  assert.deepEqual(fake.exits, [1]);
+  assert.ok(events.some(event => event.kind === 'review-preparation-failed' && event.error === diagnostic));
+  assert.ok(!events.some(event => event.kind === 'start-guidance'));
+});

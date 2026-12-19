@@ -96,7 +96,7 @@ export interface IntegrateStateMapPort {
 export interface IntegrateForgejoPort {
   getPrStatus(_branch: string, _rootDir: string, _options: Record<string, unknown>): IntegrationPullRequest;
   getLatestReviewDecision(_branch: string, _options: Record<string, unknown>): IntegrationApproval;
-  syncMerged(_branch: string, _commit: string, _options: Record<string, unknown>): { ok: boolean; statusCode?: number | null; error?: string; raw?: string };
+  syncMerged(_branch: string, _commit: string, _options: Record<string, unknown>): { ok: boolean; statusCode?: number | null; error?: string; raw?: string; diagnostic?: string };
   readToken(_user: string): string | null;
   resolveTokenFile(_user: string): string | null;
   listOpenPrsForSlug(_baseSlug: string, _token: string): Array<{ head: string; number?: number; html_url?: string }>;
@@ -249,11 +249,16 @@ export interface IntegrateGatesPort {
 export interface IntegrateCheckoutPort {
   stashMainCheckoutIfNeeded(_options: { slug: string; dirtyEntries: string[]; rootDir: string }): IntegrationStash | null;
   restoreMainCheckoutStash(_stash: IntegrationStash): IntegrateCommandResult;
+  /** PX-0122 F1: three-way retry when `stash pop --index` failed on patch context, not conflict. */
+  restoreStashAfterPatchFailure(_stash: IntegrationStash): IntegrateCommandResult;
+  /** PX-0122 F15: certify a failed pop's stash as preserved; the stash is retained, never ordinally dropped. */
   maybeDropStashAfterCollision(_restoreResult: IntegrateCommandResult, _rootDir: string, _options?: { expectedObjectId?: string; marker?: string }): unknown;
-  reportStashPopFailure(_slug: string, _restoreResult: IntegrateCommandResult, _options: { rootDir: string; stash?: IntegrationStash }): void;
+  reportStashPopFailure(_slug: string, _restoreResult: IntegrateCommandResult, _options: { rootDir: string; stash?: IntegrationStash; retryResult?: IntegrateCommandResult }): void;
   prepareNoisePatchForSquash(_rootDir: string, _options: { gitRunner: IntegrateGitRunner }): { ok: boolean; error?: string; patchPath?: string | null; cleanup?: () => void };
   restoreNoisePatchAfterSquash(_rootDir: string, _patchPath: string, _options: { gitRunner: IntegrateGitRunner }): { ok: boolean; error?: string };
   getUnresolvedIndexConflicts(_rootDir: string): { ok: boolean; error?: string; files: string[] };
+  /** PX-0122 region probe: whether a dirty same-file edit merges cleanly against the landing payload. */
+  regionMergeIsClean(_rootDir: string, _ancestorSpec: string | null, _missionSpec: string, _filePath: string, _staged: boolean): boolean;
   areAllBacklogOnlyConflicts(_files: string[]): boolean;
   findExistingSquashCommit(_rootDir: string, _slug: string): string | null;
   findLandedSquashOnBaseBranch(_rootDir: string, _slug: string,
@@ -267,7 +272,7 @@ export interface IntegrateLandingPort {
   createAbort(_reason?: string): Error;
   isAbort(_error: unknown): boolean;
   classifyHookFailure(_result: { failureReason?: unknown }): { isHookFailure: boolean; hookType: string | null };
-  reportSyncMergedFailure(_syncResult: { statusCode?: number | null; error?: string; raw?: string }): void;
+  reportSyncMergedFailure(_syncResult: { statusCode?: number | null; error?: string; raw?: string; diagnostic?: string }): void;
   resolveForgejoUserForIntegration(_taskAssignee: string | null): { forgejoUser: string | null; warning: string | null };
   isNoMergeToAbortResult(_result: IntegrateCommandResult): boolean;
   persistLandedIntegrationOrAbort(_slug: string, _commit: string, _missionServices: IntegrationMissionServices, _options: { rootDir: string; landedRecovery?: boolean }): Promise<unknown>;

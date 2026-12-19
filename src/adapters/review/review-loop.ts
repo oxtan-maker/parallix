@@ -58,7 +58,7 @@ import { createGitChangeIdentity } from '../git/change-identity.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
 import { missionApprovalCoverage } from '../../application/approval-coverage.js';
 import { persistedReviewerOutcome } from '../../application/review-loop/reviewer-outcome.js';
-import { recoverReviewPublications } from './review-workflow-posting.js';
+import { recoverReviewPublications } from './review-publication-recovery.js';
 import { reviewStartObservationBinding, type ReviewStartObservationBindings } from './review-start-observation.js';
 import { reviewControllerLock, unavailableActionHistory } from './review-loop-runtime-guards.js';
 import { createReviewProviderPort } from './review-provider-port.js';

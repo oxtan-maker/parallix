@@ -1,8 +1,8 @@
 ---
 id: TASK-2899
 title: Make the suite-watchdog regression wait for descendant startup
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-10 09:09'
 labels:
   - bug
@@ -12,6 +12,11 @@ references:
   - test/integration/test-harness/unit-test-timeout-guard.test.ts
 priority: high
 ---
+
+## Fallback: PR submitted as magnus
+
+Original user: opencode
+Bootstrap failure reason: unknown
 
 ## Description
 

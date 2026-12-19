@@ -77,6 +77,7 @@ export interface ReviewProjectionFact {
   readonly approval: { subject: ReviewedRevision; approvedAt: string | null } | null;
   /** Why this mission's review history could not be read; scoped to the mission, never the board. */
   readonly unreadable?: string;
+  readonly publicationError?: string;
 }
 
 export type { GateReadAdapter } from './gate-observation.js';
@@ -427,7 +428,7 @@ export class BoardProjectionBuilder {
       currentWork: work.currentWork,
       activityOperationId: work.operationId,
       liveSession,
-      blockingReason: contractStop ?? work.blockingReason ?? reviewFact.unreadable ?? null,
+      blockingReason: contractStop ?? reviewFact.publicationError ?? work.blockingReason ?? reviewFact.unreadable ?? null,
       blockerRequiresOperator: contractStop !== null,
       flags: [],
       ...this.approvalFacts(projectedMission),

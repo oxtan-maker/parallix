@@ -8,6 +8,10 @@ import { forgejoApiFixture } from '../../../fixtures/forgejo-api.js';
 // TASK-2587: provider approval identity must be configured independently from authentication.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { mkdtemp } from '../../../helpers/temp-dir.js';
+import { loadPhaseGates, loadRequirePreIntegration } from '../../../../src/adapters/config/repository-gates.js';
 import { getLatestReviewDecision } from '../../../../src/adapters/forgejo/forgejo.js';
 import { publishIntegrationApproval, evaluateTaskStatusForIntegration, recoveryEstablishesApproval } from '../../../../src/application/integrate/approval.js';
 import { createMissionRecovery } from '../../../../src/application/integrate/recovery.js';
@@ -611,22 +615,70 @@ test('provider-disabled dry-run reports shortcut validation instead of claiming 
   assert.doesNotMatch(result.message, /recovery would move the Mission to integration/);
 });
 
-test('shortcut refusal names gate configuration when no test action can be recorded (TASK-2859.16 review)', async () => {
-  const initial = shortcutMission('task-2859-no-gates');
-  const store = inMemoryTransitionStore(initial);
-  const errors: string[] = [], original = console.error;
-  console.error = (...values: unknown[]) => { errors.push(values.join(' ')); };
+test('shortcut admits an agent-approved candidate when gates are omitted or preIntegration is empty (px-0119)', async () => {
+  for (const [name, config] of [
+    ['omitted adapters.gates', { adapters: {} }],
+    ['empty preIntegration list', { adapters: { gates: { preIntegration: [] } } }],
+  ] as const) {
+    const root = mkdtemp('px-0119-gates-');
+    try {
+      writeFileSync(join(root, 'workflow.config.json'), JSON.stringify(config));
+      let gateReads = 0;
+      const gates = {
+        loadPhaseGates: () => loadPhaseGates(root, 'preIntegration'),
+        loadRequirePreIntegration: () => loadRequirePreIntegration(root),
+        readGateRun: () => { gateReads++; return null; },
+      };
+      const slug = `px-0119-${name.replace(/[^a-z]+/gi, '-').toLowerCase()}`;
+      const initial = shortcutMission(slug);
+      const dryRun = await admission('dry-run', initial, { gates });
+      assert.equal(dryRun.refused, false, `${name}: dry run refused: ${dryRun.reason}`);
+      assert.deepEqual([dryRun.submissions, dryRun.events, dryRun.status], [0, 0, 'review'],
+        `${name}: dry run admits without recording approval or changing lanes`);
+      const realRun = await admission('real', initial, { gates });
+      assert.equal(realRun.refused, false, `${name}: real run refused: ${realRun.reason}`);
+      assert.deepEqual([realRun.submissions, realRun.events, realRun.status], [1, 1, 'integration'],
+        `${name}: real operator integration records approval and moves to integration`);
+      assert.equal(gateReads, 0, `${name}: an empty plan never reads a gate run receipt`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('an empty gate plan still refuses stale agent review and mandatory gates (px-0119)', async () => {
+  const root = mkdtemp('px-0119-refusals-');
   try {
-    await assert.rejects(runOperatorIntegrationApproval(
-      integrationContext({ slug: 'task-2859-no-gates', missionStatus: 'review', missionReview: initial.review }),
-      await store.load(initial.id), integrationServices({ store, lifecycle: new MissionLifecycleService(store) }),
-      shortcutPorts({ gates: { loadPhaseGates: () => [] } }),
-    ), /integration aborted/);
-  } finally { console.error = original; }
-  assert.match(errors.join('\n'), /no preIntegration gates are configured/);
-  assert.match(errors.join('\n'), /after configuring integration tests/i);
-  assert.doesNotMatch(errors.join('\n'), /--dry-run to produce current test evidence/);
-  assert.equal(store.events.length, 0);
+    writeFileSync(join(root, 'workflow.config.json'), JSON.stringify({ adapters: { gates: { preIntegration: [] } } }));
+    let gateReads = 0;
+    const emptyGates = {
+      loadPhaseGates: () => loadPhaseGates(root, 'preIntegration'),
+      loadRequirePreIntegration: () => loadRequirePreIntegration(root),
+      readGateRun: () => { gateReads++; return null; },
+    };
+    for (const [name, mission, expected] of [
+      ['missing agent review', fixtureMission('px-0119-missing-review', { status: 'review', assignee: agentFamily('codex'), review: null }), /needs current agent review/],
+      ['stale agent review', shortcutMissionAtDecision('px-0119-stale-review', 'b'.repeat(40)), /needs current agent review/],
+    ] as const) {
+      const result = await admission('real', mission, { gates: emptyGates });
+      assert.equal(result.refused, true, name);
+      assert.match(result.reason, expected, name);
+      assert.deepEqual([result.submissions, result.events, result.status], [0, 0, mission.status], `${name}: no approval or lane change`);
+    }
+    writeFileSync(join(root, 'workflow.config.json'),
+      JSON.stringify({ adapters: { gates: { requirePreIntegration: true, preIntegration: [] } } }));
+    const mandatory = await admission('dry-run', shortcutMission('px-0119-mandatory'), { gates: {
+      loadPhaseGates: () => loadPhaseGates(root, 'preIntegration'),
+      loadRequirePreIntegration: () => loadRequirePreIntegration(root),
+      readGateRun: () => { gateReads++; return null; },
+    } });
+    assert.equal(mandatory.refused, true);
+    assert.match(mandatory.reason, /Integration tests are mandatory.*adapters\.gates\.requirePreIntegration/);
+    assert.deepEqual([mandatory.submissions, mandatory.events, mandatory.status], [0, 0, 'review']);
+    assert.equal(gateReads, 0, 'no empty plan reads a gate run receipt');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('the existing integration claim serializes concurrent shortcut approval writes (TASK-2859.16)', { timeout: 400 }, async () => {

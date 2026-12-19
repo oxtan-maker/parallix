@@ -13,6 +13,7 @@ import { integrationStashMarker } from '../../../application/integrate/base-work
 import { findResponsibleStash, pausedRebaseGuidance, quoteShellWord, receivingCheckoutLine, stashCleanupGuidance, unresolvedIndexGuidance } from '../../../application/integrate/checkout-recovery-guidance.js';
 import type { IntegrationStash } from '../../../application/ports/integration-records.js';
 import { isLandedSquashMessage, parseCommitMessageRecords } from './landed-squash.js';
+import { stashPreservedAfterCollision } from '../../git/stash-restore.js';
 
 export { findExistingSquashCommit, findLandedSquashOnBaseBranch, isLandedSquashMessage, parseCommitMessageRecords } from './landed-squash.js';
 
@@ -162,7 +163,7 @@ function reportReadableStashRestoreFailure({
  * @param {{stdout: string, stderr: string, status: number}} restoreResult
  * @param {{rootDir?: string, stash?: IntegrationStash, gitRunner?: GitReader, getUnresolvedIndexConflictsFn?: typeof getUnresolvedIndexConflicts}} opts
  */
-export function reportStashPopFailure(slug: string, restoreResult: Pick<ReturnType<typeof git>, 'stdout' | 'stderr'>, opts: {rootDir?: string, stash?: IntegrationStash, gitRunner?: GitReader, getUnresolvedIndexConflictsFn?: typeof getUnresolvedIndexConflicts, detectRebaseStateFn?: typeof detectRebaseState} = {}) {
+export function reportStashPopFailure(slug: string, restoreResult: Pick<ReturnType<typeof git>, 'stdout' | 'stderr'>, opts: {rootDir?: string, stash?: IntegrationStash, retryResult?: Pick<ReturnType<typeof git>, 'stdout' | 'stderr'>, gitRunner?: GitReader, getUnresolvedIndexConflictsFn?: typeof getUnresolvedIndexConflicts, detectRebaseStateFn?: typeof detectRebaseState} = {}) {
   const output = [restoreResult.stdout, restoreResult.stderr].filter(Boolean).join('\n').trim();
   const runner = opts.gitRunner || git;
   const rootDir = opts.rootDir || getPrimaryWorktree();
@@ -181,6 +182,13 @@ export function reportStashPopFailure(slug: string, restoreResult: Pick<ReturnTy
   const report = (line: string) => fmt.log.fail(`  ${line}`);
 
   fmt.log.fail('[RESTORE] Could not restore the temporarily stashed local integration checkout changes.');
+  // The three-way retry runs after the patch-context pop failure; its own failure
+  // and the path it could not restore are part of the recovery report, not a
+  // discarded diagnostic (PX-0122 round 12 F38).
+  const retryOutput = opts.retryResult ? [opts.retryResult.stdout, opts.retryResult.stderr].filter(Boolean).join('\n').trim() : '';
+  if (retryOutput) {
+    report(`The three-way restore retry also failed; the work it could not restore stays in the retained stash:\n${retryOutput}`);
+  }
   report(receivingCheckoutLine({ baseWorktree: rootDir, baseBranch: runner(['-C', rootDir, 'symbolic-ref', '--quiet', '--short', 'HEAD']).stdout.trim() || '(detached HEAD)' }));
   if (integrationLanded) {
     report(`Integration commit landed: ${headLine}`);
@@ -300,35 +308,36 @@ export function restoreMainCheckoutStash({ message, objectId, rootDir = getPrima
   // left as merge conflicts rather than silently overwriting files.
   // Pass cwd explicitly so spawnSync does not inherit the process cwd, which may have been
   // deleted by worktree cleanup earlier in the same integrate run.
-  return gitRunner(['-C', rootDir, 'stash', 'pop', '--index', owned.ref], { cwd: rootDir });
+  // Redirect the pop's verbose stdout through a descriptor: a large untracked set
+  // prints past the reader's capture bound, and that throw would bypass the retry
+  // and the owned-stash recovery report after landing (PX-0122 round 9 F29). The
+  // collision report parses the pop's combined output, so read the redirected
+  // stdout back into the result.
+  const popDir = fs.mkdtempSync(path.join(os.tmpdir(), 'px-0122-pop-'));
+  const popStdout = path.join(popDir, 'pop-stdout');
+  const descriptor = fs.openSync(popStdout, 'w');
+  try {
+    const result = gitRunner(['-C', rootDir, 'stash', 'pop', '--index', owned.ref], { cwd: rootDir, stdio: ['ignore', descriptor, 'pipe'] });
+    result.stdout = fs.readFileSync(popStdout, 'utf8');
+    return result;
+  } finally {
+    fs.closeSync(descriptor);
+    fs.rmSync(popDir, { recursive: true, force: true });
+  }
 }
 
-/** Prove the stashed index, tracked changes and untracked files survived a failed pop. */
-function stashContentsRestored(run: (args: string[]) => ReturnType<GitReader>, root: string, objectId: string): boolean {
-  const tracked = [objectId, `${objectId}^2`].map(revision => run(['diff', '--name-only', '--no-renames', '-z', `${objectId}^1`, revision, '--']));
-  if (tracked.some(result => result.status !== 0)) { return false; }
-  const paths = [...new Set(tracked.flatMap(result => result.stdout.split('\0')).filter(Boolean))];
-  if (paths.length > 0 && (run(['--literal-pathspecs', 'diff', '--quiet', '--no-ext-diff', objectId, '--', ...paths]).status !== 0
-    || run(['--literal-pathspecs', 'diff', '--cached', '--quiet', '--no-ext-diff', `${objectId}^2`, '--', ...paths]).status !== 0)) { return false; }
-  const untracked = run(['ls-tree', '-rz', `${objectId}^3`]);
-  const entries = untracked.stdout.split('\0').filter(Boolean);
-  if (untracked.status !== 0 || !entries.length) { return false; }
-  return entries.every(entry => {
-    const match = /^(100644|100755) blob ([a-f\d]{40,64})\t([^]+)$/.exec(entry);
-    if (!match) { return false; }
-    const [, mode, oid, file] = match;
-    try {
-      const filePath = path.resolve(root, file);
-      const stat = fs.lstatSync(filePath);
-      if (!stat.isFile() || !fs.realpathSync(filePath).startsWith(fs.realpathSync(root) + path.sep)
-        || Boolean(stat.mode & 0o100) !== (mode === '100755')) { return false; }
-      const actual = run(['hash-object', '--no-filters', '--', file]);
-      return actual.status === 0 && actual.stdout.trim() === oid;
-    } catch { return false; }
-  });
-}
-
-/** Drop a failed pop's stash only when its identity and entire contents are verified. */
+/**
+ * Certify a failed pop's stash as preserved, without deleting it. The proof
+ * covers identity, the unmerged index and the entire combined state; anything
+ * short of a proof returns null and keeps both the stash and the failure
+ * report. Git offers no atomic ownership-checked stash deletion: a
+ * verify-then-drop pair is two commands, and a linked worktree can push
+ * between them so the ordinal resolves to the other worktree's entry
+ * (PX-0122 round 5 F15). The stash is therefore retained on certification;
+ * it stays in the shared stash list under its integration marker and the
+ * operator drops it after verifying the restore — nothing retires marker
+ * entries automatically (round 6 F15).
+ */
 export function maybeDropStashAfterCollision(
   restoreResult: {stdout: string, stderr: string, status: number | null},
   rootDir: string,
@@ -340,11 +349,15 @@ export function maybeDropStashAfterCollision(
   if (!conflicts.ok || conflicts.files.length > 0 || !parseStashPopCollisionFiles(output).length) { return null; }
 
   const owned = responsibleStash(runner, rootDir, { objectId: opts.expectedObjectId, marker: opts.marker });
-  if (!owned || !stashContentsRestored(args => runner(['-C', rootDir, ...args]), rootDir, owned.objectId)
-    || runner(['-C', rootDir, 'rev-parse', '--verify', '-q', owned.ref]).stdout.trim() !== owned.objectId) { return null; }
-
-  const drop = runner(['-C', rootDir, 'stash', 'drop', owned.ref]);
-  return drop.status === 0 ? { ok: true, ref: owned.ref } : null;
+  if (!owned || runner(['-C', rootDir, 'rev-parse', '--verify', '-q', owned.ref]).stdout.trim() !== owned.objectId) { return null; }
+  const run = (args: string[]) => runner(['-C', rootDir, ...args]);
+  // Exact equality fails whenever the landed squash moved a path the stash also
+  // touched: the restore then legitimately holds the landed bytes plus the
+  // stashed local region. Prove that combined tracked, index and untracked state
+  // before certifying; anything else keeps the stash and the failure report.
+  const preserved = stashPreservedAfterCollision(run, rootDir, owned.objectId);
+  if (!preserved) { return null; }
+  return { ok: true, ref: owned.ref };
 }
 
 /** Unmerged files of a paused rebase, or null when Git state has none to report. */

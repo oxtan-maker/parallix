@@ -1,9 +1,14 @@
+import { ConcreteReviewReadAdapter } from '../../../../src/adapters/backlog/concrete-review-read-adapter.js';
+import { missionId } from '../../../../src/domain/mission.js';
+import { resolveConfiguration } from '../../../../src/composition/config.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { approvedReview, fixtureMission, inMemoryTransitionStore, pendingReview } from '../../../fixtures/mission-builders.js';
 import { missionExecutionContext } from '../../../fixtures/mission-execution-context.js';
-import { postWorkflowComment, postWorkflowReview, recoverReviewPublications } from '../../../../src/adapters/review/review-workflow-posting.js';
+import { postWorkflowComment, postWorkflowReview } from '../../../../src/adapters/review/review-workflow-posting.js';
+import { recoverReviewPublications } from '../../../../src/adapters/review/review-publication-recovery.js';
 import { createEvent } from '../../../../src/adapters/review/review-events.js';
+import { postingOptions, publication, publicationStore, slug } from './review-publication.fixture.js';
 import {
   claimReviewPublication,
   markReviewPublication,
@@ -17,43 +22,7 @@ import {
 import { changeRevision } from '../../../../src/domain/review.js';
 import { agentFamily } from '../../../../src/domain/agents.js';
 
-const slug = 'task-97782';
-const publication: ReviewPublicationIdentity = {
-  slug,
-  round: 11,
-  actor: 'custom',
-  revision: 'abc123',
-  eventType: 'reviewer_findings',
-  target: 'comment',
-};
-
-function publicationStore() {
-  const pending = pendingReview(slug);
-  const review = { ...pending, rounds: [{ ...pending.rounds[0]!, number: 11,
-    subject: { ...pending.rounds[0]!.subject, revision: changeRevision('abc123') },
-    reviewerPolicy: {
-      revision: changeRevision('abc123'), mode: 'two-independent' as const, requiredApprovals: 2 as const,
-      selected: [agentFamily('custom'), agentFamily('claude')], independentAvailable: 2,
-      unavailable: [], rerouted: [], fallbackReason: null,
-    } }] as typeof pending.rounds };
-  return inMemoryTransitionStore(fixtureMission(slug, { review: {
-    ...review,
-    reviewEvents: [{
-      position: 0,
-      eventType: 'reviewer_findings',
-      roundNumber: 11,
-      phase: 'reviewing',
-      actor: 'custom',
-      content: '## F1: provider gap',
-      disposition: null,
-      verdict: null,
-      itemDispositions: null,
-      blockedReason: null,
-      followUpReference: reviewPublicationReference(publication),
-      createdAt: '2026-11-13T00:00:00.000Z',
-    }],
-  } }));
-}
+type WorkflowCommentOptions = Parameters<NonNullable<Parameters<typeof postWorkflowComment>[2]['postCommentFn']>>[3];
 
 function compareAndSwapPublicationStore() {
   const store = publicationStore();
@@ -83,20 +52,6 @@ function compareAndSwapPublicationStore() {
   };
 }
 
-function postingOptions(store: ReturnType<typeof publicationStore>, comments: { body: string }[]) {
-  return {
-    executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/controlled-review-worktree' }),
-    missionStore: store,
-    reviewIdentity: 'custom',
-    readTokenFn: () => 'token',
-    getCommentsFn: async () => comments,
-    buildMetadataFooterFn: () => '',
-    publication,
-    log: () => {},
-    error: () => {},
-  };
-}
-
 test('provider rejection preserves the event and records a visible failed gap (PX-0054.02)', async () => {
   const store = publicationStore();
   const result = await postWorkflowComment(slug, '## F1: provider gap', {
@@ -112,13 +67,13 @@ test('provider rejection preserves the event and records a visible failed gap (P
 
 test('accepted-then-interrupted publication recovers once from the provider marker (PX-0054.02)', async () => {
   const store = publicationStore();
-  const comments: { body: string }[] = [];
+  const comments: { kind: string; user: string; body: string }[] = [];
   let posts = 0;
   const interrupted = await postWorkflowComment(slug, '## F1: provider gap', {
     ...postingOptions(store, comments),
     postCommentFn: (_branch, _token, body) => {
       posts += 1;
-      comments.push({ body });
+      comments.push({ kind: 'issue-comment', user: 'custom', body });
       throw new Error('connection closed after acceptance');
     },
   });
@@ -167,10 +122,11 @@ test('an accepted provider review settles across a second reviewer’s publicati
       return await store.save(next, version);
     },
   };
-  const posts: { body: string }[] = [];
+  const posts: { body: string; kind?: string; state?: string; commitId?: string }[] = [];
   const options = { ...postingOptions(racingStore, posts), publication: identity, getPrAuthorFn: () => 'implementer',
     postReviewFn: (_branch: string, _token: string, _outcome: string, body: string) => {
-      posts.push({ body });
+      // The production adapter records the formal review with its state.
+      posts.push({ kind: 'review', state: 'APPROVED', commitId: 'abc123', body });
       return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
     },
   };
@@ -191,7 +147,7 @@ test('recovery settles the exact obligation when an earlier revision shares its 
     { ...review.reviewEvents[0]!, followUpReference: reviewPublicationReference(publication, 'completed') },
     { ...review.reviewEvents[0]!, position: 1, followUpReference: reviewPublicationReference(later) },
   ] } }, loaded.version);
-  const comments = [{ body: reviewPublicationBody('## F1: provider gap', publication) }];
+  const comments = [{ kind: 'issue-comment', user: 'custom', body: reviewPublicationBody('## F1: provider gap', publication) }];
   let posts = 0;
   const options = {
     ...postingOptions(store, comments),
@@ -212,7 +168,7 @@ test('recovery settles the exact obligation when an earlier revision shares its 
 
 test('overlapping initial and recovery publishers share one durable claim after lost acknowledgement (TASK-2870.02)', async () => {
   const store = compareAndSwapPublicationStore();
-  const comments: { body: string }[] = [];
+  const comments: { kind: string; user: string; body: string }[] = [];
   let reads = 0;
   let releaseReads!: () => void;
   const bothReadersArrived = new Promise<void>(resolve => { releaseReads = resolve; });
@@ -225,7 +181,7 @@ test('overlapping initial and recovery publishers share one durable claim after 
   let posts = 0;
   const postCommentFn: NonNullable<Parameters<typeof postWorkflowComment>[2]['postCommentFn']> = (_branch, _token, body) => {
     posts += 1;
-    comments.push({ body });
+    comments.push({ kind: 'issue-comment', user: 'custom', body });
     if (posts === 1) { throw new Error('connection closed after provider acceptance'); }
     return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
   };
@@ -277,7 +233,7 @@ test('review recovery waits for a live publisher and delivers the second obligat
 
 test('review recovery reconciles a claim that settled between the refusal and the next read (PX-0095.07)', async () => {
   const store = publicationStore();
-  const comments: { body: string }[] = [];
+  const comments: { kind: string; user: string; body: string }[] = [];
   const token = 'racing-publisher';
   let started = false;
   let settlement: Promise<boolean> | undefined;
@@ -296,7 +252,7 @@ test('review recovery reconciles a claim that settled between the refusal and th
     },
     error: message => {
       assert.match(message, /Review publication is already in progress/);
-      comments.push({ body: reviewPublicationBody('first publication', publication) });
+      comments.push({ kind: 'issue-comment', user: 'custom', body: reviewPublicationBody('first publication', publication) });
       settlement = markReviewPublication(store, slug, reviewPublicationKey(publication), 'failed', 'Lost acknowledgement', token, true);
     },
     postCommentFn: () => assert.fail('the provider already accepted the event'),
@@ -322,7 +278,7 @@ test('a tokenless result cannot clear or complete another publisher claim (TASK-
 
   const accepted = await postWorkflowComment(slug, '## F1: provider gap', {
     ...postingOptions(store, []),
-    getCommentsFn: async () => [{ body: reviewPublicationBody('accepted', publication) }],
+    getCommentsFn: async () => [{ kind: 'issue-comment', user: 'custom', body: reviewPublicationBody('accepted', publication) }],
   });
   assert.equal(accepted.ok, false);
   assert.match(accepted.error ?? '', /claim changed/);
@@ -476,6 +432,109 @@ test('publication recovery keeps a current blocked implementer obligation withou
   assert.equal(parseReviewPublication(store.mission().review!.reviewEvents[0]!.followUpReference)?.state, 'completed');
 });
 
+function completedImplementerPublications() {
+  const base = pendingReview(slug);
+  const revision = 'completed-fix';
+  const round = { ...base.rounds[0]!, phase: 'pending-approval' as const, disposition: 'CHANGES_MADE' as const,
+    response: { kind: 'resolved' as const, respondedAt: '2026-11-13T00:00:00.000Z',
+      resolutions: [], resultingRevision: changeRevision(revision) } };
+  const actor = String(round.implementer);
+  const obligations = (['implementer_round_summary', 'implementer_disposition'] as const).map(eventType =>
+    ({ slug, round: round.number, actor, revision, eventType, target: 'comment' as const }));
+  const store = inMemoryTransitionStore(fixtureMission(slug, { review: {
+    ...base, rounds: [round],
+    reviewEvents: obligations.map((identity, position) => ({
+      position, eventType: identity.eventType, roundNumber: round.number, phase: 'fixing', actor,
+      content: identity.eventType, disposition: round.disposition, verdict: null,
+      itemDispositions: null, blockedReason: null, followUpReference: reviewPublicationReference(identity),
+      createdAt: round.response.respondedAt,
+    })),
+  } }));
+  return { store, obligations, round, actor };
+}
+
+test('completed implementer response recovers both comments with the repository token (TASK-2905)', async () => {
+  const { store, obligations, round } = completedImplementerPublications();
+  const comments: { kind: string; user: string; body: string }[] = [];
+  const boardReader = new ConcreteReviewReadAdapter({ missionStore: store });
+  const readBoardFact = async () => (await boardReader.loadReviews([missionId(slug)])).get(missionId(slug));
+  let restored = false;
+  const errors: string[] = [];
+  const options = {
+    ...postingOptions(store, comments),
+    configuration: resolveConfiguration({ FORGEJO_REPO: 'fixture-owner/fixture-repo' }),
+    readTokenFn: (user: string) => restored && user === 'fixture-owner' ? 'repository-token' : null,
+    error: (message: string) => { errors.push(message); },
+    postCommentFn: (_branch: string, token: string, body: string, postOptions?: WorkflowCommentOptions) => {
+      assert.equal(token, 'repository-token');
+      assert.equal(postOptions?.forgejoUser, 'fixture-owner');
+      comments.push({ kind: 'issue-comment', user: 'fixture-owner', body });
+      return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+    },
+  };
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: false, pending: 2 });
+  assert.equal(comments.length, 0);
+  assert.match((await readBoardFact())?.publicationError ?? '', /fixture-owner.*px setup-review/);
+  assert.deepEqual(store.mission().review?.rounds[0], round);
+  restored = true;
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 2 }, errors.join(' | '));
+  assert.deepEqual(await recoverReviewPublications(slug, options), { ok: true, pending: 0 });
+  assert.equal((await readBoardFact())?.publicationError, undefined);
+  assert.deepEqual(comments.map(comment => reviewPublicationKey({ ...parseReviewPublicationBody(comment.body)!, target: 'comment' })), obligations.map(reviewPublicationKey));
+  assert.deepEqual(store.mission().review?.rounds[0], round);
+});
+
+test('implementer resume reconciles a fallback acceptance before posting the remaining comment (TASK-2905)', async () => {
+  const { store, obligations: [summary, disposition], actor } = completedImplementerPublications();
+  const comments: { kind: string; user: string; body: string }[] = [];
+  let preferredAvailable = false;
+  let rejectDisposition = true;
+  const options = {
+    ...postingOptions(store, comments),
+    configuration: resolveConfiguration({ FORGEJO_REPO: 'fixture-owner/fixture-repo' }),
+    readTokenFn: (user: string) => user === 'fixture-owner' || (preferredAvailable && user === actor) ? `${user}-token` : null,
+  };
+  const initial = await postWorkflowComment(slug, 'repair summary', {
+    ...options, publication: summary,
+    postCommentFn: (_branch, token, body, posting) => {
+      assert.equal(token, 'fixture-owner-token');
+      assert.equal(posting?.forgejoUser, 'fixture-owner');
+      comments.push({ kind: 'issue-comment', user: '?', body });
+      return { ok: false as const, data: null, status: null, statusCode: null, stderr: null, error: 'connection closed after acceptance' };
+    },
+  });
+  assert.equal(initial.ok, false);
+  preferredAvailable = true;
+  const recovery = {
+    ...options,
+    postCommentFn: (_branch: string, token: string, body: string, posting?: WorkflowCommentOptions) => {
+      assert.equal(token, `${actor}-token`);
+      assert.equal(posting?.forgejoUser, actor);
+      assert.equal(reviewPublicationKey({ ...parseReviewPublicationBody(body)!, target: 'comment' }), reviewPublicationKey(disposition!));
+      if (rejectDisposition) {
+        return { ok: false as const, data: { message: 'permission denied' }, status: 403, statusCode: 403, stderr: null, error: 'API error' };
+      }
+      comments.push({ kind: 'issue-comment', user: actor, body });
+      return { ok: true as const, data: null, status: 201, statusCode: 201, stderr: null, error: null };
+    },
+  };
+  assert.deepEqual(await recoverReviewPublications(slug, recovery), { ok: false, pending: 2 });
+  assert.match(parseReviewPublication(store.mission().review!.reviewEvents[0]!.followUpReference)?.error ?? '', /verify the author/);
+  assert.equal(comments.length, 1);
+  comments[0]!.user = 'fixture-owner';
+  assert.deepEqual(await recoverReviewPublications(slug, recovery), { ok: false, pending: 2 });
+  const blockedEvents = store.mission().review!.reviewEvents;
+  assert.equal(parseReviewPublication(blockedEvents[0]!.followUpReference)?.state, 'completed');
+  assert.match(parseReviewPublication(blockedEvents[1]!.followUpReference)?.error ?? '', /403 permission denied.*Check PR access/);
+  assert.equal(comments.length, 1);
+  rejectDisposition = false;
+  assert.deepEqual(await recoverReviewPublications(slug, recovery), { ok: true, pending: 1 });
+  assert.deepEqual(await recoverReviewPublications(slug, recovery), { ok: true, pending: 0 });
+  assert.deepEqual(comments.map(comment => comment.user), ['fixture-owner', actor]);
+  assert.deepEqual(store.mission().review!.reviewEvents.map(event => parseReviewPublication(event.followUpReference)?.state),
+    ['completed', 'completed']);
+});
+
 test('restart recovery completes a same-agent self-author approval as one PR comment (PX-0054.02 F3)', async () => {
   const approved = approvedReview(slug);
   const actor = String(approved.rounds[0].reviewer);
@@ -561,7 +620,7 @@ test('an interrupted PR-author comment recovers its marker without a duplicate v
     blockedReason: null, followUpReference: reviewPublicationReference(identity), createdAt: '2026-11-13T00:00:00.000Z',
   }] } }));
   const before = structuredClone(store.mission().review!.rounds);
-  const comments: { body: string }[] = [];
+  const comments: { kind: string; user: string; body: string }[] = [];
   let posts = 0;
   const options = {
     executionContext: missionExecutionContext({ missionId: slug, missionWorktree: '/controlled-review-worktree' }),
@@ -569,7 +628,7 @@ test('an interrupted PR-author comment recovers its marker without a duplicate v
     getPrAuthorFn: () => 'claude', postReviewFn: () => assert.fail('PR author must publish a comment'),
     postCommentFn: (_branch: string, _token: string, body: string): never => {
       posts++;
-      comments.push({ body });
+      comments.push({ kind: 'issue-comment', user: 'claude', body });
       throw new Error('connection closed after acceptance');
     },
     log: () => {}, error: () => {},

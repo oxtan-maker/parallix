@@ -98,8 +98,8 @@ Option D was corrected during ADR review to mean: do not use `review/main` as a 
 
 That model matches the existing implementation shape:
 
-- `workflow/lib/forgejo.js:createPr()` resolves `primaryBranch`, calls `syncPrimaryBaseline()`, and creates the PR with `base: primaryBranch`.
-- `syncPrimaryBaseline()` pushes local `main` to Forgejo `main` before PR creation, so the Forgejo review surface is refreshed from the local baseline.
+- `src/adapters/forgejo/forgejo-pr.ts:createPr()` resolves `primaryBranch`, reconciles the Forgejo base through `reconcileForgejoBase()`, and creates the PR with `base: primaryBranch`.
+- `reconcileForgejoBase()` mirrors local `main` to Forgejo `main` before PR creation or landing, so the Forgejo review surface is refreshed from the local baseline while force pushes stay pinned to the fetched SHA.
 
 Option D is therefore compatible with this ADR, but only as a review-surface rule. It does not replace the ancestry decision in Option A because:
 

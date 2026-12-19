@@ -1,4 +1,5 @@
 import { integrationContext } from '../../fixtures/integration-context.js';
+import { missionLabels } from '../../../src/domain/mission.js';
 import { caseRoot } from '../../fixtures/case-root.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
 // Historical regression provenance: TASK-2532, TASK-1410, TASK-2212, TASK-2489.
@@ -272,8 +273,8 @@ describe("stash-pop corruption", () => {
     return result.stdout;
   }
 
-  function createTestRepo() {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'integrate-1410-'));
+  function createTestRepo(parent: string = os.tmpdir()) {
+    const root = fs.mkdtempSync(path.join(parent, 'integrate-1410-'));
     runGit(root, ['init']);
     runGit(root, ['config', 'user.email', 'task-1410@test.com']);
     runGit(root, ['config', 'user.name', 'Task 1410']);
@@ -381,44 +382,129 @@ describe("stash-pop corruption", () => {
     }
   });
 
-  test('dirty path in the mission squash payload still blocks integration', () => {
+  // PX-0122: a same-file overlap only blocks when the regions genuinely
+  // collide. The mission and the dirty checkout edit the same line of a
+  // payload file, so the three-way region probe cannot merge cleanly.
+  test('dirty path in the mission squash payload still blocks integration on a genuine region collision', t => {
     const root = createTestRepo();
-    try {
-      const taskFile = path.join(root, 'backlog', 'tasks',
-        'task-1410 - prevent-integrate-from-corrupting-main.md');
-      const context = integrationContext({
-        slug: 'task-1410',
-        branch: 'mission/task-1410',
-        currentBranch: 'main',
-        missionDir: path.join(root, 'missions', 'task-1410'),
-        missionWorktree: root,
-        task: { ok: true, taskFile },
-        taskStatus: 'ready-for-integration',
-        taskAssignee: 'claude',
-        forgejoUser: 'claude',
-        taskAssigneeWarning: null,
-        pr: { exists: false },
-        siblingPrs: [],
-        approval: { ok: false, error: 'forgejo-off', reviewState: null },
-        baseBranch: 'main',
-        baseWorktree: root,
-        mainBranch: 'main',
-        mainDirty: true,
-        mainDirtyEntries: [' M src/adapters/cli/commands/integrate.ts']
-      });
+    // Cleanup registers before any Git setup: a failed setup step
+    // (a failed mission commit, a branch move) must not strand the
+    // disposable repository (PX-0122 round 6 F19).
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const payload = path.join(root, 'payload.txt');
+    fs.writeFileSync(payload, 'shared line\nsecond line\n', 'utf8');
+    runGit(root, ['add', 'payload.txt']);
+    runGit(root, ['commit', '-m', 'payload']);
+    // Move the mission branch to the shared tip (createTestRepo leaves it
+    // behind on the initial commit while HEAD stays on main), then the mission
+    // rewrites the first line and commits it.
+    runGit(root, ['checkout', '-q', 'mission/task-1410']);
+    runGit(root, ['merge', '-q', '--ff-only', 'main']);
+    fs.writeFileSync(payload, 'mission rewrite\nsecond line\n', 'utf8');
+    runGit(root, ['commit', '-qam', 'mission payload edit']);
+    // The dirty receiving checkout edits the same line on main.
+    runGit(root, ['checkout', '-q', 'main']);
+    fs.writeFileSync(payload, 'operator rewrite\nsecond line\n', 'utf8');
+    const taskFile = path.join(root, 'backlog', 'tasks',
+      'task-1410 - prevent-integrate-from-corrupting-main.md');
+    const context = integrationContext({
+      slug: 'task-1410',
+      branch: 'mission/task-1410',
+      currentBranch: 'main',
+      missionDir: path.join(root, 'missions', 'task-1410'),
+      missionWorktree: root,
+      task: { ok: true, taskFile },
+      taskStatus: 'ready-for-integration',
+      taskAssignee: 'claude',
+      forgejoUser: 'claude',
+      taskAssigneeWarning: null,
+      pr: { exists: false },
+      siblingPrs: [],
+      approval: { ok: false, error: 'forgejo-off', reviewState: null },
+      baseBranch: 'main',
+      baseWorktree: root,
+      mainBranch: 'main',
+      mainDirty: true,
+      mainDirtyEntries: [' M payload.txt']
+    });
 
-      const result = printIntegrationPreflight(context, {
-        readTokenFn: () => null,
-        resolveTokenFileFn: () => null,
-        isForgejoReviewEnabledFn: () => false,
-        getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] }),
-        gitFn: () => ({ status: 0, stdout: 'src/adapters/cli/commands/integrate.ts\0', stderr: '', signal: null })
-      });
+    const result = printIntegrationPreflight(context, {
+      readTokenFn: () => null,
+      resolveTokenFileFn: () => null,
+      isForgejoReviewEnabledFn: () => false,
+      getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] })
+    });
 
-      assert.ok(result.failures.includes('main-dirty-overlap'));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    assert.ok(result.failures.includes('main-dirty-overlap'));
+  });
+
+  // PX-0122: the mission and the dirty receiving checkout edit different,
+  // cleanly mergeable regions of one tracked file. The preflight dry-run must
+  // accept the scenario (no overlap failure, stash advisory only) and must not
+  // mutate either working tree.
+  test('PX-0122: independent edits in different regions of one file pass preflight without mutating either tree', t => {
+    // Both checkouts live inside one case-owned root and the cleanup is
+    // registered before any setup runs: concurrent runs cannot collide on a
+    // fixed sibling path, and a failed setup can never strand a shared
+    // checkout (PX-0122 round 4 F16).
+    const caseRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'integrate-1410-case-')));
+    t.after(() => fs.rmSync(caseRoot, { recursive: true, force: true }));
+    const root = createTestRepo(caseRoot);
+    const missionWorktree = path.join(caseRoot, 'mission');
+    const doc = 'docs/operator-setup.md';
+    const docPath = (base: string) => path.join(base, doc);
+    // A long tracked file: the mission worktree edits the top region, the dirty
+    // main checkout edits the bottom. The mission branch first moves to the
+    // shared tip so the payload diff and probe share the pre-mission tip.
+    fs.mkdirSync(path.dirname(docPath(root)), { recursive: true });
+    fs.writeFileSync(docPath(root), Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join('\n') + '\n', 'utf8');
+    runGit(root, ['add', doc]);
+    runGit(root, ['commit', '-m', 'operator setup guide']);
+    runGit(root, ['branch', '-q', '-D', 'mission/task-1410']);
+    runGit(root, ['worktree', 'add', '-q', '-b', 'mission/task-1410', missionWorktree]);
+    fs.writeFileSync(docPath(missionWorktree), `PX-0122 mission guidance\n${fs.readFileSync(docPath(missionWorktree), 'utf8')}`, 'utf8');
+    runGit(missionWorktree, ['commit', '-qam', 'mission guidance']);
+    // The dirty receiving checkout is the main worktree with an unrelated
+    // bottom-region edit of the same file.
+    fs.appendFileSync(docPath(root), 'operator local note\n', 'utf8');
+
+    const taskFile = path.join(root, 'backlog', 'tasks',
+      'task-1410 - prevent-integrate-from-corrupting-main.md');
+    const before = (base: string) => `${runGit(base, ['rev-parse', 'HEAD']).trim()}|${runGit(base, ['status', '--porcelain=v1', '-uall']).trim()}`;
+    const missionBefore = before(missionWorktree);
+    const mainBefore = before(root);
+    const workTreeBefore = fs.readFileSync(docPath(root), 'utf8');
+    const missionTreeBefore = fs.readFileSync(docPath(missionWorktree), 'utf8');
+    const stashBefore = runGit(root, ['stash', 'list']);
+
+    const context = integrationContext({
+      slug: 'task-1410', branch: 'mission/task-1410', currentBranch: 'mission/task-1410',
+      missionLabels: missionLabels(['ai_sdlc']),
+      missionDir: path.join(root, 'missions', 'task-1410'), missionWorktree,
+      task: { ok: true, taskFile }, taskStatus: 'ready-for-integration',
+      taskAssignee: 'claude', forgejoUser: 'claude', taskAssigneeWarning: null,
+      pr: { exists: false }, siblingPrs: [],
+      approval: { ok: false, error: 'forgejo-off', reviewState: null },
+      baseBranch: 'main', baseWorktree: root, mainBranch: 'main',
+      mainDirty: true, mainDirtyEntries: [` M ${doc}`]
+    });
+
+    const result = printIntegrationPreflight(context, {
+      readTokenFn: () => null, resolveTokenFileFn: () => null,
+      isForgejoReviewEnabledFn: () => false,
+      getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] })
+    });
+
+    assert.deepEqual(result.failures, [],
+      'independent same-file edits in different regions must admit integration cleanly');
+    assert.ok(result.warnings.includes('main-dirty'),
+      'the stashable local work is reported as a temporary stash');
+    // Non-mutating dry-run: both worktrees, their indices and the stash stack.
+    assert.equal(before(missionWorktree), missionBefore, 'the mission worktree is untouched');
+    assert.equal(before(root), mainBefore, 'the main checkout is untouched');
+    assert.equal(fs.readFileSync(docPath(root), 'utf8'), workTreeBefore, 'the dirty working tree is untouched');
+    assert.equal(fs.readFileSync(docPath(missionWorktree), 'utf8'), missionTreeBefore, 'the mission file is untouched');
+    assert.equal(runGit(root, ['stash', 'list']), stashBefore, 'the dry run creates no stash');
   });
 
   test('unresolvable mission payload blocks a dirty integration checkout', () => {
@@ -443,34 +529,6 @@ describe("stash-pop corruption", () => {
         gitFn: () => ({ status: 128, stdout: '', stderr: 'unknown revision', signal: null })
       });
       assert.ok(result.failures.includes('main-dirty-payload'));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test('untracked first-run agent config is restored after a payload collision', () => {
-    const root = createTestRepo();
-    try {
-      const taskFile = path.join(root, 'backlog', 'tasks',
-        'task-1410 - prevent-integrate-from-corrupting-main.md');
-      const context = integrationContext({
-        slug: 'task-1410', branch: 'mission/task-1410', currentBranch: 'main',
-        missionDir: path.join(root, 'missions', 'task-1410'), missionWorktree: root,
-        task: { ok: true, taskFile }, taskStatus: 'ready-for-integration',
-        taskAssignee: 'claude', forgejoUser: 'claude', taskAssigneeWarning: null,
-        pr: { exists: false }, siblingPrs: [],
-        approval: { ok: false, error: 'forgejo-off', reviewState: null },
-        baseBranch: 'main', baseWorktree: root, mainBranch: 'main',
-        mainDirty: true, mainDirtyEntries: ['?? config/agents.json']
-      });
-      const result = printIntegrationPreflight(context, {
-        readTokenFn: () => null, resolveTokenFileFn: () => null,
-        isForgejoReviewEnabledFn: () => false,
-        getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] }),
-        gitFn: () => ({ status: 0, stdout: 'config/agents.json\n', stderr: '', signal: null })
-      });
-      assert.ok(!result.failures.includes('main-dirty-overlap'));
-      assert.ok(result.warnings.includes('main-dirty'));
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -651,6 +709,27 @@ describe("stash-pop corruption", () => {
     assert.equal(git('diff', '--name-only', '--diff-filter=U'), '');
     assert.equal(git('rev-parse', 'HEAD').trim(), landed);
     assert.equal(git('stash', 'list', '--format=%H').trim(), other);
+  });
+
+  test('the primary pop keeps its verbose status off the bounded pipe (PX-0122 round 9 F29)', t => {
+    const owned = caseRoot('integration-pop-large-untracked-');
+    t.after(() => owned.dispose());
+    const guide = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+    const { root, git } = initCommittedRepository(owned.root, { 'guide.md': guide });
+    const { stashMainCheckoutIfNeeded, restoreMainCheckoutStash } = printIntegrationPreflightModule;
+    // 4000 non-ASCII names: the verbose status the pop prints crosses the reader 1 MiB bound (F29).
+    for (let i = 0; i < 4000; i++) { fs.writeFileSync(path.join(root, 'é'.repeat(48) + String(i).padStart(4, '0') + '.txt'), ''); }
+    fs.writeFileSync(path.join(root, 'guide.md'), guide.replace('line 40\n', 'line 40 operator note\n'));
+    const stash = stashMainCheckoutIfNeeded({ slug: 'task-px-0122', rootDir: root, dirtyEntries: [' M guide.md'] });
+    assert.ok(stash.created && 'objectId' in stash && stash.objectId);
+    fs.writeFileSync(path.join(root, 'guide.md'), `mission top\n${guide.split('\n').slice(1).join('\n')}`);
+    git('add', '-A');
+    git('commit', '-qm', 'landing');
+    const restore = restoreMainCheckoutStash(stash);
+    assert.equal(restore.status, 0, restore.stderr);
+    const worktree = fs.readFileSync(path.join(root, 'guide.md'), 'utf8');
+    assert.ok(worktree.includes('mission top') && worktree.includes('line 40 operator note') && fs.existsSync(path.join(root, 'é'.repeat(48) + '0000.txt')),
+      `the pop restored the landed edit, the stashed edit and the untracked set: ${worktree}`);
   });
 
   test('cross-task dirty backlog file is safe to stash and restore', () => {

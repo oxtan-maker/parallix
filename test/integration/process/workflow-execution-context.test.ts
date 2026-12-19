@@ -127,6 +127,42 @@ test('board integration preflight reads the resolved mission branch, not the hos
   assert.equal(process.cwd(), cwd);
 });
 
+test('board integration admits a same-file dirty checkout and leaves the primary worktree untouched (PX-0122)', async t => {
+  const guide = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+  const commit = (cwd: string, message: string) => git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', message);
+  // A bespoke fixture: guide.md must exist before the mission worktree splits
+  // off, so the payload diff and the region probe share a real ancestor (PX-0122).
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'px-execution-context-')));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const primary = path.join(parent, 'repo');
+  fs.mkdirSync(primary);
+  git(primary, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(primary, 'guide.md'), guide);
+  git(primary, 'add', 'guide.md');
+  commit(primary, 'base');
+  const worktree = path.join(parent, 'repo-task-97772b');
+  git(primary, 'worktree', 'add', '-q', '-b', 'mission/task-97772b', worktree);
+  // The mission edits the top region; the primary checkout carries an unrelated
+  // uncommitted edit at the bottom of the same file (PX-0122).
+  fs.writeFileSync(path.join(worktree, 'guide.md'), `mission guidance\n${guide}`);
+  git(worktree, 'add', 'guide.md');
+  commit(worktree, 'mission guidance');
+  fs.writeFileSync(path.join(primary, 'guide.md'), `${guide}operator local note\n`);
+  const fixture = { primary, configuration: resolveConfiguration({ PRIMARY_WORKTREE: primary, PATH: process.env.PATH, HOME: parent }) };
+  const headBefore = git(primary, 'rev-parse', 'HEAD');
+  const lines: string[] = [];
+  const previous = setLogger({ log: (message: unknown) => { lines.push(String(message)); }, error: (message: unknown) => { lines.push(String(message)); } });
+  t.after(() => { setLogger(previous); });
+  const store = { load: async () => ({ kind: 'found', version: 1, mission: { id: 'task-97772b', status: 'integration', labels: ['ai_sdlc'], brief: 'operator guide', review: null, checkpoints: [] } }) };
+  const service = createBoardIntegrateService({ store } as never, NO_EXECUTION_ACTIVITY, fixture.configuration, primary);
+  await service.execute(['task-97772b', '--dry-run']);
+  const output = lines.join('\n');
+  assert.ok(!output.includes('main-dirty-overlap'), `no wholesale overlap block: ${output}`);
+  assert.match(output, /main-dirty/);
+  assert.equal(git(primary, 'rev-parse', 'HEAD'), headBefore, 'the dry run mutates no commit');
+  assert.equal(fs.readFileSync(path.join(primary, 'guide.md'), 'utf8'), `${guide}operator local note\n`, 'the local edit survives the board preflight untouched');
+});
+
 test('a removed mission worktree settles the operation with a reason naming the mission and fact before any executor (TASK-2777)', async t => {
   const fixture = repository(t, ['task-97773']);
   fs.rmSync(fixture.worktrees['task-97773'], { recursive: true, force: true });

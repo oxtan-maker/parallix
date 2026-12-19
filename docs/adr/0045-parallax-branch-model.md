@@ -91,8 +91,8 @@ Forgejo is strictly a PR viewer and publication surface. The workflow does not r
 
 Key behaviors:
 
-- **`syncPrimaryBaseline()`**: Before PR creation, the workflow pushes the local primary branch to Forgejo's copy of `main`/`master` via an authenticated URL. This keeps the Forgejo review surface current.
-- **PR creation**: `createPr()` resolves the PR base (recorded feature base, else primary), syncs the primary baseline, pushes the mission branch via an authenticated one-off URL, and POSTs the PR with the resolved base.
+- **`reconcileForgejoBase()`**: Single owner for mirroring a local base branch (`main`/`master` or a recorded feature base) to Forgejo before PR creation and before landing a squash commit. It fetches the Forgejo branch first: an unchanged base is left alone; a remote ancestor or content-contained divergence is pushed (or force-with-lease updated to the local SHA, pinned to the fetched SHA); a branch absent on Forgejo is created. Diverged Forgejo content absent from local (including unrelated histories `merge-tree` cannot compare) is overwritten with force-with-lease and a warning naming the overwritten SHA during PR creation; each raced PR-creation push re-fetches and retries with a fresh pinned lease until it succeeds. Landing refuses to overwrite diverged unique content before any force push and reports both SHAs with recovery guidance. If the histories cannot be compared, landing stops before pushing and reports both SHAs and the comparison error. Landing surfaces a raced lease without retrying. After every successful push, `refs/remotes/review/<branch>` tracks the pushed SHA.
+- **PR creation**: `createPr()` resolves the PR base (recorded feature base, else primary), reconciles the primary baseline and any non-primary PR base through `reconcileForgejoBase()`, pushes the mission branch via an authenticated one-off URL, and POSTs the PR with the resolved base.
 - **Bypassable**: When `isForgejoReviewEnabled` is `false`, all Forgejo sync paths in `integrate` and `rebase` are skipped. The workflow operates entirely on local branches and worktrees.
 
 

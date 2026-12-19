@@ -2665,7 +2665,7 @@ test('printIntegrationPreflight provides recovery commands when mission doc is m
   }
 });
 
-test('maybeDropStashAfterCollision drops only after the colliding bytes match the verified stash', async () => {
+test('maybeDropStashAfterCollision certifies the colliding stash and retains it instead of racing an ordinal drop (PX-0122 round 5 F15)', async () => {
   const { maybeDropStashAfterCollision } = await import('../../../src/adapters/cli/commands/integrate-conflict.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stash-collision-benign-'));
   try {
@@ -2695,8 +2695,8 @@ test('maybeDropStashAfterCollision drops only after the colliding bytes match th
     checkoutBlob = savedBlob;
     const result = maybeDropStashAfterCollision(restore, root, identity);
     assert.deepEqual(result, { ok: true, ref: 'stash@{0}' });
-    const dropCall = gitCalls.find((call) => call.includes('stash') && call.includes('drop'));
-    assert.ok(dropCall, 'a stash drop should have been issued');
+    assert.ok(!gitCalls.some(call => call.includes('stash') && call.includes('drop')),
+      'the certified stash is retained: safe deletion cannot be guaranteed (round 5 F15)');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2820,7 +2820,7 @@ test('restoring the integration stash leaves an unrelated stash above it untouch
   }
 });
 
-test('a benign collision drops the verified integration stash below an unrelated stash in real Git (TASK-2862)', () => {
+test('a benign collision retains the verified integration stash below an unrelated stash in real Git (TASK-2862, PX-0122 round 5 F15)', () => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'integrate-conflict-git-'));
   try {
     fs.writeFileSync(path.join(rootDir, 'tracked.txt'), 'base\n');
@@ -2861,11 +2861,12 @@ test('a benign collision drops the verified integration stash below an unrelated
       marker: stash.message,
     };
     assert.equal(task2862RealGit(rootDir, 'rev-parse', 'stash@{1}').stdout.trim(), stash.objectId);
-    const dropped = maybeDropStashAfterCollision(restore, rootDir, identity);
-    assert.deepEqual(dropped, { ok: true, ref: 'stash@{1}' });
+    const certified = maybeDropStashAfterCollision(restore, rootDir, identity);
+    assert.deepEqual(certified, { ok: true, ref: 'stash@{1}' });
     const remaining = task2862RealGit(rootDir, 'stash', 'list').stdout;
     assert.match(remaining, /operator work/);
-    assert.doesNotMatch(remaining, /integrate:task-1/);
+    assert.match(remaining, /integrate:task-1/,
+      'the certified stash is retained: no ordinal drop can race a concurrent push (round 5 F15)');
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }

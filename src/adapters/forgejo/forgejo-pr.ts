@@ -9,7 +9,7 @@ import { forgejoApi, forgejoApiAsync } from './forgejo-api.js';
 import type { ForgejoApiCall, ForgejoAsyncApiCall, ForgejoApiError, ForgejoApiResult, ForgejoIssueComment, ForgejoLogFn, ForgejoPrLookupFailure, ForgejoPullRequest, ForgejoReview, ForgejoReviewComment } from './forgejo-types.js';
 import { git } from '../git/git.js';
 import type { ReviewRefFetch } from './forgejo-git.js';
-import { syncPrimaryBaseline, ensureRemoteBaseBranch, fetchReviewBranch, buildCreatePrPushArgs, cLocaleEnv, deleteReviewRef, annotateLeaseFailure } from './forgejo-git.js';
+import { reconcileForgejoBase, pushReviewRef, fetchReviewBranch, buildCreatePrPushArgs, cLocaleEnv, deleteReviewRef, annotateLeaseFailure } from './forgejo-git.js';
 
 type GitFetchFn = ReviewRefFetch;
 
@@ -272,20 +272,38 @@ function resolvePrCredentials(user: string, token: string, rootDir: string, conf
 }
 
 /** Mirror the local branches the PR needs onto the review remote. */
-function syncPrBaseline(prBase: string, primaryBranch: string, gitUser: string, gitToken: string, rootDir: string, log: ForgejoLogFn): CreatePrResult | null {
-  // Mirroring a local baseline does not introduce another verification gate.
-  const syncResult = syncPrimaryBaseline(gitUser, gitToken, rootDir, { gitRunner: git });
-  if (!syncResult.ok) {
-    return { ok: false, error: `failed to sync primary baseline: ${syncResult.error || syncResult.stderr}` };
+function syncPrBaseline(prBase: string, primaryBranch: string, gitUser: string, gitToken: string, rootDir: string, log: ForgejoLogFn, configuration?: ParallixConfiguration): CreatePrResult | null {
+  const reconcile = (branch: string) => reconcileForgejoBase({
+    branch,
+    rootDir,
+    forgejoUser: gitUser,
+    token: gitToken,
+    gitFetch: fetchReviewBranch,
+    gitRunner: git,
+    gitPush: pushReviewRef,
+    log,
+    policy: 'pr-creation',
+    configuration
+  });
+  // Feature-branch missions target a non-primary PR base that must exist on
+  // the review remote before the PR is opened. Validate the exact local branch
+  // before touching the primary so a missing base cannot push anything first.
+  if (prBase !== primaryBranch) {
+    const baseExists = git(['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/heads/${prBase}`]);
+    if (baseExists.status !== 0) {
+      return { ok: false, error: `failed to sync PR base branch ${prBase}: PR base branch ${prBase} does not exist locally` };
+    }
   }
-  // 1b. Feature-branch missions target a non-primary PR base that must exist on
-  // the review remote before the PR is opened. syncPrimaryBaseline only mirrors
-  // the primary branch, so push the feature base branch too.
+  // Mirroring a local baseline does not introduce another verification gate.
+  const primaryResult = reconcile(primaryBranch);
+  if (!primaryResult.ok) {
+    return { ok: false, error: `failed to sync primary baseline: ${primaryResult.diagnostic}` };
+  }
   if (prBase === primaryBranch) { return null; }
   log(`Mirroring PR base branch ${prBase} to review remote...`);
-  const baseSync = ensureRemoteBaseBranch(prBase, gitUser, gitToken, rootDir);
-  if (!baseSync.ok) {
-    return { ok: false, error: `failed to sync PR base branch ${prBase}: ${baseSync.error || baseSync.stderr}` };
+  const baseResult = reconcile(prBase);
+  if (!baseResult.ok) {
+    return { ok: false, error: `failed to sync PR base branch ${prBase}: ${baseResult.diagnostic}` };
   }
   return null;
 }
@@ -331,7 +349,7 @@ function createPr(branch: string, user: string, token: string, options: ForgejoO
     token: gitToken,
   });
 
-  const baselineFailure = syncPrBaseline(prBase, primaryBranch, gitUser, gitToken, rootDir, log);
+  const baselineFailure = syncPrBaseline(prBase, primaryBranch, gitUser, gitToken, rootDir, log, options.configuration);
   if (baselineFailure) { return baselineFailure; }
 
   // 2. Push the branch using authenticated URL
@@ -835,6 +853,9 @@ function reviewPayload(body: string, event: string, commit_id: string | null) { 
 function mutationFailure(error: string): PrMutationResult { return { ok: false, data: null, status: null, statusCode: null, stderr: null, error }; }
 
 function reviewHeadMatches(head: string | null, expected: string | undefined, covered: readonly string[] | undefined): boolean {
+  // A covered revision list is strict: an unobservable head (failed or
+  // partial read) cannot attest delivery against the governed revision, so
+  // the mutation refuses instead of posting an unconstrained review.
   return (!expected || head === expected) && (!covered || (head !== null && covered.includes(head)));
 }
 

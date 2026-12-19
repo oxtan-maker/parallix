@@ -1,4 +1,6 @@
 import type { PushReviewRefOptions, GitRunner } from '../../../../src/adapters/forgejo/forgejo-git.js';
+import { reportSyncMergedFailure } from '../../../../src/adapters/cli/commands/integrate-post.js';
+import { setLogger } from '../../../../src/application/presentation/cli-format.js';
 import { forgejoApiFixture } from '../../../fixtures/forgejo-api.js';
 // Historical regression provenance: TASK-2520.
 // Behavior-owned suite (TASK-2622.09): Forgejo base synchronisation safety over recorded Git/Forgejo
@@ -293,6 +295,10 @@ describe("diverged base reconcile", () => {
         gitContainsCommit: () => ({ stdout: '', stderr: '', signal: null,  status: 1 }),
         gitRunner: (args, options) => {
           assert.ok(baseFetched, 'fetches before reading the Forgejo base');
+          if (args[2] === 'ls-remote') {
+            assert.equal(args.at(-1), `refs/heads/${PRIMARY}`);
+            return { signal: null, status: 0, stdout: `${baseDiverged ? fetchedSha : localSha}\trefs/heads/${PRIMARY}\n`, stderr: '' };
+          }
           return runner(args, options);
         },
         gitFetch: ref => {
@@ -342,6 +348,8 @@ describe("diverged base reconcile", () => {
     const mergedCommit = 'landed-xyz';
     const fetchedSha = 'fetchedshaAnc';
     const localSha = 'localshaAdv';
+    let remoteSha = fetchedSha;
+    const runner = baseGitRunner({ fetchedSha, localSha, ancestor: true });
 
     const pushCalls: { src: string, dest: string, opts: PushReviewRefOptions | undefined }[] = [];
     const result = await syncMerged(branch, mergedCommit, {
@@ -355,10 +363,13 @@ describe("diverged base reconcile", () => {
       resolvePrNumber: () => 2520,
       verifyCommit: () => ({ stdout: '', stderr: '', signal: null,  status: 0 }),
       gitContainsCommit: () => ({ stdout: '', stderr: '', signal: null,  status: 1 }),
-      gitRunner: baseGitRunner({ fetchedSha, localSha, ancestor: true }),
+      gitRunner: args => args[2] === 'ls-remote'
+        ? { signal: null, status: 0, stdout: `${remoteSha}\trefs/heads/${PRIMARY}\n`, stderr: '' }
+        : runner(args),
       gitFetch: () => ({ stdout: '', stderr: '', signal: null,  status: 0 }),
       gitPush: (src, dest, _dir, opts) => {
         pushCalls.push({ src, dest, opts });
+        if (dest === `refs/heads/${PRIMARY}`) remoteSha = src;
         return { stdout: '', stderr: '', signal: null,  status: 0 };
       },
       apiCall: forgejoApiFixture(() => ({ ok: true as const })),
@@ -374,12 +385,93 @@ describe("diverged base reconcile", () => {
     assert.strictEqual(primaryPush?.opts?.forceWithLeaseRef, undefined, 'and no lease is pinned');
   });
 
+  test('already-current Forgejo base skips the reconciliation push (px-0112)', () => {
+    const localSha = 'local-and-remote';
+    const mergedCommit = 'landed-xyz';
+    const success = { stdout: '', stderr: '', signal: null, status: 0 };
+    const primaryPushes: string[] = [];
+    const result = syncMerged('mission/px-0112', mergedCommit, {
+      rootDir: '/tmp/fake-root',
+      forgejoUser: 'gemini',
+      token: 'fake-token',
+      baseBranch: PRIMARY,
+      log: () => {},
+      resolvePrNumber: () => 279,
+      verifyCommit: () => success,
+      gitFetch: () => success,
+      gitRunner: args => {
+        assert.equal(args[2], 'rev-parse', 'equal fetched and local SHAs need no further checks');
+        return { ...success, stdout: localSha };
+      },
+      gitPush: (source, destination) => {
+        if (destination === `refs/heads/${PRIMARY}`) primaryPushes.push(source);
+        return success;
+      },
+      apiCall: forgejoApiFixture(() => ({ ok: true as const })),
+      gitDelete: () => success
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(primaryPushes, [mergedCommit]);
+  });
+
+  for (const [description, status, output] of [
+    ['zero-status push leaves the Forgejo base stale (px-0112)', 0, 'Everything up-to-date'],
+    ['read-only Forgejo identity gets a safe recovery diagnostic (px-0112)', 1,
+      "remote: read-only access\nerror: failed to push to 'https://gemini:fake-token@forgejo.example/repo.git'"]
+  ] as const) {
+    test(description, () => {
+      const fetchedSha = 'fetchedshaAnc';
+      const localSha = 'localshaAdv';
+      const success = { stdout: '', stderr: '', signal: null, status: 0 };
+      const runner = baseGitRunner({ fetchedSha, localSha, ancestor: true });
+      const pushes: string[] = [];
+      const logs: string[] = [];
+      const result = syncMerged('mission/px-0112', 'landed-xyz', {
+        rootDir: '/tmp/fake-root',
+        forgejoUser: 'gemini',
+        token: 'fake-token',
+        baseBranch: PRIMARY,
+        log: message => logs.push(message),
+        resolvePrNumber: () => 279,
+        verifyCommit: () => success,
+        gitFetch: () => success,
+        gitRunner: args => args[2] === 'ls-remote'
+          ? { ...success, stdout: fetchedSha + '\trefs/heads/main\n' }
+          : runner(args),
+        gitPush: source => {
+          pushes.push(source);
+          return { ...success, status, stderr: output };
+        },
+        apiCall: forgejoApiFixture(() => ({ ok: true as const })),
+        gitDelete: () => success
+      });
+
+      assert.equal(result.error, 'forgejo-base-push-failed');
+      assert.equal(result.ok, false);
+      assert.deepEqual(pushes, [localSha], 'failure stops the landed commit push');
+      assert.ok(!logs.some(message => message.includes(' reconciled ')));
+      assert.match(result.diagnostic ?? '', /gemini/);
+      assert.match(result.diagnostic ?? '', /Recovery:.*write access/i);
+      const cliOutput: unknown[] = [];
+      const previousLogger = setLogger({ log: message => cliOutput.push(message) });
+      try {
+        reportSyncMergedFailure(result);
+      } finally {
+        setLogger(previousLogger);
+      }
+      assert.match(cliOutput.join('\n'), /gemini.*Recovery:.*rerun px integrate/);
+      assert.doesNotMatch(JSON.stringify({ result, logs, cliOutput }), /fake-token/);
+    });
+  }
+
   test('missing Forgejo base is created with a plain local SHA push (TASK-2896)', () => {
     const localSha = 'local-base';
     const mergedCommit = 'landed-xyz';
     const branch = 'mission/task-2896';
     const success = { stdout: '', stderr: '', signal: null, status: 0 };
     const events: string[] = [];
+    let remoteSha = '';
     const result = syncMerged(branch, mergedCommit, {
       rootDir: '/tmp/fake-root',
       forgejoUser: 'gemini',
@@ -394,13 +486,18 @@ describe("diverged base reconcile", () => {
         return { ...success, status: 128, failureReason: { version: 1, code: 'git-remote-missing', source: 'git' } };
       },
       gitRunner: args => {
-        assert.deepEqual(args.slice(2), ['rev-parse', PRIMARY], 'skip the potentially stale tracking ref');
+        if (args[2] === 'ls-remote') {
+          events.push('verify remote');
+          return { ...success, stdout: `${remoteSha}\trefs/heads/${PRIMARY}\n` };
+        }
+        assert.deepEqual(args.slice(2), ['rev-parse', '--verify', `refs/heads/${PRIMARY}^{commit}`], 'skip the potentially stale tracking ref');
         events.push('resolve local');
         return { ...success, stdout: localSha };
       },
       gitPush: (src, dest, _dir, opts) => {
         events.push(`push ${src}:${dest}`);
         if (dest === `refs/heads/${PRIMARY}`) {
+          remoteSha = src;
           assert.equal(opts?.force, undefined);
           assert.equal(opts?.forceWithLease, undefined);
           assert.equal(opts?.forceWithLeaseRef, undefined);
@@ -412,8 +509,8 @@ describe("diverged base reconcile", () => {
     });
 
     assert.equal(result.ok, true);
-    assert.deepEqual(events.slice(0, 4), [
-      `fetch ${PRIMARY}`, 'resolve local', `push ${localSha}:refs/heads/${PRIMARY}`, `push ${mergedCommit}:refs/heads/${PRIMARY}`
+    assert.deepEqual(events.slice(0, 5), [
+      `fetch ${PRIMARY}`, 'resolve local', `push ${localSha}:refs/heads/${PRIMARY}`, 'verify remote', `push ${mergedCommit}:refs/heads/${PRIMARY}`
     ]);
   });
 
@@ -492,6 +589,97 @@ describe("diverged base reconcile", () => {
     assert.strictEqual(refused.remoteSha, fetchedSha, 'diagnostic names the fetched Forgejo base SHA');
     assert.strictEqual(refused.localSha, localSha, 'result names the local replacement SHA');
     assert.ok(refused.diagnostic?.includes(fetchedSha) && refused.diagnostic.includes(localSha));
+    assert.match(refused.diagnostic ?? '', /Refusing force push/);
+    assert.match(refused.diagnostic ?? '', /Recovery:.*merge.*unique content.*retry/i);
     assert.strictEqual(pushCalls.length, 0, 'no push — including the landed commit push — ran');
+  });
+
+  test('unrelated Forgejo base histories fail landing containment before any push', () => {
+    const branch = 'mission/task-2896';
+    const mergedCommit = 'landed-xyz';
+    const fetchedSha = 'fetchedshaUnrelated';
+    const localSha = 'localshaRoot';
+    const success = { stdout: '', stderr: '', signal: null, status: 0 };
+
+    const result = syncMerged(branch, mergedCommit, {
+      branch,
+      mergedCommit,
+      rootDir: '/tmp/fake-root',
+      forgejoUser: 'gemini',
+      token: 'fake-token',
+      baseBranch: PRIMARY,
+      log: () => {},
+      resolvePrNumber: () => 2896,
+      verifyCommit: () => success,
+      gitFetch: () => success,
+      gitRunner: (args: string[]) => {
+        const cmd = args.join(' ');
+        if (cmd.includes('merge-tree')) {
+          return { signal: null, status: 128, stdout: '', stderr: 'fatal: refusing to merge unrelated histories' };
+        }
+        if (cmd.includes('^{tree}')) return { ...success, stdout: 'tree-local' };
+        if (cmd.includes('rev-parse')) {
+          return { ...success, stdout: cmd.includes('review/') ? fetchedSha : localSha };
+        }
+        if (cmd.includes('is-ancestor')) return { ...success, status: 1 };
+        return success;
+      },
+      gitPush: () => assert.fail('landing must not push an uncomparable unrelated base'),
+      apiCall: forgejoApiFixture(() => assert.fail('containment failure must stop merge closeout')),
+      gitDelete: () => assert.fail('containment failure must stop branch cleanup')
+    });
+
+    assert.strictEqual(result.ok, false);
+    assert.equal(result.error, 'forgejo-base-containment-failed');
+    assert.match(result.diagnostic ?? '', /refusing to merge unrelated histories/);
+  });
+
+  test('landing surfaces a raced base lease without retrying', () => {
+    const branch = 'mission/task-2896';
+    const mergedCommit = 'landed-xyz';
+    const fetchedSha = 'fetchedshaRace';
+    const localSha = 'localshaContained';
+    const success = { stdout: '', stderr: '', signal: null, status: 0 };
+    const pushes: { src: string; dest: string; opts: PushReviewRefOptions | undefined }[] = [];
+    const fetches: string[] = [];
+
+    const result = syncMerged(branch, mergedCommit, {
+      branch,
+      mergedCommit,
+      rootDir: '/tmp/fake-root',
+      forgejoUser: 'gemini',
+      token: 'fake-token',
+      baseBranch: PRIMARY,
+      log: () => {},
+      resolvePrNumber: () => 2896,
+      verifyCommit: () => success,
+      gitFetch: ref => { fetches.push(ref); return success; },
+      gitRunner: (args: string[]) => {
+        const cmd = args.join(' ');
+        if (cmd.includes('merge-tree')) return { ...success, stdout: 'tree-local\n' };
+        if (cmd.includes('^{tree}')) return { ...success, stdout: 'tree-local' };
+        if (cmd.includes('rev-parse')) {
+          return { ...success, stdout: cmd.includes('review/') ? fetchedSha : localSha };
+        }
+        if (cmd.includes('is-ancestor')) return { ...success, status: 1 };
+        return success;
+      },
+      gitPush: (src, dest, _dir, opts) => {
+        pushes.push({ src, dest, opts });
+        return {
+          signal: null, status: 1, stdout: '',
+          stderr: '! [rejected] main -> main (stale info)',
+          failureReason: { version: 1, code: 'git-behind', source: 'git' }
+        };
+      },
+      apiCall: forgejoApiFixture(() => assert.fail('raced landing lease must not close out the PR')),
+      gitDelete: () => assert.fail('raced landing lease must not delete the branch')
+    });
+
+    assert.strictEqual(result.ok, false);
+    assert.equal(result.error, 'forgejo-base-push-failed');
+    assert.strictEqual(pushes.length, 1, 'landing reconciles once and does not retry a raced lease');
+    assert.strictEqual(pushes[0]?.opts?.forceWithLeaseRef, `${PRIMARY}:${fetchedSha}`);
+    assert.deepEqual(fetches, [PRIMARY], 'landing does not re-fetch after the rejection');
   });
 });

@@ -820,6 +820,7 @@ test('public integrate retains the tested receipt through approval and Backlog c
   assert.equal(git(repo, ['show', 'main:feature.txt']), 'approved feature');
 });
 
+
 function openConflictRebaseFixture(slug: string): ReturnType<typeof openRepairFixture> {
   return openRepairFixture({ slug, recordBaseline: true,
     gateCommand: 'test -f feature.txt && echo unit >> ../gate-runs', verificationPolicy: fixturePolicyBinding(),

@@ -246,7 +246,7 @@ test('consumeReviewerArtifacts retains composed configuration through provider c
 });
 
 test('consumeImplementerArtifacts retains composed configuration through human-note and provider consumers (px-0042.02 F10)', async () => {
-  const configuration = resolveConfiguration({ FORGEJO_HOME: '/isolated/forgejo' });
+  const configuration = resolveConfiguration({ FORGEJO_HOME: '/isolated/forgejo', FORGEJO_REPO: 'fixture-owner/fixture' });
   const missionStore = inMemoryTransitionStore(fixtureMission('test-slug', { review: pendingReview('test-slug') }));
   const consumers: string[] = [];
   const observe = (consumer: string, received: unknown) => {
@@ -259,9 +259,19 @@ test('consumeImplementerArtifacts retains composed configuration through human-n
     readReviewStateFn: () => ({ round: 1, phase: 'fixing' }),
     recordImplementerResolutionFn: async () => ({ outcome: 'recorded' as const }),
     headRevisionFn: worktree => { assert.equal(worktree, '/isolated/mission'); return 'revision'; },
-    readTokenFn: (_user, options) => { observe('token', options?.configuration); assert.equal(options?.rootDir, '/isolated/mission'); return 'token'; },
+    readTokenFn: (user, options) => {
+      observe('token', options?.configuration);
+      assert.equal(user, 'codex');
+      assert.equal(options?.rootDir, '/isolated/mission');
+      return 'token';
+    },
     getCommentsFn: async (_branch, _token, options) => { observe('comments', options?.configuration); assert.equal(options?.rootDir, '/isolated/mission'); return []; },
-    postCommentFn: (_branch, _token, _message, options) => { observe('comment', options?.configuration); return { data: null, status: null, statusCode: null, stderr: null, error: null, ok: true }; },
+    postCommentFn: (_branch, token, _message, options) => {
+      observe('comment', options?.configuration);
+      assert.equal(token, 'token');
+      assert.equal(options?.forgejoUser, 'codex');
+      return { data: null, status: null, statusCode: null, stderr: null, error: null, ok: true };
+    },
     log: () => {}, error: message => assert.fail(message),
   });
   assert.equal(result.ok, true);

@@ -544,9 +544,15 @@ assistive technology without an extra control.
 
 Command feedback appears in the initiating mission card's footer and is
 announced as a polite status update. It follows the mission between lanes.
-When the card is absent or hidden by the done or history disclosure, feedback
-appears below the board with the mission ID; revealing the card moves it back
-into its footer. Refreshing the board retains this feedback until another
+Every result also appears with the mission ID in the board's single Activity
+area, newest first with the latest emphasised. The area has a fixed bounded
+height and scrolls, by pointer or keyboard focus, so many results never push
+missions off screen; a new result scrolls it back to the top, and the Latest result and Server log buttons inside the area jump between results and the operation log. When the card is
+absent or hidden by the done or history disclosure, the Activity entry is the
+only feedback and is announced as a status update; while the card is visible
+its footer announces the result and the Activity entry is not announced again.
+The same area lists the timestamped operation log below the results.
+Refreshing the board retains this feedback until another
 action for that mission clears or replaces it.
 
 The web host keeps one completed board projection. Change detection performs the
@@ -591,7 +597,7 @@ clear it. Recovery reads are serial and coalesced. A failed recovery waits for
 another stream signal, reconnect or requested refresh rather than retrying in a
 loop.
 
-Operation log times use the viewer’s local timezone in 24-hour HH:mm:ss format.
+Activity times use the viewer’s local timezone in 24-hour HH:mm:ss format.
 Expand a time with a click or keyboard activation to read its full date, time,
 timezone and original timestamp. Missing or malformed times show “Time unavailable”;
 any supplied malformed text remains in the detail. Identical phase and message

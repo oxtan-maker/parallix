@@ -4,7 +4,7 @@ import { isOpenWorkflow, type WorkflowOperation } from '../../domain/workflow-op
 import { agentIsWorking, projectMissionClosure, type MissionCard } from './mission-board.js';
 import { attentionAction, attentionReason, buildBoardProjection, type BoardProjection } from './board.js';
 import { reviewRoundLiveness, type ReviewLivenessFacts, type ReviewLivenessReader } from './review-liveness.js';
-import { decideReviewRecovery, reviewRecoveryApplies, type ReviewRecoveryFacts, type ReviewRecoveryReason } from '../review-recovery.js';
+import { activeFixingReview, decideReviewRecovery, reviewRecoveryApplies, type ReviewRecoveryFacts, type ReviewRecoveryReason } from '../review-recovery.js';
 import { approvalRecoveryRequirement } from '../approval-coverage.js';
 import { approvedReviewRepairPending } from '../verification-policy/hard-stop.js';
 import { reviewActionLimitReached } from '../review-loop/action-limit.js';
@@ -142,9 +142,10 @@ function recoveryReason(card: MissionCard): ReviewRecoveryReason | null {
 
 function reviewAvailabilityReason(card: MissionCard): ReviewRecoveryReason | null {
   const budget = card.reviewActions;
+  const boardResume = activeFixingReview(card.lane, card.reviewPhase);
   if (budget && budget.limit !== null && reviewActionLimitReached(budget.used, budget.limit)
-    && !card.humanReviewDue && (card.lane === 'review' || card.reviewPreparationPending)) {
-    return { kind: 'autonomous-budget', used: budget.used, limit: budget.limit };
+    && !card.humanReviewDue && (boardResume || card.lane === 'review' || card.reviewPreparationPending)) {
+    return { kind: 'autonomous-budget', used: budget.used, limit: budget.limit, boardResume };
   }
   if (card.reviewPhase && card.policySelection?.action?.startsWith('repair-')
     && card.commands.some(command => command.command === 'active' && command.enabled)) {

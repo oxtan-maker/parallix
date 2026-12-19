@@ -1,3 +1,4 @@
+import { failureReason } from '../../../../src/domain/failure-reason.js';
 import { fixtureMission, requestedChangesReview, inMemoryTransitionStore } from '../../../fixtures/mission-builders.js';
 import { missionVersion, type MissionStore } from '../../../../src/application/domain-ports.js';
 import { changeRevision, reviewStatus } from '../../../../src/domain/review.js';
@@ -107,6 +108,52 @@ test('a completed repair on the current checkout advances without overwriting pe
   assert.equal(submissions, 1);
   assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
   assert.equal(store.mission().review?.rounds[0].response?.resultingRevision, 'committed-fix');
+  assert.ok(!fake.stops.some(reason => /no new revision/.test(reason)));
+});
+
+test('a failed post after durable CHANGES_MADE stops with the credential diagnostic (TASK-2905)', async () => {
+  const store = inMemoryTransitionStore(storedResolution(false));
+  const worktree = '/fixture/committed-implementer-fix';
+  const errors: string[] = [];
+  const diagnostic = 'No Forgejo token found for implementer claude or repository owner';
+  let submissions = 0;
+  const fake = fakeReviewLoopPorts({
+    slug: request.slug, worktree, missionStore: store,
+    preReview: { head: () => 'committed-fix' },
+    stateport: {
+      read: () => readReviewState(request.slug, worktree, store),
+      persist: async (state, version) => {
+        const saved = await persistReviewStateOrThrow(writeReviewState, request.slug, state, worktree, store, version);
+        return saved.outcome === 'committed' ? saved.version : undefined;
+      },
+    },
+    reviewPreparation: { reviewPreparation: async () => {
+      assert.equal(store.mission().review?.rounds[0].response?.resultingRevision, 'committed-fix');
+      submissions++;
+      return { ok: false, error: 'Stop at successor preparation' };
+    } },
+    agents: { launch: async launch => {
+      assert.equal(launch.role, 'implementer');
+      const { version } = await store.load();
+      await store.save(storedResolution(true), version);
+      return { agent: launch.agent, result: { status: 0 } };
+    } },
+    output: { error: message => { errors.push(message); } },
+    artifacts: { consumeImplementer: async () => ({ consumed: true, ok: false, diagnostic,
+      failureReason: failureReason('infrastructure', 'review-preparation') }) },
+  });
+
+  await runReviewLoop({ ...request, isContinue: true, operatorInvocation: true }, fake.ports);
+
+  assert.equal(submissions, 0);
+  assert.ok(errors.some(message => message.includes(diagnostic)), errors.join(' | '));
+  assert.equal(store.mission().review?.rounds[0].phase, 'pending-approval');
+  assert.equal(store.mission().review?.rounds[0].disposition, 'CHANGES_MADE');
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
+  assert.equal(store.mission().review?.rounds[0].response?.resultingRevision, 'committed-fix');
+  await runReviewLoop({ ...request, isContinue: true, operatorInvocation: true }, fake.ports);
+  assert.equal(submissions, 1, 'resume proceeds to successor preparation');
+  assert.deepEqual(fake.launches.map(launch => launch.role), ['implementer']);
   assert.ok(!fake.stops.some(reason => /no new revision/.test(reason)));
 });
 

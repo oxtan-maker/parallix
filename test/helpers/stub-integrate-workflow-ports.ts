@@ -113,11 +113,13 @@ export function stubIntegrateWorkflowPorts(overrides: IntegrateWorkflowPortOverr
     checkout: {
       stashMainCheckoutIfNeeded: () => { throw new Error('Unexpected integrate boundary: checkout.stashMainCheckoutIfNeeded'); },
       restoreMainCheckoutStash: () => { throw new Error('Unexpected integrate boundary: checkout.restoreMainCheckoutStash'); },
+      restoreStashAfterPatchFailure: () => { throw new Error('Unexpected integrate boundary: checkout.restoreStashAfterPatchFailure'); },
       maybeDropStashAfterCollision: () => { throw new Error('Unexpected integrate boundary: checkout.maybeDropStashAfterCollision'); },
       reportStashPopFailure: () => { throw new Error('Unexpected integrate boundary: checkout.reportStashPopFailure'); },
       prepareNoisePatchForSquash: () => { throw new Error('Unexpected integrate boundary: checkout.prepareNoisePatchForSquash'); },
       restoreNoisePatchAfterSquash: () => { throw new Error('Unexpected integrate boundary: checkout.restoreNoisePatchAfterSquash'); },
       getUnresolvedIndexConflicts: () => { throw new Error('Unexpected integrate boundary: checkout.getUnresolvedIndexConflicts'); },
+      regionMergeIsClean: () => { throw new Error('Unexpected integrate boundary: checkout.regionMergeIsClean'); },
       areAllBacklogOnlyConflicts: () => { throw new Error('Unexpected integrate boundary: checkout.areAllBacklogOnlyConflicts'); },
       findExistingSquashCommit: () => { throw new Error('Unexpected integrate boundary: checkout.findExistingSquashCommit'); },
       findLandedSquashOnBaseBranch: () => { throw new Error('Unexpected integrate boundary: checkout.findLandedSquashOnBaseBranch'); },

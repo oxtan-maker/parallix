@@ -3,12 +3,35 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import * as ic from '../../../src/adapters/cli/commands/integrate-conflict.js';
+import { setLogger } from '../../../src/application/presentation/cli-format.js';
 
 function tempDir(prefix = 'integrate-conflict-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 function cleanup(dir: fs.PathLike) { fs.rmSync(dir, { recursive: true, force: true }); }
+
+// The real-Git restore-side cases for PX-0122 (the three-way retry and the
+// collision proof) live in the dirty-region classification contract suite,
+// whose per-case CPU budget carries them; this file keeps the cheap
+// decision-logic cases with scripted runners.
+const PX0122_MARKER = 'integrate:task-px-0122: temporary integration checkout stash';
+
+function initRepo(dir: string, files: Record<string, string>) {
+  const git = (args: string[]) => {
+    const result = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+    if (result.status !== 0) { throw new Error(`git ${args.join(' ')}: ${result.stderr}`); }
+    return result.stdout;
+  };
+  git(['init', '-q']);
+  git(['config', 'user.email', 'px-0122@test.com']);
+  git(['config', 'user.name', 'PX 0122']);
+  for (const [file, text] of Object.entries(files)) { fs.writeFileSync(path.join(dir, file), text); }
+  git(['add', '-A']);
+  git(['commit', '-qm', 'seed']);
+  return git;
+}
 
 test('areAllBacklogOnlyConflicts treats an empty list as backlog-only', () => {
   assert.equal(ic.areAllBacklogOnlyConflicts([]), true);
@@ -170,6 +193,33 @@ test('maybeDropStashAfterCollision keeps a stash whose object is not the recorde
     assert.equal(ic.maybeDropStashAfterCollision({ stdout: '', stderr: '', status: 1 }, dir, { gitRunner, expectedObjectId: 'integrationobject' }), null);
     assert.ok(!calls.some(args => args.includes('drop')), 'unrelated top stash must not be dropped');
   } finally { cleanup(dir); }
+});
+
+// F38: the workflow now hands the failed three-way retry to the recovery report;
+// the report must surface the retry failure and the path it could not restore
+// while keeping the original pop diagnostics.
+test('reportStashPopFailure surfaces the three-way retry failure and its path (PX-0122 round 12 F38)', () => {
+  const lines: string[] = [];
+  const previous = setLogger({
+    log: (message: unknown) => { lines.push(String(message)); },
+    error: (message: unknown) => { lines.push(String(message)); },
+  });
+  try {
+    ic.reportStashPopFailure('task-px-0122', { stdout: 'error: could not apply patch', stderr: '' }, {
+      rootDir: '/fixture',
+      retryResult: { stdout: '', stderr: 'An untracked stashed file did not survive the restore: locked/note.txt; the stash was retained.' },
+      getUnresolvedIndexConflictsFn: () => ({ ok: true as const, files: [] }),
+      gitRunner: (args) => {
+        if (args.includes('stash')) { return { status: 0, stdout: '', stderr: '' }; }
+        if (args.includes('symbolic-ref')) { return { status: 0, stdout: 'main\n', stderr: '' }; }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+  } finally { setLogger(previous); }
+  const output = lines.join('\n');
+  assert.ok(output.includes('The three-way restore retry also failed'), `the report names the retry failure: ${output}`);
+  assert.ok(output.includes('locked/note.txt'), `the retry failure surfaces the missing path: ${output}`);
+  assert.ok(output.includes('error: could not apply patch'), `the original pop diagnostics stay intact: ${output}`);
 });
 
 test('resolveConflictsForMission reports a missing worktree', () => {

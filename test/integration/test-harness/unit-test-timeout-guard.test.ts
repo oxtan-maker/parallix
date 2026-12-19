@@ -9,7 +9,7 @@
  * recursive test runner calls and skips). Instead, we verify the guard
  * through the runner configuration and a plain Node.js timeout check.
  */
-import test, { before, after } from 'node:test';
+import test, { before, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { spawn, type SpawnOptions } from 'node:child_process';
@@ -29,18 +29,25 @@ interface ProbeResult {
   readonly error?: Error;
 }
 
-function runProcess(command: string, args: string[], options: SpawnOptions & { encoding?: string } = {}): Promise<ProbeResult> {
+function runProcess(command: string, args: string[], options: SpawnOptions & {
+  encoding?: string;
+  watchParent?: boolean;
+} = {}): Promise<ProbeResult> {
   return new Promise(resolve => {
+    const { watchParent, ...spawnOptions } = options;
     const env = options.env ?? process.env;
     // Concurrent tiny probes need no host-sized V8 worker pools. Inherit this
     // bound through wrappers, supervisors and test workers as well; the real
     // hooks, CPU charges and process isolation remain unchanged (TASK-2762).
     const child = spawn(command, args, {
-      timeout: 20_000, ...options,
+      timeout: 20_000, ...spawnOptions,
       // Nested fixtures measure enforcement, not source coverage. The outer
       // worker remains instrumented and charges every waited descendant.
       env: { ...env, PARALLIX_TEST_COVERAGE: '', NODE_OPTIONS: `${env.NODE_OPTIONS ?? ''} --v8-pool-size=1`.trim() },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // The watchdog fixture runner survives an outer group kill and uses
+      // IPC closure to terminate the suite group it owns.
+      ...(watchParent ? { detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }
+        : { stdio: ['ignore', 'pipe', 'pipe'] }),
     });
     let stdout = '', stderr = '';
     child.stdout!.on('data', data => { stdout += data; });
@@ -53,7 +60,7 @@ function runProcess(command: string, args: string[], options: SpawnOptions & { e
 // Each probe owns its processes, temporary state and CPU charge. Running the
 // work in a parent and reporting empty subtests aggregates unrelated contracts
 // into one budget and hides their actual cost (TASK-2762).
-function probe(name: string, run: () => void | Promise<void>) {
+function probe(name: string, run: (t: TestContext) => void | Promise<void>) {
   test(name, run);
 }
 
@@ -179,6 +186,7 @@ async function runCpuFixture(source: string, extraEnv: Record<string, string> = 
       ? [runnerBundle, file]
       : ['--import', path.join(ROOT, 'test/lib/cpu-test-hook.mjs'), '--test', file], {
       encoding: 'utf8', timeout: 20_000, env,
+      watchParent: Boolean(extraEnv.PARALLIX_SUITE_READY_FILE),
     });
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
@@ -227,22 +235,45 @@ probe('overlapping sibling tests fail closed instead of sharing a CPU sample', a
   assert.match(result.stdout, /overlapping unit tests cannot share one process CPU counter/);
 });
 
-probe('suite watchdog terminates a low-CPU hang and its descendants (TASK-2813)', async () => {
-  const pidFile = path.join(mkdtemp('watchdog-pid-'), 'child.pid');
+probe('suite watchdog terminates a low-CPU hang and its descendants (TASK-2813)', async (t) => {
+  const fixtureDirectory = mkdtemp('watchdog-pid-');
+  const pidFile = path.join(fixtureDirectory, 'child.pid');
+  const readyFile = path.join(fixtureDirectory, 'ready');
+  // The runner owns process teardown. The manifest reclaims the fixture
+  // directory if the outer suite kills this worker before the hook can run.
+  t.after(() => fs.rmSync(fixtureDirectory, { recursive: true, force: true }));
+  // Delay descendant startup past the old wall deadline to reproduce the
+  // race; the fixture signals readiness only after its PID file is durable.
   const result = await runCpuFixture(`test('hang', async () => {
+    await new Promise(resolve => setTimeout(resolve, 1600));
     const { spawn } = await import('node:child_process');
+    const { once } = await import('node:events');
     const fs = await import('node:fs');
     const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    await once(child, 'spawn');
     fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
     await new Promise(() => {});
-  });`, { PARALLIX_SUITE_HANG_TIMEOUT_MS: '1200' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /\[suite-watchdog\]/);
-  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
-  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  });`, {
+    PARALLIX_SUITE_HANG_TIMEOUT_MS: '1200',
+    PARALLIX_SUITE_READY_FILE: readyFile,
+    PARALLIX_SUITE_READY_GRACE_MS: '8000',
+  });
+  assert.ok(result.status !== null && result.status !== 0, result.stderr);
+  const recordedPid = fs.readFileSync(pidFile, 'utf8');
+  const descendantPid = Number(recordedPid);
+  assert.match(recordedPid, /^[1-9]\d*$/);
+  assert.ok(Number.isInteger(descendantPid) && descendantPid <= 0x7fff_ffff);
+  assert.match(result.stderr, /\[suite-watchdog\] test suite did not finish within 1s after readiness;/);
+  const alive = () => {
+    try { process.kill(descendantPid, 0); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      throw error;
+    }
+  };
   for (let attempt = 0; attempt < 100 && alive(); attempt++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(alive(), false, 'the hung test descendant is cleaned up');
-  fs.rmSync(path.dirname(pidFile), { recursive: true, force: true });
 });
 
 probe('suite CPU meter includes a waited grandchild once', async () => {

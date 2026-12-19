@@ -266,7 +266,7 @@ async function mirrorImplementerArtifacts(slug: string, context: {
       publication: { slug, round: context.round, actor: implementer, revision: context.revision, eventType, target: 'comment' },
     });
     if (!result.ok) {
-      return { failureReason: failureReason('infrastructure', 'review-preparation'), consumed: true, ok: false, diagnostic: `Implementer ${label} post failed: ${(result as { error?: string }).error}` };
+      return { failureReason: failureReason('infrastructure', 'review-preparation'), consumed: true, ok: false, diagnostic: `Implementer ${label} post failed: ${result.error ?? 'Forgejo did not confirm delivery. Check provider access and retry.'}` };
     }
   }
   return null;

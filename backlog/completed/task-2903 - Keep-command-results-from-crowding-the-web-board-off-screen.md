@@ -1,8 +1,8 @@
 ---
 id: TASK-2903
 title: Unify web board activity so command results cannot crowd out missions
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-15 13:45'
 updated_date: '2026-12-15 13:45'
 labels:

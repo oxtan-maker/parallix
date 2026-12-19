@@ -1,10 +1,5 @@
 # Development install settings for the Parallix repository (ADR 0063). The
 # published package is still built and installed with npm.
-audit:
-  ignore:
-    # Operator-approved through 2026-11-24; no patched picomatch release yet.
-    # TASK-2863 owns removal/review; pnpm does not automatically expire ignores.
-    - GHSA-fc5q-39xc-vjpf
 overrides:
   cross-spawn@>=7.0.0 <7.1.0: ^7.1.0
   fast-uri@>=3.0.0 <3.1.9: ^3.1.9

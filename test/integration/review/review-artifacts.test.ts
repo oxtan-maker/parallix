@@ -7,7 +7,7 @@ import type { CreateEventParams } from '../../../src/adapters/review/review-even
 import { parseReviewPublication, reviewPublicationBody } from '../../../src/adapters/review/review-publication.js';
 import { reviewPublicationReference } from '../../../src/adapters/review/review-publication.js';
 import { createEvent as persistReviewEvent } from '../../../src/adapters/review/review-events.js';
-import { recoverReviewPublications } from '../../../src/adapters/review/review-workflow-posting.js';
+import { recoverReviewPublications } from '../../../src/adapters/review/review-publication-recovery.js';
 
 
 import test, { mock } from 'node:test';
@@ -1786,7 +1786,7 @@ test('recovery recognizes an accepted pre-governance marker after revision rebin
       createdAt: '2026-11-23T10:00:00.000Z',
     }],
   } }));
-  const comments = [{ body: reviewPublicationBody('accepted finding', original) }];
+  const comments = [{ kind: 'issue-comment', user: original.actor, body: reviewPublicationBody('accepted finding', original) }];
   let posts = 0;
 
   const recovered = await recoverReviewPublications(slug, {

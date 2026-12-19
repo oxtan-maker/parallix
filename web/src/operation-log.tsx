@@ -9,8 +9,9 @@
  * at the bounded tail; they do not establish authoritative cross-process order.
  * Regressed stream cursors reset transient state after host restart.
  */
+import { useEffect, useRef } from 'react';
 import type { WebBoardSnapshot, WebOperationLogEntry, WebProgressEvent } from '../../src/interfaces/web/transport.js';
-import { C, SPACE, TYPE } from './palette.js';
+import { C, MODAL, SPACE, TYPE } from './palette.js';
 
 export const OPERATION_LOG_LIMIT = 256;
 
@@ -83,7 +84,23 @@ function Timestamp({ source, formats }: { source: string; formats: LogTimeFormat
   </details>;
 }
 
-export function OperationLog({ snapshot }: { snapshot: WebBoardSnapshot }) {
+/** The one board-wide Activity area: every command result (newest first; visible cards also announce in their footer, so only hidden-card results are live regions) above the server's timestamped entries. */
+export function OperationLog({ snapshot, results = [], published }: { snapshot: WebBoardSnapshot; results?: readonly (readonly [string, string, boolean])[]; published?: unknown }) {
+  const area = useRef<HTMLElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const controls = useRef<HTMLDivElement>(null);
+  const jumpToLog = () => {
+    const container = area.current;
+    const target = log.current;
+    if (container === null || target === null) { return; }
+    // Measure inside Activity; offsetTop includes page content above the scroller.
+    const top = target.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    const stickyInset = container.clientTop + SPACE.md;
+    const controlsHeight = controls.current?.getBoundingClientRect().height ?? 0;
+    container.scrollTop = Math.max(0, top - stickyInset - controlsHeight);
+  };
+  // A newly published result must be seen even after browsing older ones.
+  useEffect(() => { if (published !== undefined && area.current) { area.current.scrollTop = 0; } }, [published]);
   // Use one view of the browser's current time zone for this render.
   const short = new Intl.DateTimeFormat('en-GB', {
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -94,18 +111,36 @@ export function OperationLog({ snapshot }: { snapshot: WebBoardSnapshot }) {
   }) };
   return (
     <section
-      aria-label="Operation log"
+      ref={area}
+      aria-label="Activity"
+      data-board-activity=""
+      // Focusable so keyboard users can scroll earlier results.
+      tabIndex={0}
       style={{
         flexShrink: 0, borderTop: `1px solid ${C.rule}`, background: C.log,
-        padding: `${SPACE.md}px ${SPACE.xxl}px`, fontSize: TYPE.meta, lineHeight: 1.7, height: 64, overflowY: 'auto',
+        padding: `${SPACE.md}px ${SPACE.xxl}px`, fontSize: TYPE.meta, lineHeight: 1.7,
+        height: results.length === 0 ? 64 : 160, maxHeight: '30vh', overflowY: 'auto',
       }}
     >
+      {results.length > 0 && <div ref={controls} data-activity-controls="" style={{ position: 'sticky', top: 0, background: C.log, display: 'flex', gap: SPACE.md }}>
+        <button type="button" data-activity-jump="latest" onClick={() => { if (area.current) { area.current.scrollTop = 0; } }}>Latest result</button>
+        <button type="button" data-activity-jump="log" onClick={jumpToLog}>Server log</button>
+      </div>}
+      {results.map(([missionId, outcome, cardVisible], index) => (
+        <p key={missionId} {...(cardVisible ? { 'data-command-result': missionId } : { 'data-command-fallback': missionId, role: 'status', 'aria-live': 'polite' })}
+          data-latest={index === 0 ? '' : undefined}
+          style={{ margin: 0, color: index === 0 ? C.text : MODAL.muted, fontWeight: index === 0 ? 700 : 400, overflowWrap: 'anywhere' }}>
+          Result · {missionId}: {outcome}
+        </p>
+      ))}
+      <div ref={log} data-activity-log="">
       {snapshot.operationLog.length === 0 && <div style={{ color: C.faint }}>no operations recorded</div>}
       {snapshot.operationLog.map((entry, index) => (
         <div key={`${index}:${entry.operationId}:${entry.sequence ?? ''}`} style={{ color: C.dim, whiteSpace: 'pre-wrap' }}>
           <Timestamp source={entry.timestamp} formats={formats} />{'  '}{entry.phase}{entry.message === entry.phase ? '' : `  ${entry.message}`}{'agent' in entry ? `  (${entry.agent})` : ''}
         </div>
       ))}
+      </div>
     </section>
   );
 }

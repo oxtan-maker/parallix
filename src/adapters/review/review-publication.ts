@@ -36,7 +36,10 @@ export type ReviewPublicationProvenance = Omit<ReviewPublicationIdentity, 'targe
 export type ReviewEventDraft = Omit<ReviewEventRecord, 'position' | 'createdAt'> & { readonly createdAt?: string };
 
 function encode(value: string): string { return encodeURIComponent(value); }
-function decode(value: string | null): string { return decodeURIComponent(value ?? ''); }
+/** Malformed percent-escapes in untrusted discussion text are non-matches, never throwaway input. */
+function decode(value: string | null): string | null {
+  try { return decodeURIComponent(value ?? ''); } catch { return null; }
+}
 
 function parseReviewPublicationKey(key: string | null): ReviewPublicationProvenance | null {
   const parts = key?.split(':').map(decode) ?? [];
@@ -239,7 +242,12 @@ function publicationObligation(
   const requestedKey = reviewPublicationKey(requested);
   const indexed = events
     .map((event, index) => ({ event, index, publication: parseReviewPublication(event.followUpReference) }));
-  return indexed.find(entry => entry.publication?.key === requestedKey)
+  // An exact key prefers the requested transport: a shared-key group never
+  // rebinds a formal row to a comment caller (or vice versa). The coordinate
+  // fallbacks still rebind their transport, which is how the self-author
+  // path persists comment delivery on its single durable row.
+  return indexed.find(entry => entry.publication?.key === requestedKey
+    && entry.publication.target === requested.target)
     ?? indexed.find(entry => entry.publication?.state !== 'completed'
       && Boolean(entry.publication && sameCoordinates(entry.publication, requested)))
     ?? indexed.find(entry => Boolean(entry.publication
@@ -333,12 +341,20 @@ export async function claimReviewPublication(
   identity: ReviewPublicationIdentity,
   token: string,
   now = new Date(),
+  expectedVerdict?: string,
 ): Promise<'acquired' | 'busy' | 'completed' | 'missing'> {
   const key = reviewPublicationKey(identity);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const loaded = await store.load(missionId(slug));
     if (loaded.kind !== 'found' || !loaded.mission.review) { return 'missing'; }
-    const index = loaded.mission.review.reviewEvents.findIndex(event => parseReviewPublication(event.followUpReference)?.key === key);
+    // The claim scopes to the selected obligation: the key omits the
+    // transport target and a stored verdict identifies rows of a different
+    // outcome, which stay pending for their own delivery.
+    const index = loaded.mission.review.reviewEvents.findIndex(event => {
+      const row = parseReviewPublication(event.followUpReference);
+      return row?.key === key && row.target === identity.target
+        && (!expectedVerdict || !event.verdict || event.verdict === expectedVerdict);
+    });
     if (index < 0) { return 'missing'; }
     const event = loaded.mission.review.reviewEvents[index]!;
     const publication = parseReviewPublication(event.followUpReference)!;
@@ -355,6 +371,81 @@ export async function claimReviewPublication(
     }
   }
   return 'busy';
+}
+
+/**
+ * Settle every durable row sharing the governed key after an accepted provider
+ * marker. A sibling under a live foreign claim refuses the settlement; expired
+ * or unclaimed rows are taken over and completed together in one durable write,
+ * so a shared-key sibling never stays publishing under a false success.
+ */
+/**
+ * Settle every durable row sharing the governed key in one version-checked
+ * write: completed rows stay, rows under a live foreign claim refuse the
+ * settlement, and expired or unclaimed rows are taken over and completed
+ * without recording an intermediate token.
+ */
+export async function settleAcceptedReviewPublications(
+  store: MissionStore,
+  slug: string,
+  identity: ReviewPublicationIdentity,
+  now = new Date(),
+  expectedVerdict?: string,
+): Promise<'settled' | 'busy' | 'missing'> {
+  const key = reviewPublicationKey(identity);
+  for (let attempt = 0; attempt < REVIEW_PUBLICATION_WRITE_ATTEMPTS; attempt += 1) {
+    const loaded = await store.load(missionId(slug));
+    if (loaded.kind !== 'found' || !loaded.mission.review) { return 'missing'; }
+    let matched = false;
+    let protectedByLiveClaim = false;
+    const reviewEvents = loaded.mission.review.reviewEvents.map(event => {
+      const publication = parseReviewPublication(event.followUpReference);
+      // The key omits the transport target: revalidate each durable row's
+      // own target at settlement so a comment settlement never rewrites a
+      // review row, including after a concurrent target change on retry.
+      if (publication?.key !== key || publication.target !== identity.target) { return event; }
+      matched = true;
+      if (publication.state === 'completed') { return event; }
+      // Review events store their verdict independently of the publication
+      // key: a row recording a different verdict is not this evidence's
+      // obligation and stays recoverable for its own delivery.
+      if (expectedVerdict && event.verdict && event.verdict !== expectedVerdict) { return event; }
+      if (publication.state === 'publishing' && publication.claim
+        && activePublicationClaim(publication, now.getTime())) {
+        protectedByLiveClaim = true;
+        return event;
+      }
+      return changedReference(event, 'completed', null, null, identity);
+    });
+    if (!matched) { return 'missing'; }
+    if (protectedByLiveClaim) { return 'busy'; }
+    try {
+      await store.save({ ...loaded.mission, review: { ...loaded.mission.review, reviewEvents } }, loaded.version);
+      return 'settled';
+    } catch (error) {
+      if (!isStaleWrite(error) || attempt === REVIEW_PUBLICATION_WRITE_ATTEMPTS - 1) { throw error; }
+    }
+  }
+  return 'busy';
+}
+
+/** True when every durable row sharing the governed key, transport target and expected verdict has completed. */
+export async function reviewPublicationsCompleted(
+  store: MissionStore,
+  slug: string,
+  identity: ReviewPublicationIdentity,
+  expectedVerdict?: string,
+): Promise<boolean> {
+  const loaded = await store.load(missionId(slug));
+  if (loaded.kind !== 'found' || !loaded.mission.review) { return false; }
+  const key = reviewPublicationKey(identity);
+  const rows = loaded.mission.review.reviewEvents.flatMap(event => {
+    const publication = parseReviewPublication(event.followUpReference);
+    if (!publication || publication.key !== key || publication.target !== identity.target) { return []; }
+    if (expectedVerdict && event.verdict && event.verdict !== expectedVerdict) { return []; }
+    return [publication];
+  });
+  return rows.length > 0 && rows.every(publication => publication.state === 'completed');
 }
 
 export async function markReviewPublication(
@@ -374,7 +465,10 @@ export async function markReviewPublication(
       const publication = parseReviewPublication(event.followUpReference);
       const foreignLiveClaim = publication?.state === 'publishing'
         && Boolean(publication.claim) && publication.claim !== claimToken;
-      if (publication?.key !== key || foreignLiveClaim
+      // Completion is terminal: a failure write never rewrites a completed
+      // row, so a mixed key group keeps its completed member durable.
+      const completedMember = state === 'failed' && publication?.state === 'completed';
+      if (publication?.key !== key || foreignLiveClaim || completedMember
         || (claimToken && publication.claim !== claimToken)) { return event; }
       found = true;
       const claim = retainClaim && publication.claim && publication.claimedAt

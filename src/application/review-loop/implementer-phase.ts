@@ -16,7 +16,7 @@ import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isPollTimeout } from '../ports/review-round.js';
 import { persistReviewRepairPhases, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
-import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, storedImplementerResolution, type Disposition } from './implementer-response.js';
+import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, storedImplementerResolution, stopAfterCommittedImplementerResponse, type Disposition } from './implementer-response.js';
 
 type Step = 'stop' | 'next-round' | 'repaired';
 
@@ -208,8 +208,10 @@ async function recoverProviderTimeout(context: LoopContext, round: ReviewRound, 
   identities.implementer = recovery.implementer || identities.implementer;
   if (recovery.outcome === 'fixed') { return null; }
   if (recovery.outcome === 'human-only') {
-    context.emit({ kind: 'implementer-timeout-infra', diagnostic: recovery.diagnostic });
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    if (!await stopAfterCommittedImplementerResponse(context, recovery.diagnostic)) {
+      context.emit({ kind: 'implementer-timeout-infra', diagnostic: recovery.diagnostic });
+      await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    }
     return 'stop';
   }
   if (round.capReached()) { return await round.stopForCap('implementer timeout recovery'); }

@@ -1,3 +1,4 @@
+import { currentReviewPublication, parseReviewPublication } from '../review/review-publication.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { Review, ReviewedRevision } from '../../domain/review.js';
 import { requireReviewPhase } from '../../domain/review-phase-policy.js';
@@ -14,11 +15,21 @@ export class ConcreteReviewReadAdapter implements ReviewReadAdapter {
   constructor(private readonly options: ConcreteReviewReadAdapterOptions) {}
 
   async loadReviews(missionIds: readonly MissionId[]): Promise<ReadonlyMap<MissionId, ReviewProjectionFact>> {
-    if (this.options.projectionReader) { return this.options.projectionReader.loadReviews(missionIds); }
-    return new Map(await Promise.all(missionIds.map(async id => {
-      const review = await this.loadReview(id);
-      return [id, { review, approval: this.approval(review) }] as const;
-    })));
+    const facts = this.options.projectionReader ? await this.options.projectionReader.loadReviews(missionIds)
+      : new Map<MissionId, ReviewProjectionFact>(await Promise.all(missionIds.map(async id => {
+        const review = await this.loadReview(id);
+        return [id, { review, approval: this.approval(review) }] as const;
+      })));
+    return new Map([...facts].map(([id, fact]) => {
+      const round = fact.review?.rounds.at(-1);
+      const publicationError = round && fact.review?.reviewEvents.map(event => {
+        if (event.eventType !== 'implementer_round_summary' && event.eventType !== 'implementer_disposition') { return null; }
+        const publication = parseReviewPublication(event.followUpReference);
+        return publication?.state !== 'completed' && publication?.error
+          && currentReviewPublication(id, publication, event, round) ? publication.error : null;
+      }).find(Boolean);
+      return [id, publicationError ? { ...fact, publicationError } : fact];
+    }));
   }
 
   async loadReview(id: MissionId): Promise<Review | null> {

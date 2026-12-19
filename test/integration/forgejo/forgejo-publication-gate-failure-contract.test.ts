@@ -24,6 +24,8 @@ test('PR publication mirrors baseline without running implicit verification (TAS
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'px-local-publication-'));
   const marker = path.join(root, 'unexpected-verification');
   const pushes: string[][] = [];
+  const baseRef = 'refs/heads/main';
+  let remoteBaseSha = 'fetched-main';
   try {
     initCommittedRepository(root, {
       'workflow.config.json': JSON.stringify({ adapters: {
@@ -33,7 +35,20 @@ test('PR publication mirrors baseline without running implicit verification (TAS
       } }),
     });
     t.mock.method(git, 'git', (args: string[]) => {
-      if (args.includes('push')) { pushes.push(args); return { status: 0, signal: null, stdout: '', stderr: '' }; }
+      if (args.includes('push')) {
+        pushes.push(args);
+        const basePush = args.find(arg => arg.endsWith(`:${baseRef}`));
+        if (basePush) remoteBaseSha = basePush.split(':')[0]!;
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      }
+      if (args.includes('ls-remote') && args.at(-1) === baseRef) {
+        return { status: 0, signal: null, stdout: `${remoteBaseSha}\t${baseRef}\n`, stderr: '' };
+      }
+      if (args.includes('fetch')) return { status: 0, signal: null, stdout: '', stderr: '' };
+      if (args.includes('symbolic-ref')) return { status: 1, signal: null, stdout: '', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { status: 0, signal: null, stdout: 'local-main\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { status: 0, signal: null, stdout: `${remoteBaseSha}\n`, stderr: '' };
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return { status: 0, signal: null, stdout: '', stderr: '' };
       const result = spawnSync('git', args, { encoding: 'utf8' });
       return { ...result, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     });
@@ -45,8 +60,8 @@ test('PR publication mirrors baseline without running implicit verification (TAS
     });
     assert.equal(result.ok, true, result.error ?? 'PR creation failed');
     assert.equal(fs.existsSync(marker), false, 'publication must not execute the configured verifier');
-    assert.equal(pushes.length, 2, 'mirror primary and push mission without another test gate');
-    assert.ok(pushes.some(args => args.includes('main:main')));
+    assert.equal(pushes.length, 2, 'reconcile primary and push mission without another test gate');
+    assert.ok(pushes.some(args => args.includes('local-main:refs/heads/main')));
     assert.ok(pushes.some(args => args.includes('mission/task-9999')));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -60,6 +75,9 @@ for (const author of ['codex', 'claude', 'test-org']) {
       } }) });
       t.mock.method(git, 'git', (args: string[]) => {
         if (args.includes('push')) { return { status: 0, signal: null, stdout: '', stderr: '' }; }
+        if (args.includes('fetch')) return { status: 0, signal: null, stdout: '', stderr: '' };
+        if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { status: 0, signal: null, stdout: 'main-sha\n', stderr: '' };
+        if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { status: 0, signal: null, stdout: 'main-sha\n', stderr: '' };
         const result = spawnSync('git', args, { encoding: 'utf8' });
         return { ...result, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
       });

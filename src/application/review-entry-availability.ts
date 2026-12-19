@@ -12,6 +12,7 @@ import { routingProbe } from './review-loop/reviewer-policy.js';
 import { previewReviewerRoute, selectReviewer, type ReviewerSelectionRequest } from './review-loop/reviewer-selection.js';
 import { pendingRetainedRepair, readRetainedRepairFailure } from './review-loop/retained-repair.js';
 import { causeText } from './rebound-kernel.js';
+import { activeFixingReview } from './review-recovery.js';
 import type { ReviewEntryBlock } from './projections/mission-board.js';
 
 export type { ReviewEntryBlock };
@@ -54,7 +55,8 @@ export async function reviewEntryBlock(mission: Mission, checkout: ReviewEntryCh
 export function reviewActionHistoryBlock(mission: Mission, facts: ReviewActionFacts | null | undefined): ReviewEntryBlock | null {
   if (facts !== null) { return null; }
   const unsettled = mission.status === 'review' && mission.review && !currentReviewRound(mission.review).decision;
-  return unsettled || reviewPreparationNeeded(mission) ? { refusesOperator: true,
+  const fixing = activeFixingReview(mission.status, mission.review && currentReviewRound(mission.review).phase);
+  return unsettled || fixing || reviewPreparationNeeded(mission) ? { refusesOperator: true,
     detail: `The review action budget for ${mission.id} is unavailable. Restore the recorded review action history before resuming review.` } : null;
 }
 

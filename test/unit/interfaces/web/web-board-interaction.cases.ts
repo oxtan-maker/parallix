@@ -945,3 +945,56 @@ test('selected cards activate progress by keyboard while nested controls retain 
     }
   } finally { await page.close(); }
 });
+
+test('twenty disappeared-card results share one bounded activity area with the latest first (TASK-2903)', async () => {
+  const cards = Array.from({ length: 20 }, (_, index) => makeCard({ id: missionId(`task-2903-bulk-${String(index).padStart(2, '0')}`), status: 'active', lane: 'active', commands: [action] }));
+  const respond = async () => new Response(JSON.stringify(commandResult('failed', { kind: 'execution', message: 'refused: '.concat('wrapped explanation '.repeat(20)) })), { headers: { 'content-type': 'application/json' } });
+  const page = await renderBoard({ board: snapshot(cards), result: undefined, respond });
+  try {
+    const buttons = [...page.mount.querySelectorAll<DomButton>('button[aria-label^="px "][aria-label*=" — enabled"]')];
+    await act(async () => { for (const button of buttons) { button.click(); } await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+    await page.rerender(snapshot([])); const areas = page.mount.querySelectorAll<DomHtmlElement>('[data-board-activity]');
+    const results = areas[0].querySelectorAll('[data-command-fallback]');
+    assert.deepEqual([areas.length, buttons.length, results.length, page.mount.querySelectorAll('[data-command-fallback]').length, results[0].getAttribute('data-command-fallback'), areas[0].querySelectorAll('[data-latest]').length, areas[0].getAttribute('tabindex'), areas[0].style.maxHeight], [1, 20, 20, 20, 'task-2903-bulk-19', 1, '0', '30vh'], 'one bounded area, all results inside, latest first');
+  } finally { await page.close(); }
+});
+test('activity keeps arrow keys and shows visible-card refusal, acceptance and completion distinctly (TASK-2903)', async () => {
+  const [card, other] = [makeCard({ id: missionId('task-2903-mixed'), status: 'active', lane: 'active', commands: [action] }), makeCard({ id: missionId('task-2903-other'), status: 'active', lane: 'active', commands: [] })];
+  const outcomes = [commandResult('failed', { kind: 'conflict', message: 'refused: stale action' }), commandResult('accepted'), commandResult()]; let call = 0;
+  const respond = async () => new Response(JSON.stringify(outcomes[call++]), { headers: { 'content-type': 'application/json' } });
+  const page = await renderBoard({ board: snapshot([card, other]), result: undefined, respond });
+  try {
+    const button = () => page.mount.querySelector<DomButton>('button[aria-label^="px "][aria-label*=" — enabled"]')!, entry = () => page.mount.querySelector('[data-board-activity] [data-command-result="task-2903-mixed"]')?.textContent ?? '';
+    const texts: string[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const area = page.mount.querySelector<DomHtmlElement>('[data-board-activity]')!;
+      area.scrollTop = 40; await act(async () => { button().click(); await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+      assert.equal(area.scrollTop, 0, 'a new result scrolls Activity back to the latest'); await page.rerender(snapshot([card, other])); texts.push(entry());
+    }
+    assert.deepEqual([/refused: stale action/.test(texts[0]), new Set(texts).size, page.mount.querySelectorAll('[data-board-activity] [role="status"]').length], [true, 3, 0], 'refusal, acceptance and completion differ without duplicate live regions');
+    const area = page.mount.querySelector<DomHtmlElement>('[data-board-activity]')!;
+    const key = new page.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await act(async () => { area.dispatchEvent(key); });
+    assert.deepEqual([key.defaultPrevented, (page.window.document.activeElement as DomElement).hasAttribute('data-board-card')], [false, false], 'Activity keeps native scrolling');
+  } finally { await page.close(); }
+});
+test('activity jumps to server completion and preserves scroll when opening an editor (TASK-2903)', async () => {
+  const cards = Array.from({ length: 20 }, (_, index) => makeCard({ id: missionId(`task-2903-visible-${String(index).padStart(2, '0')}`), status: 'active', lane: 'active', commands: [action] }));
+  const log = [{ operationId: 'op-1', phase: 'completed', message: 'accepted command completed', timestamp: '2026-12-16T00:00:00Z' }]; let editRead = false;
+  const respond = async () => new Response(JSON.stringify(editRead ? editResult({ ...editFields, missionId: cards[0].id }) : commandResult('failed', { kind: 'execution', message: 'wrapped '.repeat(20) })), { headers: { 'content-type': 'application/json' } });
+  const page = await renderBoard({ board: { ...snapshot(cards), operationLog: log }, result: undefined, respond });
+  try {
+    const buttons = [...page.mount.querySelectorAll<DomButton>('button[aria-label^="px "][aria-label*=" — enabled"]')];
+    await act(async () => { for (const button of buttons) { button.click(); } await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+    const area = page.mount.querySelector<DomHtmlElement>('[data-board-activity]')!, logEl = area.querySelector<DomHtmlElement>('[data-activity-log]')!, controls = area.querySelector<DomHtmlElement>('[data-activity-controls]')!;
+    assert.deepEqual([area.querySelectorAll('[data-command-result]').length, /accepted command completed/.test(logEl.textContent ?? '')], [20, true]);
+    const rect = (el: DomElement, top: number, height = 0) => { el.getBoundingClientRect = () => ({ top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) }) as ReturnType<DomElement['getBoundingClientRect']>; };
+    rect(area, 100, 160); rect(logEl, 360, 400); rect(controls, 109, 24); area.scrollTop = 25; Object.defineProperty(area, 'clientTop', { value: 1 });
+    await act(async () => { area.querySelector<DomButton>('[data-activity-jump="log"]')!.click(); }); assert.equal(area.scrollTop, 360 - 100 + 25 - 9 - 24, 'server log jump accounts for the border and padding above sticky controls');
+    await act(async () => { area.querySelector<DomButton>('[data-activity-jump="latest"]')!.click(); }); assert.equal(area.scrollTop, 0, 'Latest result returns to the top');
+    await page.rerender({ ...snapshot([cards[0]]), operationLog: log }); area.scrollTop = 55; editRead = true;
+    await act(async () => { page.mount.querySelector<DomButton>('[data-board-card="task-2903-visible-00"] button[aria-label="Edit — enabled"]')!.click(); await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+    assert.ok(dialogOf(page)); await act(async () => { dialogOf(page)!.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    assert.equal(area.scrollTop, 55, 'opening and dismissing an editor publishes no result and keeps scroll');
+  } finally { await page.close(); }
+});

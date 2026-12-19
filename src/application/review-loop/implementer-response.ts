@@ -46,6 +46,14 @@ export async function storedImplementerResolution(context: LoopContext, expected
   }
 }
 
+/** Stop on the publication error when this repair already committed its response. */
+export async function stopAfterCommittedImplementerResponse(context: LoopContext, diagnostic: string): Promise<boolean> {
+  if (!await storedImplementerResolution(context)) { return false; }
+  context.ports.output.error(diagnostic);
+  context.exit(1);
+  return true;
+}
+
 function implementerDiagnostic(context: LoopContext, artifacts: ImplementerArtifactFacts, fallback: string): string {
   return artifacts.diagnostic || (artifacts.consumed ? `Implementer ${context.identities.implementer} ${fallback}` : `Implementer ${context.identities.implementer} completed with no protocol output`);
 }
@@ -186,8 +194,10 @@ export async function consumeImplementerOutput(context: LoopContext, round: Revi
   }
   const diagnostic = implementerDiagnostic(context, artifacts, 'produced incomplete or invalid artifacts');
   if (isArtifactInfraFailure(artifacts.failureReason)) {
-    context.emit({ kind: 'implementer-artifact-infra', diagnostic });
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    if (!await stopAfterCommittedImplementerResponse(context, diagnostic)) {
+      context.emit({ kind: 'implementer-artifact-infra', diagnostic });
+      await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    }
     return 'stop';
   }
   return recoverImplementerResponse(context, round, reviewState, disposition,
@@ -262,8 +272,10 @@ async function failedImplementerRecovery(context: LoopContext, round: ReviewRoun
   maxAttempts: number, timeout: boolean): Promise<'stop'> {
   const { slug, state, ports } = context;
   if (recovery.outcome === 'human-only') {
-    context.emit({ kind: 'implementer-recovery-human', slug });
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    if (!await stopAfterCommittedImplementerResponse(context, recovery.diagnostic)) {
+      context.emit({ kind: 'implementer-recovery-human', slug });
+      await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
+    }
     return 'stop';
   }
   if (round.capReached()) { return await round.stopForCap(timeout ? 'implementer timeout recovery' : 'implementer artifact'); }

@@ -957,3 +957,45 @@ test('built px review withdraws approval and dispatches the recorded operator fe
   assert.ok(fs.readFileSync(statusFile, 'utf8').includes(feedback));
   t.diagnostic(`Stub implementer read exact feedback from public status: ${feedback}`);
 });
+
+test('built operator review resumes active fixing at 46/40 (PX-0121)', { timeout: 60000 }, async t => {
+  const fixture = await openRepairFixture({ slug: 'px-9879', state: 'undecided-review', recordBaseline: true,
+    reviewActionLimit: 40, gateCommand: 'true', verificationPolicy: fixturePolicyBinding('agent-repair') });
+  t.after(() => fixture.close());
+  const { slug, worktree, stateHome, approvedRevision } = fixture;
+  const before = await fixture.load();
+  assert.equal(before.status, 'review');
+  const review = applyReviewerCommand(before.review!, { type: 'request-changes', decidedAt: '2026-09-20T11:00:00Z',
+    comment: 'Repair the candidate', revision: changeRevision(approvedRevision),
+    findings: [{ id: reviewFindingId('fix'), summary: 'Repair the candidate', location: null }] });
+  await new SqliteMissionStore(fixture.database).save({ ...before, status: 'active', rawStatus: 'active',
+    review: { ...review, rounds: [{ ...currentReviewRound(review), number: 5 }] } }, missionVersion(await fixture.version()));
+  const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(fixture.database));
+  for (let count = 1; count <= 46; count += 1) {
+    await history.recordReviewAction({ repositoryId: before.repositoryId, missionId: before.id,
+      changeIdentity: approvedRevision, action: 'agent', correlation: `fixture-action-${count}`, configuredLimit: 40 });
+  }
+  const env = { ...builtEnvironment(t), PARALLIX_HOME: stateHome, FORCE_COLOR: '0',
+    FORGEJO_HOME: path.join(fixture.root, 'empty-forgejo'), FORGEJO_TOKEN: '', FORGEJO_URL: 'http://127.0.0.1:1',
+    PARALLIX_TEST_NO_FORGEJO: '1', PARALLIX_TERMINAL_STATE_DIR: path.join(fixture.root, 'terminal') };
+  const px = (...args: string[]) => spawnSync(process.execPath, [BUILT, ...args], { cwd: worktree, env, encoding: 'utf8', timeout: 20000 });
+  const ready = px('checkpoint', 'record', '--name', 'CP-1', '--criterion', 'feature ships',
+    '--evidence', 'feature.txt', '--next', 'Resume review after implementation');
+  assert.equal(ready.status, 0, ready.stderr);
+  const status = px('status', slug);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /46 used, configured limit 40.*Board's Resume review/);
+  const resume = px('review', slug, '--verbose');
+  const output = resume.stdout + resume.stderr;
+  t.diagnostic(status.stdout.split('\n').find(line => /acknowledge-and-resume/.test(line)) ?? status.stdout);
+  assert.match(output, /Review action limit: 52/);
+  const used = await history.countReviewActions(slug, before.repositoryId);
+  t.diagnostic(`Review resumed with ceiling 52 and retained ${used} lifetime actions after the fixture's repair attempt.`);
+  assert.ok(used > 46 && used <= 52, output);
+  const push = px('review', slug, '--push');
+  const publication = push.stdout + push.stderr;
+  t.diagnostic(publication);
+  assert.equal(push.status, 1, publication);
+  assert.match(publication, /No Forgejo token found for user "custom"/);
+  assert.doesNotMatch(publication, new RegExp(`Run:? px review ${slug}(?:\\s|$)`, 'i'));
+});

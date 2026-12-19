@@ -478,6 +478,31 @@ test('public CLI recovers interrupted review publication exactly once and cleans
   console.log(`PX-0054.02 public CLI observation: ${JSON.stringify(observed)}`);
 });
 
+test('public CLI recovers an expired publishing claim from its accepted marker across two resumes (PX-0120)', async () => {
+  assert.equal(fs.existsSync(PREBUILT_PX_ENTRY), true, 'run npm run bundle before this public-CLI contract');
+  const observed = await exerciseReviewPublicationRecoveryCli(
+    { entry: PREBUILT_PX_ENTRY, loader: '' }, { expiredClaimRecovery: true });
+  assert.deepEqual(observed.exits, [0, 0], 'both review-loop resumes succeed past publication recovery');
+  assert.equal(observed.seededClaimWasExpired, true, 'the seeded findings claim was publishing past its 120-second lease');
+  assert.equal(observed.findingsObligationCompleted, true, 'the exact findings obligation settles under a fresh claim');
+  assert.deepEqual([observed.commentsAfterFirstRun, observed.commentsAfterSecondRun], [1, 1],
+    'no duplicate PR comment on either resume');
+  assert.equal(observed.reviewsSeededBeforeRuns, 1, 'the formal review is pre-accepted before the first resume');
+  assert.deepEqual([observed.reviewsAfterFirstRun, observed.reviewsAfterSecondRun],
+    [observed.reviewsSeededBeforeRuns, observed.reviewsSeededBeforeRuns],
+    'the pre-accepted formal review settles from evidence on both resumes with no new POST');
+  assert.equal(observed.findingsMarkerComments, 1, 'exactly one provider comment carries the findings marker');
+  assert.equal(observed.outcomeMarkerReviews, 1, 'exactly one provider review carries the outcome marker');
+  assert.equal(observed.outcomeObligationCompleted, true, 'the outcome obligation completes from its pre-accepted evidence');
+  assert.equal(observed.phase, 'fixing', 'the fixing phase is preserved');
+  assert.equal(observed.disposition, 'REQUEST_CHANGES', 'the disposition is preserved');
+  assert.equal(observed.decisionKind, 'changes-requested', 'the recorded decision kind is preserved');
+  assert.deepEqual(observed.findingIds, ['F1'], 'the recorded findings are preserved');
+  assert.equal(observed.decisionRevisionPreserved, true, 'the decision retains the governed revision');
+  assert.equal(observed.cleaned, true);
+  console.log(`PX-0120 expired claim recovery observation: ${JSON.stringify(observed)}`);
+});
+
 test('public CLI retires a historical review before a later round resumes (TASK-2855)', async () => {
   assert.equal(fs.existsSync(PREBUILT_PX_ENTRY), true, 'run npm run bundle before this public-CLI contract');
   const historical = await exerciseReviewPublicationRecoveryCli(

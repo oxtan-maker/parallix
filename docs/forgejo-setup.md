@@ -69,7 +69,24 @@ If the human who may approve integration uses a Forgejo login other than `human`
 
 Publication prefers the actual implementer’s credentials and can fall back to the Parallix repository account after bootstrap fails. The Mission keeps the actual implementer identity regardless of the publication account. Review prefers another runnable agent family; when only one family can run, its fresh review can approve locally. A reviewer who originally opened the PR publishes its verdict as a comment; the Mission's current reviewer policy determines whether it counts. `px review --push` uses the recorded Mission implementer rather than the reviewer. Its `--implementer` flag checks that identity; it does not reassign the Mission.
 
-Review publication recovery identifies an entry by its reviewer, round, governed revision, native run attempt, and event type—not by its prose. Overlapping publishers share one durable claim. If Forgejo accepts a write but its acknowledgement is lost, recovery recognizes the entry's marker and completes the existing obligation instead of posting it again. The revision reported through `px resolve --revision` is diagnostic input: the recorded resolution and provider identity are reconciled to the current worktree HEAD. Genuinely distinct review events remain separate. Recovery changes publication state only; it does not rewrite the local verdict or lifecycle state.
+Parallix posts the implementer summary and disposition as PR comments. It uses
+the implementer token when available and the configured repository owner's
+token otherwise. Forgejo shows the account that posted, while the Mission and
+the comment's provenance retain the implementer identity.
+
+If credentials are missing or Forgejo rejects a comment, the findings
+resolutions, resulting revision and `CHANGES_MADE` stay recorded in
+`pending-approval`. Check the Board or `px status <slug>` for the publication
+error. Restore the reported token or provider access, then run
+`px review <slug>` again. Review waits for the owed comments to settle before
+continuing to re-review of the recorded revision. A visible, verifiable
+publication marker can settle a comment accepted under either account. If
+Parallix cannot verify a matching marker, it leaves the comment owed and
+reports the problem.
+
+Review publication recovery identifies an entry by its actor, round, governed revision, native run attempt, and event type—not by its prose. Overlapping publishers share one durable claim. If Forgejo accepts a write but its acknowledgement is lost, recovery recognizes the entry's marker and completes the existing obligation instead of posting it again. The revision reported through `px resolve --revision` is diagnostic input: the recorded resolution and provider identity are reconciled to the current worktree HEAD. Genuinely distinct review events remain separate. Recovery changes publication state only; it does not rewrite the local verdict or lifecycle state.
+
+When a publication claim expires (after 120 seconds) but Forgejo already accepted the event, recovery settles the accepted marker in a single version-checked write: expired or unclaimed rows sharing the governed key are taken over and completed together, and no intermediate token is durably recorded. Delivery evidence counts only from the top-level surface matching the obligation's transport — a formal-review marker on a review record, a comment marker on a PR comment record — never from an inline comment or the other surface. This allows `px review` to resume the fixing phase while preserving the original verdict, findings, and governed revision. If another publisher holds a live claim during recovery, the newer claim remains intact and recovery refuses to settle under the expired claim.
 
 If revision authority changes after Forgejo accepted an entry, recovery checks both the original and governed identity markers. An original marker completes the governed durable obligation without publishing a second entry.
 
@@ -78,3 +95,5 @@ Between review rounds, automatic publication retries a stale lease once after fe
 When pre-review rebase finishes but publication fails, Parallix reports the publication error or missing token. Repair the reported credentials, remote or provider problem before retrying review. A failed verification gate remains a gate failure; resolved Git conflicts are not reported as still outstanding.
 
 When recording a landing on Forgejo, Parallix fetches the review base before reconciling it with the local base. If the histories diverged, Parallix updates the review base only when a clean merge produces the local tree, and pins the update to the fetched SHA. If the merge would change the local tree or conflict, Forgejo sync stops before pushing and reports both base SHAs.
+
+After a reconciliation push, `px integrate` checks that the Forgejo base holds the local commit. If the push fails or the check cannot confirm the commit, the command stops and names the Forgejo identity it used. Check that this account can write to the review repository and that branch protection allows the update. Then rerun `px integrate` to resume landing.

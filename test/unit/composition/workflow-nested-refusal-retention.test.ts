@@ -168,6 +168,83 @@ test('an owned review entry refusal at the action budget settles both readbacks 
   assert.match(f.publications.at(-1)?.blockedReason ?? '', retained, 'the published settlement activity retains the budget diagnostic');
 });
 
+test('a claimed Board Resume grants bounded headroom to a settled active fixing round (PX-0121)', async t => {
+  const { commandInvocation } = await import('../../../src/composition/command-invocation.js');
+  const { main } = await import('../../../src/interfaces/cli/runtime.js');
+  const { createReviewCommand } = await import('../../../src/interfaces/cli/review.js');
+  const { ReviewCommandUseCase } = await import('../../../src/application/review-command-use-case.js');
+  const { createReviewWorkflowAdapter } = await import('../../../src/adapters/review/review-commands.js');
+  const { ReviewState } = await import('../../../src/adapters/review/review-state.js');
+  const { bindReviewOperatorResume } = await import('../../../src/composition/review-operator-resume.js');
+  const { missionExecutionContext } = await import('../../fixtures/mission-execution-context.js');
+  const { confirmedAbsence, workflowOperationFixture } = await import('../../helpers/workflow-operation-service.js');
+  const { fixtureMission, requestedChangesReview } = await import('../../fixtures/mission-builders.js');
+  const { fakeReviewLoopPorts } = await import('../../helpers/review-loop-ports.js');
+  const f = workflowOperationFixture(true);
+  const slug = 'task-one';
+  const review = requestedChangesReview(slug, { startedAt: '2026-12-01', decidedAt: '2026-12-02' });
+  f.missions.set(slug, fixtureMission(slug, { status: 'active', review: {
+    ...review, rounds: [{ ...review.rounds[0], number: 5 }],
+  } }));
+  const configuration = resolveConfiguration({});
+  const starts: number[] = [];
+  const diagnostics: string[] = [];
+  const countReviewActions = async () => 46;
+  const admitted = await f.service.admit({ operationId: 'operation', requestKey: 'operation', actor: 'board',
+    kind: 'review:submit', missionId: slug, missionStatusAtRequest: 'active', capabilities: new Set(['review:submit']) });
+  assert.equal(admitted.status, 'accepted');
+  const permit = (await f.service.operation('operation'))?.reviewOperatorResume;
+  assert.equal(permit?.actor, 'board');
+  assert.equal(permit?.recovery.action, 'acknowledge-and-resume');
+  assert.equal(permit?.recovery.humanStop, null);
+
+  const run = async (argv: string[], options: { operatorInvocation?: boolean; error?: (text: string) => void },
+    worker = true) => {
+    const operation = worker ? await f.service.operation('operation') : null;
+    if (worker) { assert.equal(operation?.phase, 'executing'); }
+    const state = new ReviewState(slug, { round: 5, phase: 'fixing', disposition: 'REQUEST_CHANGES',
+      reviewer: 'claude', implementer: 'codex' });
+    return commandInvocation(exit => main(argv, {
+      commandFns: { review: createReviewCommand(new ReviewCommandUseCase(createReviewWorkflowAdapter({
+        rootDir: '/unused',
+        operatorInvocation: options.operatorInvocation,
+        run: () => ({ status: 0, signal: null, stdout: 'Fixture operator', stderr: '' }),
+        operatorResume: bindReviewOperatorResume(f.store, options.operatorInvocation === true,
+          { countReviewActions }, confirmedAbsence, operation?.reviewOperatorResume),
+        readReviewStateFn: () => state,
+        continueReviewClearsInterventionFn: async () => {},
+        resolveExecutionContextFn: () => ({ ok: true as const,
+          context: missionExecutionContext({ missionId: slug, missionWorktree: '/unused', baseWorktree: '/unused', baseBranch: 'main' }) }),
+        reviewLoopMechanisms: (request, observers) => {
+          assert.ok('operatorAllowanceRecoveryRound' in request);
+          assert.equal(request.operatorAllowanceRecoveryRound, 5);
+          return fakeReviewLoopPorts({ slug, state, provider: null,
+            actionHistory: { count: countReviewActions, record: async () => assert.fail('no policy action selected') },
+            policyActions: { select: async () => ({ action: null, failure: null }),
+              runTests: async () => ({ kind: 'not-selected' }), rebaseInProgress: () => false },
+            output: { emit: event => { if (event.kind === 'review-started') { starts.push(event.actionLimit); } },
+              error: observers.error, exit: observers.exit },
+          }).ports;
+        },
+      }))) },
+      cwdFn: () => '/unused', exitFn: exit, errorFn: options.error ?? (line => diagnostics.push(line)), logFn: () => {},
+      ensureStandaloneGitRepoFn: () => ({}), loadAliasesFn: () => ({}),
+      runtime: configuration.runtime,
+    }));
+  };
+
+  assert.equal(await run(['review', slug], { operatorInvocation: true }, false), 0, diagnostics.join('\n'));
+  assert.deepEqual(starts, [52], 'direct operator control retains the lifetime count plus bounded headroom');
+  t.mock.module(new URL('../../../src/composition/create-cli.js', import.meta.url).href, moduleMockOptions({ run }));
+  const compose = async () => ({ service: f.service, close: async () => {} }) as unknown as Awaited<ReturnType<typeof composeWorkflowOperations>>;
+  const createGraph: typeof import('../../../src/composition/application-services.js').createProductionApplicationServices = async () => ({
+    operatorState: { close: async () => {} }, presentationCapabilities: { commandController: { dispatch: async () => ({ status: 'completed' }) } },
+  } as unknown as Awaited<ReturnType<typeof createGraph>>);
+  const exit = await runWorkflowWorker('operation', '/unused', configuration, true, createGraph, { compose });
+  assert.equal(exit, 0, (await f.service.operation('operation'))?.reason ?? 'Board Resume worker failed');
+  assert.deepEqual(starts, [52, 52], 'Board Resume enters the same bounded continuation as direct CLI');
+});
+
 test('an owned review entry whose provider bootstrap fails retains the provider refusal in both readbacks (PX-0109)', async t => {
   // F101 owned route: the admitted review worker runs the real review loop
   // against a configured Forgejo provider that is unreachable and whose

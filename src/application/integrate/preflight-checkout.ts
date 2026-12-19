@@ -22,6 +22,7 @@ interface CheckoutTarget {
   baseBranch: string;
   detectRebaseStateFn: IntegrateGitPort['detectRebaseState'];
   getUnresolvedIndexConflictsFn: IntegrateCheckoutPort['getUnresolvedIndexConflicts'];
+  regionMergeIsCleanFn: IntegrateCheckoutPort['regionMergeIsClean'];
   gitFn: IntegrateGitRunner;
   conventionalWorktreePathFn: IntegrateMissionPathsPort['conventionalWorktreePath'];
 }
@@ -93,6 +94,12 @@ function closeoutPaths(report: PreflightReport, context: IntegrationContext, { b
   return overlapPaths;
 }
 
+/** Whether a path is a mission-owned closeout target the stash cannot preserve around. */
+function isCloseoutPath(overlapPaths: string[], filePath: string): boolean {
+  return overlapPaths.some(missionPath =>
+    missionPath && (filePath === missionPath || filePath.startsWith(missionPath + '/') || missionPath.startsWith(filePath + '/')));
+}
+
 function checkDirtyEntries(report: PreflightReport, context: IntegrationContext, target: CheckoutTarget) {
   if (!context.mainDirty) {
     report.detail('Integration checkout dirty state: clean');
@@ -100,8 +107,25 @@ function checkDirtyEntries(report: PreflightReport, context: IntegrationContext,
   }
   const { baseWorktree } = target;
   const overlapPaths = closeoutPaths(report, context, target);
-  const overlappingEntries: string[] = [];
-  const nonOverlappingEntries: string[] = [];
+  const collidingEntries: string[] = [];
+  const stashedEntries: string[] = [];
+
+  // Mission-owned closeout targets (this mission's task file, its completed
+  // copy and the mission directory) block on path identity: closeout rewrites
+  // them regardless of region. Everything else the mission touches goes
+  // through the region probe: independent edits in different regions of one
+  // file are stashable.
+  const resolvedTask = context.task?.taskFile
+    ? resolveIntegrationTaskPath(context.task.taskFile, context.missionWorktree, baseWorktree)
+    : '';
+  const taskRelative = typeof resolvedTask === 'string' && resolvedTask
+    ? path.relative(baseWorktree, resolvedTask).split(path.sep).join('/')
+    : '';
+  const missionOwned = [
+    taskRelative,
+    taskRelative ? path.join('backlog/completed', path.basename(taskRelative)).split(path.sep).join('/') : '',
+    context.missionDir ? path.relative(baseWorktree, context.missionDir).split(path.sep).join('/') : '',
+  ].filter(Boolean);
 
   context.mainDirtyEntries.forEach((entry: string) => {
     // Extract the file path from git status --porcelain format (columns 3+)
@@ -110,29 +134,137 @@ function checkDirtyEntries(report: PreflightReport, context: IntegrationContext,
     // A first-run config is untracked by design. If the squash lands it,
     // restore drops the stash after confirming the landed file is preserved.
     const isRecoverableFirstRunConfig = entry.startsWith('?? ') && filePath === 'config/agents.json';
-    const isOverlap = !isRecoverableFirstRunConfig && overlapPaths.some(missionPath =>
-      missionPath && (filePath === missionPath || filePath.startsWith(missionPath + '/') || missionPath.startsWith(filePath + '/')));
-    (isOverlap ? overlappingEntries : nonOverlappingEntries).push(entry);
+    const isCloseoutCollision = !isRecoverableFirstRunConfig && isCloseoutPath(missionOwned, filePath);
+    // A dirty path that is an ancestor of a payload path (or vice versa) is a
+    // file-versus-directory collision the region probe cannot repair.
+    const containmentCollision = overlapPaths.some(missionPath => missionPath && missionPath !== filePath
+      && (missionPath.startsWith(filePath + '/') || filePath.startsWith(missionPath + '/')));
+    const payloadPath = overlapPaths.find(missionPath => missionPath === filePath);
+    // A staged-then-modified entry (index letter is not a space or `?`) has
+    // two edited copies; the probe checks both because the stash restores both.
+    const staged = entry[0] !== ' ' && entry[0] !== '?';
+    // A missing or failing probe boundary is unverifiable preservation: the
+    // entry stays a collision rather than a silent pass.
+    const mergesCleanly = !isCloseoutCollision && !containmentCollision && Boolean(payloadPath)
+      && (() => { try { return payloadMergesCleanly(target, context, filePath, staged); } catch { return false; } })();
+    // An overlapping dirty path only collides when its edit is not a cleanly
+    // mergeable independent region (PX-0122): those are stashable like any
+    // unrelated local work.
+    (isCloseoutCollision || containmentCollision || (payloadPath && !mergesCleanly) ? collidingEntries : stashedEntries).push(entry);
   });
 
-  if (overlappingEntries.length > 0) {
-    // Upgrade to FAIL — overlapping dirty paths will collide with closeout mutations
+  if (collidingEntries.length > 0) {
+    // Upgrade to FAIL — colliding dirty paths will be lost or corrupted by closeout
     report.failures.push('main-dirty-overlap');
     fmt.log.fail(`[STASH] Integration checkout dirty: overlapping paths detected that collide with integrate closeout.`);
-    overlappingEntries.forEach(entry => report.log(fmt.status('WARN', `  - ${entry}`)));
+    collidingEntries.forEach(entry => report.log(fmt.status('WARN', `  - ${entry}`)));
     fmt.log.fail('Recovery steps:');
     fmt.log.fail(`  1. Commit or discard the overlapping changes in ${baseWorktree}`);
-    const paths = overlappingEntries.map(entry => quoteShellWord(entry.slice(3))).join(' ');
+    const paths = collidingEntries.map(entry => quoteShellWord(entry.slice(3))).join(' ');
     fmt.log.fail(`     git -C ${quoteShellWord(baseWorktree)} --literal-pathspecs add -- ${paths}`);
     fmt.log.fail(`  2. Retry: px integrate ${context.slug} --dry-run`);
-  } else if (nonOverlappingEntries.length > 0) {
-    // Non-overlapping dirty paths are safe to stash and restore
+  } else if (stashedEntries.length > 0) {
+    // Non-colliding dirty paths are safe to stash and restore around the landing
     report.warnings.push('main-dirty');
     fmt.log.warn(`[STASH] Integration checkout dirty: ${baseWorktree} has uncommitted changes that will be stashed temporarily`);
-    nonOverlappingEntries.forEach(entry => report.log(fmt.status('INFO', `  - ${entry}`)));
+    stashedEntries.forEach(entry => report.log(fmt.status('INFO', `  - ${entry}`)));
   } else {
     report.detail('Integration checkout dirty state: clean');
   }
+}
+
+/**
+ * The three-way region probe for one payload path (PX-0122). The ancestor is
+ * the merge base the payload diff itself uses, so commits main received after
+ * the split are never mistaken for mission reverts. A path the payload
+ * deletes, a missing merge base, or any probe failure stays a collision; a
+ * path with no ancestor only merges cleanly when the dirty copy is
+ * byte-identical to the payload, which the stash restores exactly.
+ */
+function payloadMergesCleanly(target: CheckoutTarget, context: IntegrationContext, filePath: string, staged: boolean): boolean {
+  const { baseWorktree, baseBranch, gitFn, regionMergeIsCleanFn } = target;
+  const missionSpec = `${context.branch}:${filePath}`;
+  if (gitFn(['-C', baseWorktree, 'rev-parse', '-q', '--verify', missionSpec]).status !== 0) { return false; }
+  const mergeBase = gitFn(['-C', baseWorktree, 'merge-base', baseBranch, context.branch]);
+  if (mergeBase.status !== 0 || !mergeBase.stdout.trim()) { return false; }
+  const ancestor = `${mergeBase.stdout.trim()}:${filePath}`;
+  if (gitFn(['-C', baseWorktree, 'rev-parse', '-q', '--verify', ancestor]).status !== 0) {
+    // No ancestor blob: untracked first-run work only survives when it is
+    // byte-identical to what lands; a tracked deletion is unverifiable.
+    return regionMergeIsCleanFn(baseWorktree, null, missionSpec, filePath, staged);
+  }
+  return regionMergeIsCleanFn(baseWorktree, ancestor, missionSpec, filePath, staged);
+}
+
+/**
+ * Revalidates that no dirty path collides with the landing payload after a
+ * rebase or base refresh moved the landing candidate (PX-0122). The dirty
+ * state is re-read live, not from the context: an edit that landed after the
+ * context was built must still be classified against the final candidate.
+ * Returns the colliding entries, or an empty list when the dirty checkout is
+ * still safely preservable; `payloadUnreadable` marks a payload inspection
+ * failure the caller must treat as unverifiable preservation, never as a pass.
+ * `liveEntries` is the lossless live dirty scan in the context builder's own
+ * status contract, so a successful scan can be carried into the stash decision
+ * instead of the entries captured when the context was built.
+ */
+export function integrationDirtyPreservationCollisions(
+  context: IntegrationContext,
+  ports: IntegrateWorkflowPorts,
+  target: { baseWorktree: string; baseBranch: string; gitFn: IntegrateGitRunner; regionMergeIsCleanFn: IntegrateCheckoutPort['regionMergeIsClean'] },
+): { collisions: string[]; payloadUnreadable: boolean; liveEntries: string[] } {
+  const report: PreflightReport = { failures: [], warnings: [], log: () => {}, detail: () => {} };
+  const full: CheckoutTarget = {
+    ...target,
+    detectRebaseStateFn: ports.git.detectRebaseState,
+    getUnresolvedIndexConflictsFn: ports.checkout.getUnresolvedIndexConflicts,
+    conventionalWorktreePathFn: ports.missionPaths.conventionalWorktreePath,
+  };
+  // The context builder's exact status contract: rename detection off (a staged
+  // rename reports the destination, which the payload also adds) and every
+  // untracked file listed, so this scan and the captured entries agree.
+  const statusResult = target.gitFn(['-C', target.baseWorktree, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
+  if (statusResult.status !== 0) {
+    return { collisions: context.mainDirtyEntries.slice(), payloadUnreadable: true, liveEntries: [] };
+  }
+  // Keep the porcelain codes so a staged-then-modified entry still probes both copies.
+  const liveEntries = statusResult.stdout.split('\0').filter(Boolean);
+  if (liveEntries.length === 0) { return { collisions: [], payloadUnreadable: false, liveEntries: [] }; }
+  const overlapPaths = closeoutPaths(report, context, full);
+  const payloadUnreadable = report.failures.includes('main-dirty-payload');
+  const resolvedTask = context.task?.taskFile
+    ? resolveIntegrationTaskPath(context.task.taskFile, context.missionWorktree, target.baseWorktree)
+    : '';
+  const taskRelative = typeof resolvedTask === 'string' && resolvedTask
+    ? path.relative(target.baseWorktree, resolvedTask).split(path.sep).join('/')
+    : '';
+  const missionOwned = [
+    taskRelative,
+    taskRelative ? path.join('backlog/completed', path.basename(taskRelative)).split(path.sep).join('/') : '',
+    context.missionDir ? path.relative(target.baseWorktree, context.missionDir).split(path.sep).join('/') : '',
+  ].filter(Boolean);
+  const collisions: string[] = [];
+  liveEntries.forEach((entry: string) => {
+    const filePath = entry.slice(3);
+    // A payload the inspection cannot read is unverifiable preservation: every
+    // dirty path is a collision rather than a silent pass over an empty list.
+    if (payloadUnreadable) { collisions.push(entry); return; }
+    const isRecoverableFirstRunConfig = entry.startsWith('?? ') && filePath === 'config/agents.json';
+    const containmentCollision = overlapPaths.some(missionPath => missionPath && missionPath !== filePath
+      && (missionPath.startsWith(filePath + '/') || filePath.startsWith(missionPath + '/')));
+    const payloadPath = overlapPaths.find(missionPath => missionPath === filePath);
+    const closeoutCollision = !isRecoverableFirstRunConfig && isCloseoutPath(missionOwned, filePath);
+    // The probe runs only for an exact payload path that carries no collision,
+    // exactly as checkDirtyEntries guards it: an unconditional probe would
+    // launch a rev-parse per unrelated untracked entry on every scan, and the
+    // outcomes are discarded for every non-payload path (PX-0122 round 10 F33).
+    const preservesCleanly = !closeoutCollision && !containmentCollision && Boolean(payloadPath)
+      && (() => { try { return payloadMergesCleanly(full, context, filePath, entry[0] !== ' ' && entry[0] !== '?'); } catch { return false; } })();
+    const collides = closeoutCollision || containmentCollision
+      || (Boolean(payloadPath) && !preservesCleanly);
+    if (collides) { collisions.push(entry); }
+  });
+  return { collisions, payloadUnreadable, liveEntries };
 }
 
 export function checkIntegrationCheckout(report: PreflightReport, context: IntegrationContext, ports: IntegrateWorkflowPorts, target: CheckoutTarget) {

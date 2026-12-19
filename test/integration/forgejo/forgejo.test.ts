@@ -21,12 +21,10 @@ const backlog = mockModule<typeof import('../../../src/adapters/backlog/backlog.
 const missionUtils = mockModule<typeof import('../../../src/adapters/filesystem/mission-utils.js')>('../../../src/adapters/filesystem/mission-utils.js', import.meta.url);
 const verification = mockModule<typeof import('../../../src/adapters/verification/verification.js')>('../../../src/adapters/verification/verification.js', import.meta.url);
 const authenticatedReviewUrlModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
-const ensureRemoteBaseBranchModule = mockModule<typeof import('../../../src/adapters/forgejo/forgejo.js')>('../../../src/adapters/forgejo/forgejo.js', import.meta.url);
 await installModuleMocks();
 const { getPrStatus, getPrNumber, getPrAuthor, getLatestReviewDecision, syncMerged, createPr, forgejoAvailable, postReview, resolveForgejoUser, getComments, postComment, isForgejoPath, fetchReviewBranch } = getPrStatusModule;
-const { resolveForgejoHome, resolveTokenFile, readToken } = forgejoAuthModule;
+const { resolveForgejoHome, resolveForgejoSettings, resolveTokenFile, readToken } = forgejoAuthModule;
 const { authenticatedReviewUrl } = authenticatedReviewUrlModule;
-const { ensureRemoteBaseBranch } = ensureRemoteBaseBranchModule;
 const { mock } = test;
 
 function installVerificationMocks() {
@@ -160,6 +158,11 @@ test('createPr uses configured primaryBranch and configured Forgejo repo', () =>
       gitCalls.push(args);
       if (args.includes('show-ref')) return { signal: null,  status: 0, stdout: '', stderr: '' };
       if (args.includes('push')) return { signal: null,  status: 0, stdout: '', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/feat/x^{commit}') return { signal: null, status: 0, stdout: 'feat-local-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/feat/x') return { signal: null, status: 0, stdout: 'feat-remote-sha\n', stderr: '' };
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 0, stdout: '', stderr: '' };
       if (args.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     });
@@ -210,6 +213,11 @@ test('createPr uses the implementer token for PR APIs and the repo-owner token f
       gitCalls.push(args);
       if (args.includes('show-ref')) return { signal: null,  status: 0, stdout: '', stderr: '' };
       if (args.includes('push')) return { signal: null,  status: 0, stdout: '', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/feat/x^{commit}') return { signal: null, status: 0, stdout: 'feat-local-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/feat/x') return { signal: null, status: 0, stdout: 'feat-remote-sha\n', stderr: '' };
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 0, stdout: '', stderr: '' };
       if (args.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     });
@@ -288,7 +296,7 @@ test('createPr falls back to the repo-owner token for PR lookup when the impleme
   }
 });
 
-test('createPr always calls syncPrimaryBaseline even when PR already exists', (t) => {
+test('createPr reconciles the primary baseline even when PR already exists', (t) => {
   const branch = 'mission/task-098';
   const user = 'gemini';
   const token = 'fake-token';
@@ -298,7 +306,11 @@ test('createPr always calls syncPrimaryBaseline even when PR already exists', (t
   // Mocking
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
-    if (args.includes('push') && args.some(a => a.includes('main:main'))) {
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'local-main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'fetched-main\n' };
+    if (args.includes('ls-remote')) return { signal: null, status: 0, stdout: 'local-main\trefs/heads/main\n', stderr: '' };
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, stderr: '', status: 0, stdout: '' };
+    if (args.includes('push') && args.some(a => typeof a === 'string' && a.endsWith(':refs/heads/main'))) {
       syncCalled = true;
     }
     return { signal: null, stderr: '',  status: 0, stdout: '' };
@@ -320,10 +332,10 @@ test('createPr always calls syncPrimaryBaseline even when PR already exists', (t
   const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: () => {} });
   assert.strictEqual(result.ok, true);
   assert.strictEqual(result.prNumber, 32);
-  assert.strictEqual(syncCalled, true, 'syncPrimaryBaseline should be called');
+  assert.strictEqual(syncCalled, true, 'primary baseline reconcile should push local main');
 });
 
-test('createPr calls syncPrimaryBaseline when PR does not exist', (t) => {
+test('createPr reconciles the primary baseline when PR does not exist', (t) => {
   const branch = 'mission/task-099';
   const user = 'gemini';
   const token = 'fake-token';
@@ -333,7 +345,11 @@ test('createPr calls syncPrimaryBaseline when PR does not exist', (t) => {
   // Mocking
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
-    if (args.includes('push') && args.some(a => a.includes('main:main'))) {
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'local-main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'fetched-main\n' };
+    if (args.includes('ls-remote')) return { signal: null, status: 0, stdout: 'local-main\trefs/heads/main\n', stderr: '' };
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, stderr: '', status: 0, stdout: '' };
+    if (args.includes('push') && args.some(a => typeof a === 'string' && a.endsWith(':refs/heads/main'))) {
       syncCalled = true;
     }
     return { signal: null, stderr: '',  status: 0, stdout: '' };
@@ -368,6 +384,8 @@ test('createPr uses --force-with-lease flag when force: true is specified', (t) 
   // Mocking
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('push') && args.includes('--force-with-lease') && args.includes(branch)) {
       forceFlagUsed = true;
     }
@@ -398,6 +416,8 @@ test('createPr uses explicit force-with-lease sha when forceWithLease is true', 
   let pushArgs: (string | string)[] = [];
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
       return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
     }
@@ -433,6 +453,8 @@ test('createPr fails when review tracking ref is unavailable and origin is no lo
   let pushArgs = [];
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
       return { signal: null,  status: 128, stdout: '', stderr: 'unknown revision' };
     }
@@ -466,6 +488,8 @@ test('createPr uses a plain push when the branch is absent from the review remot
   let pushArgs: { value: string[] | null } = { value: null };
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     // First push: the mission branch does not exist on the review remote yet.
     if (args.includes('fetch') && args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) {
       return { signal: null,  failureReason: { version: 1, code: 'git-remote-missing', source: 'git' }, status: 128, stdout: '', stderr: `fatal: could not find remote ref refs/heads/${branch}` };
@@ -512,6 +536,8 @@ test('createPr aborts without pushing when the tracking-ref fetch fails for a no
   let pushAttempted = false;
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     // Mission-branch fetch fails for an auth reason, not a missing ref.
     if (args.includes('fetch') && args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) {
       return { signal: null,  status: 128, stdout: '', stderr: 'fatal: Authentication failed for review remote' };
@@ -1102,8 +1128,8 @@ test('syncMerged continues when main push fails but review main already contains
   assert.deepEqual(
     calls.filter(call => call.type === 'push').map(call => [call.sourceRef, call.destinationRef, call.options]),
     [
-      ['abc123', 'refs/heads/main', { user: undefined, token: 'test-token' }],
-      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }]
+      ['abc123', 'refs/heads/main', { user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }]
     ]
   );
   assert.equal(calls.some(call => call.type === 'api' && call.method === 'POST'), true, 'merge API runs after main containment is verified');
@@ -1163,9 +1189,9 @@ test('syncMerged recovers from stale-info branch push rejection by fetching and 
   assert.deepEqual(
     calls.filter(call => call.type === 'push').map(call => [call.sourceRef, call.destinationRef, call.options]),
     [
-      ['abc123', 'refs/heads/main', { user: undefined, token: 'test-token' }],
-      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }],
-      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }]
+      ['abc123', 'refs/heads/main', { user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['abc123', 'refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }]
     ]
   );
   assert.deepEqual(
@@ -1223,10 +1249,10 @@ test('syncMerged falls back to force push when stale-info persists after fetch r
   assert.deepEqual(
     calls.filter(call => call.type === 'push').map(call => [call.destinationRef, call.options]),
     [
-      ['refs/heads/main', { user: undefined, token: 'test-token' }],
-      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }],
-      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }],
-      ['refs/heads/mission/task-1062', { force: true, user: undefined, token: 'test-token' }]
+      ['refs/heads/main', { user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['refs/heads/mission/task-1062', { force: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }]
     ]
   );
 });
@@ -1273,11 +1299,96 @@ test('syncMerged does not treat unrelated stale output as stale-info branch reje
   assert.deepEqual(
     calls.filter(call => call.type === 'push').map(call => [call.destinationRef, call.options]),
     [
-      ['refs/heads/main', { user: undefined, token: 'test-token' }],
-      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token' }]
+      ['refs/heads/main', { user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }],
+      ['refs/heads/mission/task-1062', { forceWithLease: true, user: undefined, token: 'test-token', configuration: resolveConfiguration(process.env) }]
     ]
   );
   assert.equal(calls.some(call => call.type === 'api'), false, 'merge API must not run after unrelated branch push rejection');
+});
+
+test('syncMerged uses the configured Forgejo target for Git publication and PR closeout', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-runtime-target-'));
+  try {
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      product: { name: 'Test Project' },
+      adapters: {
+        tasks: { provider: 'backlog-md', storage: 'backlog' },
+        missions: { baseDir: 'docs/missions', branchPrefix: 'mission/', primaryBranch: 'main', worktreePattern: '../<repo>-<slug>' },
+        verification: { command: 'npm test' },
+        review: { provider: 'forgejo', baseUrl: 'http://workflow-b.invalid:3300', remote: 'review', repo: 'magnus/workflow-b' },
+        agents: { commandEnvPrefix: 'AUTONOMOUS_REVIEW_' },
+      },
+    }, null, 2), 'utf8');
+
+    const runtimeConfiguration = resolveConfiguration({
+      ...process.env,
+      FORGEJO_URL: 'http://runtime-a.invalid:3300',
+      FORGEJO_REPO: 'magnus/runtime-a'
+    });
+    const ok = { stdout: '', stderr: '', signal: null, status: 0 };
+    const gitCalls: string[][] = [];
+    mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      gitCalls.push(args);
+      if (args.includes('symbolic-ref')) return { signal: null, status: 1, stdout: '', stderr: '' };
+      if (args.includes('rev-parse')) return { signal: null, status: 0, stdout: 'abc123\n', stderr: '' };
+      if (args.includes('push') || args.includes('fetch')) return ok;
+      return ok;
+    });
+
+    const apiRequests: string[] = [];
+    const result = syncMerged('mission/task-2906', 'abc123', {
+      configuration: runtimeConfiguration,
+      token: 'test-token',
+      rootDir: root,
+      verifyCommit: () => ok,
+      gitRunner: args => {
+        if (args.includes('ls-remote')) return { ...ok, stdout: 'local-base-sha\trefs/heads/main\n' };
+        if (args.includes('merge-base')) return ok;
+        if (args.includes('rev-parse')) {
+          return { ...ok, stdout: args.at(-1) === 'refs/heads/main^{commit}' ? 'local-base-sha\n' : 'remote-base-sha\n' };
+        }
+        return ok;
+      },
+      apiCall: forgejoApiFixture((method, apiPath, _token, _body, options) => {
+        const { url, repo } = resolveForgejoSettings(options?.rootDir, options?.configuration);
+        assert.equal(url, 'http://runtime-a.invalid:3300');
+        assert.equal(repo, 'magnus/runtime-a');
+        const request = `${method} ${apiPath}`;
+        apiRequests.push(request);
+        switch (request) {
+          case 'GET /pulls/main/mission/task-2906':
+            return { ok: true, data: { number: 1062, state: 'open' } };
+          case 'POST /pulls/1062/merge':
+            return { ok: false, statusCode: 409 };
+          case 'GET /pulls/1062':
+            return { ok: true, data: { base: { sha: 'abc123' }, head: { sha: 'abc123' } } };
+          default:
+            return assert.fail(`unexpected Forgejo request ${request}`);
+        }
+      }),
+      log: () => {}
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(apiRequests, [
+      'GET /pulls/main/mission/task-2906', 'POST /pulls/1062/merge', 'GET /pulls/1062'
+    ]);
+    const transfers = gitCalls.filter(args => args.includes('push') || args.includes('fetch'));
+    assert.ok(transfers.length >= 5, `expected fetch/push transfers, got: ${JSON.stringify(transfers)}`);
+    for (const args of transfers) {
+      const verb = args.includes('push') ? 'push' : 'fetch';
+      const remote = args[args.indexOf(verb) + 1] || '';
+      assert.ok(remote.includes('/magnus/runtime-a.git'),
+        `${verb} uses the runtime Forgejo target, got: ${remote}`);
+      assert.ok(!remote.includes('workflow-b'), `workflow config repo B must not be targeted, got: ${remote}`);
+    }
+    assert.ok(gitCalls.some(args => args.includes('push') && args.includes('local-base-sha:refs/heads/main')),
+      'reconciliation pushes the base to the runtime target');
+    assert.ok(gitCalls.some(args => args.includes('push') && args.includes('abc123:refs/heads/main')),
+      'landed commit publication pushes to the same runtime target');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('syncMerged fails cleanly when the landed commit does not exist locally', () => {
@@ -1752,6 +1863,34 @@ test('postReview includes commit_id', () => {
   assert.equal(postCall.body.commit_id, 'head-sha-456');
 });
 
+test('postReview refuses a covered revision when the PR head read is failed or partial (PX-0120 F20)', () => {
+  // The covered-revision list is strict: a failed or partial head read
+  // collapses to null, and the guard refuses instead of posting an
+  // unconstrained review that a drifted real head could accept.
+  for (const [label, headResponse] of [
+    ['failed read', { ok: false, data: null, status: 500, statusCode: 500, stderr: 'boom', error: 'api-failed' }],
+    ['partial read', { ok: true, data: { head: { ref: 'mission/px-0120' } } }],
+  ] as const) {
+    const posts: unknown[] = [];
+    const result = postReview('mission/px-0120', 'fake-token', 'approve', 'Operator approval', {
+      configuration: resolveConfiguration(process.env), expectedRevisions: ['governed'], resolvePrNumber: () => 7,
+      apiCall: forgejoApiFixture((method, apiPath) => {
+        if (method === 'GET') {
+          assert.equal(apiPath, '/pulls/7');
+          return headResponse;
+        }
+        assert.equal(method, 'POST');
+        assert.equal(apiPath, '/pulls/7/reviews');
+        posts.push(method);
+        return { ok: true };
+      }),
+    });
+    assert.equal(result.ok, false, label);
+    assert.equal(result.error, 'revision-drift', label);
+    assert.deepEqual(posts, [], `${label} posts nothing`);
+  }
+});
+
 test('classifier publication uses its own identity and rejects a different PR revision (TASK-2658)', () => {
   for (const head of ['candidate', 'drifted']) {
     const posts: unknown[] = [];
@@ -2135,12 +2274,14 @@ test('createPr normalizes changed remote lease facts before retrying (TASK-2829)
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('ls-remote')) {
       assert.ok(args.includes(`refs/heads/${branch}`));
       return { signal: null, status: 0, stdout: `newsha\trefs/heads/${branch}\n`, stderr: '' };
     }
     if (args.includes('fetch')) {
-      fetchCalled = true;
+      if (args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) fetchCalled = true;
       return { signal: null, stderr: '',  status: 0, stdout: '' };
     }
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
@@ -2193,6 +2334,8 @@ test('createPr does not retry push on non-stale push failure', (t) => {
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('ls-remote')) {
       return { signal: null, status: 0, stdout: `abc123\trefs/heads/${branch}\n`, stderr: '' };
     }
@@ -2223,6 +2366,8 @@ test('createPr fails cleanly on second consecutive stale rejection', (t) => {
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('fetch')) return { signal: null, stderr: '',  status: 0, stdout: '' };
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
       return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
@@ -2252,8 +2397,10 @@ test('createPr fetches tracking ref before first push when local review ref is m
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('fetch')) {
-      fetchCalls++;
+      if (args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) fetchCalls++;
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     }
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
@@ -2299,8 +2446,10 @@ test('createPr fails cleanly when tracking ref remains missing after fetch', (t)
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('fetch')) {
-      fetchCalls++;
+      if (args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) fetchCalls++;
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     }
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
@@ -2335,9 +2484,14 @@ test('createPr fails without retrying push when stale-info refresh fetch fails',
 
   mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
     if (args.includes('branch') && args.includes('--list')) return { signal: null, stderr: '',  status: 0, stdout: 'main\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, stderr: '', status: 0, stdout: 'main-sha\n' };
     if (args.includes('fetch')) {
-      fetchCalls++;
-      return { signal: null,  status: 1, stdout: '', stderr: 'remote unavailable' };
+      if (args.some(a => typeof a === 'string' && a.includes(`+refs/heads/${branch}:`))) {
+        fetchCalls++;
+        return { signal: null,  status: 1, stdout: '', stderr: 'remote unavailable' };
+      }
+      return { signal: null,  status: 0, stdout: '', stderr: '' };
     }
     if (args.includes('rev-parse') && args.includes(`refs/remotes/review/${branch}^{commit}`)) {
       return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
@@ -2469,7 +2623,7 @@ test('fetchReviewBranch uses authenticated review url when a token is available'
   }
 });
 
-test('createPr targets the recorded feature-branch base when MISSION.md has Base-Branch', () => {
+test('createPr targets the recorded feature-branch base when a same-named tag points at another commit', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-config-pr-base-'));
   try {
     fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
@@ -2494,6 +2648,13 @@ test('createPr targets the recorded feature-branch base when MISSION.md has Base
       gitCalls.push(args);
       if (args.includes('show-ref')) return { signal: null,  status: 0, stdout: '', stderr: '' };
       if (args.includes('push')) return { signal: null,  status: 0, stdout: '', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return { signal: null, status: 0, stdout: 'main-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'feat/x') return { signal: null, status: 0, stdout: 'feat-tag-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/feat/x^{commit}') return { signal: null, status: 0, stdout: 'feat-local-sha\n', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/feat/x') return { signal: null, status: 0, stdout: 'feat-remote-sha\n', stderr: '' };
+      if (args.includes('ls-remote')) return { signal: null, status: 0, stdout: 'feat-local-sha\trefs/heads/feat/x\n', stderr: '' };
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 0, stdout: '', stderr: '' };
       if (args.includes('rev-parse')) return { signal: null,  status: 0, stdout: 'abc123\n', stderr: '' };
       return { signal: null,  status: 0, stdout: '', stderr: '' };
     });
@@ -2504,6 +2665,7 @@ test('createPr targets the recorded feature-branch base when MISSION.md has Base
       if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
       if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
       if (method === 'POST' && apiPath === '/pulls') {
+        assert.ok(gitCalls.some(args => args.includes('push') && args.includes('feat-local-sha:refs/heads/feat/x')));
         return { ok: true as const, data: { html_url: 'http://localhost:3300/magnus/testproj/pulls/2', number: 2 } };
       }
       return { ok: false as const, data: null };
@@ -2515,8 +2677,9 @@ test('createPr targets the recorded feature-branch base when MISSION.md has Base
     assert.ok(apiCalls.some(call => call.method === 'POST' && call.body && typeof call.body === 'object' && 'base' in call.body && call.body.base === 'feat/x'), `Expected PR base 'feat/x', found: ${JSON.stringify(apiCalls.find(c => c.method === 'POST' && c.body)?.body)}`);
     // The feature base branch must be mirrored to the review remote so the PR
     // base resolves server-side; otherwise PR creation fails.
+    assert.ok(gitCalls.every(args => !args.includes('feat-tag-sha:refs/heads/feat/x')));
     assert.ok(
-      gitCalls.some(args => args.includes('push') && args.includes('feat/x:feat/x')),
+      gitCalls.some(args => args.includes('push') && args.includes('feat-local-sha:refs/heads/feat/x')),
       `Expected feature base branch 'feat/x' to be pushed, got pushes: ${JSON.stringify(gitCalls.filter(a => a.includes('push')))}`
     );
   } finally {
@@ -2524,47 +2687,530 @@ test('createPr targets the recorded feature-branch base when MISSION.md has Base
   }
 });
 
-test('ensureRemoteBaseBranch mirrors an existing local base branch with a force push', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-base-mirror-'));
+test('createPr overwrites a diverged primary base holding unique Forgejo content with force-with-lease and warns', (t) => {
+  const branch = 'mission/task-2900';
+  const user = 'gemini';
+  const token = 'fake-token';
+  const rootDir = '/tmp/fake-root';
+  const localSha = 'local-main-sha';
+  const fetchedSha = 'remote-unique-sha';
+  const pushes: string[][] = [];
+  const logs: string[] = [];
+  const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+    if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+    if (args.includes('fetch')) return ok('');
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+    if (args.includes('ls-remote')) return ok(`${localSha}\trefs/heads/main\n`);
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+    if (args.includes('merge-tree')) return ok('tree-with-remote-content\n');
+    if (args.includes('push')) { pushes.push(args); return ok(''); }
+    return ok('');
+  });
+
+  const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+    if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+    if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+    if (method === 'POST' && apiPath === '/pulls') {
+      return { ok: true as const, data: { html_url: 'http://pr/2900', number: 2900 } };
+    }
+    return { ok: false as const };
+  }));
+
+  const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: message => logs.push(message) });
+  assert.strictEqual(result.ok, true, 'PR creation succeeds over a diverged base with unique remote content');
+  assert.strictEqual(result.prNumber, 2900);
+  const basePush = pushes.find(args => args.includes(`${localSha}:refs/heads/main`));
+  assert.ok(basePush, 'a base push reaches Forgejo main');
+  assert.ok(basePush.includes(`--force-with-lease=main:${fetchedSha}`), 'the base overwrite is a lease pinned to the fetched SHA');
+  assert.ok(logs.some(line => line.includes('WARNING') && line.includes(fetchedSha) && line.includes('overwritten SHA')),
+    `warning names the overwritten SHA, got: ${logs.join(' | ')}`);
+});
+
+test('createPr retries a raced diverged-base lease after re-fetching and still succeeds', (t) => {
+  const branch = 'mission/task-2901';
+  const user = 'gemini';
+  const token = 'fake-token';
+  const rootDir = '/tmp/fake-root';
+  const localSha = 'local-main-sha';
+  let fetchMainCalls = 0;
+  let fetchedSha = 'remote-race-1';
+  const basePushes: string[][] = [];
+  const logs: string[] = [];
+  const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+    if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+    if (args.includes('fetch')) {
+      if (args.some(a => typeof a === 'string' && a.includes('+refs/heads/main:'))) {
+        fetchMainCalls++;
+        if (fetchMainCalls === 2) fetchedSha = 'remote-race-2';
+      }
+      return ok('');
+    }
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+    if (args.includes('ls-remote')) return ok(`${localSha}\trefs/heads/main\n`);
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+    if (args.includes('merge-tree')) return ok('tree-with-remote-content\n');
+    if (args.includes('push')) {
+      if (args.includes(`${localSha}:refs/heads/main`)) {
+        basePushes.push(args);
+        if (basePushes.length === 1) {
+          return { signal: null, status: 1, stdout: '', stderr: '', failureReason: { version: 1 as const, code: 'git-behind' as const, source: 'git' as const } };
+        }
+      }
+      return ok('');
+    }
+    return ok('');
+  });
+
+  const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+    if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+    if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+    if (method === 'POST' && apiPath === '/pulls') {
+      return { ok: true as const, data: { html_url: 'http://pr/2901', number: 2901 } };
+    }
+    return { ok: false as const };
+  }));
+
+  const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: message => logs.push(message) });
+  assert.strictEqual(result.ok, true, 'PR creation succeeds after retrying a raced base lease');
+  assert.strictEqual(fetchMainCalls, 2, 'the raced lease re-fetches the Forgejo base');
+  assert.strictEqual(basePushes.length, 2, 'the base overwrite is attempted twice');
+  assert.ok(basePushes[0]!.includes('--force-with-lease=main:remote-race-1'));
+  assert.ok(basePushes[1]!.includes('--force-with-lease=main:remote-race-2'));
+  const warnings = logs.filter(line => line.includes('WARNING'));
+  assert.strictEqual(warnings.length, 1, `only the completed overwrite warns, got: ${logs.join(' | ')}`);
+  assert.ok(warnings[0].includes('remote-race-2') && warnings[0].includes('overwritten SHA'),
+    `warning identifies the SHA replaced by the successful lease, got: ${warnings.join(' | ')}`);
+  assert.ok(!logs.some(line => line.includes('WARNING') && line.includes('remote-race-1')),
+    'the rejected lease SHA is not reported as overwritten');
+  assert.ok(logs.some(line => line.includes('lease raced')), `retry is logged, got: ${logs.join(' | ')}`);
+});
+
+test('createPr overwrites a diverged feature PR base with force-with-lease and warns', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-feature-overwrite-'));
   try {
     fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
       product: { name: 'Test Project' },
       adapters: {
         tasks: { provider: 'backlog-md', storage: 'backlog' },
-        missions: { baseDir: 'docs/missions', branchPrefix: 'mission/', primaryBranch: 'main' },
+        missions: { baseDir: 'docs/missions', branchPrefix: 'mission/', primaryBranch: 'main', worktreePattern: '../<repo>-<slug>' },
         verification: { command: 'npm test' },
         review: { provider: 'forgejo', baseUrl: 'http://localhost:3300', remote: 'review', repo: 'magnus/testproj' },
+        agents: { commandEnvPrefix: 'AUTONOMOUS_REVIEW_' },
       },
     }, null, 2), 'utf8');
+    const year = String(new Date().getFullYear());
+    const missionDir = path.join(root, 'docs', 'missions', year, 'task-300');
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, 'MISSION.md'), '# Mission: task-300\n\nBase-Branch: feat/x\n');
 
-    const calls: string[][] = [];
-    // Fully injected runner — no real git process is spawned and nothing is pushed.
-    const gitRunner: NonNullable<NonNullable<Parameters<typeof ensureRemoteBaseBranch>[4]>["gitRunner"]> = (args) => {
-      calls.push(args);
-      if (args.includes('show-ref')) return { signal: null,  status: 0, stdout: '', stderr: '' };
-      return { signal: null,  status: 0, stdout: '', stderr: '' };
-    };
+    const pushes: string[][] = [];
+    const logs: string[] = [];
+    const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+    mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+      if (args.includes('fetch')) return ok('');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok('main-sha\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok('main-sha\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/feat/x^{commit}') return ok('feat-local-sha\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/feat/x') return ok('feat-remote-unique\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'feat-local-sha^{tree}') return ok('tree-local\n');
+      if (args.includes('ls-remote')) return ok('feat-local-sha\trefs/heads/feat/x\n');
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+      if (args.includes('merge-tree')) return ok('tree-with-remote-content\n');
+      if (args.includes('push')) { pushes.push(args); return ok(''); }
+      return ok('');
+    });
 
-    const result = ensureRemoteBaseBranch('feat/x', 'mistral', 'token-456', root, { gitRunner });
-    assert.equal(result.ok, true);
-    assert.ok(calls.some(args => args.includes('push') && args.includes('--force') && args.includes('feat/x:feat/x')),
-      `Expected a force push of 'feat/x', got: ${JSON.stringify(calls)}`);
+    const apiCalls: { method: string; apiPath: string; body: unknown }[] = [];
+    const apiCall = mock.fn(forgejoApiFixture((method, apiPath, token, body) => {
+      apiCalls.push({ method, apiPath, body });
+      if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+      if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+      if (method === 'POST' && apiPath === '/pulls') {
+        return { ok: true as const, data: { html_url: 'http://localhost:3300/magnus/testproj/pulls/3', number: 3 } };
+      }
+      return { ok: false as const, data: null };
+    }));
+
+    const result = createPr('mission/task-300', 'mistral', 'token-456', { configuration: resolveConfiguration(process.env), rootDir: root, apiCall, log: message => logs.push(message) });
+    assert.strictEqual(result.ok, true);
+    assert.ok(apiCalls.some(call => call.method === 'POST' && call.body && typeof call.body === 'object' && 'base' in call.body && call.body.base === 'feat/x'));
+    const featurePush = pushes.find(args => args.includes('feat-local-sha:refs/heads/feat/x'));
+    assert.ok(featurePush, 'feature base overwrite reaches the review remote');
+    assert.ok(featurePush.includes('--force-with-lease=feat/x:feat-remote-unique'));
+    assert.ok(logs.some(line => line.includes('WARNING') && line.includes('feat-remote-unique') && line.includes('overwritten SHA')));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('ensureRemoteBaseBranch fails when the base branch is absent locally', () => {
-  const calls: string[][] = [];
-  const gitRunner: NonNullable<NonNullable<Parameters<typeof ensureRemoteBaseBranch>[4]>["gitRunner"]> = (args) => {
-    calls.push(args);
-    if (args.includes('show-ref')) return { signal: null,  status: 1, stdout: '', stderr: '' };
-    return { signal: null,  status: 0, stdout: '', stderr: '' };
-  };
-  const result = ensureRemoteBaseBranch('feat/missing', 'mistral', 'token-456', process.cwd(), { gitRunner });
-  assert.equal(result.ok, false);
-  assert.ok(result.error != null);
-  assert.match(result.error, /does not exist locally/);
-  // It must never attempt a push when the local base branch is missing.
-  assert.ok(!calls.some(args => args.includes('push')), 'Should not push when base branch is absent');
+test('createPr fails before any push when a recorded feature PR base is missing locally', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-feature-missing-'));
+  try {
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      product: { name: 'Test Project' },
+      adapters: {
+        tasks: { provider: 'backlog-md', storage: 'backlog' },
+        missions: { baseDir: 'docs/missions', branchPrefix: 'mission/', primaryBranch: 'main', worktreePattern: '../<repo>-<slug>' },
+        verification: { command: 'npm test' },
+        review: { provider: 'forgejo', baseUrl: 'http://localhost:3300', remote: 'review', repo: 'magnus/testproj' },
+        agents: { commandEnvPrefix: 'AUTONOMOUS_REVIEW_' },
+      },
+    }, null, 2), 'utf8');
+    const year = String(new Date().getFullYear());
+    const missionDir = path.join(root, 'docs', 'missions', year, 'task-301');
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, 'MISSION.md'), '# Mission: task-301\n\nBase-Branch: feat/missing\n');
+
+    const pushes: string[][] = [];
+    const gitCalls: string[][] = [];
+    const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+    mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      gitCalls.push(args);
+      if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+      if (args.includes('show-ref')) return { signal: null, status: 1, stdout: '', stderr: '' };
+      if (args.includes('fetch')) return ok('');
+      // Primary needs reconciliation (local advanced past Forgejo main): a push
+      // here would be a visible side effect before the missing base check.
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok('main-sha\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok('main-older\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'main-sha^{tree}') return ok('tree-main\n');
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) return ok('');
+      if (args.includes('push')) pushes.push(args);
+      return ok('');
+    });
+
+    const apiCall = mock.fn(forgejoApiFixture(() => ({ ok: false as const })));
+    const result = createPr('mission/task-301', 'mistral', 'token-456', { configuration: resolveConfiguration(process.env), rootDir: root, apiCall, log: () => {} });
+    assert.strictEqual(result.ok, false);
+    assert.match(result.error ?? '', /failed to sync PR base branch feat\/missing/);
+    assert.match(result.error ?? '', /does not exist/);
+    assert.ok(gitCalls.some(args => args.includes('show-ref') && args.includes('refs/heads/feat/missing')));
+    assert.strictEqual(pushes.length, 0, 'a missing local base must fail before any push, including reconciling the primary');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createPr rejects a tag named like a recorded feature PR base before any push', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forgejo-feature-tag-'));
+  try {
+    fs.writeFileSync(path.join(root, 'workflow.config.json'), JSON.stringify({
+      product: { name: 'Test Project' },
+      adapters: {
+        tasks: { provider: 'backlog-md', storage: 'backlog' },
+        missions: { baseDir: 'docs/missions', branchPrefix: 'mission/', primaryBranch: 'main', worktreePattern: '../<repo>-<slug>' },
+        verification: { command: 'npm test' },
+        review: { provider: 'forgejo', baseUrl: 'http://localhost:3300', remote: 'review', repo: 'magnus/testproj' },
+        agents: { commandEnvPrefix: 'AUTONOMOUS_REVIEW_' },
+      },
+    }, null, 2), 'utf8');
+    const year = String(new Date().getFullYear());
+    const missionDir = path.join(root, 'docs', 'missions', year, 'task-302');
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, 'MISSION.md'), '# Mission: task-302\n\nBase-Branch: feat/tagged\n');
+
+    const pushes: string[][] = [];
+    const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+    mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+      // A tag named like the base satisfies unqualified rev-parse but not refs/heads.
+      if (args.includes('show-ref')) return { signal: null, status: 1, stdout: '', stderr: '' };
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok('main-sha\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok('main-older\n');
+      if (args.includes('rev-parse') && args.at(-1) === 'feat/tagged') return ok('tag-sha\n');
+      if (args.includes('push')) pushes.push(args);
+      return ok('');
+    });
+
+    const apiCall = mock.fn(forgejoApiFixture(() => ({ ok: false as const })));
+    const result = createPr('mission/task-302', 'mistral', 'token-456', { configuration: resolveConfiguration(process.env), rootDir: root, apiCall, log: () => {} });
+    assert.strictEqual(result.ok, false);
+    assert.match(result.error ?? '', /failed to sync PR base branch feat\/tagged/);
+    assert.match(result.error ?? '', /does not exist locally/);
+    assert.strictEqual(pushes.length, 0, 'a tag with the base name must not push the primary or mission branch');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createPr overwrites a diverged base with unrelated histories using a fetched-SHA lease', () => {
+  const branch = 'mission/task-2902';
+  const user = 'gemini';
+  const token = 'fake-token';
+  const rootDir = '/tmp/fake-root';
+  const localSha = 'local-unrelated-main';
+  const fetchedSha = 'remote-unrelated-main';
+  const pushes: string[][] = [];
+  const logs: string[] = [];
+  const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+    if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+    if (args.includes('fetch')) return ok('');
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+    if (args.includes('ls-remote')) return ok(`${localSha}\trefs/heads/main\n`);
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+    if (args.includes('merge-tree')) {
+      return { signal: null, status: 128, stdout: '', stderr: 'fatal: refusing to merge unrelated histories\n' };
+    }
+    if (args.includes('push')) { pushes.push(args); return ok(''); }
+    return ok('');
+  });
+
+  const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+    if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+    if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+    if (method === 'POST' && apiPath === '/pulls') {
+      return { ok: true as const, data: { html_url: 'http://pr/2902', number: 2902 } };
+    }
+    return { ok: false as const };
+  }));
+
+  const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: message => logs.push(message) });
+  assert.strictEqual(result.ok, true, 'unrelated histories must not block PR creation');
+  assert.strictEqual(result.prNumber, 2902);
+  const basePush = pushes.find(args => args.includes(`${localSha}:refs/heads/main`));
+  assert.ok(basePush, 'a base push reaches Forgejo main');
+  assert.ok(basePush.includes(`--force-with-lease=main:${fetchedSha}`), 'the overwrite lease is pinned to the fetched unrelated SHA');
+  assert.ok(!basePush.includes('--force'), 'the overwrite never uses blind force');
+  assert.ok(logs.some(line => line.includes('WARNING') && line.includes(fetchedSha) && line.includes('overwritten SHA')),
+    `warning names the overwritten SHA, got: ${logs.join(' | ')}`);
+});
+
+for (const scenario of ['the client after a race', 'the server after a ref update race', 'the server after an old value mismatch', 'the server with an unchanged ref']) {
+  test(`createPr handles a fast-forward base push rejected by ${scenario}`, () => {
+    const branch = 'mission/task-2903';
+    const user = 'gemini';
+    const token = 'fake-token';
+    const rootDir = '/tmp/fake-root';
+    const localSha = 'local-ff-main';
+    let fetchedSha = 'remote-ancestor-main';
+    const expectedSha = fetchedSha;
+    const racedSha = 'remote-sibling-main';
+    const clientRejected = scenario === 'the client after a race';
+    const permanentFailure = scenario === 'the server with an unchanged ref';
+    const rejection = scenario === 'the server after an old value mismatch'
+      ? 'incorrect old value provided'
+      : 'failed to update ref';
+    let fetchMainCalls = 0;
+    let refChecks = 0;
+    const basePushes: string[][] = [];
+    const logs: string[] = [];
+    const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+    mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+      if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+      if (args.includes('fetch')) {
+        if (args.some(a => typeof a === 'string' && a.includes('+refs/heads/main:'))) {
+          fetchMainCalls++;
+          if (fetchMainCalls === 2) fetchedSha = racedSha;
+        }
+        return ok('');
+      }
+      if (args.includes('ls-remote')) {
+        refChecks++;
+        const remote = args[args.indexOf('--refs') + 1];
+        assert.ok(remote?.endsWith('/magnus/race-target.git'));
+        assert.equal(args.at(-1), 'refs/heads/main');
+        return ok(`${basePushes.length === 2 ? localSha : permanentFailure ? expectedSha : racedSha}\trefs/heads/main\n`);
+      }
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+      if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+      if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+      if (args.includes('merge-base') && args.includes('--is-ancestor')) {
+        return { signal: null, status: fetchedSha === 'remote-ancestor-main' ? 0 : 1, stdout: '', stderr: '' };
+      }
+      if (args.includes('merge-tree')) return ok('tree-with-sibling-content\n');
+      if (args.includes('push')) {
+        if (args.includes(`${localSha}:refs/heads/main`)) {
+          basePushes.push(args);
+          if (basePushes.length === 1) {
+            return {
+              signal: null, status: 1, stdout: '',
+              stderr: clientRejected
+                ? ' ! [rejected] main -> main (fetch first)'
+                : ` ! [remote rejected] main -> main (${rejection})`,
+              failureReason: { version: 1 as const, code: 'git-failed' as const, source: 'git' as const }
+            };
+          }
+        }
+        return ok('');
+      }
+      return ok('');
+    });
+
+    const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+      if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+      if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+      if (method === 'POST' && apiPath === '/pulls') {
+        return { ok: true as const, data: { html_url: 'http://pr/2903', number: 2903 } };
+      }
+      return { ok: false as const };
+    }));
+
+    const configuration = resolveConfiguration({ ...process.env, FORGEJO_REPO: 'magnus/race-target' });
+    const result = createPr(branch, user, token, { configuration, rootDir, apiCall, log: message => logs.push(message) });
+    assert.equal(refChecks, clientRejected || permanentFailure ? 1 : 2);
+    if (permanentFailure) {
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? '', /failed to update ref/);
+      assert.equal(fetchMainCalls, 1);
+      assert.equal(basePushes.length, 1);
+      return;
+    }
+    assert.strictEqual(result.ok, true, 'PR creation re-fetches after the raced fast-forward rejection');
+    assert.strictEqual(fetchMainCalls, 2, 'the raced base is re-fetched');
+    assert.strictEqual(basePushes.length, 2, 'base push is retried after the rejection');
+    assert.ok(!basePushes[0]!.some(arg => arg.startsWith('--force')), 'first attempt is a plain fast-forward push');
+    assert.ok(basePushes[1]!.includes('--force-with-lease=main:remote-sibling-main'),
+      'retry applies the overwrite policy with a lease pinned to the sibling SHA');
+    assert.ok(logs.some(line => line.includes('WARNING') && line.includes('remote-sibling-main') && line.includes('overwritten SHA')),
+      `warning names swapped sibling SHA, got: ${logs.join(' | ')}`);
+    assert.ok(logs.some(line => line.includes('lease raced')), `retry is logged, got: ${logs.join(' | ')}`);
+  });
+}
+
+test('createPr retries when a missing Forgejo base appears before the create push', () => {
+  const branch = 'mission/task-2904';
+  const user = 'gemini';
+  const token = 'fake-token';
+  const rootDir = '/tmp/fake-root';
+  const localSha = 'local-create-main';
+  const fetchedSha = 'remote-created-main';
+  let fetchMainCalls = 0;
+  const basePushes: string[][] = [];
+  const logs: string[] = [];
+  const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+    if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+    if (args.includes('fetch')) {
+      if (args.some(a => typeof a === 'string' && a.includes('+refs/heads/main:'))) {
+        fetchMainCalls++;
+        if (fetchMainCalls === 1) {
+          return {
+            signal: null, status: 128, stdout: '', stderr: 'remote ref missing',
+            failureReason: { version: 1 as const, code: 'git-remote-missing' as const, source: 'git' as const }
+          };
+        }
+      }
+      return ok('');
+    }
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+    if (args.includes('ls-remote')) return ok(`${localSha}\trefs/heads/main\n`);
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+    if (args.includes('merge-tree')) return ok('tree-with-created-content\n');
+    if (args.includes('push')) {
+      if (args.includes(`${localSha}:refs/heads/main`)) {
+        basePushes.push(args);
+        if (basePushes.length === 1) {
+          return {
+            signal: null, status: 1, stdout: '',
+            stderr: ' ! [rejected] main -> main (fetch first)',
+            failureReason: { version: 1 as const, code: 'git-failed' as const, source: 'git' as const }
+          };
+        }
+      }
+      return ok('');
+    }
+    return ok('');
+  });
+
+  const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+    if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+    if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+    if (method === 'POST' && apiPath === '/pulls') {
+      return { ok: true as const, data: { html_url: 'http://pr/2904', number: 2904 } };
+    }
+    return { ok: false as const };
+  }));
+
+  const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: message => logs.push(message) });
+  assert.strictEqual(result.ok, true, 'PR creation re-fetches after a raced missing-ref create push');
+  assert.strictEqual(fetchMainCalls, 2, 'the missing base is re-fetched');
+  assert.strictEqual(basePushes.length, 2, 'base create push is retried after the rejection');
+  assert.ok(!basePushes[0]!.some(arg => arg.startsWith('--force')), 'first attempt is a plain create push');
+  assert.ok(basePushes[1]!.includes(`--force-with-lease=main:${fetchedSha}`),
+    'retry applies the overwrite policy with a lease pinned to the created SHA');
+  assert.ok(logs.some(line => line.includes('WARNING') && line.includes(fetchedSha) && line.includes('overwritten SHA')),
+    `warning names created SHA, got: ${logs.join(' | ')}`);
+});
+
+test('createPr keeps retrying raced diverged-base leases without a rejection cap', () => {
+  const branch = 'mission/task-2905';
+  const user = 'gemini';
+  const token = 'fake-token';
+  const rootDir = '/tmp/fake-root';
+  const localSha = 'local-race-main';
+  let fetchedSha = 'remote-race-0';
+  let fetchMainCalls = 0;
+  const basePushes: string[][] = [];
+  const logs: string[] = [];
+  const ok = (stdout = '') => ({ signal: null, status: 0, stdout, stderr: '' });
+
+  mock.method(git, 'git', (args: Parameters<(typeof git)["git"]>[0]) => {
+    if (args.includes('branch') && args.includes('--list')) return ok('main\n');
+    if (args.includes('fetch')) {
+      if (args.some(a => typeof a === 'string' && a.includes('+refs/heads/main:'))) {
+        fetchMainCalls++;
+        fetchedSha = `remote-race-${fetchMainCalls}`;
+      }
+      return ok('');
+    }
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/heads/main^{commit}') return ok(`${localSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === 'refs/remotes/review/main') return ok(`${fetchedSha}\n`);
+    if (args.includes('rev-parse') && args.at(-1) === `${localSha}^{tree}`) return ok('tree-local\n');
+    if (args.includes('ls-remote')) return ok(`${localSha}\trefs/heads/main\n`);
+    if (args.includes('merge-base') && args.includes('--is-ancestor')) return { signal: null, status: 1, stdout: '', stderr: '' };
+    if (args.includes('merge-tree')) return ok('tree-with-remote-content\n');
+    if (args.includes('push')) {
+      if (args.includes(`${localSha}:refs/heads/main`)) {
+        basePushes.push(args);
+        if (basePushes.length <= 3) {
+          return {
+            signal: null, status: 1, stdout: '',
+            stderr: ' ! [rejected] main -> main (stale info)',
+            failureReason: { version: 1 as const, code: 'git-behind' as const, source: 'git' as const }
+          };
+        }
+      }
+      return ok('');
+    }
+    return ok('');
+  });
+
+  const apiCall = mock.fn(forgejoApiFixture((method, apiPath) => {
+    if (method === 'GET' && apiPath.includes('/pulls?state=open')) return { ok: true as const, data: [] };
+    if (method === 'GET' && apiPath.includes('/pulls?state=all')) return { ok: true as const, data: [] };
+    if (method === 'POST' && apiPath === '/pulls') {
+      return { ok: true as const, data: { html_url: 'http://pr/2905', number: 2905 } };
+    }
+    return { ok: false as const };
+  }));
+
+  const result = createPr(branch, user, token, { configuration: resolveConfiguration(process.env), rootDir, apiCall, log: message => logs.push(message) });
+  assert.strictEqual(result.ok, true, 'PR creation continues past the third raced lease');
+  assert.strictEqual(fetchMainCalls, 4, 'each raced lease re-fetches the base');
+  assert.strictEqual(basePushes.length, 4, 'each retry pushes with a fresh pinned lease');
+  assert.deepEqual(
+    basePushes.map(args => args.find(arg => arg.startsWith('--force-with-lease=main:'))),
+    ['--force-with-lease=main:remote-race-1', '--force-with-lease=main:remote-race-2',
+      '--force-with-lease=main:remote-race-3', '--force-with-lease=main:remote-race-4']
+  );
+  const warnings = logs.filter(line => line.includes('WARNING'));
+  assert.strictEqual(warnings.length, 1, `only the completed overwrite warns, got: ${logs.join(' | ')}`);
+  assert.ok(warnings[0]!.includes('remote-race-4') && warnings[0]!.includes('overwritten SHA'));
 });

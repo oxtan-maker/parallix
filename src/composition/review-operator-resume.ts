@@ -4,7 +4,8 @@ import type { MissionStore } from '../application/domain-ports.js';
 import type { ReviewOperatorResumePort } from '../application/ports/review-round.js';
 import { MissionCheckpointService } from '../application/mission-checkpoint-service.js';
 import { missionId } from '../domain/mission.js';
-import { assessReviewOperatorResume, reviewBudgetGuidance, reviewEntryOwnershipRefusal } from '../application/review-recovery.js';
+import { currentReviewRound } from '../domain/review.js';
+import { activeFixingReview, assessReviewOperatorResume, reviewBudgetGuidance, reviewEntryOwnershipRefusal } from '../application/review-recovery.js';
 import { reviewActionLimitReached } from '../application/review-loop/action-limit.js';
 import type { ReviewLivenessReader } from '../application/projections/review-liveness.js';
 import type { ReviewOperatorResumePermit } from '../application/review-recovery.js';
@@ -13,12 +14,12 @@ const cliInvocation = new AsyncLocalStorage<boolean>();
 
 type CountReviewActions = (_slug: string) => Promise<number>;
 
-async function reviewBudgetRefusal(slug: string, limit: number | undefined, count?: CountReviewActions) {
+async function reviewBudgetRefusal(slug: string, limit: number | undefined, count?: CountReviewActions, allowHeadroom = false) {
   const used = await count?.(slug).catch(() => undefined);
   if (used === undefined || limit === undefined) {
     return { outcome: 'unavailable' as const, reason: 'Current Review action budget is unavailable' };
   }
-  return reviewActionLimitReached(used, limit)
+  return !allowHeadroom && reviewActionLimitReached(used, limit)
     ? { outcome: 'refused' as const, recovery: null, reason: reviewBudgetGuidance(slug, used, limit) }
     : null;
 }
@@ -51,7 +52,10 @@ export function bindReviewOperatorResume(
         const block = await readEntryBlock?.(loaded.mission, { operatorInvocation: permit.actor === 'operator' });
         if (block) { return { outcome: 'refused', recovery: null, reason: block.detail }; }
         if (permit.actor !== 'operator' && !assessment.recovery.humanStop) {
-          return await reviewBudgetRefusal(slug, actionLimit, options.countReviewActions) ?? assessment;
+          const { mission } = loaded;
+          const allowHeadroom = permit.actor === 'board'
+            && activeFixingReview(mission.status, mission.review && currentReviewRound(mission.review).phase);
+          return await reviewBudgetRefusal(slug, actionLimit, options.countReviewActions, allowHeadroom) ?? assessment;
         }
       }
       return assessment;

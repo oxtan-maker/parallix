@@ -125,9 +125,9 @@ function readCandidateApproval(context: IntegrationContext, mission: Mission, re
 
 function admitsWithoutTests(context: IntegrationContext, mission: Mission, revision: string, ports: IntegrateWorkflowPorts,
   approval: ReturnType<typeof readCandidateApproval>, factory: VerificationActionPolicyFactory | undefined): boolean {
-  if (approval.needsShortcut) {
-    throw abortWith(ports.landing, `px integrate cannot count as the human approval for ${context.slug}: no preIntegration gates are configured. Run px review ${context.slug} after configuring integration tests.`);
-  }
+  // An empty plan still admits the operator shortcut: the shortcut's human
+  // approval is the evidence it contributes, and no gate receipt is required.
+  if (approval.needsShortcut) { return false; }
   if (factory && mission.review?.rounds.length) { return false; }
   if (approval.providerApproval && !approval.agentCurrent && ['review', 'active'].includes(mission.status)) {
     throw abortWith(ports.landing, `Integration of ${context.slug} needs the agent review to approve the current revision ${revision}; the human approval alone does not admit it. Run px review ${context.slug} for the current change, then retry.`);
