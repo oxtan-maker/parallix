@@ -247,8 +247,9 @@ export interface IntegrationGateRun {
 function runCurrency(root: string, data: RunRecord,
   configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot) {
   const { revision, gates, run } = data;
+  if (run.inputIdentity === null) { return { current: false, carried: null }; }
   const inputs = runIdentity(root, gates, configuration, snapshot);
-  if (!inputs || run.inputIdentity === null) { return { current: false, carried: null }; }
+  if (!inputs) { return { current: false, carried: null }; }
   const sameScope = run.toolchain === inputs.toolchain && run.scope === inputs.scope;
   if (run.inputIdentity === inputs.identity) {
     return revision === inputs.commit && sameScope ? { current: true, carried: null } : null;

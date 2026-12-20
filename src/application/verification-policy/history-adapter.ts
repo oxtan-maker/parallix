@@ -291,14 +291,13 @@ function mappedHistorySlots(review: Review | null, gates: IntegrationGateEvidenc
   const identity = facts.identity;
   const checkout = gates?.checkout;
   const target = facts.targetBranch ?? rounds.at(-1)?.subject.change.targetBranch;
-  const retained = new Map(testsRepairs.map(repair => [repair.id, {
-    repair, change: target && identity?.changeIdentity(repair.revision, target),
-  }]));
+  const retained = new Map(testsRepairs.map(repair => [repair.id, repair]));
   const settled = facts.testsRuns ?? [];
   const eligible = new Set(testsRunsForChanges(settled, checkout, rounds, identity, facts.targetBranch, gates?.receipt?.id));
   const runs = settled.flatMap((run, index) => {
     const match = retained.get(run.id);
-    const policyRepair = !run.passed && match?.change === run.changeIdentity ? match?.repair : undefined;
+    const policyRepair = !run.passed && match && target && identity?.changeIdentity(match.revision, target) === run.changeIdentity
+      ? match : undefined;
     if (!policyRepair && !eligible.has(run)) { return []; }
     const slot: Slot = { at: run.settledAt, order: 2e6 + index, gateRunId: run.id,
       policyRepair,

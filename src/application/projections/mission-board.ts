@@ -283,7 +283,10 @@ export function availableBoardCommands(
     availability('integrate', eligible('integrate:merge') && !reviewNeedsTests,
       reviewNeedsTests ? 'Integration from review requires current passing integration tests' : 'Integration requires the integration queue or an approved review',
       'integration', 'integrate ▸'),
-    availability('draft', eligible('draft:create'), 'Draft requires a backlog mission', 'refined', 'draft ▸'),
+    // A split parent stays in backlog as a planning container; drafting it again would
+    // launch an agent for nothing, so the board points at its children instead.
+    availability('draft', eligible('draft:create') && !mission.wave,
+      mission.wave ? 'Mission wave parent is already split: draft one of its children' : 'Draft requires a backlog mission', 'refined', 'draft ▸'),
     availability('cancel', mission.status !== 'done', 'Delivered missions must finish integration closeout', null, 'cancel ✕'),
   ];
 }

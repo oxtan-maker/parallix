@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { boundRepositoryRoot } from './repository-binding.js';
 import { validateRepositoryGates } from './repository-gates.js';
 import { validateTerminalSection } from './terminal-host-config.js';
 import {
@@ -1010,6 +1011,8 @@ export function resolveMaxConcurrentCustom(rootDir: string = process.cwd()): num
 
 /** The first worktree is Git's canonical checkout; mission worktrees are not policy authorities. */
 export function resolveCanonicalRepositoryRoot(rootDir: string = process.cwd()): string {
+  const bound = boundRepositoryRoot(rootDir);
+  if (bound) { return bound; }
   const result = spawnSync('git', ['-C', rootDir, 'worktree', 'list', '--porcelain'], {
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8',
   });

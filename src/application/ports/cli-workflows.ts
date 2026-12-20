@@ -2,9 +2,7 @@ import type { ReviewStatistics } from '../services/review-statistics.js';
 /** Application-owned ports for CLI workflow execution. Concrete implementations
  * are supplied only by the composition root. */
 
-import type { MissionActivity } from '../projections/mission-activity.js';
 import type { ReviewRoundSummary } from '../projections/mission-board.js';
-import type { AgentBlock, AgentBlockRoute } from '../../domain/agents.js';
 
 // ---------------------------------------------------------------------------
 // Status workflow port
@@ -18,31 +16,6 @@ export interface StatusRebaseInfo {
   readonly detached: boolean;
   /** List of files with merge conflicts. */
   readonly unmergedFiles: readonly string[];
-}
-
-/** A terminal or uncertain Mission worktree detected during status scan. */
-export interface StatusStaleWorktree {
-  /** Mission slug. */
-  readonly slug: string;
-  /** Absolute path of the worktree. */
-  readonly path: string;
-  /** Branch ref. */
-  readonly branch: string | null;
-  /** Authoritative Mission state, or unknown when authority cannot establish it. */
-  readonly taskStatus: string;
-  /** Suggested cleanup command. */
-  readonly cleanupCommand?: string;
-  /** Authority could not establish whether this worktree is stale. */
-  readonly uncertainty?: string;
-}
-
-/** Agent launcher entry in the status matrix. */
-export interface StatusAgentEntry {
-  /** Agent family name, as configured. */
-  readonly agent: string;
-  /** Effective block for the configured launch. */
-  readonly block: AgentBlock;
-  readonly blockRoute?: AgentBlockRoute;
 }
 
 /** Mission-specific data returned by status projection. */
@@ -65,7 +38,6 @@ export interface StatusMissionData {
   readonly humanReviewDue?: import('../verification-policy/hard-stop.js').HumanReviewDue | null;
   /** Current review round. */
   readonly reviewRound?: number | null;
-  readonly reviewLiveness?: import('../projections/review-liveness.js').ReviewLiveness | null;
   /** Application-owned recovery decision rendered consistently by status surfaces. */
   readonly reviewRecovery?: import('../review-recovery.js').ReviewRecovery | null;
   readonly workflowNextAction?: string;
@@ -102,14 +74,8 @@ export interface StatusMissionData {
   readonly verificationHistory?: { readonly fallback: string } | {
     readonly entries: readonly import('../verification-policy/belief.js').VerificationHistoryEntry[]; readonly tests: import('../verification-policy/history-adapter.js').IntegrationTestsState;
   };
-  /**
-   * The mission's activity in the shared read model the TUI renders from.
-   * Absent or `null` when the board projection could not supply one, in which
-   * case `px status` states nothing about activity rather than guessing.
-   * Carrying the projection rather than pre-rendered text is what keeps
-   * `px status` and the agent strip from drifting into contradicting each other.
-   */
-  readonly activity?: MissionActivity | null;
+  /** A recorded stop still needs action even when there is no live owner. */
+  readonly blockingReason?: string | null;
   /** The mission's last provider observation, so its dated failures reach `px status`. */
   readonly providerObservation?: { readonly observedAt: string; readonly limitations: readonly string[] } | null;
   /**
@@ -136,7 +102,7 @@ export interface StatusMissionData {
   readonly wave?: {
     readonly role: 'parent' | 'child';
     readonly parentId?: string;
-    readonly children?: readonly { readonly id: string; readonly dependencies: readonly string[] }[];
+    readonly children?: readonly import('../presentation/wave-guidance.js').WaveChildReadback[];
   } | null;
   /** Explicit operator decision allowing one Large Mission to remain whole. */
   readonly largeMissionRiskException?: { readonly rationale: string; readonly approvedBy: string; readonly approvedAt: string } | null;
@@ -152,7 +118,7 @@ export interface StatusMissionData {
   readonly goalCheck?: readonly StatusGoalCheckRow[];
   /** Next action recorded with the latest checkpoint. */
   readonly nextAction?: string | null;
-  /** Optimistic-concurrency version for diagnostics; writes resolve it automatically, so it is not supplied to writes unless pinned. */
+  /** Stored revision for structured status readers. */
   readonly version?: number | null;
   /** Mission title as recorded, so an agent identifies the mission without a file. */
   readonly title?: string | null;
@@ -179,6 +145,8 @@ export interface StatusCheckpoint {
   /** What the checkpoint was planned to deliver. */
   readonly description: string;
   readonly recorded: boolean;
+  /** A repair can carry recorded rows while it still needs an exact check. */
+  readonly repairCompleted?: boolean;
   readonly goalCheck: readonly StatusGoalCheckRow[];
 }
 
@@ -206,7 +174,9 @@ export interface StatusPrInfo {
   readonly number?: number;
   /** PR state string. */
   readonly state?: string;
-  /** Raw error message (when unavailable). */
+  /** A lookup failure leaves PR existence unknown. */
+  readonly error?: string;
+  /** Provider details, including a confirmed miss or a failed lookup. */
   readonly raw?: string;
 }
 
@@ -224,25 +194,12 @@ export interface StatusResult {
   readonly missionData: StatusMissionData | null;
   /** Forgejo PR info (null if no mission). */
   readonly prInfo: StatusPrInfo | null;
-  /** Stale worktrees found (only when no explicit slug). */
-  readonly staleWorktrees: readonly StatusStaleWorktree[];
-  /** Stale worktree rebase info keyed by worktree path. */
-  readonly staleWorktreeRebase: Record<string, StatusRebaseInfo | null>;
-  /** Agent launcher matrix. */
-  /** Null when the operator database holding agent blocks cannot be read. */
-  readonly agents: readonly StatusAgentEntry[] | null;
-  /** WORKFLOW_AGENT env override (if set). */
-  readonly agentOverride?: string;
-  /** Last three commit messages. */
-  readonly lastThreeCommits: readonly string[];
-  /** Count of uncommitted files. */
-  readonly uncommittedCount: number;
 }
 
 /** Port that supplies board projection data for status. */
 export interface StatusBoardPort {
   /** Build board projection and return mission card data. Returns null if no mission found. */
-  getMissionData(_slug: string, _rootDir: string): Promise<StatusMissionData | null>;
+  getMissionData(_slug: string, _rootDir: string, _includeHistory?: boolean): Promise<StatusMissionData | null>;
   /** Infer mission slug from explicit input or current context. Returns null if not inferable. */
   inferSlug(_explicit?: string): string | null;
 }
@@ -255,38 +212,12 @@ export interface StatusGitPort {
   missionBranchName(_slug: string, _rootDir: string): string;
   /** Get rebase info for a worktree. Returns null if not in rebase. */
   getRebaseInfo(_rootDir: string): StatusRebaseInfo | null;
-  /** Get last three commit messages. */
-  getLastThreeCommits(): readonly string[];
-  /** Get count of uncommitted files. */
-  getUncommittedCount(): number;
 }
 
 /** Port that supplies Forgejo PR info for status. */
 export interface StatusPrPort {
   /** Get PR info for a branch. */
   getPrInfo(_branch: string): StatusPrInfo | null;
-}
-
-/** Port that supplies agent launcher matrix for status. */
-export interface StatusAgentPort {
-  /** Configured agent families and their operator-database blocks. */
-  getAgents(): Promise<readonly StatusAgentEntry[] | null>;
-  /** Get WORKFLOW_AGENT env override (if set). */
-  getAgentOverride(): string | undefined;
-}
-
-/** Port that supplies stale worktree detection for status. */
-export interface StatusStaleWorktreesPort {
-  /** Find stale mission worktrees. Returns empty array when explicit slug provided. */
-  findStaleWorktrees(_explicitSlug: string | null, _rootDir: string): readonly StatusStaleWorktree[] | Promise<readonly StatusStaleWorktree[]>;
-  /** Get rebase info for each stale worktree. */
-  getStaleWorktreeRebase(_staleWorktrees: readonly StatusStaleWorktree[]): Record<string, StatusRebaseInfo | null>;
-}
-
-/** Port that supplies all data the status use case needs (legacy, for backward compatibility). */
-export interface StatusWorkflowPort {
-  /** Gather complete status data for the given slug and root directory. */
-  getStatus(_slug: string | null, _rootDir: string): Promise<StatusResult>;
 }
 
 // ---------------------------------------------------------------------------

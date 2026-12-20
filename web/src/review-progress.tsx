@@ -5,7 +5,7 @@ import { C, SPACE, TRACK, TYPE } from './palette.js';
 export function ReviewProgress({ card }: { card: WebMissionCard }) {
   const progress = card.reviewProgress;
   if (!progress) { return null; }
-  const approval = `${progress.requiredApprovals}/${progress.requiredApprovals} approval${progress.requiredApprovals === 1 ? '' : 's'}`;
+  const approval = `${progress.requiredApprovals} approval${progress.requiredApprovals === 1 ? '' : 's'} required`;
   return (
     <section data-review-progress aria-label={`Review round ${progress.round} progress`}
       style={{ margin: `${SPACE.md}px 0 0`, fontSize: TYPE.micro, lineHeight: 1.45, letterSpacing: TRACK.tight }}>

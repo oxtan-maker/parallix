@@ -1,4 +1,4 @@
-import type { IntegrationContext } from './context.js';
+import { receivingStatus, type IntegrationContext } from './context.js';
 /**
  * Preflight section for the integration checkout itself: its branch, any
  * in-progress rebase or unresolved index entries, dirty paths that would
@@ -32,11 +32,13 @@ function checkRebaseAndIndex(report: PreflightReport, context: IntegrationContex
   const { failures, log, detail } = report;
   const identity = { baseWorktree, baseBranch, observedBranch: context.mainBranch };
   const info = (text: string) => log(fmt.status('INFO', text));
-  const rebaseState = detectRebaseStateFn(baseWorktree);
+  // The receiving checkout needs a fallible scan. Share its successful result
+  // with the rebase probe and keep a failed scan as an explicit blocker.
+  const indexConflicts = getUnresolvedIndexConflictsFn(baseWorktree);
+  const rebaseState = detectRebaseStateFn(baseWorktree, indexConflicts.ok ? { unmergedFiles: indexConflicts.files } : undefined);
   // Only Git's rebase directory is rebase metadata: `inProgress` also covers
   // any unmerged entry, and REBASE_HEAD stays resolvable after a rebase ends.
   const rebaseMetadata = Boolean(rebaseState.rebaseDir);
-  const indexConflicts = getUnresolvedIndexConflictsFn(baseWorktree);
   const indexBlocked = indexConflicts.ok && indexConflicts.files.length > 0;
   if (rebaseMetadata || indexBlocked || !indexConflicts.ok) { info(receivingCheckoutLine(identity)); }
 
@@ -223,7 +225,7 @@ export function integrationDirtyPreservationCollisions(
   // The context builder's exact status contract: rename detection off (a staged
   // rename reports the destination, which the payload also adds) and every
   // untracked file listed, so this scan and the captured entries agree.
-  const statusResult = target.gitFn(['-C', target.baseWorktree, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
+  const statusResult = receivingStatus(target.baseWorktree, target.gitFn);
   if (statusResult.status !== 0) {
     return { collisions: context.mainDirtyEntries.slice(), payloadUnreadable: true, liveEntries: [] };
   }

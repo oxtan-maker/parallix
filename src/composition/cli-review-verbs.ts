@@ -1,9 +1,9 @@
-import { missionVersion, type MissionStore } from '../application/domain-ports.js';
+import type { MissionVersion, MissionStore } from '../application/domain-ports.js';
 import type { MissionLifecycleService } from '../application/mission-lifecycle-service.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { Command } from '../interfaces/cli/runtime.js';
 import { createResolveCommand, type ReviewerVerdictOutput, type ReviewVerbPorts } from '../interfaces/cli/review-verbs.js';
-import { inferSlug } from '../adapters/filesystem/mission-paths.js';
+import { missionWriteSlug } from '../adapters/filesystem/mission-paths.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
 import { resolveWorktree } from '../adapters/git/worktree.js';
 import { readReviewState } from '../adapters/review/review-state.js';
@@ -24,7 +24,7 @@ type ReviewRevocation = Pick<RevokeReviewDecisionUseCase, 'execute'>;
 
 interface StandingApprovalResult {
   readonly approvedReviewerVerdict: boolean;
-  readonly decisionVersion: ReturnType<typeof missionVersion> | undefined;
+  readonly decisionVersion: MissionVersion | undefined;
   readonly providerDiagnostic: string | null;
   readonly withdrawn?: true;
   readonly failure?: string;
@@ -58,14 +58,13 @@ async function reconcileStandingApproval(input: {
   slug: string;
   reviewer: string;
   output: ReviewerVerdictOutput;
-  expectedVersion?: number;
   missionStore: MissionStore;
   operatorVerdict: boolean;
   revokeDecision: ReviewRevocation | null;
 }): Promise<StandingApprovalResult> {
   const initial = {
     approvedReviewerVerdict: false,
-    decisionVersion: input.expectedVersion === undefined ? undefined : missionVersion(input.expectedVersion),
+    decisionVersion: undefined,
     providerDiagnostic: null,
   };
   if (input.output.verdict !== 'request-changes') { return initial; }
@@ -77,7 +76,7 @@ async function reconcileStandingApproval(input: {
   const outcome = await input.revokeDecision.execute({
     slug: input.slug, round: round.number, operator: input.reviewer, occurredAt: new Date().toISOString(),
     reason: correctionReason(input.output),
-    expectedVersion: input.expectedVersion ?? loaded.version,
+    expectedVersion: loaded.version,
     correction: { findings: input.output.findings, comment: input.output.comment },
   });
   if (outcome.status !== 'completed') {
@@ -105,7 +104,7 @@ export function createReviewDecisionRevocationUseCase(rootDir: string, store: Mi
 }
 
 export function reviewVerbPorts(services: { rootDir: string; configuration: ParallixConfiguration; mission?: { store: MissionStore; lifecycle: MissionLifecycleService } | null; sourceRound?: number; operatorInvocation?: boolean; revokeDecision?: ReviewRevocation;
-  prepareHumanApproval?: (_slug: string, _version: number | undefined, _actor: string) => ReturnType<typeof prepareHumanReviewPass> }): ReviewVerbPorts {
+  prepareHumanApproval?: (_slug: string, _actor: string) => ReturnType<typeof prepareHumanReviewPass> }): ReviewVerbPorts {
   const missionStore = services.mission?.store ?? null;
   const lifecycleService = services.mission?.lifecycle ?? null;
   const persistence = bindReviewPersistence(missionStore, lifecycleService);
@@ -120,16 +119,16 @@ export function reviewVerbPorts(services: { rootDir: string; configuration: Para
       kind: 'rejected-review-verdict', accepted: false, ...input,
       workflowId: authorizedOperationId(), retainedAt: new Date().toISOString(),
     }, null, 2)),
-    resolveSlug: (explicit) => inferSlug(explicit),
+    resolveSlug: missionWriteSlug,
     resolveExecutionContext: slug => liveMissionExecutionContext(slug, resolveMissionExecutionContext(slug, services.rootDir, services.configuration)),
     readReviewState: async (slug, worktree) => {
       const state = await Promise.resolve(readReviewState(slug, worktree, missionStore));
       return state ? { round: state.round, phase: state.phase, sourceRound: inheritedRound } : null;
     },
-    consumeReviewerOutput: async (slug, reviewer, output, executionContext, expectedVersion) => {
+    consumeReviewerOutput: async (slug, reviewer, output, executionContext) => {
       await authorizeMissionWrite(slug);
       if (operatorVerdict && output.verdict === 'approve' && missionStore && services.prepareHumanApproval) {
-        const recordHumanPass = await services.prepareHumanApproval(slug, expectedVersion, reviewer);
+        const recordHumanPass = await services.prepareHumanApproval(slug, reviewer);
         let diagnostic: string | undefined;
         let failed = false;
         await submitReviewRound(slug, 'approve', output.comment ?? '', {
@@ -140,18 +139,18 @@ export function reviewVerbPorts(services: { rootDir: string; configuration: Para
       }
       const boundOutput = { ...output, authority: operatorVerdict ? 'operator' as const : 'reviewer' as const };
       const approval: StandingApprovalResult = missionStore && lifecycleService
-        ? await reconcileStandingApproval({ slug, reviewer, output, expectedVersion, missionStore, operatorVerdict, revokeDecision: services.revokeDecision
+        ? await reconcileStandingApproval({ slug, reviewer, output, missionStore, operatorVerdict, revokeDecision: services.revokeDecision
           ?? (operatorVerdict ? createReviewDecisionRevocationUseCase(services.rootDir, missionStore, lifecycleService,
             services.configuration, executionContext.missionWorktree) : null) })
         : { approvedReviewerVerdict: false,
-          decisionVersion: expectedVersion === undefined ? undefined : missionVersion(expectedVersion), providerDiagnostic: null };
+          decisionVersion: undefined, providerDiagnostic: null };
       if (approval.failure) { return { consumed: true, ok: false, diagnostic: approval.failure }; }
       const consumed = await persistence.consumeReviewerArtifacts(slug, reviewer, { configuration: services.configuration,
-        executionContext, output: boundOutput, expectedVersion: approval.decisionVersion });
+        executionContext, output: boundOutput, sourceRound: inheritedRound, expectedVersion: approval.decisionVersion });
       return reportStandingApproval(approval, consumed);
     },
-    consumeImplementerOutput: (slug, implementer, output, executionContext, expectedVersion) =>
-      persistence.consumeImplementerArtifacts(slug, implementer, { configuration: services.configuration, executionContext, output, expectedVersion: expectedVersion === undefined ? undefined : missionVersion(expectedVersion) }),
+    consumeImplementerOutput: (slug, implementer, output, executionContext) =>
+      persistence.consumeImplementerArtifacts(slug, implementer, { configuration: services.configuration, executionContext, output }),
   };
 }
 

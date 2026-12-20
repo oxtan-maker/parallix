@@ -34,7 +34,7 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
     }),
     status: (args, options) => withGraph(async services => {
       const [{ createStatusReadBoard }, { StatusCommandUseCase }, { createStatusCommand }, {
-        createStatusGitAdapter, createStatusPrAdapter, createStatusAgentAdapter, createStatusStaleWorktreesAdapter,
+        createStatusGitAdapter, createStatusPrAdapter,
       }] = await Promise.all([
         import('./status-board.js'), import('../application/status-command-use-case.js'),
         import('../interfaces/cli/status.js'), import('../adapters/cli/commands/status-adapter.js'),
@@ -42,18 +42,10 @@ export function createReadCommands(context: CliCommandContext): Record<string, C
       const board = await createStatusReadBoard(services, rootDir, configuration);
       const gitPort = createStatusGitAdapter();
       const prPort = createStatusPrAdapter({ rootDir });
-      const agentPort = createStatusAgentAdapter({
-        configuration,
-        rootDir,
-        blocklistRepo: services.operatorState.repositories?.agentBlocklist ?? null,
-      });
-      const staleWorktrees = createStatusStaleWorktreesAdapter({
-        missionStore: services.mission?.store, repositoryId: services.mission?.repositoryId,
-      });
-      const useCase = new StatusCommandUseCase(board, gitPort, prPort, agentPort, staleWorktrees);
+      const useCase = new StatusCommandUseCase(board, gitPort, prPort);
       const cmd = createStatusCommand(useCase);
       return cmd(args, options);
-    }, { includePresentationCapabilities: false }),
+    }, { includePresentationCapabilities: false, activityRevision: null }),
     web: async (args: string[]) => {
       const [{ runWebCommand }, { loadWebAssets, resolveWebAssetRoot }] = await Promise.all([
         import('../interfaces/cli/web.js'), import('../adapters/web/asset-store.js'),

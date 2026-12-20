@@ -6,12 +6,13 @@ export function createLegacyCommands(context: CliCommandContext): Record<string,
   const { rootDir, scope } = context;
   const { withGraph } = scope;
   return {
-    'import-legacy': (args) => withGraph(async services => {
+    'import-legacy': (args, options) => withGraph(async services => {
       const [{ createImportLegacyCommand }, { importLegacyMissions }] = await Promise.all([
         import('../interfaces/cli/import-legacy.js'), import('../adapters/backlog/legacy-mission-import.js'),
       ]);
       if (!services.mission) { throw new Error('mission services are unavailable'); }
       const mission = services.mission;
+      const exit = options?.exitFn;
       return createImportLegacyCommand(
         ({ dryRun, reconcileCheckpoints, existingOnly }) => importLegacyMissions(
           {
@@ -22,6 +23,8 @@ export function createLegacyCommands(context: CliCommandContext): Record<string,
           },
           { rootDir, dryRun, reconcileCheckpoints, existingOnly },
         ),
+        undefined,
+        typeof exit === 'function' ? code => exit(code) : undefined,
       )(args);
     }),
     'migrate-legacy-adhoc-ids': (args) => withGraph(async services => {

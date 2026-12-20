@@ -27,7 +27,7 @@ import { REBOUND_REPAIR_EVENT } from '../../src/application/rebound-telemetry.js
 import { currentReviewRound, revokeApprovedDecision } from '../../src/domain/review.js';
 import { createPolicyArtifactLoader } from '../../src/adapters/config/verification-policy.js';
 import { createGitChangeIdentity } from '../../src/adapters/git/change-identity.js';
-import { syntheticPolicyArtifactV2 } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { syntheticPolicyArtifactV2 } from './policy-artifact.fixture.js';
 
 for (const scenario of [
   { label: 'inferred first entry refuses missing diagnostics and evidence', phase: 'acknowledgment', inferred: true, first: true },

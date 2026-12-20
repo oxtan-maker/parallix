@@ -1,3 +1,5 @@
+import type { IntegrationTestsReader } from '../../../application/integrate/tests-action.js';
+import type { VerificationReadSnapshot } from '../../verification/verification-read-snapshot.js';
 import { createIntegrationVerificationEvidencePort, readIntegrationGateRun, readIntegrationGateResult, recordEmptyIntegrationPass } from '../../verification/integration-verification-proof.js';
 import { processIdentityForObservation } from '../../process/process-liveness.js';
 import { createGitChangeIdentity } from '../../git/change-identity.js';
@@ -23,6 +25,7 @@ import * as git from '../../git/git.js';
 import * as backlog from '../../backlog/backlog.js';
 import * as stateMap from '../../config/state-map.js';
 import * as forgejo from '../../forgejo/forgejo.js';
+import { missionWriteSlug } from '../../filesystem/mission-paths.js';
 import * as missionUtils from '../../filesystem/mission-utils.js';
 import { getPrimaryWorktree } from '../../filesystem/mission-utils.js';
 import * as verification from '../../verification/verification.js';
@@ -74,19 +77,31 @@ function createSubmitApproval(configuration: ParallixConfiguration | undefined):
   };
 }
 
+function createAbort(reason?: string) { return new post.IntegrationAbort(reason); }
+
+function integrationTestGates(configuration?: ParallixConfiguration, snapshot?: VerificationReadSnapshot): IntegrationTestsReader['gates'] {
+  return {
+    readGateRun: checkout => readIntegrationGateRun(checkout, configuration, snapshot),
+    loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
+    loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
+  };
+}
+
+/** A preview may share checkout inputs. Landing always takes fresh observations. */
+export function createIntegrationTestsReader(configuration: ParallixConfiguration, snapshot?: VerificationReadSnapshot): IntegrationTestsReader {
+  return { gates: integrationTestGates(configuration, snapshot), landing: { createAbort } };
+}
+
 function composeIntegrationGates(configuration: ParallixConfiguration | undefined,
   runIntegrationGates: IntegrateWorkflowPorts['gates']['runPhaseGates']): IntegrateWorkflowPorts['gates'] {
   return {
-    readGateRun: checkout => readIntegrationGateRun(checkout, configuration),
+    ...integrationTestGates(configuration),
     readGateResult: readIntegrationGateResult,
     approvalCoverage: (checkout, review, revision) => missionApprovalCoverage(review, createGitChangeIdentity(checkout), revision),
     invalidateApproval: invalidateApprovedPrReview,
-    loadPhaseGates: (rootDir, phase) => repositoryGates.loadPhaseGates(rootDir, phase),
-    loadRequirePreIntegration: rootDir => repositoryGates.loadRequirePreIntegration(rootDir),
     recordEmptyIntegrationPass: rootDir => recordEmptyIntegrationPass(rootDir, configuration),
     runPhaseGates: runIntegrationGates,
     captureFinalIntegrationTree: rootDir => gates.captureFinalIntegrationTree(rootDir),
-    resolveIntegrationVerificationWorktree: (slug, options) => gates.resolveIntegrationVerificationWorktree(slug, options),
     isIntendedPayloadAtHead: (rootDir, paths, options) => gates.isIntendedPayloadAtHead(rootDir, paths, options),
   };
 }
@@ -108,7 +123,7 @@ export function createIntegratePorts(configuration?: ParallixConfiguration,
       sameReviewedChange: (checkout, from, to, target, source) => createGitChangeIdentity(checkout).sameReviewedChange(from, to, target, source),
       rebasedCommitInCandidate,
       getCurrentBranch: root => git.getCurrentBranch(root),
-      detectRebaseState: rootDir => git.detectRebaseState(rootDir),
+      detectRebaseState: (rootDir, observed) => git.detectRebaseState(rootDir, observed),
     },
     backlog: {
       resolveTaskFile: (slug, rootDir) => backlog.resolveTaskFile(slug, rootDir),
@@ -134,7 +149,7 @@ export function createIntegratePorts(configuration?: ParallixConfiguration,
       listOpenPrsForSlug: (baseSlug, token) => forgejo.listOpenPrsForSlug(baseSlug, token),
     },
     missionPaths: {
-      inferSlug: explicitSlug => missionUtils.inferSlug(explicitSlug),
+      inferSlug: missionWriteSlug,
       findMissionDir: slug => missionUtils.findMissionDir(slug),
       findMissionArea: missionDir => missionUtils.findMissionArea(missionDir),
       missionTitle: slug => missionUtils.missionTitle(slug),
@@ -217,7 +232,7 @@ function composeIntegrationCheckout(): IntegrateWorkflowPorts['checkout'] {
 function composeIntegrationLanding(configuration: ParallixConfiguration | undefined): IntegrateWorkflowPorts['landing'] {
   return {
     updateGraphifyRepository: rootDir => missionUtils.updateGraphifyKnowledgeGraph({ rootDir, configuration, failureHint: 'Continuing without blocking integration.' }),
-    createAbort: reason => new post.IntegrationAbort(reason),
+    createAbort,
     isAbort: error => error instanceof post.IntegrationAbort,
     classifyHookFailure: output => post.classifyHookFailure(output),
     reportSyncMergedFailure: syncResult => post.reportSyncMergedFailure(syncResult),
@@ -226,7 +241,7 @@ function composeIntegrationLanding(configuration: ParallixConfiguration | undefi
     persistLandedIntegrationOrAbort: (slug, commit, missionServices, options) => post.persistLandedIntegrationOrAbort(slug, commit, missionServices, options),
     closeLandedIntegrationOrAbort: (slug, commit, missionServices) => post.closeLandedIntegrationOrAbort(slug, commit, missionServices),
     recordPostIntegrationStatsOrAbort: (slug, options) => post.recordPostIntegrationStatsOrAbort(slug, { ...options, configuration }),
-    hasIntegrationMeasurement: (slug, rootDir) => post.hasIntegrationMeasurement(slug, rootDir),
+    hasIntegrationMeasurement: (slug, rootDir) => post.hasIntegrationMeasurement(slug, rootDir, configuration),
     runPreCommitHookOrAbort: (slug, options) => post.runPreCommitHookOrAbort(slug, options),
     runPostIntegrateHookOrAbort: (slug, options) => post.runPostIntegrateHookOrAbort(slug, options),
     cleanupMissionWorktree: slug => post.cleanupMissionWorktree(slug, { rootDir: missionUtils.getPrimaryWorktree(configuration), configuration }),
@@ -311,8 +326,6 @@ export {
   printIntegrationGatePlan,
   buildIntegrationGateEnv,
   captureFinalIntegrationTree,
-  resolveIntegrationVerificationWorktree,
-  buildIntegrationVerificationInvocation,
   executeIntegrationGates,
 } from './integrate-gates.js';
 
@@ -338,57 +351,7 @@ function printIntegrationPreflight(context: Parameters<typeof workflow.printInte
   return workflow.printIntegrationPreflight(context, options as Parameters<typeof workflow.printIntegrationPreflight>[1]);
 }
 
-// The default export also carries the named symbols as properties, mirroring
-// the original CommonJS shape for callers that reach them through `default`.
-const integrateWithHelpers = Object.assign(integrate, {
-  resolveConflictsForMission: conflict.resolveConflictsForMission,
-  rewriteWorktreePaths: conflict.rewriteWorktreePaths,
-  buildConflictResolutionPrompt: conflict.buildConflictResolutionPrompt,
-  stashMainCheckoutIfNeeded: conflict.stashMainCheckoutIfNeeded,
-  restoreMainCheckoutStash: conflict.restoreMainCheckoutStash,
-  findExistingSquashCommit: conflict.findExistingSquashCommit,
-  getUnresolvedIndexConflicts: conflict.getUnresolvedIndexConflicts,
-  parseStashPopCollisionFiles: conflict.parseStashPopCollisionFiles,
-  reportStashPopFailure: conflict.reportStashPopFailure,
-  prepareNoisePatchForSquash: conflict.prepareNoisePatchForSquash,
-  areAllBacklogOnlyConflicts: conflict.areAllBacklogOnlyConflicts,
-  cleanupMissionWorktree: post.cleanupMissionWorktree,
-  isNoMergeToAbortResult: post.isNoMergeToAbortResult,
-  resolveForgejoUserForIntegration: post.resolveForgejoUserForIntegration,
-  SYNC_MERGED_DIAGNOSTICS: post.SYNC_MERGED_DIAGNOSTICS,
-  printDiagnosticTable: post.printDiagnosticTable,
-  reportSyncMergedFailure: post.reportSyncMergedFailure,
-  recordPostIntegrationStats: post.recordPostIntegrationStats,
-  recordPostIntegrationStatsOrAbort: post.recordPostIntegrationStatsOrAbort,
-  runPostIntegrateHookOrAbort: post.runPostIntegrateHookOrAbort,
-  runPreCommitHookOrAbort: post.runPreCommitHookOrAbort,
-  formatRecordedStatsRow: post.formatRecordedStatsRow,
-  classifyHookFailure: post.classifyHookFailure,
-  detectChangedAreas: gates.detectChangedAreas,
-  parseFilesToAreas: gates.parseFilesToAreas,
-  loadIntegrationConfig: gates.loadIntegrationConfig,
-  getIntegrationGatePlan: gates.getIntegrationGatePlan,
-  printIntegrationGatePlan: gates.printIntegrationGatePlan,
-  buildIntegrationGateEnv: gates.buildIntegrationGateEnv,
-  captureFinalIntegrationTree: gates.captureFinalIntegrationTree,
-  resolveIntegrationVerificationWorktree: gates.resolveIntegrationVerificationWorktree,
-  buildIntegrationVerificationInvocation: gates.buildIntegrationVerificationInvocation,
-  executeIntegrationGates: gates.executeIntegrationGates,
-  orderIntegrationGates: gates.orderIntegrationGates,
-  gateMatchesChangedAreas: gates.gateMatchesChangedAreas,
-  VARIANT_B_AUTOMATION_SUMMARY,
-  evaluateTaskStatusForIntegration,
-  promoteTaskForIntegrationIfNeeded,
-  recoverMissionForIntegration,
-  printIntegrationPreflight,
-  parseIntegrateArgs,
-  buildIntegrationContext,
-  getPrimaryWorktree,
-  predictIntegrationRebase,
-  runIntegrationRebase,
-});
-
-export default integrateWithHelpers;
+export default integrate;
 export {
   integrate,
   runPolicyTestsAction,

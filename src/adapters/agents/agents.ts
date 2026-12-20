@@ -3,18 +3,18 @@ import { KNOWN_AGENT_NAMES, WORKFLOW_AGENT_NAMES, eligibleAgentsForStep, workflo
 import { DEEPINFRA_STANDARD_KEY, readAgentConfig, readAgentConfigOrExit, parseBlockUntil, isInvalidAgentConfigError, updateAgentBlock, resolveBlocklistTargetPath, type AgentConfig } from './agent-config.js';
 import { formatElapsed } from './agent-launch-process.js';
 import { shouldPersistLaunchFailureBlock } from './agent-launch-outcome.js';
-import type { AgentLauncher, AgentProcessResult } from "./agent-process-types.js";
+import type { AgentInvocation, AgentLauncher, AgentProcessResult } from "./agent-process-types.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import * as fmt from "../../application/presentation/cli-format.js";
 import { detectLimitHit } from "../../application/services/agent-limit.js";
 import { resolveAgentModel } from "../config/product-config.js";
 import { selectAgent, assertAgentSupported, resolveConfiguredAgentRoute } from "./launcher-selection.js";
 import { defaultBlockContext, readAgentBlockSnapshot } from "./agent-block-selection.js";
-import type { AgentBlockWriter, StartAgentOptions, AgentFailureDetails, StartAgentLoopState, StartAgentLoopDeps } from './agent-launch-context.js';
+import type { AgentBlockWriter, StartAgentOptions, AgentFailureDetails, PreparedLaunch, StartAgentLoopState, StartAgentLoopDeps } from './agent-launch-context.js';
 import { updateAgentBlockChecked, defaultIsAgentBlockedNow, recordSessionMarker, defaultLaunchHistory } from './agent-launch-authority.js';
 import { selectAndGateAgent, prepareLaunch, chosenRouteFallback, type GatedAgent } from './agent-launch-preparation.js';
 import { launchPrepared } from './agent-launch-process.js';
-import { classifyLaunchOutcome, launchErrorCode } from './agent-launch-outcome.js';
+import { classifyLaunchOutcome, isAgentPoolExhaustionError, launchErrorCode } from './agent-launch-outcome.js';
 import { agentPolicyStep, agentRouteKey, type AgentBlockRoute } from '../../domain/agents.js';
 
 
@@ -153,39 +153,68 @@ async function retryUnstartedLaunch(state: StartAgentLoopState, deps: StartAgent
   state.chosen = mappedPrimary ? key : undefined;
 }
 
+function launchResult(selection: GatedAgent, primary: GatedAgent['mappedPrimary'],
+  invocation: AgentInvocation | null | undefined, result: AgentProcessResult) {
+  return { agent: selection.family, ...(selection.route ? { agentRoute: selection.route } : {}),
+    ...(primary ? { mappedPrimary: primary } : {}), invocation, result };
+}
+
+async function settleStartedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps,
+  selection: GatedAgent, prepared: PreparedLaunch, launch: NonNullable<Awaited<ReturnType<typeof launchPrepared>>>,
+  primary: GatedAgent['mappedPrimary']) {
+  const { invocation, result } = launch;
+  const { family, mappedPrimary, key } = selection;
+  state.lastLaunchSignal = result.signal;
+  // A repair may have reported a blocker on an earlier checkpoint. Check
+  // durable authority before a failed process can launch another family.
+  const invalidContract = await deps.opts.readContractBlocker?.();
+  const verdict = invalidContract
+    ? { kind: 'return' as const, invocation, result: { ...result, invalidContract } }
+    : await classifyLaunchOutcome(state, deps, family, invocation, result, prepared, async () =>
+      !mappedPrimary && Boolean((await chosenRouteFallback(key, state, deps))?.target));
+  if (verdict.kind === 'continue') {
+    // A limit, admission refusal or spawn error alone never spends a repair.
+    const failedExit = deps.opts.returnFailedExitOnExhaustion && verdict.failedExit
+      ? launchResult(selection, primary, invocation, result) : undefined;
+    return { kind: 'continue' as const, failedExit };
+  }
+  await recordSessionMarker(deps, prepared, family, verdict.result);
+  return { kind: 'return' as const, value: launchResult(selection, primary, verdict.invocation, verdict.result) };
+}
+
 async function runLaunchLoop(state: StartAgentLoopState, deps: StartAgentLoopDeps) {
+  let failedExit: ReturnType<typeof launchResult> | undefined;
   let freshRecovery = false;
   let retainedPrimary = deps.opts.retainedMappedPrimary;
   while (true) {
     state.iteration += 1;
-    const selection = await selectAndGateAgent(state, deps);
+    let selection;
+    try { selection = await selectAndGateAgent(state, deps); }
+    catch (error) {
+      if (failedExit && isAgentPoolExhaustionError(error)) { return failedExit; }
+      throw error;
+    }
     if (!selection) { continue; }
     const prepared = await prepareLaunch(state, deps, selection, freshRecovery, retainedPrimary);
     if (!prepared) { continue; }
-    const { key, family: chosen, route: agentRoute, mappedPrimary } = selection;
+    const { key, family: chosen, mappedPrimary } = selection;
     const launched = await launchPrepared(prepared, deps, chosen, state.iteration);
     if (!launched) {
       if (!prepared.recheckRouteFallback) { state.chosen = undefined; }
       continue;
     }
-    const { invocation, result } = launched;
     recordRouteAttempt(state, deps, selection, prepared.blockRoute, launched.started);
     if (!launched.started) {
-      await retryUnstartedLaunch(state, deps, selection, result);
+      await retryUnstartedLaunch(state, deps, selection, launched.result);
       continue;
     }
     retainedPrimary = mappedPrimary ?? retainedPrimary;
-    state.lastLaunchSignal = result.signal;
-    const verdict = await classifyLaunchOutcome(state, deps, chosen, invocation, result, prepared, async () =>
-      !mappedPrimary && Boolean((await chosenRouteFallback(key, state, deps))?.target));
-    if (verdict.kind === 'continue') {
-      freshRecovery ||= Boolean(mappedPrimary);
-      if (mappedPrimary || state.chosen) { state.chosen = key; }
-      continue;
-    }
-    await recordSessionMarker(deps, prepared, chosen, verdict.result);
-    return { agent: chosen, ...(agentRoute ? { agentRoute } : {}), ...(retainedPrimary ? { mappedPrimary: retainedPrimary } : {}),
-      invocation: verdict.invocation, result: verdict.result };
+    const outcome = await settleStartedLaunch(state, deps, selection, prepared, launched, retainedPrimary);
+    if (outcome.kind === 'return') { return outcome.value; }
+    // Only the latest started family can supply the terminal exit.
+    failedExit = outcome.failedExit;
+    freshRecovery ||= Boolean(mappedPrimary);
+    if (mappedPrimary || state.chosen) { state.chosen = key; }
   }
 }
 

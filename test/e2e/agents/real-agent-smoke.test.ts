@@ -370,6 +370,15 @@ function preflightCheck(agent: string, runner: string) {
   if (!opencodePath) {
     return 'opencode binary not found on PATH. Install opencode and configure a working custom-family default model before running this gate.';
   }
+  // Every flag the launcher builds (`opencode run --auto --format json -m <model> -s <id> --continue`)
+  // must still be advertised by the installed binary; a rejected flag aborts the draft
+  // before any model runs. Reading help costs no model call.
+  const help = childProcess.spawnSync(opencodePath, ['run', '--help'], { encoding: 'utf8', timeout: 10_000 });
+  const advertised = `${help.stdout}${help.stderr}`;
+  const missing = ['--auto', '--format', '--model', '-m', '--session', '-s', '--continue'].filter(flag => !new RegExp(`(^|[\\s,])${flag}([\\s,=]|$)`, 'm').test(advertised));
+  if (help.status !== 0 || missing.length) {
+    return `installed opencode rejects launcher flags (${missing.join(', ') || 'run --help exited ' + help.status}); update src/adapters/agents/opencode.ts or opencode.`;
+  }
   return null;
 }
 

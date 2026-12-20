@@ -1,31 +1,24 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readIntegrationGateResult, runGit, withLifecycleFixture } from '../../fixtures/e2e-lifecycle-fixture.js';
-import { reuseFixtureGitReads, seedGit } from '../../fixtures/git-repository.js';
+import { adhoc, task } from '../../fixtures/handoffs-goldens.js';
+import { handoffWorkflow } from '../../fixtures/handoffs.js';
+import { seedGit } from '../../fixtures/git-repository.js';
 
 /**
  * px-0050.01: two independent failures, one passing gate and one dependent of a failed prerequisite,
  * committed in the mission worktree so the tests action reads them from the reviewed head.
  */
-function installFailingIntegrationGates(worktree: string, slug: string, markers: string) {
-  const worktreeConfigPath = path.join(worktree, 'workflow.config.json');
-  const worktreeConfig = JSON.parse(fs.readFileSync(worktreeConfigPath, 'utf8'));
-  fs.mkdirSync(markers, { recursive: true });
-  worktreeConfig.adapters.gates = { preIntegration: [
-    { key: 'failing-gate', command: `git rev-parse HEAD >> ${markers}/failing && printf first-defect >&2 && exit 7`, order: 1 },
-    { key: 'second-failing-gate', command: `printf x >> ${markers}/second; printf second-defect >&2; exit 3`, order: 2 },
-    { key: 'passing-gate', command: `printf x >> ${markers}/passing`, order: 3 },
-    { key: 'dependent-gate', command: `printf x >> ${markers}/dependent`, order: 4, after: ['failing-gate'] },
-  ] };
-  fs.writeFileSync(worktreeConfigPath, JSON.stringify(worktreeConfig, null, 2));
-  seedGit(worktree, [
-    ['add', '--', 'workflow.config.json'],
-    ['commit', '-m', `test(${slug}): install failing integration gate`],
-  ]);
-}
+const gates = [
+  { key: 'failing-gate', command: 'git rev-parse HEAD >> ../gate-markers/failing && printf first-defect >&2 && exit 7', order: 1 },
+  { key: 'second-failing-gate', command: 'printf x >> ../gate-markers/second; printf second-defect >&2; exit 3', order: 2 },
+  { key: 'passing-gate', command: 'printf x >> ../gate-markers/passing', order: 3 },
+  { key: 'dependent-gate', command: 'printf x >> ../gate-markers/dependent', order: 4, after: ['failing-gate'] },
+];
 
 function taskFileIn(rootDir: string, slug: string) {
   const candidateDirs = [
@@ -86,26 +79,53 @@ function countTaskIds(rootDir: string, id: string) {
 
 // TASK-2872.02: The tests action owns gate execution. Integration consumes its
 // recorded result and leaves the candidate intact when admission fails.
+test('a workflow worker refuses a redirected database before opening it', async () => {
+  await withLifecycleFixture({ slug: 'task-42', title: 'Private state' }, async ({ tmpRoot, repoRoot, worker }) => {
+    const other = path.join(tmpRoot, 'other-home');
+    fs.mkdirSync(other);
+    const result = spawnSync(process.execPath, [worker.entry, 'status', 'task-42'], {
+      cwd: repoRoot, env: { ...worker.env, PARALLIX_HOME: other }, encoding: 'utf8', timeout: 8000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout + result.stderr, /changed workflow database home/);
+    assert.ok(!fs.existsSync(path.join(other, 'parallix.db')));
+  });
+});
+
+test('workflow teardown detects broken references in secondary stores', async () => {
+  await assert.rejects(withLifecycleFixture({ slug: 'task-42', title: 'Broken reference' }, async ({ stateHome }) => {
+    const db = new DatabaseSync(path.join(stateHome, 'secondary.db'));
+    try {
+      db.exec(`PRAGMA foreign_keys=OFF;
+        CREATE TABLE mission(id INTEGER PRIMARY KEY);
+        CREATE TABLE checkpoint(owner INTEGER REFERENCES mission(id));
+        INSERT INTO checkpoint VALUES(7);`);
+    } finally { db.close(); }
+  }), /secondary\.db has broken references/);
+});
+
 test('the tests action records the gate run and integrate refuses it without starting a gate (px-0050.01, TASK-2872.02)', async t => {
-  const slug = 'task-2003';
+  const slug = task;
   // This case owns the integration verdict. The feature case exercises reusable repository verification.
-  await withLifecycleFixture({ slug, title: 'Recorded Gate Failure Refusal', reusableVerification: false }, async fixture => {
-    const { tmpRoot, repoRoot, stateHome, cli, postIntegrateHookLines } = fixture;
+  await handoffWorkflow('exhausted', async fixture => {
+    const { tmpRoot, repoRoot, stateHome, px, postIntegrateHookLines } = fixture;
     const worktree = fixture.worktreePath(slug);
-    reuseFixtureGitReads(t, repoRoot, worktree);
     const markers = path.join(tmpRoot, 'gate-markers');
+
     const independentMarkers = ['failing', 'passing', 'second'];
     await t.test('draft prepares the revision with failing integration gates', async () => {
-      await cli(['draft', slug, '--agent', 'custom']);
-      installFailingIntegrationGates(worktree, slug, markers);
+      fs.mkdirSync(markers);
+      px(['draft', slug, '--agent', 'custom']);
       assert.ok(fs.existsSync(worktree));
+      const file = path.join(worktree, 'workflow.config.json');
+      const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      config.adapters.gates.preIntegration = gates;
+      fs.writeFileSync(file, JSON.stringify(config));
+      seedGit(worktree, [['commit', '-m', 'Configure independent checks', '--', 'workflow.config.json']]);
     });
 
     await t.test('tests action records every independent gate and blocks dependents (px-0050.01)', async () => {
-      const activation = await cli(['active', slug, '--implementer', 'custom'], { cwd: worktree, allowFailure: true });
-      const activationOutput = `${activation.stdout}\n${activation.stderr}`;
-      // POMDP owns the schedule for the owned turn, so the tests action runs in the same
-      // invocation that produced the verdict instead of in a later fixed step.
+      const activationOutput = px(['active', slug, '--implementer', 'custom', '--reviewer', 'codex'], 'fail', worktree);
       assert.match(activationOutput, /first-defect/);
       assert.match(activationOutput, /second-defect/);
       assert.match(activationOutput, /2 failed, 1 blocked, 0 cancelled/);
@@ -125,9 +145,8 @@ test('the tests action records the gate run and integrate refuses it without sta
       const gateCalls = independentMarkers.map(marker => fs.readFileSync(path.join(markers, marker), 'utf8'));
       const mainHeadBefore = runGit(repoRoot, ['rev-parse', 'main']);
       const candidateBefore = runGit(worktree, ['rev-parse', 'HEAD']);
-      const integrate = await cli(['integrate', slug], { cwd: worktree, allowFailure: true, invokeFromTarget: true });
-      const integrateOutput = `${integrate.stdout}\n${integrate.stderr}`;
-      assert.match(integrateOutput, /Review stopped for task-2003: IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED\. Run .* review task-2003 to resume verification/);
+      const integrateOutput = px(['integrate', slug], 'fail', worktree);
+      assert.match(integrateOutput, /Review stopped for task-42: IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED\. Run .* review task-42 to resume verification/);
       const authority = new DatabaseSync(path.join(stateHome, 'parallix.db'), { readOnly: true });
       try {
         const stop = authority.prepare('SELECT intervention_reason FROM mission_reviews WHERE mission_id = ?').get(slug);
@@ -147,20 +166,19 @@ test('the tests action records the gate run and integrate refuses it without sta
         'the pre-commit hook must not run after the recorded gate failure');
       assert.equal(runGit(repoRoot, ['rev-parse', 'main']), mainHeadBefore, 'a refused integration must not advance main');
 
-      const testsRun = await cli(['review', slug], { cwd: worktree, allowFailure: true, invokeFromTarget: true });
-      const testsOutput = `${testsRun.stdout}\n${testsRun.stderr}`;
+      const testsOutput = px(['review', slug], 'fail', worktree);
       assert.doesNotMatch(testsOutput, /Repository gate \(integration\): .* started/);
       assert.deepEqual(readIntegrationGateResult(worktree), recorded, 'retained repair does not replace the recorded tests verdict');
       assert.deepEqual(fs.readdirSync(markers).sort(), independentMarkers,
         'retained repair leaves the original gate membership visible');
     });
-  });
+  }, gates.map(gate => gate.command));
 });
 
 test('feature-branch lifecycle drafts, activates, reviews and integrates through the public CLI', async t => {
-  const backlogSlug = 'task-2001';
-  await withLifecycleFixture({ slug: backlogSlug, title: 'Completed Backlog Intake' }, async fixture => {
-    const { repoRoot, stateHome, cli, worktreePath, discoverAdhocSlug, pauseAfterWorktree, postIntegrateHookLines } = fixture;
+  const backlogSlug = task;
+  await handoffWorkflow('feature', async fixture => {
+    const { repoRoot, stateHome, px, worktreePath, discoverAdhocSlug, pauseAfterWorktree, postIntegrateHookLines } = fixture;
     let slug = '';
     let worktree = '';
     let mainHeadBefore = '';
@@ -180,12 +198,12 @@ test('feature-branch lifecycle drafts, activates, reviews and integrates through
         ['checkout', '-b', 'feature/e2e-base'],
       ]);
 
-      await cli(['draft', 'fix hello world greeting', '--agent', 'custom']);
+      px(['draft', 'fix hello world greeting', '--agent', 'custom']);
       slug = discoverAdhocSlug() ?? '';
+      assert.equal(slug, adhoc);
       assert.match(slug, /^px-\d+$/, 'free-text intake must allocate a DB-owned identity');
       worktree = worktreePath(slug);
       assert.ok(fs.existsSync(worktree), `expected mission worktree at ${worktree}`);
-      reuseFixtureGitReads(t, repoRoot, worktree);
       pauseAfterWorktree(worktree);
       adhocMirror = taskFileIn(worktree, slug);
       assert.ok(adhocMirror, 'draft should create a best-effort Backlog mirror in the adhoc worktree');
@@ -203,9 +221,9 @@ test('feature-branch lifecycle drafts, activates, reviews and integrates through
       assert.ok(adhocMirror);
       fs.rmSync(adhocMirror);
       assert.equal(fs.existsSync(adhocMirror), false, 'active must not depend on the best-effort Backlog mirror');
-      await cli(['active', slug, '--implementer', 'custom'], { cwd: worktree });
-      const status = await cli(['status', slug, '--json'], { cwd: worktree });
-      const state = JSON.parse(status.stdout);
+      px(['active', slug, '--implementer', 'custom', '--reviewer', 'codex'], 'ok', worktree);
+      const state = JSON.parse(px(['status', slug, '--json'], 'ok', worktree));
+      assert.equal(state.latestCheckpoint.name, 'CP-2');
       assert.equal(state.slug, slug, 'status must resolve the DB-owned identity after mirror deletion');
       assert.equal(state.review.phase, 'approved', 'status must report the DB-owned review phase');
       assert.equal(state.review.disposition, 'APPROVED');
@@ -227,12 +245,12 @@ test('feature-branch lifecycle drafts, activates, reviews and integrates through
     });
 
     await t.test('integrate lands hook output inside the feature-base squash and closes out', async () => {
-      const result = await cli(['integrate', slug], { cwd: worktree, invokeFromTarget: true });
+      const result = px(['integrate', slug], 'ok', worktree);
 
       const backlogTask = taskFileIn(repoRoot, backlogSlug);
       assert.ok(backlogTask, 'integration must preserve the completed Backlog intake');
       assert.equal(taskStatus(backlogTask), 'done');
-      assert.ok(!fs.existsSync(worktree), `integration must clean up the adhoc worktree\n${result.stdout}\n${result.stderr}`);
+      assert.ok(!fs.existsSync(worktree), `integration must clean up the adhoc worktree\n${result}`);
       const authority = new DatabaseSync(path.join(stateHome, 'parallix.db'), { readOnly: true });
       try {
         const mission = authority.prepare('SELECT status, closed_at FROM missions WHERE id = ?').get(slug);

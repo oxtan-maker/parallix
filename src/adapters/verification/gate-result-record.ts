@@ -108,7 +108,10 @@ export function recordGateResult(
     ...(reusedCommands.length > 0 ? { reusedCommands } : {}),
   };
   try {
-    writeJson(declaredGateEvidenceFile(declaredGateEvidenceKey(options.rootDir ?? process.cwd()), slug, GATE_RESULT_FILE_NAME,
+    const repoKey = declaredGateEvidenceKey(options.rootDir ?? process.cwd());
+    // An execution receipt supersedes preparation reuse for this same repository.
+    clearPreparationReuseAt(repoKey, slug, options.configuration);
+    writeJson(declaredGateEvidenceFile(repoKey, slug, GATE_RESULT_FILE_NAME,
       { configuration: options.configuration, ensureDir: true }), record);
     return record;
   } catch {
@@ -172,8 +175,17 @@ export function recordDeclaredGatePreparationReuse(
  */
 export function clearDeclaredGatePreparationReuse(slug: string,
   options: { configuration?: ParallixConfiguration; rootDir?: string } = {}): void {
+  const repoKey = tryDeclaredGateEvidenceKey(options.rootDir);
+  if (repoKey) { clearPreparationReuseAt(repoKey, slug, options.configuration); }
+}
+
+export function tryDeclaredGateEvidenceKey(rootDir?: string): string | null {
+  try { return declaredGateEvidenceKey(rootDir ?? process.cwd()); }
+  catch { return null; }
+}
+
+function clearPreparationReuseAt(repoKey: string, slug: string, configuration?: ParallixConfiguration) {
   try {
-    fs.rmSync(declaredGateEvidenceFile(declaredGateEvidenceKey(options.rootDir ?? process.cwd()), slug, GATE_PREPARATION_REUSE_FILE_NAME,
-      { configuration: options.configuration }), { force: true });
+    fs.rmSync(declaredGateEvidenceFile(repoKey, slug, GATE_PREPARATION_REUSE_FILE_NAME, { configuration }), { force: true });
   } catch { /* an unreadable directory leaves the artifact for the next supersede */ }
 }

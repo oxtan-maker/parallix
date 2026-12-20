@@ -19,7 +19,7 @@ import { applyImplementerCommand, applyReviewerCommand, changeRevision, currentR
 import { replaceUnavailableReviewer } from '../../src/domain/reviewer-policy.js';
 import { recordApprovalSuperseded } from '../../src/domain/approval-coverage.js';
 import { fixturePolicyBinding, openRepairFixture } from '../lib/integration-repair-fixture.js';
-import { reviewJoinPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { reviewJoinPolicyArtifact } from './policy-artifact.fixture.js';
 import { readIntegrationGateRun } from '../../src/adapters/verification/integration-verification-proof.js';
 import { SqliteOperationalHistoryRepository } from '../../src/adapters/sqlite/operational-history-repository.js';
 import { SqliteBlocklistRepository } from '../../src/adapters/sqlite/blocklist-repository.js';

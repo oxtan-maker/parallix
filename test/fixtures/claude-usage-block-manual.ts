@@ -118,7 +118,7 @@ exit 0
   assert.equal(block.reason, overload ? 'typed: provider-unavailable' : 'typed: agent-quota');
   if (overload) {
     const status = await command(['status', slug]);
-    assert.match(status.output, /claude: blocked until 2026-11-02T08:05:00\.000Z \(typed: provider-unavailable\)/);
+    assert.doesNotMatch(status.output, /Agents:|claude: blocked until/);
   }
   console.log(JSON.stringify({ launches, reviewActions, block }));
   web = spawn(process.execPath, [cli, 'web', '--port', '0'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });

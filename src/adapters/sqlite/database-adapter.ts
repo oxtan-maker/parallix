@@ -66,6 +66,9 @@ export class SqliteDatabaseAdapter {
   /** Serialize immediate writers from this Node process; SQLite handles other processes. */
   private static readonly immediateWriterTurns = new Map<string, Promise<void>>();
   private db: DatabaseSync | null = null;
+  // A mission load repeats the same parameterized SELECTs. Reuse only
+  // their compiled statements on this connection. Every read still runs.
+  private readonly reads = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private config: DatabaseConfig | null = null;
   private inTransaction = false;
   private transactionDepth = 0;
@@ -138,6 +141,7 @@ export class SqliteDatabaseAdapter {
       fs.mkdirSync(parentDir, { recursive: true });
     }
     this.db = new DatabaseSync(config.path, { readOnly: config.readOnly });
+    this.reads.clear();
     this.db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
     if (config.readOnly) { return; }
     // Let migrations replace persisted inputs with their digest in one transaction.
@@ -177,15 +181,23 @@ export class SqliteDatabaseAdapter {
   querySync<T extends QueryRow>(sql: string, params?: readonly SQLInputValue[]): readonly T[] {
     this.assertOpen();
     this.traceSql('query', sql);
-    const stmt = this.db!.prepare(sql);
+    const reusable = params?.length && /^\s*SELECT\b/i.test(sql);
+    const cached = reusable ? this.reads.get(sql) : undefined;
+    const stmt = cached ?? this.db!.prepare(sql);
     const rows = (params && params.length > 0
       ? stmt.all(...params) as T[]
       : stmt.all() as T[]);
+    if (reusable && !cached) {
+      // Bound dynamic query shapes in long-lived board processes.
+      if (this.reads.size >= 64) { this.reads.delete(this.reads.keys().next().value!); }
+      this.reads.set(sql, stmt);
+    }
     return Object.freeze(rows);
   }
 
   /** Synchronous counterpart of `close`. */
   closeSync(): void {
+    this.reads.clear();
     this.releaseImmediateWriter?.();
     this.releaseImmediateWriter = null;
     if (this.db) {
@@ -208,18 +220,8 @@ export class SqliteDatabaseAdapter {
         // Transaction rollback on close is best-effort.
       }
     }
-    // A turn that survives the rollback attempt would block every other
-    // immediate writer in this process for the life of it, so closing always
-    // gives it back — the same guarantee `closeSync` makes.
-    this.releaseImmediateWriter?.();
-    this.releaseImmediateWriter = null;
-    if (this.db) {
-      this.db.close();
-      this.db = null;
-    }
-    this.config = null;
-    this.inTransaction = false;
-    this.transactionDepth = 0;
+    // Release the writer turn even if rollback failed.
+    this.closeSync();
   }
 
   /**
@@ -458,6 +460,7 @@ export class SqliteDatabaseAdapter {
     if (!latest) { return false; }
 
     // Drop the corrupt connection before touching files on disk.
+    this.reads.clear();
     try {
       this.db?.close();
     } catch {

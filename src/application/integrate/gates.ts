@@ -1,6 +1,6 @@
 /** Execute the configured integration tests and record their whole-run verdict. */
 import type { IntegrationMissionServices } from '../ports/integration-records.js';
-import type { IntegrationContext } from './context.js';
+import type { LiveMissionExecutionContext } from '../ports/mission-execution-context.js';
 import type { ParallixConfiguration } from '../ports/configuration.js';
 import { integrationGateDisposition } from '../../domain/integration-gate-policy.js';
 import * as fmt from '../presentation/cli-format.js';
@@ -23,7 +23,7 @@ export interface IntegrateSeams extends BounceSeams {
 export interface GateStepRequest {
   configuration?: ParallixConfiguration;
   slug: string;
-  context: IntegrationContext;
+  context: Pick<LiveMissionExecutionContext, 'missionWorktree' | 'baseBranch'>;
   missionServices: IntegrationMissionServices;
   realAgent: string | null;
   realAgentModel: string | null;
@@ -50,7 +50,7 @@ class IntegrationGateStep {
     // An unconfigured repository runs no gate; a gate that exits non-zero
     // aborts before the merge. The live integration gate carries no
     // Node/npm/tsx/verify-local.sh/Parallix-layout assumption (TASK-2457).
-    const checkout = this.dependencies.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: context.baseWorktree });
+    const checkout = context.missionWorktree;
     const finalTree = this.dependencies.gates.captureFinalIntegrationTree(checkout);
     if (!finalTree.ok) {
       throw abortWith(this.dependencies.landing, `Integration gates cannot start for ${slug}: ${finalTree.error}`);

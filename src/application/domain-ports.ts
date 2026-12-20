@@ -2,6 +2,7 @@ import type { AgentFamily } from '../domain/agents.js';
 import type { AgentSelectionSnapshot } from '../domain/agents.js';
 import type { LaneTransitionEvent } from '../domain/board-event.js';
 import type { Mission, MissionId } from '../domain/mission.js';
+import type { RepositoryId } from '../domain/repository.js';
 import type { SessionMarker, SessionRole, SessionRouteKey } from '../domain/session.js';
 
 export type MissionVersion = number & { readonly __brand: 'MissionVersion' };
@@ -58,11 +59,11 @@ export interface MissionStore {
    */
   drain?(): Promise<void>;
   /**
-   * Retire one mission's lifecycle rows. Irreversible, scoped to the single id,
+   * Retire one mission's lifecycle rows. Irreversible, scoped to the repository and id,
    * and never applied to recorded usage: a cancelled mission still cost what it
    * cost. Stores with no cancellation authority omit it.
    */
-  cancel?(_id: MissionId): Promise<void>;
+  cancel?(_id: MissionId, _repository: RepositoryId): Promise<void>;
   /**
    * Rewrite every legacy `parallix-adhoc-<…>` mission id to a unique,
    * repository-scoped `px-<NNNN>` id owned by the per-repository counter.

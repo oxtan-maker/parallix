@@ -3,8 +3,7 @@ import { AGENT_COMMAND_COMPLETION_CONTRACT } from '../../../application/agent-co
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { detectRebaseState, git } from '../../git/git.js';
-import { parseUnmergedFiles } from '../../git/unmerged-paths.js';
+import { detectRebaseState, git, readUnmergedIndex } from '../../git/git.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 import { resolveWorktree, getConflictFiles, getPrimaryWorktree, getPrimaryBranch, conventionalWorktreePath, missionBranchName, isMissionArtifact, resolveMissionBaseBranch } from '../../filesystem/mission-utils.js';
 import * as verification from '../../verification/verification.js';
@@ -74,20 +73,7 @@ export function restoreNoisePatchAfterSquash(rootDir: string, patchPath: string 
 
 /** @param {string} rootDir @param {{gitRunner?: GitReader}} opts */
 export function getUnresolvedIndexConflicts(rootDir = getPrimaryWorktree(), opts: {gitRunner?: GitReader} = {}) {
-  const runner = opts.gitRunner || git;
-  const result = runner(['-C', rootDir, 'ls-files', '-u', '-z']);
-  if (result.status !== 0) {
-    return {
-      ok: false,
-      files: [],
-      error: [result.stdout, result.stderr].filter(Boolean).join('\n').trim()
-    };
-  }
-
-  return {
-    ok: true,
-    files: parseUnmergedFiles(result.stdout)
-  };
+  return readUnmergedIndex(rootDir, opts.gitRunner);
 }
 
 /**
@@ -137,7 +123,7 @@ function reportReadableStashRestoreFailure({
   if (indexConflictFiles.length > 0) {
     report('Stash restore failure type: merge-conflict (unmerged index entries)');
     indexConflictFiles.forEach((file: string) => report(`Collision file: ${file}`));
-    const rebaseMetadata = Boolean(detectRebaseStateFn(rootDir).rebaseDir);
+    const rebaseMetadata = Boolean(detectRebaseStateFn(rootDir, { unmergedFiles: indexConflictFiles }).rebaseDir);
     unresolvedIndexGuidance(rootDir, indexConflictFiles, { rebaseMetadata }).forEach(report);
     if (rebaseMetadata) { pausedRebaseGuidance(rootDir).forEach(report); }
   } else {

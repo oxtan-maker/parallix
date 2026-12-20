@@ -3,7 +3,7 @@ import { readAgentLaunchIntent } from '../../../application/agent-launch-context
 import type { MissionStore } from '../../../application/domain-ports.js';
 import type { RebaseStateSnapshot } from '../../../application/ports/rebase-workflow.js';
 import type { ParallixConfiguration } from '../../../application/ports/configuration.js';
-import integrate from './integrate.js';
+import { resolveConflictsForMission } from './integrate-conflict.js';
 import { findMissionDir, findMissionArea, inferSlug, getPrimaryBranch, resolveMissionBaseBranch, missionBranchName } from '../../filesystem/mission-utils.js';
 import { detectRebaseState } from '../../git/git.js';
 import { startAgent } from '../../agents/agents.js';
@@ -64,7 +64,7 @@ function buildAgentResolutionPrompt({ slug, area, worktreePath, missionSpecificF
 
 /**
  * @param {string[]} args
- * @param {{resolveConflictsFn?: typeof integrate.resolveConflictsForMission, startAgentFn?: (...args: Parameters<typeof startAgent>) => Promise<Pick<Awaited<ReturnType<typeof startAgent>>, 'agent' | 'result'>>, exitFn?: Function,
+ * @param {{resolveConflictsFn?: typeof resolveConflictsForMission, startAgentFn?: (...args: Parameters<typeof startAgent>) => Promise<Pick<Awaited<ReturnType<typeof startAgent>>, 'agent' | 'result'>>, exitFn?: Function,
  *   resolveTaskFileFn?: typeof resolveTaskFile, getTaskImplementerFn?: typeof getTaskImplementer, rootDir?: string}} opts
  */
 function recordedConflictImplementer(slug: string, rootDir: string, resolveTaskFileFn: typeof resolveTaskFile, getTaskImplementerFn: typeof getTaskImplementer): string | null {
@@ -77,7 +77,7 @@ function recordedConflictImplementer(slug: string, rootDir: string, resolveTaskF
 
 type ResolveConflictOptions = {
   configuration?: ParallixConfiguration,
-  resolveConflictsFn?: typeof integrate.resolveConflictsForMission,
+  resolveConflictsFn?: typeof resolveConflictsForMission,
   startAgentFn?: (...args: Parameters<typeof startAgent>) => Promise<Pick<Awaited<ReturnType<typeof startAgent>>, 'agent' | 'result'>>,
   exitFn?: (_code: number) => void,
   resolveTaskFileFn?: typeof resolveTaskFile,
@@ -103,7 +103,7 @@ async function buildResolutionTask(slug: string, area: string, worktreePath: str
 
 function resolveConflictBindings(options: ResolveConflictOptions) {
   const {
-  resolveConflictsFn = integrate.resolveConflictsForMission,
+  resolveConflictsFn = resolveConflictsForMission,
   startAgentFn = startAgent,
   exitFn = (_code: number) => process.exit(_code),
   resolveTaskFileFn = resolveTaskFile,

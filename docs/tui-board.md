@@ -345,8 +345,10 @@ review events, external task reference, labels and session markers — and moves
 its Backlog task file into `backlog/archive/tasks/`. The board projects its
 cards from task markdown, so the archive move is what makes the card leave every
 lane; without it the deleted mission would be re-projected on the next refresh.
-Cancelling is irreversible, and it is scoped to the single mission you name:
-every other mission's rows and task files are untouched.
+Cancellation is irreversible. It affects only the named mission in the current
+repository. A launched agent cannot confirm cancellation. If a workflow still
+owns the mission, run `px stop <slug>` and wait for it to stop before retrying.
+Delivered missions remain protected through closeout.
 
 Three ways to reach it, all running the same command against the database:
 
@@ -354,7 +356,7 @@ Three ways to reach it, all running the same command against the database:
 |---|---|
 | TUI board | Select the mission, press `Shift+X`, then press `Shift+X` again to confirm. `Escape` dismisses, and `Enter` — which confirms every other action — does nothing here. |
 | Web board | Click the red `cancel ✕` button on the card, then click `delete <mission> lifecycle rows` in the dialog that opens. Focus starts on `keep mission`; Tab stays inside the dialog, and `Escape` keeps the mission. The dialog remains visible above a scrolled board and checks the latest action availability before sending. |
-| Terminal | `px cancel <slug> --yes`. Without `--yes` the command explains what would be deleted and exits without touching anything. |
+| Terminal | `px cancel <slug> --yes`. Without `--yes` the command explains what would be deleted. A refusal returns a nonzero exit status and leaves the mission intact. |
 
 The confirmation is deliberately different from the ordinary lifecycle
 confirmation on every surface, so a reflexive keypress or click on the wrong card
@@ -393,17 +395,9 @@ command either points at `--recover-landed` when the landing is already on the
 receiving base, or names the mission and the checkout it expected; it never
 falls back to running integration in the current checkout.
 
-From the repository root, `px status` checks stored Mission state before calling
-a retained worktree stale. Live Missions stay out of cleanup diagnostics even
-when their task mirror is missing or still says `done`. If Mission authority is
-unavailable, unreadable or has no matching Mission in this repository, status
-reports uncertainty without a cleanup command. A missing or completed task
-mirror alone does not establish safe cleanup. Done and closed Missions retain
-guarded landed-recovery advice; recovery still checks that landing occurred.
-The scan uses the requested repository and normalizes branch slugs just like
-single-Mission status. Read failures include their underlying cause. A retained
-worktree can outlive cancellation, which deletes its Mission record; status
-cannot reconstruct that lifecycle from a branch or an old task mirror.
+Use `px status <slug>` to read one Mission from any checkout. In its
+worktree you can omit the slug. Without a selected Mission, `px status`
+explains how to select one. It does not scan other Missions for cleanup.
 
 After your provider resets your Codex quota, select **Clear…** on the blocked
 Codex indicator in the web **Board** header. Confirm in the browser dialog to

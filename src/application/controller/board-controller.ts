@@ -16,7 +16,6 @@ import type { MissionCancelService } from '../mission-cancel-service.js';
 import type { MissionId } from '../../domain/mission.js';
 import type { MissionStore, MissionVersion } from '../domain-ports.js';
 import {
-  executionActivityIntent,
   NO_EXECUTION_ACTIVITY,
   type ExecutionActivityPort,
 } from '../recording/execution-activity-recorder.js';
@@ -81,7 +80,6 @@ export class BoardCommandController implements BoardCommandDispatcher {
   private readonly executeMission: ExecuteMissionService;
   private readonly progressPort?: BoardProgressSink;
   private readonly missionServices: BoardMissionServices;
-  private readonly currentWork: ExecutionActivityPort;
   private readonly missionStore: Pick<MissionStore, 'load'> | null;
 
   constructor(
@@ -94,7 +92,6 @@ export class BoardCommandController implements BoardCommandDispatcher {
     this.executeMission = new ExecuteMissionService(executePorts, progressPort, currentWork);
     this.progressPort = progressPort;
     this.missionServices = missionServices;
-    this.currentWork = currentWork;
     this.missionStore = missionStore;
   }
 
@@ -240,21 +237,12 @@ export class BoardCommandController implements BoardCommandDispatcher {
       return unavailableCapability('review:submit', 'no review workflow is configured for this interface');
     }
     this.emit(request.operationId, 1, 'review-preparation', `handing off ${request.missionId} and starting review`);
-    const publication = executionActivityIntent({
-      slug: request.missionId,
-      operationId: request.operationId,
-      phase: 'review',
-      summary: `px review ${request.missionId}`,
-      agent: null,
-    });
-    if (publication) { await bestEffort(() => this.currentWork.running(publication)); }
+    // ReviewCommandUseCase owns the activity bracket, including nested work and blockers.
     try {
       await this.missionServices.reviewPreparationWorkflow.executeForSlug(request.missionId, explicitAgent(request));
-      if (publication) { await bestEffort(() => this.currentWork.ended(publication)); }
       return completed({ slug: request.missionId });
     } catch (error) {
       const reason = error instanceof Error ? error.message : "review preparation workflow aborted";
-      if (publication) { await bestEffort(() => this.currentWork.blocked(publication, reason)); }
       return failure('execution', `review:submit for ${request.missionId} failed: ${reason}`);
     }
   }
@@ -407,10 +395,4 @@ export class BoardCommandController implements BoardCommandDispatcher {
     };
     this.progressPort?.(toProgressEvent(event));
   }
-}
-
-async function bestEffort(publish: () => Promise<void>): Promise<void> {
-  try {
-    await publish();
-  } catch {}
 }

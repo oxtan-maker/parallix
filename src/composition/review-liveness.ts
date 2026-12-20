@@ -1,5 +1,6 @@
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { RunSummary } from '../application/run-history.js';
+import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
 import type { ReviewLivenessReader } from '../application/projections/review-liveness.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import { WorkflowProcessAdapter } from '../adapters/process/workflow-process.js';
@@ -8,6 +9,9 @@ import { currentInvocationProcessIds, detectRunningMissionSessions, startProcess
 import { createMissionTerminalCapability, type ResolvedMissionRepository } from './mission-terminal-capability.js';
 import { missionId } from '../domain/mission.js';
 import { ADMISSION_GENERATION } from '../domain/workflow-operation.js';
+
+export type ReviewExecutionReader = (_slug: string, _refresh?: object,
+  _history?: MissionTerminalCapability['history']) => ReturnType<ReviewLivenessReader>;
 
 export const reviewLivenessSystem = { currentInvocationProcessIds, startProcessTableRead, detectRunningMissionSessions, createMissionTerminalCapability };
 
@@ -45,12 +49,18 @@ export function createReviewLivenessReader(
   services: ReviewLivenessServices,
   root: string,
   configuration: ParallixConfiguration,
-): ReviewLivenessReader {
+): ReviewExecutionReader {
   const db = services.operatorState.db;
   const mission = services.mission;
   const operations = db && mission ? new SqliteWorkflowOperationStore(db, mission.repositoryId) : null;
   const processes = new WorkflowProcessAdapter(cliInvocation(process.argv[1]), root, configuration);
-  let terminal: ReturnType<typeof createMissionTerminalCapability> | undefined;
+  let terminal: MissionTerminalCapability | undefined;
+  // Standalone recovery discovers the current worktree on every history
+  // read. A board build supplies its own topology-bound history reader.
+  const standaloneHistory = (slug: string) => {
+    terminal ??= reviewLivenessSystem.createMissionTerminalCapability(root, configuration, undefined, services.missionRepository);
+    return terminal.history(slug);
+  };
   const processTable = async () => {
     const table = await reviewLivenessSystem.startProcessTableRead();
     const invokingPids = reviewLivenessSystem.currentInvocationProcessIds();
@@ -63,7 +73,7 @@ export function createReviewLivenessReader(
     snapshots.set(refresh, table);
     return table;
   }
-  return async (slug, refresh) => {
+  return async (slug, refresh, readHistory = standaloneHistory) => {
     try {
       const current = operations ? await operations.readOnly(() => operations.current(slug)) : null;
       const owned = ownsCurrentReviewOperation(current, configuration.runtime.workflowOperation, configuration.runtime.workflowGeneration);
@@ -71,10 +81,7 @@ export function createReviewLivenessReader(
       const owners = [operation?.owner, operation?.launcher].filter(owner => owner !== null && owner !== undefined);
       const workflowLive = operations ? anyLive(await Promise.all(owners.map(owner => processes.alive(owner)))) : null;
       const table = await readTable(refresh);
-      // The capability is repository-scoped. Its history reads still recheck
-      // the mission worktree, recorded runs and process liveness on every call.
-      terminal ??= reviewLivenessSystem.createMissionTerminalCapability(root, configuration, undefined, services.missionRepository);
-      const history = terminal.history(slug);
+      const history = readHistory(slug);
       const runs = history.ok ? history.runs : [];
       const foreground = foregroundWaiters(runs, owned && current ? current.id : null);
       const sessions = reviewLivenessSystem.detectRunningMissionSessions({ rootDir: root, missionId: missionId(slug),

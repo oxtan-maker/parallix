@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join, resolve } from 'node:path';
-import type { ReviewItemDisposition } from '../../domain/review.js';
+import type { ImplementerAnswer } from '../../application/ports/review-round.js';
 import { authorizeMissionWrite } from '../../application/ports/mission-write-authorization.js';
 import { deleteArtifactFile, normalizeDisposition, readArtifactFile, reviewArtifactPath, writeArtifactFile } from './review-artifact-files.js';
 
 export interface ImplementerResolutionOutput {
-  items: readonly ReviewItemDisposition[];
+  items: readonly ImplementerAnswer[];
   evidence: readonly string[];
   blockedReason?: string | null;
   disposition: string;
@@ -64,5 +64,6 @@ function isResolutionOutput(output: ImplementerResolutionOutput): boolean {
   return Array.isArray(output.items) && Array.isArray(output.evidence)
     && output.evidence.every(line => typeof line === 'string')
     && output.items.every(item => item && typeof item.findingId === 'string'
+      && (item.answer === undefined || typeof item.answer === 'string')
       && ['fixed', 'pushed_back', 'parked'].includes(item.kind));
 }

@@ -1,3 +1,4 @@
+import { until } from './workflow-wait.js';
 import { SqliteWorkflowOperationStore } from '../../src/adapters/sqlite/workflow-operation-store.js';
 import type { CliInvocation } from '../../src/adapters/process/cli-invocation.js';
 import { WorkflowOperationService } from '../../src/application/workflow-operation-service.js';
@@ -179,10 +180,4 @@ export async function workflowBoard(count = 2, options: { cli?: CliInvocation; i
   };
 }
 
-export async function until(check: () => boolean | Promise<boolean>, description: string, timeout = 20_000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!await check()) {
-    if (Date.now() >= deadline) { throw new Error(`Timed out: ${description}`); }
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
+export { until };

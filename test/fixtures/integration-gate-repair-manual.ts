@@ -44,10 +44,6 @@ function runPx(args) {
   return result.stdout || '';
 }
 
-function version(slug) {
-  return String(JSON.parse(runPx(['status', slug, '--json'])).version);
-}
-
 function slugFrom(prompt) {
   const match = prompt.match(/^Mission:\\s*((?:task|px)-[a-z0-9-]+)/im)
     || prompt.match(/^Mission slug:\\s*((?:task|px)-[a-z0-9-]+)/im)
@@ -68,14 +64,14 @@ const log = process.env.PARALLIX_MANUAL_AGENT_LOG;
 if (/^Mode: review\\./m.test(prompt)) {
   fs.appendFileSync(log, 'review\\n');
   runPx(['review', '--submit-review', 'approve', '--slug', slug, '--actor', 'codex',
-    '--expected-version', version(slug), '--message', 'Manual repair probe verified']);
+    '--message', 'Manual repair probe verified']);
 } else {
   fs.appendFileSync(log, 'implementer\\n');
   const gateKeys = process.env.PARALLIX_MANUAL_GATE_KEYS.split(',');
   for (const key of gateKeys) { fs.writeFileSync(path.join(process.cwd(), key + '.ok'), 'repaired\\n'); }
   childProcess.execFileSync('git', ['add'].concat(gateKeys.map(key => key + '.ok')), { cwd: process.cwd() });
   childProcess.execFileSync('git', ['commit', '-m', 'repair manual integration gates'], { cwd: process.cwd() });
-  const checkpoints = [...prompt.matchAll(/— (CP-\\d+) \\(Mission version/g)].map(match => match[1]);
+  const checkpoints = [...prompt.matchAll(/— (CP-\\d+)$/gm)].map(match => match[1]);
   if (checkpoints.length !== gateKeys.length) {
     throw new Error('manual repair prompt did not expose one checkpoint per failed gate');
   }

@@ -21,7 +21,7 @@ Review history is not optional context:
 
 Minimum loop contract:
 - When `{{attempt}}` is 2 or later, before beginning this review round {{reviewContextAction}} the locked mission goal and scope; committed checkpoint or gate evidence when present; current round and disposition; unresolved findings and implementer resolutions; and the exact post-rebase revision and review baseline shown by `git diff {{reviewBaseline}}..HEAD`. This reload is independent of the mission's declared gates.
-- Load the Mission context with `px status {{slug}}` and read `AGENTS.md` before reviewing.
+- Load the Mission context with `px status {{slug}}` and read `AGENTS.md` before reviewing. Assess the recorded verification against the repository’s test strategy, including any policy referenced there.
 - The block below reports which controls the workflow has already executed for this mission and which it has not, derived from machine records rather than from anyone's prose. Cite those recorded results; do not re-run or supplement them. This rule is mandatory and cannot be relaxed by repository policy or review focus: do not run tests, execute project code, or use executable probes. Review only the source, the assigned diff, and recorded evidence. If evidence is absent, failed, or insufficient, report that gap instead of producing new execution evidence.
 {{completedControls}}
 - Use `px status {{slug}}` to load review history and Mission context. Submit your final decision with `px review --submit-review`; do not use other write commands.

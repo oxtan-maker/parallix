@@ -168,8 +168,8 @@ export class SqliteMissionStore implements MissionStore {
     return (await this.eventRepo.findMissionIdByIdempotencyKey(repositoryId, key)) as MissionId | null;
   }
 
-  async cancel(id: MissionId): Promise<void> {
-    return this.enqueue(() => this.cancelAggregate(id));
+  async cancel(id: MissionId, repository: RepositoryId): Promise<void> {
+    return this.enqueue(() => new SqliteMissionCanceller(this.db).cancel(id, repository));
   }
 
   async migrateLegacyAdhocIds(): Promise<MigrateLegacyAdhocIdsResult> {
@@ -188,10 +188,6 @@ export class SqliteMissionStore implements MissionStore {
     const [loaded] = await readMissionAggregates(this.db, { missions: 'id = ?', children: 'mission_id = ?', params: [id] });
     if (loaded?.kind === 'found') { this.observedVersions.set(loaded.mission, loaded.version); }
     return loaded ?? { kind: 'missing' };
-  }
-
-  private async cancelAggregate(id: MissionId): Promise<void> {
-    await new SqliteMissionCanceller(this.db).cancel(id);
   }
 
   private async saveAggregate(

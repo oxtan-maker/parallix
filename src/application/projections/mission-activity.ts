@@ -15,8 +15,6 @@ import type { LiveMissionWork, MissionCard } from './mission-board.js';
 //     no agent is running — it spends whole phases in git, gates, and file
 //     writes — so this evidence can never be upgraded into an agent count.
 //
-// Every operator surface (the TUI agent strip, `px status`) renders from this
-// module's vocabulary, so the two cannot drift into contradicting each other.
 // ---------------------------------------------------------------------------
 
 /**
@@ -100,45 +98,6 @@ function projectCoordinatorEvidence(session: MissionActivitySource['liveSession'
   if (session === undefined) { return { state: 'unknown' }; }
   if (session === null) { return { state: 'stopped' }; }
   return { state: 'live', family: session.family };
-}
-
-// ---------------------------------------------------------------------------
-// Shared wording. Both operator surfaces call these so `px status` and the TUI
-// describe the same state with the same words.
-// ---------------------------------------------------------------------------
-
-const CERTAINTY_WORD: Readonly<Record<ActivityCertainty, string>> = Object.freeze({
-  live: 'live',
-  unknown: 'unconfirmed',
-  stale: 'stale',
-});
-
-/**
- * One line for the authoritative work fact.
- *
- * The literal word `working` is deliberately omitted here: it is a derived
- * activity note, not a mission lifecycle lane, so stamping it reads as a
- * status the board never ordered. The trust grade and the recorded phase are
- * kept because they are grounded in the published work fact, so an operator
- * still learns the mission is being worked and how much to trust it. The count
- * of such missions stays in `describeMissionActivityTotals`, not here.
- */
-export function describeMissionWork(work: MissionWorkActivity): string {
-  if (work.kind === 'blocked') { return `blocked: ${work.reason}`; }
-  if (work.kind === 'idle') { return 'none recorded'; }
-  return `(${CERTAINTY_WORD[work.certainty]}): ${work.phase}`;
-}
-
-/**
- * One line for the coordinator evidence. Always says "px command", never
- * "agent" and never a count of agents: a live coordinator is not a running
- * agent, and this wording is the guard against that claim reappearing.
- */
-export function describeCoordinatorEvidence(evidence: CoordinatorEvidence): string {
-  if (evidence.state === 'unknown') { return 'px command liveness unknown'; }
-  if (evidence.state === 'stopped') { return 'no live px command'; }
-  const family = evidence.family === null ? '' : ` (${evidence.family})`;
-  return `live px command${family} — recovery evidence only`;
 }
 
 /** Counts of authoritative work states across the board. */

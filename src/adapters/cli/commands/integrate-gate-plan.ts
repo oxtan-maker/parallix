@@ -121,14 +121,10 @@ export function readIntegrationConfig(configPath: string) {
   }
 }
 
-/** Identify the checkout by its Parallix-specific test commands. */
+/** Identify the checkout by its own test runner and the gate that invokes it. */
 export function isParallixIntegrationCheckout(root: string): boolean {
+  if (!fs.existsSync(path.join(root, 'test', 'run-default-tests.ts'))) { return false; }
   const result = readIntegrationConfig(path.join(root, 'config', 'integration-pipelines.json'));
   if (!result.ok || !result.config?.gates) { return false; }
-  return Object.values(result.config.gates).some(gate => {
-    if (typeof gate?.command !== 'string') { return false; }
-    const command = gate.command.trim();
-    return /^PARALLIX_TEST_COVERAGE=1\s+npm run test:integration:ci:prebuilt$/.test(command)
-      || command === 'PARALLIX_FAST_UNIT=1 PARALLIX_TEST_COVERAGE=1 npm test -- --unit-test-headroom';
-  });
+  return Object.values(result.config.gates).some(gate => typeof gate?.command === 'string' && gate.command.trim() === 'npm test');
 }

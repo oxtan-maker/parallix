@@ -26,7 +26,7 @@ import * as path from 'path';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { renderReviewLoopEvent } from './review-loop-presentation.js';
 import { git, runToExit } from '../git/git.js';
-import { findMissionDir, missionBranchName, getPrimaryBranch } from '../filesystem/mission-utils.js';
+import { findMissionDir, missionBranchName } from '../filesystem/mission-utils.js';
 import { resolveTaskFile, getTaskImplementer, getTaskStatus, enforceTaskAssignee, transitionTask, reportTaskResolution } from '../backlog/backlog.js';
 import { transitionVirtual } from '../config/state-map.js';
 import { readToken, getComments, isProviderEnabled } from './review-adapter.js';
@@ -317,7 +317,9 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
         const result = await persistReviewStateOrThrow(writeState, slug, state, worktree, missionStore, expectedVersion);
         return result.outcome === 'committed' ? result.version : undefined;
       },
-      ...createReviewObservationRecorder(slug, () => headRevision(worktree), providerEnabled, { missionStore, lifecycleService }),
+      ...createReviewObservationRecorder(slug, () => headRevision(worktree), providerEnabled, {
+        missionStore, lifecycleService, sameVerificationInputs: changeIdentity.sameVerificationInputs,
+      }),
       async reset() {
         const result = await (bindings.resetReviewState ?? resetReviewState)(slug, target.executionContext);
         assertReviewStatePersisted(result, { slug, round: null });
@@ -378,7 +380,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
         },
       })),
       runGate: async () => gateFacts(await runPreReviewGate(slug, worktree, { configuration: bindings.configuration, runFn: runToExit, log, error })),
-      reviewBaseline: () => localReviewBaseline(worktree),
+      reviewBaseline: () => localReviewBaseline(worktree, target.executionContext.baseBranch),
       head: () => headRevision(worktree),
     },
     ...reviewStartObservationBinding(bindings, log),
@@ -388,12 +390,12 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
   };
 }
 
-function localReviewBaseline(worktree: string): string | undefined {
+function localReviewBaseline(worktree: string, base: string): string {
   try {
-    const primary = getPrimaryBranch(worktree, git);
-    return (git(['-C', worktree, 'rev-parse', primary]).stdout || '').trim() || primary;
+    const resolved = git(['-C', worktree, 'rev-parse', '--verify', base]);
+    return resolved.status === 0 ? resolved.stdout.trim() || base : base;
   } catch {
-    return undefined;
+    return base;
   }
 }
 

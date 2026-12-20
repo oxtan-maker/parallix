@@ -127,9 +127,8 @@ free-limit failure (HTTP 429, `FreeUsageLimitError`) with a `Retry-After`
 value. Parallix recognizes that failure as an agent usage limit and blocks only
 `opencode:opencode/deepseek-v4.1-flash-free` until the provider reset. If the
 response carries no reset, the block ends at the next 00:00 UTC; the free route
-resets daily at that boundary. `px status` names the blocked route with its
-provider, model, and expiry. Other OpenCode routes and the paid fallback stay
-selectable, and operators configure nothing extra.
+resets daily at that boundary. The Board header identifies the blocked route.
+Other OpenCode routes and the paid fallback stay selectable, and operators configure nothing extra.
 
 ## Optional DeepInfra Standard fallback
 
@@ -480,8 +479,8 @@ model or provider for the same family remains eligible. Launches whose exact
 route cannot be resolved retain family-wide blocking. Review approval planning
 and custom capacity admission also check each candidate's configured route.
 
-`px status` and the Board header name the provider and model of an effective
-route block for the checkout they serve. To let that route launch before
+The Board header names the provider and model of an effective route block
+for its checkout. To let that route launch before
 its block expires, add a matching entry to `routeBlocklist` in the
 operator-local `agents.local.json`. Use the family, provider, and model shown
 by the block. The following entry overrides only the specified route.
@@ -652,6 +651,10 @@ refuses an eligible entry that cannot run: a family without an
 or an entry that is neither a family nor an `agent:provider/model` key. The
 message names the agent, the step and the missing piece, so a listed family
 never launches on its runner's own default model.
+
+Draft reads the agent policy and models from the mission worktree. If a
+retry reports an invalid agent, correct the configuration in that worktree.
+A change on the base branch alone leaves an existing checkout unchanged.
 
 Drafting and review also accept a registered route key:
 `px draft <slug> --agent <route-key>` and a Board draft or review start launch
@@ -952,7 +955,7 @@ never treated as an empty gate plan.
       ],
       "preIntegration": [
         { "key": "build", "command": "npm run build", "order": 1 },
-        { "key": "integration-suite", "command": "npm run test:integration", "order": 2, "after": ["build"] }
+        { "key": "workflow", "command": "npm test", "order": 2, "after": ["build"] }
       ]
     }
   }

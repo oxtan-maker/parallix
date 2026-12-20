@@ -1,3 +1,6 @@
+import { withRepositoryBindings } from '../adapters/config/repository-binding.js';
+import { reviewWorkflowInput } from '../adapters/review/review-cli-flags.js';
+import { parseIntegrateCliRequest } from '../interfaces/cli/integrate.js';
 import { retainedRecoveryOutcome, workflowFailureEvidence } from './workflow-failure-evidence.js';
 import { listRecoveryEvidence } from '../application/recovery-evidence.js';
 import { REBOUND_OUTCOME_EVENT, type ReboundOutcomeRecord } from '../application/rebound-telemetry.js';
@@ -7,6 +10,7 @@ import { ACTIVE_WORKFLOW_OBSERVATION_MS, type workflowCliObserver } from './work
 import { resolveMissionRepository, type ResolvedMissionRepository } from '../adapters/cli/commands/mission-terminal-resources.js';
 import type { createMissionTerminalCapability } from './mission-terminal-capability.js';
 import { missionLabels, type MissionId } from '../domain/mission.js';
+import { createCommandExitToken } from '../application/command-exit.js';
 import { completed, failure } from '../application/contracts.js';
 import { failureReason } from '../domain/failure-reason.js';
 import { hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
@@ -14,9 +18,9 @@ import { configureMissionWriteAuthorization } from '../application/ports/mission
 import { randomUUID } from 'node:crypto';
 import { hostWorkflowExecutor } from './mission-terminal.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
-import type { BoardCommandRequest, BoardCommandDispatcher } from '../application/controller/board-command.js';
+import type { BoardCommandRequest, BoardCommandDispatcher, BoardCommandResult } from '../application/controller/board-command.js';
 import { WorkflowOperationService } from '../application/workflow-operation-service.js';
-import { workflowOperationActor } from '../application/ports/workflow-operation.js';
+import { workflowOperationActor, type WorkflowOperationRecord } from '../application/ports/workflow-operation.js';
 import { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { SqliteWorkflowOperationStore } from '../adapters/sqlite/workflow-operation-store.js';
 import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operational-history-repository.js';
@@ -65,7 +69,10 @@ export async function composeWorkflowOperations(root: string, configuration: Par
   // Recovery needs terminal resources only when an operation has effects to
   // reconcile. An empty intent store must not initialize provider rendering.
   const terminalFactory = observe === false ? undefined : (await import('./mission-terminal-capability.js')).createMissionTerminalCapability;
-  const observedTerminal = () => terminal ??= terminalFactory!(root, configuration, undefined, missionRepository);
+  // The supervisor publishes coordinator bytes at repository.root, even
+  // after landing. Only recovery and historical readers need legacy stores.
+  let coordinator: typeof terminal;
+  const observedTerminal = () => coordinator ??= terminalFactory!(root, configuration, () => null, missionRepository);
   const retainedAgents = async (operation: WorkflowOperation) => {
     const history = (await loadTerminal()).history(operation.missionId);
     if (!history.ok) { return null; }
@@ -73,6 +80,9 @@ export async function composeWorkflowOperations(root: string, configuration: Par
       // Legacy captures carry the operation ID without its producer generation.
       && (record.operationGeneration ?? operation.generation) === operation.generation);
   };
+  const supervised = new Set<string>();
+  let settlementError: unknown;
+  const pending = new Set<Promise<void>>();
   const processes: WorkflowProcessAdapter = new WorkflowProcessAdapter(cli, root, configuration, async operation => {
     const agents = await retainedAgents(operation);
     return agents !== null && agents.every(run => run.execution === 'stopped' && !run.executionProbeUnavailable);
@@ -84,11 +94,24 @@ export async function composeWorkflowOperations(root: string, configuration: Par
       return Boolean(execution?.processIdentity && await processes.stop({ pid: execution.pid, identity: execution.processIdentity }));
     }));
     return settled.every(Boolean);
+  }, observe === false ? undefined : id => {
+    // The same worker as the detached host, with its own store connection.
+    // The CLI remains responsive to interrupts while the executor runs.
+    const runId = `workflow-${randomUUID()}`;
+    supervised.add(runId);
+    const task = runWorkflowWorker(id, root, configuration, false, undefined, { foreground: { cli, runId, missionRepository } })
+      .then(() => {}, error => service.startupFailed(id, error instanceof Error ? error.message : String(error)))
+      .catch(error => { settlementError = error; })
+      .finally(() => pending.delete(task));
+    pending.add(task);
   });
   const operations = new SqliteWorkflowOperationStore(db, repository);
   const observer = observe === false ? undefined : (await import('./workflow-cli.js')).workflowCliObserver;
-  const service = new WorkflowOperationService(operations, createMissionStore(db), dispatcher, processes, repository,
-    select, () => new Promise(resolve => setTimeout(resolve, ACTIVE_WORKFLOW_OBSERVATION_MS)), async slug => {
+  const service: WorkflowOperationService = new WorkflowOperationService(operations, createMissionStore(db), dispatcher, processes, repository,
+    select, async () => {
+      if (settlementError) { throw settlementError; }
+      await new Promise(resolve => setTimeout(resolve, ACTIVE_WORKFLOW_OBSERVATION_MS));
+    }, async slug => {
       const { findTaskFile, getTaskFrontmatterValue, getTaskLabels, getTaskStatus } = await import('../adapters/backlog/backlog.js');
       const file = findTaskFile(slug, root);
       if (!file) { return null; }
@@ -96,12 +119,12 @@ export async function composeWorkflowOperations(root: string, configuration: Par
     }, observe === false ? undefined : observer!({
       history: mission => observedTerminal().history(mission),
       page: (mission, request) => observedTerminal().page(mission, request),
-    }, observe, undefined, undefined, operations.activity), undefined, eligible, () => {
+    }, observe, undefined, undefined, operations.activity, undefined, supervised), undefined, eligible, () => {
       const head = git(['-C', root, 'rev-parse', 'HEAD']);
       return head.status === 0 ? head.stdout.trim() : null;
     }, createReviewLivenessReader({ operatorState: { db }, mission: { repositoryId: repository }, missionRepository }, root, configuration),
     mission => findLandedSquashOnBaseBranch(root, mission), readReviewCard);
-  const failureEvidence = async (operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord) => {
+  const failureEvidence = async (operation: WorkflowOperationRecord) => {
     const history = (await loadTerminal()).history(operation.missionId);
     let gates: ReturnType<typeof listRecoveryEvidence> = [];
     let outcomes: ReboundOutcomeRecord[] = [];
@@ -112,12 +135,21 @@ export async function composeWorkflowOperations(root: string, configuration: Par
     } catch { /* Missing telemetry must not imply recovery exhaustion. */ }
     return workflowFailureEvidence(operation, history.ok ? history.runs.map(run => run.record) : [], gates, outcomes, history.ok);
   };
-  return { service, close: () => db.close(), operations, failureEvidence };
+  return { service, missionRepository, close: async () => {
+    // A surviving descendant may hold the executor pipes after a pending stop.
+    // Bound the final drain just like the CLI's retained-output wait.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      if (pending.size) {
+        await Promise.race([Promise.all(pending), new Promise(resolve => { timer = setTimeout(resolve, 2000); })]);
+      }
+    } finally { clearTimeout(timer); await db.close(); }
+  }, operations, failureEvidence };
 }
 
 /** The independent supervisor owns capture; executor stdio never uses HTTP IPC. */
 interface WorkerDependencies {
-  readonly worktree?: typeof resolveWorktree;
+  readonly foreground?: { cli: CliInvocation; runId: string; missionRepository: ResolvedMissionRepository };
   readonly compose?: typeof composeWorkflowOperations;
   readonly capture?: typeof openRunCapture;
   readonly host?: typeof hostWorkflowExecutor;
@@ -127,20 +159,27 @@ export async function runWorkflowWorker(id: string, root: string, configuration:
     const { createProductionApplicationServices } = await import('./application-services.js');
     return createProductionApplicationServices(...args);
   }, dependencies: WorkerDependencies = {}): Promise<number> {
+  return withRepositoryBindings(configuration, () => runOwnedWorker(id, root, configuration, execute, createGraph, dependencies));
+}
+
+async function runOwnedWorker(id: string, root: string, configuration: ParallixConfiguration, execute: boolean,
+  createGraph: typeof createProductionApplicationServices, dependencies: WorkerDependencies): Promise<number> {
   // Supervisors and duplicate executors use only the intent store. Build the
   // complete graph after the executor has won the authoritative claim.
   const raw: BoardCommandDispatcher = { canExecute: () => false, dispatch: async () => failure('unavailable', 'Supervisor cannot execute commands') };
   const owned = await (dependencies.compose ?? composeWorkflowOperations)(root, configuration, raw, resolveDatabasePath({ configuration }),
-    async () => { throw new Error('Workers cannot admit commands'); }, { observe: false });
+    async () => { throw new Error('Workers cannot admit commands'); },
+    { observe: false, missionRepository: dependencies.foreground?.missionRepository });
   try {
     const operation = await owned.service.operation(id);
     if (!operation) { throw new Error('Unknown workflow operation'); }
     if (execute) {
-      await owned.service.run(id, request => executeWorkflowCommand(id, operation, request, owned.service, root, configuration, createGraph));
+      await owned.service.run(id, (request, revision) => executeWorkflowCommand(id, operation, request, owned.service,
+        root, configuration, createGraph, owned.missionRepository, revision));
       return (await owned.service.operation(id))?.phase === 'completed' ? 0 : 1;
     }
-    if (!await owned.service.reserveLaunch(id)) { return 0; }
-    return await superviseWorkflow(id, operation, owned.service, root, configuration, dependencies);
+    if (!await owned.service.reserveLaunch(id, !!dependencies.foreground)) { return 0; }
+    return await superviseWorkflow(id, operation, owned.service, root, configuration, dependencies, owned.missionRepository);
   } catch (error) {
     await owned.service.startupFailed(id, error instanceof Error ? error.message : String(error)).catch(() => {});
     throw error;
@@ -149,11 +188,15 @@ export async function runWorkflowWorker(id: string, root: string, configuration:
 
 
 /** The supervisor captures one reserved executor and reconciles executor exits. */
-async function superviseWorkflow(id: string, operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord,
-  service: WorkflowOperationService, root: string, configuration: ParallixConfiguration, dependencies: WorkerDependencies): Promise<number> {
-  const runId = `workflow-${randomUUID()}`;
+async function superviseWorkflow(id: string, operation: WorkflowOperationRecord,
+  service: WorkflowOperationService, root: string, configuration: ParallixConfiguration, dependencies: WorkerDependencies,
+  repository: ResolvedMissionRepository): Promise<number> {
+  const runId = dependencies.foreground?.runId ?? `workflow-${randomUUID()}`;
   const capture = (dependencies.capture ?? openRunCapture)({
-    worktree: (dependencies.worktree ?? resolveWorktree)(operation.missionId) ?? root,
+    // History and terminal identity belong to the owning repository even
+    // when the mission checkout disappears during landing. Resolve the live
+    // execution checkout separately just before launching the executor.
+    worktree: root, repositoryRoot: repository.root,
     identity: { repositoryId: operation.repositoryId, missionId: operation.missionId, role: operation.command.split(':')[0], family: null, attempt: null },
     runId, captureKind: 'coordinator', terminalHost: 'pipe',
     supervisorLiveness: processLivenessObservation,
@@ -168,9 +211,9 @@ async function superviseWorkflow(id: string, operation: import('../application/p
     capture.finish({ exitCode: 1, signal: null, omissions: ['Mission execution context was unresolved; no executor started'] });
     return 1;
   }
-  const cli = cliInvocation(process.argv[1]);
+  const cli = dependencies.foreground?.cli ?? cliInvocation(process.argv[1]);
   let result: Awaited<ReturnType<typeof hostWorkflowExecutor>>;
-  try { result = await (dependencies.host ?? hostWorkflowExecutor)(cli, operation, checkout.root, runId, capture, configuration); }
+  try { result = await (dependencies.host ?? hostWorkflowExecutor)(cli, operation, checkout.root, runId, capture, configuration, { repositoryKey: repository.key }); }
   catch (error) {
     await service.startupFailed(id, error instanceof Error ? error.message : String(error));
     capture.finish({ exitCode: 1, signal: null, omissions: ['Workflow host failed before execution'] });
@@ -188,7 +231,7 @@ async function superviseWorkflow(id: string, operation: import('../application/p
 
 
 /** Mission execution context is independent of the admitting console checkout. */
-function executionCheckout(operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord, root: string,
+function executionCheckout(operation: WorkflowOperationRecord, root: string,
   configuration: ParallixConfiguration, dependencies: WorkerDependencies): { ok: true; root: string } | { ok: false; reason: string } {
   if (operation.command === 'draft:create') { return { ok: true, root }; }
   // The host checkout only locates the repository. The integration executor
@@ -205,10 +248,24 @@ function executionCheckout(operation: import('../application/ports/workflow-oper
 }
 
 
+// A pre-migration operation can still be waiting for its executor after an upgrade.
+// Keep its options, but bind execution to the admitted Mission and actor.
+function lifecycleHost(operation: WorkflowOperationRecord, request: BoardCommandRequest,
+  exit: (_code: number, _reason?: string | null) => never, errorFn: (_message: string) => void) {
+  if (request.kind !== 'review:submit' && request.kind !== 'integrate:merge') { return undefined; }
+  const legacy = operation.invocation;
+  return {
+    operatorReview: request.kind === 'review:submit' && request.actor === 'operator',
+    reviewInput: legacy?.command === 'review' ? reviewWorkflowInput(legacy.args) : operation.reviewInput,
+    integrateNoGate: legacy?.command === 'integrate' ? parseIntegrateCliRequest([...legacy.args]).noGate : operation.integrateNoGate,
+    exit, errorFn,
+  };
+}
+
 /** Executing owner composes providers only after winning the durable claim. */
-async function executeWorkflowCommand(id: string, operation: import('../application/ports/workflow-operation.js').WorkflowOperationRecord,
+async function executeWorkflowCommand(id: string, operation: WorkflowOperationRecord,
   request: BoardCommandRequest, service: WorkflowOperationService, root: string, configuration: ParallixConfiguration,
-  createGraph: typeof createProductionApplicationServices) {
+  createGraph: typeof createProductionApplicationServices, missionRepository: ResolvedMissionRepository, activityRevision: string | null) {
   const current = await service.operation(id);
   if (!current) { throw new Error('Workflow ownership missing'); }
   configuration = workflowExecutionConfiguration(configuration, id, current.generation);
@@ -216,7 +273,27 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
   // service delegate owns these events, rather than its fallback renderer.
   const { renderActiveProgress } = await import('../adapters/cli/commands/active.js');
   const { log } = await import('../application/presentation/cli-format.js');
-  const graph = await createGraph(root, event => renderActiveProgress(event, log.info), { configuration, inheritWorkflowAuthorization: false });
+  const diagnostics: string[] = [];
+  let workflowExit: number | undefined;
+  const exit = (code = 0, reason?: string | null): never => {
+    workflowExit = code;
+    if (reason && diagnostics.length === 0) { diagnostics.push(reason); }
+    throw createCommandExitToken();
+  };
+  const legacy = current.invocation;
+  const graph = await createGraph(root, event => {
+    if (event.phase === 'draft-log') { log.plain(event.message); }
+    else if (event.phase === 'draft-error') { diagnostics.push(event.message); log.plainError(event.message); }
+    else if (request.kind === 'active:execute') { renderActiveProgress(event, log.info); }
+  }, {
+    configuration, missionRepository, activityRevision, inheritWorkflowAuthorization: false,
+    lifecycleHost: lifecycleHost(current, request, exit, message => { diagnostics.push(message); log.plainError(message); }),
+    draftHost: request.kind === 'draft:create' ? {
+      fromCaller: request.actor !== 'board' && operation.draftFromCaller === true,
+      // Preserve the published refusal through the controller's abort boundary (PX-0109).
+      exit: (code = 1) => exit(code),
+    } : undefined,
+  });
   try {
     const controller = graph.presentationCapabilities?.commandController;
     if (!controller) { throw new Error('Workflow authority is unavailable'); }
@@ -228,19 +305,34 @@ async function executeWorkflowCommand(id: string, operation: import('../applicat
         requireWorkflowOwner(owner, current.generation);
       } else { await service.assertOwner(id, current.generation); }
     } });
-    if (operation.invocation) {
+    // Includes legacy draft intents admitted before typed CLI selection.
+    if (legacy && (legacy.command === 'rebase' || legacy.command === 'draft')) {
       const { run } = await import('./create-cli.js');
       const captured: string[] = [];
-      const status = await run([operation.invocation.command, ...operation.invocation.args], { baseCwd: root, configuration, operatorInvocation: request.actor === 'operator',
+      const status = await run([legacy.command, ...legacy.args], { baseCwd: root, configuration, operatorInvocation: request.actor === 'operator',
         error: text => { captured.push(text); return log.plainError(text); } });
       return status === 0 ? completed({ operationId: id })
         : nestedCommandExitFailure(status, captured, resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor));
     }
-    return await controller.dispatch(request);
+    const result = await controller.dispatch(request);
+    return settleCommand(request, result, workflowExit, diagnostics, configuration);
   }
   finally { configureMissionWriteAuthorization(null); await graph.operatorState.close(); }
 }
 
+
+function settleCommand(request: BoardCommandRequest, result: BoardCommandResult, workflowExit: number | undefined,
+  diagnostics: string[], configuration: ParallixConfiguration) {
+  const redactor = resolveConfiguredCredentialRedactor(configuration.runtime.credentialRedactor);
+  if (workflowExit === 0 && request.kind !== 'draft:create') { return completed({ operationId: request.operationId }); }
+  if (workflowExit !== undefined) {
+    return nestedCommandExitFailure(workflowExit, diagnostics, redactor);
+  }
+  if ((request.kind === 'review:submit' || request.kind === 'integrate:merge') && result.error?.kind === 'execution') {
+    return nestedCommandExitFailure(1, [...diagnostics, result.error.message], redactor);
+  }
+  return result;
+}
 
 /**
  * A nested workflow command's own refusal is the attributable cause: the generic

@@ -6,7 +6,7 @@ export const AUTHOR_HELP = `
     [--out-of-scope <text> ...] --criterion <text> [--criterion <text> ...]
     --checkpoint <CP-N> --checkpoint-text <text> [--checkpoint ... --checkpoint-text ...]
     --gate <command> [--gate <command> ...] --predicted <Small|Medium|Large>
-    --classification <ai_sdlc|user_value|unknown> [--expected-version <n>]
+    --classification <ai_sdlc|user_value|unknown>
 
 Record the complete draft in one atomic write before execution. Lists replace
 recorded lists; checkpoint names and descriptions pair in the order supplied.
@@ -16,7 +16,7 @@ Read back with px status. Single-concept commands remain available for edits.
 /** Strict typed flags: no request blob, arbitrary patch, or execution fields. */
 export function parseMissionAuthoring(args: readonly string[], validateGate: (_command: string) => string | null): MissionAuthoringFields {
   const repeatable = new Set(['--out-of-scope', '--criterion', '--checkpoint', '--checkpoint-text', '--gate']);
-  const allowed = new Set([...repeatable, '--slug', '--goal', '--why', '--scope', '--predicted', '--classification', '--expected-version']);
+  const allowed = new Set([...repeatable, '--slug', '--goal', '--why', '--scope', '--predicted', '--classification']);
   const values = new Map<string, string[]>();
   for (let index = 1; index < args.length; index += 2) {
     const name = args[index];

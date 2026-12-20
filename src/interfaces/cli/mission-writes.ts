@@ -5,13 +5,7 @@
  * individual concepts with the existing single-mutation commands.
  *
  * The slug is inferred from the branch or worktree; `--slug` is only needed
- * outside the mission worktree. Every write accepts an otherwise valid
- * invocation without `--expected-version`: when the flag is omitted the command
- * resolves the current stored version itself and the store's compare-and-swap
- * save still refuses a competing write, so a stale write changes nothing
- * without a preceding `px status` read. Supplying `--expected-version` keeps
- * the earlier explicit guard. Classification set is a second command that
- * never takes the flag at all.
+ * outside the mission worktree.
  */
 
 import type { MissionCheckpointService } from '../../application/mission-checkpoint-service.js';
@@ -125,13 +119,12 @@ use \`correct-invalid-contract\` with their identity, decision and a verifiable
 reference; retained correction history also permits reconciling stale criteria
 authority without a blocker, provided required checks are unchanged. Already-current
 replays are refused. Nested or automatic invocations cannot correct a blocker. The write
-checks the current Mission version and retains every original blocker and
-correction in \`checkpoint read\` and \`status --json\`. It supplies no Goal Check
+retains every original blocker and correction in \`checkpoint read\` and \`status --json\`. It supplies no Goal Check
 rows, completion or verification, so unfinished checkpoints and repair checks
 remain required. An operator may also use
 \`record --force\` to clear a reported invalid-contract blocker while recording
-corrected evidence. It retains unrelated proof and still validates evidence and
-the write version; it does not mark the repair verified or skip its required check.
+corrected evidence. It retains unrelated proof and still validates evidence.
+The repair still requires verification.
 
 Read-only \`check\` reports evidence readiness as JSON: ready, version, findings,
 primaryStopReason and nextCommands. It lists all missing checkpoints, incomplete
@@ -162,8 +155,7 @@ export const CLASSIFICATION_HELP = `
 Usage: px classification set [--slug <slug>] --value <ai_sdlc|user_value|unknown>
 
 Set the Mission-owned classification without editing a provider task. Exactly one
-classification is retained and unrelated labels are preserved. No --expected-version:
-the current version is discovered from stored mission state for the write.
+classification is retained and unrelated labels are preserved.
 `.trimStart();
 
 export const ASSIGN_HELP = `
@@ -210,14 +202,14 @@ export function createGateCommand(services: Pick<MissionWriteServices, 'resolveS
     if (action !== 'add' && action !== 'remove') { fail(GATE_HELP); }
     const command = required(args, '--command');
     const req = request(args, `gate-${action}`, services.resolveSlug);
-    const current = unwrap(await services.brief.readGates(req), 'gate read').declaredGates;
+    const { declaredGates: current, version } = unwrap(await services.brief.readGates(req), 'gate read');
     if (action === 'remove' && !current.includes(command)) { fail(`gate is not declared: ${command}`); }
     const invalid = action === 'add' ? validateGate(command) : null;
     if (invalid) { fail(invalid); }
     // `add` of an already-declared gate is rejected by the domain, so the
     // duplicate rule lives in one place rather than being restated here.
     const gates = action === 'add' ? [...current, command] : current.filter((gate) => gate !== command);
-    output(unwrap(await services.brief.setGates({ ...req, gates }), `gate ${action}`));
+    output(unwrap(await services.brief.setGates({ ...req, expectedVersion: version, gates }), `gate ${action}`));
   };
 }
 
@@ -229,15 +221,15 @@ export function createCriterionCommand(services: MissionWriteServices) {
     if (action !== 'add' && action !== 'remove') { fail(CRITERION_HELP); }
     const text = required(args, '--text');
     const req = request(args, `criterion-${action}`, services.resolveSlug);
-    const current = unwrap(await services.brief.readSuccessCriteria(req), 'criteria read').successCriteria;
+    const { successCriteria: current, version } = unwrap(await services.brief.readSuccessCriteria(req), 'criteria read');
     if (action === 'remove' && !current.includes(text)) { fail(`success criterion is not recorded: ${text}`); }
     // A duplicate `add` is rejected by the domain, as for gates.
     const criteria = action === 'add' ? [...current, text] : current.filter((entry) => entry !== text);
-    output(unwrap(await services.brief.setSuccessCriteria({ ...req, criteria }), `criterion ${action}`));
+    output(unwrap(await services.brief.setSuccessCriteria({ ...req, expectedVersion: version, criteria }), `criterion ${action}`));
   };
 }
 
-/** `px nel set --predicted <bucket>` */
+/** `px depends add|remove` */
 export function createDependsCommand(services: Pick<MissionWriteServices, 'brief' | 'resolveSlug'>) {
   return async (args: string[] = []): Promise<void> => {
     if (helped(args, DEPENDS_HELP)) { return; }
@@ -245,13 +237,13 @@ export function createDependsCommand(services: Pick<MissionWriteServices, 'brief
     if (action !== 'add' && action !== 'remove') { fail(DEPENDS_HELP); }
     const on = required(args, '--on');
     const req = request(args, `depends-${action}`, services.resolveSlug);
-    const current = unwrap(await services.brief.readDependencies(req), 'dependencies read').dependencies;
+    const { dependencies: current, version } = unwrap(await services.brief.readDependencies(req), 'dependencies read');
     if (action === 'remove' && !current.includes(missionId(on))) { fail(`mission dependency is not recorded: ${on}`); }
     // A duplicate `add`, a self-reference and an id that is not a Mission are
     // all refused below the CLI: by the domain value and by the service's
     // existence check.
     const dependencies = action === 'add' ? [...current, on] : current.filter((entry) => entry !== on);
-    output(unwrap(await services.brief.setDependencies({ ...req, dependencies }), `depends ${action}`));
+    output(unwrap(await services.brief.setDependencies({ ...req, expectedVersion: version, dependencies }), `depends ${action}`));
   };
 }
 
@@ -358,26 +350,11 @@ export function createReproCommand(services: MissionWriteServices) {
   };
 }
 
-/**
- * `px classification set` — the only write that does not take `--expected-version`.
- *
- * The version is discovered from stored mission state: slug is resolved, the
- * request carries no expectedVersion, and `setClassification` loads the current
- * revision and writes it back through the store's own optimistic-concurrency
- * guard. The flag is dropped from the command, its help, and its call path only;
- * `request()` and every other verb keep their mandatory guard untouched.
- */
 export function createClassificationCommand(services: MissionWriteServices) {
   return async (args: string[] = []): Promise<void> => {
     if (helped(args, CLASSIFICATION_HELP)) { return; }
     if (args[0] !== 'set') { fail(CLASSIFICATION_HELP); }
-    const slug = services.resolveSlug(flag(args, '--slug') ?? undefined);
-    if (!slug) { fail('no mission slug: run inside the mission worktree or pass --slug <slug>'); }
-    const req = {
-      operationId: `px-classification-set-${slug}`,
-      missionId: missionId(slug),
-      capabilities: new Set(['mission:context'] as const),
-    };
+    const req = request(args, 'classification-set', services.resolveSlug);
     output(unwrap(await services.brief.setClassification({ ...req, classification: required(args, '--value') }), 'classification set'));
   };
 }

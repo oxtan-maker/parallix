@@ -15,6 +15,11 @@ Redirected output uses plain messages. Interactive active, recover and verify
 operations enter the mission terminal automatically. Queries and structured
 writes keep their caller-side output.
 
+For foreground draft, active and integration commands, the waiting CLI
+captures output from a separate workflow executor. Killing the CLI abruptly
+can interrupt capture. Web requests use a separate supervisor so closing
+the browser or restarting the web server leaves capture running.
+
 For foreground draft, active and integration, Ctrl+C stops the invoked
 workflow and its owned children before returning a non-success result. Repeated
 Ctrl+C keeps the same cleanup running. After cleanup succeeds, retry the same
@@ -62,10 +67,15 @@ resume with `px review <slug>` or the board's **Resume review** action; another
 refuses acknowledgment rather than treating uncertainty as proof of shutdown.
 Status commands only inspect; they do not stop or restart review.
 
+When retries run out, the board and `px status` identify whether the
+implementer still owes a valid response or the reviewer still owes a verdict.
+The board shows how many approvals the round requires. Check the recorded
+verdicts to see which reviewers have approved the work.
+
 Reviewer progress uses stable labels in interactive and redirected output.
 `px history <slug> list` names each retained reviewer family, attempt and run ID,
-so a disconnected client can correlate a queued, running, waiting, completed or
-failed reviewer with `px status <slug>`. Output redirected to a file stays plain
+so a disconnected client can match recorded outcomes to `px status <slug>`
+and live runs to the board. Output redirected to a file stays plain
 and bounded; interactive rendering may add terminal styling without changing the
 labels. A historical or partial verdict without a retained native run ID keeps
 that ID unavailable and uses an explicit `publication:<id>` evidence label

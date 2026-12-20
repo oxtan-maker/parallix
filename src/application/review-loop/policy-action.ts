@@ -378,7 +378,9 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
   switch (outcome.kind) {
     case 'not-selected': return recheckRunId ? stopTestsRecheck(context, recheckRunId) : 'none';
     case 'completed':
-      context.policyTestsRevision = outcome.evidence?.revision ?? revision;
+      // The receipt keeps its original revision. Suppress repeat dispatch for
+      // the candidate the executor actually verified, including by equivalence.
+      context.policyTestsRevision = outcome.coveredRevision ?? outcome.evidence?.revision ?? revision;
       ports.output.log(`Policy-selected integration tests ${outcome.verdict} for ${slug}.`);
       if (outcome.verdict === 'passed') { context.testsPassedRevision = context.policyTestsRevision; return 'ran'; }
       // A failed check is evidence for the next selection. A concurrent round move needs a fresh entry.

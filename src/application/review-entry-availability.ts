@@ -1,4 +1,4 @@
-import { changeRevision, currentReviewIntervention, currentReviewRound, currentRevisionApprovals, type ChangeRevision, type ReviewRound } from '../domain/review.js';
+import { currentReviewIntervention, currentReviewRound, currentRevisionApprovals, type ChangeRevision, type ReviewRound } from '../domain/review.js';
 import { missionId, type Mission } from '../domain/mission.js';
 import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 import { retainedGateRepairIsActionable } from '../domain/repair-coverage.js';
@@ -79,14 +79,16 @@ export interface RecordedReviewEntry {
   readonly round: Pick<ReviewRound, 'number' | 'startedAt'>;
 }
 
-function recordedReviewEntry(mission: Mission, head: string | null): RecordedReviewEntry | null {
+function recordedReviewEntry(mission: Mission, readHead: () => string | null): RecordedReviewEntry | null {
   const { review } = mission;
-  if (!head || mission.status !== 'review' || !review || reviewPreparationNeeded(mission) || currentReviewIntervention(review)) { return null; }
+  if (mission.status !== 'review' || !review || reviewPreparationNeeded(mission) || currentReviewIntervention(review)) { return null; }
   const round = currentReviewRound(review);
   if (round.phase !== 'reviewing' || round.decision || !round.reviewerPolicy) { return null; }
-  const revision = changeRevision(head);
+  // Only a complete publication on the stored policy revision could
+  // avoid a launch. Confirm that exact revision is still checked out.
+  const { revision } = round.reviewerPolicy;
   const recorded = reconcileReviewerPublications(review, revision);
-  if (!recorded || recorded.kind === 'pending') { return null; }
+  if (!recorded || recorded.kind === 'pending' || readHead() !== revision) { return null; }
   const selected = generalReviewers(round.reviewerPolicy);
   const approver = currentRevisionApprovals(review, revision).find(result => selected.includes(result.agentFamily));
   return { kind: recorded.kind, revision, reviewer: approver?.agentFamily ?? round.reviewer, round };
@@ -98,7 +100,7 @@ export async function readRecordedReviewEntry(ports: Pick<ReviewLoopPorts, 'miss
   if (state?.phase !== 'reviewing') { return null; }
   const loaded = await ports.missionStore?.load(missionId(state.slug));
   if (loaded?.kind !== 'found') { return null; }
-  const recorded = recordedReviewEntry(loaded.mission, ports.preReview.head());
+  const recorded = recordedReviewEntry(loaded.mission, () => ports.preReview.head());
   return recorded && recorded.round.number === state.round && recorded.round.startedAt === state.startedAt ? recorded : null;
 }
 
@@ -112,7 +114,7 @@ export async function selectReviewEntry(request: ReviewerSelectionRequest & { pe
 
 async function reviewerRouteIssue(mission: Mission, round: ReturnType<typeof currentReviewRound>,
   checkout: ReviewEntryCheckout, preparation: boolean, head: () => string | null): Promise<string | null> {
-  if (!preparation && recordedReviewEntry(mission, head())) { return null; }
+  if (!preparation && recordedReviewEntry(mission, head)) { return null; }
   let detail: string;
   try {
     const routing = checkout.routing();

@@ -58,6 +58,8 @@ export interface AttentionObservation {
    * item from the next.
    */
   readonly progress: string;
+  /** Work actually changed since a successful dispatch, excluding assignment rewrites. */
+  readonly retryProgress?: string;
 }
 
 /** What a fresh recovery agent is told. Not a root cause — evidence. */
@@ -256,14 +258,20 @@ export function observationFromAttention(item: AttentionItem, headSha: string | 
     workingDetail: card.currentWork
       ? `${card.currentWork.phase} — ${card.currentWork.summary} (${card.currentWork.freshness}, ${card.currentWork.updatedAt})`
       : null,
-    progress: attentionProgress(card, item.action, headSha),
+    progress: attentionProgress(card, item.action, headSha, card.missionVersion),
+    // Relaunching the same implementer records a new Mission version even if
+    // the worker immediately fails. Retain the version for admission and
+    // judgment, but only changed work warrants another automatic retry.
+    retryProgress: item.action?.kind === 'active:execute' && item.reason.kind === 'blocking'
+      ? JSON.stringify([attentionProgress(card, item.action, headSha), card.agent, card.checkpointEvidence])
+      : undefined,
   };
 }
 
-function attentionProgress(card: MissionCard, action: AttentionAction | null, headSha: string | null): string {
+function attentionProgress(card: MissionCard, action: AttentionAction | null, headSha: string | null, version?: number): string {
   return [
       card.lane,
-      card.missionVersion ?? '-',
+      version ?? '-',
       card.gate,
       card.reviewRound ?? '-',
       card.reviewPhase ?? '-',

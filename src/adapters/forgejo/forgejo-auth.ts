@@ -1,7 +1,7 @@
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import * as fs from 'fs';
-import * as http from 'http';
+import type * as http from 'node:http';
 import * as os from 'os';
 import * as path from 'path';
 import type { IncomingMessage } from 'http';
@@ -164,9 +164,9 @@ export interface AvailabilityRequest {
 export type HttpRequestFn = (url: string | URL, options: http.RequestOptions, callback: (res: AvailabilityResponse) => void) => AvailabilityRequest;
 
 /** @param {string} [url='http://localhost:3300'] @param {{request?: Function, timeout?: number}} [options] @returns {Promise<boolean>} */
-function forgejoAvailable(url: string | undefined = undefined, options: { request?: HttpRequestFn; timeout?: number; configuration?: ParallixConfiguration } = {}): Promise<boolean> {
-  if (options.configuration?.forgejo.unavailableForTests && !options.request) { return Promise.resolve(false); }
-  const { request = http.request, timeout = HTTP_REQUEST_TIMEOUT } = options;
+async function forgejoAvailable(url: string | undefined = undefined, options: { request?: HttpRequestFn; timeout?: number; configuration?: ParallixConfiguration } = {}): Promise<boolean> {
+  if (options.configuration?.forgejo.unavailableForTests && !options.request) { return false; }
+  const { request = (await import('node:http')).request, timeout = HTTP_REQUEST_TIMEOUT } = options;
   const targetUrl = new URL(url ?? options.configuration?.forgejo.url ?? 'http://localhost:3300');
   return new Promise((resolve) => {
     const req = request(targetUrl, { method: 'GET', timeout }, (res: AvailabilityResponse) => {

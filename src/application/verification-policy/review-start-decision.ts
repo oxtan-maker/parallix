@@ -142,38 +142,40 @@ function loadPolicy(ports: ReviewStartPolicyPorts, expectedHash?: string): Polic
   }
 }
 
-/** Selection and observation elect a missing pin; a preview never stores one. */
-type PinSource = ReviewStartPolicyPorts['writer']['resolveReviewEntryPin'];
+type EvaluationMode = 'start' | 'select' | 'preview';
 
-const electPin = (ports: ReviewStartPolicyPorts): PinSource => input => ports.writer.resolveReviewEntryPin(input);
-
-async function resolvePin(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
-  changeIdentity: string | null, pinSource: PinSource): Promise<{ readonly pin: ReviewEntryPin | null;
-    readonly initialLoad?: PolicyLoadOutcome; readonly failure?: ReviewStartFailure }> {
-  let initialLoad: PolicyLoadOutcome | undefined;
+async function resolvePin(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts, mode: EvaluationMode) {
+  const scope = { missionId: facts.missionId, repositoryId: ports.repositoryId };
+  const initialLoad = loadPolicy(ports);
+  const failed = (error: unknown, changeIdentity: string | null) => ({
+    pin: null, changeIdentity, initialLoad,
+    failure: { kind: 'writer-failure' as const, message: error instanceof Error ? error.message : String(error) },
+  });
+  // An existing Mission pin selects the artifact across repairs and rebases.
+  // Every durable action start still records its own change identity.
+  if (mode !== 'start') {
+    try {
+      const pin = await ports.writer.readReviewEntryPin(scope);
+      if (pin) { return { pin, changeIdentity: null, initialLoad }; }
+    } catch (error) { return failed(error, null); }
+  }
+  const changeIdentity = ports.identity.changeIdentity(facts.revision, ports.targetBranch);
   let artifactSha256: string | null = null;
   let failureReason: ReviewStartFailure | null = null;
-  initialLoad = loadPolicy(ports);
   if ('failure' in initialLoad) { failureReason = initialLoad.failure; }
   else if (initialLoad.loaded.kind === 'fixed') { failureReason = artifactFailure(initialLoad.loaded.reason); }
   else { artifactSha256 = initialLoad.loaded.hash; }
-  const candidate: ReviewEntryPinInput = {
-    missionId: facts.missionId, repositoryId: ports.repositoryId, changeIdentity,
-    artifactSha256, failureReason,
-  };
+  const candidate: ReviewEntryPinInput = { ...scope, artifactSha256, failureReason, changeIdentity };
   try {
-    return { pin: await pinSource(candidate), ...(initialLoad ? { initialLoad } : {}) };
-  } catch (error) {
-    return { pin: null, ...(initialLoad ? { initialLoad } : {}), failure: {
-      kind: 'writer-failure', message: error instanceof Error ? error.message : String(error),
-    } };
-  }
+    const pin = mode === 'preview' ? reviewEntryPin(candidate) : await ports.writer.resolveReviewEntryPin(candidate);
+    return { pin, changeIdentity, initialLoad };
+  } catch (error) { return failed(error, changeIdentity); }
 }
 
 /** The pin fixes the artifact a mission entered review under. */
 function pinEvaluation(context: EvaluationContext,
   resolved: Awaited<ReturnType<typeof resolvePin>>): PolicyEvaluation | undefined {
-  if (resolved.failure) { return fallback(context, resolved.failure); }
+  if ('failure' in resolved && resolved.failure) { return fallback(context, resolved.failure); }
   const pin = resolved.pin;
   if (pin?.failureReason) { return fallback(context, pin.failureReason, pin.artifactSha256); }
   return undefined;
@@ -210,7 +212,7 @@ async function evaluateWithPolicy(context: EvaluationContext, resolved: Awaited<
   const pinned = resolved.pin?.artifactSha256 ?? null;
   const outcome = resolved.pin
     ? loadPolicy(ports, pinned ?? undefined)
-    : resolved.initialLoad ?? loadPolicy(ports);
+    : resolved.initialLoad;
   if ('failure' in outcome) { return fallback(context, outcome.failure, pinned); }
   const loaded = outcome.loaded;
   if (loaded.kind === 'fixed') { return fallback(context, artifactFailure(loaded.reason), pinned); }
@@ -224,11 +226,10 @@ async function evaluateWithPolicy(context: EvaluationContext, resolved: Awaited<
 
 /** The one policy evaluator used by selection, preview and durable observation. */
 async function evaluatePolicy(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
-  signal: AbortSignal, pinSource: PinSource = electPin(ports)): Promise<PolicyEvaluation | null> {
+  signal: AbortSignal, mode: EvaluationMode): Promise<PolicyEvaluation | null> {
   if (signal.aborted) { return null; }
-  const changeIdentity = ports.identity.changeIdentity(facts.revision, ports.targetBranch);
-  const context = { facts, ports, changeIdentity };
-  const resolved = await resolvePin(facts, ports, changeIdentity, pinSource);
+  const resolved = await resolvePin(facts, ports, mode);
+  const context = { facts, ports, changeIdentity: resolved.changeIdentity };
   if (signal.aborted) { return null; }
   return pinEvaluation(context, resolved) ?? await evaluateWithPolicy(context, resolved, signal);
 }
@@ -242,7 +243,7 @@ function unknownEvaluation(failure: ReviewStartFailure): PolicyEvaluation {
 async function buildDecision(input: VerificationActionStartFacts, ports: ReviewStartPolicyPorts,
   signal: AbortSignal): Promise<ReviewStartDecisionInput | null> {
   try {
-    const concluded = await evaluatePolicy(input, ports, signal);
+    const concluded = await evaluatePolicy(input, ports, signal, 'start');
     return concluded && decisionInput(input, ports, concluded);
   } catch (error) {
     if (!input.selectionFailure) { throw error; }
@@ -256,7 +257,7 @@ function unusable(ports: ReviewStartPolicyPorts, failure: ReviewStartFailure): P
 }
 
 async function selectAction(facts: PolicyEvaluationFacts, ports: ReviewStartPolicyPorts,
-  pinSource: PinSource): Promise<PolicySelection> {
+  mode: 'select' | 'preview'): Promise<PolicySelection> {
   const controller = new AbortController();
   const lost = { kind: 'observation-timeout' as const, message: `policy selection exceeded ${REVIEW_START_OBSERVATION_DEADLINE_MS} ms` };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -265,11 +266,11 @@ async function selectAction(facts: PolicyEvaluationFacts, ports: ReviewStartPoli
     timer.unref?.();
   });
   try {
-    const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal, pinSource), timeout]);
+    const concluded = await Promise.race([evaluatePolicy(facts, ports, controller.signal, mode), timeout]);
     if (concluded === null) { return unusable(ports, lost); }
     const selection: PolicySelection = 'action' in concluded ? concluded
       : { action: concluded.recommendedAction, failure: concluded.failureReason };
-    return facts.integrationTestsMissing && selection.action === 'human' ? { ...selection, action: 'tests' } : selection;
+    return selection.action === 'human' && facts.integrationTestsMissing ? { ...selection, action: 'tests' } : selection;
   } catch (error) { return unusable(ports, policyException(error)); }
   finally { if (timer !== undefined) { clearTimeout(timer); } }
 }
@@ -280,7 +281,7 @@ async function selectAction(facts: PolicyEvaluationFacts, ports: ReviewStartPoli
  */
 export async function selectPolicyAction(facts: PolicyEvaluationFacts,
   ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
-  return await selectAction(facts, ports, electPin(ports));
+  return await selectAction(facts, ports, 'select');
 }
 
 /**
@@ -290,8 +291,7 @@ export async function selectPolicyAction(facts: PolicyEvaluationFacts,
  */
 export async function previewPolicyAction(facts: PolicyEvaluationFacts,
   ports: ReviewStartPolicyPorts): Promise<PolicySelection> {
-  return await selectAction(facts, ports,
-    async input => await ports.writer.readReviewEntryPin(input) ?? reviewEntryPin(input));
+  return await selectAction(facts, ports, 'preview');
 }
 
 /** Select the concurrent tree through the same mission pin, artifact identity and timeout boundary as action choice. */
@@ -306,7 +306,7 @@ export async function selectPolicyRound(facts: PolicyEvaluationFacts,
   });
   try {
     const selected = await Promise.race([(async () => {
-      const concluded = await evaluatePolicy(facts, ports, controller.signal);
+      const concluded = await evaluatePolicy(facts, ports, controller.signal, 'select');
       if (!concluded) { return null; }
       return { plan: concluded.failureReason || concluded.recommendedAction === null
         || concluded.recommendedAction === 'repair-tests' ? null : concluded.roundPlan,

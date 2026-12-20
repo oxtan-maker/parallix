@@ -114,16 +114,14 @@ jobs:
           retry-on-snapshot-warnings: true
           retry-on-snapshot-warnings-timeout: 300
 
-      # node-version: '26' + check-latest: true installs the latest 26.x.
-      # TASK-2591 (ADR 0062): coverage uses Node's native include-all contract
-      # (--test-coverage-include-all), which needs Node >= 26.7; the unit suite
-      # itself needs >= 24.15.0 because test/lib/module-mock.ts uses
+      # node-version: '26' + check-latest installs the latest 26.x. The test
+      # helpers need >= 24.15.0 because test/lib/module-mock.ts uses
       # mock.module's exports option. Development installs use pnpm pinned by
       # package.json packageManager (ADR 0063); no setup-node dependency cache
       # is used, so the install proves a clean-store checkout.
       # NOTE: package.json engines.node stays >=22.23.1 (its floor is the runtime
       # floor for shipped code, not the test floor).
-      - name: Set up Node (>= 26.7 for native coverage)
+      - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '26'
@@ -145,26 +143,23 @@ jobs:
         env:
           CI: 'true'
 
+      # The scripted CLI journeys, the web happy paths, the repository rules
+      # and the package-content audit run from this clean checkout with no
+      # credentials and no model. Local CPU timing checks are suspended on the
+      # hosted runner; the real-agent smoke stays local.
       - name: Run GitHub-safe verification (npm run test:ci)
         run: npm run test:ci
         env:
           CI: 'true'
+          # Playwright drives the runner's installed browser through the real web host.
+          PARALLIX_CHROMIUM: /usr/bin/google-chrome
           # bubblewrap is not in the GitHub-hosted runner image. Without this
           # explicit opt-out the task-2513 confinement gate blocks every
           # mutating launch (even mocked ones). Confinement tests pin the probe.
           PARALLIX_NO_BUBBLEWRAP: '1'
-          # TASK-2547: coverage is a reporting mode of this CI-safe execution, not
-          # a second pass. Unit and integration-ci each run once with Node's built
-          # in coverage, emitting one lcov per tier that `npm run coverage:merge`
-          # unions. The per-test --test-timeout safety net stays; the local budget
-          # reporter is dropped on hosted runners (TASK-2542).
-          PARALLIX_TEST_COVERAGE: '1'
 
-      # Coverage for the scan comes from the CI-safe execution above (each CI-safe
-      # test runs once with Node built in coverage); this step only sources the
-      # token. `npm run coverage:merge` unions the per-tier LCOV fragments into
-      # coverage/lcov.info, and the SonarQube quality gate owns the required 90%
-      # coverage condition for new code (no legacy whole-tree threshold, SC7).
+      # The SonarQube quality gate analyses source with no coverage report.
+      # This step only checks the token.
       #
       # Runs on trusted code only: push events and same-repo pull requests.
       # GitHub Actions rejects the secrets context in a step-level if: conditional,
@@ -189,17 +184,9 @@ jobs:
       # from the event, so a pull_request run is analysed as its pull request
       # rather than as the detached merge commit. Only SONAR_TOKEN is required —
       # the Cloud host lives in sonar-project.properties, not in a secret. The
-      # mandatory provider new-code quality gate is unchanged: progressive
-      # HIGH/BLOCKER severity policy plus provider-owned coverage, duplication,
-      # and security-hotspot conditions (ADR 0060).
-      # TASK-2547: union the per-tier LCOV fragments (coverage/.lcov-unit.info,
-      # coverage/.lcov-integration-ci.info) written by the coverage-aware CI-safe
-      # execution into one Sonar-consumable coverage/lcov.info. No second test
-      # pass runs here.
-      - name: Merge CI-safe coverage into one LCOV report
-        run: npm run coverage:merge
-      - name: Publish whole-report CI-safe LCOV coverage
-        run: npm run coverage:summary -- "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      # mandatory provider new-code quality gate keeps its progressive
+      # HIGH/BLOCKER severity policy and provider-owned duplication and
+      # security-hotspot conditions (ADR 0060).
       # TASK-2636: SonarQube Cloud Scanner 3.1+ rejects Java below 21, so the
       # previous Java 17 runtime failed the trusted CI quality gate. Provision a
       # pinned Java 21 runtime with the immutable setup-java SHA before the

@@ -5,7 +5,8 @@ import type { ParallixConfiguration } from '../../../application/ports/configura
 import type { MissionTerminalCapability } from '../../../application/ports/mission-terminal.js';
 import type { RecordedOutputRenderer } from '../../../application/ports/recorded-output-renderer.js';
 import { createMissionTerminalService } from '../../../application/mission-terminal.js';
-import { observeRepositoryIdentity } from '../../git/repository-identity.js';
+import type { RepositoryWorktree } from '../../git/worktree.js';
+import { observeRepositoryIdentity, repositoryIdentityFromWorktrees } from '../../git/repository-identity.js';
 import type { RepositoryId } from '../../../domain/repository.js';
 import { canonicalMissionRepositoryKey } from '../../filesystem/mission-repository-key.js';
 import { resolveWorktree } from '../../filesystem/mission-utils.js';
@@ -20,9 +21,9 @@ export interface ResolvedMissionRepository {
   readonly key: string;
 }
 
-/** Resolve the canonical root, identity and terminal key of any checkout once; this reads Git. */
-export function resolveMissionRepository(checkout: string): ResolvedMissionRepository {
-  const { id, historyRoot } = observeRepositoryIdentity(checkout);
+/** Derive identity and history together from the caller’s topology or one Git read. */
+export function resolveMissionRepository(checkout: string, entries?: readonly RepositoryWorktree[]): ResolvedMissionRepository {
+  const { id, historyRoot } = entries ? repositoryIdentityFromWorktrees(checkout, entries) : observeRepositoryIdentity(checkout);
   return { root: historyRoot, id, key: canonicalMissionRepositoryKey(historyRoot) };
 }
 

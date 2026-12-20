@@ -58,6 +58,8 @@ export interface StartAgentOptions {
    * child and reports that completion without starting a fallback agent.
    */
   authoritativeCompletion?: () => boolean | Promise<boolean>;
+  /** A recorded operator stop ends this assignment even when the provider exits unsuccessfully. */
+  readContractBlocker?: () => Promise<import('../../domain/rebound-policy.js').InvalidContractBlocker | undefined>;
   slug?: string | null;
   role?: string | null;
   detectLimitHitFn?: typeof detectLimitHit;
@@ -75,6 +77,8 @@ export interface StartAgentOptions {
   /** Detach concurrent non-interactive work from the controller's stdin. */
   stdinPolicy?: 'inherit' | 'ignore';
   launchAgentFn?: AgentLauncher;
+  /** Repair accounting needs the actual exit when no fallback remains. */
+  returnFailedExitOnExhaustion?: boolean;
   assertAgentSupportedFn?: typeof assertAgentSupported;
   /**
    * Board fire-and-forget dispatch: unref the launched child (and its pipes)
@@ -168,4 +172,4 @@ export type PreparedLaunch = {
 };
 
 
-export type LaunchVerdict = { kind: 'continue' } | { kind: 'return'; invocation: AgentInvocation | null | undefined; result: AgentProcessResult };
+export type LaunchVerdict = { kind: 'continue'; failedExit?: boolean } | { kind: 'return'; invocation: AgentInvocation | null | undefined; result: AgentProcessResult };

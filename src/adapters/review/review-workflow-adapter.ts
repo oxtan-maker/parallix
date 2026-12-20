@@ -11,7 +11,7 @@ import type { MissionStore } from '../../application/domain-ports.js';
 import type { ReviewMutationWorkflowContext, ReviewReadOnlyWorkflowContext, ReviewWorkflowContext, ReviewWorkflowPort } from '../../application/ports/review-workflow.js';
 import { ReviewRoundUseCase, reconcileInterruptedReviewPreparation } from '../../application/review-round-use-case.js';
 import type { ReviewLoopPorts, ReviewRoundEntryPort, StartReviewRound } from '../../application/ports/review-round.js';
-import { flagValue, readTextFlag, type ReadUtf8File } from './review-cli-flags.js';
+import { flagValue, reviewWorkflowInput, readTextFlag, type ReadUtf8File } from './review-cli-flags.js';
 import { createEvent } from './review-events.js';
 import type { ReviewLoopBindings } from './review-loop.js';
 import { continueReviewClearsIntervention, continueReviewInvalidatesBlocker, closeMissionPr, commentRound, pushRound, readComments, reconcileInterruptedReviewPreparationHandler, showReviewStatus, submitForReview, submitReviewRound, verifyReview } from './review-commands.js';
@@ -51,6 +51,8 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
     resolveExecutionContextFn?: (_slug: string, _root: string) => MissionExecutionContextResolution;
     readFileSync?: ReadUtf8File;
     operatorInvocation?: boolean;
+    reviewInput?: import('../../application/ports/workflow-operation.js').ReviewInput;
+    reviewLoop?: ConstructorParameters<typeof ReviewRoundUseCase>[1];
     inferSlugFn?: typeof inferSlug; log?: (_msg: string) => void; error?: (_msg: string) => void;
     /** The invocation's error channel: a nested dispatcher's capture rides it so a published refusal is retained (PX-0109). */
     errorFn?: (_msg: string) => void; exit?: (_code: number) => void;
@@ -101,7 +103,7 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
   async verify(context: ReviewReadOnlyWorkflowContext): Promise<void> { const o = context.options as typeof this._defaults; await (o.verifyReviewFn || verifyReview)(context.slug, context.args.includes('--no-gate'), { ...o }); }
   async submit(context: ReviewMutationWorkflowContext): Promise<void> {
     const o = context.options as typeof this._defaults;
-    await (o.submitForReviewFn || submitForReview)(context.slug, context.args.includes('--no-gate'), { ...o, executionContext: context.executionContext });
+    await (o.submitForReviewFn || submitForReview)(context.slug, o.reviewInput?.noGate ?? context.args.includes('--no-gate'), { ...o, executionContext: context.executionContext });
   }
   async push(context: ReviewMutationWorkflowContext): Promise<void> { const o = context.options as typeof this._defaults; await (o.pushRoundFn || pushRound)(context.slug, { ...o, executionContext: context.executionContext, implementer: flagValue(context.args, '--implementer') ?? undefined, force: context.args.includes('--force') }); }
   async enter(context: ReviewMutationWorkflowContext): Promise<void> {
@@ -121,11 +123,17 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
   }
   private roundRequest(context: ReviewMutationWorkflowContext): Omit<StartReviewRound, 'isContinue'> {
     const options = context.options as typeof this._defaults;
-    const poll = flagValue(context.args, '--poll-timeout-seconds');
+    const input = options.reviewInput ?? reviewWorkflowInput(context.args);
     const operatorInvocation = options.operatorInvocation === true;
-    const operatorActor = flagValue(context.args, '--actor')
+    const operatorActor = input.actorName
       ?? (operatorInvocation ? operatorFromGit(context.executionContext, options.run) : undefined);
-    return { slug: context.slug, implementer: flagValue(context.args, '--implementer') ?? undefined, reviewer: flagValue(context.args, '--reviewer') ?? undefined, focus: flagValue(context.args, '--focus') ?? 'all', actionLimit: resolveReviewActionLimit(context.executionContext.missionWorktree), dryRun: context.args.includes('--dry-run'), reset: context.args.includes('--reset'), verbose: context.args.includes('--verbose'), pollTimeoutSeconds: poll ? Number.parseInt(poll, 10) : null, executionContext: context.executionContext, operatorInvocation, operatorActor };
+    return {
+      slug: context.slug, implementer: input.implementer, reviewer: input.reviewer, focus: input.focus ?? 'all',
+      actionLimit: resolveReviewActionLimit(context.executionContext.missionWorktree),
+      dryRun: context.args.includes('--dry-run'), reset: input.reset, verbose: input.verbose,
+      pollTimeoutSeconds: input.pollTimeout ? Number.parseInt(input.pollTimeout, 10) : null,
+      executionContext: context.executionContext, operatorInvocation, operatorActor,
+    };
   }
   private roundUseCase(context: ReviewMutationWorkflowContext, helperExit?: (_code: number) => never): ReviewRoundUseCase {
     const o = context.options as typeof this._defaults;
@@ -175,7 +183,7 @@ export class ReviewWorkflowAdapter implements ReviewWorkflowPort {
         (o.exit || process.exit)(1);
       },
     };
-    return new ReviewRoundUseCase(port);
+    return new ReviewRoundUseCase(port, o.reviewLoop);
   }
   async comment(context: ReviewMutationWorkflowContext): Promise<void> { const o = context.options as typeof this._defaults; const message = readTextFlag(context.args, '--comment', '--comment-file', 'comment', o); if (!message) { (o.error || fmt.log.plainError)(fmt.status('FAIL', '--comment requires text via --comment "<text>" or --comment-file <path>.')); (o.exit || process.exit)(1); return; } await (o.commentRoundFn || commentRound)(context.slug, message, { ...o, executionContext: context.executionContext }); }
   async readComments(context: ReviewReadOnlyWorkflowContext): Promise<void> { const o = context.options as typeof this._defaults; await (o.readCommentsFn || readComments)(context.slug, o); }

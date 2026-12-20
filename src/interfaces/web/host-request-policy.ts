@@ -13,7 +13,7 @@ export const WEB_CSRF_HEADER = 'x-px-csrf';
  * packaged assets the host serves from its own allowlist, so the board renders
  * them with no network font source (ADR 0054, TASK-2773.11). Every other
  * directive stays exactly as written, and the packaged-font contract in
- * test/unit/interfaces/web/web-font-bundle.cases.ts pins the whole string.
+ * test/e2e/presentation/package-content.test.ts serves the packaged fonts through it.
  */
 export const PROTECTION_HEADERS = {
   'content-security-policy':

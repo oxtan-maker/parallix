@@ -14,7 +14,7 @@ import { resolveReviewBaseline } from '../../application/review-baseline.js';
 import { assembleStagePrompt } from '../assets/runtime-assets.js';
 import { resolvePromptConfiguration } from '../config/product-config.js';
 import { loadRepositoryGates } from '../config/repository-gates.js';
-import { declaredGateEvidenceFile, declaredGateEvidenceKey, resolveCandidateHeadRevision, GATE_RESULT_FILE_NAME, GATE_PREPARATION_REUSE_FILE_NAME } from '../verification/gate-result-record.js';
+import { declaredGateEvidenceFile, tryDeclaredGateEvidenceKey, resolveCandidateHeadRevision, GATE_RESULT_FILE_NAME, GATE_PREPARATION_REUSE_FILE_NAME } from '../verification/gate-result-record.js';
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import { resolveArtifactDir } from './review-artifacts.js';
 
@@ -143,13 +143,12 @@ function renderReceiptBlock(record: { command: string; exitCode: number; recorde
 }
 
 /**
- * Read the gate-result artifact for this repository's mission, keyed by the
- * evidence identity and the explicit slug; null when absent or unreadable —
- * reading must never throw (PX-0109).
+ * Read by repository and slug, returning null for missing or unreadable evidence (PX-0109).
  */
-function readGateResultRecord(root: string, slug: string, configuration?: ParallixConfiguration): { command: string; exitCode: number; recordedAt: string; executedCommands?: string[]; reusedCommands?: string[] } | null {
+function readGateResultRecord(repoKey: string | null, slug: string, configuration?: ParallixConfiguration): { command: string; exitCode: number; recordedAt: string; executedCommands?: string[]; reusedCommands?: string[] } | null {
+  if (!repoKey) { return null; }
   try {
-    const raw = JSON.parse(fs.readFileSync(declaredGateEvidenceFile(declaredGateEvidenceKey(root), slug, GATE_RESULT_FILE_NAME, { configuration }), 'utf8')) as Record<string, unknown>;
+    const raw = JSON.parse(fs.readFileSync(declaredGateEvidenceFile(repoKey, slug, GATE_RESULT_FILE_NAME, { configuration }), 'utf8')) as Record<string, unknown>;
     if (!raw || typeof raw !== 'object') { return null; }
     if (typeof raw.command !== 'string' || typeof raw.exitCode !== 'number') { return null; }
     const nonEmptyCommands = (value: unknown): string[] | undefined => Array.isArray(value)
@@ -171,9 +170,10 @@ function readGateResultRecord(root: string, slug: string, configuration?: Parall
  * own artifact beside the recorded history, keyed like the receipt. Returns
  * null when absent or unreadable; reading must never throw.
  */
-function readDeclaredGatePreparationReuse(root: string, slug: string, configuration?: ParallixConfiguration): { reusedCommands: string[]; source?: 'recorded' | 'document'; candidateRevision?: string } | null {
+function readDeclaredGatePreparationReuse(repoKey: string | null, slug: string, configuration?: ParallixConfiguration): { reusedCommands: string[]; source?: 'recorded' | 'document'; candidateRevision?: string } | null {
+  if (!repoKey) { return null; }
   try {
-    const raw = JSON.parse(fs.readFileSync(declaredGateEvidenceFile(declaredGateEvidenceKey(root), slug, GATE_PREPARATION_REUSE_FILE_NAME, { configuration }), 'utf8')) as Record<string, unknown>;
+    const raw = JSON.parse(fs.readFileSync(declaredGateEvidenceFile(repoKey, slug, GATE_PREPARATION_REUSE_FILE_NAME, { configuration }), 'utf8')) as Record<string, unknown>;
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.reusedCommands)) { return null; }
     const reusedCommands = raw.reusedCommands.filter((command): command is string => typeof command === 'string' && command.length > 0);
     if (reusedCommands.length === 0) { return null; }
@@ -352,13 +352,13 @@ function boundCompletedControlsBlock(lines: string[], retention: number[]): stri
 
 export function buildCompletedControlsBlock(missionPath: string, slug: string, repoRoot?: string, configuration?: ParallixConfiguration, recordedGates?: readonly string[]): string {
   const root = repoRoot || process.cwd();
-
   let missionContent = '';
   try { missionContent = fs.readFileSync(missionPath, 'utf8'); } catch { missionContent = ''; }
 
-  const record = readGateResultRecord(root, slug, configuration);
+  const repoKey = tryDeclaredGateEvidenceKey(root);
+  const record = readGateResultRecord(repoKey, slug, configuration);
   const declared = parseDeclaredGateCommands(missionContent);
-  const preparationReuse = readDeclaredGatePreparationReuse(root, slug, configuration);
+  const preparationReuse = readDeclaredGatePreparationReuse(repoKey, slug, configuration);
   const candidateRevision = resolveCandidateHeadRevision(root);
   let configured = { preHandoff: [], preReview: [] } as { preHandoff: { key: string; command: string }[]; preReview: { key: string; command: string }[] };
   try {

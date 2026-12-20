@@ -7,7 +7,7 @@ import type { ExternalTaskRef } from '../../domain/external-task.js';
 import type { MissionLabel } from '../../domain/mission.js';
 import type { RepositoryId } from '../../domain/repository.js';
 import type { ExecutionActivityActor } from '../../domain/execution-activity.js';
-import type { WorkflowActor } from '../ports/workflow-operation.js';
+import type { LifecycleInput, WorkflowActor } from '../ports/workflow-operation.js';
 
 // ---------------------------------------------------------------------------
 // BoardCommandRequest — typed request for a board operation
@@ -68,9 +68,11 @@ export type BoardCommandPayload =
     readonly expectedVersion?: MissionVersion;
   };
 
-export interface BoardCommandRequest {
+export interface BoardCommandRequest extends LifecycleInput {
   readonly operationId: string;
   readonly requestKey?: string;
+  /** A direct draft takes its base from the caller's checkout. */
+  readonly draftFromCaller?: true;
   /** Trusted CLI input, never exposed by the web request schema. */
   readonly invocation?: import('../ports/workflow-operation.js').WorkflowInvocation;
   readonly kind: BoardCommandKind;

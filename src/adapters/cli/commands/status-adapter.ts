@@ -1,111 +1,17 @@
 import { projectStatusMissionData } from './status-mission-data.js';
-import type { ParallixConfiguration } from "../../../application/ports/configuration.js";
-/** Concrete implementations of the focused status ports.
- * Wires existing git, backlog, forgejo, agents, and board-projection adapters
- * into the focused status ports owned by the application layer. */
-
 import type {
   StatusBoardPort,
   StatusGitPort,
   StatusPrPort,
-  StatusAgentPort,
-  StatusStaleWorktreesPort,
   StatusMissionData,
   StatusPrInfo,
-  StatusStaleWorktree,
-  StatusAgentEntry,
   StatusRebaseInfo,
 } from '../../../application/ports/cli-workflows.js';
-import { detectRebaseState, getCurrentBranch, getUncommittedCount, getLastThreeCommits, run } from '../../git/git.js';
-import {
-  extractSlugFromBranch,
-  inferSlug,
-  missionBranchName,
-} from '../../filesystem/mission-utils.js';
-import { ConcreteAgentReadAdapter } from '../../backlog/concrete-agent-read-adapter.js';
-import { knownAgentFamiliesFromConfig } from '../../agents/known-agent-families.js';
-import { readAgentConfig } from '../../agents/agent-config.js';
-import type { AgentBlocklistRepository } from '../../../application/ports/agent-blocklist.js';
-import type { AgentFamily } from '../../../domain/agents.js';
+import { detectRebaseState, getCurrentBranch } from '../../git/git.js';
+import { inferSlug, missionBranchName } from '../../filesystem/mission-utils.js';
 import { getPrStatus } from '../../review/review-adapter.js';
 import type { BoardProjectionBuilder } from '../../../application/projections/board-readers.js';
-import { missionId } from '../../../domain/mission.js';
-import type { RepositoryId } from '../../../domain/repository.js';
-import type { MissionStore } from '../../../application/domain-ports.js';
 import type { MissionId } from '../../../domain/mission.js';
-
-function parseWorktreeList(porcelain: string) {
-  const entries: { path: string; branch: string | null }[] = [];
-  let current: { path: string; branch: string | null } | null = null;
-
-  for (const line of porcelain.split('\n')) {
-    if (!line.trim()) {
-      if (current) { entries.push(current); current = null; }
-      continue;
-    }
-    if (line.startsWith('worktree ')) {
-      if (current) { entries.push(current); }
-      current = { path: line.slice('worktree '.length).trim(), branch: null };
-      continue;
-    }
-    if (line.startsWith('branch ') && current) {
-      current.branch = line.slice('branch '.length).trim();
-    }
-  }
-  if (current) { entries.push(current); }
-  return entries;
-}
-
-async function findStaleMissionWorktrees(opts: {
-  gitRun: typeof run;
-  rootDir: string;
-  primaryWorktree: string | null;
-  missionStore?: Pick<MissionStore, 'load'>;
-  repositoryId?: RepositoryId;
-}): Promise<StatusStaleWorktree[]> {
-  const result = opts.gitRun('git', ['-C', opts.rootDir, 'worktree', 'list', '--porcelain']);
-  if (result.status !== 0) { return []; }
-
-  const worktrees = parseWorktreeList(result.stdout);
-  // Git reports the owning checkout first, even when invoked from a linked
-  // worktree. Derive it from this same repository-scoped observation.
-  const primary = opts.primaryWorktree ?? worktrees[0]?.path;
-  const entries = await Promise.all(worktrees
-    .filter(entry => entry.path !== primary)
-    .map(async entry => {
-      const branchRef = entry.branch || '';
-      const slug = extractSlugFromBranch(branchRef.replace(/^refs\/heads\//, ''), opts.rootDir);
-      if (!slug) { return null; }
-      const base = { slug, path: entry.path, branch: branchRef };
-      try {
-        const loaded = await opts.missionStore?.load(missionId(slug));
-        if (loaded?.kind === 'found') {
-          if (opts.repositoryId && loaded.mission.repositoryId !== opts.repositoryId) {
-            return { ...base, taskStatus: 'unknown', uncertainty: 'Mission not found in this repository' };
-          }
-          if (loaded.mission.status !== 'done') { return null; }
-          return {
-            ...base,
-            taskStatus: loaded.mission.closedAt ? 'closed' : 'done',
-            // Recovery still verifies landing and completes stats/hooks.
-            cleanupCommand: `px integrate ${slug} --recover-landed`,
-          };
-        }
-        return { ...base, taskStatus: 'unknown',
-          uncertainty: loaded?.kind === 'missing' ? 'Mission not found in authoritative store'
-            : `Mission authority unavailable${loaded?.kind === 'unavailable' ? `: ${loaded.reason}` : ''}` };
-      } catch (error) {
-        return { ...base, taskStatus: 'unknown',
-          uncertainty: `Authoritative Mission lookup failed: ${String(error)}` };
-      }
-    }));
-  return entries
-    .filter(Boolean) as StatusStaleWorktree[];
-}
-
-// ---------------------------------------------------------------------------
-// Focused status ports
-// ---------------------------------------------------------------------------
 
 /** Create a concrete StatusBoardPort implementation. */
 export function createStatusBoardAdapter(options: {
@@ -130,7 +36,7 @@ export function createStatusBoardAdapter(options: {
       return inferSlugFn(explicit);
     },
 
-    async getMissionData(slug: string, rootDir: string): Promise<StatusMissionData | null> {
+    async getMissionData(slug: string, rootDir: string, includeHistory = true): Promise<StatusMissionData | null> {
       try {
         // Mission state remains reportable when this is an ad-hoc Mission
         // without a Backlog card.
@@ -146,7 +52,7 @@ export function createStatusBoardAdapter(options: {
         const waveChildren = recorded?.mission.wave && options.loadMissionFn
           ? (await Promise.all(recorded.mission.wave.children.map(id => options.loadMissionFn!(id)))).flatMap(entry => entry ? [entry.mission] : [])
           : [];
-        const verificationHistory = await options.verificationHistoryFn?.(slug.toLowerCase());
+        const verificationHistory = includeHistory ? await options.verificationHistoryFn?.(slug.toLowerCase()) : undefined;
         const data = projectStatusMissionData(recorded, card, slug, rootDir, waveChildren);
         return verificationHistory ? { ...data, verificationHistory } : data;
       } catch { /* projection unavailable */ }
@@ -159,13 +65,9 @@ export function createStatusBoardAdapter(options: {
 export function createStatusGitAdapter(options: {
   readonly getCurrentBranchFn?: () => string;
   readonly detectRebaseStateFn?: (_path: string) => { inProgress: boolean; detached: boolean; unmergedFiles: string[] };
-  readonly getLastThreeCommitsFn?: () => string[];
-  readonly getUncommittedCountFn?: () => number;
 } = {}): StatusGitPort {
   const getCurrentBranchFn = options.getCurrentBranchFn || getCurrentBranch;
   const detectRebaseStateFn = options.detectRebaseStateFn || detectRebaseState;
-  const getLastThreeCommitsFn = options.getLastThreeCommitsFn || getLastThreeCommits;
-  const getUncommittedCountFn = options.getUncommittedCountFn || getUncommittedCount;
 
   return {
     getCurrentBranch(): string {
@@ -185,20 +87,12 @@ export function createStatusGitAdapter(options: {
       } catch { /* ignore transient failures */ }
       return null;
     },
-
-    getLastThreeCommits(): readonly string[] {
-      return getLastThreeCommitsFn();
-    },
-
-    getUncommittedCount(): number {
-      return getUncommittedCountFn();
-    },
   };
 }
 
 /** Create a concrete StatusPrPort implementation. */
 export function createStatusPrAdapter(options: {
-  readonly getPrStatusFn?: (_branch: string, _rootDir?: string) => { exists: boolean; number?: number; state?: string; raw?: string };
+  readonly getPrStatusFn?: (_branch: string, _rootDir?: string) => StatusPrInfo;
   /**
    * The repository being reported on. Without it the provider lookup falls back
    * to `process.cwd()`, so `px status` would consult whichever repo the process
@@ -215,90 +109,8 @@ export function createStatusPrAdapter(options: {
       try {
         return rootDir === undefined ? getPrStatusFn(branch) : getPrStatusFn(branch, rootDir);
       } catch {
-        return { exists: false };
+        return { exists: false, error: 'lookup-failed', raw: 'PR lookup failed' };
       }
-    },
-  };
-}
-
-/**
- * Create a concrete StatusAgentPort implementation.
- *
- * Reads availability exactly as the web board does — the configured agent
- * families and their blocks in the operator database — without spawning any
- * launcher. Whether a family's CLI answers is decided when it is launched.
- */
-export function createStatusAgentAdapter(options: {
-  configuration?: ParallixConfiguration;
-  readonly rootDir: string;
-  /** Null when the operator database is unavailable; status then says so. */
-  readonly blocklistRepo: AgentBlocklistRepository | null;
-  readonly knownAgentFamilies?: readonly AgentFamily[];
-}): StatusAgentPort {
-  const loadConfig = () => readAgentConfig(undefined, { configuration: options.configuration, worktree: options.rootDir });
-  const agents = options.blocklistRepo && new ConcreteAgentReadAdapter({
-    rootDir: options.rootDir,
-    configuration: options.configuration,
-    readAgentConfig: loadConfig,
-    blocklistRepo: options.blocklistRepo,
-    // The effective agent config (the working-tree copy, else the bundled
-    // one), so a repository without its own config still reports families.
-    knownAgentFamilies: options.knownAgentFamilies ?? knownAgentFamiliesFromConfig(loadConfig()),
-  });
-  return {
-    async getAgents(): Promise<readonly StatusAgentEntry[] | null> {
-      if (!agents) { return null; }
-      const availability = await agents.loadAgentAvailability();
-      const blockedRoute = (family: AgentFamily) => availability.find(agent =>
-        agent.route && agent.family === family && agent.block.kind !== 'none');
-      return availability.filter(agent => !agent.route).map(({ family, block, blockRoute }) => {
-        const routeBlock = block.kind === 'none' ? blockedRoute(family) : undefined;
-        const shown = routeBlock ?? { block, blockRoute };
-        return { agent: family, block: shown.block, ...(shown.blockRoute ? { blockRoute: shown.blockRoute } : {}) };
-      });
-    },
-
-    getAgentOverride(): string | undefined {
-      return options.configuration?.agents.override;
-    },
-  };
-}
-
-/** Create a concrete StatusStaleWorktreesPort implementation. */
-export function createStatusStaleWorktreesAdapter(options: {
-  readonly gitRun?: typeof run;
-  readonly missionStore?: Pick<MissionStore, 'load'>;
-  readonly repositoryId?: RepositoryId;
-  readonly detectRebaseStateFn?: (_path: string) => { inProgress: boolean; detached: boolean; unmergedFiles: string[] };
-  readonly primaryWorktree?: string | null;
-} = {}): StatusStaleWorktreesPort {
-  const gitRun = options.gitRun || run;
-  const detectRebaseStateFn = options.detectRebaseStateFn || detectRebaseState;
-
-  return {
-    async findStaleWorktrees(explicitSlug: string | null, rootDir: string): Promise<readonly StatusStaleWorktree[]> {
-      if (explicitSlug) { return []; }
-
-      return findStaleMissionWorktrees({
-        gitRun,
-        rootDir,
-        missionStore: options.missionStore,
-        repositoryId: options.repositoryId,
-        primaryWorktree: options.primaryWorktree ?? null,
-      });
-    },
-
-    getStaleWorktreeRebase(staleWorktrees: readonly StatusStaleWorktree[]): Record<string, StatusRebaseInfo | null> {
-      const rebaseMap: Record<string, StatusRebaseInfo | null> = {};
-      for (const wt of staleWorktrees) {
-        try {
-          const rs = detectRebaseStateFn(wt.path);
-          if (rs.inProgress) {
-            rebaseMap[wt.path] = { inProgress: rs.inProgress, detached: rs.detached, unmergedFiles: rs.unmergedFiles };
-          }
-        } catch { /* ignore disappearing worktrees */ }
-      }
-      return rebaseMap;
     },
   };
 }

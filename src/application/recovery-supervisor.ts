@@ -20,8 +20,6 @@ import type { OperatorJudgmentResult } from './operator-judgment.js';
  *
  * Recovery success is never the agent's own exit status: the next pass re-reads
  * the board, and an item that is gone is the only proof that it was cleared.
- *
- * Application layer: all I/O arrives through the injected port.
  */
 
 export * from './recovery-contract.js';
@@ -87,8 +85,8 @@ function humanActionSummary(observed: AttentionObservation, action: NonNullable<
     : `${observed.missionId} is waiting for you to run ${action.display}. The supervisor never integrates.`;
 }
 
-function actionKey(observed: AttentionObservation): string {
-  return `${observed.action?.kind}@${observed.progress}@${failureFingerprint(observed)}`;
+function actionKey(observed: AttentionObservation, progress = observed.progress): string {
+  return `${observed.action?.kind}@${progress}@${failureFingerprint(observed)}`;
 }
 /**
  * One pass over one attention item: press its action, or recover the mission.
@@ -120,7 +118,8 @@ async function superviseItem(
   if (state?.kind === 'refused') { return settle(run, 'human', state.summary); }
   run.steps.push(`${attentionDetail(observed.reason)} — board offers ${action.display}`);
   // Manual attention has no lifecycle command to press; it goes straight to recovery.
-  if (action.kind !== 'manual' && state?.kind !== 'pressed') {
+  const pressed = run.actions.get(actionKey(observed, observed.retryProgress));
+  if (action.kind !== 'manual' && pressed?.kind !== 'pressed') {
     return pressAdvertisedAction(port, run, observed, action, key, signal);
   }
 
@@ -199,7 +198,7 @@ async function pressAdvertisedAction(
       run.actions.set(key, { kind: 'refused', summary });
       return settle(run, 'human', summary);
     }
-    run.actions.set(key, { kind: 'pressed' });
+    run.actions.set(actionKey(observed, observed.retryProgress), { kind: 'pressed' });
     run.steps.push(`ran ${run.lastAction}`);
   } catch (error) {
     run.steps.push(`${run.lastAction} failed: ${errorText(error)}`);
@@ -209,7 +208,7 @@ async function pressAdvertisedAction(
       run.actions.set(key, { kind: 'retry', attempts });
       return 'watching';
     }
-    run.actions.set(key, { kind: 'pressed' });
+    run.actions.set(actionKey(observed, observed.retryProgress), { kind: 'pressed' });
     run.steps.push(`${run.lastAction} failed ${attempts}/${ACTION_ATTEMPTS} times; recovery may now diagnose it`);
   }
   return 'acted';

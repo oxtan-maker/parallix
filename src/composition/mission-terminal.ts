@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { constants as osConstants } from 'node:os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { missionId } from '../domain/mission.js';
-import { observeRepositoryIdentity } from '../adapters/git/repository-identity.js';
+import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
+import { observeRepositoryIdentity, repositoryIdentityFromWorktrees } from '../adapters/git/repository-identity.js';
 import type { ExecutionActivityIntent } from '../application/recording/execution-activity-recorder.js';
 import type { NativeMissionTerminalIdentity } from '../adapters/process/mission-terminal-identity.js';
 import { resolveConfiguredCredentialRedactor } from '../application/recovery-evidence.js';
@@ -16,7 +17,7 @@ import { terminalHostConfig } from '../adapters/config/terminal-host-config.js';
 import type { TerminalHostConfig } from '../adapters/config/terminal-host-config.js';
 import type { TerminalHostAvailability } from '../application/ports/terminal-host-selection.js';
 import { selectTerminalHost, selectionAfterLaunchFailure } from '../application/ports/terminal-host-selection.js';
-import { inferSlug, isMissionSlugCandidate, resolveWorktree } from '../adapters/filesystem/mission-utils.js';
+import { inferSlug, isMissionSlugCandidate } from '../adapters/filesystem/mission-utils.js';
 import { canonicalMissionRepositoryKey, missionRepositoryKey } from '../adapters/filesystem/mission-repository-key.js';
 import { openRunCapture, correlateRunOperation } from '../adapters/filesystem/run-history-store.js';
 import type { RunCapture } from '../adapters/filesystem/run-history-store.js';
@@ -35,10 +36,16 @@ function operationIdentity(command: string, args: string[], target: string) {
   if (!request || (request.slug && !isMissionSlugCandidate(request.slug))) { return null; }
   const slug = inferSlug(request.slug);
   if (!slug) { return null; }
-  const worktree = resolveWorktree(slug) ?? target;
+  // Explicit and branch-pinned requests already routed to their checkout
+  // before hosting. Only a contextual recovery or verification needs discovery.
+  const topology = request.slug ? undefined : snapshotWorktreeTopology();
+  const worktree = topology?.resolveWorktree(slug) ?? target;
   try {
     // The canonical Mission ID is kept as is; an invalid one hosts nothing.
-    const repository = observeRepositoryIdentity(worktree);
+    // A target outside the listing still needs its own repository lookup.
+    const entries = topology?.repositoryWorktrees();
+    const repository = entries?.some(entry => entry.path === worktree)
+      ? repositoryIdentityFromWorktrees(worktree, entries) : observeRepositoryIdentity(worktree);
     const id = missionId(slug);
     return {
       slug, worktree, repositoryRoot: repository.historyRoot, runId: `workflow-${randomUUID()}`,
@@ -262,21 +269,27 @@ export function correlateReviewAdmissionCapture(mission: string, operationId: st
 }
 
 /** Composition connects existing CurrentWork publication to the retained coordinator capture. */
-export function correlateMissionCapture(checkout: string, configuration: ParallixConfiguration, work: ExecutionActivityIntent): void {
+export function correlateMissionCapture(repositoryRoot: string, configuration: ParallixConfiguration, work: ExecutionActivityIntent): void {
   const capture = captures.getStore();
   if (capture) {
     if (capture.missionId === work.missionId) { capture.capture.correlateOperation(work.operationId); }
   }
   else if (configuration.terminal.operationCapture) {
-    correlateRunOperation(checkout, work.missionId, configuration.terminal.operationCapture, work.operationId);
+    correlateRunOperation(repositoryRoot, work.missionId, configuration.terminal.operationCapture, work.operationId);
   }
+}
+
+interface WorkflowHostOptions {
+  readonly repositoryKey?: string;
+  readonly probe?: () => TerminalHostAvailability;
+  readonly supervise?: typeof superviseTmuxLaunch;
 }
 
 /** Headless hosting uses the same native resolver and capture machinery as CLI. */
 export async function hostWorkflowExecutor(cli: CliInvocation, operation: WorkflowOperation, root: string, runId: string,
-  capture: RunCapture, configuration: ParallixConfiguration, probe?: () => TerminalHostAvailability, supervise?: typeof superviseTmuxLaunch): Promise<WorkflowExecutorExit> {
+  capture: RunCapture, configuration: ParallixConfiguration, options: WorkflowHostOptions = {}): Promise<WorkflowExecutorExit> {
   const args = [...cli.args, '--workflow-execute', operation.id, root];
-  const hosted = await hostWorkflowTerminal(cli, args, operation, root, runId, capture, configuration, probe, supervise);
+  const hosted = await hostWorkflowTerminal(cli, args, operation, root, runId, capture, configuration, options);
   if (hosted) { return hosted; }
   capture.setTerminalHost?.('pipe', null);
   const child = spawnWorkflowCoordinator(cli.command, args, { cwd: root, detached: true,
@@ -291,12 +304,13 @@ export async function hostWorkflowExecutor(cli: CliInvocation, operation: Workfl
 interface WorkflowExecutorExit { readonly exitCode: number | null; readonly signal: string | null; }
 
 async function hostWorkflowTerminal(cli: CliInvocation, args: readonly string[], operation: WorkflowOperation, root: string,
-  runId: string, capture: RunCapture, configuration: ParallixConfiguration, probe: () => TerminalHostAvailability = probeTmux, supervise?: typeof superviseTmuxLaunch): Promise<WorkflowExecutorExit | null> {
+  runId: string, capture: RunCapture, configuration: ParallixConfiguration, options: WorkflowHostOptions): Promise<WorkflowExecutorExit | null> {
+  const { repositoryKey = missionRepositoryKey(root), probe = probeTmux, supervise } = options;
   const policy = terminalHostConfig(loadAdapterConfig(root));
   const exit = await runHostedOperation({
     config: policy, configuration, runId, cwd: root, command: cli.command, args, ...(supervise ? { supervise } : {}),
     readDeepInfraKey: configuration.agents.readDeepInfraKey,
-    identity: { repositoryKey: missionRepositoryKey(root), missionId: operation.missionId, role: operation.command.split(':')[0] },
+    identity: { repositoryKey, missionId: operation.missionId, role: operation.command.split(':')[0] },
     select: () => {
       // The executor is hosted for the retained mission console whether or not a caller TTY exists; attaching stays the operator's TTY-conditional choice.
       const selection = selectTerminalHost({ config: policy, inherited: false, interactive: true, probe });

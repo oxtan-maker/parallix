@@ -279,15 +279,15 @@ export interface MetricsProvenance {
   readonly adapterSucceeded: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Build helpers
-// ---------------------------------------------------------------------------
+function reviewRecoveryRequiresOperator(recovery: MissionCard['reviewRecovery']): boolean {
+  return Boolean(recovery?.humanStop || recovery?.operatorOnly);
+}
 
 /** Derive AttentionReason from a MissionCard's operational facts. */
 export function attentionReason(card: MissionCard): AttentionReason {
   if (card.closed) { return { kind: 'none' }; }
   const recovery = card.reviewRecovery;
-  if (recovery && (recovery.action !== 'acknowledge-and-resume' || recovery.humanStop)) {
+  if (recovery && (recovery.action !== 'acknowledge-and-resume' || reviewRecoveryRequiresOperator(recovery))) {
     return { kind: 'blocking', detail: recovery.guidance };
   }
   if (card.blockingReason) { return { kind: 'blocking', detail: card.blocker && card.nextActionText ? `${card.blockingReason}\n${card.nextActionText}` : card.blockingReason }; }
@@ -353,7 +353,7 @@ export function attentionAction(card: MissionCard, reason: AttentionReason): Att
   if (!command) { return null; }
   if (!card.commands.some(action => action.command === command && action.enabled)) { return null; }
   const kind = command === 'integrate' ? 'integrate:merge' : command === 'review' ? 'review:submit' : 'active:execute';
-  return { kind, display: `px ${command} ${card.id}`, ...(card.reviewRecovery?.humanStop ? { operatorOnly: true } : {}) };
+  return { kind, display: `px ${command} ${card.id}`, ...(reviewRecoveryRequiresOperator(card.reviewRecovery) ? { operatorOnly: true } : {}) };
 }
 
 // Name required source facts even when a refresh could not read them (ADR 0053).

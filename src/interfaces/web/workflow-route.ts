@@ -15,13 +15,19 @@ function settledWorkflowOutcome(operation: WorkflowOperation) {
     : { ...failure(operation.phase === 'stopped' ? 'cancelled' : 'execution', operation.reason ?? operation.phase), value };
 }
 
-/** Returns false only for synchronous commands or legacy injected dispatchers. */
+/** Returns false only for commands that are not workflow commands. */
 export async function admitWebWorkflow(reply: FastifyReply, dispatcher: BoardCommandDispatcher, command: WebCommandRequest,
   afterDispatch: () => void | Promise<void>): Promise<boolean> {
   if (!isWorkflowCommand(command.kind) && command.kind !== 'workflow:stop') { return false; }
-  if (command.kind !== 'workflow:stop' && !dispatcher.admit) { return false; }
+  if (command.kind !== 'workflow:stop' && !dispatcher.admit) {
+    // A workflow command must pass shared admission; never dispatch it directly as the board.
+    sendCommandResult(reply, 503, failure('unavailable', 'Workflow admission is unavailable'));
+    return true;
+  }
   const request = boardCommandRequest({
-    actor: 'board', requestKey: command.requestKey, kind: command.kind, missionId: command.missionId,
+    actor: command.kind === 'review:submit' ? 'operator' : 'board',
+    requestKey: command.requestKey, kind: command.kind, missionId: command.missionId,
+    reviewInput: command.kind === 'review:submit' ? { mode: 'enter', reset: false, verbose: false, noGate: false } : undefined,
     missionStatusAtRequest: command.missionStatusAtRequest,
     ...selectedFamilyFields(command.agent),
   });

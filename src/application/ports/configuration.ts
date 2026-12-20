@@ -103,6 +103,7 @@ export interface RuntimeConfiguration {
   readonly term: OptionalString;
   readonly credentialRedactor: OptionalString;
   readonly verifyArea: OptionalString;
+  readonly gitDirectoryOverride?: boolean;
   readonly primaryWorktree: OptionalString;
   readonly missionYearOverride: OptionalString;
   readonly tmpDir: OptionalString;

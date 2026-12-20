@@ -1,3 +1,5 @@
+import { reviewOperation } from '../../domain/review-command-policy.js';
+import type { ReviewInput } from '../../application/ports/workflow-operation.js';
 import * as fs from 'fs';
 import * as fmt from '../../application/presentation/cli-format.js';
 
@@ -20,7 +22,7 @@ export function unknownReviewFlags(args: string[]): string[] {
   return unknown;
 }
 
-export function flagValue(args: string[], flag: string): string | null {
+export function flagValue(args: readonly string[], flag: string): string | null {
   const inline = args.find(a => a.startsWith(`${flag}=`));
   if (inline) { return inline.slice(flag.length + 1) || null; }
   const idx = args.indexOf(flag);
@@ -48,4 +50,17 @@ export function readTextFlag(args: string[], inlineFlag: string, fileFlag: strin
     catch (err) { (options.error || fmt.log.plainError)(`Could not read ${label} from ${fmt.path(filePath)}: ${(err as Error).message}`); (options.exit || process.exit)(1); return null; }
   }
   return flagValue(args, inlineFlag);
+}
+
+/** The only review modes that can start a durable workflow. */
+export function reviewWorkflowInput(args: readonly string[]): ReviewInput {
+  const mode = reviewOperation(args);
+  if (mode !== 'enter' && mode !== 'submit') { throw new Error('Review command cannot start a workflow'); }
+  return {
+    mode, implementer: flagValue(args, '--implementer') ?? undefined,
+    reviewer: flagValue(args, '--reviewer') ?? undefined,
+    focus: flagValue(args, '--focus') ?? undefined, actorName: flagValue(args, '--actor') ?? undefined,
+    pollTimeout: flagValue(args, '--poll-timeout-seconds') ?? undefined,
+    reset: args.includes('--reset'), verbose: args.includes('--verbose'), noGate: args.includes('--no-gate'),
+  };
 }

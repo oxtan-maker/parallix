@@ -20,6 +20,7 @@ import { captureFinalIntegrationTree } from '../cli/commands/integrate-gates.js'
 import * as agents from '../agents/agents.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { performReviewPreparation } from "../cli/commands/review-preparation.js";
+import type { ReviewLoopPorts } from '../../application/ports/review-round.js';
 import { createReviewLoopPorts } from '../review/review-loop.js';
 import { runReviewLoop } from '../../application/review-loop/review-loop.js';
 import * as repairReviewPreparation from "../cli/commands/repair-review-preparation.js";
@@ -89,7 +90,7 @@ export interface ExecuteMissionRuntime {
   /** Individual post-execute mechanisms. The application service owns their ordering. */
   readonly performReviewPreparation: typeof performReviewPreparation;
   /** Binds the review-loop mechanisms; the application review loop sequences them. */
-  readonly reviewLoopMechanisms: typeof createReviewLoopPorts;
+  readonly reviewLoopMechanisms: (...args: Parameters<typeof createReviewLoopPorts>) => ReviewLoopPorts | Promise<ReviewLoopPorts>;
   readonly repairReviewPreparation: (...args: Parameters<typeof repairReviewPreparation.repairReviewPreparation>) => Promise<{ repaired: boolean; blocker?: string | null }>;
   readonly validateCheckpointsBeforeReviewPreparation: typeof validateCheckpointsBeforeReviewPreparation;
 }
@@ -225,6 +226,7 @@ export class AgentExecutionAdapter implements AgentExecutionPort {
       taskResolution: request.taskResolution,
       prompt: request.plan.prompt,
       sessionMarkerPort: this._sessionMarkerPort,
+      readContractBlocker: contractBlockerReader(this._missionStore, request.slug),
       onAgentLaunched: request.onAgentChanged,
       unrefChild: request.detached === true,
     });
@@ -326,7 +328,7 @@ class AutonomousReviewAdapter implements AutonomousReviewPort {
     const primary = request.mappedPrimary ?? request.agentRoute;
     let exitCode = 0;
     let blocker: string | undefined;
-    const mechanisms = this._runtime.reviewLoopMechanisms(request.slug, { executionContext: live.context }, {
+    const mechanisms = await this._runtime.reviewLoopMechanisms(request.slug, { executionContext: live.context }, {
       onAgentLaunched: request.onAgentLaunched,
       onAutonomousStop: async reason => {
         blocker = reason;
@@ -351,7 +353,7 @@ class AutonomousReviewAdapter implements AutonomousReviewPort {
 }
 
 class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
-  constructor(private readonly _configuration: ParallixConfiguration = DEFAULT_CONFIGURATION) {}
+  constructor(private readonly _missionStore: MissionTransitionStore, private readonly _configuration: ParallixConfiguration = DEFAULT_CONFIGURATION) {}
   available(agent: string, worktree?: string) { return agents.workflowLauncherStatus(agent, worktree, this._configuration); }
   readHead(worktree: string) {
     const result = awaitableGit(['-C', worktree, 'rev-parse', 'HEAD']);
@@ -359,6 +361,8 @@ class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
   }
   async launch(request: Parameters<ExecuteRepairLaunchPort['launch']>[0]) {
     return agents.startAgent('active', { configuration: this._configuration,
+      returnFailedExitOnExhaustion: true,
+      readContractBlocker: contractBlockerReader(this._missionStore, request.slug),
       prompt: request.prompt, worktree: request.worktree, agent: request.agentRoute?.agent ?? request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
       agentRoute: request.agentRoute,
       onLaunch: async ({ agent, model }: { agent: string; model: string | null }) => {
@@ -407,7 +411,7 @@ export function createExecuteMissionPorts(
     checkpointValidation: new CheckpointValidationAdapter(resolved),
     reviewPreparationExecution: new ReviewPreparationExecutionAdapter(resolved),
     autonomousReview: new AutonomousReviewAdapter(resolved),
-    repairLaunch: new RepairLaunchAdapter(options.configuration),
+    repairLaunch: new RepairLaunchAdapter(options.missionTransitionStore, options.configuration),
     output: new CliOutputAdapter(),
   };
 }
@@ -432,5 +436,13 @@ export function createDefaultExecuteMissionRuntime(configuration: ParallixConfig
     validateCheckpointsBeforeReviewPreparation,
     resolveMutationContext: (slug, root) => resolveMissionExecutionContext(slug, root, configuration),
     resolveExecutionContext: async () => null,
+  };
+}
+
+function contractBlockerReader(store: MissionTransitionStore, slug: string) {
+  return async () => {
+    const loaded = await store.load(missionId(slug));
+    if (loaded.kind === 'unavailable') { throw new Error(`Cannot read repair blocker: ${loaded.reason}`); }
+    return loaded.kind === 'found' ? loaded.mission.checkpoints.find(cp => cp.repair?.blocker)?.repair?.blocker : undefined;
   };
 }

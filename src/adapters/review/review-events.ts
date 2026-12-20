@@ -277,7 +277,10 @@ async function persistEventInStore(
     return { ok: false, path: null, reason: 'no-store' };
   }
 
-  const maxAttempts = parseReviewPublication(event.followUpReference) ? REVIEW_PUBLICATION_WRITE_ATTEMPTS : 2;
+  // Local reviewers also append findings and outcomes concurrently with
+  // their peer's decision, even without a Forgejo publication reference.
+  const reviewerEvent = event.eventType === VALID_EVENT_TYPES.REVIEWER_FINDINGS || event.eventType === VALID_EVENT_TYPES.REVIEWER_OUTCOME;
+  const maxAttempts = reviewerEvent || parseReviewPublication(event.followUpReference) ? REVIEW_PUBLICATION_WRITE_ATTEMPTS : 2;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try { return await appendReviewEvent(store, slug, event, opts); }
     catch (error) {

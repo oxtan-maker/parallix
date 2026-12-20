@@ -15,7 +15,7 @@ export type GateTerminal = {
   output: Pick<NodeJS.WriteStream, 'write' | 'columns' | 'rows'>;
 };
 
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+let graphemes: Intl.Segmenter | undefined;
 const WIDE = /[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{16fe0}-\u{1b2ff}\u{1f200}-\u{1f2ff}\u{20000}-\u{3fffd}]|\p{Emoji_Presentation}/u;
 const ZERO_WIDTH = /^[\p{M}\u200b-\u200f\ufe0f]+$/u;
 // Gate output may carry escape sequences that must not reach the terminal. Built from code points, not control characters in a literal.
@@ -36,7 +36,8 @@ function graphemeCells(grapheme: string): number {
 export function clipToCells(text: string, cells: number): string {
   let used = 0;
   let out = '';
-  for (const { segment } of GRAPHEMES.segment(text.replace(/[\t\n]/g, ' ').replace(CONTROL, ''))) {
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  for (const { segment } of graphemes.segment(text.replace(/[\t\n]/g, ' ').replace(CONTROL, ''))) {
     const width = graphemeCells(segment);
     if (used + width > cells) { break; }
     out += segment;

@@ -52,16 +52,13 @@ try {
   const result = spawnSync(process.execPath, [cli, 'status'], { cwd: base, env, encoding: 'utf8', timeout: 15_000 });
   assert.equal(result.status, 0, result.stderr);
   console.log(result.stdout.replaceAll(root, '<fixture>'));
-  for (const slug of slugs.slice(0, 4)) { assert.ok(!result.stdout.includes(path.join(root, slug)), `${slug} is live`); }
-  for (const slug of ['task-done', 'task-closed']) {
-    assert.ok(result.stdout.includes(`Stale worktree: ${path.join(root, slug)}`));
-    assert.ok(result.stdout.includes(`px integrate ${slug} --recover-landed`));
-  }
-  for (const slug of ['task-missing', 'task-foreign']) {
-    assert.ok(result.stdout.includes(`Worktree state uncertain: ${path.join(root, slug)}`));
-    assert.ok(!result.stdout.includes(`px integrate ${slug}`));
-  }
-  console.log('PASS: 4 live suppressed; done/closed recovery; missing/foreign uncertainty; no cleanup executed.');
+  assert.match(result.stdout, /No mission selected/);
+  assert.doesNotMatch(result.stdout, /Stale worktree|Worktree state uncertain|Cleanup:|--recover-landed|Agents:/);
+  for (const slug of slugs) { assert.ok(!result.stdout.includes(path.join(root, slug))); }
+  const selected = spawnSync(process.execPath, [cli, 'status', 'task-live-mirror', '--json'], { cwd: base, env, encoding: 'utf8' });
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(JSON.parse(selected.stdout).missionStatus, 'active');
+  console.log('Root omits unrelated worktrees. Explicit status reads the authoritative active mission.');
 } finally {
   await database.close();
   fs.rmSync(root, { recursive: true, force: true });

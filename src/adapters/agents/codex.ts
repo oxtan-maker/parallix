@@ -189,7 +189,7 @@ function startCodexDraftAgent({ configuration = DEFAULT_CONFIGURATION, prompt, w
           if (telemetry.model) {result.model = telemetry.model;}
           if (telemetry.provider) {result.provider = telemetry.provider;}
           let translated = rolloutFailureReason(result, telemetry);
-          if (translated && typeof translated.context?.resetAt !== 'string') {
+          if (translated?.code === 'agent-quota' && typeof translated.context?.resetAt !== 'string') {
             const probedReset = await probeCodexRateLimitReset(worktree, configuration, env);
             if (probedReset !== null) { translated = usageLimitFailureReason(probedReset); }
           }

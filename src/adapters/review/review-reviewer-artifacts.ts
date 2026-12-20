@@ -8,7 +8,9 @@ import { isEnabled, type postComment, type postReview, type getPrAuthor, type ge
 import * as fmt from '../../application/presentation/cli-format.js';
 import { readReviewState, writeReviewState } from './review-state.js';
 import type { MissionStore } from '../../application/domain-ports.js';
-import { type ReviewFinding } from '../../domain/review.js';
+import { readReviewForDecision, type ReviewRoundObservation } from './review-round-read.js';
+import { reviewerRequirementRevision } from '../../domain/reviewer-policy.js';
+import { currentReviewRound, type ReviewFinding } from '../../domain/review.js';
 import { createEvent, consumeHumanNotes, CreateEventParams, CreateEventOptions, CreateEventResult } from './review-events.js';
 import { parseReviewFindings, recordRequestedChanges, recordApproval } from './review-round.js';
 import { approvalLegalDiagnostic } from './review-approval-legality.js';
@@ -31,6 +33,8 @@ export type ReviewerArtifactOptions = {
   deleteArtifactFn?: typeof deleteArtifactFile;
   tmpDir?: string | null;
   revision?: string;
+  sourceRound?: number;
+  observedRound?: ReviewRoundObservation;
   providerEnabled?: boolean | null;
   forgejoEnabled?: boolean | null;
   readTokenFn?: (_user: string, _opts?: Record<string, unknown>) => string | null;
@@ -230,7 +234,8 @@ function prepareReviewerArtifacts(slug: string, options: ReviewerArtifactOptions
 
 type AdmittedReviewerArtifacts =
   | { ok: false; failure: { consumed: boolean; failureReason?: FailureReason; ok?: boolean; diagnostic?: string | null; reviewState?: string | null } }
-  | { ok: true; reviewFindings: string; reviewOutcome: string; reviewVerdict: string; typedFindings: readonly ReviewFinding[]; options: ReviewerArtifactOptions };
+  | { ok: true; reviewFindings: string; reviewOutcome: string; reviewVerdict: string; typedFindings: readonly ReviewFinding[];
+      target: Awaited<ReturnType<typeof reviewerArtifactRound>>; options: ReviewerArtifactOptions };
 
 /** Completeness, parsing, staleness and revision-pin checks that precede any decision. */
 async function admitReviewerArtifacts(
@@ -260,13 +265,17 @@ async function admitReviewerArtifacts(
     return { ok: false, failure: { consumed: true, ok: false, diagnostic: stale } };
   }
 
-  const pinned = pinReviewerRevision(options, worktree);
+  const pinned = await pinReviewerRevision(slug, options, worktree, Boolean(providerEnabled));
   if (!pinned.ok) { return { ok: false, failure: { consumed: true, ok: false, diagnostic: pinned.diagnostic } }; }
+  const target = await reviewerArtifactRound(slug, worktree, pinned.options);
+  if (pinned.options.observedRound && pinned.options.observedRound.number !== target.round) {
+    return { ok: false, failure: { consumed: true, ok: false, diagnostic: 'Review round changed before publication. Re-read px status.' } };
+  }
   const publicationError = publicationContextError(Boolean(providerEnabled), {
-    store: pinned.options.missionStore, revision: pinned.options.revision, round: (await reviewerArtifactRound(slug, worktree, pinned.options)).round,
+    store: pinned.options.missionStore, revision: pinned.options.revision, round: target.round,
   });
   if (publicationError) { return { ok: false, failure: { consumed: true, ok: false, diagnostic: publicationError } }; }
-  return { ok: true, reviewFindings, reviewOutcome, reviewVerdict, typedFindings: parsed.findings, options: { ...pinned.options, providerEnabled: Boolean(providerEnabled) } };
+  return { ok: true, target, reviewFindings, reviewOutcome, reviewVerdict, typedFindings: parsed.findings, options: { ...pinned.options, providerEnabled: Boolean(providerEnabled) } };
 }
 
 type ReviewerArtifactFailure = { consumed: true; ok: false; failureReason?: FailureReason; diagnostic: string };
@@ -312,7 +321,7 @@ export async function consumeReviewerArtifacts(
   if (!prepared.ok) { return prepared.failure; }
   const { reviewFindings, reviewOutcome, reviewVerdict, typedFindings } = prepared;
   options = prepared.options;
-  const { round, phase, readReviewStateFn } = await reviewerArtifactRound(slug, worktree, options);
+  const { round, phase, readReviewStateFn } = prepared.target;
   const publicationAttempt = options.processResult?.sessionId ?? options.processResult?.runId ?? undefined;
 
   const mirror = () => postReviewerToProvider(slug, reviewer, reviewVerdict, reviewFindings, reviewOutcome, {
@@ -422,10 +431,25 @@ function parseReviewerArtifactFindings(reviewFindings: string, reviewVerdict: st
   return { ok: true as const, findings: typedFindings };
 }
 
-function pinReviewerRevision(options: ReviewerArtifactOptions, worktree: string) {
+async function pinReviewerRevision(slug: string, options: ReviewerArtifactOptions, worktree: string, providerEnabled: boolean) {
   try {
-    return { ok: true as const, options: options.missionStore
-      ? { ...options, revision: options.revision ?? headRevision(worktree) } : options };
+    if (!options.missionStore) { return { ok: true as const, options }; }
+    if (options.output?.authority !== 'reviewer' || (!providerEnabled && options.sourceRound === undefined)) {
+      return { ok: true as const, options: { ...options, revision: options.revision ?? headRevision(worktree) } };
+    }
+    const loaded = await readReviewForDecision(slug, options.missionStore, options.expectedVersion, 'decide');
+    if (loaded.kind === 'failed') {
+      return { ok: false as const, diagnostic: loaded.result.outcome === 'failed' ? loaded.result.diagnostic : 'Review unavailable' };
+    }
+    const round = currentReviewRound(loaded.mission.review);
+    const observedRound = { number: round.number, startedAt: round.startedAt };
+    if (options.sourceRound !== undefined && options.sourceRound !== round.number) {
+      return { ok: false as const, diagnostic: `stale reviewer verdict from round ${options.sourceRound}, current round is ${round.number}. Re-read px status ${slug}.` };
+    }
+    // A retry can arrive after HEAD advances. Use the same revision as the
+    // reviewer policy and Forgejo, even for an approval mirrored as a comment.
+    const revision = options.revision ?? reviewerRequirementRevision(round);
+    return { ok: true as const, options: { ...options, revision, observedRound } };
   } catch (error) {
     return { ok: false as const, diagnostic: String(error) };
   }

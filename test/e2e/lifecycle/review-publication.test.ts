@@ -1,0 +1,141 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { approval, findings } from '../../fixtures/review-goldens.js';
+import { authorChangeRequest, formalVerdict, repairPublication } from '../../fixtures/review-publication-goldens.js';
+import { record } from '../../fixtures/active-goldens.js';
+import { requestChange, resolveFinding, task } from '../../fixtures/handoffs-goldens.js';
+import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
+import { asReviewer, prepareRound, quoteGreeting, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
+
+function enablePublication(repoRoot: string, tree: string) {
+  const config = path.join(tree, 'workflow.config.json');
+  const settings = JSON.parse(fs.readFileSync(config, 'utf8'));
+  settings.adapters.review.provider = 'forgejo';
+  fs.writeFileSync(config, JSON.stringify(settings));
+  const tokens = path.join(repoRoot, '.forgejo-local', 'tokens');
+  fs.mkdirSync(tokens, { recursive: true });
+  return tokens;
+}
+
+function providerRound(scenario: Parameters<typeof prepareRound>[0]) {
+  const { tree, revision } = prepareRound(scenario);
+  const tokens = enablePublication(scenario.repoRoot, tree);
+  fs.writeFileSync(path.join(tokens, 'codex'), 'fixture-token');
+  return { tree, revision };
+}
+
+test('UC-7 keep a completed fix and publish only missing comments after Forgejo access returns (TASK-2905, PX-0121)', () =>
+  reviewWorkflow('manual', scenario => {
+    const { px, repoRoot, worker, expectCalls, expectPublication } = scenario;
+    const { tree } = prepareRound(scenario);
+    asReviewer(scenario, requestChange);
+    const revision = quoteGreeting(tree);
+    px(record('CP-1', 'hello.sh:1'), 'ok', tree);
+    const tokens = enablePublication(repoRoot, tree);
+    const retry = ['review', task, '--dry-run'];
+    const missing = /No Forgejo token found.*custom.*fixture.*px setup-review/;
+    assert.match(px([...resolveFinding, '--revision', revision], 'fail'), missing);
+    assert.match(px(retry, 'fail'), missing);
+    const pending = status(px).review;
+    assert.equal(pending.phase, 'pending-approval');
+    assert.equal(pending.disposition, 'CHANGES_MADE');
+    assert.deepEqual(pending.history[0].fixes, ['F1: CHANGES_MADE — Added bang in hello.sh:1']);
+    assert.equal(pending.publicationGaps.length, 2);
+    assert.equal(pending.publicationGaps[0].revision, revision);
+
+    const calls = repairPublication(revision);
+    fs.writeFileSync(path.join(tokens, 'fixture'), 'fallback-token');
+    expectCalls(calls.lost);
+    assert.match(px(retry, 'fail'), /Connection closed after acceptance/);
+    fs.unlinkSync(path.join(tokens, 'fixture'));
+    fs.writeFileSync(path.join(tokens, 'custom'), 'custom-fixture');
+    expectCalls(calls.unknownAuthor);
+    assert.match(px(retry, 'fail'), /verify the author/);
+    expectCalls(calls.denied);
+    assert.match(px(retry, 'fail'), /403 permission denied.*Check PR access/);
+    const remaining = status(px).review.publicationGaps;
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].eventType, 'implementer_disposition');
+
+    runGit(repoRoot, ['update-ref', 'refs/remotes/review/main', 'main']);
+    runGit(repoRoot, ['update-ref', 'refs/remotes/review/mission/task-42', 'main']);
+    delete worker.env.PARALLIX_TEST_NO_FORGEJO;
+    worker.env.FORGEJO_URL = 'http://forgejo.invalid';
+    expectPublication(calls.retry);
+    const resumed = px(['review', task], 'fail');
+    const saved = JSON.parse(px(['status', task, '--json'])).review;
+    assert.deepEqual(saved.publicationGaps, []);
+    assert.deepEqual(saved.history, pending.history);
+    assert.match(resumed, /Rebase completed cleanly/);
+    assert.match(resumed, /Cause: .*failed to create PR.*permission denied/);
+    assert.doesNotMatch(resumed, /Rebase failed|Run: px review task-42 after resolving the error/);
+  }));
+
+test('UC-7 recover a formal Forgejo verdict once without approving a newer commit', async () => {
+  await reviewWorkflow('manual', scenario => {
+    const { px, expectCalls } = scenario;
+    const { tree, revision } = providerRound(scenario);
+    expectCalls(formalVerdict(revision, 'lost-response'));
+    assert.match(asReviewer(scenario, approval(), 'fail'), /Connection closed after acceptance/);
+    const pending = status(px).review;
+    assert.equal(pending.history[0].startRevision, revision);
+    assert.equal(pending.history[0].reviewer, 'codex');
+    assert.equal(pending.history[0].decidedRevision, null);
+    assert.notEqual(pending.phase, 'approved');
+    assert.deepEqual(pending.publicationGaps, [{
+      eventType: 'reviewer_outcome', actor: 'codex', round: 1, revision,
+      status: 'failed', error: 'Connection closed after acceptance',
+    }]);
+    // A late acknowledgement must never approve code added since the POST.
+    quoteGreeting(tree);
+    assert.match(asReviewer(scenario, approval()), /Recorded approve for task-42 \(round 1\)/);
+    const saved = status(px).review;
+    assert.deepEqual(saved.publicationGaps, []);
+    assert.equal(saved.history.length, 1);
+    assert.equal(saved.history[0].implementer, 'custom');
+    assert.equal(saved.history[0].reviewer, 'codex');
+    assert.equal(saved.history[0].decidedRevision, revision);
+    assert.equal(saved.history[0].disposition, 'APPROVED');
+    assert.equal(saved.approvalCoverage.kind, 'stale');
+  });
+});
+
+test('UC-16 the PR author’s change request survives a lost comment response (wr-reviewer-picked-pr-author)', () =>
+  reviewWorkflow('manual', scenario => {
+    const { px, expectCalls } = scenario;
+    const { revision } = providerRound(scenario);
+    expectCalls(authorChangeRequest(revision));
+    assert.match(asReviewer(scenario, findings, 'fail'), /Connection closed after acceptance/);
+    const pending = status(px).review;
+    assert.equal(pending.history[0].decidedRevision, revision);
+    assert.deepEqual(pending.history[0].findingSummaries, ['Quote the greeting', 'Replace the shell']);
+    assert.equal(pending.disposition, 'REQUEST_CHANGES');
+    assert.equal(pending.publicationGaps.length, 1);
+    assert.equal(pending.publicationGaps[0].eventType, 'reviewer_outcome');
+    assert.match(asReviewer(scenario, findings), /Recorded request-changes/);
+    const saved = status(px).review;
+    assert.deepEqual(saved.publicationGaps, []);
+    assert.deepEqual(saved.history, pending.history);
+    assert.equal(saved.approvalCoverage, null);
+  }));
+
+test('UC-7 retry only the rejected verdict when Forgejo has an approval for another round', () =>
+  reviewWorkflow('manual', scenario => {
+    const { px, expectCalls } = scenario;
+    const { revision } = providerRound(scenario);
+    expectCalls(formalVerdict(revision, 'rejected'));
+    assert.match(asReviewer(scenario, approval(), 'fail'), /503|Review unavailable/);
+    const pending = status(px).review;
+    assert.equal(pending.approvalCoverage, null);
+    assert.equal(pending.history[0].decidedRevision, null);
+    assert.equal(pending.publicationGaps.length, 1);
+    assert.equal(pending.publicationGaps[0].eventType, 'reviewer_outcome');
+    assert.match(asReviewer(scenario, approval()), /Recorded approve for task-42 \(round 1\)/);
+    const saved = status(px).review;
+    assert.deepEqual(saved.publicationGaps, []);
+    assert.equal(saved.history.length, 1);
+    assert.equal(saved.history[0].decidedRevision, revision);
+    assert.deepEqual(saved.approvalCoverage, { kind: 'covers', round: 1, approvedRevision: revision });
+  }));

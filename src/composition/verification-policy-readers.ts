@@ -21,6 +21,8 @@ import { VerificationReadSnapshot } from '../adapters/verification/verification-
 
 /** Existing authorities required by every verification-policy observation reader. */
 export interface VerificationPolicyReaderServices {
+  /** Read-only board preview only. Execution always observes its own checkout. */
+  readonly previewSnapshot?: VerificationReadSnapshot;
   readonly db: SqliteDatabaseAdapter;
   readonly store: MissionStore;
   readonly history: OperationalHistoryService;
@@ -35,13 +37,12 @@ export function createVerificationPolicyReaders(
   services: VerificationPolicyReaderServices,
   missionCheckout?: { readonly slug: string; readonly branch: string; readonly targetBranch: string },
 ): Pick<ReviewStartPolicyPorts, 'configuration' | 'loadPolicy' | 'identity'> & {
-  readonly readHistoryFor: (_slug: string, _signal?: AbortSignal) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
+  readonly readHistoryFor: (_slug: string, _signal?: AbortSignal, _snapshot?: VerificationReadSnapshot) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
 } {
   const policy = loadEffectiveConfig(rootDir).verificationPolicy;
   const identity = createGitChangeIdentity(rootDir, undefined, { snapshotBranchHeads: true });
   const operations = new SqliteWorkflowOperationStore(services.db, services.repositoryId);
-  const gateReadFor = (slug: string) => {
-    const snapshot = new VerificationReadSnapshot();
+  const gateReadFor = (slug: string, snapshot = services.previewSnapshot ?? new VerificationReadSnapshot()) => {
     const validations = new SqliteIntegrationValidationReader(services.db);
     const id = missionId(slug);
     const currency = missionCheckout?.slug === id && fs.existsSync(path.join(rootDir, '.git'))
@@ -54,8 +55,8 @@ export function createVerificationPolicyReaders(
     gates.beginRead(snapshot);
     return { gates, historyIdentity, snapshot, worktree, scope: { repositoryId: services.repositoryId, missionId: id } };
   };
-  const readHistoryFor = async (slug: string, _signal?: AbortSignal) => {
-    const { gates, historyIdentity, snapshot, worktree, scope } = gateReadFor(slug);
+  const readHistoryFor = async (slug: string, _signal?: AbortSignal, selection?: VerificationReadSnapshot) => {
+    const { gates, historyIdentity, snapshot, worktree, scope } = gateReadFor(slug, selection);
     return await readVerificationHistory({ store: services.store, gates, history: services.history,
       lifecycle: services.lifecycle, operations, identity: historyIdentity, worktree: worktree ?? undefined,
       targetBranch: () => missionCheckout?.targetBranch ?? resolveMissionBaseBranch(slug, rootDir, { gitFn: snapshot.git }) },
@@ -64,7 +65,12 @@ export function createVerificationPolicyReaders(
   return {
     configuration: policy,
     loadPolicy: createPolicyArtifactLoader(rootDir, policy),
-    identity,
+    // History owns a separate read boundary. A later action (or human
+    // withdrawal) must not use a target tip left over from that history.
+    identity: { ...identity, changeIdentity(...args) {
+      identity.beginRead();
+      return identity.changeIdentity(...args);
+    } },
     readHistoryFor,
   };
 }

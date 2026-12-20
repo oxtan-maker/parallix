@@ -1,4 +1,6 @@
 import type { MissionId } from '../domain/mission.js';
+import type { RepositoryId } from '../domain/repository.js';
+import { inheritedMissionWrite } from './ports/mission-write-authorization.js';
 import type { MissionStore } from './domain-ports.js';
 
 /** The one store capability cancellation needs: the scoped, transactional delete. */
@@ -27,14 +29,16 @@ export interface MissionCancelResult {
 export class MissionCancelService {
   constructor(
     private readonly _store: MissionCancelStore,
+    private readonly _repository: RepositoryId,
     private readonly _cleanupCommandFn: (_slug: string) => string,
     /** Archives the mission's task file; the board reads task markdown, not rows. */
     private readonly _archiveTaskFn: (_slug: string) => boolean,
   ) {}
 
   async executeForSlug(slug: string): Promise<MissionCancelResult> {
+    if (inheritedMissionWrite()) { throw new Error('Cancellation requires a direct operator invocation'); }
     const cleanupCommand = this._cleanupCommandFn(slug);
-    await this._store.cancel(slug as MissionId);
+    await this._store.cancel(slug as MissionId, this._repository);
     // Rows first: an archived task file with live lifecycle rows would leave a
     // mission the board cannot show and the operator cannot reach.
     const taskArchived = this._archiveTaskFn(slug);

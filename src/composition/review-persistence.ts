@@ -36,12 +36,14 @@ export interface ReviewPersistenceAuthorities {
 }
 
 /** One composition owner for Mission persistence and active review-start policy. */
-export function createPersistentReviewLoopPorts(
+export async function createPersistentReviewLoopPorts(
   slug: string,
   target: ReviewLoopTarget,
   bindings: ReviewLoopBindings & { readonly configuration: ParallixConfiguration },
   authorities: ReviewPersistenceAuthorities,
 ) {
+  // Read commands and workflow observers never need the decision tokenizer.
+  const { createReviewClassification } = await import('./review-classification.js');
   const { mission, operatorState } = authorities;
   const persistence = reviewLoopBindings(mission.store, mission.lifecycle, authorities.sessionMarker);
   const services = operatorState.db && operatorState.repositories && mission.operationalHistory
@@ -66,6 +68,7 @@ export function createPersistentReviewLoopPorts(
   };
   const ports = createReviewLoopPorts(slug, target, {
     ...bindings,
+    classification: createReviewClassification(slug, target.executionContext.missionWorktree, bindings.configuration.decision, bindings.configuration),
     ...persistence,
     ...(policy ? { reviewStartPolicy: policy } : {}),
     ...(policyActions ? { policyActions } : {}),

@@ -60,6 +60,21 @@ function integrationApproval(providerEnabled: boolean, approval: IntegrationAppr
     : approval;
 }
 
+// No rename folding, and include every untracked path. Preflight repeats
+// the same observation immediately before closeout to catch intervening edits.
+export function receivingStatus(root: string, git: IntegrateGitRunner) {
+  return git(['-C', root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
+}
+
+export function receivingEntries(root: string, git: IntegrateGitRunner, landing: IntegrateWorkflowPorts['landing']): string[] {
+  const status = receivingStatus(root, git);
+  if (status.status !== 0) {
+    const cause = status.stderr.trim().split('\n')[0] || 'git status failed';
+    throw abortWith(landing, `Could not inspect uncommitted changes in ${root} (${cause}). Resolve the Git error before retrying integration.`);
+  }
+  return status.stdout.split('\0').filter(Boolean);
+}
+
 export function createIntegrationContextBuilder(ports: IntegrateWorkflowPorts) {
   return new IntegrationContextBuilder(ports).surface();
 }
@@ -123,7 +138,7 @@ class IntegrationContextBuilder {
     }
     const { missionWorktree, baseWorktree: resolvedBaseWorktree, baseBranch: resolvedBaseBranch } = executionContext;
     const checkout = missionWorktree;
-    const branch = `mission/${slug}`;
+    const branch = executionContext.missionBranch;
     const currentBranch = getCurrentBranchFn();
     const missionDir = this.dependencies.missionPaths.findMissionDir(slug);
     const area = missionDir ? this.dependencies.missionPaths.findMissionArea(missionDir) : 'all';
@@ -149,13 +164,7 @@ class IntegrationContextBuilder {
     const approval = integrationApproval(forgejoEnabled, forgejoState.approval, reviewState);
 
     const mainBranch = gitFn(['-C', resolvedBaseWorktree, 'branch', '--show-current']).stdout.trim();
-    const mainStatus = gitFn(['-C', resolvedBaseWorktree, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
-    if (mainStatus.status !== 0) {
-      const cause = mainStatus.stderr.trim().split('\n')[0] || 'git status failed';
-      throw abortWith(this.dependencies.landing, `Could not inspect uncommitted changes in ${resolvedBaseWorktree} (${cause}). Resolve the Git error before retrying integration.`);
-    }
-    // Keep the leading index-status column and preserve whitespace in file names.
-    const mainDirtyEntries = mainStatus.stdout.split('\0').filter(Boolean);
+    const mainDirtyEntries = receivingEntries(resolvedBaseWorktree, gitFn, this.dependencies.landing);
 
     return {
       slug,

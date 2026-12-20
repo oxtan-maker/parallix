@@ -220,13 +220,19 @@ export function detectRunningMissionSessions(
   const nowMs = (options.now ?? Date.now)();
   const processes = (options.listProcesses ?? defaultListProcesses)();
   if (processes === null) { return null; }
-  const worktrees = (options.listWorktrees ?? (() => defaultListWorktrees(options.rootDir)))();
+  let worktrees: ReadonlyMap<string, MissionId> | null | undefined;
   const resolveCwd = options.resolveCwd ?? defaultResolveCwd;
 
   const found = new Map<string, RunningMissionSession>();
   for (const process of processes) {
-    if (belongsToOtherMission(process.args, options.missionId)) { continue; }
-    const entry = runningMissionSession(process, options.rootDir, worktrees, resolveCwd, nowMs);
+    const invocation = matchingInvocation(process.args, options.missionId);
+    if (!invocation) { continue; }
+    const role = AGENT_COMMAND_ROLES[invocation.subcommand];
+    if (role === undefined || isReviewObserver(invocation.subcommand, process.args)) { continue; }
+    // A scan with no candidate process needs no Git read. Cache a failed
+    // listing as unknown for this scan too.
+    if (worktrees === undefined) { worktrees = options.listWorktrees ? options.listWorktrees() : defaultListWorktrees(options.rootDir); }
+    const entry = runningMissionSession(process, invocation, role, options.rootDir, worktrees, resolveCwd, nowMs);
     if (entry === 'unknown') { return null; }
     if (entry === null) { continue; }
     found.set(entry.key, entry.session);
@@ -234,24 +240,20 @@ export function detectRunningMissionSessions(
   return [...found.values()];
 }
 
-function belongsToOtherMission(args: string, selected?: MissionId): boolean {
-  const explicit = parsePxInvocation(args)?.missionId;
-  return Boolean(selected && explicit && explicit !== selected);
+function matchingInvocation(args: string, selected?: MissionId): PxInvocation | null {
+  const invocation = parsePxInvocation(args);
+  return selected && invocation?.missionId && invocation.missionId !== selected ? null : invocation;
 }
 
 function runningMissionSession(
   process: ProcessEntry,
+  invocation: PxInvocation,
+  role: SessionRole | null,
   rootDir: string,
   worktrees: ReadonlyMap<string, MissionId> | null,
   resolveCwd: (_pid: number) => string | null,
   nowMs: number,
 ): { readonly key: string; readonly session: RunningMissionSession } | null | 'unknown' {
-    const invocation = parsePxInvocation(process.args);
-    if (invocation === null) { return null; }
-    if (isReviewObserver(invocation.subcommand, process.args)) { return null; }
-    const role = AGENT_COMMAND_ROLES[invocation.subcommand];
-    if (role === undefined) { return null; }
-
     // The command line names the mission for `px <cmd> <slug>`; the worktree
     // identifies it for slug-less forms such as `px review`.
     if (invocation.missionId === null && worktrees === null) {

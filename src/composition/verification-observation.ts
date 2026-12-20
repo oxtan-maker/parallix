@@ -6,7 +6,7 @@ import { configureVerificationObservation, isDirectVerification, VERIFICATION_ME
 import type { OperationalHistoryRepository } from '../application/ports/operation-history.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identity.js';
-import { git } from '../adapters/git/git.js';
+import { getCurrentBranch, git } from '../adapters/git/git.js';
 import { extractSlugFromBranch } from '../adapters/filesystem/mission-paths.js';
 
 /** Durable starts precede execution; one identity survives terminal snapshots. */
@@ -73,11 +73,15 @@ export function bindVerificationObservation(configuration: ParallixConfiguration
       const { SqliteOperationalHistoryRepository } = await import('../adapters/sqlite/operational-history-repository.js');
       const { db } = await initOperatorState({ configuration });
       return await createVerificationObservation(new SqliteOperationalHistoryRepository(db), (root, mission) => {
-        const head = git(['-C', root, 'rev-parse', 'HEAD']);
+        const head = git(['-C', root, 'rev-parse', 'HEAD', ...(mission ? [] : ['--symbolic-full-name', 'HEAD'])]);
+        const [revision, ref] = head.stdout.trim().split('\n');
+        // An unborn branch can still identify a Mission without a commit.
+        const branch = () => head.status !== 0 || !ref ? getCurrentBranch(root)
+          : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : '';
         return { repositoryId: resolveCanonicalRepositoryId(root),
           ...verificationObservationContext(root, configuration.forwardedEnvironment.PARALLIX_VERIFICATION_PROFILE_REPORT),
-          missionId: mission || extractSlugFromBranch(git(['-C', root, 'branch', '--show-current']).stdout.trim(), root),
-          revision: head.status === 0 ? head.stdout.trim() : null };
+          missionId: mission || extractSlugFromBranch(branch(), root),
+          revision: head.status === 0 ? revision : null };
       }, undefined, () => {
         const id = authorizedOperationId() ?? configuration.runtime.workflowOperation;
         const generation = authorizedOperationGeneration() ?? configuration.runtime.workflowGeneration;

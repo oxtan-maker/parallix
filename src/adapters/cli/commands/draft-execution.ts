@@ -106,9 +106,11 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
   const merged = ctx.options as DraftAdapterDependencies;
   const { readAgentConfigOrExitFn, selectAgentFn, startDraftAgentFn, resolveTaskFileFn, recordDraftImplementerFn, recordDraftStatsFn } = draftLaunchAgentFns(merged);
 
+  // A retry can reuse a checkout whose policy and models differ from the primary.
+  const selection = { configuration: merged.configuration, worktree: ctx.targetWorktree };
   let agentConfig;
   try {
-    agentConfig = readAgentConfigOrExitFn(undefined, { configuration: merged.configuration });
+    agentConfig = readAgentConfigOrExitFn(undefined, selection);
   } catch (error) {
     // A bounded exit belongs to its issuing invocation: a foreign token from an
     // enclosing invocation propagates unchanged instead of being consumed as a
@@ -121,7 +123,7 @@ export async function draftLaunchAgent(environment: DraftWorkflowEnvironment, ct
     safeExit(1);
     return exitedContext(ctx);
   }
-  const requested = ctx.agent || selectAgentFn('draft', { config: agentConfig, configuration: merged.configuration });
+  const requested = ctx.agent || selectAgentFn('draft', { ...selection, config: agentConfig });
   const requestedRoute = parseAgentRoute(requested);
   const agent = requestedRoute?.agent ?? requested;
   const prompt = buildDraftPrompt(ctx.slug, { rootDir: ctx.mainRepo, worktree: ctx.targetWorktree || '', dbOwnedNoMirror: ctx.dbOwned });

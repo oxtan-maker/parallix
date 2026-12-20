@@ -8,7 +8,9 @@ import { formatElapsed } from '../../agents/agents.js';
 
 import { missionBranchName } from '../../filesystem/mission-utils.js';
 
-import { missionId } from '../../../domain/mission.js';
+import { missionId, type Mission } from '../../../domain/mission.js';
+import { waveChildStandings } from '../../../domain/mission-wave.js';
+import { waveChildLine, waveNextStep, type WaveChildReadback } from '../../../application/presentation/wave-guidance.js';
 
 /**
  * Two-column detail rows for the draft header and summary. `fmt.table` pads its
@@ -68,7 +70,44 @@ export function logDraftDigest(digest: Awaited<ReturnType<typeof readMissionDige
   }
 }
 
+type WaveParentStore = { load(id: ReturnType<typeof missionId>): Promise<{ kind: string; mission?: Mission }> };
+
+/**
+ * The recorded wave this Mission parents, with each child's standing, or null
+ * when it is not a wave parent. A parent is a non-executable planning
+ * container: neither a finished draft nor a Mission `px active` can start.
+ */
+export async function readWaveParent(store: WaveParentStore, slug: string): Promise<{ title: string; children: WaveChildReadback[] } | null> {
+  const loaded = await store.load(missionId(slug));
+  if (loaded.kind !== 'found' || !loaded.mission?.wave) { return null; }
+  const ids = loaded.mission.wave.children;
+  const recorded: Mission[] = [];
+  for (const id of ids) {
+    const child = await store.load(id);
+    if (child.kind === 'found' && child.mission) { recorded.push(child.mission); }
+  }
+  const standings = new Map(waveChildStandings(ids, recorded).map(standing => [standing.id, standing] as const));
+  return {
+    title: loaded.mission.title || slug,
+    children: ids.map(id => ({ id, dependencies: [...(recorded.find(child => child.id === id)?.dependencies ?? [])], standing: standings.get(id) })),
+  };
+}
+
+/** Name the children and the one action that advances the wave; never offers the parent to `px active`. */
+export function logWaveGuidance(slug: string, wave: { children: readonly WaveChildReadback[] }, logFn: DraftLog) {
+  logFn(`Mission wave ${fmt.slug(slug)} is a non-executable parent; deliver its children:`);
+  for (const child of wave.children) { logFn(`  - ${waveChildLine(child)}`); }
+  logFn(fmt.status('INFO', waveNextStep(slug, wave.children).text.replace(/^Next: (.*)$/, (_all, command) => `Next: ${fmt.command(command)}`)));
+}
+
 export async function logDraftCompletion(ctx: DraftWorkflowContext, startedAtMs: number, logFn: DraftLog) {
+  const wave = await readWaveParent((await draftMissionServices(ctx)).store, ctx.slug).catch(() => null);
+  if (wave) {
+    logFn('');
+    logFn(fmt.status('PASS', `Split ${fmt.slug(ctx.slug)} into ${wave.children.length} child missions in ${formatElapsed(Date.now() - startedAtMs)}: ${fmt.bold(wave.title)}`));
+    logWaveGuidance(ctx.slug, wave, logFn);
+    return;
+  }
   const digest = await readMissionDigest(ctx);
   const missionTitle = digest.title;
   logFn('');

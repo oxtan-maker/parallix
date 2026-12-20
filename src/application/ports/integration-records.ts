@@ -68,7 +68,6 @@ export interface IntegrationMissionFacts {
   missionLabels?: Mission['labels'];
   missionReview?: Mission['review'];
   missionVersion?: MissionVersion;
-  missionHeadSha?: string | null;
   recordedContract?: boolean;
 }
 

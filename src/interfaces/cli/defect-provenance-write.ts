@@ -1,5 +1,5 @@
 import * as fmt from '../../application/presentation/cli-format.js';
-import { missionVersion } from '../../application/domain-ports.js';
+import { request, required } from './mission-write-support.js';
 import type { MissionBriefService } from '../../application/mission-brief-service.js';
 import { missionId } from '../../domain/mission.js';
 import type { DefectAttribution } from '../../domain/defect-provenance.js';
@@ -21,17 +21,6 @@ interface ProvenanceWriteServices {
   readonly defectProvenanceBackfill: Pick<DefectProvenanceBackfillService, 'preview' | 'apply'>;
   readonly readBackfillEntries: (_file: string) => readonly DefectProvenanceBackfillEntry[];
   readonly resolveSlug: (_explicit?: string) => string | null;
-}
-
-function flag(args: readonly string[], name: string): string | null {
-  const index = args.lastIndexOf(name);
-  return index < 0 ? null : args[index + 1] ?? null;
-}
-
-function required(args: readonly string[], name: string): string {
-  const value = flag(args, name);
-  if (value === null || value.startsWith('--')) { throw new Error(`${name} <value> is required`); }
-  return value;
 }
 
 function attribution(args: readonly string[]): DefectAttribution {
@@ -67,17 +56,8 @@ async function runBackfill(services: ProvenanceWriteServices, args: readonly str
 
 async function runSet(services: ProvenanceWriteServices, args: readonly string[]): Promise<void> {
   if (args[0] !== 'set') { throw new Error(PROVENANCE_HELP); }
-  const slug = services.resolveSlug(flag(args, '--slug') ?? undefined);
-  if (!slug) { throw new Error('no mission slug: run inside the mission worktree or pass --slug <slug>'); }
-  const expectedVersion = args.includes('--expected-version')
-    ? missionVersion(Number(required(args, '--expected-version')))
-    : undefined;
-  if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
-    throw new Error('--expected-version must be a positive integer');
-  }
   const outcome = await services.brief.setDefectProvenance({
-    operationId: `px-provenance-set-${slug}`, missionId: missionId(slug), expectedVersion,
-    capabilities: new Set(['mission:context']),
+    ...request(args, 'provenance-set', services.resolveSlug),
     provenance: { rootCauseSummary: required(args, '--root-cause'),
       investigationEvidence: required(args, '--evidence'), attribution: attribution(args) },
   });

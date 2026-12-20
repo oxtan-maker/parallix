@@ -1,7 +1,7 @@
 import * as fmt from '../../application/presentation/cli-format.js';
 import type { StatusResult } from '../../application/status-command-use-case.js';
 import type { StatusMissionData, StatusPrInfo } from '../../application/ports/cli-workflows.js';
-import { describeCoordinatorEvidence, describeMissionWork } from '../../application/projections/mission-activity.js';
+import { waveChildLine } from '../../application/presentation/wave-guidance.js';
 import { describeReviewRecovery } from '../../application/review-recovery.js';
 import { staleApprovalSentence } from '../../domain/approval-coverage.js';
 import { integrationRepairSummary } from '../../application/integration-repair-review.js';
@@ -28,12 +28,6 @@ export function parseStatusCliRequest(args: string[]): StatusCliRequest {
   return { explicitSlug: positional[0], json };
 }
 
-/**
- * The machine-readable projection agents consume. Only recorded Mission state
- * appears here: the operator/environment sections of the human render (agent
- * matrix, stale worktrees, commit list) are deliberately excluded, so an agent
- * parsing this never depends on the machine it runs on.
- */
 export function statusJson(result: StatusResult): string {
   const md = result.missionData;
   return JSON.stringify({
@@ -118,6 +112,7 @@ function statusCheckpointJson(result: StatusResult) {
 function statusReviewJson(result: StatusResult) {
   const md = result.missionData;
   return {
+    ...(md?.blockingReason ? { blockingReason: md.blockingReason } : {}),
     humanReviewDue: statusHumanReviewDue(md),
     ...(md?.workflowNextAction ? { workflowNextAction: md.workflowNextAction } : {}),
     ...(md?.reviewRecovery && !md.reviewPhase ? { workflowRecovery: md.reviewRecovery } : {}),
@@ -125,17 +120,24 @@ function statusReviewJson(result: StatusResult) {
   };
 }
 
+// A recorded reviewer result can explain why a mission stopped. Live
+// processes and the pool of alternative agents belong to the board.
+function statusReviewProgress(progress: StatusMissionData['reviewProgress']) {
+  if (!progress) { return null; }
+  const { unavailable: _unavailable, independentAvailable: _capacity, reviewers, ...decision } = progress;
+  return { ...decision, reviewers: reviewers.filter(run => run.state !== 'running' && run.state !== 'queued') };
+}
+
 function statusReviewRoundJson(md: StatusMissionData) {
   return {
     round: md.reviewRound ?? 1,
     phase: md.reviewPhase,
-    liveness: md.reviewLiveness ?? null,
     recovery: md.reviewRecovery ?? null,
     disposition: md.reviewDisposition ?? null,
     approvalOwed: md.approvalOwed ?? false,
     sameAgentReview: md.sameAgentReview ?? false,
     awaitingApprovals: md.awaitingApprovals ?? 0,
-    progress: md.reviewProgress ?? null,
+    progress: statusReviewProgress(md.reviewProgress),
     approvalCoverage: md.approvalCoverage ?? null,
     integrationRepair: md.integrationRepair ?? null,
     publicationGaps: md.reviewPublicationGaps ?? [],
@@ -152,7 +154,6 @@ function logRebaseFiles(heading: string, rebaseInfo: { detached: boolean; unmerg
   for (const file of rebaseInfo.unmergedFiles) { log(`  - ${file}`); }
 }
 
-/** Every settled round, so a verdict survives a reviewer reroute. */
 function logProviderObservation(missionData: StatusMissionData, log: (_msg: string) => void): void {
   const observation = missionData.providerObservation;
   if (observation && observation.limitations.length > 0) {
@@ -185,10 +186,10 @@ function logReviewRounds(missionData: StatusMissionData, log: (_msg: string) => 
 }
 
 function logReviewProgress(missionData: StatusMissionData, log: (_msg: string) => void): void {
-  const progress = missionData.reviewProgress;
+  const progress = statusReviewProgress(missionData.reviewProgress);
   if (!progress) { return; }
   log(`Review progress: round ${progress.round}, revision ${progress.revision}`);
-  log(`  Selected reviewers: ${progress.selected.join(', ')}; independent available: ${progress.independentAvailable}; required agent approvals: ${progress.requiredApprovals}`);
+  log(`  Selected reviewers: ${progress.selected.join(', ')}; required agent approvals: ${progress.requiredApprovals}`);
   if (progress.classifierContribution) { log(`  Jev contribution: ${progress.classifierContribution.source.decisionId}; replaces ${progress.classifierContribution.replacedReviewer}; exact revision ${progress.classifierContribution.source.candidateRevision}`); }
   for (const reviewer of progress.reviewers) {
     const outcome = reviewer.outcome ? `; outcome ${reviewer.outcome}` : '';
@@ -266,8 +267,7 @@ function logDependenciesAndWave(missionData: StatusMissionData, log: (_msg: stri
   if (missionData.wave?.role === 'parent') {
     log('Mission wave: non-executable parent');
     for (const child of missionData.wave.children ?? []) {
-      const prerequisites = child.dependencies.length ? `depends on: ${child.dependencies.join(', ')}` : 'no prerequisites';
-      log(`  - ${child.id} (${prerequisites}; draft with: px draft ${child.id})`);
+      log(`  - ${waveChildLine(child)}`);
     }
   } else if (missionData.wave?.role === 'child') {
     log(`Mission wave child of: ${missionData.wave.parentId}; draft entry: px draft ${slug}`);
@@ -302,7 +302,7 @@ function logCheckpointPlan(missionData: StatusMissionData, log: (_msg: string) =
   if (checkpoints.length > 0) {
     log('Checkpoints:');
     for (const checkpoint of checkpoints) {
-      log(`  ${checkpoint.recorded ? '[x]' : '[ ]'} ${checkpoint.name}: ${checkpoint.description}`.trimEnd());
+      log(`  ${(checkpoint.repairCompleted ?? checkpoint.recorded) ? '[x]' : '[ ]'} ${checkpoint.name}: ${checkpoint.description}`.trimEnd());
       if (checkpoint.repair) {
         log(`      Repair incident: ${checkpoint.repair.incidentId}${checkpoint.repair.gateKey ? `; gate ${checkpoint.repair.gateKey}` : ''}; attempt ${checkpoint.repair.attempt}; harness verified: ${checkpoint.repair.verified}`);
         if (checkpoint.repair.acknowledgedBlocker) {
@@ -330,20 +330,10 @@ function logMissionData(missionData: StatusMissionData | null, log: (_msg: strin
   log(`Assignee: ${missionData.assignee ?? 'none'}`);
   log(`Classification: ${missionData.classification ?? 'unset'}`);
   logMissionSources(missionData, log);
-  // The same two facts the TUI agent strip renders, from the same projection:
-  // authoritative work first, then the recovery-only evidence that a `px`
-  // coordinator process exists. Keeping them on separate lines is deliberate —
-  // a live coordinator is not a running agent.
-  if (missionData.activity) {
-    log(`Mission work: ${describeMissionWork(missionData.activity.work)}`);
-    log(`Coordinator evidence: ${describeCoordinatorEvidence(missionData.activity.coordinator)}`);
-  }
+  if (missionData.blockingReason) { log(`Mission blocked: ${missionData.blockingReason}`); }
   logProviderObservation(missionData, log);
   logHumanReviewDue(missionData, log);
   logBriefAndGates(missionData, log, slug);
-  if (missionData.version !== null && missionData.version !== undefined) {
-    log(`Version: ${missionData.version} (diagnostic only; writes resolve it automatically, or pass --expected-version to pin it)`);
-  }
   logLastCheckpoint(missionData, log);
   logReviewRounds(missionData, log);
   logVerificationHistory(missionData.verificationHistory, log);
@@ -401,39 +391,12 @@ function logPrInfo(prInfo: StatusPrInfo | null, log: (_msg: string) => void): vo
     log(`Forgejo PR: #${prInfo.number} (${prInfo.state})`);
     return;
   }
-  log(prInfo.raw ? `Forgejo PR: unavailable (${prInfo.raw})` : 'Forgejo PR: none');
-}
-
-function logStaleWorktrees(result: StatusResult, log: (_msg: string) => void): void {
-  for (const entry of result.staleWorktrees) {
-    log(`${entry.uncertainty ? 'Worktree state uncertain' : 'Stale worktree'}: ${fmt.path(entry.path)} (Mission: ${entry.taskStatus})`);
-    const rebaseInfo = result.staleWorktreeRebase[entry.path];
-    if (rebaseInfo?.inProgress) {
-      const branchName = entry.branch ? entry.branch.replace(/^refs\/heads\//, '') : '(detached HEAD)';
-      logRebaseFiles(`Rebase in progress on ${branchName}`, rebaseInfo, log);
-    }
-    if (entry.uncertainty) { log(`  Uncertain: ${entry.uncertainty}; no cleanup advised.`); }
-    if (entry.cleanupCommand) { log(`  Cleanup: ${fmt.command(entry.cleanupCommand)}`); }
-  }
-}
-
-function describeBlock(block: NonNullable<StatusResult['agents']>[number]['block']): string {
-  if (block.kind === 'none') { return 'available'; }
-  const reason = block.reason ? ` (${block.reason})` : '';
-  return block.kind === 'until' ? `blocked until ${new Date(block.untilMs).toISOString()}${reason}` : `blocked${reason}`;
-}
-
-function logAgents(result: StatusResult, log: (_msg: string) => void): void {
-  if (result.agents === null) {
-    log('Agents: unknown (operator database unavailable)');
+  if (prInfo.error) {
+    log(`Forgejo PR: unavailable (${prInfo.raw || prInfo.error})`);
     return;
   }
-  log('Agents:');
-  for (const entry of result.agents) {
-    const route = entry.blockRoute ? ` (${entry.blockRoute.provider}/${entry.blockRoute.model})` : '';
-    log(`  ${fmt.agent(entry.agent)}${route}: ${describeBlock(entry.block)}`);
-  }
-  if (result.agentOverride) { log(`  (WORKFLOW_AGENT override: ${fmt.agent(result.agentOverride)})`); }
+  const detail = prInfo.raw?.replace(/^Forgejo PR: /, '');
+  log(`Forgejo PR: ${detail || 'none'}`);
 }
 
 export function renderStatus(result: StatusResult, log: (_msg: string) => void): void {
@@ -448,17 +411,11 @@ export function renderStatus(result: StatusResult, log: (_msg: string) => void):
   }
 
   if (result.slug) {
-    logMissionData(result.missionData, log, result.slug!);
+    logMissionData(result.missionData, log, result.slug);
     logPrInfo(result.prInfo, log);
+  } else {
+    log('No mission selected. Run px status <slug> or use a mission worktree.');
   }
-
-  logStaleWorktrees(result, log);
-  logAgents(result, log);
-
-  log('Last 3 commits:');
-  for (const c of result.lastThreeCommits) { log(`  - ${c}`); }
-
-  log(`Uncommitted files: ${result.uncommittedCount}`);
   log(fmt.bold('----------------------'));
 }
 
@@ -474,7 +431,7 @@ export interface StatusCommandOptions {
 }
 
 /** Create the status CLI command that delegates to the use case. */
-export function createStatusCommand(useCase: { execute: (_rootDir: string, _slug?: string | null) => Promise<StatusResult> }) {
+export function createStatusCommand(useCase: { execute: (_rootDir: string, _slug?: string | null, _includeDiagnostics?: boolean) => Promise<StatusResult> }) {
   return async (args: string[], options: StatusCommandOptions = {}) => {
     const errorFn = options.errorFn || fmt.log.plainError;
     const exitFn = options.exitFn || process.exit;
@@ -492,7 +449,7 @@ export function createStatusCommand(useCase: { execute: (_rootDir: string, _slug
       return;
     }
 
-    const result = await useCase.execute(process.cwd(), explicitSlug ?? null);
+    const result = await useCase.execute(process.cwd(), explicitSlug ?? null, !json);
     if (json) { logFn(statusJson(result)); } else { renderStatus(result, logFn); }
     exitFn(0);
   };

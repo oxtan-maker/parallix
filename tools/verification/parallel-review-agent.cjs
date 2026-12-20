@@ -22,9 +22,7 @@ function px(args) {
   if (result.status !== 0) throw new Error(`px ${args.join(' ')}\n${result.stdout}${result.stderr}`);
   return result.stdout;
 }
-function version() { return String(JSON.parse(px(['status', slug, '--json'])).version); }
-function write(args) { return px([...args, '--slug', slug, '--expected-version', version()]); }
-function writeCurrent(args) { return px([...args, '--slug', slug]); }
+function write(args) { return px([...args, '--slug', slug]); }
 function commit(message) {
   cp.execFileSync('git', ['add', '.']);
   cp.execFileSync('git', ['commit', '-m', message]);
@@ -76,11 +74,11 @@ if (/^Mode: review\./m.test(prompt) && slug === mainSlug) {
       promptHash: crypto.createHash('sha256').update(prompt).digest('hex') }));
   }
   waitFor(path.join(state, 'reviewers-release'), 30000);
-  writeCurrent(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} verified ${sha}`]);
+  write(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} verified ${sha}`]);
 }
 
 if (/^Mode: review\./m.test(prompt) && slug === holderSlug) {
-  writeCurrent(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} released the capacity-holder candidate`]);
+  write(['review', '--submit-review', 'approve', '--actor', family, '--message', `${family} released the capacity-holder candidate`]);
 }
 
 const sessionID = `${family}-parallel-${process.pid}`;

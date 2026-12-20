@@ -24,7 +24,7 @@ import { readIntegrationGateRun } from '../../src/adapters/verification/integrat
 import { createGitChangeIdentity } from '../../src/adapters/git/change-identity.js';
 import { repairOccurrence as testRepairOccurrence, verifiedPolicyTestsReceipt } from '../../src/domain/repair-coverage.js';
 import { REVIEW_ACTION_STARTED_EVENT, type ReviewActionStarted } from '../../src/application/ports/review-action-history.js';
-import { ALL_ACTIONS, reviewJoinPolicyArtifact, syntheticPolicyArtifactV2, v2State } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { ALL_ACTIONS, reviewJoinPolicyArtifact, syntheticPolicyArtifactV2, v2State } from './policy-artifact.fixture.js';
 
 const keyedResume = process.argv.includes('--keyed-retained');
 const equivalent = keyedResume || process.argv.includes('--equivalent');

@@ -102,13 +102,14 @@ A realistic human-in-the-loop pass — mission → worktree → agent run → ch
 ```sh
 # Start from a real Backlog task key. Draft creates branch mission/task-042
 # and a sibling worktree ../myrepo-task-042
+repo=$PWD
 px draft task-042
 
 # Run the implementer in that isolated worktree. If the chosen family
 # hits its usage cap mid-run, Parallix blocks it and retries on
-# the next eligible family. Each checkpoint commits a doc with a
-# literal "Next action:" line, so the work is resumable.
-px active task-042
+# the next eligible family. Checkpoints record how to resume the work.
+cd "$repo/../myrepo-task-042"
+px active
 
 # A second, preferentially-different agent reviews <main>..HEAD.
 # If Forgejo review is enabled, the PR is published to the dedicated
@@ -118,8 +119,15 @@ px active task-042
 # recorded, squash-merges to the primary branch, updates board state, removes
 # the branch and worktree. Integrate starts no gate; in this repo the review
 # step's tests action is where the stricter lifecycle E2E gate runs.
-px integrate task-042
+px integrate
+cd "$repo"
 ```
+
+Inside a mission worktree, Parallix takes the mission ID from the checked-out
+branch. From another checkout, give the ID explicitly, for example
+`px review task-042`. A directory name alone cannot select a mission for
+work. After cleanup, use `px status task-042` to check the result or
+`px integrate task-042 --recover-landed` to finish an interrupted landing.
 
 Parallix runs on built-in defaults with no config file; `px setup` writes one when you want to declare your own verification gate or mission layout. See the [configuration reference](docs/config.md) for the supported overrides and their defaults. Verification actions use the gates declared in `workflow.config.json`; `px review` and `px active` can run the selected tests action, while `px integrate` only admits current recorded results and never starts a gate. Independent gates can run concurrently, while a gate that consumes an artifact waits for its producer. The terminal shows one row per configured gate and lets you inspect its isolated output; failures expand their output automatically. When a repair attempt exhausts its budget, the workflow exits with a failure status and returns control to the shell for the stated manual action.
 
@@ -219,19 +227,16 @@ Because the workflow uses task-scoped execution identities, agent-created interm
 ## Development
 
 ```sh
-npm test
-npm run test:integration  # real process, Git/worktree, package, and local-network boundary coverage
+npm test                  # scripted CLI and browser journeys, one CPU budget, no credentials or model
+npm run test:repository   # repository rules, packaging, script and runner guards
 npm run test:codeql       # CodeQL SAST scan (javascript-typescript security/code-scanning), run manually; not part of local integration
 ```
 
-LCOV reports omit TypeScript modules that compile to no runtime code. Modules
-with runtime declarations or imports remain subject to coverage requirements.
+This repository runs SonarQube Cloud source analysis with `npm run sonar`. It
+reads no coverage report, and the repository's hosted CI calls the same script.
+See [ADR 0060](docs/adr/0060-per-worktree-sonarqube-analysis-identity.md).
 
-This repository runs SonarQube Cloud analysis with `npm run sonar`. Local
-analysis waits for fresh coverage from the same mission checkout. The repository’s
-hosted CI calls the same script. See [ADR 0060](docs/adr/0060-per-worktree-sonarqube-analysis-identity.md).
-
-Four Node floors are distinct here: the shipped runtime floor is `>=22.23.1` (`package.json` `engines.node`, also the bundle target); the ordinary development and unit-test floor is Node `24.15.0` or newer, which the unit-test module mock helper needs; the coverage-tooling floor is Node `26.7` or newer for `--test-coverage-include-all`; and GitHub CI selects Node `26` for the coverage run and Node `24` for the release path. The local verifier accepts any Node `20` or newer so `node --test` runs, but coverage still needs the `26.7` floor. Contributions follow the same mission lifecycle the tool itself runs: branch, worktree, checkpoints, a second review, and a passing gate before integration. To exercise the packaged artifact the way a user receives it: `npm pack && npm install -g ./magnusekdahl-parallix-*.tgz`.
+Three Node floors are distinct here: the shipped runtime floor is `>=22.23.1` (`package.json` `engines.node`, also the bundle target); the ordinary development and test floor is Node `24.15.0` or newer, which the test module mock helper needs; and GitHub CI selects Node `26` for verification and Node `24` for the release path. The local verifier accepts any Node `20` or newer so `node --test` runs. Contributions follow the same mission lifecycle the tool itself runs: branch, worktree, checkpoints, a second review, and a passing gate before integration. To exercise the packaged artifact the way a user receives it: `npm pack && npm install -g ./magnusekdahl-parallix-*.tgz`.
 
 If you are developing Parallix itself from a checkout, install dependencies with
 the pinned pnpm (`pnpm install --frozen-lockfile`; `package.json` `packageManager`

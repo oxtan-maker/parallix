@@ -162,6 +162,7 @@ async function selectLaunchAndRecord(opts: LaunchOptions) {
       role: 'implementer',
       unrefChild,
       sessionMarkerPort: sessionMarkerPort ?? undefined,
+      readContractBlocker: opts.readContractBlocker,
       onLaunch: launch => recorder.record(launch),
       recordLimitedAttempt: limitedAttempts.record,
       // The agent's own terminal stream is the progress record. Keep only

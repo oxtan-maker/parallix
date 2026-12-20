@@ -52,11 +52,9 @@ export type DraftTargetResolution = { ok: true; target: DraftTarget } | { ok: fa
  * target is the existing usage error. Both report the repair and exit.
  */
 export function resolveDraftTargetOrReject(
-  explicitInput: string | undefined,
   resolved: DraftTarget | null,
   environment: Pick<DraftWorkflowEnvironment, 'logFn' | 'errorFn' | 'exitedContext' | 'safeExit'>,
   options: Record<string, unknown>,
-  inferSlugFn: NonNullable<DraftAdapterDependencies['inferSlugFn']>,
 ): DraftTargetResolution {
   const invalid = resolved?.invalidIdentity;
   if (invalid) {
@@ -65,13 +63,12 @@ export function resolveDraftTargetOrReject(
     environment.safeExit(1);
     return { ok: false, context: environment.exitedContext({ slug: invalid, options }) };
   }
-  const target: DraftTarget = resolved || { slug: inferSlugFn(explicitInput) ?? '', syntheticTask: null };
-  if (!target.slug) {
-    environment.errorFn(fmt.status('FAIL', 'Usage: px draft <slug> [--agent <family|agent:provider/model>]'));
+  if (!resolved?.slug) {
+    environment.errorFn(fmt.status('FAIL', 'Usage: px draft <slug-or-intent> [--agent <family|agent:provider/model>]'));
     environment.safeExit(1);
     return { ok: false, context: environment.exitedContext({ slug: '', options }) };
   }
-  return { ok: true, target };
+  return { ok: true, target: resolved };
 }
 
 /** Separate checkout time from install-hook time so slow setup is attributable. */
@@ -250,8 +247,9 @@ export async function restartDraftAgent(slug: string, worktree: string, {
   logFn = fmt.log.plain,
   errorFn = fmt.log.plainError
 }: Pick<DraftAdapterDependencies, "selectAgentFn" | "startDraftAgentFn" | "readAgentConfigOrExitFn" | "logFn" | "errorFn" | "exitFn" | "configuration"> & { agentRoute?: AgentRoute } = {}) {
+  const selection = { configuration, worktree };
   const agent = agentRoute?.agent
-    ?? selectAgentFn('draft', { config: readAgentConfigOrExitFn(undefined, { configuration: configuration }), configuration: configuration });
+    ?? selectAgentFn('draft', { ...selection, config: readAgentConfigOrExitFn(undefined, selection) });
 
   const prompt = buildRestartPrompt(slug, { rootDir: worktree, worktree });
   logFn('Relaunching draft agent to repair mission type labels...');

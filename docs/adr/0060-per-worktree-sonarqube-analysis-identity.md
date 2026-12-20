@@ -110,8 +110,8 @@ The analysis identity is the Git branch already owned by the repository. Paralli
 Local mission verification uses one SHORT comparison branch,
 `candidate/mission/<slug>`, explicitly targeted at `main`. The scanner waits
 for the provider quality gate and then confirms fail-closed that the comparison
-branch is SHORT. The provider owns new-code severity, coverage, duplication,
-and hotspot policy; Parallix does not add a total-code assertion for unrelated
+branch is SHORT. The provider owns new-code severity, duplication,
+and hotspot policy; the analysis carries no coverage report and the gate has no coverage condition; Parallix does not add a total-code assertion for unrelated
 legacy code. After confirmed integration, the repository deletes the
 comparison branch; cleanup failures do not reverse integration.
 
@@ -123,7 +123,7 @@ Parallix currently uses a progressive quality policy: HIGH and BLOCKER
 impacts are blocking; MEDIUM, LOW, and INFO findings remain visible in the
 provider but are non-blocking. The provider quality gate owns that new-code
 severity policy (maintainability, reliability, and security severity greater
-than or equal to High) together with the provider-owned coverage, duplication,
+than or equal to High) together with the provider-owned duplication
 and security-hotspot conditions. The repository does not re-implement the
 gate: the scanner waits for the provider's gate on the comparison analysis.
 
@@ -153,11 +153,10 @@ The repository must prove this against real SonarQube Cloud behaviour. Configura
 
 The repository's configured pre-integration quality gate remains responsible for:
 
-1. generating the required LCOV coverage report;
-2. submitting the exact mission worktree for comparison against `main` and
+1. submitting the exact mission worktree for comparison against `main` and
    waiting for the provider quality gate;
-3. confirming that the resulting comparison branch is SHORT; and
-4. failing integration when the provider gate or SHORT confirmation does not pass.
+2. confirming that the resulting comparison branch is SHORT; and
+3. failing integration when the provider gate or SHORT confirmation does not pass.
 
 A successful scanner process that has only uploaded analysis is not sufficient evidence.
 
@@ -180,12 +179,10 @@ exact `github-publish/<sha>` candidate.
 The GitHub workflow:
 
 1. checks out the exact triggered commit with sufficient history;
-2. runs the GitHub-safe verification tier defined by ADR 0057;
-3. produces and merges LCOV from that test run;
-4. performs SonarQube Cloud analysis;
-5. writes the quality-gate result, including the configured coverage condition,
-   to the workflow summary; and
-6. fails `ci-required` if the quality gate does not pass.
+2. runs the GitHub-safe verification defined by ADR 0057;
+3. performs SonarQube Cloud analysis without a coverage report;
+4. writes the quality-gate result to the workflow summary; and
+5. fails `ci-required` if the quality gate does not pass.
 
 ADR 0058 remains authoritative for whether that verified commit may advance remote `main`.
 
@@ -203,7 +200,7 @@ Repository configuration owns analysis scope such as:
 
 The SonarQube Cloud project owns its configured quality profile and quality gate.
 
-Where Parallix relies on a specific gate property — for example the new-code coverage threshold or the progressive HIGH/BLOCKER severity policy — that requirement must be documented and verified against the real configured Cloud project.
+Where Parallix relies on a specific gate property — for example the progressive HIGH/BLOCKER severity policy (the gate must not carry a new-code coverage condition) — that requirement must be documented and verified against the real configured Cloud project.
 
 Tests that grep YAML, inspect source strings, or mock Sonar APIs may protect wiring but cannot establish that the external quality policy is actually configured.
 

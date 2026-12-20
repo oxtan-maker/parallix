@@ -1,3 +1,4 @@
+import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
 import { failureReason, type FailureReason } from '../../domain/failure-reason.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import type { postComment, getComments } from './review-adapter.js';
@@ -196,7 +197,7 @@ async function closeImplementerRound(slug: string, context: {
   const recordImplementerResolutionFn = options.recordImplementerResolutionFn || recordImplementerResolution;
   const resultingRevision = context.revision;
   const recorded = await recordImplementerResolutionFn(slug, {
-    itemDispositions,
+    itemDispositions: options.output?.items ?? itemDispositions,
     disposition,
     evidence: `${disposition} — implementer round summary for ${slug}`,
     resultingRevision,
@@ -208,7 +209,10 @@ async function closeImplementerRound(slug: string, context: {
       providerEnabled: context.providerEnabled, revision: resultingRevision,
     }) : undefined,
     ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
-  }, { missionStore: options.missionStore });
+  }, {
+    missionStore: options.missionStore,
+    sameVerificationInputs: (from, to) => verificationEquivalentRevision(context.worktree, from, to),
+  });
   if (recorded.outcome === 'failed') {
     error(fmt.status('FAIL', `Could not record the implementer resolution for ${slug}: ${recorded.diagnostic}`));
     return { failureReason: failureReason('infrastructure', 'review-preparation'), consumed: true, ok: false, diagnostic: `Implementer resolution persist failed: ${recorded.diagnostic}` };
@@ -429,7 +433,8 @@ async function recordImplementerArtifacts(slug: string, implementer: string, opt
 
   const { round, phase } = await implementerArtifactRound(slug, worktree, options);
   const { itemDispositions, blockedReason } = options.output
-    ? { itemDispositions: [...options.output.items], blockedReason: options.output.blockedReason ?? null }
+    ? { itemDispositions: options.output.items.map(({ findingId, kind }) => ({ findingId, kind })),
+      blockedReason: options.output.blockedReason ?? null }
     : parseImplementerResolution(artifacts.resolution, disposition);
   const publication = artifactPublicationRevision(Boolean(providerEnabled), {
     store: options.missionStore, explicit: options.output?.resultingRevision, worktree,

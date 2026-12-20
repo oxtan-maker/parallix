@@ -30,34 +30,10 @@ export function checkoutTestTmpdir(
   });
 }
 
-export function selectCoverageTempBase(executionRoot: string): string {
-  const transcriptBase = process.env.PARALLIX_TEST_TRANSCRIPT_TMPDIR;
-  return diskBackedTempBase(process.env.XDG_RUNTIME_DIR, [
-    path.join(executionRoot, 'tmp'),
-    ...(transcriptBase ? [transcriptBase] : []),
-  ]);
-}
-
-export function planTestScratch(executionRoot: string, options: {
-  fixtureBase?: string;
-  coverageDestination?: string;
-  rawCoverageDir?: string;
-  fastUnit: boolean;
-}): { scratchDirs: string[]; coverageTempBase?: string } {
+export function planTestScratch(executionRoot: string, options: { fixtureBase?: string } = {}): { scratchDirs: string[] } {
   const stableTmpdir = checkoutTestTmpdir(executionRoot, undefined, { create: false });
   const fixtureTmpdir = checkoutTestTmpdir(executionRoot, options.fixtureBase, { create: false });
-  const scratchDirs = [fixtureTmpdir, stableTmpdir];
-  let coverageTempBase: string | undefined;
-  if (options.coverageDestination) {
-    coverageTempBase = selectCoverageTempBase(executionRoot);
-    const coverageTmpdir = checkoutTestTmpdir(executionRoot, coverageTempBase, { create: false });
-    scratchDirs.push(coverageTmpdir, path.join(coverageTmpdir, 'manifests'), options.coverageDestination);
-    if (options.fastUnit) { scratchDirs.push(path.join(executionRoot, 'tmp')); }
-  } else {
-    scratchDirs.push(defaultManifestDir());
-  }
-  if (options.rawCoverageDir) { scratchDirs.push(path.resolve(executionRoot, options.rawCoverageDir)); }
-  return { scratchDirs, coverageTempBase };
+  return { scratchDirs: [fixtureTmpdir, stableTmpdir, defaultManifestDir()] };
 }
 
 /**
@@ -73,33 +49,6 @@ export function retireFixtureCheckoutTmpdir(executionRoot: string, base: string 
   const identity = checkoutCacheIdentity(executionRoot);
   if (identity.checkoutGitDir !== null && identity.checkoutGitDir !== identity.repositoryGitDir) { return false; }
   return retireCheckoutCache(executionRoot, base);
-}
-
-/**
- * Keep tsx's transpile cache warm across covered invocations.
- *
- * A covered run points TMPDIR at a fresh per-invocation coverage scratch, which
- * also throws away `<tmpdir>/tsx-<uid>`: every tsx-loaded child then re-transforms
- * the whole module graph with esbuild. Measured on the pre-integration gate, one
- * CLI case's child spent 682 ms of its 1,385 ms CPU in esbuild, and the case's
- * accounted CPU fell from 1,884 ms to 873 ms once the cache was reused.
- *
- * Linking that one directory back to the checkout's stable tmp root keeps the
- * cache (and tsx's per-process build socket, which lives beside it) between
- * runs while the raw V8 coverage payloads stay per-invocation. The link, not
- * the cache, is removed with the scratch.
- */
-export function linkSharedTsxCache(scratchDir: string, stableTmpdir: string): void {
-  const uid = process.getuid?.();
-  if (uid === undefined) { return; }
-  const name = `tsx-${uid}`;
-  const target = path.join(stableTmpdir, name);
-  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  try {
-    fs.symlinkSync(target, path.join(scratchDir, name), 'dir');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') { throw error; }
-  }
 }
 
 /** Fixture-owned bulk storage, never the operator's shared transcript fallback. */
@@ -118,7 +67,7 @@ export function createTestTranscriptRoot(register: (_root: string) => void): str
   return root;
 }
 
-/** Native coverage is already allocated when Node loads the test bootstrap. */
+/** Restore the runner's fixture temporary directory once the test bootstrap has loaded. */
 export function restoreFixtureTmpdir(): void {
   if (process.env.PARALLIX_TEST_FIXTURE_TMPDIR) { process.env.TMPDIR = process.env.PARALLIX_TEST_FIXTURE_TMPDIR; }
 }

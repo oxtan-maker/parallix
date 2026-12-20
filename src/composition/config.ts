@@ -136,6 +136,7 @@ export function resolveConfiguration(environment: Source, readDeepInfraKey = () 
       noColor: e('NO_COLOR'), forceColor: e('FORCE_COLOR'), term: e('TERM'),
       gateOwner: e('PARALLIX_GATE_OWNER'),
       credentialRedactor: e('PARALLIX_CREDENTIAL_REDACTOR'), verifyArea: e('VERIFY_AREA'),
+      gitDirectoryOverride: ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE'].some(key => e(key) !== undefined),
       primaryWorktree: e('PRIMARY_WORKTREE'), missionYearOverride: e('MISSION_YEAR_OVERRIDE'),
       tmpDir: e('WORKFLOW_TMP_DIR'),
       reviewPollIntervalMs: positiveInteger(e('AUTONOMOUS_REVIEW_POLL_INTERVAL_MS')),

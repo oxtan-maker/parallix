@@ -7,7 +7,8 @@ import { resolveTaskFile, getTaskStatus, reportTaskResolution } from '../backlog
 import { adapterChecklist, evaluateRepositoryReadiness } from '../config/product-config.js';
 import { evaluateReviewSetup } from '../review/setup-review.js';
 import { toVirtual } from '../config/state-map.js';
-import { findMissionDir, findCheckpoints, getFirstLine, inferSlug, getMissionYear, conventionalWorktreePath, resolveMissionBaseBranch, getPrimaryBranch, getPrimaryWorktree, resolveWorktree } from '../filesystem/mission-utils.js';
+import { findMissionDir, findCheckpoints, getFirstLine, inferSlug, getMissionYear, missionBranchName, conventionalWorktreePath, resolveMissionBaseBranch, getPrimaryBranch, getPrimaryWorktree, resolveWorktree } from '../filesystem/mission-utils.js';
+import { currentMissionCheckout } from '../filesystem/mission-paths.js';
 import { getPrStatus } from '../forgejo/forgejo.js';
 import { isForgejoReviewEnabled } from '../config/product-config.js';
 import stats from './commands/stats.js';
@@ -79,10 +80,9 @@ function reportRepositoryReadiness(cwd: string, deps: Pick<ReturnType<typeof pre
   verdict.remediationSteps.push('Fix workflow.config.json: ensure it is valid JSON and adapters is an object with valid subsections.');
 }
 
-function checkWorktreePath(cwd: string, slug: string, isVerifyOnly: boolean, verdict: PreflightVerdict, conventionalWorktreePathFn: typeof conventionalWorktreePath, log: PreflightLog): void {
-  if (isVerifyOnly) { log(fmt.status('PASS', `PWD: ${fmt.path(cwd)}`)); return; }
-  const expectedPath = conventionalWorktreePathFn(slug);
-  if (cwd === expectedPath || cwd.endsWith(slug)) {
+function checkWorktreePath(cwd: string, expectedPath: string | null, verdict: PreflightVerdict, log: PreflightLog): void {
+  if (!expectedPath) { log(fmt.status('PASS', `PWD: ${fmt.path(cwd)}`)); return; }
+  if (cwd === expectedPath) {
     log(fmt.status('PASS', `PWD: matches expected mission worktree path ${fmt.path(expectedPath)}`));
     return;
   }
@@ -90,8 +90,7 @@ function checkWorktreePath(cwd: string, slug: string, isVerifyOnly: boolean, ver
   verdict.fail = true;
 }
 
-function checkMissionBranch(currentBranch: string, slug: string, isVerifyOnly: boolean, verdict: PreflightVerdict, log: PreflightLog): void {
-  const expectedBranch = `mission/${slug}`;
+function checkMissionBranch(currentBranch: string, expectedBranch: string, isVerifyOnly: boolean, verdict: PreflightVerdict, log: PreflightLog): void {
   if (isVerifyOnly || currentBranch === expectedBranch) {
     log(fmt.status('PASS', `Branch: ${fmt.branch(currentBranch)}`));
     return;
@@ -254,6 +253,26 @@ function reportPreflightStart(slug: string | null, isVerifyOnly: boolean, quiet:
 
 }
 
+function checkStartupCheckout(slug: string | null, opts: StartupPreflightOptions,
+  conventional: typeof conventionalWorktreePath, verdict: PreflightVerdict, log: PreflightLog): string {
+  const discover = slug && !opts.cwdFn;
+  const local = discover ? currentMissionCheckout(process.cwd()) : null;
+  if (local && local.slug === slug) {
+    checkWorktreePath(local.root, null, verdict, log);
+    checkMissionBranch(local.branch, missionBranchName(slug, local.root), false, verdict, log);
+    return local.root;
+  }
+  // Git follows a moved worktree. Only fall back to the conventional path
+  // for diagnostics if there is no resolution for this mission.
+  const registered = discover ? resolveWorktree(slug) : null;
+  const cwd = opts.cwdFn?.() ?? registered ?? process.cwd();
+  const expected = slug ? registered ?? conventional(slug) : null;
+  checkWorktreePath(cwd, expected, verdict, log);
+  const branch = opts.getCurrentBranchFn?.() ?? getCurrentBranch(cwd);
+  checkMissionBranch(branch, slug ? missionBranchName(slug, cwd) : '', !slug, verdict, log);
+  return cwd;
+}
+
 function startupPreflight(args: string[], opts: StartupPreflightOptions = {}) {
   const baseLog = opts.log || fmt.log.plain;
   // `quiet` suppresses routine PASS diagnostics and the preflight header while
@@ -266,24 +285,6 @@ function startupPreflight(args: string[], opts: StartupPreflightOptions = {}) {
   const quiet = Boolean(opts.quiet);
   const log = preflightLogger(baseLog, quiet);
   const error = opts.error || fmt.log.plainError;
-  const explicitBranchFn = opts.getCurrentBranchFn;
-  let branchRoot: string | null = null;
-  const resolveCwd = (): string => {
-    if (opts.cwdFn) {return opts.cwdFn();}
-    // Execute preflight validates the checked-out mission worktree, so resolve
-    // it from the slug here instead of the caller passing it: this keeps the
-    // injected resolveWorktree seam untriggered (the use case resolves the
-    // worktree itself after preflight) and drops the direct git import.
-    if (!isVerifyOnly && slug) {
-      const resolved = resolveWorktree(slug);
-      if (resolved) {
-        branchRoot = resolved;
-        return resolved;
-      }
-    }
-    return process.cwd();
-  };
-  const getCurrentBranchFn = explicitBranchFn ?? (() => getCurrentBranch(branchRoot ?? process.cwd()));
   const { resolveTaskFileFn, getTaskStatusFn, toVirtualFn, findMissionDirFn, findCheckpointsFn, getFirstLineFn, inferSlugFn, getMissionYearFn, conventionalWorktreePathFn, getLastCommitFn, getPrStatusFn, evaluateRepositoryReadinessFn, evaluateReviewSetupFn, adapterChecklistFn, resolveMissionClassificationFn, isForgejoReviewEnabledFn, fsExistsSync, resolveMissionBaseBranchFn, getPrimaryBranchFn, runFn } = preflightDependencies(opts);
 
   const explicitSlug = args[0];
@@ -295,12 +296,7 @@ function startupPreflight(args: string[], opts: StartupPreflightOptions = {}) {
 
   const verdict: PreflightVerdict = { fail: false, remediationSteps: [] };
 
-  // Check 1: PWD
-  const cwd = resolveCwd();
-  checkWorktreePath(cwd, slug ?? '', isVerifyOnly, verdict, conventionalWorktreePathFn, log);
-
-  // Check 2: Branch
-  checkMissionBranch(getCurrentBranchFn(), slug ?? '', isVerifyOnly, verdict, log);
+  const cwd = checkStartupCheckout(isVerifyOnly ? null : slug, opts, conventionalWorktreePathFn, verdict, log);
 
   if (isVerifyOnly) {
     reportRepositoryReadiness(cwd, { evaluateRepositoryReadinessFn, evaluateReviewSetupFn, adapterChecklistFn }, verdict, log);
@@ -325,7 +321,7 @@ function startupPreflight(args: string[], opts: StartupPreflightOptions = {}) {
 
   // Check 6: Forgejo PR (skipped when review provider is not forgejo)
   if (!isVerifyOnly && isForgejoReviewEnabledFn(cwd)) {
-    reportForgejoPr(getPrStatusFn(`mission/${slug}`), log);
+    reportForgejoPr(getPrStatusFn(missionBranchName(slug, cwd)), log);
   }
 
   const overallFail = verdict.fail;

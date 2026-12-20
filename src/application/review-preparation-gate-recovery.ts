@@ -1,4 +1,5 @@
 import { preparationFailure, preparationRecoveryReason } from './review-preparation-failure.js';
+import type { PreReviewRebaseFailure } from './ports/rebase-workflow.js';
 import { missionId } from '../domain/mission.js';
 import { AGENT_COMMAND_COMPLETION_CONTRACT } from './agent-completion-contract.js';
 import { classifyFailure } from '../domain/failure-classification.js';
@@ -313,19 +314,28 @@ export function reviewPreparationRebaseFailure(rebaseResult: Awaited<ReturnType<
           ...(ports.verification.isTransientVerificationFailure(gate) ? { transient: true } : {}),
         },
       };
-    } else {
-      const msg = "Rebase failed before review preparation. Ensure the mission branch can be rebased onto the latest primary branch.";
-      error(msg);
-      const failure = rebaseResult.failure;
-      return { ok: false, error: msg, recoveryFailure: failure?.kind === 'hook'
-        ? { kind: 'hook-failure', hook: failure.hook.hook, operation: `git ${failure.operation}`, output: failure.hook.output }
-        : { kind: "review-preparation-verification", error: failure?.kind === 'other' ? `${msg}\n${failure.output}` : msg, failureReason: rebaseFailureIdentity(failure) } };
     }
+    return rebaseOperationFailure(rebaseResult.failure, error);
   }
-
   return null;
 }
 
-function rebaseFailureIdentity(failure: Awaited<ReturnType<ReviewPreparationWorkflowPorts['rebase']['rebaseBeforeReviewRound']>>['failure']) {
-  return failure?.kind === 'other' ? failure.failureReason ?? { version: 1, code: 'git-failed', source: 'git' } : { version: 1, code: 'git-failed', source: 'git' };
+function rebaseOperationFailure(failure: PreReviewRebaseFailure | undefined, error: ReviewPreparationLog): ReviewPreparationResult {
+  // A push failure follows a successful rebase. Use the same diagnostic
+  // and retry policy as direct Forgejo publication.
+  if (failure?.kind === 'other' && failure.operation === 'push') {
+    return preparationFailure(`Forgejo PR creation/update failed: ${failure.output}`, 'infrastructure', 'forgejo');
+  }
+  const msg = 'Rebase failed before review preparation. Ensure the mission branch can be rebased onto the latest primary branch.';
+  error(msg);
+  if (failure?.kind === 'hook') {
+    return { ok: false, error: msg, recoveryFailure: {
+      kind: 'hook-failure', hook: failure.hook.hook, operation: `git ${failure.operation}`, output: failure.hook.output,
+    } };
+  }
+  const other = failure?.kind === 'other' ? failure : undefined;
+  return { ok: false, error: msg, recoveryFailure: {
+    kind: 'review-preparation-verification', error: other ? `${msg}\n${other.output}` : msg,
+    failureReason: other?.failureReason ?? { version: 1, code: 'git-failed', source: 'git' },
+  } };
 }

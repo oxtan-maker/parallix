@@ -1,18 +1,16 @@
+import { createIntegrationService } from './integration-service.js';
+import { createReviewService } from './review-service.js';
 import { createWorkflowReturnReader } from '../adapters/review/review-statistics-evidence.js';
-import { findLandedSquashOnBaseBranch } from '../adapters/cli/commands/landed-squash.js';
 import { SqliteExecutionActivityStore } from '../adapters/sqlite/execution-activity-store.js';
 import { bindInheritedWorkflowAuthorization } from './workflow-authorization.js';
-import { resolveProcessConfiguration } from './config.js';
 import { createMissionApplicationServices } from './mission-services.js';
 import { bindRecoveryPorts, unavailableMissionTransitionStore } from './recovery-ports.js';
 import { correlateMissionCapture } from './mission-terminal.js';
 import type { PerformReviewPreparationOptions } from '../application/ports/review-preparation-workflow.js';
 import type { SqliteMigrationRunner } from '../adapters/sqlite/migration-runner.js';
-import { createReviewClassification } from './review-classification.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 
 import { ExecuteMissionService } from '../application/execute-mission-service.js';
-import { IntegrateCommandUseCase } from '../application/integrate-command-use-case.js';
 import { StatsBackfillService } from '../application/stats-backfill-service.js';
 import { MissionCheckpointService } from '../application/mission-checkpoint-service.js';
 import { MissionBriefService } from '../application/mission-brief-service.js';
@@ -26,7 +24,6 @@ import { UIPreferencesService } from '../application/services/ui-preferences-ser
 import { OperationalHistoryService } from '../application/services/operational-history-service.js';
 import { ExecutionActivityRecorder, NO_EXECUTION_ACTIVITY, type ExecutionActivityPort } from '../application/recording/execution-activity-recorder.js';
 import { processStartIdentity } from '../adapters/process/process-liveness.js';
-import { observeMissionCheckout } from '../adapters/git/mission-execution-context.js';
 export { createMissionStore } from './mission-persistence.js';
 import { SqliteSessionMarkerAdapter } from '../adapters/sqlite/session-marker-adapter.js';
 import { SqliteSessionMarkerRepository } from '../adapters/sqlite/session-marker-repository.js';
@@ -38,7 +35,6 @@ import { resolveCanonicalRepositoryId } from '../adapters/git/repository-identit
 import { git } from '../adapters/git/git.js';
 import { createDefaultExecuteMissionRuntime, createExecuteMissionPorts } from '../adapters/mission/execute-mission-adapters.js';
 import { performReviewPreparation } from "../adapters/cli/commands/review-preparation.js";
-import integrate from '../adapters/cli/commands/integrate.js';
 import type { ReviewLoopBindings, ReviewLoopTarget } from '../adapters/review/review-loop.js';
 import { createPersistentReviewLoopPorts } from './review-persistence.js';
 import { createTestsActionPolicyFactory } from './review-start-observation.js';
@@ -175,36 +171,6 @@ export interface ProductionApplicationServices {
 }
 
 /**
- * Board integration refuses early from a read-only observation of the mission
- * identity, then lets the integrate entry resolve the checkouts once it holds the
- * integration claim; every non-zero exit is a typed failure.
- */
-export function createBoardIntegrateService(mission: import('../application/ports/integration-records.js').IntegrationMissionServices, currentWork: ExecutionActivityPort, configuration?: ParallixConfiguration, rootDir = process.cwd(),
-  observeCheckout: typeof observeMissionCheckout = (slug, root, config) => observeMissionCheckout(slug, root, config,
-    args => git(args), (baseWorktree, landedSlug) => findLandedSquashOnBaseBranch(baseWorktree, landedSlug)),
-  verificationActionPolicy?: VerificationActionPolicyFactory): IntegrateCommandUseCase {
-  return new IntegrateCommandUseCase({
-    async execute(args, options) {
-      const resolved = configuration ?? resolveProcessConfiguration();
-      const observed = observeCheckout(args[0], rootDir, resolved);
-      if (!observed.ok) { throw new Error(observed.reason); }
-      await integrate(args, {
-        configuration: resolved, executionRoot: rootDir, operatorInvocation: options?.operatorInvocation === true, verificationActionPolicy,
-        missionServicesFn: async () => mission,
-        continueVerification: async slug => {
-          const { createRuntimeOptions } = await import('./cli-command-registry.js');
-          const { continueIntegrationVerification } = await import('./cli-lifecycle-commands.js');
-          const review = createRuntimeOptions(rootDir, resolved).commandFns?.review;
-          if (!review) { throw new Error('Review continuation is unavailable'); }
-          await continueIntegrationVerification(slug, review);
-        },
-        exitFn: (code, reason) => { if (code !== 0) { throw new Error(reason ?? `integration workflow exited with code ${code}`); } },
-      });
-    },
-  }, currentWork);
-}
-
-/**
  * Application-layer services that operate over the operator-local SQLite
  * repositories. Provided by the composition root so presentation consumers
  * receive ports rather than adapter handles.
@@ -216,6 +182,12 @@ export interface OperatorApplicationServices {
 }
 
 export interface ProductionApplicationServiceOptions {
+  /** An executor already resolved this checkout for its workflow store. */
+  readonly missionRepository?: ResolvedMissionRepository;
+  /** Initial activity revision recorded by the executor claim. Null means no revision. */
+  readonly activityRevision?: string | null;
+  readonly lifecycleHost?: import('./production-capabilities.js').LifecycleHost;
+  readonly draftHost?: import('./production-capabilities.js').ProductionCompositionOverrides['draftHost'];
   readonly inheritWorkflowAuthorization?: boolean;
   readonly includeOperatorState?: boolean;
   /** Headless workflows retain execute and Mission ports without composing the board. */
@@ -251,7 +223,7 @@ function bindOperatorServices(repositories: OperatorStateRepositories | null) {
   };
 }
 
-function createMissionTestsActionPolicy(configuration: ParallixConfiguration,
+export function createMissionTestsActionPolicy(configuration: ParallixConfiguration,
   mission: MissionApplicationServices | null,
   operatorState: OperatorStateServices): VerificationActionPolicyFactory | undefined {
   if (!mission || !operatorState.db || !operatorState.repositories) { return undefined; }
@@ -279,9 +251,18 @@ async function bindPresentationCapabilities(
       currentWork,
       activeProgress,
       operatorState.db,
-      { configuration: options.configuration },
-      mission ? createBoardIntegrateService(mission, currentWork, options.configuration, rootDir,
-        undefined, createMissionTestsActionPolicy(options.configuration, mission, operatorState)) : undefined,
+      { configuration: options.configuration, draftHost: options.draftHost, mission: mission ?? undefined,
+        lifecycleHost: options.lifecycleHost },
+      mission ? createIntegrationService(mission, currentWork, options.configuration, rootDir,
+        undefined, createMissionTestsActionPolicy(options.configuration, mission, operatorState), {
+          noGate: options.lifecycleHost?.integrateNoGate,
+          errorFn: options.lifecycleHost?.errorFn, exitFn: options.lifecycleHost?.exit,
+          review: async (args, nested = {}) => {
+            const review = await createReviewService({ rootDir, configuration: options.configuration },
+              { mission, operatorState, currentWork }, async () => mission, nested);
+            return review.execute(args, nested);
+          },
+        }) : undefined,
     )
     : null;
 }
@@ -296,7 +277,7 @@ export async function createProductionApplicationServices(
     : await materializeOperatorState(options.configuration);
 
   const operatorServices = bindOperatorServices(operatorState.repositories);
-  const missionRepository = options.includeOperatorState === false ? undefined : resolveMissionRepository(rootDir);
+  const missionRepository = options.includeOperatorState === false ? undefined : options.missionRepository ?? resolveMissionRepository(rootDir);
 
   const mission = options.includeOperatorState === false
     ? null
@@ -337,7 +318,6 @@ export async function createProductionApplicationServices(
     reviewLoopMechanisms: (reviewSlug: string, target: ReviewLoopTarget, bindings: ReviewLoopBindings = {}) => createPersistentReviewLoopPorts(reviewSlug, target, {
       ...bindings,
       configuration: options.configuration,
-      classification: createReviewClassification(reviewSlug, target.executionContext.missionWorktree, options.configuration.decision, options.configuration),
       performReviewPreparationFn: reviewPreparationWithMissionServices!,
     }, { mission, operatorState, sessionMarker: sessionMarkerPort }),
   } : defaultExecuteRuntime;
@@ -350,7 +330,7 @@ export async function createProductionApplicationServices(
   const executePorts: ExecuteMissionPorts = mechanisms;
   // One publisher per process. The recorder appends to the same operational
   // history the board reads, so there is no second execution activity projection.
-  const currentWork = bindCurrentWork(operatorState, rootDir, options.configuration, mission?.repositoryId);
+  const currentWork = bindCurrentWork(operatorState, rootDir, options, missionRepository);
   // Bind the one production filesystem for the recovery store. The application
   // layer cannot import `node:fs`, so composition binds the `filesystem`
   // adapter here for every process (TASK-2642 boundary decision).
@@ -471,13 +451,14 @@ function bindSessionMarkers(operatorState: OperatorStateServices, rootDir: strin
   return { sessionMarkerPort, sessionMarkers };
 }
 
-function bindCurrentWork(operatorState: OperatorStateServices, rootDir: string, configuration: ParallixConfiguration,
-  repository?: RepositoryId): ExecutionActivityPort {
-  const currentWork: ExecutionActivityPort = operatorState.repositories
-    ? new ExecutionActivityRecorder(new SqliteExecutionActivityStore(operatorState.db, repository ?? resolveCanonicalRepositoryId(rootDir)), {
+function bindCurrentWork(operatorState: OperatorStateServices, rootDir: string, options: ProductionApplicationServiceOptions,
+  repository: ResolvedMissionRepository | undefined): ExecutionActivityPort {
+  const currentWork: ExecutionActivityPort = operatorState.repositories && repository
+    ? new ExecutionActivityRecorder(new SqliteExecutionActivityStore(operatorState.db, repository.id), {
       processId: process.pid,
-      revision: git(['-C', rootDir, 'rev-parse', 'HEAD']).stdout.trim() || null,
-      onPublication: work => correlateMissionCapture(rootDir, configuration, work),
+      revision: options.activityRevision === undefined
+        ? git(['-C', rootDir, 'rev-parse', 'HEAD']).stdout.trim() || null : options.activityRevision,
+      onPublication: work => correlateMissionCapture(repository.root, options.configuration, work),
       // Pid plus start identity: a recycled pid must not keep a dead run's
       // work displayed as live (TASK-2373 SC13).
       processIdentity: processStartIdentity(process.pid),

@@ -31,9 +31,6 @@ export {
 export {
   completeTask,
   getTaskStatus,
-  recordLifecycleOperation,
-  resolveBacklogStateRoot,
   setTaskStatus,
   transitionTask,
-  transitionTaskOnIntegrationBranch,
 } from './task-transitions.js';

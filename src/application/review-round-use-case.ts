@@ -44,7 +44,7 @@ export class ReviewRoundUseCase {
   private async prepareOperatorEntry(request: ReviewRoundRequest, persisted: PersistedRound): Promise<OperatorEntry> {
     const resume = this._entry.operatorResume;
     if (request.dryRun || !resume) { return 'absent'; }
-    const assessment = await resume.assess(request.slug, request.actionLimit);
+    const assessment = await resume.assess(request.slug);
     if (assessment.outcome === 'unavailable') {
       this._entry.missionUnavailable(request.slug, assessment.reason);
       return 'stopped';

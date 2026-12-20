@@ -235,12 +235,6 @@ type ImplementerLaunch = NonNullable<import('../../../application/ports/execute-
 function createDeclaredGateRecordingPorts(configuration?: ParallixConfiguration): Pick<ReviewPreparationWorkflowPorts, 'recordDeclaredGateResult' | 'recordDeclaredGateReuse' | 'clearDeclaredGateReuse'> {
   return {
     recordDeclaredGateResult: (slug, rootDir, outcome) => {
-      // A fresh execution receipt supersedes any earlier preparation-reuse
-      // claim: the latest preparation launched, so a stale reuse record would
-      // misreport it (PX-0109). The evidence stays scoped to this repository's
-      // canonical identity, so another repository carrying the same slug never
-      // shares, overwrites or invalidates it (PX-0109).
-      clearDeclaredGatePreparationReuse(slug, { rootDir, configuration });
       recordGateResult(slug,
         { area: 'declared-gate', command: outcome.command, exitCode: outcome.exitCode,
           executedCommands: outcome.executedCommands, reusedCommands: outcome.reusedCommands },

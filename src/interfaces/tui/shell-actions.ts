@@ -65,7 +65,7 @@ export function useBoardShellActions(projection: BoardProjection, selectedMissio
     if (!pendingConfirmation || !controller) { return; }
     const kind = pendingConfirmation.kind;
     const request = boardCommandRequest({
-      actor: 'board', operationId: `board-${Date.now()}`,
+      actor: kind === 'review:submit' ? 'operator' : 'board', operationId: `board-${Date.now()}`,
       kind,
       missionId: pendingConfirmation.mission.id,
       missionStatusAtRequest: pendingConfirmation.mission.status,

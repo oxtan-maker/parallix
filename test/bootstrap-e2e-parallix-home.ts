@@ -1,7 +1,7 @@
 // bootstrap-e2e-parallix-home.ts — PARALLIX_HOME isolation preload for the
 // standalone local-boundary test entries (TASK-2554).
 //
-// These entries (test:agent-e2e, test:lifecycle, and the tui-spawn solo request)
+// These entries (test:agent-e2e, test:jev-lifecycle-e2e, and the tui-spawn solo request)
 // run without the full unit bootstrap because they need the operator's
 // real HOME (the real-agent smoke copies the operator's configured Pi model
 // files) and real curl. They still must not resolve the operator's default

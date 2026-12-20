@@ -5,6 +5,8 @@ Mission slug: {{slug}}
 
 {{intakeInstructions}}
 
+Before choosing verification, read the applicable `AGENTS.md` and follow any test strategy it references. Use that policy to select the owning suite and plan regression tests.
+
 Allowed actions:
 - read files and graphify index if present
 - run graphify queries and updates
@@ -17,7 +19,7 @@ Forbidden actions:
 
 Mission state authority: `px status {{slug}}` is the authority for recorded Mission facts.
 
-Prefer one foreground px mission author invocation to record the complete contract atomically. Run px mission --help for the typed flags. The slug is inferred from this worktree. Each write resolves its own current version automatically; --expected-version is optional when you want to pin an earlier read. Validation or a version conflict rejects the whole batch without partial writes; re-read the version with `px status {{slug}}` and retry.
+Prefer one foreground px mission author invocation to record the complete contract atomically. Run px mission --help for the typed flags. The slug is inferred from this worktree. A validation failure or conflict rejects the whole batch. Reload the mission with `px status {{slug}}` and reassess the change before retrying.
 
 For example, a small greeting fix can use plain criterion text:
 
@@ -27,7 +29,7 @@ px mission author --goal 'Fix the greeting' --why 'The greeting contains a typo'
 
 Supply every required part: goal and why, scope, at least one success criterion, an ordered checkpoint plan, exact runnable verification gates, a predicted NEL bucket, and classification. Repeat list flags within the same invocation; the lists replace recorded lists.
 
-Use plain text in criteria and evidence values, without literal backticks or embedded double quotes. Quote shell arguments with single quotes as in the example. Execution can cite a repository-relative path such as hello.sh or test/unit/example.test.ts as its evidence reference; formatting characters are unnecessary.
+Use plain text in criteria and evidence values, without literal backticks or embedded double quotes. Quote shell arguments with single quotes as in the example. Execution can cite a repository-relative path such as hello.sh or test/example.test.ts as its evidence reference; formatting characters are unnecessary.
 
 The required parts and their existing single-concept commands are listed below. The batch above records the same parts together; reproduction and dependencies use their own commands.
 
@@ -65,12 +67,12 @@ Drafting requirements:
 - if the predicted bucket is Large, first record the parent normally, then run `px split --help` and use `px split` to define at least two child contracts. Every child needs its own goal and reason, scope and out-of-scope boundaries, success criteria, checkpoint plan, runnable gates, Small or Medium predicted NEL bucket and classification; a Large child must be split again before conversion. Choose production-safe integration boundaries: each child must be independently useful, verifiable and safe to integrate, not a partial layer that leaves the primary branch broken.
 - record only prerequisite relationships that are actually necessary. A child with no prerequisite stays dependency-free; dependent children use repeatable one-based `--child-depends-on <position>` flags, and the complete graph must be acyclic. Do not add a chain merely to impose a preferred order.
 - if decomposition would be less safe than one Large delivery, do not approve the exception yourself. Explain the concrete coupling or atomicity reason to the operator and stop so they can decide whether to run `px risk-exception --help`. Agent self-approval is not an escape hatch.
-- Plan a brief check where the implementer exercises the changed behavior through the running application’s public interface and records the observed result, using existing tools without adding E2E tests unless explicitly asked for in the intent.
+- Plan a brief manual check through the running application’s public interface and record what the implementer should observe. Plan automated E2E tests when the intent or repository strategy calls for them.
 
 Bug-labeled missions (regression-test-first / "lock the bug"):
 {{bugApplicability}}
 - make the **first planned checkpoint** (--checkpoint CP-1 in the batch) the authoring of a failing reproduction test that locks the bug before any fix is written. Describe in that checkpoint: the test file location (under `test/`), the reproduction scenario, and the assertion that fails at the mission's parent commit (red) and will pass once the fix lands (green).
-- record the reproduction test's path with `px repro set --test <path>` (for example, `px repro set --test test/task-1354-repro.test.ts`); `px status {{slug}}` reports it back for the reviewer to check against the diff.
+- record the owning suite’s path with `px repro set --test <path>`. The reviewer checks the path reported by `px status {{slug}}` against the diff.
 - investigate why the defect exists before refinement: inspect repository history, run or read the defect reproduction, inspect the relevant introducing and fixing diffs, and read retained Mission evidence with `px status` and `px history`.
 - record the evidence-backed root cause with `px provenance set`. Attribute it to an existing same-repository originating Mission when the evidence supports one. Otherwise choose exactly one honest non-Mission disposition: `--external`, `--pre-mission`, or `--unresolved`; never invent a causal Mission.
 - do not author the fix during draft — the reproduction test, its recorded path, and the causal investigation are the only bug-specific drafting outputs.

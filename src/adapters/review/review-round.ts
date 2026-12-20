@@ -14,6 +14,8 @@
  * This module closes that half through the existing domain commands; it adds
  * no domain type and no second state machine.
  */
+import type { ChangeIdentityPort } from '../../application/approval-coverage.js';
+import type { ImplementerAnswer } from '../../application/ports/review-round.js';
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import { recordOperatorRequestedChanges, settleRequestedChanges } from './review-request-changes-transition.js';
 import { approveRepairedActiveLane, approvalRejection, replayRecordedApproval, transitionApprovedReview } from './review-approval-transition.js';
@@ -42,7 +44,6 @@ import {
   type OperatorReviewSource,
   type ReviewDisposition,
   type ReviewFinding,
-  type ReviewItemDisposition,
   type Review,
   type ReviewerResultAttribution,
 } from '../../domain/review.js';
@@ -57,6 +58,7 @@ export type ReviewRoundResult =
 const CHANGES_REQUESTED_DISPOSITIONS: readonly ReviewDisposition[] = ['REQUEST_CHANGES', 'COMMENT', 'PUSHBACK_ALL', 'BLOCKED', 'PARKED'];
 
 export interface ReviewRoundPorts {
+  sameVerificationInputs?: ChangeIdentityPort['sameVerificationInputs'];
   missionStore?: MissionStore | null;
   lifecycleService?: Pick<MissionLifecycleService, 'transition'> | null;
 }
@@ -299,17 +301,19 @@ async function persistApprovedReview(slug: string, input: ApprovalInput, mission
  */
 function resolutionsFor(
   findings: readonly ReviewFinding[],
-  itemDispositions: readonly ReviewItemDisposition[],
+  itemDispositions: readonly ImplementerAnswer[],
   evidence: string,
   pushbackAll = false,
 ): FindingResolution[] {
-  const classified = new Map(itemDispositions.map((item) => [String(item.findingId).toUpperCase(), item.kind]));
+  const classified = new Map(itemDispositions.map(item => [item.findingId.toUpperCase(), item]));
   return findings.map((finding) => {
-    const kind = classified.get(String(finding.id).toUpperCase());
+    const item = classified.get(finding.id.toUpperCase());
+    const kind = item?.kind;
     if (kind === 'pushed_back' || kind === 'parked' || (pushbackAll && !kind)) {
-      return { findingId: finding.id, kind: 'disputed' as const, rationale: `${kind ?? 'pushed_back'}: ${evidence}` };
+      return { findingId: finding.id, kind: 'disputed' as const, rationale: `${kind ?? 'pushed_back'}: ${item?.answer ?? evidence}` };
     }
-    return { findingId: finding.id, kind: 'fixed' as const, evidence };
+    return { findingId: finding.id, kind: 'fixed' as const,
+      evidence: item?.answer === undefined ? evidence : `CHANGES_MADE — ${item.answer}` };
   });
 }
 
@@ -322,7 +326,7 @@ function resolutionsFor(
 export async function recordImplementerResolution(
   slug: string,
   input: {
-    itemDispositions: readonly ReviewItemDisposition[];
+    itemDispositions: readonly ImplementerAnswer[];
     /** The implementer's global answer; `PUSHBACK_ALL` disputes every finding without a per-finding list. */
     disposition?: string;
     evidence: string;
@@ -359,8 +363,9 @@ export async function recordImplementerResolution(
     // later resume open round 2 on the original revision and approve the finding. A rebuttal (every finding
     // disputed) claims no fix: the renewed review of the same revision is the reviewer's answer.
     const rebuttal = resolutions.length > 0 && resolutions.every(item => item.kind === 'disputed');
-    if (input.resultingRevision && input.resultingRevision === currentRound.subject.revision && !rebuttal) {
-      return { outcome: 'unchanged', reason: 'resulting revision did not change from the round subject revision', noRevisionChange: true };
+    if (!rebuttal && unchangedReviewContent(currentRound, input.resultingRevision, ports)) {
+      return { outcome: 'unchanged', noRevisionChange: true,
+        reason: 'The resulting revision did not change the reviewed content. Commit the fix before submitting it, or dispute the finding with a reason.' };
     }
     let review = applyImplementerCommand(mission.review, {
       type: 'submit-resolution',
@@ -375,8 +380,16 @@ export async function recordImplementerResolution(
     return roundWriteFailure(error, 'Implementer resolution write failed');
   }
 }
+
+// Returning to Active commits the Backlog mirror after the verdict. Compare
+// the judged content even when that commit moved HEAD (TASK-2478).
+function unchangedReviewContent(round: ReturnType<typeof currentReviewRound>, revision: string, ports: ReviewRoundPorts): boolean {
+  const judged = round.decision?.revision ?? round.subject.revision;
+  return revision === round.subject.revision || revision === judged || ports.sameVerificationInputs?.(judged, revision) === true;
+}
+
 function resolutionsForRound(round: ReturnType<typeof currentReviewRound>,
-  input: { itemDispositions: readonly ReviewItemDisposition[]; evidence: string; disposition?: string }, slug: string) {
+  input: { itemDispositions: readonly ImplementerAnswer[]; evidence: string; disposition?: string }, slug: string) {
   const findings = round.decision?.kind === 'changes-requested' ? round.decision.findings : [];
   return resolutionsFor(findings, input.itemDispositions, input.evidence.trim() || `Round resolution for ${slug}`, input.disposition === 'PUSHBACK_ALL');
 }

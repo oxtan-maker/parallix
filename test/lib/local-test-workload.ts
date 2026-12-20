@@ -1,5 +1,5 @@
 import type { GateAdmissionPort, GateAdmissionRun } from '../../src/application/ports/gate-admission.js';
-import { onGitHubActions } from './unit-test-budget-reporter.mjs';
+import { onGitHubActions } from './hosted-runner.mjs';
 
 export const LOCAL_TEST_WORKLOAD_ENV = 'PARALLIX_LOCAL_TEST_WORKLOAD';
 

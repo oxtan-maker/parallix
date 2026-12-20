@@ -16,7 +16,7 @@ import { recordImplementerLaunch } from '../../application/rebase-identity.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { detectRebaseState, git, getCurrentBranch } from '../git/git.js';
-import integrate from '../cli/commands/integrate.js';
+import { resolveConflictsForMission } from '../cli/commands/integrate-conflict.js';
 import {
   findMissionDir, findMissionArea, inferSlug, conventionalWorktreePath,
   getPrimaryBranch, resolveMissionBaseBranch, missionBranchName, missionDirForSlug,
@@ -53,7 +53,7 @@ export interface RebaseCommandOptions {
   findMissionDirFn?: typeof findMissionDir;
   findMissionAreaFn?: typeof findMissionArea;
   getCurrentBranchFn?: typeof getCurrentBranch;
-  resolveConflictsFn?: (...args: Parameters<typeof integrate.resolveConflictsForMission>) => ReturnType<RebaseWorkflowPort['resolveConflictsForMission']>;
+  resolveConflictsFn?: (...args: Parameters<typeof resolveConflictsForMission>) => ReturnType<RebaseWorkflowPort['resolveConflictsForMission']>;
   startAgentFn?: (step: string, options: NonNullable<Parameters<typeof startAgent>[1]>) => ReturnType<RebaseWorkflowPort['startAgent']>;
   createPrFn?: typeof createPr;
   readTokenFn?: typeof readToken;
@@ -129,7 +129,7 @@ function rebaseWorkspaceBindings(options: RebaseCommandOptions) {
     findMissionDirFn = findMissionDir,
     findMissionAreaFn = findMissionArea,
     getCurrentBranchFn = getCurrentBranch,
-    resolveConflictsFn = integrate.resolveConflictsForMission,
+    resolveConflictsFn = resolveConflictsForMission,
     startAgentFn = (step: string, launch: NonNullable<Parameters<typeof startAgent>[1]>) => startAgent(step, launchIdentityOptions(options, launch)),
     createPrFn = (branch: string, user: string, token: string, opts: Record<string, unknown> = {}) => createPr(branch, user, token, { ...opts, configuration: options.configuration }),
     readTokenFn = (user: string) => readToken(user, undefined, options.configuration),

@@ -1,3 +1,5 @@
+import { reviewWorkflow } from './review-service.js';
+import type { LifecycleInput } from '../application/ports/workflow-operation.js';
 import { OperationalHistoryService } from '../application/services/operational-history-service.js';
 import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operational-history-repository.js';
 import { MissionIntegrationService } from '../application/mission-integration-service.js';
@@ -7,9 +9,7 @@ import type { GitReader } from '../adapters/git/worktree.js';
 import { randomUUID } from 'node:crypto';
 import { authorizedOperationId } from '../application/ports/mission-write-authorization.js';
 import { MissionEditService } from '../application/mission-edit-service.js';
-import { createReviewClassification } from './review-classification.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
-import { resolveReviewActionLimit } from '../adapters/config/product-config.js';
 import type { ExecuteMissionPorts } from '../application/ports/execute-mission.js';
 import type { TuiCapabilities } from '../application/tui-capabilities.js';
 import type { BoardCommandDispatcher, BoardProgressSink } from '../application/controller/board-command.js';
@@ -33,7 +33,6 @@ import { MissionCreationService } from '../application/mission-creation-service.
 import { allocateAdhocIdentity } from '../adapters/sqlite/adhoc-counter.js';
 import { createRepositoryMissionCatalog } from './board-projection.js';
 import { missionId } from '../domain/mission.js';
-import { currentReviewIntervention } from '../domain/review.js';
 import { MissionLifecycleService } from '../application/mission-lifecycle-service.js';
 import { DraftCommandUseCase } from '../application/draft-command-use-case.js';
 import { MissionCancelService } from '../application/mission-cancel-service.js';
@@ -46,17 +45,11 @@ import { createDraftWorkflowAdapter, ensureWorktree } from '../adapters/cli/comm
 import { readAgentConfig } from '../adapters/agents/agent-config.js';
 import { missionBranchName } from '../adapters/filesystem/mission-paths.js';
 import { conventionalWorktreePath, resolveWorktree } from '../adapters/git/worktree.js';
-import { performReviewPreparation } from "../adapters/cli/commands/review-preparation.js";
 import { runReviewLoop } from '../application/review-loop/review-loop.js';
-import { ReviewRoundUseCase } from '../application/review-round-use-case.js';
 import type { SqliteDatabaseAdapter } from '../adapters/sqlite/database-adapter.js';
 import { composeTuiCapabilities } from './board-projection.js';
-import { createPersistentReviewLoopPorts } from './review-persistence.js';
-import { agentFamily, type AgentRoute } from '../domain/agents.js';
 import { createReviewLivenessReader } from './review-liveness.js';
-import { bindReviewEntryAvailability } from './review-entry-availability.js';
 import { resolveMissionExecutionContext } from '../adapters/git/mission-execution-context.js';
-import { liveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
 
 export interface ProductionBoardRepositories {
   readonly agentBlocklist: AgentBlocklistRepository;
@@ -85,8 +78,18 @@ export interface ProductionCapabilities {
  */
 type BoardDraftAdapterDependencies = DraftAdapterDependencies & { gitFn?: NonNullable<Parameters<typeof ensureWorktree>[3]>['gitFn'] };
 
+export interface LifecycleHost extends LifecycleInput {
+  readonly operatorReview: boolean;
+  readonly exit: (_code: number, _reason?: string | null) => never;
+  readonly errorFn: (_message: string) => void;
+}
+
 export interface ProductionCompositionOverrides {
+  readonly lifecycleHost?: LifecycleHost;
+  readonly mission?: import('./application-services.js').MissionApplicationServices;
   readonly configuration: ParallixConfiguration;
+  /** Owned executors supply a bounded exit and the admitted launch context. */
+  readonly draftHost?: { readonly fromCaller: boolean; readonly exit: (_code?: number) => never };
   readonly draftWorkflow?: DraftWorkflowPort;
   readonly resolveMissionContext?: typeof resolveMissionExecutionContext;
   /** Test-only adapter seams; production always supplies the safe exit boundary. */
@@ -116,6 +119,7 @@ function createBoardDraftService(deps: {
   readonly currentWork: ExecutionActivityPort;
   readonly progress?: BoardProgressSink;
   readonly workflow?: DraftWorkflowPort;
+  readonly host?: ProductionCompositionOverrides['draftHost'];
   readonly workflowDeps?: BoardDraftAdapterDependencies;
   readonly configuration?: ParallixConfiguration;
 }): DraftCommandUseCase {
@@ -131,7 +135,7 @@ function createBoardDraftService(deps: {
     });
     if (!deps.progress) { console.log(message); }
   };
-  const exitFn = (code?: number): never => { throw new Error(`draft workflow aborted (exit ${code ?? 0})`); };
+  const exitFn = deps.host?.exit ?? ((code?: number): never => { throw new Error(`draft workflow aborted (exit ${code ?? 0})`); });
   const gitFn = deps.workflowDeps?.gitFn;
   const workflow: DraftWorkflowPort = deps.workflow ?? createDraftWorkflowAdapter({
     ensureStandaloneMissionBaselineFn: createBootstrapGitBindings(deps.configuration).ensureStandaloneMissionBaseline,
@@ -140,7 +144,7 @@ function createBoardDraftService(deps: {
     // mission intent. Anchor draft's launch context to the primary checkout so
     // a board served from a mission worktree resolves the same repository root,
     // base branch, and backlog task as one served from the main checkout.
-    anchorLaunchDirToMainRepo: true,
+    anchorLaunchDirToMainRepo: !deps.host?.fromCaller,
     exitFn,
     logFn: (message: string): void => { emit('draft-log', message); },
     errorFn: (message: string): void => { emit('draft-error', message); },
@@ -148,7 +152,7 @@ function createBoardDraftService(deps: {
     // but route the board adapter through its throwing boundary instead.
     ensureWorktreeFn: (mainRepo: string, targetWorktree: string, branchName: string, options: Record<string, unknown> = {}) =>
       ensureWorktree(mainRepo, targetWorktree, branchName, { ...options, ...(gitFn ? { gitFn } : {}), exitFn }),
-    readAgentConfigOrExitFn: () => readAgentConfig(undefined, { configuration: deps.configuration }),
+    readAgentConfigOrExitFn: readAgentConfig,
     // The board draft reaches the lifecycle the same way the CLI does: via the
     // mission services. Advancing the aggregate to `ready` (recording the
     // refinement) requires a transition-capable lifecycle, so build one from the
@@ -168,93 +172,12 @@ function createBoardDraftService(deps: {
 }
 
 /**
- * The git cleanup a cancelled mission leaves behind, in the same construction
- * `px status` prints for a stale worktree. It is advisory text: cancellation
- * never runs git. An abandoned mission usually has no worktree left, so the
- * conventional path stands in when `git worktree list` no longer knows the slug.
+ * Cleanup advice for a cancelled mission. Cancellation never runs Git.
+ * Use the conventional path when `git worktree list` no longer knows the slug.
  */
 export function missionCleanupCommand(slug: string, rootDir: string, gitFn?: GitReader): string {
   const worktree = resolveWorktree(slug, { cwd: rootDir, gitFn: gitFn ?? null }) ?? conventionalWorktreePath(slug, rootDir);
   return `git worktree remove ${worktree} && git branch -D ${missionBranchName(slug, rootDir)}`;
-}
-
-/** The browser hands off exactly as the CLI does: it supplies identity only. */
-function createBoardReviewPreparationWorkflow(
-  rootDir: string,
-  store: MissionStore & MissionTransitionStore,
-  configuration: ParallixConfiguration,
-  persistence: {
-    readonly repositoryId: RepositoryId;
-    readonly laneEvents: BoardLaneEventRepository;
-    readonly database: SqliteDatabaseAdapter | null;
-  },
-  reviewLoop: typeof runReviewLoop = runReviewLoop,
-  resolveContext: typeof resolveMissionExecutionContext = resolveMissionExecutionContext,
-) {
-  const { database, repositoryId } = persistence;
-  const lifecycle = new MissionLifecycleService(store);
-  const missionServices = {
-    operationalHistory: database ? new OperationalHistoryService(new SqliteOperationalHistoryRepository(database)) : null,
-    integration: new MissionIntegrationService(store),
-    store,
-    lifecycle,
-    checkpoints: new MissionCheckpointService(store, checkpointEvidenceReferences()),
-    nel: new MissionNelService(store),
-  };
-  const reviewReviewPreparation = async (slug: string, options: Parameters<typeof performReviewPreparation>[1]): Promise<Record<string, unknown>> =>
-    ({ ...await performReviewPreparation(slug, { recoverGateFailure: true, ...options, configuration, missionServicesFn: async () => missionServices }) });
-  const history = missionServices.operationalHistory;
-  return {
-    /** First review preparation and continuation both enter the round owner `px review` uses. */
-    async executeForSlug(slug: string, selected?: ReturnType<typeof agentFamily> | AgentRoute): Promise<void> {
-      // An exact reviewer route is preferred for its family; the reviewer identity stays the family.
-      const agent = typeof selected === 'object' ? agentFamily(selected.agent) : selected;
-      const live = liveMissionExecutionContext(slug, resolveContext(slug, rootDir, configuration));
-      if (!live.ok) { throw new Error(live.reason); }
-      const worktree = live.context.missionWorktree;
-      let blocker: string | null = null;
-      // The browser host must never be exited by the loop; a stop is a failed dispatch.
-      const exit = (code: number): never => { throw new Error(blocker ?? `review workflow stopped (exit ${code})`); };
-      const loaded = await store.load(missionId(slug));
-      // Admission routes permitted browser recovery through the operator Review CLI.
-      // Raw preparation must preserve the intervention when it has no permit.
-      const intervention = currentReviewIntervention(loaded.kind === 'found' ? loaded.mission.review : null);
-      if (intervention) {
-        throw new Error(`Review stopped for the operator (${intervention.reason}). Inspect px status ${slug} for recovery.`);
-      }
-      await new ReviewRoundUseCase({
-        checkAutomaticEntry: configuration.runtime.workflowOperation ? bindAutomaticReviewEntry(store, createReviewLivenessReader({
-          operatorState: { db: database }, mission: { repositoryId },
-        }, rootDir, configuration), bindReviewEntryAvailability(() => worktree, { configuration }),
-        history ? slug => history.countReviewActions(slug, repositoryId) : undefined) : undefined,
-        loadRound: async () => {
-          const existing = await store.load(missionId(slug));
-          const rounds = existing.kind === 'found' ? existing.mission.review?.rounds?.length ?? 0 : 0;
-          return rounds > 0 ? { round: rounds } : null;
-        },
-        loadMission: async () => {
-          const loaded = await store.load(missionId(slug));
-          return loaded.kind === 'found' ? { kind: 'found' as const } : loaded;
-        },
-        clearHumanIntervention: async () => undefined,
-        invalidateResolvedBlocker: async () => undefined,
-        missingReviewAggregate: () => { throw new Error(`Mission ${slug} is unknown or has no valid Review aggregate.`); },
-        missionUnavailable: (_mission, reason) => { throw new Error(`Mission authority is unavailable for ${slug}: ${reason}`); },
-        reviewRecoveryRefused: (_mission, reason) => { throw new Error(`Review recovery refused for ${slug}: ${reason}`); },
-        mechanisms: () => createPersistentReviewLoopPorts(slug, { executionContext: live.context }, {
-          configuration,
-          ...(typeof selected === 'object' ? { preferredReviewerRoute: selected } : {}),
-          performReviewPreparationFn: reviewReviewPreparation, exit,
-          onAutonomousStop: reason => { blocker = reason; },
-          classification: createReviewClassification(slug, worktree, configuration.decision, configuration),
-        }, {
-          mission: { store, lifecycle, operationalHistory: missionServices.operationalHistory, repositoryId, integration: missionServices.integration },
-          operatorState: { db: database, repositories: { boardLaneEvents: persistence.laneEvents } },
-        }),
-      }, reviewLoop).enter({ slug, reviewer: agent, focus: 'all', actionLimit: resolveReviewActionLimit(worktree), dryRun: false, reset: false, verbose: false, pollTimeoutSeconds: null, executionContext: live.context, operatorInvocation: false });
-      if (blocker) { throw new Error(blocker); }
-    },
-  };
 }
 
 /**
@@ -287,9 +210,20 @@ export function composeProductionCapabilities(
         missionStore,
       ),
       checkpoints: new MissionCheckpointService(missionStore, checkpointEvidenceReferences()),
-      reviewPreparationWorkflow: createBoardReviewPreparationWorkflow(rootDir, missionStore, overrides.configuration, {
-        repositoryId: owningRepositoryId, laneEvents: repositories.boardLaneEvents, database: database ?? null,
-      }, overrides.reviewPreparationReviewLoop, overrides.resolveMissionContext),
+      reviewPreparationWorkflow: reviewWorkflow({
+        rootDir, configuration: overrides.configuration,
+        resolveMissionContext: overrides.resolveMissionContext, reviewPreparationReviewLoop: overrides.reviewPreparationReviewLoop,
+        operatorInvocation: overrides.lifecycleHost?.operatorReview, operatorReview: overrides.lifecycleHost?.operatorReview,
+        exit: overrides.lifecycleHost?.exit, errorFn: overrides.lifecycleHost?.errorFn,
+      }, {
+        currentWork, operatorState: { db: database ?? null, repositories },
+        mission: overrides.mission ?? {
+          repositoryId: owningRepositoryId, store: missionStore, lifecycle: new MissionLifecycleService(missionStore),
+          operationalHistory: database ? new OperationalHistoryService(new SqliteOperationalHistoryRepository(database)) : null,
+          integration: new MissionIntegrationService(missionStore), nel: new MissionNelService(missionStore),
+          checkpoints: new MissionCheckpointService(missionStore, checkpointEvidenceReferences()),
+        },
+      }, overrides.lifecycleHost?.reviewInput),
       // Only with Mission authority: a null store means no draft service, so
       // draft:create reports a typed unavailable result and the read-only
       // graph opens no database or git handle.
@@ -300,6 +234,7 @@ export function composeProductionCapabilities(
         repositoryId: owningRepositoryId,
         currentWork,
         progress,
+        host: overrides.draftHost,
         workflow: overrides.draftWorkflow,
         workflowDeps: { ...overrides.draftAdapterDeps, configuration: overrides.configuration },
       }),
@@ -310,6 +245,7 @@ export function composeProductionCapabilities(
         ? {
           cancel: new MissionCancelService(
             missionStore as Required<Pick<MissionStore, 'cancel'>>,
+            owningRepositoryId,
             (slug) => missionCleanupCommand(slug, rootDir),
             (slug) => archiveTask(slug, rootDir),
           ),
@@ -343,4 +279,3 @@ export function composeProductionCapabilities(
     commandController: controller,
   };
 }
-import { bindAutomaticReviewEntry } from './review-operator-resume.js';

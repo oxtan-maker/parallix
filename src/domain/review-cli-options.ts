@@ -14,7 +14,6 @@ export const REVIEW_OPTIONS = {
   '--finding': { value: 'id', purpose: 'Name a finding in a request for changes.' },
   '--summary': { value: 'text', purpose: 'Describe the preceding finding.' },
   '--location': { value: 'path', purpose: 'Locate the preceding finding.' },
-  '--expected-version': { value: 'version', purpose: 'Pin the Mission version for a review decision.' },
   '--slug': { value: 'slug', purpose: 'Identify the Mission explicitly.' },
   '--close': { value: null, purpose: 'Close the mission PR without merging.' },
   '--implementer': { value: 'agent', purpose: 'Override the implementer for this review.' },

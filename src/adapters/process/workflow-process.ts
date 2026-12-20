@@ -53,7 +53,8 @@ export function spawnWorkflowCoordinator(command: string, args: string[], option
 /** Detached owner has independent stdio and a process group scoped to its work. */
 export class WorkflowProcessAdapter implements WorkflowProcessPort {
   constructor(private readonly _cli: CliInvocation, private readonly _root: string, private readonly _configuration: ParallixConfiguration, private readonly _effectsSettled: (_operation: WorkflowOperation) => Promise<boolean> = async () => false,
-    private readonly _stopEffects: (_operation: WorkflowOperation) => Promise<boolean> = async () => true) {}
+    private readonly _stopEffects: (_operation: WorkflowOperation) => Promise<boolean> = async () => true,
+    private readonly _superviseForeground?: (_id: string) => void) {}
   async stopEffects(operation: WorkflowOperation): Promise<boolean> {
     const retainedStopped = await this._stopEffects(operation);
     const owned = await attributedProcesses(operation);
@@ -71,7 +72,8 @@ export class WorkflowProcessAdapter implements WorkflowProcessPort {
     if (!identity) { throw new Error('Cannot establish a fenced workflow process identity'); }
     return { pid: process.pid, identity };
   }
-  async launch(id: string): Promise<void> {
+  async launch(id: string, foreground = false): Promise<void> {
+    if (foreground && this._superviseForeground) { this._superviseForeground(id); return; }
     const child = spawnWorkflowCoordinator(this._cli.command, [...this._cli.args, '--workflow-worker', id, this._root], {
       cwd: this._root, env: { ...this._configuration.forwardedEnvironment }, detached: true,
     }, 'ignore', this._configuration);

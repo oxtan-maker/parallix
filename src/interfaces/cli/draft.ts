@@ -33,7 +33,7 @@ export function parseDraftCliRequest(args: string[]): DraftCliRequest {
 }
 
 /** Map a parse error to the draft CLI's established diagnostic format. */
-function formatParseError(error: Error): string {
+export function formatDraftParseError(error: Error): string {
   const msg = error.message;
   if (msg === '--agent requires a value.') {
     return fmt.status('FAIL', 'Missing value for --agent. Usage: px draft <slug> --agent <family|agent:provider/model>');
@@ -50,14 +50,17 @@ export function createDraftCommand(useCase: DraftCommandUseCase) {
     const errorFn = (options.errorFn || fmt.log.plainError) as (_msg: string) => void;
     const exitFn = (options.exitFn || process.exit) as (_code?: number) => never;
 
+    let input: DraftCliRequest;
     try {
-      parseDraftCliRequest(args);
+      input = parseDraftCliRequest(args);
     } catch (error) {
-      errorFn(formatParseError(error as Error));
+      errorFn(formatDraftParseError(error as Error));
       exitFn(1);
       return;
     }
 
-    return useCase.execute(args, options);
+    // Free-text intake shares the parsed target even when flags came first.
+    const normalized = input.agent ? [input.explicitInput ?? '', '--agent', input.agent] : args;
+    return useCase.execute(normalized, options);
   };
 }

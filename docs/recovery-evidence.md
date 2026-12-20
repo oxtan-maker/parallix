@@ -114,9 +114,12 @@ conversation with the exact diagnostic and retained evidence. It reloads the
 locked mission authority, applicable repository rules, current revision and
 available repair obligations. Valid commits and working-tree edits survive
 between attempts; the normal session marker remains available for ordinary work.
-The repair budget and launcher retry budget remain separate. A successful agent
-exit alone is insufficient: the authorized verifier must rerun successfully,
-with committed-tree proof wherever the workflow requires it.
+The repair budget and launcher retry budget remain separate. When an Active
+repair agent runs and exits unsuccessfully with no fallback left, the attempt
+counts against the repair budget. A launcher that never starts the agent
+spends no repair attempt. Even after a successful agent exit, the authorized
+verifier must rerun successfully, with committed-tree proof wherever the
+workflow requires it.
 
 Rebase conflict resolution also starts fresh on its initial launch, replacement
 launches and completion retries. Each new task supplies recorded Mission intent

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createBootstrapGitBindings } from './git-admission.js';
-import { missionCommandTarget } from './mission-command-context.js';
+import { withRepositoryBindings } from '../adapters/config/repository-binding.js';
+import { missionCommandContext } from './mission-command-context.js';
 import { bindWorkflowObservability } from './workflow-observability.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -275,7 +276,7 @@ async function runTargetCommand(parsed: ParsedArgs, configuration: ParallixConfi
   try {
     const workflow = await import('../interfaces/cli/runtime.js');
     process.chdir(parsed.target);
-    parsed = { ...parsed, target: missionCommandTarget(parsed.command, parsed.args, parsed.target, configuration) };
+    parsed = { ...parsed, ...missionCommandContext(parsed.command, parsed.args, parsed.target, configuration) };
     process.chdir(parsed.target);
     const { terminal, hosted, fallbackReason } = await hostTargetCommand(parsed, configuration, log, cli);
     if (hosted !== null) { return hosted; }
@@ -352,7 +353,8 @@ async function runInvocation(argv: string[], options: RunOptions): Promise<numbe
     return 0;
   }
 
-  return await runTargetCommand(parsed, configuration, log, error, options.cliInvocation, options.operatorInvocation);
+  const invoke = () => runTargetCommand(parsed, configuration, log, error, options.cliInvocation, options.operatorInvocation);
+  return parsed.command === 'web' || parsed.command === 'ui' ? invoke() : withRepositoryBindings(configuration, invoke);
 }
 
 const _arg1 = typeof process.argv[1] === 'string' && process.argv[1] ? process.argv[1] : undefined;

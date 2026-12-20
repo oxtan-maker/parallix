@@ -10,7 +10,7 @@ interface Services {
 }
 
 export const SPLIT_HELP = `
-Usage: px split [--slug <slug>] [--expected-version <n>]
+Usage: px split [--slug <slug>]
   --child <title> [--child-description <text>] --child-goal <text> --child-why <text> --child-scope <text>
     [--child-out-of-scope <text> ...] --child-criterion <text> [--child-criterion ...]
     --child-checkpoint <CP-N> --child-checkpoint-text <text>
@@ -25,7 +25,6 @@ are assigned as parent.01 through parent.99. Read the result with px status.
 
 export const RISK_EXCEPTION_HELP = `
 Usage: px risk-exception [--slug <slug>] --reason <text> --operator <name>
-                         [--expected-version <n>]
 
 Record a direct operator decision to keep one Large Mission whole because
 decomposition would be less safe. Nested or agent-hosted invocations are refused.
@@ -54,7 +53,7 @@ function parseChildren(args: readonly string[], validateGate: (_command: string)
   const prefix = args.slice(0, firstChild);
   for (let index = 0; index < prefix.length; index += 2) {
     const name = prefix[index]; const value = prefix[index + 1];
-    if (name !== '--slug' && name !== '--expected-version') { fail(`Unknown split flag: ${name}`); }
+    if (name !== '--slug') { fail(`Unknown split flag: ${name}`); }
     if (value === undefined || value.startsWith('--')) { fail(`${name} needs a value`); }
   }
   const groups: string[][] = [];

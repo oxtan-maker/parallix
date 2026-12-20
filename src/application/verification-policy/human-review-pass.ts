@@ -31,12 +31,9 @@ export function currentHumanReviewPass(review: Review | null, revision: string, 
 
 /** Pin the round before publication. A later round cannot inherit this approval. */
 export async function prepareHumanReviewPass(store: Pick<MissionStore, 'load'>, slug: string,
-  record: (_pass: HumanReviewPass) => Promise<void>, expectedVersion?: number, actor?: string) {
+  record: (_pass: HumanReviewPass) => Promise<void>, actor: string) {
   const loaded = await store.load(missionId(slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) { throw new Error(`Human approval for ${slug} requires a recorded review.`); }
-  if (expectedVersion !== undefined && expectedVersion !== loaded.version) {
-    throw new Error(`Human approval for ${slug} was submitted against a stale Mission version.`);
-  }
   return async (revision: string, comment: string | null) => {
     const current = await store.load(missionId(slug));
     if (current.kind !== 'found' || current.version !== loaded.version) {

@@ -23,7 +23,6 @@ export type DraftAdapterDependencies = {
   readonly configuration?: ParallixConfiguration;
   exitFn?: DraftExit; logFn?: DraftLog; errorFn?: DraftLog;
   missionServicesFn?: DraftWorkflowContext['missionServicesFn'];
-  inferSlugFn?: typeof missionUtils.inferSlug;
   resolveMainRepoFn?: typeof missionUtils.resolveMainRepo;
   conventionalWorktreePathFn?: typeof missionUtils.conventionalWorktreePath;
   detectLaunchBaseBranchFn?: typeof missionUtils.detectLaunchBaseBranch;

@@ -14,20 +14,14 @@ fi
 #   docs             — verify documentation completeness
 #   static-analysis  — run ESLint, tsc typecheck, and test-hygiene checks
 #   integrate        — run configured integration-time gates for changed areas
-#   all              — run the repo's general fast verification suite
-#   workflow         — alias for the general fast verification suite
-#   (other)          — fall back to the general fast verification suite
+#   all              — build, then run the scripted journeys (npm test)
+#   workflow         — alias for all
+#   (other)          — fall back to all
 #   (none)           — no-op (default gate behavior)
 
 set -euo pipefail
 
 subcommand="${1:-}"
-# Suppress inherited coverage before even the runtime probe or build can emit
-# raw V8 reports. Integration retains its independently covered commands.
-case "$subcommand" in
-  ""|docs|static-analysis|integrate) ;;
-  *) export PARALLIX_TEST_COVERAGE=0; unset NODE_V8_COVERAGE NODE_OPTIONS ;;
-esac
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 # The caller may select a mission worktree explicitly. Do not silently verify
@@ -98,18 +92,14 @@ case "$subcommand" in
 esac
 
 gate_all() {
-  # Release-metadata tests verify the published bundle payload, including every
-  # SQLite migration. Build it here so this declared gate never validates a
-  # stale ignored build/ tree after a rebase or fresh checkout.
+  # The scripted journeys run the built CLI and ship its bundle payload, so
+  # build here: this declared gate never validates a stale ignored build/ tree
+  # after a rebase or fresh checkout.
   npm run build || return 1
-  # The complete unit population has a reviewed fast partition: stateless
-  # allowlisted files share one worker and every other unit file remains
-  # process-isolated. Keep the per-test headroom guard enabled while avoiding
-  # redundant Node worker startup that otherwise exhausts the suite CPU cap.
-  env -u NODE_V8_COVERAGE -u NODE_OPTIONS PARALLIX_TEST_COVERAGE=0 node --import tsx scripts/verify-active-units.ts
+  npm test
 }
 
-# Static-analysis gate: standard ESLint/TypeScript statuses plus test hygiene.
+# Static-analysis gate: standard ESLint/TypeScript statuses, test hygiene and repository rules.
 gate_static_analysis() {
   echo "=== Static Analysis Gate ==="
 
@@ -140,6 +130,15 @@ gate_static_analysis() {
     return 1
   fi
   echo "PASS: test-hygiene clean"
+
+  # Repository rules, packaging, script and runner guards run with the static
+  # checks; the scripted journeys run separately through `npm test`.
+  echo "[3b/4] Running repository rule suite..."
+  if ! npm run test:repository; then
+    echo "FAIL: repository rule suite failed"
+    return 1
+  fi
+  echo "PASS: repository rules"
 
   # Stage 4: Test typecheck (check-only project; production emission is owned
   # exclusively by the canonical bundler).

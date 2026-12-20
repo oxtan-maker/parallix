@@ -1,8 +1,10 @@
 /** Terminal input for review decisions and implementer resolutions. */
 import * as fmt from '../../application/presentation/cli-format.js';
-import type { ReviewFinding, ReviewItemDisposition } from '../../domain/review.js';
+import { reviewFindingId, type ReviewFinding, type ReviewItemDisposition } from '../../domain/review.js';
+import type { ImplementerAnswer } from '../../application/ports/review-round.js';
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import type { LiveMissionExecutionContext, LiveMissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
+import { rejectVersionFlag } from './mission-write-support.js';
 
 export interface ReviewerVerdictOutput {
   readonly findings: readonly ReviewFinding[];
@@ -35,48 +37,22 @@ export interface ReviewVerbPorts {
     _reviewer: string,
     _output: ReviewerVerdictOutput,
     _executionContext: LiveMissionExecutionContext,
-    _expectedVersion?: number,
   ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null; advisory?: string | null }>;
   readonly consumeImplementerOutput: (
     _slug: string,
     _implementer: string,
     _output: {
-      items: readonly ReviewItemDisposition[];
+      items: readonly ImplementerAnswer[];
       evidence: readonly string[];
       blockedReason: string | null;
       disposition: string;
       resultingRevision?: string;
     },
     _executionContext: LiveMissionExecutionContext,
-    _expectedVersion?: number,
   ) => Promise<{ consumed: boolean; ok?: boolean; diagnostic?: string | null; pending?: boolean }>;
 }
 
 function fail(message: string): never { throw new Error(message); }
-
-/**
- * The Mission version the caller read, optional on every review write.
- *
- * Same rule as the Mission write verbs: when the flag is omitted the command
- * resolves the current stored version itself and the review recorder's
- * compare-and-swap save still refuses a competing write, so a stale decision
- * changes nothing without a preceding `px status` read. Supplying the flag
- * keeps the earlier explicit guard. A present flag with no value is a
- * malformed pin and is refused, never silently treated as automatic.
- */
-function expectedVersion(args: readonly string[]): number | undefined {
-  // Absent flag resolves the current stored version; a present flag with no
-  // value is a malformed pin and refused, so an invalid invocation never
-  // becomes a silent automatic write.
-  const pins = args.filter(arg => arg === '--expected-version' || arg.startsWith('--expected-version='));
-  if (!pins.length) { return undefined; }
-  const raw = flag(args, '--expected-version');
-  const parsed = Number(raw);
-  if (pins.length !== 1 || !raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1) {
-    fail('--expected-version must be a positive integer');
-  }
-  return parsed;
-}
 
 function flag(args: readonly string[], name: string): string | null {
   const index = args.lastIndexOf(name);
@@ -129,8 +105,8 @@ function decisionFindings(
 }
 
 /** Same left-to-right pairing for `--finding` with its resolution answer. */
-function dispositions(args: readonly string[]): { items: ReviewItemDisposition[]; evidence: string[] } {
-  const items: ReviewItemDisposition[] = [];
+function dispositions(args: readonly string[]): { items: ImplementerAnswer[]; evidence: string[] } {
+  const items: ImplementerAnswer[] = [];
   const evidence: string[] = [];
   let currentId: string | null = null;
   for (const [index, arg] of args.entries()) {
@@ -143,7 +119,7 @@ function dispositions(args: readonly string[]): { items: ReviewItemDisposition[]
       if (currentId === null) { fail(`${arg} must follow a --finding`); }
       if (value === undefined || value.startsWith('--')) { fail(`${arg} needs a value`); }
       const kind = arg === '--fixed' ? 'fixed' : 'pushed_back';
-      items.push({ kind, findingId: currentId } as ReviewItemDisposition);
+      items.push({ kind, findingId: reviewFindingId(currentId), answer: value });
       evidence.push(`${currentId}: ${kind === 'pushed_back' ? 'disputed' : 'fixed'} — ${value}`);
       currentId = null;
     }
@@ -183,11 +159,10 @@ async function consumeVerdict(ports: ReviewVerbPorts, input: {
   actor: string;
   output: ReviewerVerdictOutput;
   executionContext: LiveMissionExecutionContext;
-  version?: number;
 }) {
   let result: Awaited<ReturnType<ReviewVerbPorts['consumeReviewerOutput']>>;
   try {
-    result = await ports.consumeReviewerOutput(input.slug, input.actor, input.output, input.executionContext, input.version);
+    result = await ports.consumeReviewerOutput(input.slug, input.actor, input.output, input.executionContext);
   } catch (error) {
     if (!(error instanceof WorkflowOwnershipError) || !ports.retainRejectedVerdict) { throw error; }
     const location = await ports.retainRejectedVerdict({
@@ -215,7 +190,7 @@ export async function submitReviewDecision(ports: ReviewVerbPorts, input: {
   const actor = args.includes('--actor') ? required(args, '--actor')
     : flag(args, '--actor') ?? (ports.verdictAuthority === 'operator' ? input.defaultActor : '');
   if (!actor) { fail('--actor <value> is required'); }
-  const version = expectedVersion(args);
+  rejectVersionFlag(args);
   const submittedFindings = decisionFindings(action, args, input.messageFindings);
   const worktree = executionContext.missionWorktree;
   const state = await ports.readReviewState(slug, worktree);
@@ -227,7 +202,7 @@ export async function submitReviewDecision(ports: ReviewVerbPorts, input: {
     turn: ports.verdictAuthority === 'operator' ? 'human' : 'agent',
     authority: ports.verdictAuthority,
   };
-  const result = await consumeVerdict(ports, { slug, worktree, round: state.sourceRound ?? state.round, actor, output, executionContext, version });
+  const result = await consumeVerdict(ports, { slug, worktree, round: state.sourceRound ?? state.round, actor, output, executionContext });
   const log = input.log ?? fmt.log.plain;
   if (result.advisory) { log(fmt.status(result.advisory.startsWith('provider was not updated') ? 'WARN' : 'INFO', result.advisory)); }
   const recordedState = await ports.readReviewState(slug, worktree);
@@ -243,7 +218,7 @@ export function createResolveCommand(ports: ReviewVerbPorts) {
     const actor = required(args, '--actor');
     const blocked = flag(args, '--blocked');
     const revision = flag(args, '--revision');
-    const version = expectedVersion(args);
+    rejectVersionFlag(args);
     const { slug, executionContext } = slugOf(args, ports);
     const worktree = executionContext.missionWorktree;
     const { items, evidence } = dispositions(args);
@@ -258,7 +233,7 @@ export function createResolveCommand(ports: ReviewVerbPorts) {
       blockedReason: blocked,
       disposition: resolutionDisposition(blocked, items),
       ...(revision ? { resultingRevision: revision } : {}),
-    }, executionContext, version);
+    }, executionContext);
     if (!result.consumed || !result.ok) { fail(`could not record the implementer resolution: ${result.diagnostic ?? 'unknown error'}`); }
     fmt.log.plain(fmt.status('PASS', `${result.pending ? 'Submitted' : 'Recorded'} ${items.length} resolution(s) for ${slug} (round ${round}).`));
   };

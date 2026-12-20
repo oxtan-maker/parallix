@@ -235,6 +235,11 @@ export interface ProviderReviewChanges {
   readonly provenance?: ProviderReviewProvenance;
 }
 
+/** Older submissions and prose-only provider reports carry only a round summary. */
+export interface ImplementerAnswer extends ReviewItemDisposition {
+  readonly answer?: string;
+}
+
 export interface ProviderResolution {
   readonly disposition: 'CHANGES_MADE' | 'PUSHBACK_ALL';
   readonly itemDispositions: readonly ReviewItemDisposition[];
@@ -470,6 +475,6 @@ export interface RetainedRepairPort {
 
 /** Explicit operator acknowledgment; supplies no repair or review evidence. */
 export interface ReviewOperatorResumePort {
-  assess(_slug: string, _actionLimit?: number): Promise<ReviewOperatorResumeAssessment>;
+  assess(_slug: string): Promise<ReviewOperatorResumeAssessment>;
   acknowledge(_slug: string): Promise<void>;
 }

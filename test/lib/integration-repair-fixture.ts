@@ -20,7 +20,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { agentFamily } from '../../src/domain/agents.js';
-import { reviewJoinPolicyArtifact, agentRepairPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { reviewJoinPolicyArtifact, agentRepairPolicyArtifact } from '../fixtures/policy-artifact.fixture.js';
 import { isDbOwnedPxIdentity, missionId, missionLabels, type Mission } from '../../src/domain/mission.js';
 import { repositoryId } from '../../src/domain/repository.js';
 import {
@@ -109,7 +109,7 @@ export function integrationGateCommand(): string { return GATE_COMMAND; }
 /** Read both legacy scalar and gate-collection checkpoint authority from a repair prompt. */
 export function integrationRepairCheckpoint(prompt: string): string | null {
   return /Harness-created repair checkpoint: (CP-\d+)/.exec(prompt)?.[1]
-    ?? /— (CP-\d+) \(Mission version/.exec(prompt)?.[1]
+    ?? /— (CP-\d+)$/m.exec(prompt)?.[1]
     ?? null;
 }
 

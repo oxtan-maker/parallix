@@ -4,7 +4,7 @@
 // launch, retry, failover, usage/statistics, review, and UI/board consumer
 // reads information that an existing `src/domain` concept already carries.
 // ADR 0053 excludes `Attempt`; this mapping is the consumer evidence that
-// exclusion is re-tested against, and `test/unit/domain/domain-architecture-guards.test.ts`
+// exclusion is re-tested against, and `test/repository/architecture/domain-architecture-guards.test.ts`
 // fails if a family disappears, names a concept that does not exist in
 // `src/domain`, or cites a source anchor that no longer matches.
 //
@@ -123,7 +123,7 @@ export const CONSUMER_DOMAIN_REQUIREMENTS: readonly ConsumerRequirement[] = [
   {
     id: 'workflow-admission-owner', family: 'launch',
     fileLocation: 'src/application/workflow-operation-service.ts',
-    anchor: 'async admit(request: BoardCommandRequest)',
+    anchor: 'admit(request: BoardCommandRequest): Promise<WorkflowAdmission>',
     reads: ['WorkflowOperation', 'Mission'],
     requirement: 'One durable command identity spans admission, exclusive fenced ownership, recovery, phases and outcomes; provider launches remain attributed evidence beneath it.',
     perLaunchIdentity: 'none', perWorkflowIdentity: 'durable-command',

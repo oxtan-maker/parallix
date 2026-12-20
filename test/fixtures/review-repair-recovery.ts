@@ -105,7 +105,10 @@ export async function enterReviewVia(entry: ReviewEntry, fixture: RepairFixture,
       mission.repositoryId, async () => 'custom', async () => {}, undefined, undefined, undefined, undefined, undefined, reader);
     const admitted = await admission.admit(request);
     if (admitted.status === 'accepted') {
-      assert.deepEqual(admitted.operation.invocation, { command: 'review', args: [fixture.slug] });
+      assert.equal(admitted.operation.invocation, undefined);
+      assert.equal(admitted.operation.command, 'review:submit');
+      assert.equal(admitted.operation.missionId, fixture.slug);
+      assert.equal(admitted.operation.reviewOperatorResume?.actor, 'board');
       assert.equal(admitted.operation.actor, 'operator');
       const code = await runWorkflowWorker(admitted.operation.id, fixture.worktree, configuration, true);
       const settled = await operations.get(admitted.operation.id);

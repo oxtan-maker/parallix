@@ -25,7 +25,7 @@ import { reviewPreparationNeeded } from '../domain/mission-workflow.js';
 export type ReviewRecoveryReason = ApprovalRecoveryRequirement
   | { readonly kind: 'contract-stop'; readonly detail: string }
   | { readonly kind: 'workflow-stopped'; readonly command: WorkflowCommand; readonly restart?: WorkflowCommand }
-  | { readonly kind: 'autonomous-budget'; readonly used: number; readonly limit: number; readonly boardResume?: boolean }
+  | { readonly kind: 'autonomous-budget'; readonly used: number; readonly limit: number }
   | { readonly kind: 'review-preparation' | 'implementation-repair' };
 
 export interface ReviewRecoveryFacts {
@@ -45,6 +45,7 @@ export interface ReviewRecovery {
   readonly evidence: readonly string[];
   readonly guidance: string;
   readonly restartCommand?: WorkflowCommand;
+  readonly operatorOnly?: true;
 }
 
 /** A settled admission observation, bound to the exact Mission revision it authorized. */
@@ -94,7 +95,7 @@ export function workflowApprovalRecoveryRefusal(command: WorkflowCommand, missio
   return retainedVerificationApprovalStop(enteringReview);
 }
 
-/** Active implementation repair is eligible for the Board operator allowance after settlement. */
+/** Active implementation repair can resume Review after settlement. */
 export function activeFixingReview(status: Mission['status'], phase: string | null | undefined): boolean {
   return status === 'active' && phase === 'fixing';
 }
@@ -164,8 +165,8 @@ function assessReviewOwnership(slug: string, facts: ReviewRecoveryFacts, humanSt
 
 function settledReviewRecovery(slug: string, facts: ReviewRecoveryFacts, humanStop: string | null, evidence: readonly string[]): ReviewRecovery {
   const reason = facts.reason;
-  if (!humanStop && reason?.kind === 'autonomous-budget' && reason.boardResume) {
-    return { action: 'acknowledge-and-resume', humanStop, evidence,
+  if (!humanStop && reason?.kind === 'autonomous-budget' && reviewRecoveryApplies(facts.phase, humanStop)) {
+    return { action: 'acknowledge-and-resume', humanStop, evidence, operatorOnly: true,
       guidance: `The autonomous Review budget is exhausted (${reason.used} used, configured limit ${reason.limit}). Resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains the lifetime action count.` };
   }
   const guidance = reason && operatorGuidance(slug, reason, humanStop);
@@ -186,12 +187,22 @@ function settledResumeGuidance(slug: string, humanStop: string | null, reason: R
     return `The autonomous Review stopped at its budget (${humanStop}). The operator can resume with px review ${slug} or the Board's Resume review action. The continuation has bounded headroom and retains prior approval and the lifetime action count.`;
   }
   if (humanStop) {
-    return `Review stopped for human review (${humanStop}) and owned work has settled, so no further stop is required. Acknowledge the stop and resume with px review ${slug} or the board's Resume review action.`;
+    return `${settledStopDescription(humanStop)} No further stop is required. Acknowledge and resume with px review ${slug} or the board's Resume review action.`;
   }
   if (reason?.kind === 'review-preparation') {
     return `Review preparation can continue now that owned work has settled. Run px review ${slug} or use the Board's Resume review action.`;
   }
   return `Review round is orphaned and owned work has settled, so no further stop is required. Resume with px review ${slug} or the board's Resume review action.`;
+}
+
+// Keep the recorded code in humanStop and evidence. The board and CLI
+// display the same explanation only after the liveness checks above.
+function settledStopDescription(stop: string): string {
+  switch (stop) {
+    case 'IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED': return 'The implementer did not record a valid response after all retries.';
+    case 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED': return 'The reviewer did not record a valid verdict after all retries.';
+    default: return `Review stopped for human review (${stop}) and owned work has settled.`;
+  }
 }
 
 function operatorGuidance(slug: string, reason: ReviewRecoveryReason, humanStop: string | null): string | null {
@@ -235,11 +246,11 @@ export async function assessReviewOperatorResume(
   const { mission } = authority;
   const phase = mission.review && currentReviewRound(mission.review).phase;
   const humanStop = currentReviewIntervention(mission.review)?.reason ?? null;
-  if (!reviewRecoveryApplies(phase, humanStop)) {
-    return assessReviewPreparationOwnership(mission, read);
-  }
   if (permit && !matchesReviewRecoveryPermit(authority, permit)) {
     return { outcome: 'refused', recovery: null, reason: `Review recovery authority changed; rerun px review ${slug}` };
+  }
+  if (!reviewRecoveryApplies(phase, humanStop)) {
+    return assessReviewPreparationOwnership(mission, read);
   }
   const observation = await observeReviewLiveness(slug, read);
   const recovery = decideReviewRecovery(slug, {

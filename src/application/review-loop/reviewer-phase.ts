@@ -94,6 +94,7 @@ async function launchReviewer(context: LoopContext, round: ReviewRound): Promise
       ...(context.parallelReviewer ? { waitForCapacity: true } : {}),
     });
   } catch (err: unknown) {
+    if (await recordedVerdict(context, round)) { return null; }
     await emitReviewerProgress(context, round, 'failed', { blocker: (err as Error).message, nextAction: `Run px review ${context.slug}.` });
     context.emit({ kind: 'agent-selection', outcome: 'launch-failed', fields: { agent: identities.reviewer, step: 'review', error: (err as Error).message } });
     context.emit({ kind: 'reviewer-launch-failed', reviewer: identities.reviewer, message: (err as Error).message });

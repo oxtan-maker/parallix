@@ -15,7 +15,7 @@ import type { IntegrateWorkflowPorts, IntegrationGateRunRecord } from '../ports/
 import type { RetainedTestsFailure } from '../ports/verification-policy.js';
 import type { LiveMissionExecutionContext, MissionExecutionContext } from '../ports/mission-execution-context.js';
 import { verificationHardStop, verificationHardStopFacts } from '../verification-policy/hard-stop.js';
-import type { IntegrationContext, IntegrationContextOptions } from './context.js';
+import { receivingEntries } from './context.js';
 import type { GateStepRequest, IntegrationTestsVerdict } from './gates.js';
 import { IntegrationStopsForHuman } from './review-before-integration.js';
 import { abortWith } from './support.js';
@@ -53,11 +53,12 @@ export type TestsActionOutcome =
   | { readonly kind: 'not-selected' }
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled'; readonly evidence: TestsActionEvidence;
     /** True when a complete passing run already covered the candidate, so nothing ran or was written again. */
-    readonly recorded: boolean }
+    readonly recorded: boolean;
+    /** Candidate covered by the reused result when its recorded revision differs. */
+    readonly coveredRevision?: string }
   | { readonly kind: 'human-handoff'; readonly reason: TestsActionHandoffReason; readonly detail: string };
 
 export interface TestsActionDependencies {
-  buildIntegrationContext(_slug: string, _options: IntegrationContextOptions): Promise<IntegrationContext>;
   runIntegrationRebase(_slug: string, _target: { baseWorktree: string; baseBranch: string; git: IntegrateWorkflowPorts['git']['git'];
     executionContext: LiveMissionExecutionContext; missionServicesFn?: IntegrationMissionServicesFactory }): Promise<void>;
   runRequiredLocalGates(_request: GateStepRequest): Promise<IntegrationTestsVerdict>;
@@ -69,6 +70,13 @@ function handoff(reason: TestsActionHandoffReason, detail: string): TestsActionO
 
 function evidenceOf(run: RecordedGateResult): TestsActionEvidence {
   return { gateRunId: run.gateRunId, revision: run.revision, outcomes: run.outcomes };
+}
+
+function reusedPass(previous: IntegrationGateRunRecord, candidate: string | null): TestsActionOutcome {
+  return {
+    kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true,
+    ...(candidate && candidate !== previous.revision ? { coveredRevision: candidate } : {}),
+  };
 }
 
 /** A run this action settled: identified, on the tested head, and not the record that existed before it. */
@@ -117,7 +125,12 @@ function claimRefused(ports: IntegrateWorkflowPorts, slug: string): TestsActionO
   return handoff('concurrent-entry', `Integration of ${slug} is already running in ${ports.process.integrationClaimHolder?.(slug) ?? 'another process'}.`);
 }
 
-function readGateRun(ports: IntegrateWorkflowPorts, checkout: string): IntegrationGateRunRecord | null {
+export interface IntegrationTestsReader {
+  readonly gates: Pick<IntegrateWorkflowPorts['gates'], 'loadPhaseGates' | 'loadRequirePreIntegration' | 'readGateRun'>;
+  readonly landing: Pick<IntegrateWorkflowPorts['landing'], 'createAbort'>;
+}
+
+function readGateRun(ports: IntegrationTestsReader, checkout: string): IntegrationGateRunRecord | null {
   try { return ports.gates.readGateRun?.(checkout) ?? null; } catch { return null; }
 }
 
@@ -176,7 +189,7 @@ export function requireNonStaleIntegrationApproval(ports: IntegrateWorkflowPorts
   if (detail) { throw abortWith(ports.landing, detail); }
 }
 
-export function readIntegrationTestsForCandidate(ports: IntegrateWorkflowPorts, slug: string, checkout: string, revision: string | null) {
+export function readIntegrationTestsForCandidate(ports: IntegrationTestsReader, slug: string, checkout: string, revision: string | null) {
   const configured = ports.gates.loadPhaseGates(checkout, 'preIntegration');
   if (configured.length === 0) {
     if (ports.gates.loadRequirePreIntegration(checkout)) {
@@ -194,7 +207,7 @@ export function readIntegrationTestsForCandidate(ports: IntegrateWorkflowPorts, 
 }
 
 /** True when integration tests are configured and no recorded run covers the revision; unreadable configuration is not a fact. */
-export function integrationTestsMissing(ports: IntegrateWorkflowPorts, slug: string, checkout: string, revision: string): boolean {
+export function integrationTestsMissing(ports: IntegrationTestsReader, slug: string, checkout: string, revision: string): boolean {
   try { return readIntegrationTestsForCandidate(ports, slug, checkout, revision).kind === 'missing'; } catch { return false; }
 }
 
@@ -206,9 +219,8 @@ export function integrationTestsMissing(ports: IntegrateWorkflowPorts, slug: str
  * moved the candidate therefore refuses here, naming tests, until the tests
  * action records a current run. Returns the readiness row text.
  */
-export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, slug: string, baseWorktree: string,
+export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, slug: string, checkout: string,
   review?: Mission['review']): string {
-  const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree });
   const tree = ports.gates.captureFinalIntegrationTree(checkout);
   if (!tree.ok) {
     throw abortWith(ports.landing, `Integration of ${slug} cannot read the candidate to check its tests: ${tree.error}`);
@@ -222,27 +234,9 @@ export function requireCurrentIntegrationTests(ports: IntegrateWorkflowPorts, sl
   return tests.summary;
 }
 
-async function resolveTestsContext(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
-  request: TestsActionRequest, services: IntegrationMissionServices)
-  : Promise<{ context: IntegrationContext; executionContext: LiveMissionExecutionContext } | { handoff: TestsActionOutcome }> {
-  const { slug } = request;
-  if (request.executionContext.missionId !== slug) {
-    return { handoff: handoff('mission-unavailable', `Execution context for ${request.executionContext.missionId} cannot run tests for ${slug}.`) };
-  }
-  const missionWorktree = request.executionContext.missionWorktree;
-  if (!missionWorktree) {
-    return { handoff: handoff('mission-checkout-unavailable', `Mission ${slug} has no checkout to test.`) };
-  }
-  const executionContext = { ...request.executionContext, missionWorktree };
-  const context = await dependencies.buildIntegrationContext(slug, { missionStore: services.store, executionContext,
-    getCurrentBranchFn: () => ports.git.getCurrentBranch(missionWorktree) });
-  return { context, executionContext };
-}
-
 type PreparedTestsAction = {
   readonly services: IntegrationMissionServices;
-  readonly resolved: { context: IntegrationContext; executionContext: LiveMissionExecutionContext };
-  readonly checkout: string;
+  readonly context: LiveMissionExecutionContext;
 };
 
 /** The lifecycle guard for a policy-selected run: never during repair, intervention, a recorded blocker or a closed lane. */
@@ -260,48 +254,54 @@ function approvalHandoff(ports: IntegrateWorkflowPorts, slug: string, checkout: 
     `Cannot verify approval coverage for ${slug} round ${coverage.round}: ${coverage.reason}. Restore the revision evidence and retry px review ${slug}.`) : null;
 }
 
-async function prepareTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
+async function prepareTestsAction(ports: IntegrateWorkflowPorts,
   request: TestsActionRequest): Promise<PreparedTestsAction | { outcome: TestsActionOutcome }> {
   const services = await request.missionServicesFn(ports.process.cwd());
   const loaded = await services.store.load(missionId(request.slug));
   if (loaded.kind !== 'found' || !lifecycleAllowsTests(loaded.mission)) { return { outcome: { kind: 'not-selected' } }; }
-  const resolved = await resolveTestsContext(ports, dependencies, request, services);
-  if ('handoff' in resolved) { return { outcome: resolved.handoff }; }
-  const checkout = ports.gates.resolveIntegrationVerificationWorktree(request.slug, { baseWorktree: resolved.context.baseWorktree });
-  const blocked = approvalHandoff(ports, request.slug, checkout, loaded.mission);
-  return blocked ? { outcome: blocked } : { services, resolved, checkout };
+  const { executionContext, slug } = request;
+  if (executionContext.missionId !== slug) {
+    return { outcome: handoff('mission-unavailable', `Execution context for ${executionContext.missionId} cannot run tests for ${slug}.`) };
+  }
+  const { missionWorktree } = executionContext;
+  if (!missionWorktree) {
+    return { outcome: handoff('mission-checkout-unavailable', `Mission ${slug} has no checkout to test.`) };
+  }
+  // Preserve the receiving checkout read failure. Only landing needs its
+  // dirty paths, branch, Backlog mirror and provider approval.
+  receivingEntries(executionContext.baseWorktree, ports.git.git, ports.landing);
+  const blocked = approvalHandoff(ports, slug, missionWorktree, loaded.mission);
+  return blocked ? { outcome: blocked } : { services, context: { ...executionContext, missionWorktree } };
 }
 
 async function rebaseAndRecheckTestsAction(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies,
   request: TestsActionRequest, prepared: PreparedTestsAction): Promise<TestsActionOutcome | null> {
-  const { services, resolved, checkout } = prepared;
+  const { services, context } = prepared;
   const { slug } = request;
-  const { baseWorktree, baseBranch } = resolved.context;
+  const { baseWorktree, baseBranch, missionWorktree } = context;
   try {
     await dependencies.runIntegrationRebase(slug, { baseWorktree, baseBranch, git: ports.git.git,
-      executionContext: resolved.executionContext, missionServicesFn: request.missionServicesFn });
+      executionContext: context, missionServicesFn: request.missionServicesFn });
   } catch (error) {
     if (stoppedByGateStep(ports, error)) { return handoff('rebase-dead-end', messageOf(error)); }
     throw error;
   }
   const current = await services.store.load(missionId(slug));
   if (current.kind !== 'found' || !lifecycleAllowsTests(current.mission)) { return { kind: 'not-selected' }; }
-  return approvalHandoff(ports, slug, checkout, current.mission);
+  return approvalHandoff(ports, slug, missionWorktree, current.mission);
 }
 
 export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, dependencies: TestsActionDependencies) {
   async function execute(request: TestsActionRequest): Promise<TestsActionOutcome> {
-    const prepared = await prepareTestsAction(ports, dependencies, request);
+    const prepared = await prepareTestsAction(ports, request);
     if ('outcome' in prepared) { return prepared.outcome; }
-    const { resolved, checkout } = prepared;
+    const { missionWorktree: checkout } = prepared.context;
     if (!request.preparedRevision) {
       const blocked = await rebaseAndRecheckTestsAction(ports, dependencies, request, prepared);
       if (blocked) { return blocked; }
     }
-    const { context } = resolved;
     const head = ports.gates.captureFinalIntegrationTree(checkout);
     const tested = head.ok ? head.commit ?? null : null;
-    context.missionHeadSha = tested;
     if (request.preparedRevision && tested !== request.preparedRevision) {
       return handoff('interrupted', `Prepared concurrent revision ${request.preparedRevision} changed to ${tested ?? 'unreadable'} before its gates started.`);
     }
@@ -311,14 +311,14 @@ export function createTestsActionExecutor(ports: IntegrateWorkflowPorts, depende
 
   async function runSelectedPlan(request: TestsActionRequest, prepared: PreparedTestsAction, tested: string | null): Promise<TestsActionOutcome> {
     const { slug } = request;
-    const { services, resolved: { context }, checkout } = prepared;
+    const { services, context } = prepared;
+    const { missionWorktree: checkout } = context;
     const candidate = { checkout, revision: tested, target: context.baseBranch };
     const previous = readGateRun(ports, checkout);
     if (currentPassForOrdinaryTests(request, previous, tested, checkout)) {
       const needsFreshRun = await reconcileTestRepairCheckpoints(services.store, slug, ports, candidate, previous);
       if (!needsFreshRun) {
-        return await unpaidTestsRepair(services, slug, checkout)
-          ?? { kind: 'completed', verdict: 'passed', evidence: evidenceOf(previous), recorded: true };
+        return await unpaidTestsRepair(services, slug, checkout) ?? reusedPass(previous, tested);
       }
     }
     try {

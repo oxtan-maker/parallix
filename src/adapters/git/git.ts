@@ -258,12 +258,6 @@ export function isDirty(cwd: string = process.cwd()): boolean {
   return result.stdout.trim().length > 0;
 }
 
-export function getUncommittedCount(cwd: string = process.cwd()): number {
-  const result = git(['-C', cwd, 'status', '--porcelain']);
-  if (!result.stdout.trim()) {return 0;}
-  return result.stdout.trim().split('\n').length;
-}
-
 export { parseUnmergedFiles };
 
 interface RebaseStateResult {
@@ -312,18 +306,21 @@ function rebaseDirectories(cwd: string, options: DetectRebaseOptions) {
   return { gitDir, rebaseDir };
 }
 
-function readUnmergedFiles(cwd: string, gitRunner: GitRunner): string[] {
+export function readUnmergedIndex(cwd: string, gitRunner: GitReader = git) {
   const result = gitRunner(['-C', cwd, 'ls-files', '-u', '-z']);
-  return result.status === 0 ? parseUnmergedFiles(result.stdout) : [];
+  if (result.status !== 0) {
+    return { ok: false, files: [], error: [result.stdout, result.stderr].filter(Boolean).join('\n').trim() };
+  }
+  return { ok: true, files: parseUnmergedFiles(result.stdout) };
 }
 
 /** The scheduling guard also treats unresolved index entries as unfinished. */
 export function hasUnfinishedRebase(cwd: string, options: DetectRebaseOptions = {}): boolean {
   const { rebaseDir } = rebaseDirectories(cwd, options);
-  return rebaseDir !== null || readUnmergedFiles(cwd, options.gitRunner ?? git).length > 0;
+  return rebaseDir !== null || readUnmergedIndex(cwd, options.gitRunner).files.length > 0;
 }
 
-export function detectRebaseState(cwd: string = process.cwd(), options: DetectRebaseOptions = {}): RebaseStateResult {
+export function detectRebaseState(cwd: string = process.cwd(), options: DetectRebaseOptions & { unmergedFiles?: string[] } = {}): RebaseStateResult {
   const { gitRunner = git, fsModule = fsMod, pathModule = pathMod } = options;
   const { gitDir, rebaseDir } = rebaseDirectories(cwd, options);
 
@@ -339,7 +336,7 @@ export function detectRebaseState(cwd: string = process.cwd(), options: DetectRe
   const rebaseHeadResult = gitRunner(['-C', cwd, 'rev-parse', '-q', '--verify', 'REBASE_HEAD']);
   const rebaseHead = rebaseHeadResult.status === 0 ? rebaseHeadResult.stdout.trim() : '';
 
-  const unmergedFiles = readUnmergedFiles(cwd, gitRunner);
+  const unmergedFiles = options.unmergedFiles ?? readUnmergedIndex(cwd, gitRunner).files;
 
   const inProgress = Boolean(rebaseDir || unmergedFiles.length > 0);
 
@@ -358,9 +355,4 @@ export function getLastCommit(): { sha: string; date: string; subject: string } 
   const result = git(['log', '-1', '--format=%H|%ad|%s']);
   const [sha, date, subject] = result.stdout.trim().split('|');
   return { sha, date, subject };
-}
-
-export function getLastThreeCommits(): string[] {
-  const result = git(['log', '-3', '--format=%s']);
-  return result.stdout.trim().split('\n');
 }

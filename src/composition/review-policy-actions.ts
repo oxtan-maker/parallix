@@ -2,15 +2,17 @@ import * as fmt from '../application/presentation/cli-format.js';
 import type { IntegrationMissionServices } from '../application/ports/integration-records.js';
 import type { ParallixConfiguration } from '../application/ports/configuration.js';
 import type { LiveMissionExecutionContext } from '../application/ports/mission-execution-context.js';
-import type { PolicyActionPort, ReviewStartPolicyPorts, VerificationActionPolicyFactory } from '../application/ports/verification-policy.js';
+import type { PolicyActionPort, VerificationActionPolicyFactory } from '../application/ports/verification-policy.js';
 import { selectPolicyAction, selectPolicyRound } from '../application/verification-policy/review-start-decision.js';
 import { createIntegratePorts, runPolicyTestsAction } from '../adapters/cli/commands/integrate.js';
-import { integrationTestsMissing, readRetainedTestsFailure, retainedFailureBrief } from '../application/integrate/tests-action.js';
+import { readRetainedTestsFailure, retainedFailureBrief } from '../application/integrate/tests-action.js';
 import { closeApprovedTestsRepair } from '../application/integrate/gate-repair-closeout.js';
 import { reconcileTestRepairCheckpoints, resumeTestsRepairHandoffs } from '../application/integrate/test-repair-checkpoints.js';
 import { RepairCheckpointService } from '../application/repair-checkpoint-service.js';
 import { isProviderEnabled } from '../adapters/review/review-adapter.js';
 import { createReviewStartFailureDiagnostics } from '../adapters/review/review-start-observation.js';
+import { policyCandidateFacts, type ReviewPolicyReaders } from './review-start-observation.js';
+import { VerificationReadSnapshot } from '../adapters/verification/verification-read-snapshot.js';
 import { hasUnfinishedRebase } from '../adapters/git/git.js';
 
 /**
@@ -21,7 +23,7 @@ export function createPolicyActionPort(input: {
   readonly slug: string;
   readonly executionContext: LiveMissionExecutionContext;
   readonly configuration: ParallixConfiguration;
-  readonly policy: Omit<ReviewStartPolicyPorts, 'diagnostic'>;
+  readonly policy: ReviewPolicyReaders;
   readonly policyFactory: VerificationActionPolicyFactory;
   readonly missionServices: IntegrationMissionServices;
   /** The enclosing `px integrate` holds the integration claim, so the tests action runs under it. */
@@ -29,13 +31,16 @@ export function createPolicyActionPort(input: {
 }): PolicyActionPort {
   const diagnostic = createReviewStartFailureDiagnostics(fmt.log.plain);
   const { slug, missionServices, executionContext, configuration } = input;
-  const { missionWorktree } = executionContext;
+  const { missionWorktree: checkout } = executionContext;
   const integration = createIntegratePorts(configuration);
   const repairs = new RepairCheckpointService(missionServices.store);
   return {
-    select: facts => selectPolicyAction({ ...facts, integrationTestsMissing: integrationTestsMissing(integration, slug,
-      integration.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree }), facts.revision) },
-    { ...input.policy, diagnostic }),
+    select: facts => {
+      const snapshot = new VerificationReadSnapshot();
+      return selectPolicyAction(policyCandidateFacts(configuration, snapshot, facts.missionId, checkout, facts.revision), {
+        ...input.policy, diagnostic, readHistory: signal => input.policy.readHistory(signal, snapshot),
+      });
+    },
     selectRound: facts => selectPolicyRound(facts, { ...input.policy, diagnostic }),
     runTests: (stillSelected, { retainedFailedRunId } = {}) => runPolicyTestsAction(input.slug, {
       stillSelected,
@@ -56,16 +61,14 @@ export function createPolicyActionPort(input: {
       return { ...result, ...(retained ? { repairBrief: retained.brief } : {}) };
     },
     retainedTestsFailure: revision => {
-      const checkout = integration.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree });
       const candidate = integration.gates.captureFinalIntegrationTree(checkout);
       return candidate.ok && candidate.commit === revision ? readRetainedTestsFailure(integration.gates, checkout, revision)
         : { kind: 'stale', detail: candidate.error ?? `The candidate changed before test repair for ${slug}.` };
     },
-    openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, missionWorktree, revision, failure),
+    openTestsRepair: (failure, revision) => repairs.openTestsRepair(slug, checkout, revision, failure),
     completeTestsRepair: (runId, revision) => repairs.completeTestsRepair(slug, runId, revision),
     validateTestsRepair: (runId, revision) => repairs.validateTestsRepair(slug, runId, revision),
     reconcileTestsCheckpoints: async () => {
-      const checkout = integration.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree });
       const candidate = integration.gates.captureFinalIntegrationTree(checkout);
       if (candidate.ok && candidate.commit) {
         const scope = { checkout, revision: candidate.commit, target: executionContext.baseBranch };
@@ -76,7 +79,7 @@ export function createPolicyActionPort(input: {
       }
     },
     completeApprovedTestsRepair: (repair, revision) => closeApprovedTestsRepair(integration, missionServices,
-      executionContext, isProviderEnabled(missionWorktree), repair, revision),
+      executionContext, isProviderEnabled(checkout), repair, revision),
     withdrawHuman: async facts => {
       const changeIdentity = input.policy.identity.changeIdentity(facts.revision, input.policy.targetBranch);
       if (changeIdentity === null || !input.policy.writer.recordHumanReviewWithdrawal) {

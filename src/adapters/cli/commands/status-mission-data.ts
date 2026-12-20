@@ -1,9 +1,11 @@
 import type { StatusMissionData } from '../../../application/ports/cli-workflows.js';
-import type { Mission } from '../../../domain/mission.js';
+import type { Mission, MissionId } from '../../../domain/mission.js';
+import { waveChildStandings } from '../../../domain/mission-wave.js';
 import type { MissionCard } from '../../../application/projections/mission-board.js';
+import { reviewNextAction } from '../../../application/projections/workflow-board.js';
 import { attentionAction, attentionReason } from '../../../application/projections/board.js';
-import { projectMissionActivity, type MissionActivitySource } from '../../../application/projections/mission-activity.js';
 import { recordedClassification } from '../../../domain/mission-authoring.js';
+import { effectiveRepairObligations } from '../../../domain/repair-coverage.js';
 import { latestEvidencedCheckpoint, type GoalCheckRow } from '../../../domain/checkpoint.js';
 import { latestIntegrationRepair } from '../../../application/integration-repair-review.js';
 import { readLegacyTaskContent } from '../../backlog/legacy-task-content.js';
@@ -32,7 +34,7 @@ export function projectStatusMissionData(recorded: RecordedMission, card: Missio
   const legacyReview = readLegacyReviewSnapshot(slug, rootDir);
   const sources = { recorded, card, latest, brief, legacyTask, legacyMission, legacyReview };
   return {
-    activity: card ? projectMissionActivity(card as MissionActivitySource) : null,
+    blockingReason: card?.closed ? null : card?.blockingReason ?? null,
     providerObservation: card?.execution ? { observedAt: card.execution.observedAt, limitations: card.execution.limitations } : null,
     ...authoringFields(sources),
     ...criteriaFields(sources),
@@ -45,13 +47,17 @@ export function projectStatusMissionData(recorded: RecordedMission, card: Missio
   };
 }
 
+export function waveChildReadback(ids: readonly MissionId[], children: readonly Mission[]) {
+  const standings = new Map(waveChildStandings(ids, children).map(standing => [standing.id, standing] as const));
+  return ids.map(id => ({
+    id, dependencies: [...(children.find(entry => entry.id === id)?.dependencies ?? [])], standing: standings.get(id),
+  }));
+}
+
 function waveFields(recorded: RecordedMission, children: readonly Mission[]) {
   const mission = recorded?.mission;
   return {
-    wave: mission?.wave ? { role: 'parent' as const, children: mission.wave.children.map(id => {
-      const child = children.find(entry => entry.id === id);
-      return { id, dependencies: [...(child?.dependencies ?? [])] };
-    }) } : mission?.waveParentId ? { role: 'child' as const, parentId: mission.waveParentId } : null,
+    wave: mission?.wave ? { role: 'parent' as const, children: waveChildReadback(mission.wave.children, children) } : mission?.waveParentId ? { role: 'child' as const, parentId: mission.waveParentId } : null,
     largeMissionRiskException: mission?.largeMissionRiskException ?? null,
   };
 }
@@ -80,12 +86,15 @@ function criteriaFields({ recorded }: StatusSources) {
 }
 
 function checkpointFields({ recorded, card, latest }: StatusSources) {
+  const checkpoints = recorded?.mission.checkpoints ?? [];
+  const pending = new Set(effectiveRepairObligations(checkpoints));
   return {
-    checkpoints: (recorded?.mission.checkpoints ?? []).map((checkpoint) => ({
+    checkpoints: checkpoints.map((checkpoint) => ({
       name: checkpoint.name,
       repair: checkpoint.repair,
       description: checkpoint.firstLine ?? '',
       recorded: checkpoint.goalCheck.length > 0,
+      ...(checkpoint.repair ? { repairCompleted: !pending.has(checkpoint) } : {}),
       goalCheck: checkpoint.goalCheck.map(statusGoalCheckRow),
     })),
     goalCheck: latest ? latest.goalCheck.map(statusGoalCheckRow) : [],
@@ -154,13 +163,14 @@ function reviewCardFields(card: MissionCard | null) {
     humanReviewDue: statusHumanReviewDue(card),
     reviewPhase: card?.reviewPhase,
     reviewRound: card?.reviewRound,
-    reviewLiveness: card?.reviewLiveness,
     reviewRecovery: card?.reviewRecovery,
     reviewDisposition: card?.reviewDisposition,
     approvalOwed: card?.approvalOwed,
     sameAgentReview: card?.sameAgentReview,
     awaitingApprovals: card?.awaitingApprovals,
-    reviewProgress: card?.reviewProgress ?? null,
+    reviewProgress: card?.reviewProgress ? {
+      ...card.reviewProgress, nextAction: reviewNextAction(card, 'mission') ?? card.reviewProgress.nextAction,
+    } : null,
     approvalCoverage: card?.approvalCoverage ?? null,
     // The board card's rounds are the review-round read model; status carries
     // them through unchanged rather than widening each field into a mirror type

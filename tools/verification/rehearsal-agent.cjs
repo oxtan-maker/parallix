@@ -46,8 +46,7 @@ function px(args) {
   }
   return result.stdout;
 }
-function version() { return String(JSON.parse(px(['status', slug, '--json'])).version); }
-function write(args) { return px([...args, '--slug', slug, '--expected-version', version()]); }
+function write(args) { return px([...args, '--slug', slug]); }
 function commit(message) {
   for (const args of [['add', '.'], ['commit', '-m', message]]) {
     const result = cp.spawnSync('git', args, { encoding: 'utf8' });

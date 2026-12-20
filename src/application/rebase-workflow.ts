@@ -106,8 +106,8 @@ function refuseConflictResolution(port: RebaseWorkflowPort, refusal: string): vo
 }
 
 /** The one success tail: verify ancestry, announce, push, then name what is next. */
-async function finishRebase(ctx: RebaseContext, message: string): Promise<void> {
-  const state = ctx.port.detectRebaseState(ctx.executionRoot);
+async function finishRebase(ctx: RebaseContext, message: string,
+  state = ctx.port.detectRebaseState(ctx.executionRoot)): Promise<void> {
   if (state.inProgress || state.otherOperation || state.unmergedFiles.length > 0) {
     refusePublication(ctx, 'Rebase is unfinished. Skipping automatic push.');
     return;
@@ -129,7 +129,7 @@ async function finishRebase(ctx: RebaseContext, message: string): Promise<void> 
     reportFailedBaseAncestry(ctx);
     return;
   }
-  const after = (ctx.gitFn(['-C', ctx.executionRoot, 'rev-parse', 'HEAD']).stdout || '').trim() || null;
+  const after = currentRevision(ctx);
   await observeRebase(ctx, completedRebaseOutcome(ctx, after), after);
   // The branch just moved: record, at this moment, an approval it no longer
   // covers (TASK-2555). Recording is an audit fact; standing the approval down
@@ -425,7 +425,7 @@ async function handleRebaseRound(ctx: RebaseContext, rebaseResult: GitCommandRes
       port.exit(0);
       return;
     }
-    await finishRebase(ctx, 'Rebase completed cleanly.');
+    await finishRebase(ctx, 'Rebase completed cleanly.', postRoundState);
     return;
   }
   // Rebase paused on conflicts — classify and resolve.

@@ -3,7 +3,7 @@ import { verificationEnvironment } from '../../config/verification-environment.j
 //
 // Owns changed-area detection, integration configuration access, gate
 // selection/ordering, gate-plan rendering, gate environment construction,
-// final-tree capture, verification-worktree resolution, and gate execution.
+// final-tree capture and gate execution.
 // The dependency direction is one-way: `integrate.ts` imports from here.
 import fs from 'node:fs';
 import { parseFilesToAreas, orderIntegrationGates, gateMatchesChangedAreas, readIntegrationConfig } from './integrate-gate-plan.js';
@@ -12,7 +12,6 @@ import child_process from 'node:child_process';
 import path from 'node:path';
 import { git } from '../../git/git.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
-import * as verification from '../../verification/verification.js';
 import { resolveWorktree, getPrimaryWorktree, getPrimaryBranch, conventionalWorktreePath } from '../../filesystem/mission-utils.js';
 
 import type { IntegrationPipelineEntry } from './integrate-gate-plan.js';
@@ -22,8 +21,6 @@ type IntegrationCommandRunner = (command: string, args: string[], options: { cwd
 type FinalIntegrationTree = { ok: true; rootDir: string; commit: string; tree: string } | { ok: false; error: string; commit?: never; tree?: never; rootDir?: never };
 
 type IntegrationGitRunner = (args: string[]) => Pick<ReturnType<typeof git>, 'status' | 'stdout' | 'stderr'>;
-
-const { formatVerificationCommand } = verification;
 
 // Integration gates support
 /**
@@ -181,30 +178,6 @@ function readFinalRevision(resolvedRoot: string, runner: IntegrationGitRunner): 
     return { ok: false, error: `could not resolve final commit/tree for selected execution root: ${resolvedRoot}` };
   }
   return { ok: true, rootDir: resolvedRoot, commit, tree };
-}
-
-/**
- * @param {string} slug
- * @param {{baseWorktree?: string, resolveWorktreeFn?: typeof resolveWorktree, conventionalWorktreePathFn?: typeof conventionalWorktreePath}} opts
- */
-export function resolveIntegrationVerificationWorktree(slug: string, opts: {baseWorktree?: string, resolveWorktreeFn?: typeof resolveWorktree, conventionalWorktreePathFn?: typeof conventionalWorktreePath} = {}) {
-  const resolveFn = opts.resolveWorktreeFn || resolveWorktree;
-  const convFn = opts.conventionalWorktreePathFn || conventionalWorktreePath;
-  return resolveFn(slug, { cwd: opts.baseWorktree })
-    || convFn(slug, opts.baseWorktree);
-}
-
-/**
- * @param {string} slug
- * @param {{baseWorktree?: string, resolveWorktreeFn?: typeof resolveWorktree, conventionalWorktreePathFn?: typeof conventionalWorktreePath, formatVerificationCommandFn?: typeof formatVerificationCommand}} opts
- */
-export function buildIntegrationVerificationInvocation(slug: string, opts: {baseWorktree?: string, resolveWorktreeFn?: typeof resolveWorktree, conventionalWorktreePathFn?: typeof conventionalWorktreePath, formatVerificationCommandFn?: typeof formatVerificationCommand} = {}) {
-  const cwd = resolveIntegrationVerificationWorktree(slug, opts);
-  const fmtFn = opts.formatVerificationCommandFn || formatVerificationCommand;
-  return {
-    command: fmtFn('integrate', cwd),
-    cwd
-  };
 }
 
 /**

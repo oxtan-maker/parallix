@@ -88,7 +88,7 @@ ownership; see "Workflow ownership" below.
 ## Enforced rules and the fixtures that prove they bite
 
 Each rule below is exercised by a hermetic fixture in
-`test/unit/scripts/architecture/dependency-graph.test.ts` that builds a temporary tree with
+`test/repository/architecture/dependency-graph.test.ts` that builds a temporary tree with
 `fs.mkdtempSync`. Every fixture has been mutation-checked: disabling the rule
 turns that fixture red.
 
@@ -112,7 +112,7 @@ src/application/ports/; expected owner: application, actual owner: adapters
 
 The guards run under the static-analysis workflow and use only `node:fs` and
 `node:path`. They reach no network service, Forgejo instance, agent, or CLI
-process; run them with `npm test -- test/unit/scripts/architecture/dependency-graph.test.ts`.
+process; run them with `npm test -- test/repository/architecture/dependency-graph.test.ts`.
 
 ## Workflow ownership
 
@@ -126,7 +126,7 @@ ternary, or `&&` fails the rule unless the call sits inside an object literal or
 factory typed as an imported application port. Inside a port binding the
 application entry decides when the operation runs.
 
-`test/integration/composition/application-boundaries.test.ts` applies the rule to the whole production
+`test/repository/architecture/application-boundaries.test.ts` applies the rule to the whole production
 tree. The re-homed review and active workflow adapters satisfy it by binding
 typed ports to their application entries, not through an exception.
 

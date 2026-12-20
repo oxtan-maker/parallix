@@ -166,9 +166,9 @@ export async function recordPostIntegrationStatsOrAbort(slug: string, options: {
 }
 
 /** Read the operator measurement database before retrying a legacy closeout. */
-export function hasIntegrationMeasurement(slug: string, rootDir: string): boolean {
+export function hasIntegrationMeasurement(slug: string, rootDir: string, configuration?: ParallixConfiguration): boolean {
   const repo = stats.resolveStatsRepoName(rootDir);
-  return stats.loadMeasurementRows({ rootDir }).rows.some((row) =>
+  return stats.loadMeasurementRows({ rootDir, configuration }).rows.some((row) =>
     row.repo === repo && row.mission === slug && row.stage === 'default');
 }
 

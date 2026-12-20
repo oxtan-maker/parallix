@@ -347,6 +347,7 @@ function createPr(branch: string, user: string, token: string, options: ForgejoO
     ...fetchOptions,
     user: gitUser,
     token: gitToken,
+    configuration: options.configuration,
   });
 
   const baselineFailure = syncPrBaseline(prBase, primaryBranch, gitUser, gitToken, rootDir, log, options.configuration);

@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { active, approved, handoff, head, land } from '../../fixtures/handoffs.js';
+import { corrected, task } from '../../fixtures/handoffs-goldens.js';
+import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
+
+test('UC-17 stale approval cannot authorize a different payload (wr-replay-approval-old-revision)', async t =>
+  handoff('changed', async s => {
+    s.px(active());
+    const before = head(s.repoRoot);
+    const root = s.worktreePath(task);
+    const previous = readIntegrationGateResult(root);
+    assert.equal(previous?.status, 'passed');
+    fs.writeFileSync(path.join(root, 'hello.sh'), corrected);
+    runGit(root, ['commit', '-am', 'Change payload after approval']);
+    const changed = head(root);
+    const refusal = s.px(['integrate', task], 'fail');
+    assert.ok(refusal.includes(previous.revision));
+    assert.ok(refusal.includes(changed));
+    assert.match(refusal, /fresh review.*px review task-42/);
+    assert.equal(head(root), changed);
+    assert.equal(head(s.repoRoot), before);
+    assert.deepEqual(s.postIntegrateHookLines(), []);
+    assert.deepEqual(readIntegrationGateResult(root), previous);
+    s.px(['review', task]);
+    const [first, second] = approved(s, 2, corrected).review.history;
+    assert.equal(first.decidedRevision, previous.revision);
+    assert.notEqual(first.decidedRevision, second.decidedRevision);
+    await t.test('preserve overlapping operator work and retry on the same approval (TASK-2866.02)', () => {
+      const local = path.join(s.repoRoot, 'hello.sh');
+      const saved = path.join(s.repoRoot, 'operator.sh');
+      const edit = 'echo Local greeting\n';
+      fs.writeFileSync(local, edit, { flag: 'wx' });
+      const blocked = s.px(['integrate', task], 'fail');
+      assert.match(blocked, /overlapping paths[\s\S]*hello.sh[\s\S]*Retry: px integrate task-42 --dry-run/);
+      assert.equal(head(s.repoRoot), before);
+      assert.deepEqual(s.postIntegrateHookLines(), []);
+      assert.equal(fs.readFileSync(local, 'utf8'), edit);
+      fs.renameSync(local, saved);
+      const notes = path.join(s.repoRoot, 'README.md');
+      fs.appendFileSync(notes, 'Uncommitted operator notes\n');
+      s.px(['integrate', task, '--dry-run']);
+      assert.equal(head(s.repoRoot), before);
+      assert.equal(approved(s, 2, corrected).review.history[1].decidedRevision, second.decidedRevision);
+      land(s, corrected);
+      assert.equal(fs.readFileSync(saved, 'utf8'), edit);
+      assert.equal(runGit(s.repoRoot, ['ls-files', 'operator.sh']), '');
+      assert.match(fs.readFileSync(notes, 'utf8'), /Uncommitted operator notes/);
+      assert.doesNotMatch(runGit(s.repoRoot, ['show', 'HEAD:README.md']), /Uncommitted operator notes/);
+    });
+  }));

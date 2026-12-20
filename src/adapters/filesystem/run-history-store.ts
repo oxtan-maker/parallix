@@ -456,10 +456,10 @@ export function createRunHistoryStore(options: { readonly repositoryRoot: string
   };
 }
 
-/** Correlate a supervisor-owned capture without creating a second work authority. */
-export function correlateRunOperation(checkout: string, mission: string, runId: string, operationId: string): void {
+/** Use the canonical history root bound to the publisher, even after worktree cleanup. */
+export function correlateRunOperation(repositoryRoot: string, mission: string, runId: string, operationId: string): void {
   if (!isRunHistoryId(runId)) { return; }
-  const file = path.join(missionRunsDir(historyRepositoryRoot(checkout), mission), runId, RUN_RECORD_FILE);
+  const file = path.join(missionRunsDir(repositoryRoot, mission), runId, RUN_RECORD_FILE);
   try {
     const record = JSON.parse(fs.readFileSync(file, 'utf8')) as RunRecord;
     if (record.runId !== runId || record.missionId !== mission || runCaptureKind(record) !== 'coordinator') { return; }

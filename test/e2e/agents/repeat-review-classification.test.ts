@@ -21,7 +21,7 @@ import { fakeLifecycleAgent, retainLifecycleFixtureOperation } from '../../fixtu
 import { isolatedForgejo } from '../../fixtures/isolated-forgejo.js';
 import { createTempRootRegistry } from '../../../src/adapters/verification/temp-root-registry.js';
 import { childCpuUsageModule } from '../../lib/child-cpu-usage.js';
-import { reviewJoinPolicyArtifact } from '../../unit/application/verification-policy/policy-artifact.fixture.js';
+import { reviewJoinPolicyArtifact } from '../../fixtures/policy-artifact.fixture.js';
 import { readIntegrationGateRun } from '../../../src/adapters/verification/integration-verification-proof.js';
 import { resolveCanonicalRepositoryId } from '../../../src/adapters/git/repository-identity.js';
 import { verificationEquivalentRevision } from '../../../src/adapters/git/revision-equivalence.js';
@@ -176,7 +176,7 @@ async function classifierLifecycle(t: TestContext, generalReviewers: 1 | 2, reco
     write(path.join(repo, 'workflow.config.json'), JSON.stringify({ product: { name: 'classifier-lifecycle', targetUser: 'tests' },
       verificationPolicy: { artifact: 'config/time-policy.json' }, adapters: {
       tasks: { provider: 'backlog-md', storage: 'backlog', stateMap: 'config/state-map.json' },
-      agents: { models: { custom: 'stub/custom' } },
+      agents: { models: { custom: 'stub/custom', codex: 'stub-codex', claude: 'stub-claude' } },
       missions: { baseDir: 'missions', branchPrefix: 'mission/', worktreePattern: '../<repo>-<slug>' },
       verification: { command: 'node --check answer.mjs', defaultArea: 'all', integrationCoverage: {
         command: 'node --check answer.mjs', checks: { lifecycle: ['required-output'] },
@@ -215,7 +215,6 @@ const output = status === 'status=ready' ? 'Goodbye' : 'Hello';
     const reviewIdentities: string[] = [];
     async function recordRepairEvidence(worktree: string, checkpoint: string, evidence: string, next: string) {
       await px(worktree, ['checkpoint', 'record', '--slug', slug, '--name', checkpoint,
-        '--expected-version', String(readDb('SELECT version FROM missions')[0].version),
         '--criterion', 'The lifecycle reaches integration through the real CLI', '--evidence', evidence, '--next', next]);
     }
     setCommandPathProbe(() => '/in-process-fake-agent');
@@ -259,7 +258,7 @@ const output = status === 'status=ready' ? 'Goodbye' : 'Hello';
             if (reviewLaunches === 1) {
               await px(options.worktree!, ['review', '--submit-review', 'request-changes', '--slug', slug, '--actor', actor,
                 '--finding', 'F1', '--summary', recorded ? 'answer.mjs must preserve Hello output with the review argument' : 'deliverable.txt must contain exactly status=ready',
-                '--location', recorded ? 'answer.mjs:1' : 'deliverable.txt:1', '--comment', recorded ? 'Fix output in answer.mjs' : 'Replace the placeholder in deliverable.txt with the single line status=ready.']);
+                '--location', recorded ? 'answer.mjs:1' : 'deliverable.txt:1', '--message', recorded ? 'Fix output in answer.mjs' : 'Replace the placeholder in deliverable.txt with the single line status=ready.']);
             } else {
               await px(options.worktree!, ['review', '--submit-review', 'approve', '--slug', slug, '--actor', actor, '--message', 'Remaining general reviewer approves the exact Jev-cleared revision.']);
             }

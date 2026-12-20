@@ -3,6 +3,7 @@ import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js"
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { loadAdapterConfig, isStandaloneWorkflowLayout } from '../config/product-config.js';
+import { bindRepositoryRoot } from '../config/repository-binding.js';
 import * as gitModule from './git.js';
 import {
   resolveMissionAdapter,
@@ -13,7 +14,6 @@ import {
   findMissionDir,
   getMissionYear,
 } from '../filesystem/mission-paths.js';
-
 export type { GitReader } from './git.js';
 import type { GitReader } from './git.js';
 import type { MissionId } from '../../domain/mission.js';
@@ -392,7 +392,9 @@ export function readRepositoryWorktrees(root: string, runner: GitReader = gitMod
   if (!listed || listed.status !== 0) {
     throw new Error(String(listed?.stderr || 'git worktree list failed').split('\n')[0]);
   }
-  return parseWorktreeTopology(String(listed.stdout || ''));
+  const entries = parseWorktreeTopology(String(listed.stdout || ''));
+  if (runner === gitModule.git) { bindRepositoryRoot(entries); }
+  return entries;
 }
 
 export function worktreeForBranch(entries: readonly RepositoryWorktree[], branch: string): RepositoryWorktree | null {

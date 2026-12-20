@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 
+import { boundRepositoryRoot } from '../config/repository-binding.js';
 import { git } from './git.js';
 import { primaryRepositoryWorktree, readRepositoryWorktrees, type GitReader, type RepositoryWorktree } from './worktree.js';
 import { repositoryId, type RepositoryId } from '../../domain/repository.js';
@@ -25,6 +26,8 @@ import { repositoryId, type RepositoryId } from '../../domain/repository.js';
  * anything Git cannot describe as a worktree is its own root.
  */
 export function resolvePrimaryCheckout(rootDir: string, gitFn: GitReader = git): string {
+  const bound = gitFn === git && boundRepositoryRoot(rootDir);
+  if (bound) { return bound; }
   try {
     return primaryRepositoryWorktree(readRepositoryWorktrees(rootDir, gitFn))?.path ?? rootDir;
   } catch {
@@ -48,6 +51,8 @@ export function resolveCanonicalRepositoryId(rootDir: string): RepositoryId {
  * The history store uses Git's first entry, which can be a bare repository.
  */
 export function observeRepositoryIdentity(rootDir: string, gitFn: GitReader = git): { id: RepositoryId; historyRoot: string } {
+  const bound = gitFn === git && boundRepositoryRoot(rootDir);
+  if (bound) { return { id: idFromCheckout(bound), historyRoot: bound }; }
   let entries: ReturnType<typeof readRepositoryWorktrees>;
   try { entries = readRepositoryWorktrees(rootDir, gitFn); }
   catch { entries = []; }

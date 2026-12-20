@@ -4,8 +4,7 @@ import type { MissionStore } from '../application/domain-ports.js';
 import type { ReviewOperatorResumePort } from '../application/ports/review-round.js';
 import { MissionCheckpointService } from '../application/mission-checkpoint-service.js';
 import { missionId } from '../domain/mission.js';
-import { currentReviewRound } from '../domain/review.js';
-import { activeFixingReview, assessReviewOperatorResume, reviewBudgetGuidance, reviewEntryOwnershipRefusal } from '../application/review-recovery.js';
+import { assessReviewOperatorResume, reviewBudgetGuidance, reviewEntryOwnershipRefusal } from '../application/review-recovery.js';
 import { reviewActionLimitReached } from '../application/review-loop/action-limit.js';
 import type { ReviewLivenessReader } from '../application/projections/review-liveness.js';
 import type { ReviewOperatorResumePermit } from '../application/review-recovery.js';
@@ -14,12 +13,12 @@ const cliInvocation = new AsyncLocalStorage<boolean>();
 
 type CountReviewActions = (_slug: string) => Promise<number>;
 
-async function reviewBudgetRefusal(slug: string, limit: number | undefined, count?: CountReviewActions, allowHeadroom = false) {
+async function reviewBudgetRefusal(slug: string, limit: number | undefined, count?: CountReviewActions) {
   const used = await count?.(slug).catch(() => undefined);
   if (used === undefined || limit === undefined) {
     return { outcome: 'unavailable' as const, reason: 'Current Review action budget is unavailable' };
   }
-  return !allowHeadroom && reviewActionLimitReached(used, limit)
+  return reviewActionLimitReached(used, limit)
     ? { outcome: 'refused' as const, recovery: null, reason: reviewBudgetGuidance(slug, used, limit) }
     : null;
 }
@@ -37,7 +36,6 @@ export function bindReviewOperatorResume(
   options: {
     readonly nestedWork?: unknown;
     readonly integrationOwnsReview?: unknown;
-    readonly countReviewActions?: CountReviewActions;
   },
   readReviewLiveness?: ReviewLivenessReader,
   permit?: ReviewOperatorResumePermit | null,
@@ -45,18 +43,13 @@ export function bindReviewOperatorResume(
 ): ReviewOperatorResumePort | undefined {
   if (!direct || options.nestedWork || options.integrationOwnsReview) { return undefined; }
   return {
-    assess: async (slug, actionLimit) => {
+    assess: async slug => {
       const loaded = await store.load(missionId(slug));
       const assessment = await assessReviewOperatorResume(slug, async () => loaded, readReviewLiveness, permit);
       if (assessment.outcome === 'permitted' && permit && loaded.kind === 'found') {
-        const block = await readEntryBlock?.(loaded.mission, { operatorInvocation: permit.actor === 'operator' });
+        // An admitted recovery carries operator authority whichever entry requested it.
+        const block = await readEntryBlock?.(loaded.mission, { operatorInvocation: true });
         if (block) { return { outcome: 'refused', recovery: null, reason: block.detail }; }
-        if (permit.actor !== 'operator' && !assessment.recovery.humanStop) {
-          const { mission } = loaded;
-          const allowHeadroom = permit.actor === 'board'
-            && activeFixingReview(mission.status, mission.review && currentReviewRound(mission.review).phase);
-          return await reviewBudgetRefusal(slug, actionLimit, options.countReviewActions, allowHeadroom) ?? assessment;
-        }
       }
       return assessment;
     },

@@ -202,6 +202,16 @@ function runtimeDependencies(options: MainOptions) {
   return { cwdFn, ensureStandaloneGitRepoFn, printUsageFn, exitFn, errorFn, logFn, loadAliasesFn, isInteractiveTTYFn, runtime, product };
 }
 
+const operatorHelp: Record<string, string> = {
+  'status': `status [<slug>] [--json]  Read the Mission contract, checkpoints, review, recovery and PR. Omit the slug in its worktree. Use --json for structured output.`,
+  'lead': `lead [<slug>...] [--once] [--poll <s>] [--budget <n>] [--dry-run]  Work active, review, and integration missions from the board's needs-attention queue; refined missions stay for operator activation. Press the action each item offers, then give a stuck mission a fresh agent in its worktree. Attempts are per failure; integration landing stays human-owned. Judgment consults the configured decision provider before fresh recovery, with finite budgets and current-state admission. Keeps watching until stopped (default poll 60 seconds); --once takes a single pass and exits.`,
+  'import-legacy': `import-legacy [--dry-run] [--existing-only] [--reconcile-checkpoints]  Explicit one-way import of the legacy Backlog Markdown tree into the existing Mission aggregate. Use --existing-only to refresh imported missions without ingesting native missions or future backlog inputs. Commit any refreshed task-body archive before status or audit. The reconciliation flag uses committed provenance to replace disputed historical checkpoint rows; normal imports never overwrite them.`,
+};
+
+function operatorHelpRequested(args: string[]) {
+  return args.length === 2 && args[1] === '--help' && Object.hasOwn(operatorHelp, args[0]);
+}
+
 async function main(args: string[], options: MainOptions) {
   const { cwdFn, ensureStandaloneGitRepoFn, printUsageFn, exitFn, errorFn, logFn, loadAliasesFn, isInteractiveTTYFn, runtime, product } = runtimeDependencies(options);
 
@@ -220,6 +230,12 @@ async function main(args: string[], options: MainOptions) {
 
   if (!command || command === 'help' || command === '--help' || command === '-h') {
     printUsageFn();
+    exitFn(0);
+    return;
+  }
+
+  if (operatorHelpRequested(args)) {
+    logFn('Usage: px ' + operatorHelp[command]);
     exitFn(0);
     return;
   }
@@ -280,8 +296,10 @@ export function printUsage(): void {
   fmt.log.plain(`
 Usage: px <command> [args]
 
+Active, review, rebase and integrate use the current mission branch. Pass a mission ID to work from another checkout.
+
 ${fmt.bold('Core Commands:')}
-  draft [<slug>] [--agent <family|agent:provider/model>]  Mission setup automation; --agent selects the draft agent family or a registered exact route, which the draft repair relaunches keep. A blocked route falls back to another eligible agent.
+  draft <slug-or-intent> [--agent <family|agent:provider/model>]  Mission setup automation; --agent selects the draft agent family or a registered exact route, which the draft repair relaunches keep. A blocked route falls back to another eligible agent.
   active [<slug>] [--implementer <family|agent:provider/model>] [--reviewer <family>]  Run preflight and launch the execute agent. --implementer accepts a family or an exact route registered in workflow.config.json. The launch prefers that selection and falls back to another eligible agent when needed. --reviewer is the preferred first reviewer and may fall back to the next configured eligible independent family at runtime (omitted = automatic selection). Restrict review eligibility or resume with px review --reviewer <family> for manual control.
   review [options]  From the mission worktree, create or resume review and retained repair from Mission state; --status inspects without running review. Review launches follow the exact route recorded for the mission (Board review start or an explicitly selected implementer); a blocked route falls back to another eligible agent.
   integrate [<slug>] [--dry-run]  Record human approval and land when POMDP selects merge and recorded tests cover the candidate. Other verification actions return to the review workflow. --dry-run reports recorded readiness without writes.
@@ -293,7 +311,7 @@ ${fmt.bold('Advanced Commands:')}
   setup-review          Legacy Forgejo-only bootstrap for tokens, repo creation, and git review remote.
   stop [<slug>]        Stop the owned workflow; keep its Mission and retained history.
   recover <slug>        Reconcile an interrupted active task with its closed durable aggregate.
-  status [<slug>] [--json]  Complete recorded Mission state — lane, brief, declared gates, latest checkpoint evidence, review round and the write version — plus the repository overview. --json emits the recorded Mission fields for agents.
+  ${operatorHelp['status']}
   goal set --goal <t> --why <t>       Record the Mission's goal and why; the first brief write.
   scope set --scope <t> [--out-of-scope <t> ...]  Bound a Mission that already has a goal.
   gate add|remove --command <cmd>     Declare or drop one verification gate.
@@ -312,15 +330,14 @@ ${fmt.bold('Advanced Commands:')}
   assign --agent <family>             Set the Mission's assignee.
   unassign                            Clear the Mission's assignee.
   resolve --actor <f> --finding <id> --fixed <e>|--disputed <r>  Record the implementer's answer to each finding.
-        Every write resolves its own current version; pass \`--expected-version <n>\` only to pin it.
-  lead [<slug>...] [--once] [--poll <s>] [--budget <n>] [--dry-run]  Work active, review, and integration missions from the board's needs-attention queue; refined missions stay for operator activation. Press the action each item offers, then give a stuck mission a fresh agent in its worktree. Attempts are per failure; integration landing stays human-owned. Judgment consults the configured decision provider before fresh recovery, with finite budgets and current-state admission. Keeps watching until stopped (default poll 60 seconds); --once takes a single pass and exits.
-  import-legacy [--dry-run] [--existing-only] [--reconcile-checkpoints]  Explicit one-way import of the legacy Backlog Markdown tree into the existing Mission aggregate. Use --existing-only to refresh imported missions without ingesting native missions or future backlog inputs. Commit any refreshed task-body archive before status or audit. The reconciliation flag uses committed provenance to replace disputed historical checkpoint rows; normal imports never overwrite them.
+  ${operatorHelp['lead']}
+  ${operatorHelp['import-legacy']}
   audit-legacy [--json]   Classify retired workflow files and report a fail-closed GO/NO-GO migration audit with eight counters.
   migrate-legacy-adhoc-ids  Rewrite every legacy \`parallix-adhoc-<…>\` mission id to a unique, repository-scoped \`px-<NNNN>\` id owned by the per-repository counter. Atomic, collision-safe, and rerun-safe; leaves no orphan reference.
   cancel <slug> --yes   Delete one mission's lifecycle rows from the operator database. Irreversible; usage statistics are kept and the branch and worktree stay for you to remove.
   resolve-conflict [<slug>]       Detect merge conflicts in the mission worktree and emit resolution guidance.
   rebase [<slug>] [--push]          Rebase mission branch onto the primary integration branch (main) with auto-resolution of mission-specific conflicts.
-  diff [<slug>]                Launch the primary local diff tool for branch-vs-main review.
+  diff [<slug>]                Compare the mission with its recorded base in the local diff tool.
   history [<slug>] list|search <pattern>|show <ref>  Bounded search of the Mission's retained agent-run history; results cite run:<id>:<stream>@<offset>+<length> references with coverage and omissions.
   attach [<slug>] [--read-only] [--list] [--close]  Attach to the persistent mission terminal (automatically available when tmux is installed); detach with Ctrl-b d.
   stats [<csv_file>|--csv-file <path>] [--today YYYY-MM-DD|--from YYYY-MM-DD --to YYYY-MM-DD] [--output <file>]  Print parallix weekly or range tables from the measurement database (<PARALLIX_HOME>/parallix.db); a named CSV is read-only legacy analysis.

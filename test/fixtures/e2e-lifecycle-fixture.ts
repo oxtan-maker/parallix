@@ -4,19 +4,17 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import childProcess from 'node:child_process';
 import assert from 'node:assert/strict';
-import { reviewJoinPolicyArtifact } from '../unit/application/verification-policy/policy-artifact.fixture.js';
+import { reviewJoinPolicyArtifact } from './policy-artifact.fixture.js';
 import { seedGit } from './git-repository.js';
+import { checkWorkflowDatabases } from './workflow-database.js';
 import { bundleWorkflowChild } from './workflow-bundle.js';
 import { mkdtemp } from '../helpers/temp-dir.js';
 
-// Share the canonical CLI bundle so cold tsx compilation stays out of the lifecycle worker.
-const { lifecycleCli } = await bundleWorkflowChild();
-const {
-  run, configureMissionWriteAuthorization, resolveCanonicalRepositoryId,
-  readIntegrationGateResult, clearOperatorStateCache, retainLifecycleFixtureOperation,
-}: typeof import('./e2e-lifecycle-fake-agent-preload.js') = await import(pathToFileURL(lifecycleCli).href);
+const { gateReader, workflowPx, handoffsRead, integrationCandidate } = await bundleWorkflowChild();
+const { readIntegrationGateResult }: typeof import('../../src/adapters/verification/integration-verification-proof.js') =
+  await import(pathToFileURL(gateReader).href);
 
-export { readIntegrationGateResult };
+export { readIntegrationGateResult, handoffsRead, integrationCandidate };
 
 export function runGit(cwd: string, args: readonly string[]) {
   const result = childProcess.spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -59,7 +57,7 @@ function postIntegrateHookMarkerPath(repoRoot: string) {
   return path.join(path.dirname(repoRoot), 'post-integrate-hook.log');
 }
 
-function createTask(repoRoot: string, slug: string, title: string) {
+export function createTask(repoRoot: string, slug: string, title: string) {
   const taskPath = path.join(repoRoot, 'backlog', 'tasks', `${slug} - ${title.replace(/\s+/g, '-').toLowerCase()}.md`);
   const taskId = slug.toUpperCase();
   const body = [
@@ -106,7 +104,7 @@ function setupRepository(tmpRoot: string, repoRoot: string, { slug, title, reusa
   agents.steps.active.eligible = agents.steps.active.eligible.filter((entry: string) => !entry.includes(':'));
   fs.writeFileSync(path.join(repoRoot, 'config', 'agents.json'), JSON.stringify(agents));
 
-  fs.symlinkSync('/usr/bin/node', path.join(binDir, 'node'));
+  fs.symlinkSync(process.execPath, path.join(binDir, 'node'));
   fs.symlinkSync(commandDir('git'), path.join(binDir, 'git'));
   fs.symlinkSync(commandDir('bash'), path.join(binDir, 'bash'));
   fs.symlinkSync(commandDir('id'), path.join(binDir, 'id'));
@@ -178,8 +176,16 @@ function setupRepository(tmpRoot: string, repoRoot: string, { slug, title, reusa
 }
 
 function workflowEnv(tmpRoot: string, repoRoot: string, stateHome: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+  // Start without operator credentials, Git remotes, provider routes or ownership.
+  return {
+    TMPDIR: process.env.TMPDIR,
+    NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ALLOW_PROTOCOL: '',
+    FORGEJO_HOME: path.join(repoRoot, '.forgejo-local'),
+    FORGEJO_URL: 'https://forgejo.invalid',
+    FORGEJO_REPO: 'fixture/repo',
     FORCE_COLOR: '0',
     FORGEJO_USER: 'custom',
     // Both integration hooks use a login shell. Give that shell a fixture home
@@ -187,6 +193,7 @@ function workflowEnv(tmpRoot: string, repoRoot: string, stateHome: string): Node
     HOME: path.join(tmpRoot, 'home'),
     PRIMARY_WORKTREE: repoRoot,
     PARALLIX_HOME: stateHome,
+    PARALLIX_TEST_DATABASE_HOME: stateHome,
     PARALLIX_CUSTOM_ADMISSION_HOME: stateHome,
     PARALLIX_TERMINAL_TRANSCRIPT_DIR: path.join(tmpRoot, 'transcripts'),
     PARALLIX_TERMINAL_STATE_DIR: path.join(tmpRoot, 'terminal'),
@@ -194,86 +201,6 @@ function workflowEnv(tmpRoot: string, repoRoot: string, stateHome: string): Node
     PARALLIX_NO_BUBBLEWRAP: '1',
     PATH: path.join(repoRoot, 'bin'),
   };
-  // A lifecycle check may be launched from an owned operation. Its fence,
-  // lease and classifier credentials belong to the caller's environment.
-  for (const key of [
-    'PARALLIX_GATE_OWNER', 'PARALLIX_GIT_ADMISSION', 'PARALLIX_CUSTOM_ADMISSION_REPOSITORY',
-    'PARALLIX_WORKFLOW_OPERATION', 'PARALLIX_WORKFLOW_GENERATION', 'PARALLIX_AGENT_LAUNCH',
-    'PARALLIX_MISSION_TERMINAL', 'PARALLIX_MISSION_SOCKET', 'PARALLIX_OPERATION_CAPTURE',
-    'BASH_ENV', 'ENV', 'XDG_CONFIG_HOME',
-    'JEV_CODE_PROVIDER', 'TYPESAFE_API_KEY', 'OPENROUTER_API_KEY', 'AI_GATEWAY_API_KEY',
-  ]) {
-    delete env[key];
-  }
-  return env;
-}
-
-interface CliOptions {
-  cwd?: string;
-  allowFailure?: boolean;
-  invokeFromTarget?: boolean;
-}
-
-async function runWorkflow(target: string, env: NodeJS.ProcessEnv, args: string[], { allowFailure = false, invokeFromTarget = false }: CliOptions,
-  retainOperation: (slug: string | null, operationId: string) => void) {
-  const previousCwd = process.cwd();
-  const previous = new Map(Object.entries(process.env));
-  const previousStdoutWrite = process.stdout.write;
-  const previousStderrWrite = process.stderr.write;
-  let stdout = '';
-  let stderr = '';
-  // This fixture executes the worker body with an in-process fake agent.
-  // Keep writes scoped to its explicit mission, without spawning an owner
-  // process that cannot inherit the fake launcher port.
-  // Free-text drafts allocate their px identity during intake. Bind that
-  // identity on the first write, then keep the same single-mission fence.
-  let authorizedSlug = args[0] === 'draft' && !/^(?:task-[a-z0-9-]+|px-\d+)$/.test(args[1]) ? null : args[1];
-  // The retained fixture operation carries generation 1, so the fence must name it:
-  // POMDP reads the rebase join through that identity and starts no work without it.
-  const operationId = `lifecycle-fixture:${args[1]}`;
-  configureMissionWriteAuthorization({ operationId, generation: 1, async assert(id) {
-    if (authorizedSlug === null) {
-      assert.match(id, /^px-\d+$/, 'free-text intake must allocate a DB-owned mission identity');
-      authorizedSlug = id;
-    }
-    assert.equal(id, authorizedSlug, 'the fixture worker may write only its invoked mission');
-  } });
-  try {
-    if (invokeFromTarget) { process.chdir(target); }
-    for (const key of Object.keys(process.env)) {
-      if (!(key in env)) { delete process.env[key]; }
-    }
-    Object.assign(process.env, env);
-    retainOperation(authorizedSlug, operationId);
-    process.stdout.write = ((chunk, ...args) => {
-      // node --test serializes its worker events as binary writes. Preserve
-      // those events while capturing the CLI's text output.
-      if (typeof chunk !== 'string') { return Reflect.apply(previousStdoutWrite, process.stdout, [chunk, ...args]) as boolean; }
-      stdout += chunk; return true;
-    }) as typeof process.stdout.write;
-    process.stderr.write = ((chunk, ...args) => {
-      if (typeof chunk !== 'string') { return Reflect.apply(previousStderrWrite, process.stderr, [chunk, ...args]) as boolean; }
-      stderr += chunk; return true;
-    }) as typeof process.stderr.write;
-    const status = await run(args, {
-      baseCwd: target,
-      log: line => { stdout += `${line}\n`; return ''; },
-      error: line => { stderr += `${line}\n`; return ''; },
-    });
-    if (!allowFailure && status !== 0) {
-      throw new Error(`px ${args.join(' ')} failed (status=${status})\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-    }
-    return { status, stdout, stderr };
-  } finally {
-    configureMissionWriteAuthorization(null);
-    if (invokeFromTarget) { process.chdir(previousCwd); }
-    process.stdout.write = previousStdoutWrite;
-    process.stderr.write = previousStderrWrite;
-    for (const key of Object.keys(process.env)) {
-      if (!previous.has(key)) { delete process.env[key]; }
-    }
-    Object.assign(process.env, Object.fromEntries(previous));
-  }
 }
 
 function worktreePathFor(repoRoot: string, slug: string) {
@@ -342,19 +269,17 @@ function postIntegrateHookLines(repoRoot: string) {
     : [];
 }
 
-interface LifecycleFixture {
+export interface LifecycleFixture {
+  worker: { entry: string; env: NodeJS.ProcessEnv };
   tmpRoot: string;
   repoRoot: string;
   stateHome: string;
-  cli(args: string[], options?: CliOptions): Promise<{ status: number; stdout: string; stderr: string }>;
   worktreePath(slug: string): string;
   discoverAdhocSlug(): string | null;
   pauseAfterWorktree(worktree: string): void;
   postIntegrateHookLines(): string[];
 }
 
-// Callbacks run serially because the in-process CLI temporarily owns cwd,
-// environment and output streams.
 export async function withLifecycleFixture<T>(
   task: LifecycleRepository,
   exercise: (fixture: LifecycleFixture) => Promise<T>,
@@ -363,7 +288,7 @@ export async function withLifecycleFixture<T>(
   const cleanupMarker = process.env.PARALLIX_E2E_CLEANUP_MARKER || '';
   const tmpRoot = keepTmp ? fs.mkdtempSync(path.join(os.tmpdir(), 'parallix-e2e-')) : mkdtemp('parallix-e2e-');
   const repoRoot = path.join(tmpRoot, 'repo');
-  const stateHome = path.join(tmpRoot, 'parallix-home');
+  const stateHome = path.join(fs.realpathSync(tmpRoot), 'parallix-home');
   let finishWatching: (() => Promise<void>) | undefined;
   try {
     if (!keepTmp || cleanupMarker) { finishWatching = watchInterruptedFixture(tmpRoot, cleanupMarker); }
@@ -371,11 +296,9 @@ export async function withLifecycleFixture<T>(
     fs.mkdirSync(stateHome);
     fs.writeFileSync(path.join(stateHome, 'agents.local.json'), '{"blocklist":{}}\n', 'utf8');
     const env = workflowEnv(tmpRoot, repoRoot, stateHome);
-    const repositoryId = resolveCanonicalRepositoryId(repoRoot);
     return await exercise({
       tmpRoot, repoRoot, stateHome,
-      cli: (args, options = {}) => runWorkflow(options.cwd ?? repoRoot, env, args, options,
-        (slug, operationId) => retainLifecycleFixtureOperation(repositoryId, stateHome, slug, operationId)),
+      worker: { entry: workflowPx, env },
       worktreePath: slug => worktreePathFor(repoRoot, slug),
       discoverAdhocSlug: () => discoverAdhocSlug(repoRoot),
       pauseAfterWorktree: worktree => pauseAfterWorktreeFixture(tmpRoot, repoRoot, worktree),
@@ -383,7 +306,7 @@ export async function withLifecycleFixture<T>(
     });
   } finally {
     try {
-      await clearOperatorStateCache();
+      if (fs.existsSync(stateHome)) { checkWorkflowDatabases(stateHome); }
     } finally {
       try {
         await finishWatching?.();

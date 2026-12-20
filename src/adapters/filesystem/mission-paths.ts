@@ -76,6 +76,31 @@ export function extractSlugFromBranch(branch: string, rootDir: string = process.
   return branch.slice(prefix.length).toLowerCase();
 }
 
+// Read both facts together so a command from a subdirectory uses the
+// checkout's own branch prefix. A detached HEAD has no branch to infer.
+export function currentMissionCheckout(cwd: string, allowPausedRebase = false) {
+  const result = gitModule.git(['-C', cwd, 'rev-parse', '--show-toplevel', '--symbolic-full-name', 'HEAD']);
+  const [root, ref] = result.stdout.trimEnd().split('\n');
+  if (!root || !ref) { return null; }
+  // An unborn branch has a name even though rev-parse cannot resolve HEAD.
+  let branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : '';
+  if (result.status !== 0) {
+    if (ref !== 'HEAD') { return null; }
+    branch = gitModule.getCurrentBranch(root);
+  } else if (ref === 'HEAD' && allowPausedRebase) {
+    const paused = gitModule.detectRebaseState(root);
+    if (paused.inProgress && paused.branch) { branch = paused.branch; }
+  }
+  const slug = extractSlugFromBranch(branch, root);
+  return slug && isMissionSlugCandidate(slug) ? { root, branch, slug } : null;
+}
+
+/** Never infer a write target from a directory name or a sibling checkout. */
+export function missionWriteSlug(explicit?: string): string | null {
+  if (explicit !== undefined) { return isMissionSlugCandidate(explicit) ? explicit.toLowerCase() : null; }
+  return currentMissionCheckout(process.cwd())?.slug ?? null;
+}
+
 /** @param {string|undefined} [slug] @param {string} [rootDir] */
 export function getMissionYear(slug: string | undefined = undefined, rootDir: string = process.cwd(), configuration: ParallixConfiguration = DEFAULT_CONFIGURATION): string {
   if (configuration.runtime.missionYearOverride) {

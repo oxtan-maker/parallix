@@ -6,6 +6,29 @@ commands, configuration, source, and tests.
 
 ## Confirmed capabilities
 
+### UC-19 — Start a mission from the work I already have
+
+As an operator, I want to start from an existing task, a mission I saved
+on the board or a request I can describe now. I should be able to use all
+three in the same repository without copying work between tools.
+
+| What I have | How I start | What the drafter uses |
+|---|---|---|
+| An existing Backlog.md task | `px draft task-42` | The matching task file and its existing ID. |
+| A mission saved in Parallix | Choose Draft on the board or run `px draft px-0042` | The intent saved under that exact mission ID, available through `px status px-0042`. |
+| A custom prompt | `px draft "Fix the typo in the greeting"` | The request saved as a new mission. Parallix assigns a `px-` ID and prints it. |
+
+All three paths produce a mission in the Parallix database. Once drafted,
+the same commands work regardless of where the request started. Use the
+mission ID with `px status` and `px active`.
+If the draft was split, choose a child as described in [UC-15A](#uc-15a--split-an-oversized-draft-into-deliverable-missions).
+To resume a free-text request, use its assigned ID. Submitting the text
+again starts another mission.
+
+**Confidence:** Confirmed for intake. When you supply an ID, Parallix must
+resolve that task or mission before launching the drafter. A missing or
+ambiguous reference must not allocate an unrelated mission.
+
 ### UC-1 — Run multiple missions without shared-worktree collisions
 
 For a maintainer coordinating several agents, Parallix creates an isolated
@@ -31,13 +54,21 @@ For work that crosses a session or context boundary, checkpoint records state
 what was completed and what must happen next. A later agent continues from
 committed evidence instead of reconstructing intent from a partial workspace.
 
+If you stop a mission after the implementer records all checkpoints and
+marks every criterion complete, run `px active <id>` to continue. With the
+same assignee and no repair or prior review, Parallix checks the evidence
+and runs the declared gates before starting review. It skips a second
+implementation pass.
+
 **Confidence:** Confirmed for missions that follow the checkpoint contract.
 
 ### UC-4 — Add a second review pass before integration
 
 For teams concerned that an author is grading its own change, Parallix separates
 implementation from review and prefers a different reviewer family where the
-configured pool allows it.
+configured pool allows it. If a reviewer saves a verdict and then exits with
+an error, Parallix uses the saved verdict for that round. Any other required
+reviewer still owes a decision.
 
 **Confidence:** Partial. The workflow can fall back to the same family when no
 different reviewer is runnable, so it does not guarantee independent-family
@@ -45,8 +76,9 @@ coverage.
 
 ### UC-5 — Use an existing verification gate
 
-For a repository with established checks, Parallix invokes the configured gate
-rather than asking an agent to invent a substitute validation story.
+Parallix runs the repository’s configured gate. When a passing run already
+covers an equivalent revision, Parallix keeps the original run as evidence
+and continues review without scheduling that check again.
 
 **Confidence:** Confirmed for declared gates. The strength of the result is the
 strength of the repository's configured verification, not the workflow alone.
@@ -62,8 +94,11 @@ consistency of the available measurements.
 ### UC-7 — Review a whole mission diff in familiar tools
 
 For a reviewer who wants the actual mission change rather than a transcript,
-Parallix resolves the mission comparison for a local diff tool and can publish a
-review surface when the optional provider is configured.
+Parallix resolves the same base branch for the reviewer prompt and the local
+diff tool. A mission started on a feature branch is compared with that
+branch. Parallix can also publish a review surface when the optional
+provider is configured. Once a review round records its pull request,
+review entry stops if the provider returns a different one.
 
 **Confidence:** Confirmed for local diff preparation; provider-backed browser
 review is conditional on a reachable, configured provider.
@@ -95,10 +130,17 @@ checkpoint. Continuing an unfinished verification repair supplies the repair age
 with the original command, working directory and retained output references.
 Recovery succeeds only after that same check passes and fresh checkpoint evidence
 is accepted. An agent exit of zero alone leaves a failing check unresolved.
+The checkpoint stays unchecked in `px status` while the repair is pending,
+even when it carries evidence from an earlier checkpoint. For repairs,
+`px status --json` separates the presence of evidence rows (`recorded`)
+from verification or coverage by a later passing check (`repairCompleted`).
 Missing or unreadable retained gate diagnostics stop continuation visibly; restore the
 evidence before retrying. Interrupted repairs of workflow steps continue through
 their existing workflow checks without requiring gate output that was never captured. Interrupted and exhausted repairs retain their failure
 for a later continuation, while invalid locked contracts require an operator decision.
+Only a direct operator invocation may clear the blocker with
+`px checkpoint correct-invalid-contract` or `px checkpoint record --force`.
+An agent launching a child CLI still has the agent’s authority.
 
 **Confidence:** Confirmed for declared gates. Coverage is bounded by what the
 repository chooses to verify.
@@ -123,7 +165,9 @@ does not turn the completed assignment into an implementation blocker.
 **Confidence:** Confirmed. The queue is the board's own, so a mission with a live
 agent is never touched; attempts are bounded per failure; an item counts as
 cleared only when the board stops asking about it. Integration items are left for
-the operator. Ordinary blocked runs keep their executable retry. Recorded
+the operator. Ordinary blocked runs keep their executable retry.
+Reassigning the same implementer without changing work or evidence
+does not earn another automatic retry for the same failure. Recorded
 contract stops and blockers without an eligible retry remain visible and never
 get a direct lifecycle dispatch. On active and review Missions they receive bounded
 lead investigation when judgment admits it; integration authority blockers escalate
@@ -168,6 +212,10 @@ prints its own flags under `--help`.
 As an agent starting a stage, I want one command to tell me the mission's brief,
 its declared gates, the last checkpoint and where the review stands, so that I
 begin from recorded fact rather than reconstructing intent from a workspace.
+
+For mission context writes such as `px assign`, supply one `--slug <slug>`
+or omit it to use the current mission branch. A missing value, repeated flag
+or `--slug=…` spelling stops the write before branch inference.
 
 **Confidence:** Confirmed for recorded state. A mission with nothing recorded
 says so rather than inventing it.
@@ -237,8 +285,12 @@ As an agent holding a mission another agent is also touching, I want my write to
 be refused when the mission has moved on, so that I re-read and decide again
 rather than silently discarding a change I never saw.
 
-**Confidence:** Confirmed for the versioned mission writes. Review decisions and resolutions resolve the current version by default and
-accept an explicit `--expected-version` pin.
+**Confidence:** Mission writes, including review decisions and resolutions,
+use the state loaded by the command. If another writer changes the mission
+between load and save, the store refuses the update. A previous `px status`
+read does not reserve the mission. On conflict, reload it and reassess the change.
+A reviewer launched for an earlier round cannot submit a verdict for the
+current round.
 
 ### UC-18 — Work on tasks without owning them
 
@@ -253,7 +305,11 @@ dependency recorded with `px depends` and reported by `px status`; nothing
 enforces it, so it informs whoever reads the mission next rather than gating
 anything.
 
-Legacy Backlog records enter through the explicit one-way `px import-legacy`.
+For new work, [UC-19](#uc-19--start-a-mission-from-the-work-i-already-have)
+describes direct intake. To migrate historical Backlog records, use the
+explicit one-way `px import-legacy`. Conflicts, deferred records and unresolved
+dependencies return a nonzero exit status. Other records may have imported
+successfully. Correct the reported inputs and rerun the import.
 Historical refined and completed lanes retain their recorded status without
 inventing a current contract or review. Each imported Mission traces a pinned
 source artifact, and `px status <slug>` includes its full task body after the
@@ -278,8 +334,15 @@ while any file lacks a verified destination, required Mission context is
 missing, or normal commands still depend on retired paths.
 Unstarted Backlog inputs remain in place until the operator chooses to draft
 them; they need no Mission record and are outside migration deletion scope.
-Backlog remains a supported external task view: descriptive titles may be read
-from it, and lifecycle status and assignment are mirrored for its users.
+The Parallix database is the system of record for mission progress. For
+teams tracking work in Backlog.md, Parallix automatically updates the task
+in the mission worktree and moves it to `backlog/completed/` on landing.
+The task shows progress in Backlog.md terms. For example, an approved
+review can appear as `ready-for-integration`. Use `px status` for the
+current mission state and verdict. Keep the original task file available
+through review. Board and free-text missions and wave children can proceed
+without a task file.
+
 These retained provider reads and writes do not block retirement of Mission
 and checkpoint documents. Started Missions and their checkpoint evidence come
 from Mission state; completed catalogs are not reconstructed from task files.

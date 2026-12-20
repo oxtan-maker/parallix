@@ -8,10 +8,15 @@ import { reviewNextAction } from './projections/workflow-board.js';
 
 type ReadReviewCard = (_id: Mission['id']) => Promise<MissionCard | null>;
 
-/** Recheck projected recovery before workflow admission changes the request actor. */
+/** Older admitted operations retained only the original command. */
+export function reviewAdmissionMode(request: BoardCommandRequest) {
+  return request.reviewInput?.mode ?? (request.invocation?.command === 'review' ? reviewOperation(request.invocation.args) : 'enter');
+}
+
+/** Automatic entry also respects the projected stop and live-work guidance. */
 export async function projectedReviewRefusal(request: BoardCommandRequest, readCard?: ReadReviewCard): Promise<ApplicationOutcome<unknown> | null> {
   if (!readCard || request.kind !== 'review:submit'
-    || request.invocation?.command === 'review' && reviewOperation(request.invocation.args) !== 'enter') { return null; }
+    || reviewAdmissionMode(request) !== 'enter') { return null; }
   let card: MissionCard | null = null;
   try { card = await readCard(missionId(request.missionId)); } catch { /* No recovery facts could be read. */ }
   if (!card) { return failure('unavailable', 'Current Review recovery facts are unavailable'); }

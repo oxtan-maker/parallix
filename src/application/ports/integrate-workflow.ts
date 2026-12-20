@@ -73,7 +73,7 @@ export interface IntegrateGitPort {
   rebasedCommitInCandidate?(_checkout: string, _original: string, _candidate: string): string | null;
   getCurrentBranch(_rootDir?: string): string;
   /** `inProgress` also covers unmerged index entries; only a non-null `rebaseDir` is rebase metadata. */
-  detectRebaseState(_rootDir: string): { inProgress: boolean; rebaseHead?: string | null; unmergedFiles: string[]; rebaseDir?: string | null };
+  detectRebaseState(_rootDir: string, _observed?: { unmergedFiles?: string[] }): { inProgress: boolean; rebaseHead?: string | null; unmergedFiles: string[]; rebaseDir?: string | null };
 }
 
 export interface IntegrateBacklogPort {
@@ -241,9 +241,7 @@ export interface IntegrateGatesPort {
   recordEmptyIntegrationPass(_rootDir: string): boolean;
   runPhaseGates(_phase: 'integration', _options: { slug: string; checkoutPath: string; targetBranch?: string; gates?: IntegrationGateDefinition[]; log?: (message: string) => void; error?: (message: string) => void; dryRun?: boolean; realAgent?: string | null; realAgentModel?: string | null; retainedFailedRunId?: string }, _store?: MissionStore): Promise<IntegrationGateRunResult>;
   captureFinalIntegrationTree(_rootDir: string): { ok: boolean; error?: string; rootDir?: string; commit?: string; tree?: string };
-  resolveIntegrationVerificationWorktree(_slug: string, _options: { baseWorktree: string }): string;
   isIntendedPayloadAtHead(_rootDir: string, _paths: Iterable<string>, _options: { gitRunner: IntegrateGitRunner }): boolean;
-  runStagedTierGuards?(_rootDir: string, _paths: ReadonlySet<string>): { ok: boolean; error?: string; tree?: string };
 }
 
 export interface IntegrateCheckoutPort {

@@ -192,7 +192,7 @@ function handleFailedLaunch(state: StartAgentLoopState, deps: StartAgentLoopDeps
       status: result.status,
     });
     state.chosen = undefined;
-    return { kind: 'continue' };
+    return { kind: 'continue', failedExit: typeof result.status === 'number' && result.status !== 0 && !result.error };
 }
 
 function failedProcess(result: AgentProcessResult): boolean {

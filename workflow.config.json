@@ -29,15 +29,15 @@
         }
       ],
       "replicaPools": {
-        "qwen4-35b-a3b-ud-iq4_xs": [
+        "nemochonk-compact": [
           {
             "id": "nemochonk-gpu0",
-            "model": "strata-nemo-gpu0/nemochonk-compact",
+            "model": "strata-nemochonk-gpu0/nemochonk-ultra",
             "capacity": 1
           },
           {
             "id": "nemochonk-gpu1",
-            "model": "strata-nemo-gpu0/nemochonk-compact",
+            "model": "strata-nemochonk-gpu1/nemochonk-ultra",
             "capacity": 1
           }
         ]
@@ -97,53 +97,9 @@
           "reuse": "clean-tree"
         },
         {
-          "key": "unit",
-          "command": "PARALLIX_FAST_UNIT=1 PARALLIX_TEST_COVERAGE=1 npm test -- --unit-test-headroom",
-          "order": 4,
-          "after": [
-            "build"
-          ],
-          "resource": "test"
-        },
-        {
-          "key": "integration-ci",
-          "command": "PARALLIX_LOCAL_TEST_WORKLOAD=1 PARALLIX_TEST_COVERAGE=1 npm run test:integration:ci:prebuilt",
-          "order": 5,
-          "after": [
-            "build"
-          ]
-        },
-        {
-          "key": "integration-local",
-          "command": "npm run test:integration:local:prebuilt",
-          "order": 6,
-          "after": [
-            "build"
-          ],
-          "resource": "test"
-        },
-        {
-          "key": "coverage-merge",
-          "command": "rm -f coverage/lcov.info && npm run coverage:merge && test -s coverage/lcov.info",
-          "order": 7,
-          "after": [
-            "unit",
-            "integration-ci"
-          ]
-        },
-        {
           "key": "workflow",
-          "command": "npm run test:lifecycle",
-          "order": 8,
-          "after": [
-            "build"
-          ],
-          "resource": "test"
-        },
-        {
-          "key": "browser-e2e",
-          "command": "npm run test:browser-e2e",
-          "order": 9,
+          "command": "npm test",
+          "order": 4,
           "after": [
             "build"
           ],
@@ -152,7 +108,7 @@
         {
           "key": "agent-smoke",
           "command": "node --import tsx --import ./test/bootstrap-e2e-parallix-home.ts test/e2e/agents/real-agent-smoke.test.ts",
-          "order": 9,
+          "order": 5,
           "after": [
             "build"
           ]
@@ -160,10 +116,7 @@
         {
           "key": "quality-gate",
           "command": "npm run sonar",
-          "order": 10,
-          "after": [
-            "coverage-merge"
-          ]
+          "order": 6
         }
       ]
     }

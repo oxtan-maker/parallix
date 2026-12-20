@@ -11,6 +11,7 @@ export class IntegrateCommandUseCase {
     private readonly _workflow: IntegrateWorkflowPort,
     private readonly _currentWork: ExecutionActivityPort = NO_EXECUTION_ACTIVITY,
     private readonly _inferSlug: () => string | null = () => null,
+    private readonly _exit?: (_code: number, _reason?: string | null) => void,
   ) {}
 
   async execute(args: string[], options: Record<string, unknown> = {}): Promise<unknown> {
@@ -66,7 +67,7 @@ export class IntegrateCommandUseCase {
 
   /** Board entry point uses the admitted actor from the controller. */
   executeForSlug(slug: string, operatorInvocation = false): Promise<unknown> {
-    return this.execute([slug], { operatorInvocation });
+    return this.execute([slug], { operatorInvocation, ...(this._exit ? { exitFn: this._exit } : {}) });
   }
 }
 

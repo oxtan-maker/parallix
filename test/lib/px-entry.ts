@@ -1,17 +1,13 @@
 /**
- * px-entry.ts — the one place integration tests resolve how to launch the px CLI.
+ * px-entry.ts — the one place tests resolve how to launch the px CLI.
  *
  * Starting `src/entry/px.ts` through the tsx loader costs 2-3 s per process;
- * the prebuilt `build/px.mjs` bundle starts in about 0.3 s. The prebuilt
- * integration lanes (`PARALLIX_PREBUILT_PACK=1`) build the bundle from the same
- * commit before running, so there a px spawn runs the bundle. Everywhere else
- * (`npm run test:integration:local`, a focused run) it runs the source.
- *
- * Coverage (ADR 0062): Node's native coverage attributes a tsx subprocess to
- * `src/`, but not a bundle subprocess. Use {@link resolvePxEntryLoader} for px
- * spawns whose verification is their assertions — harness writes by stub
- * agents and CLI round trips. Use {@link SOURCE_PX} only when the test's point
- * is the source entry or loader itself; the call site states why.
+ * the prebuilt `build/px.mjs` bundle starts in about 0.3 s. With
+ * `PARALLIX_PREBUILT_PACK=1` and a built bundle a px spawn runs the bundle;
+ * everywhere else it runs the source. Use {@link resolvePxEntryLoader} for px
+ * spawns whose verification is their assertions. Use {@link SOURCE_PX} only
+ * when the test's point is the source entry or loader itself; the call site
+ * states why.
  */
 import fs from 'node:fs';
 import path from 'node:path';

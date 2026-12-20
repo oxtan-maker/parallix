@@ -123,3 +123,30 @@ export function approveLargeMissionRiskException(
     rationale, approvedBy, approvedAt: toCanonicalUtcInstant(decision.approvedAt),
   } };
 }
+
+/** Where one wave child stands, from the operator's point of view. */
+export type WaveChildStanding =
+  | { readonly id: MissionId; readonly state: 'landed' }
+  | { readonly id: MissionId; readonly state: 'pending' }
+  | { readonly id: MissionId; readonly state: 'blocked'; readonly waitingOn: readonly MissionId[] }
+  | { readonly id: MissionId; readonly state: 'underway'; readonly status: Mission['status'] };
+
+/**
+ * Classify the recorded children of a wave, in recorded order. A child is
+ * `pending` while it is in backlog with every prerequisite landed, `blocked`
+ * while a prerequisite has not landed, `underway` once it has left backlog and
+ * `landed` when done. A child that could not be read is left out rather than
+ * guessed.
+ */
+export function waveChildStandings(childIds: readonly MissionId[], recorded: readonly Mission[]): readonly WaveChildStanding[] {
+  const byId = new Map(recorded.map(mission => [mission.id, mission] as const));
+  const landed = (id: MissionId) => byId.get(id)?.status === 'done';
+  return childIds.flatMap((id): WaveChildStanding[] => {
+    const child = byId.get(id);
+    if (!child) { return []; }
+    if (child.status === 'done') { return [{ id, state: 'landed' }]; }
+    if (child.status !== 'backlog') { return [{ id, state: 'underway', status: child.status }]; }
+    const waitingOn = (child.dependencies ?? []).filter(dependency => !landed(dependency));
+    return [waitingOn.length ? { id, state: 'blocked', waitingOn } : { id, state: 'pending' }];
+  });
+}

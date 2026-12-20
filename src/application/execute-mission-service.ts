@@ -1,4 +1,6 @@
 import { failureReason, failureReasonFromCause, StructuredFailure } from '../domain/failure-reason.js';
+import { isReviewPreparationReadyCheckpoint } from '../domain/checkpoint.js';
+import { reviewPreparationEvidencePolicy } from '../domain/mission-review-preparation-policy.js';
 import { workflowStopRefusal } from '../domain/workflow-command-policy.js';
 import type { ReboundReason } from '../domain/rebound-policy.js';
 import type { WorkflowReturnStage } from '../domain/board-event.js';
@@ -69,6 +71,19 @@ function resolvedTaskFile(resolution: TaskFileResolution | undefined): string | 
   return resolution?.ok ? resolution.taskFile ?? null : null;
 }
 
+// An operator can stop after mark-complete but before the executor returns.
+// Review preparation still verifies references and runs the declared gates.
+function completedImplementation(activation: MissionTransitionResult, agent: string): boolean {
+  const { mission, from, previousAssignee } = activation;
+  if (from !== 'active' || previousAssignee !== agent || mission.review || !mission.brief || !mission.successCriteria?.length) { return false; }
+  if (mission.checkpoints.some(cp => cp.repair || !isReviewPreparationReadyCheckpoint(cp))) { return false; }
+  const policy = reviewPreparationEvidencePolicy({
+    draftedInDb: true, checkpoints: mission.checkpoints, successCriteria: mission.successCriteria,
+    successCriterionIds: mission.successCriterionIds, completedSuccessCriteria: mission.completedSuccessCriteria ?? [],
+  });
+  return policy.source === 'recorded' && !policy.incomplete.length && !policy.insufficientRows;
+}
+
 /**
  * `ExecuteMission` — the `px active` workflow.
  *
@@ -113,18 +128,9 @@ export class ExecuteMissionService {
       const launchRequest = selectedRoute ? { ...request, agentRoute: selectedRoute } : request;
       activation = await this.synchronizeLifecycle(request.slug, selectedAgent, request.operationId);
       activationAgent = selectedAgent;
-      this.emit(request, 1, 'launch', 'preparing execute agent');
-      await this.publishWork(request, 'execute', 'preparing execute agent', selectedAgent);
-      const prepared = await this.resolveWorkspace(request.slug);
-      if (typeof prepared === 'string') { throw new WorkspaceRefusal(prepared); }
-      const plan = await this._ports.agentExecution.prepare({ slug: request.slug, worktree: prepared.worktree });
-      const launch = await this.launchAgent(launchRequest, prepared, plan, selectedAgent, () => { agentStarted = true; }, activation.mission.review?.rounds.at(-1)?.implementer);
-      const evidence: DurableEvidence[] = [
-        { id: `${request.slug}:agent`, source: 'task-markdown', detail: 'execute agent launch completed' },
-      ];
-
-      this.emit(request, 2, 'record', 'recording durable launch evidence');
-      evidence.push(await this.recordLaunch(request.slug, prepared, launch));
+      const { prepared, launch, evidence } = await this.prepareImplementation(
+        launchRequest, activation, selectedAgent, () => { agentStarted = true; },
+      );
 
       if (request.cancellation?.requested) {
         await this.endWork(request);
@@ -148,6 +154,30 @@ export class ExecuteMissionService {
     } catch (error) {
       return this.failedExecution(request, error, activation, activationAgent, agentStarted);
     }
+  }
+
+  private async prepareImplementation(request: ExecuteMissionRequest, activation: MissionTransitionResult,
+    selectedAgent: string, onStarted: () => void) {
+    const resume = request.operatorInvocation && completedImplementation(activation, selectedAgent);
+    const message = resume ? 'preparing completed work for review' : 'preparing execute agent';
+    this.emit(request, 1, 'launch', message);
+    await this.publishWork(request, 'execute', message, selectedAgent);
+    const prepared = await this.resolveWorkspace(request.slug);
+    if (typeof prepared === 'string') { throw new WorkspaceRefusal(prepared); }
+    if (resume) {
+      this.emit(request, 2, 'record', 'resuming completed implementation for review', selectedAgent);
+      await this._ports.workspace.enforceCommitSafety({ slug: request.slug, worktree: prepared.worktree });
+      const evidence: DurableEvidence[] = [{ id: request.slug, source: 'mission-store', detail: 'completed implementation checkpoints' }];
+      return { prepared, launch: { agent: selectedAgent }, evidence };
+    }
+    const plan = await this._ports.agentExecution.prepare({ slug: request.slug, worktree: prepared.worktree });
+    const launch = await this.launchAgent(request, prepared, plan, selectedAgent, onStarted, activation.mission.review?.rounds.at(-1)?.implementer);
+    const evidence: DurableEvidence[] = [
+      { id: `${request.slug}:agent`, source: 'task-markdown', detail: 'execute agent launch completed' },
+    ];
+    this.emit(request, 2, 'record', 'recording durable launch evidence');
+    evidence.push(await this.recordLaunch(request.slug, prepared, launch));
+    return { prepared, launch, evidence };
   }
 
   /** Keep completed tests repair in Active until the Review owner can withdraw stale approval. */

@@ -1,7 +1,7 @@
 import childProcess from 'node:child_process';
 import path from 'node:path';
 import { git } from '../../git/git.js';
-import { getPrimaryBranch, missionBranchName, inferSlug, resolveWorktree } from '../../filesystem/mission-utils.js';
+import { resolveMissionBaseBranch, missionBranchName, inferSlug, resolveWorktree } from '../../filesystem/mission-utils.js';
 import * as fmt from '../../../application/presentation/cli-format.js';
 
 type DiffLaunchResult = Pick<childProcess.SpawnSyncReturns<unknown>, 'status' | 'signal' | 'error'>;
@@ -9,7 +9,7 @@ type DiffSpawn = (command: string, args: readonly string[], options: { cwd: stri
 interface DiffOptions {
   gitFn?: (args: string[]) => { status: number | null; stdout: string };
   spawnSyncFn?: DiffSpawn;
-  getPrimaryBranchFn?: typeof getPrimaryBranch;
+  resolveMissionBaseBranchFn?: typeof resolveMissionBaseBranch;
   missionBranchNameFn?: typeof missionBranchName;
   inferSlugFn?: typeof inferSlug;
   resolveWorktreeFn?: typeof resolveWorktree;
@@ -17,11 +17,11 @@ interface DiffOptions {
   failFn?: (message: string) => void;
 }
 
-/** @param {string[]} args @param {{gitFn?: Function, spawnSyncFn?: Function, getPrimaryBranchFn?: Function, missionBranchNameFn?: Function, inferSlugFn?: Function, resolveWorktreeFn?: Function, exitFn?: Function, failFn?: Function}} opts */
+/** @param {string[]} args @param {{gitFn?: Function, spawnSyncFn?: Function, resolveMissionBaseBranchFn?: Function, missionBranchNameFn?: Function, inferSlugFn?: Function, resolveWorktreeFn?: Function, exitFn?: Function, failFn?: Function}} opts */
 async function diff(args: string[], {
   gitFn = git,
   spawnSyncFn = childProcess.spawnSync,
-  getPrimaryBranchFn = getPrimaryBranch,
+  resolveMissionBaseBranchFn = resolveMissionBaseBranch,
   missionBranchNameFn = missionBranchName,
   inferSlugFn = inferSlug,
   resolveWorktreeFn = resolveWorktree,
@@ -45,9 +45,9 @@ async function diff(args: string[], {
     return;
   }
 
-  let primary;
+  let base;
   try {
-    primary = getPrimaryBranchFn(worktree);
+    base = resolveMissionBaseBranchFn(slug, worktree);
   } catch (err) {
     failFn((err as Error).message);
     exitFn(1);
@@ -55,7 +55,7 @@ async function diff(args: string[], {
   }
 
   const branch = missionBranchNameFn(slug);
-  const target = `${primary}..HEAD`;
+  const target = `${base}..HEAD`;
 
   // Detect configured diff tool/pager
   /** @param {string} key */

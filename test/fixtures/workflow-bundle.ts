@@ -1,34 +1,34 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, type Plugin } from 'esbuild';
 import { caseRoot, isCaseRoot } from './case-root.js';
 import { checkoutTestTmpdir, retireFixtureCheckoutTmpdir } from '../lib/test-tmpdir.js';
 
 /**
- * Immutable test-only entries for workflow processes and the in-process lifecycle CLI.
+ * Immutable test-only entries for workflow processes and the gate evidence reader.
  *
  * The compiled entry is an immutable asset, so it follows the same lifetime as
  * tsx's per-checkout compile cache (see `test/fixtures/case-root.ts` and
  * `test/lib/test-tmpdir.ts`): shared by every worker of a checkout and reused
- * across runs, never mutated by a case. Compiling it costs about 130 ms of CPU
- * when the machine is idle and about a second under gate load, which is spent
- * again by every suite that starts a real owner or observer process.
+ * across runs, never mutated by a case.
  *
- * The cache key fingerprints every file the bundle can contain. `packages:
- * 'external'` keeps dependencies out of the bundle, and the measured input
- * closure is `src/**`, `test/fixtures/**` and `package.json`, so any source
- * edit changes the key and the next call rebuilds into a fresh directory.
+ * Fingerprint the lockfile as well as local sources because workflow-px
+ * includes third-party code.
  */
 const BUNDLE_INPUT_ROOTS = ['src', 'test/fixtures'];
-const BUNDLE_INPUT_FILES = ['package.json', 'tsconfig.json'];
+const DEVTOOLS_STUB = 'scripts/stubs/react-devtools-core.mjs';
+const BUNDLE_INPUT_FILES = ['package.json', 'tsconfig.json', 'pnpm-lock.yaml', DEVTOOLS_STUB];
 const BUNDLE_CACHE_DIR = 'workflow-child-bundle';
 /** Bounded so branch switching cannot grow the shared cache without limit. */
 const BUNDLE_CACHE_KEEP = 3;
 
 const FIXTURE_ENTRIES = {
   'workflow-child': 'test/fixtures/workflow-owner-child.ts',
-  'lifecycle-cli': 'test/fixtures/e2e-lifecycle-fake-agent-preload.ts',
+  'handoffs-read': 'test/fixtures/handoffs-read.ts',
+  'integration-candidate': 'test/fixtures/integration-candidate.ts',
+  'gate-reader': 'src/adapters/verification/integration-verification-proof.ts',
+  'workflow-px': 'test/fixtures/workflow-px.ts',
 };
 
 const BUNDLE_OPTIONS = {
@@ -37,6 +37,16 @@ const BUNDLE_OPTIONS = {
   // Lazy host chunks keep Fastify out of observer and worker startup.
   bundle: true, splitting: true, minify: true, platform: 'node', format: 'esm', packages: 'external',
 } as const;
+
+// Each command, supervisor and executor starts a fresh Node process. Use
+// the canonical CLI's dependency settings to avoid resolving packages in
+// every process. Keep the gate reader and owner fixtures split.
+const WORKFLOW_PX_OPTIONS = {
+  packages: 'bundle' as const,
+  splitting: false,
+  define: { 'process.env.NODE_ENV': '"production"' },
+  alias: { 'react-devtools-core': `./${DEVTOOLS_STUB}` },
+};
 
 function listFiles(root: string): string[] {
   const found: string[] = [];
@@ -52,7 +62,7 @@ function listFiles(root: string): string[] {
 
 function bundleCacheKey(checkout: string): string {
   const hash = crypto.createHash('sha256');
-  hash.update(JSON.stringify([BUNDLE_OPTIONS, FIXTURE_ENTRIES])).update('\0').update(checkout).update('\0');
+  hash.update(JSON.stringify([BUNDLE_OPTIONS, WORKFLOW_PX_OPTIONS, FIXTURE_ENTRIES])).update('\0').update(checkout).update('\0');
   for (const root of BUNDLE_INPUT_ROOTS) {
     for (const file of listFiles(path.join(checkout, root))) {
       hash.update(path.relative(checkout, file)).update('\0').update(String(fs.statSync(file).size)).update('\0').update(fs.readFileSync(file)).update('\0');
@@ -84,14 +94,50 @@ async function buildSharedBundle(checkout: string, cacheRoot: string, shared: st
   try {
     const entryPoints = Object.fromEntries(Object.entries(FIXTURE_ENTRIES)
       .map(([name, file]) => [name, path.join(checkout, file)]));
-    await build({ ...BUNDLE_OPTIONS, entryPoints, outdir: owned.root,
+    const options = { ...BUNDLE_OPTIONS, outdir: owned.root,
       banner: { js: `import { createRequire as fixtureRequire } from 'node:module'; const require = fixtureRequire(${JSON.stringify(path.join(checkout, 'package.json'))});` },
       nodePaths: [path.join(checkout, 'node_modules')],
-    });
+    };
+    const { 'workflow-child': owner, 'workflow-px': px, 'gate-reader': reader } = entryPoints;
+    await build({ ...options, entryPoints: { 'workflow-child': owner } });
+    // Apply the same boundaries in the gate reader, web and nested px.
+    const plugins: Plugin[] = [{
+      name: 'workflow-boundaries',
+      setup(builder) {
+        // Keep the pinned tokenizer table beside the bundle so only decision
+        // users parse its multi-megabyte literal. Publish both files atomically.
+        builder.onLoad({ filter: /[\\/]jevtok-ts[\\/]dist[\\/]data\.cjs$/ }, args => {
+          fs.copyFileSync(args.path, path.join(owned.root, 'jevtok-data.cjs'));
+          return { contents: "import { createRequire } from 'node:module'; export const DATA = createRequire(import.meta.url)('./jevtok-data.cjs').DATA;" };
+        });
+        const database = path.join(checkout, 'test/fixtures/workflow-database.ts');
+        builder.onResolve({ filter: /^node:sqlite$/ }, args =>
+          args.importer === database ? undefined : { path: database });
+        builder.onResolve({ filter: /^\.\/landed-closeout\.js$/ }, args =>
+          args.importer === path.join(checkout, 'src/application/integrate/squash.ts')
+            ? { path: path.join(checkout, 'test/fixtures/handoffs-landing.ts') } : undefined);
+        builder.onResolve({ filter: /^\.\/review-artifact-files\.js$/ }, args =>
+          args.importer === path.join(checkout, 'src/adapters/review/review-implementer-artifacts.ts')
+            ? { path: path.join(checkout, 'test/fixtures/handoffs-resolution.ts') } : undefined);
+        builder.onResolve({ filter: /^\.\/forgejo-api\.js$/ }, args =>
+          args.resolveDir === path.join(checkout, 'src/adapters/forgejo')
+            ? { path: path.join(checkout, 'test/fixtures/workflow-forgejo.ts') } : undefined);
+        builder.onResolve({ filter: /\/review-start-decision\.js$/ }, args =>
+          args.importer === path.join(checkout, 'src/composition/review-policy-actions.ts')
+            ? { path: path.join(checkout, 'test/fixtures/workflow-policy-observation.ts') } : undefined);
+      },
+    }];
+    await build({ ...options, entryPoints: {
+      'gate-reader': reader, 'handoffs-read': entryPoints['handoffs-read'],
+      'integration-candidate': entryPoints['integration-candidate'],
+    }, plugins });
+    await build({ ...options, ...WORKFLOW_PX_OPTIONS, entryPoints: { 'workflow-px': px }, plugins });
     // External dependencies resolve from the checkout rather than the private temp root.
-    for (const name of ['node_modules', 'config', 'prompts', 'templates', 'data', 'scripts', 'package.json']) {
+    for (const name of ['node_modules', 'build', 'config', 'prompts', 'templates', 'data', 'scripts']) {
       fs.symlinkSync(path.join(checkout, name), path.join(owned.root, name));
     }
+    // Keep package discovery stable if an editor replaces the checkout manifest mid-run.
+    fs.copyFileSync(path.join(checkout, 'package.json'), path.join(owned.root, 'package.json'));
     fs.symlinkSync(path.join(checkout, 'src/adapters/sqlite/migrations'), path.join(owned.root, 'migrations'), 'dir');
     try {
       fs.mkdirSync(cacheRoot, { recursive: true });
@@ -119,7 +165,10 @@ export async function bundleWorkflowChild() {
   let closed = false;
   return {
     cli: { command: process.execPath, args: ['--v8-pool-size=1', entry] },
-    lifecycleCli: path.join(shared, 'lifecycle-cli.mjs'),
+    handoffsRead: path.join(shared, 'handoffs-read.mjs'),
+    integrationCandidate: path.join(shared, 'integration-candidate.mjs'),
+    gateReader: path.join(shared, 'gate-reader.mjs'),
+    workflowPx: path.join(shared, 'workflow-px.mjs'),
     close() {
       if (closed) { return; }
       closed = true;

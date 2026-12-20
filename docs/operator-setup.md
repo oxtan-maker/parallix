@@ -561,11 +561,14 @@ without another verdict, including one submitted by a reviewer retry that then
 stopped without further output. If the approval transition is interrupted, resume with `px review <slug>`
 before running `px integrate <slug>`.
 
-`px status <slug>` and `px status <slug> --json` expose that same typed review
-progress: round, governed revision, selected and unavailable reviewers, approval
-requirement, and each stable reviewer/run label with its queued, running,
-waiting, completed or failed state. The TUI and web boards render the same
-application projection. For joint rounds, `px status` and the web board show
+`px status <slug>` reports the Mission contract, checkpoint evidence, review
+decisions and recovery action. It looks up the PR for that Mission's branch
+even when you run it from another checkout. Use `--json` for structured
+fields, including `pullRequest`. If `pullRequest.error` is set, the lookup
+failed and PR existence is unknown. Both formats show the review round, governed
+revision, selected reviewers, approval requirement and recorded results.
+Use the board for agent availability and live runs. For joint rounds,
+`px status` and the web board show
 the Jev decision ID, exact revision, and reviewer it replaces. The TUI card
 shows Jev and the reviewer it replaces. A degraded one-reviewer or fresh same-agent policy names
 its reason; failed runs and blocking findings name the blocker and the next
@@ -586,8 +589,7 @@ send the Mission back for repair. If an approval stands, the command withdraws
 it and records the human-attributed findings in the same transition. Run
 `px review <slug>` to continue with the recorded feedback. To name individual
 findings, repeat `--finding <id> --summary "<issue>"` and add an optional
-`--location <path>` after each summary. `--actor <name>` attributes the decision
-and `--expected-version <n>` pins it to a Mission version.
+`--location <path>` after each summary. `--actor <name>` attributes the decision.
 
 A direct `px review` can stand down a standing approval to start a fresh round.
 Landing stays an explicit operator handoff.
@@ -787,7 +789,10 @@ relaunches the selected repair within its existing retry budget. The prompt name
 the rejection and gives the commands to complete the same turn on its original
 checkpoints.
 
-A code fix needs a new commit. After a successful handoff of that commit, review
+A code fix needs a commit that changes the reviewed content. Backlog status
+updates and automatic release version bumps alone cannot resolve a finding.
+An implementer who disagrees with a finding can use `px resolve --disputed`
+with a reason. After a successful handoff of a fix, review
 withdraws approval of the prior candidate. If the round has no reviewer verdict
 yet, review prepares the repaired candidate in the same round. POMDP chooses the
 next action while the handed-off checkpoints await verification.
@@ -878,6 +883,8 @@ on the Board to start the next round on the repaired candidate. `px active
 If the review loop escalates, follow the displayed recovery guidance and confirm
 that owned work has settled. The guidance says whether **Resume review** is
 available or whether you must run `px review <slug>` directly as the operator.
+Clicking **Resume review** in an authenticated Board session uses the same
+operator authority and recovery checks as `px review <slug>`.
 The Mission worktree's configuration sets the autonomous action limit; an
 explicit operator continuation at that limit has bounded headroom and retains
 the prior approval and lifetime action count. For an active Mission with a
@@ -909,6 +916,10 @@ background process they leave holding their output is read for at most half a
 second, never awaited beyond that, and never signalled. Admitted gates still keep their lease until their process group
 settles, and cancellation still terminates it.
 
+When an implementation or repair agent records an invalid contract, `px active`
+stops for your decision even if the agent exits unsuccessfully. The recorded
+blocker takes precedence over missing evidence and prevents automatic fallback.
+
 Direct operator `px review` also acknowledges
 a retained invalid-contract stop for the mission in the current worktree.
 Repair the recorded contract first. The command retains
@@ -922,8 +933,8 @@ run `px checkpoint correct-invalid-contract --name CP-5 --operator <name>
 --decision <correction> --evidence <verifiable-reference>` directly. This works
 while later implementation checkpoints still lack evidence. Supply an explicit
 decision and a repository-relative path, recognized command, quoted test name
-or ADR supporting it. The command checks the current Mission version; a pinned
-stale version or invalid reference leaves the blocker unchanged. Nested and
+or ADR supporting it. A concurrent change during the command or an invalid
+reference leaves the blocker unchanged. Nested and
 automatic invocations have no correction authority. The correction accepts the
 current recorded success criteria for that targeted repair checkpoint only. Each
 decision retains the prior authorized criteria and gates in its append-only

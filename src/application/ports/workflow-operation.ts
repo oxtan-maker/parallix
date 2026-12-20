@@ -2,11 +2,30 @@ import type { WorkflowOperation } from '../../domain/workflow-operation.js';
 import type { ReviewOperatorResumePermit } from '../review-recovery.js';
 import type { ExecutionActivityActor } from '../../domain/execution-activity.js';
 
+/** Only semantic options survive admission. Actor authority is recorded separately. */
+export interface ReviewInput {
+  readonly mode: 'submit' | 'enter';
+  readonly reviewer?: string;
+  readonly implementer?: string;
+  readonly focus?: string;
+  readonly actorName?: string;
+  readonly pollTimeout?: string;
+  readonly reset: boolean;
+  readonly verbose: boolean;
+  readonly noGate: boolean;
+}
+export interface LifecycleInput {
+  readonly reviewInput?: ReviewInput;
+  readonly integrateNoGate?: boolean;
+}
+
 export interface WorkflowInvocation { readonly command: 'draft' | 'review' | 'rebase' | 'integrate'; readonly args: readonly string[]; }
 export const WORKFLOW_ACTORS = ['operator', 'board', 'automation'] as const;
 export type WorkflowActor = typeof WORKFLOW_ACTORS[number];
 /** Transport details remain application state, outside the domain operation. */
-export interface WorkflowOperationRecord extends WorkflowOperation {
+export interface WorkflowOperationRecord extends WorkflowOperation, LifecycleInput {
+  /** This launcher is also the waiting CLI. Only the executor owns stoppable work. */
+  readonly foregroundLauncher?: boolean;
   readonly activityActor?: ExecutionActivityActor;
   readonly actor?: WorkflowActor;
   /** Operator authority on records written before `actor` was persisted. */
@@ -14,6 +33,8 @@ export interface WorkflowOperationRecord extends WorkflowOperation {
   readonly requestedAgent?: string | null;
   readonly preferredAgent?: boolean;
   readonly agentRoute?: import('../../domain/agents.js').AgentRoute;
+  /** A direct draft takes its base from the caller's checkout. */
+  readonly draftFromCaller?: true;
   readonly invocation?: WorkflowInvocation;
   readonly reviewOperatorResume?: ReviewOperatorResumePermit;
 }
@@ -42,7 +63,7 @@ export interface WorkflowOperationStore {
 /** Process hosting is a mechanism; admission, recovery and replacement are use cases. */
 export interface WorkflowProcessPort {
   identity(): { readonly pid: number; readonly identity: string };
-  launch(_id: string): Promise<void>;
+  launch(_id: string, _foreground?: boolean): Promise<void>;
   alive(_owner: NonNullable<WorkflowOperation['owner']>): Promise<boolean | null>;
   stopEffects?(_operation: WorkflowOperation): Promise<boolean>;
   effectsSettled?(_operation: WorkflowOperation): Promise<boolean>;

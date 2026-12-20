@@ -191,14 +191,14 @@ function repairAuthorityRoute(slots: FixPromptSlots): string[] {
     return [renderRepairPrompt('authority', { slug: slots.slug }),
       'Every failed gate below owns a durable repair checkpoint; record evidence for each affected criterion before verification:',
       ...slots.repairCheckpointRefs.flatMap(ref => [
-        `- ${ref.gateKey}: ${ref.command} — ${ref.name} (Mission version ${ref.version})`,
+        `- ${ref.gateKey}: ${ref.command} — ${ref.name}`,
         renderRepairPrompt('report', { checkpointName: ref.name }),
       ])];
   }
   return [
     renderRepairPrompt('authority', { slug: slots.slug }),
     ...(cp ? [
-      renderRepairPrompt('checkpoint', { checkpointName: cp.name, checkpointVersion: cp.version }),
+      renderRepairPrompt('checkpoint', { checkpointName: cp.name }),
       renderRepairPrompt('report', { checkpointName: cp.name }),
     ] : [renderRepairPrompt('report-without-checkpoint')]),
   ];

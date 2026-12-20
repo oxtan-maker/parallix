@@ -32,7 +32,6 @@ import { revalidateDirtyPreservationOrThrow } from './integrate/dirty-preservati
 import { createMissionAuthorityAdmission } from './integrate/mission-authority-admission.js';
 import { buildIntegrationReadiness, printIntegrationReadiness } from './integrate/readiness.js';
 import { createIntegrationRebase } from './integrate/rebase.js';
-import { createHeadResolution } from './integrate/head-resolution.js';
 import { createMissionRecovery, retainsCloseoutBacklogPromotion } from './integrate/recovery.js';
 import { checkIntegrationVerification, recheckIntegrationAfterApproval, type VerifiedIntegrationCandidate } from './integrate/policy-admission.js';
 import { recordedLandedCommit, recoverLandedIntegration, provesStrandedInterruptedLanding } from './integrate/landed-recovery.js';
@@ -81,8 +80,6 @@ function composeIntegrateWorkflowDependencies(ports: IntegrateWorkflowPorts) {
 
   const { runIntegrationRebase, predictIntegrationRebase, recordIntegrationRebaseInapplicable } = createIntegrationRebase(ports);
 
-  const { resolveMissionHead, landingNeedsRebase } = createHeadResolution(ports, predictIntegrationRebase);
-
   const { printIntegrationPreflight } = createIntegrationPreflight(ports);
 
   // Only the policy tests action starts gates; integrate itself reads their recorded result.
@@ -91,7 +88,7 @@ function composeIntegrateWorkflowDependencies(ports: IntegrateWorkflowPorts) {
   const { publishMission } = createMissionLanding(ports, { promoteTaskForIntegrationIfNeeded });
   return { ports, landing, missionPaths, buildIntegrationContext, recoverMissionForIntegration, promoteTaskForIntegrationIfNeeded,
     runIntegrationRebase, predictIntegrationRebase, recordIntegrationRebaseInapplicable,
-    printIntegrationPreflight, runRequiredLocalGates, publishMission, resolveMissionHead, landingNeedsRebase };
+    printIntegrationPreflight, runRequiredLocalGates, publishMission };
 }
 
 export function createIntegrateWorkflow(ports: IntegrateWorkflowPorts) {
@@ -182,7 +179,7 @@ class IntegrateWorkflow {
           baseBranch,
         },
       });
-      const checkout = this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: String(baseWorktree) });
+      const checkout = context.missionWorktree;
       requireNonStaleIntegrationApproval(this.dependencies.ports, slug, checkout, context.missionReview);
       const removed = context.mirrorOwnership.kind === 'none'
         ? new Set<string>()
@@ -195,7 +192,7 @@ class IntegrateWorkflow {
       // read against the recorded tests below, and squashed into the one mission commit.
       // Forgejo sync and closeout bind to the landed commit SHA.
       this.dependencies.landing.runPreCommitHookOrAbort(slug, {
-        missionWorktree: this.dependencies.ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree }),
+        missionWorktree: checkout,
         baseWorktree,
         baseBranch,
         variant: 'variant-b',
@@ -301,12 +298,14 @@ class IntegrateWorkflow {
     return 0;
   }
 
-  private resolveMissionHead(slug: string, context: IntegrationContext): void {
-    this.dependencies.resolveMissionHead(slug, context);
-  }
-
   private landingNeedsRebase(slug: string, context: IntegrationContext): boolean {
-    return this.dependencies.landingNeedsRebase(slug, context);
+    // A squash does not preserve mission ancestry. An already-landed payload
+    // must reach the existing closeout path instead of retrying its landing.
+    if (this.dependencies.ports.checkout.findLandedSquashOnBaseBranch(context.baseWorktree, slug,
+      { baseBranch: context.baseBranch, missionBranch: context.branch })) { return false; }
+    return this.dependencies.predictIntegrationRebase(slug, {
+      baseWorktree: context.baseWorktree, baseBranch: context.baseBranch, git: this.dependencies.ports.git.git,
+    }).needed;
   }
 
   /**
@@ -380,15 +379,13 @@ class IntegrateWorkflow {
 
     preflight('landing');
 
-    this.resolveMissionHead(slug, context);
-
     await this.rebaseForIntegration(slug, context, dryRun, missionServicesFn);
     revalidatePreservation();
 
     // Integration never starts a gate. It reads the run the tests action recorded
     // and refuses, naming tests, when that run does not cover the candidate.
     const readRecordedTests = (verified: VerifiedIntegrationCandidate) =>
-      verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.baseWorktree, context.missionReview);
+      verified.tests ?? requireCurrentIntegrationTests(this.dependencies.ports, slug, context.missionWorktree, context.missionReview);
     let finalized = await this.authority.loadMissionAuthority(slug, context, missionServices);
     let verified = await verify(finalized);
     if (!verified) { return 0; }

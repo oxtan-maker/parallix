@@ -41,6 +41,7 @@ export interface LaunchOptions {
   /** Once-materialized SQLite blocklist rows consulted by the preselection. */
   runtimeBlocklist?: NonNullable<Parameters<typeof agents.selectAgent>[1]>['runtimeBlocklist'];
   taskResolution?: { ok: boolean; taskFile?: string };
+  readContractBlocker?: NonNullable<Parameters<typeof agents.startAgent>[1]>['readContractBlocker'];
   startAgentFn?: (_step: string, _options: NonNullable<Parameters<typeof agents.startAgent>[1]>) => Promise<CommandAgentLaunch>;
   transitionTaskFn?: (..._args: Parameters<typeof transitionTask>) => boolean | Promise<boolean>;
   selectAgentFn?: typeof agents.selectAgent;

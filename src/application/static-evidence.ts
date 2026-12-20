@@ -241,7 +241,7 @@ export function unresolvedPathReferences(fileSystem: EvidenceFileSystemPort, row
 export function describeUnverifiableGoalCheckRow(fileSystem: EvidenceFileSystemPort, row: string, rootDir: string): string {
   const unresolved = unresolvedPathReferences(fileSystem, row, rootDir);
   const hint = unresolved.length > 0
-    ? ` ${unresolved.map(token => `\`${token}\``).join(', ')} does not exist relative to the repository root; cite the repository-relative path (for example \`test/unit/example.test.ts\`).`
+    ? ` ${unresolved.map(token => `\`${token}\``).join(', ')} does not exist relative to the repository root; cite the repository-relative path (for example \`test/e2e/lifecycle/active-checkpoints.test.ts\`).`
     : '';
   return `Goal Check row cites no verifiable reference: an existing repository-relative path, a quoted exact test name from a test/ .test, .spec or .cases module, a recognized command such as \`npm test\`, or an ADR reference.${hint} Offending row: ${row}`;
 }

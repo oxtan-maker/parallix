@@ -1,5 +1,6 @@
 import * as fmt from '../../application/presentation/cli-format.js';
 import type { RevokeReviewDecisionUseCase } from '../../application/revoke-review-decision-use-case.js';
+import { rejectVersionFlag } from './mission-write-support.js';
 
 export const REVOKE_REVIEW_HELP = `Usage: px revoke-review [--slug <slug>] --decision <round-number> --reason <text> --operator <name>
 
@@ -26,11 +27,7 @@ export function createRevokeReviewCommand(
     if (args.includes('--help') || args.includes('-h')) { log(REVOKE_REVIEW_HELP); return; }
     const slug = value(args, '--slug') ?? inferSlug();
     const rawRound = value(args, '--decision');
-    // `--expected-version` is optional: omitting it resolves the current stored
-    // version, and the use case's compare-and-swap save still refuses a stale
-    // revocation. Supplying it keeps the earlier explicit guard. A present flag
-    // with no value is a malformed pin and is refused.
-    const expectedVersion = revocationExpectedVersion(args);
+    rejectVersionFlag(args);
     if (!slug || !rawRound) {
       error(fmt.status('FAIL', REVOKE_REVIEW_HELP.trim())); exit(1); return;
     }
@@ -39,24 +36,10 @@ export function createRevokeReviewCommand(
       round: Number(rawRound),
       reason: value(args, '--reason') ?? '',
       operator: value(args, '--operator') ?? '',
-      expectedVersion,
       occurredAt: new Date().toISOString(),
     });
     reportRevocation(result, rawRound, slug, log, error, exit);
   };
-}
-
-function revocationExpectedVersion(args: readonly string[]): number | undefined {
-  const versionPresent = args.includes('--expected-version');
-  const rawVersion = value(args, '--expected-version');
-  let expectedVersion: number | undefined;
-  if (versionPresent) {
-    if (rawVersion === null) { throw new Error('--expected-version must be a positive integer'); }
-    const parsed = Number(rawVersion);
-    if (!Number.isSafeInteger(parsed) || parsed < 1) { throw new Error('--expected-version must be a positive integer'); }
-    expectedVersion = parsed;
-  }
-  return expectedVersion;
 }
 
 function reportRevocation(result: Awaited<ReturnType<RevokeReviewDecisionUseCase['execute']>>, rawRound: string, slug: string, log: (_text: string) => void, error: (_text: string) => void, exit: (_code?: number) => never): void {

@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import * as fmt from '../../../application/presentation/cli-format.js';
 
 import { resolveTaskFile, reportTaskResolution, checkBacklogIntegrity, getTaskStorage } from '../../backlog/backlog.js';
-import { inferSlug, resolveMainRepo, conventionalWorktreePath, getPrimaryBranch, missionBranchName, detectLaunchBaseBranch } from '../../filesystem/mission-utils.js';
+import { resolveMainRepo, conventionalWorktreePath, getPrimaryBranch, missionBranchName, detectLaunchBaseBranch } from '../../filesystem/mission-utils.js';
 
 import { ensureStandaloneMissionBaseline } from '../../config/product-config.js';
 import { ensureWorkflowGitignore } from '../../filesystem/gitignore.js';
@@ -21,18 +21,18 @@ import { validateDraftClassification } from './draft-prompts.js';
 import { runPreDraftHook } from '../../process/pre-draft-hook.js';
 
 import { boundedFailureOutput, describePreparationTiming, flagValue, allocateAdhocDraftTarget, isDbOwnedMission, validateDraftTask, resolveDraftTargetOrReject } from './draft-workflow-support.js';
-import { detailRows } from './draft-completion.js';
+import { detailRows, logWaveGuidance, readWaveParent } from './draft-completion.js';
 
 import type { DraftWorkflowEnvironment } from './draft-workflow-adapter.js';
 import { isDbOwnedPxIdentity } from '../../../domain/mission.js';
 export async function draftPreflight(environment: DraftWorkflowEnvironment, args: string[], options: Record<string, unknown> = {}): Promise<DraftWorkflowContext> {
   const { deps, exitFn, logFn, errorFn, exitedContext, safeExit } = environment;
   const merged: DraftAdapterDependencies = { ...deps, ...options };
-  const { inferSlugFn, resolveMainRepoFn, ensureRepoExistsFn, ensureStandaloneMissionBaselineFn, ensureDraftRepoConfigCommittedFn, detectLaunchBaseBranchFn, resolveTaskFileFn, reportTaskResolutionFn, checkBacklogIntegrityFn, allocateAdhocIdentityFn } = preflightBindings(merged);
+  const { resolveMainRepoFn, ensureRepoExistsFn, ensureStandaloneMissionBaselineFn, ensureDraftRepoConfigCommittedFn, detectLaunchBaseBranchFn, resolveTaskFileFn, reportTaskResolutionFn, checkBacklogIntegrityFn, allocateAdhocIdentityFn } = preflightBindings(merged);
   const explicitInput = args[0];
   // A malformed or nested px-child reference is refused here, before any side
   // effect (PX-0045); see resolveDraftTargetOrReject.
-  const resolution = resolveDraftTargetOrReject(explicitInput, resolveDraftTarget(explicitInput), environment, options, inferSlugFn);
+  const resolution = resolveDraftTargetOrReject(resolveDraftTarget(explicitInput), environment, options);
   if (!resolution.ok) { return resolution.context; }
   const draftTarget = resolution.target;
   // resolveDraftTargetOrReject already refused an empty target with the usage
@@ -89,6 +89,15 @@ export async function draftPreflight(environment: DraftWorkflowEnvironment, args
   if (isDbOwnedPxIdentity(normalizedSlug) && !syntheticTask && !dbOwned) {
     errorFn(fmt.status('FAIL', `Mission database record for ${normalizedSlug} is unavailable; px-* draft intent cannot be recovered from a task file.`));
     logFn(`Repair: restore operator database access and confirm \`px status ${normalizedSlug}\` returns the exact Mission, then re-run the draft.`);
+    safeExit(1);
+    return exitedContext({ slug: normalizedSlug, mainRepo, options });
+  }
+  // An already-split parent is a planning container, not a draft to relaunch:
+  // refuse with its children and the action that advances them, no agent.
+  const existingWave = await readWaveParent((await merged.missionServicesFn!(mainRepo)).store, normalizedSlug).catch(() => null);
+  if (existingWave) {
+    errorFn(fmt.status('FAIL', `${fmt.slug(normalizedSlug)} was split into a Mission wave; drafting the parent again would launch another agent for nothing.`));
+    logWaveGuidance(normalizedSlug, existingWave, logFn);
     safeExit(1);
     return exitedContext({ slug: normalizedSlug, mainRepo, options });
   }
@@ -244,7 +253,6 @@ export function draftScaffold(environment: DraftWorkflowEnvironment, ctx: DraftW
 }
 
 function preflightBindings(merged: DraftAdapterDependencies) {
-  const inferSlugFn = merged.inferSlugFn || inferSlug;
   const resolveMainRepoFn = merged.resolveMainRepoFn || resolveMainRepo;
   const ensureRepoExistsFn = merged.ensureRepoExistsFn || ensureRepoExists;
   const ensureStandaloneMissionBaselineFn = merged.ensureStandaloneMissionBaselineFn || ensureStandaloneMissionBaseline;
@@ -255,7 +263,7 @@ function preflightBindings(merged: DraftAdapterDependencies) {
   const checkBacklogIntegrityFn = merged.checkBacklogIntegrityFn || checkBacklogIntegrity;
   const allocateAdhocIdentityFn = merged.allocateAdhocIdentityFn || ((repositoryId: string) => allocateAdhocIdentity(repositoryId, { configuration: merged.configuration }));
 
-  return { inferSlugFn, resolveMainRepoFn, ensureRepoExistsFn, ensureStandaloneMissionBaselineFn, ensureDraftRepoConfigCommittedFn, detectLaunchBaseBranchFn, resolveTaskFileFn, reportTaskResolutionFn, checkBacklogIntegrityFn, allocateAdhocIdentityFn };
+  return { resolveMainRepoFn, ensureRepoExistsFn, ensureStandaloneMissionBaselineFn, ensureDraftRepoConfigCommittedFn, detectLaunchBaseBranchFn, resolveTaskFileFn, reportTaskResolutionFn, checkBacklogIntegrityFn, allocateAdhocIdentityFn };
 }
 
 function prepareDraftBaseline(mainRepo: string, bindings: Pick<ReturnType<typeof preflightBindings>, 'ensureStandaloneMissionBaselineFn' | 'ensureDraftRepoConfigCommittedFn'>, environment: DraftWorkflowEnvironment): boolean {

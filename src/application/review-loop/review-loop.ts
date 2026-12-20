@@ -11,7 +11,7 @@ import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
  */
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
-import { currentReviewRound, decidedRevisionOf, reviewStatus, type PullRequestReference } from '../../domain/review.js';
+import { currentReviewRound, decidedRevisionOf, reviewStatus, sameReviewedChange, type PullRequestReference } from '../../domain/review.js';
 import { movedCheckoutUnderOpenRound, pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
@@ -99,11 +99,13 @@ async function reportFailedStartReviewPreparation(start: Start, implementer: str
   if (reviewPreparation.failureReason?.source !== 'forgejo') { out.emit({ kind: 'start-guidance', slug }); }
 }
 
-/**
- * Run the start review preparation (the transition `px review` used to own). A provider
- * start then requires the open review PR the review preparation created. Null once a
- * diagnostic was emitted and the exit code set.
- */
+async function assertRecordedPullRequest(slug: string, pullRequest: PullRequestReference | null, ports: ReviewLoopPorts): Promise<void> {
+  const recorded = pullRequest ? (await ports.state.read())?.pullRequest : null;
+  if (recorded && pullRequest && !sameReviewedChange(recorded, pullRequest)) {
+    throw new Error(`Review for ${slug} is bound to PR #${recorded.id}; the provider returned PR #${pullRequest.id}.`);
+  }
+}
+
 async function performStartReviewPreparation(start: Start, implementer: string, ports: ReviewLoopPorts, out: Output): Promise<{ pullRequest: PullRequestReference | null } | null> {
   const { slug } = start;
   if (!ports.reviewPreparation) {
@@ -134,18 +136,17 @@ async function performStartReviewPreparation(start: Start, implementer: string, 
     out.exit(1);
     return null;
   }
+  await assertRecordedPullRequest(slug, healed, ports);
   out.emit({ kind: "review-preparation-healed", id: healed.id, branch: ports.branch });
   return { pullRequest: healed };
 }
 
-/**
- * The recorded preparation obligation takes precedence over an existing PR.
- */
 async function prepareStart(start: Start, skipReviewPreparation: boolean, implementer: string, ports: ReviewLoopPorts, out: Output): Promise<{ pullRequest: PullRequestReference | null } | null> {
   const { dryRun, isContinue } = start;
   const providerStart = await prepareProviderStart(start, ports, out);
   if (providerStart === null) { return null; }
   const { pullRequest } = providerStart;
+  await assertRecordedPullRequest(start.slug, pullRequest, ports);
   const required = await continuesReviewPreparation(start, ports, skipReviewPreparation);
   if (dryRun || !required && (isContinue
     || await recordedReviewPreparationCanBeSkipped(start, skipReviewPreparation || pullRequest !== null, ports))) {
@@ -154,7 +155,6 @@ async function prepareStart(start: Start, skipReviewPreparation: boolean, implem
   return await performStartReviewPreparation(start, implementer, ports, out);
 }
 
-/** The round state a start resumes or creates. */
 async function startState(persisted: ReviewLoopState | null, identity: { reviewer: string; implementer: string }, pullRequest: PullRequestReference | null, dryRun: boolean, ports: ReviewLoopPorts, out: Output): Promise<ReviewLoopState> {
   let state: ReviewLoopState;
   if (persisted) {
@@ -298,7 +298,8 @@ function operatorContinuation(request: ReviewLoopRequest, round: number): Pick<L
 }
 
 function continuationRequest(context: LoopContext, request: ReviewLoopRequest): ReviewLoopRequest {
-  return { ...request, isContinue: true, reset: false,
+  // Apply the override once. Replaying it here can erase a fallback author's saved response.
+  return { ...request, isContinue: true, reset: false, implementer: undefined,
     effectiveActionLimit: effectiveReviewActionLimit(context),
     operatorAllowanceReserved: context.operatorAllowanceReserved };
 }

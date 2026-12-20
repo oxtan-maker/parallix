@@ -5,6 +5,7 @@ import { SqliteDatabaseAdapter } from '../../src/adapters/sqlite/database-adapte
 import { SqliteMigrationRunner, loadDefaultMigrations } from '../../src/adapters/sqlite/migration-runner.js';
 import { SqliteMissionStore } from '../../src/adapters/sqlite/mission-store.js';
 import { MissionCancelService } from '../../src/application/mission-cancel-service.js';
+import { repositoryId } from '../../src/domain/repository.js';
 import { archiveTask } from '../../src/adapters/backlog/task-transitions.js';
 import { pointerBoard } from './web-pointer-board.js';
 
@@ -23,7 +24,7 @@ export async function pointerCancel() {
     const task = path.join(directory.root, 'backlog/tasks/task-pointer-disposable - Disposable.md');
     fs.mkdirSync(path.dirname(task), { recursive: true });
     fs.writeFileSync(task, '---\nid: TASK-POINTER-DISPOSABLE\nstatus: backlog\n---\n# Disposable\n');
-    const cancel = new MissionCancelService(new SqliteMissionStore(db), () => 'manual cleanup advisory', (slug) => archiveTask(slug, directory.root));
+    const cancel = new MissionCancelService(new SqliteMissionStore(db), repositoryId('pointer-repo'), () => 'manual cleanup advisory', (slug) => archiveTask(slug, directory.root));
     board = await pointerBoard(async (request) => {
       if (request.kind !== 'mission:cancel' || request.missionId !== 'task-pointer-disposable') { throw new Error('fixture accepts only its disposable cancellation'); }
       await cancel.executeForSlug(request.missionId);

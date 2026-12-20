@@ -231,6 +231,8 @@ export type PolicyTestsOutcome =
   | { readonly kind: 'completed'; readonly verdict: 'passed' | 'failed' | 'cancelled';
     /** The gate owner's durable evidence identifies the revision actually tested after rebase. */
     readonly evidence?: { readonly revision: string } | null;
+    /** Candidate proven equivalent by the tests executor when it reused an earlier receipt. */
+    readonly coveredRevision?: string;
     /** Pinned failed-run identity included in the one joined repair prompt. */
     readonly repairBrief?: string }
   | { readonly kind: 'human-handoff'; readonly reason: string; readonly detail: string };

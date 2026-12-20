@@ -8,7 +8,8 @@ import { OperationalHistoryService } from '../application/services/operational-h
 import type { IdempotentOperationalHistoryRepository, OperationalHistoryRepository } from '../application/ports/operation-history.js';
 import { resolveMissionBaseBranch } from '../adapters/git/worktree.js';
 import { missionId as toMissionId } from '../domain/mission.js';
-import { createIntegratePorts } from '../adapters/cli/commands/integrate.js';
+import { VerificationReadSnapshot } from '../adapters/verification/verification-read-snapshot.js';
+import { createIntegrationTestsReader } from '../adapters/cli/commands/integrate.js';
 import { integrationTestsMissing } from '../application/integrate/tests-action.js';
 import { missionBranchName } from '../adapters/filesystem/mission-paths.js';
 import { createMissionTerminalCapability } from './mission-terminal-capability.js';
@@ -20,13 +21,13 @@ export type ReviewStartObservationServices = VerificationPolicyReaderServices;
 
 /** The stored review rounds and retained run records an outcome is settled from; an unreadable source throws rather than reads empty. */
 function createOutcomeReader(rootDir: string, slug: string, configuration: ParallixConfiguration, store: ReviewStartObservationServices['store']): ReviewStartPolicyPorts['readOutcomeFacts'] {
-  // Keep the repository binding for this operation. Each read still loads the
-  // current Mission, resolves its worktree for legacy history, and reads the runs.
+  // This reader is already bound to the policy candidate's checkout. Read
+  // both current and legacy runs there without rediscovering another branch.
   let terminal: MissionTerminalCapability | undefined;
   return async () => {
     const loaded = await store.load(toMissionId(slug));
     if (loaded.kind !== 'found') { throw new Error(`mission ${slug} review rounds are unavailable (${loaded.kind})`); }
-    terminal ??= createMissionTerminalCapability(rootDir, configuration);
+    terminal ??= createMissionTerminalCapability(rootDir, configuration, id => id === slug ? rootDir : null);
     const history = terminal.history(slug);
     if (!history.ok) { throw new Error(`mission ${slug} run history is unavailable`); }
     return { review: 'review' in loaded.mission ? loaded.mission.review ?? null : null,
@@ -34,13 +35,19 @@ function createOutcomeReader(rootDir: string, slug: string, configuration: Paral
   };
 }
 
+// Only composition passes a snapshot between readers. Application callers
+// that start an action or plan another round always get a new observation.
+export type ReviewPolicyReaders = Omit<ReviewStartPolicyPorts, 'diagnostic' | 'readHistory'> & {
+  readonly readHistory: (_signal: AbortSignal, _snapshot?: VerificationReadSnapshot) => ReturnType<ReviewStartPolicyPorts['readHistory']>;
+};
+
 function createVerificationActionPolicyPorts(
   rootDir: string,
   targetBranch: string,
   slug: string,
   configuration: ParallixConfiguration,
   services: ReviewStartObservationServices,
-): Omit<ReviewStartPolicyPorts, 'diagnostic'> {
+): ReviewPolicyReaders {
   const readers = createVerificationPolicyReaders(rootDir, configuration, services,
     { slug, branch: missionBranchName(slug, rootDir), targetBranch });
   return {
@@ -51,7 +58,7 @@ function createVerificationActionPolicyPorts(
     loadPolicy: readers.loadPolicy,
     identity: readers.identity,
     writer: services.history,
-    readHistory: signal => readers.readHistoryFor(slug, signal),
+    readHistory: (signal, snapshot) => readers.readHistoryFor(slug, signal, snapshot),
     readOutcomeFacts: createOutcomeReader(rootDir, slug, configuration, services.store),
   };
 }
@@ -65,6 +72,18 @@ export function createReviewStartPolicyPorts(
 ) {
   return createVerificationActionPolicyPorts(executionContext.missionWorktree, executionContext.baseBranch,
     slug, configuration, services);
+}
+
+/** Only a human recommendation needs the extra gate-plan check. It uses
+ * the checkout observed for this decision, just as the board preview does. */
+export function policyCandidateFacts(configuration: ParallixConfiguration, snapshot: VerificationReadSnapshot,
+  missionId: MissionId, checkout: string, revision: string) {
+  return {
+    missionId, revision,
+    get integrationTestsMissing() {
+      return integrationTestsMissing(createIntegrationTestsReader(configuration, snapshot), missionId, checkout, revision);
+    },
+  };
 }
 
 /** Integration-action factory reuses the same readers, identity and sole writer as review starts. */
@@ -87,23 +106,23 @@ export function createBoardPolicyPreview(deps: { readonly rootDir: string; reado
   readonly database?: ReviewStartObservationServices['db'] | null; readonly missionStore: ReviewStartObservationServices['store'] | null;
   readonly historyRepo: OperationalHistoryRepository; readonly laneEventRepo: ReviewStartObservationServices['lifecycle'];
   readonly repositoryId: ReviewStartObservationServices['repositoryId'] }, missionWorktree: (_id: MissionId) => string | null,
-headForWorktree: (_worktree: string) => string | null): ((_mission: Mission) => Promise<PolicySelection | null>) | undefined {
+  headForWorktree: (_worktree: string) => string | null,
+  previewSnapshot?: () => VerificationPolicyReaderServices['previewSnapshot']): ((_mission: Mission) => Promise<PolicySelection | null>) | undefined {
   const { rootDir, configuration } = deps;
   const { historyRepo } = deps;
   if (!configuration || !deps.database || !deps.missionStore || !isIdempotent(historyRepo)) { return undefined; }
   const services: ReviewStartObservationServices = { db: deps.database, store: deps.missionStore,
     history: new OperationalHistoryService(historyRepo), lifecycle: deps.laneEventRepo, repositoryId: deps.repositoryId };
-  const integration = createIntegratePorts(configuration);
   return async (mission: Mission): Promise<PolicySelection | null> => {
     const worktree = missionWorktree(mission.id);
     const head = worktree ? headForWorktree(worktree) : null;
     if (!worktree || !head) { return previewFailure(`mission ${mission.id} checkout head is unreadable`); }
     try {
+      const snapshot = previewSnapshot?.() ?? new VerificationReadSnapshot();
       const ports = createReviewStartPolicyPorts({ missionWorktree: worktree, baseBranch: resolveMissionBaseBranch(mission.id, rootDir) },
-        mission.id, configuration, services);
-      return await previewPolicyAction({ missionId: mission.id, revision: head,
-        integrationTestsMissing: integrationTestsMissing(integration, mission.id, worktree, head) },
-      { ...ports, diagnostic: () => undefined });
+        mission.id, configuration, { ...services, previewSnapshot: snapshot });
+      return await previewPolicyAction(policyCandidateFacts(configuration, snapshot, mission.id, worktree, head),
+        { ...ports, diagnostic: () => undefined });
     } catch (error) { return previewFailure(error instanceof Error ? error.message : String(error)); }
   };
 }

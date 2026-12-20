@@ -71,22 +71,24 @@ function observedReviewLiveness(phase: MissionCard['reviewPhase'], liveness: Rev
 }
 
 /** Use the same finalized command and recovery facts as Board attention and Resume. */
-export function reviewNextAction(card: MissionCard): string | null {
+export function reviewNextAction(card: MissionCard, detail: 'mission' | 'operation' = 'operation'): string | null {
   if (card.closed || (!card.reviewPhase && !card.reviewRecovery)) { return null; }
   if (card.reviewRecovery) { return card.reviewRecovery.guidance; }
-  return reviewOwnerGuidance(card) ?? reviewAttentionGuidance(card);
+  return reviewOwnerGuidance(card, detail) ?? reviewAttentionGuidance(card);
 }
 
-function reviewOwnerGuidance(card: MissionCard): string | null {
+function reviewOwnerGuidance(card: MissionCard, detail: 'mission' | 'operation'): string | null {
   if (card.workflowOperation) {
     return `Wait for workflow ${card.workflowOperation.id} (${card.workflowOperation.command}) to finish or confirm its stop.`;
   }
   const liveReviewers = card.reviewProgress?.reviewers.filter(reviewer => reviewer.state === 'running');
   if (liveReviewers?.length) {
+    if (detail === 'mission') { return 'Wait for reviewer outcomes before resuming review.'; }
     const runs = liveReviewers.map(reviewer => reviewer.runLabel).join(', ');
     return `Wait for reviewer outcomes from ${runs}. If the coordinator has exited, let the reviewer finish or end the run from its terminal, then confirm absence with px status ${card.id}.`;
   }
   if (agentIsWorking(card)) {
+    if (detail === 'mission') { return 'Wait for the current work to settle before resuming review.'; }
     const owner = card.currentWork?.operationId ?? card.liveSession?.family ?? 'the live review coordinator';
     return `Wait for ${owner} to finish or confirm that its work has settled.`;
   }
@@ -142,10 +144,9 @@ function recoveryReason(card: MissionCard): ReviewRecoveryReason | null {
 
 function reviewAvailabilityReason(card: MissionCard): ReviewRecoveryReason | null {
   const budget = card.reviewActions;
-  const boardResume = activeFixingReview(card.lane, card.reviewPhase);
   if (budget && budget.limit !== null && reviewActionLimitReached(budget.used, budget.limit)
-    && !card.humanReviewDue && (boardResume || card.lane === 'review' || card.reviewPreparationPending)) {
-    return { kind: 'autonomous-budget', used: budget.used, limit: budget.limit, boardResume };
+    && !card.humanReviewDue && (activeFixingReview(card.lane, card.reviewPhase) || card.lane === 'review' || card.reviewPreparationPending)) {
+    return { kind: 'autonomous-budget', used: budget.used, limit: budget.limit };
   }
   if (card.reviewPhase && card.policySelection?.action?.startsWith('repair-')
     && card.commands.some(command => command.command === 'active' && command.enabled)) {

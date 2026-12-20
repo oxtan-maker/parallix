@@ -1,8 +1,11 @@
+import { reviewWorkflowInput } from '../adapters/review/review-cli-flags.js';
 import { reviewOperation } from '../domain/review-command-policy.js';
 import { isOpenWorkflow, isWorkflowCommand } from '../domain/workflow-operation.js';
-import { missionId } from '../domain/mission.js';
+import { isMissionSlugCandidate, missionId } from '../domain/mission.js';
 import { workflowFailureSummary, type WorkflowFailureFacts } from '../application/presentation/workflow-failure.js';
 import { stripTerminalControl } from '../application/run-history.js';
+import { parseAgentRoute } from '../domain/agents.js';
+import { formatDraftParseError, parseDraftCliRequest } from '../interfaces/cli/draft.js';
 import { parseReviewCliRequest } from '../interfaces/cli/review.js';
 import { parseIntegrateCliRequest } from '../interfaces/cli/integrate.js';
 import { parseRebaseCliRequest } from '../interfaces/cli/rebase.js';
@@ -13,20 +16,33 @@ import type { ProductionCapabilities } from './production-capabilities.js';
 import { assertWorkflowControl, authorizeMissionWrite, authorizedOperationGeneration, authorizedOperationId,
   hasMissionWriteAuthorization } from '../application/ports/mission-write-authorization.js';
 import { inferSlug } from '../adapters/filesystem/mission-utils.js';
+import { missionWriteSlug } from '../adapters/filesystem/mission-paths.js';
 import type { BoardCommandDispatcher, BoardCommandRequest, BoardCommandResult } from '../application/controller/board-command.js';
 import { correlateReviewAdmissionCapture } from './mission-terminal.js';
 
-/** Closed CLI commands preserve their existing parser and flags inside the owner. */
+type OwnedCommand = 'draft' | 'review' | 'rebase' | 'integrate';
+
+function ownedIntent(command: OwnedCommand, args: string[]) {
+  // Validate before bypass as well. Bad selectors must not reach admission.
+  const review = command === 'review' ? parseReviewCliRequest(args) : null;
+  const integration = command === 'integrate' ? parseIntegrateCliRequest(args) : null;
+  if (bypassOwnership(command, args)) { return null; }
+  switch (command) {
+    case 'draft': return draftIntent(args);
+    case 'review': return { slug: inferSlug(review?.explicitSlug), reviewInput: reviewWorkflowInput(args) };
+    case 'integrate': return { slug: missionWriteSlug(integration?.explicitSlug), integrateNoGate: integration?.noGate };
+    case 'rebase': return { slug: inferSlug(parseRebaseCliRequest(args).explicitSlug), invocation: { command, args } };
+  }
+}
+
+/** Translate the CLI syntax before admitting a workflow. */
 export function ownWorkflowCli(registry: Record<string, Command>, open: () => Promise<ProductionApplicationServices>, operatorInvocation = false): void {
   for (const command of ['draft', 'review', 'rebase', 'integrate'] as const) {
     const original = registry[command];
     registry[command] = async (args: string[], options: Record<string, unknown> = {}) => {
-      const reviewRequest = command === 'review' ? parseReviewCliRequest(args) : null;
-      if (command === 'integrate') { parseIntegrateCliRequest(args); }
-      if (bypassOwnership(command, args)) {
-        return original(args, options);
-      }
-      const slug = workflowCliSlug(command, args, reviewRequest?.explicitSlug);
+      const input = ownedIntent(command, args);
+      if (!input) { return original(args, options); }
+      const { slug, ...intent } = input;
       if (!slug) { return original(args, options); }
       if (command === 'rebase' && hasMissionWriteAuthorization()) {
         await assertDirectRebaseOwner(slug);
@@ -50,7 +66,7 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
           failed = false;
           return result;
         }
-        await dispatchOwnedCli(command, args, slug, graph, cancellation,
+        await dispatchOwnedCli(command, args, { missionId: slug, ...intent }, graph, cancellation,
           operatorInvocation, options.operatorInvocation === false);
         failed = false;
       } finally {
@@ -78,13 +94,13 @@ export function ownWorkflowCli(registry: Record<string, Command>, open: () => Pr
   };
 }
 
-function workflowCliSlug(command: string, args: string[], reviewSlug?: string): string | null {
-  if (command === 'review') { return inferSlug(reviewSlug); }
-  if (command === 'rebase') { return inferSlug(parseRebaseCliRequest(args).explicitSlug); }
-  return inferSlug(args[0]?.startsWith('-') ? undefined : args[0]);
-}
+type CliIntent = Pick<BoardCommandRequest, 'missionId' | 'invocation' | 'reviewInput' | 'integrateNoGate' | 'draftFromCaller' | 'agent' | 'agentRoute' | 'preferredAgent'>;
 
-async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integrate', args: string[], slug: string, graph: ProductionApplicationServices,
+// Keep the original command for this caller's failure summary only. The
+// workflow record and executor receive semantic options, never this display text.
+const cliDisplay = new WeakMap<BoardCommandRequest, string>();
+
+async function dispatchOwnedCli(command: OwnedCommand, args: string[], intent: CliIntent, graph: ProductionApplicationServices,
   cancellation: { requested: boolean; stopOwnedWorkflow: boolean }, operatorInvocation: boolean, policyContinuation: boolean): Promise<void> {
   const presentation = graph.presentationCapabilities;
   if (!presentation) { throw new Error('Workflow admission is unavailable'); }
@@ -93,14 +109,28 @@ async function dispatchOwnedCli(command: 'draft' | 'review' | 'rebase' | 'integr
   const controlsWorkflow = command === 'review' || command === 'integrate';
   if (controlsWorkflow) { assertWorkflowControl(); }
   const kind = workflowKind(command);
-  const request: BoardCommandRequest = { operationId: randomUUID(), missionId: slug, kind,
+  const slug = intent.missionId;
+  const request: BoardCommandRequest = { ...intent, operationId: randomUUID(), kind,
     capabilities: new Set([kind]), cancellation,
-    actor: operatorInvocation && !policyContinuation && controlsWorkflow ? 'operator' : 'automation',
-    invocation: { command, args } };
-  if (command === 'review' && reviewOperation(args) === 'enter') { correlateReviewAdmissionCapture(slug, request.operationId); }
+    actor: operatorInvocation && !policyContinuation && controlsWorkflow ? 'operator' : 'automation' };
+  if (controlsWorkflow) { cliDisplay.set(request, `px ${command} ${args.join(' ')}`); }
+  if (intent.reviewInput?.mode === 'enter') { correlateReviewAdmissionCapture(slug, request.operationId); }
   const result = await presentation.commandController.dispatch(request);
   if (cancellation.requested) { throw new Error(result.error?.message ?? 'Workflow interrupted'); }
   await settleOwnedCliDispatch(presentation, slug, result, command === 'review' && operatorInvocation && policyContinuation);
+}
+
+// Translate CLI syntax at the edge. Both hosts persist the same typed
+// selection and dispatch draft:create through the executor's controller.
+function draftIntent(args: string[]) {
+  let input;
+  try { input = parseDraftCliRequest(args); }
+  catch (error) { throw new Error(formatDraftParseError(error as Error)); }
+  const { agent, explicitInput } = input;
+  // Free-text intake must mint its own identity, even inside another mission.
+  const slug = explicitInput && isMissionSlugCandidate(explicitInput) ? explicitInput.toLowerCase() : null;
+  const agentRoute = agent ? parseAgentRoute(agent) : undefined;
+  return { slug, draftFromCaller: true as const, agent: agentRoute?.agent ?? agent, agentRoute, preferredAgent: !!agent && !agentRoute };
 }
 
 async function settleOwnedCliDispatch(presentation: ProductionCapabilities, slug: string, result: BoardCommandResult,
@@ -195,7 +225,7 @@ function workflowObservationInterval(operation: WorkflowOperation, coordinators:
 
 function refreshCoordinatorRuns(terminal: WorkflowTerminal, operation: WorkflowOperation, state: WorkflowObservationState,
   offsets: ReadonlyMap<string, number>, reportLoss: (_key: string, _text: string) => void,
-  timing: WorkflowObservationTiming, now: number): boolean {
+  timing: WorkflowObservationTiming, now: number, supervised: ReadonlySet<string>): boolean {
   const history = terminal.history(operation.missionId);
   if (!history.ok) {
     state.discoveryFailures += 1;
@@ -206,8 +236,10 @@ function refreshCoordinatorRuns(terminal: WorkflowTerminal, operation: WorkflowO
   }
   state.discovered = true;
   state.discoveryFailures = 0;
+  // The foreground client may also supervise a distinct executor transcript.
+  // Never replay the client's own output capture back into itself.
   const next = history.runs.filter(({ record }) => record.operationId === operation.id
-    && record.captureKind === 'coordinator' && record.supervisorPid !== process.pid);
+    && record.captureKind === 'coordinator' && (record.supervisorPid !== process.pid || supervised.has(record.runId)));
   for (const key of offsets.keys()) {
     if (!next.some(({ record }) => key.startsWith(`${record.runId}:`))) { reportLoss(key, 'the operation\'s retained output has expired'); }
   }
@@ -221,7 +253,8 @@ export function workflowCliObserver(terminal: WorkflowTerminal,
   write: (_text: string) => void = text => { process.stdout.write(text); },
   interactive = Boolean(process.stdout.isTTY),
   activity?: import('../application/ports/execution-activity.js').ExecutionActivityReadPort,
-  timing: WorkflowObservationTiming = { now: Date.now, activeMs: ACTIVE_WORKFLOW_OBSERVATION_MS, idleMs: IDLE_WORKFLOW_OBSERVATION_MS }) {
+  timing: WorkflowObservationTiming = { now: Date.now, activeMs: ACTIVE_WORKFLOW_OBSERVATION_MS, idleMs: IDLE_WORKFLOW_OBSERVATION_MS },
+  supervised: ReadonlySet<string> = new Set()) {
   const offsets = new Map<string, number>();
   const replay = workflowReplay(write, interactive);
   const lost = new Set<string>();
@@ -257,7 +290,7 @@ export function workflowCliObserver(terminal: WorkflowTerminal,
     if (!changed && now < state.nextReadAt) { return state.lastFinished; }
     state.lastOperation = operationFingerprint;
     if (!state.discovered || changed || now >= state.nextDiscoveryAt) {
-      if (!refreshCoordinatorRuns(terminal, operation, state, offsets, reportLoss, timing, now)) { return state.lastFinished; }
+      if (!refreshCoordinatorRuns(terminal, operation, state, offsets, reportLoss, timing, now, supervised)) { return state.lastFinished; }
       interval = workflowObservationInterval(operation, state.coordinators, timing);
     }
     let finished = true;
@@ -346,7 +379,8 @@ async function failureMessage(request: BoardCommandRequest, error: { readonly ki
   const next = recorded.next ?? await admittedGuidance(owners.guidance, request.missionId);
   return workflowFailureSummary({ mission: request.missionId,
     stage: operation ? `${operation.command} / ${operation.phase}` : `${request.kind} / admission`,
-    command: operation?.invocation ? `px ${operation.invocation.command} ${operation.invocation.args.join(' ')}` : `px ${request.kind.split(':')[0]} ${request.missionId}`,
+    command: operation?.invocation ? `px ${operation.invocation.command} ${operation.invocation.args.join(' ')}`
+      : cliDisplay.get(request) ?? `px ${request.kind.split(':')[0]} ${request.missionId}`,
     output: [], ...recorded, ...(operation === null ? { launched: false } : {}),
     diagnostics: [error.message, ...(recorded.diagnostics ?? [])],
     cause: recorded.cause ?? refusalCause(operation !== null, error),

@@ -105,7 +105,7 @@ function gutterColor(card: MissionCardFacts): 'green' | 'red' | 'yellow' | 'blue
 function ReviewProgressLines({ card, width }: { card: MissionCardFacts; width: number }): React.ReactElement | null {
   const progress = card.reviewProgress;
   if (!progress) { return null; }
-  const approvals = `${progress.requiredApprovals}/${progress.requiredApprovals} approval${progress.requiredApprovals === 1 ? '' : 's'}`;
+  const approvals = `${progress.requiredApprovals} approval${progress.requiredApprovals === 1 ? '' : 's'} required`;
   const contribution = progress.classifierContribution;
   return <>
     <Text wrap="truncate-end" color="cyan">{truncate(`R${progress.round} · ${approvals} · independent ${progress.independentAvailable}`, width)}</Text>

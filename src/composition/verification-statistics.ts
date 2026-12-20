@@ -10,10 +10,8 @@ import { SqliteOperationalHistoryRepository } from '../adapters/sqlite/operation
 import { SqliteWorkflowOperationStore, workflowOperationCollectionDefects } from '../adapters/sqlite/workflow-operation-store.js';
 import { SqliteBoardLaneEventRepository } from '../adapters/sqlite/board-lane-event-repository.js';
 import { retainedRepositoryRunRecords } from '../adapters/filesystem/run-history-store.js';
-import { repositoryIdentityFromWorktrees } from '../adapters/git/repository-identity.js';
-import { canonicalMissionRepositoryKey } from '../adapters/filesystem/mission-repository-key.js';
 import { snapshotWorktreeTopology } from '../adapters/git/worktree.js';
-import { createMissionTerminalCapability } from './mission-terminal-capability.js';
+import { createMissionTerminalCapability, resolveMissionRepository } from './mission-terminal-capability.js';
 import type { MissionTerminalCapability } from '../application/ports/mission-terminal.js';
 import type { BoardLaneEventEntry, OperationalHistoryRepository, ReboundRepairHistoryEntry } from '../application/ports/operation-history.js';
 import type { WorkflowOperation } from '../domain/workflow-operation.js';
@@ -89,7 +87,8 @@ export function createVerificationStatisticsReader(root: string, configuration?:
   return verificationStatisticsReader(async (requestedMissions, flowRunMissions) => {
     const { db } = await initOperatorState({ configuration });
     const topology = snapshotWorktreeTopology({ cwd: root });
-    const { id: repositoryId, historyRoot } = repositoryIdentityFromWorktrees(root, topology.repositoryWorktrees());
+    const repository = resolveMissionRepository(root, topology.repositoryWorktrees());
+    const { id: repositoryId, root: historyRoot } = repository;
     const historyRepo = new SqliteOperationalHistoryRepository(db);
     const missionStore = createMissionStore(db);
     const actionMissions = requestedMissions ?? new Set(
@@ -113,7 +112,7 @@ export function createVerificationStatisticsReader(root: string, configuration?:
     return { repositoryId, history, operations, lifecycle, reboundRepairs,
       runs: retainedRepositoryRunRecords(root, historyRoot), policyValues: policy.values, flowPolicy: policy.flow,
       flowLaunchHistory: await retainedFlowRunRecords(createMissionTerminalCapability(root, configuration ?? DEFAULT_CONFIGURATION,
-        mission => topology.resolveWorktree(mission), { root: historyRoot, id: repositoryId, key: canonicalMissionRepositoryKey(historyRoot) }),
+        mission => topology.resolveWorktree(mission), repository),
       flowMissions, historyRepo, repositoryId, operations, lifecycle),
       repositoryDiagnostics: workflowOperationCollectionDefects(operationHistory.unreadableRowCount) };
   });

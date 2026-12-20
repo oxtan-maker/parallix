@@ -58,6 +58,7 @@ function isStableFixtureRead(args: string[]): boolean {
     const query = operands.join(' ');
     return query === '--git-dir' || query === '--absolute-git-dir'
       || query === '--git-common-dir' || query === '--show-toplevel'
+      || query === '--path-format=absolute --git-common-dir'
       || query === '--path-format=absolute --git-dir --git-common-dir'
       || query === '--git-path integration-verification-proof.json'
       || (operands.length === 2 && operands[0] === '--git-path' && operands[1].startsWith('logs/refs/heads/'))
@@ -93,9 +94,15 @@ function isStableFixtureRead(args: string[]): boolean {
  * expensive. Refs, worktree state, proof contents, and mutations stay live.
  */
 export function reuseFixtureGitReads(t: TestContext, ...checkouts: string[]): void {
+  const mock = t.mock.method(childProcess, 'spawnSync', fixtureGitReader(checkouts));
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+
+export function fixtureGitReader(checkouts: string[]) {
   const spawn = childProcess.spawnSync;
   const reads = new Map<string, { anchor: string; result: ReturnType<typeof spawn> }>();
-  const mock = t.mock.method(childProcess, 'spawnSync', (...call: Parameters<typeof spawn>) => {
+  return (...call: Parameters<typeof spawn>) => {
     const [command, args, options] = call;
     if (command !== 'git' || !Array.isArray(args) || options?.encoding !== 'utf8') { return spawn(...call); }
     const checkout = args[0] === '-C' ? args[1] : options.cwd;
@@ -112,7 +119,5 @@ export function reuseFixtureGitReads(t: TestContext, ...checkouts: string[]): vo
     const result = spawn(...call);
     if (result.status === 0) { reads.set(key, { anchor, result: { ...result } }); }
     return result;
-  });
-  syncBuiltinESMExports();
-  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  };
 }

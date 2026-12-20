@@ -74,6 +74,9 @@ export function settledTestsRuns(scope: GateEvidenceScope, startRows: readonly O
 export function testsRunsForChanges(runs: readonly SettledTestsRun[], checkout: GateCheckout | undefined,
   rounds: readonly ReviewRound[], identity: ChangeIdentityPort | undefined, targetBranch?: string, receiptId?: string): readonly SettledTestsRun[] {
   if (runs.length === 0 || !identity) { return []; }
+  // The scoped start/outcome join already identified this receipt. Only
+  // other runs need a patch comparison against the live checkout.
+  if (runs.every(run => run.id === receiptId)) { return runs; }
   const latest = rounds.at(-1);
   const target = targetBranch ?? latest?.subject.change.targetBranch;
   const current = target && checkout?.kind === 'present' ? identity.changeIdentity(checkout.revision, target) : null;

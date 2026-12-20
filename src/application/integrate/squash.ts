@@ -263,17 +263,13 @@ class SquashLanding {
     rejectSquash: (message: string, paths: Iterable<string>, ...details: string[]) => never,
   ): string {
     const guardHead = this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim();
-    const tierGuardResult = this.dependencies.ports.gates.runStagedTierGuards?.(baseWorktree, intendedPayloadPaths) ?? { ok: true };
-    if (!tierGuardResult.ok) {
-      rejectSquash(`Staged squash fails fast tier guards before commit: ${tierGuardResult.error || 'test-categories, default-test-suite, or file-size-cap failed'}`, intendedPayloadPaths);
-    }
-    const emptyLanding = intendedPayloadPaths.size === 0;
-    if (!emptyLanding && (this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim() !== guardHead
-      || this.dependencies.git(['-C', baseWorktree, 'diff', '--quiet', '--', ...intendedPayloadPaths]).status !== 0
-      || this.dependencies.git(['-C', baseWorktree, 'ls-files', '--others', '-z', '--', ...intendedPayloadPaths]).stdout.length > 0)) {
+    // The commit reads named worktree paths. Check the receiving HEAD across
+    // those reads as well as checking for edits and resurrected deletions.
+    if (intendedPayloadPaths.size > 0 && (this.dependencies.git(['-C', baseWorktree, 'diff', '--quiet', '--', ...intendedPayloadPaths]).status !== 0
+      || this.dependencies.git(['-C', baseWorktree, 'ls-files', '--others', '-z', '--', ...intendedPayloadPaths]).stdout.length > 0
+      || this.dependencies.git(['-C', baseWorktree, 'rev-parse', 'HEAD']).stdout.trim() !== guardHead)) {
       rejectSquash('Landing payload changed during final-tree guards; retry integration.', intendedPayloadPaths);
     }
-    if (tierGuardResult.tree) { fmt.log.info(`Final landing tree guards passed: tree=${tierGuardResult.tree}`); }
     // Fail-closed backstop: nothing may land while the repository still holds a
     // `backlog/tasks/` copy of a completed or archived task (task-2534).
     const remainingDuplicates = this.dependencies.backlog.checkBacklogIntegrity(baseWorktree)

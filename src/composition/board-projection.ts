@@ -1,7 +1,8 @@
+import { createBoardVerification } from './board-verification.js';
 import { createHumanReviewEpisodeReader, createMissionCohortMetadataReader, createReboundRepairReader, createWorkflowReturnReader } from '../adapters/review/review-statistics-evidence.js';
 import { FLOW_LAUNCH_EVENT_TYPES } from '../application/run-launch-history.js';
 import { SqliteWorkflowOperationStore, workflowOperationCollectionDefects } from '../adapters/sqlite/workflow-operation-store.js';
-import { createMissionTerminalCapability } from './mission-terminal-capability.js';
+import { createMissionTerminalCapability, resolveMissionRepository } from './mission-terminal-capability.js';
 import { retainedRepositoryRunRecords } from '../adapters/filesystem/run-history-store.js';
 import { configuredVerificationProjectionPolicy, retainedFlowRunRecords } from './verification-statistics.js';
 import { failedExecution, type ProviderExecutionReader } from '../application/projections/provider-execution.js';
@@ -45,11 +46,7 @@ import { SqliteReviewProjectionReader } from '../adapters/sqlite/review-projecti
 import { loadEffectiveConfig, resolveReviewActionLimit } from '../adapters/config/product-config.js';
 import { parseReviewAction } from '../application/review-action-history.js';
 import { REVIEW_ACTION_STARTED_EVENT, type ReviewActionStarted } from '../application/ports/review-action-history.js';
-import { SqliteIntegrationValidationReader } from '../adapters/sqlite/integration-validation-reader.js';
-import { VerificationGateEvidenceReader } from '../adapters/verification/gate-evidence-reader.js';
-import { VerificationGateObserver } from '../application/projections/gate-observation.js';
 import type { GateEvidenceReader } from '../application/ports/gate-evidence.js';
-import { createBoardPolicyPreview } from './review-start-observation.js';
 import { bindBoardReviewEntryAvailability } from './review-entry-availability.js';
 
 export interface BoardProjectionCompositionDeps {
@@ -84,7 +81,7 @@ export interface BoardProjectionCompositionDeps {
   /** Provider observation boundary; defaults to the repository's retained execution evidence. */
   readonly providerExecution?: ProviderExecutionReader;
   /** Authoritative workflow ownership and liveness facts for Review recovery. */
-  readonly reviewExecution?: import('../application/projections/review-liveness.js').ReviewLivenessReader;
+  readonly reviewExecution?: import('./review-liveness.js').ReviewExecutionReader;
   /** Verification evidence boundary; defaults to proofs, failure evidence and validation history. */
   readonly gateEvidence?: GateEvidenceReader;
 }
@@ -295,21 +292,6 @@ function createMetricsReadSession(deps: BoardProjectionCompositionDeps) {
     reset: () => { historyRows = null; laneRows = null; usageRows = null; historyByMission = null; scopedHistory.clear(); } };
 }
 
-function createBoardGateEvidence(
-  deps: BoardProjectionCompositionDeps,
-  resolveWorktree: (missionId: Mission['id']) => string | null,
-): GateEvidenceReader {
-  if (deps.gateEvidence) { return deps.gateEvidence; }
-  const validations = deps.database ? new SqliteIntegrationValidationReader(deps.database) : null;
-  return new VerificationGateEvidenceReader({
-    gitRunner: deps.gitFn ?? undefined,
-    configuration: deps.configuration,
-    resolveWorktree,
-    integrationValidation: validations ? mission => validations.read(mission) : null,
-    isProcessAlive: processLivenessProbe,
-  });
-}
-
 /**
  * The one verification input population a board build reads: the breakdown owns
  * every retained agent run in this repository, open or historical, while only
@@ -390,27 +372,28 @@ function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherPro
   const missionWorktree = (id: MissionId) => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null;
   const changeIdentityForMission = (id: MissionId) => changeIdentity.forRebaseCheckout(() => missionWorktree(id));
   const completedMissionRetentionDays = loadEffectiveConfig(deps.rootDir).adapters.web.completedMissionRetentionDays;
-  const gateEvidence = createBoardGateEvidence(deps,
-    mission => topology?.resolveWorktree(mission, { cwd: deps.rootDir }) ?? null);
-  const gates = new VerificationGateObserver(gateEvidence);
+  const verification = createBoardVerification(deps, missionWorktree, path => topology?.headForWorktree(path) ?? null);
   let terminal: ReturnType<typeof createMissionTerminalCapability> | undefined;
   const missionTerminal = () => terminal ??= createMissionTerminalCapability(deps.rootDir,
-    deps.configuration ?? DEFAULT_CONFIGURATION, mission => topology?.resolveWorktree(mission) ?? null);
+    deps.configuration ?? DEFAULT_CONFIGURATION, mission => topology?.resolveWorktree(mission) ?? null,
+    topology?.repositoryWorktrees().length ? resolveMissionRepository(deps.rootDir, topology.repositoryWorktrees()) : undefined);
+  const { reviewExecution } = deps;
   const builder = new BoardProjectionBuilder(
     missions,
     new ConcreteReviewReadAdapter({
       missionStore: deps.missionStore,
       projectionReader: deps.database ? new SqliteReviewProjectionReader(deps.database) : null,
     }),
-    gates,
+    verification.gates,
     createBoardAgentReader(deps, launcherProbe, currentWork, runningSessions.detect),
     new ConcreteGitReadAdapter({ rootDir: deps.rootDir, repositoryId: deps.repositoryId, gitRunner: deps.gitFn ?? undefined }),
     new ConcreteOperationLogReadAdapter({ historyRepo: deps.historyRepo }),
     {
       workflowOperations,
-      reviewExecution: deps.reviewExecution,
+      reviewExecution: reviewExecution && ((slug, refresh) => reviewExecution(slug, refresh,
+        topology?.repositoryWorktrees().length ? mission => missionTerminal().history(mission) : undefined)),
       freshReviewCard,
-      policyPreview: createBoardPolicyPreview(deps, missionWorktree, path => topology?.headForWorktree(path) ?? null),
+      policyPreview: verification.policyPreview,
       reviewEntryBlock: bindBoardReviewEntryAvailability(missionWorktree, {
         configuration: deps.configuration, gitFn: deps.gitFn ?? undefined, launcherProbe, changeIdentityForMission,
         headForWorktree: path => topology?.headForWorktree(path) ?? null,
@@ -429,7 +412,7 @@ function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherPro
         missionReader.reset();
         metricsSession.reset();
         if (scope === 'historical') { return; }
-        gateEvidence.beginRead?.();
+        verification.beginRead();
         changeIdentity.beginRead();
         runningSessions.beginRead();
       },

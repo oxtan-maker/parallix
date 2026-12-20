@@ -57,9 +57,8 @@ export async function closeApprovedTestsRepair(ports: Pick<IntegrateWorkflowPort
     summary: `Integration gate ${repair.failedGate.key} failed. Repair changed ${slug} from ${approvedRevision} to ${revision}, which requires a fresh review.`,
     executionContext, missionStore: missionServices.store });
   if (!invalidation?.ok) { throw new Error(invalidation?.errors.join('; ') || 'Approval withdrawal failed.'); }
-  const checkout = ports.gates.resolveIntegrationVerificationWorktree(slug, { baseWorktree: executionContext.baseWorktree });
   // The repair changed the approved candidate. Its integration verdict remains a later policy action.
-  if (!await recordChangedRepairReview(slug, missionServices, ports, round, checkout, repair.testedRevision, revision)) {
+  if (!await recordChangedRepairReview(slug, missionServices, ports, round, executionContext.missionWorktree, repair.testedRevision, revision)) {
     throw new Error(`Could not open review for the repaired revision of ${slug}.`);
   }
 }
