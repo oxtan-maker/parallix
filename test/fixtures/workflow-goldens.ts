@@ -34,6 +34,8 @@ export interface GoldenCall {
   codexRollout?: readonly unknown[];
   stderr?: string;
   quotaReset?: string;
+  /** Launch through the real Pi worker instead of replaying scripted commands. */
+  pi?: true;
 }
 
 export const author = [

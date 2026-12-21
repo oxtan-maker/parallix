@@ -68,6 +68,22 @@ export type PiSessionOptions = {
 
 export type PiSessionFactory = (options: PiSessionOptions) => Promise<{ session: PiSession; modelFallbackMessage?: string }>;
 
+/** Oldest SDK whose sessions compact before a tool result can exhaust the reply budget. */
+export const PI_SDK_MINIMUM = [1, 10, 0] as const;
+export const PI_SDK_RANGE = '^1.10.0';
+
+/** Refuse an SDK the adapter cannot run correctly before any session opens. */
+export function assertSupportedPiSdk(loaded: string | null): string {
+  // A caret range admits stable releases only; build metadata is harmless,
+  // but a prerelease suffix must not pass as the declared stable SDK.
+  const parts = loaded?.match(/^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/)?.slice(1).map(Number);
+  const supported = parts !== undefined && parts[0] === PI_SDK_MINIMUM[0]
+    && (parts[1] > PI_SDK_MINIMUM[1] || parts[1] === PI_SDK_MINIMUM[1] && parts[2] >= PI_SDK_MINIMUM[2]);
+  if (loaded !== null && supported) { return loaded; }
+  throw new Error(`Pi SDK ${loaded ?? '(unknown version)'} is not supported; px needs @earendil-works/pi-coding-agent ${PI_SDK_RANGE}. `
+    + 'Upgrade the package that provides it, for example: npm install -g @earendil-works/pi-coding-agent@latest');
+}
+
 export interface PiSdk {
   createAgentSession: PiSessionFactory;
   SessionManager: {

@@ -26,10 +26,14 @@ function localCommand(file: string, args: string[], gates: readonly string[]): v
     }
     return;
   }
+  // The Pi worker runs the reviewer's scripted bash tool call.
+  if (process.argv[2] === '--pi-session-worker' && (file === 'bash' || file === '/bin/bash') && args[0] === '-c') { return; }
   if (file === 'bash') {
     const [option, script, name, gate] = args;
     if (option === '-lc' && [':', setupHook, failedHook, 'bash hello.sh', './scripts/e2e-pre-commit-hook.sh', './scripts/e2e-post-integrate-hook.sh'].includes(script)) { return; }
     if (option === '-c' && [':', 'true', 'bash hello.sh'].includes(script)) { return; }
+    // The real Pi launcher measures its worker's CPU through this wrapper.
+    if (option === '-c' && name === 'px-run-cpu' && args[4] === process.execPath && args[5] === process.argv[1]) { return; }
     const timer = `TIMEFORMAT='%U %S'; { time bash -c "$1" 3>&- 4>&- 2>&5 5>&-; } 5>&2 2>&4`;
     const timedGate = script === timer || script === 'read -r admission <&3 || exit 125; ' + timer;
     if (option === '-c' && name === 'gate' && timedGate && (gate === ':' || gates.includes(gate))) { return; }
@@ -40,6 +44,8 @@ function localCommand(file: string, args: string[], gates: readonly string[]): v
 // Async spawn, exec, execFile and fork converge here. Sync launches go through
 // their own bindings. Install before loading the production CLI module graph.
 export function guardWorkflowCalls(gates: readonly string[] = [], registry?: string) {
+  // Only the Pi worker may reach the scripted loopback provider, on its one declared port.
+  const piLoopback = process.argv[2] === '--pi-session-worker' ? process.env.PARALLIX_TEST_PI_LOOPBACK : undefined;
   function scopedPs(file: string, args: string[]): string[] {
     if (!registry || file !== 'ps' || args.length !== 2 || args[0] !== '-eo' || args[1] !== 'pid=,etimes=,args=') { return args; }
     if (fs.existsSync(registry + '.unavailable')) { return ['--invalid-process-table-probe']; }
@@ -100,11 +106,15 @@ export function guardWorkflowCalls(gates: readonly string[] = [], registry?: str
   Socket.prototype.connect = new Proxy(Socket.prototype.connect, {
     apply(target, receiver, args) {
       const endpoint = Array.isArray(args[0]) ? args[0][0] : args[0];
-      if (typeof endpoint === 'string' ? !endpoint.startsWith('/') : !endpoint?.path || endpoint.port !== undefined) { undeclared('outbound TCP'); }
+      const loopback = typeof endpoint === 'object' && endpoint !== null && piLoopback !== undefined
+        && String(endpoint.port) === piLoopback && endpoint.host === '127.0.0.1';
+      if (!loopback && (typeof endpoint === 'string' ? !endpoint.startsWith('/') : !endpoint?.path || endpoint.port !== undefined)) { undeclared('outbound TCP'); }
       return Reflect.apply(target, receiver, args);
     },
   });
-  globalThis.fetch = leadDecision;
+  const providerFetch = globalThis.fetch;
+  globalThis.fetch = (endpoint, init) => piLoopback !== undefined && String(endpoint instanceof Request ? endpoint.url : endpoint).startsWith(`http://127.0.0.1:${piLoopback}/`)
+    ? providerFetch(endpoint, init) : leadDecision(endpoint, init);
 }
 
 // Use real pipes and process termination. No provider executable is on PATH.

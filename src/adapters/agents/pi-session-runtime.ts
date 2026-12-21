@@ -1,5 +1,6 @@
 import { failureReason, failureReasonFromCause, recognizedFailureReason, StructuredFailure } from '../../domain/failure-reason.js';
 import { splitProviderModel } from '../../domain/agents.js';
+import { importSupportedPiSdk } from './pi-sdk-loader.js';
 import type { PiSdk, PiSessionFactory, PiSessionOptions, PiModel, PiModelRegistry, PiModelRegistryConstructor, PiStats, PiSession, PiStreamEvent, PiMessage } from './pi-sdk-types.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
@@ -22,11 +23,12 @@ const PI_OBSERVATION_MIN_INTERVAL_MS = 500;
 // Lazily-loaded SDK, using native dynamic import to avoid startup cost.
 // Import cost and SDK-owned ambient configuration are isolated in the worker.
 let _sdk: PiSdk | null = null;
+let _sdkVersion: string | null = null;
 let _sdkImport: Promise<PiSdk> | null = null;
 function sdkImport(): Promise<PiSdk> {
   if (_sdkImport) { return _sdkImport; }
-  const pending: Promise<PiSdk> = (new Function('p', 'return import(p)') as (specifier: string) => Promise<PiSdk>)('@earendil-works/pi-coding-agent')
-    .then((mod: PiSdk) => { _sdk = mod; return mod; })
+  const pending: Promise<PiSdk> = importSupportedPiSdk()
+    .then(({ sdk, version }) => { _sdkVersion = version; _sdk = sdk; return sdk; })
     .catch((err: unknown) => { _sdkImport = null; throw err; });
   _sdkImport = pending;
   return pending;
@@ -330,6 +332,7 @@ async function runPiSession(
   watchdog: ReturnType<typeof createOutputWatchdog>, renderer: AgentStreamRenderer,
   attempts: number, startedAt: string, usage: { baseline: PiStats | null },
   onObserved?: (_observation: PiWorkerObservation) => void, interruptSignal?: AbortSignal,
+  onSessionCreated?: () => void,
 ) {
   const state: PiRunState = { assistantText: '', settleError: null };
   let session: PiSession | null = null;
@@ -337,6 +340,7 @@ async function runPiSession(
   let prompting: Promise<void> | null = null;
   try {
     const created = await createSession(sdkOptions);
+    onSessionCreated?.();
     session = created.session;
     if (sdkOptions.resourceLoader) { assertPiBinding(sdkOptions.model, session.model); }
     const observations = publishSessionStart(created, session, usage, onObserved, renderer);
@@ -359,10 +363,11 @@ async function runPiAttempts(
   createSession: PiSessionFactory, sdkOptions: PiSessionOptions, prompt: string, watchdog: ReturnType<typeof createOutputWatchdog>,
   renderer: AgentStreamRenderer, maxTransientRetries: number, startedAt: string, resume: boolean,
   onObserved?: (_observation: PiWorkerObservation) => void, interruptSignal?: AbortSignal,
+  onSessionCreated?: () => void,
 ) {
   const usage: { baseline: PiStats | null } = { baseline: resume ? null : {} };
   for (let attempts = 0; ; attempts += 1) {
-    const result = await runPiSession(createSession, sdkOptions, prompt, watchdog, renderer, attempts, startedAt, usage, onObserved, interruptSignal);
+    const result = await runPiSession(createSession, sdkOptions, prompt, watchdog, renderer, attempts, startedAt, usage, onObserved, interruptSignal, onSessionCreated);
     if (attempts >= maxTransientRetries || !isTransientPiFailure(result) || result.status === 0) { return result; }
     renderer.render([{ kind: 'activity', label: 'retrying', message: `↻ retry ${attempts + 1}/${maxTransientRetries} · ${result.stderr}` }]);
   }
@@ -440,8 +445,16 @@ export async function runPiSdk(request: {
   const watchdog = createOutputWatchdog(request.noOutputWatchdog, { command: 'pi', args: [] });
   try {
     const sdk = await loadSdk();
+    let versionRendered = false;
+    const renderSdkVersion = () => {
+      if (_sdkVersion && !versionRendered) {
+        versionRendered = true;
+        renderer.render([{ kind: 'diagnostic', text: `· Pi SDK ${_sdkVersion}`, isError: false }]);
+      }
+    };
     if (request.previousModelOnly) {
       const previous = await previousPiModel(sdk, request.worktree, request.sessionId);
+      renderSdkVersion();
       const { stats: _stats, ...result } = piResult(null, { assistantText: '', settleError: null }, null, 0, startedAt);
       return { ...result, model: previous?.id, provider: previous?.provider ?? 'pi' };
     }
@@ -452,7 +465,7 @@ export async function runPiSdk(request: {
     const options = await createSdkSessionOptions(sdk, request.worktree, manager, request.model ?? null, request.replicaModels);
     const result = await runPiAttempts(_createAgentSession || sdk.createAgentSession, options, request.prompt,
       watchdog, renderer, request.maxTransientRetries ?? 1, startedAt, request.resume ?? false,
-      request.onObserved, request.interruptSignal);
+      request.onObserved, request.interruptSignal, renderSdkVersion);
     renderPiResult(renderer, result);
     const { stats: _stats, ...launchResult } = result;
     return launchResult;

@@ -5,8 +5,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { flushCompileCache } from 'node:module';
+import { flushCompileCache, registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import childProcess from 'node:child_process';
+import { startPiAgent } from '../../src/adapters/agents/pi.js';
 import { setCommandPathProbe, setLauncherHealthProbe, setWorkflowLaunchPort } from '../../src/adapters/agents/agents.js';
 import { __setSpawnAndTeeForTest, codexHomeRoot, startCodexDraftAgent } from '../../src/adapters/agents/codex.js';
 import { fixtureGitReader } from './git-repository.js';
@@ -26,6 +28,13 @@ const registry = scoped ? path.join(process.env.PARALLIX_HOME!, 'workflow-pids')
 if (registry) { fs.appendFileSync(registry, process.pid + '\n'); }
 guardWorkflowCalls(JSON.parse(process.env.PARALLIX_TEST_LOCAL_GATES ?? '[]'), registry);
 pausePreparation();
+// An isolated external SDK stands in for the one an installed worker resolves,
+// so the worker's real import and version admission run against it.
+const piPeer = process.env.PARALLIX_TEST_PI_PEER;
+if (piPeer) {
+  registerHooks({ resolve: (specifier, context, next) => next(specifier === '@earendil-works/pi-coding-agent'
+    ? pathToFileURL(path.join(piPeer, 'index.js')).href : specifier, context) });
+}
 setCommandPathProbe(() => '/scripted-agent');
 setLauncherHealthProbe(() => ({ ok: true }));
 setWorkflowLaunchPort(input => {
@@ -104,6 +113,7 @@ setWorkflowLaunchPort(input => {
       }
     }
     if (!call.pauseBeforeCommands) { runCommands(); }
+    if (call.pi) { return startPiAgent(input); }
     if (call.launchError) { return { result: { status: null, error: new Error(call.launchError) } }; }
     if (call.claudeStream) {
       assert.equal(call.agent, 'claude');
@@ -139,6 +149,9 @@ setWorkflowLaunchPort(input => {
     return { result };
   }, env?.FORGEJO_USER);
 });
+
+// A pooled custom review needs the production launcher, which a scripted port replaces.
+if (process.env.PARALLIX_TEST_REAL_PI === '1') { setWorkflowLaunchPort(null); }
 
 // In this disposable CLI only, let a second real writer finish between the
 // list read and the edit. Preserve the actual snapshot, validation and save.

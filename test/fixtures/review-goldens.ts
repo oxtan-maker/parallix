@@ -72,6 +72,12 @@ export const reviewGoldens = {
   }, approve],
   prepare: [...goldens.greeting, implementation],
   manual: [{ ...implementation, exit: 1 }],
+  legacyPi: [implementation, { ...silent, pi: true }],
+  compactedPi: [implementation, { ...silent, pi: true }],
+  replicaPi: [{ ...implementation, exit: 1 }],
+  resumePi: [{ ...implementation, pi: true, px: [] }, reviewer('codex', findings), { ...repairInterrupted, pi: true, exitExecutor: false }, approve],
+  markerRepairs: [{ ...implementation, exit: 1 }],
+  lengthPi: [implementation, { ...silent, pi: true }, { ...silent, pi: true }, { ...silent, pi: true }],
   noVerdict: [implementation, silent, silent, silent, reviewer('custom', approval('custom'))],
   stale: [implementation, approve, {
     ...reviewer('codex',

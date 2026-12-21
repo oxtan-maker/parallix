@@ -81,13 +81,15 @@ Pi requires separate setup for local model support since it does not include bui
 ### Installation
 
 ```sh
-npm install -g @earendil-works/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent@latest
 ```
 
-Verify installation:
+Parallix supports Pi `^1.10.0`. It refuses an older SDK, such as 0.80.6, before
+opening a session, and the error names the version it found. Upgrade with the
+same command, then verify:
 ```sh
 pi --version
-# → 0.80.6 (or newer)
+# → 1.10.0 (or newer)
 ```
 
 ### Local Model Configuration

@@ -14,18 +14,21 @@ import { runGit } from './e2e-lifecycle-fixture.js';
 import { reviewGoldens, slug } from './review-goldens.js';
 import { scriptedWorkflow, type Scenario } from './workflow-scenario.js';
 
-export function reviewWorkflow(script: keyof typeof reviewGoldens, exercise: (scenario: Scenario) => void | Promise<void>) {
+export function reviewWorkflow(script: keyof typeof reviewGoldens, exercise: (scenario: Scenario) => void | Promise<void>,
+  // Runs before the Mission worktree exists, so repository configuration reaches it.
+  configure?: (scenario: Scenario) => void | Promise<void>) {
   return scriptedWorkflow(script, reviewGoldens[script], async scenario => {
     scenario.worker.env.PARALLIX_TEST_SCOPE_PROCESS_TABLE = '1';
     scenario.worker.env.PARALLIX_TEST_GIT_READ_ROOTS = JSON.stringify([scenario.repoRoot, scenario.worktreePath(slug)]);
     if (script !== 'prepare') {
-      const reviewers = script === 'noVerdict' ? ['custom'] : ['codex', 'custom'];
+      const reviewers = ['noVerdict', 'legacyPi', 'compactedPi', 'replicaPi', 'lengthPi'].includes(script) ? ['custom'] : ['codex', 'custom'];
       if (['colliding', 'splitDecision', 'replay'].includes(script)) { reviewers.push('claude'); }
       configureAgents(scenario.repoRoot, ['custom'], reviewers);
+      await configure?.(scenario);
       await seedRefinedMission(scenario, slug, author);
     }
     await exercise(scenario);
-  }, { reusableVerification: true });
+  }, { reusableVerification: true, timeoutMs: 60000 });
 }
 
 export const draft = ['draft', slug, '--agent', 'custom'];

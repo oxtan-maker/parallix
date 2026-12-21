@@ -1,6 +1,6 @@
 {
   "name": "@magnusekdahl/parallix",
-  "version": "1.5.800",
+  "version": "1.5.801",
   "description": "Local-first workflow and trust layer for AI coding agents — isolated Git worktree missions, separate code review, repository-owned verification, Linux confinement, and human-owned merges",
   "license": "AGPL-3.0-or-later",
   "private": false,
@@ -79,7 +79,7 @@
     "docs:velocity:verify": "tsx scripts/docs-velocity-render.ts --verify"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "^0.80.6 || ^1.0.2"
+    "@earendil-works/pi-coding-agent": "^1.10.0"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
@@ -91,7 +91,7 @@
     "undici": "8.12.3"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.0.2",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@types/node": "^26.6.2",
     "@types/react": "^19.2.14",
     "@types/react-dom": "19.2.7",

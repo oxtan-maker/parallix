@@ -113,16 +113,18 @@ three newest managed snapshots after each new one is written.
 ## Optional agent SDK: `@earendil-works/pi-coding-agent`
 
 The pi coding-agent SDK used to be a hard `dependency`. It is loaded through an
-opaque dynamic import (`src/adapters/agents/pi.ts`), so esbuild cannot
+opaque dynamic import (`src/adapters/agents/pi-session-runtime.ts`), so esbuild cannot
 inline it and it is **not** part of the bundle; shipping it as a dependency only
 pulled ~140 transitive packages — and their published advisories — into every
 install without putting a single byte into the payload.
 
 It is now an **optional peer dependency**. This matches how every other agent
 family already works: Parallix resolves an external agent runtime rather than
-vendoring it. The supported SDK ranges are `^0.80.6` and `^1.0.2`; new
-installations should use Pi 1.0.2 or later, which includes the upstream
-`brace-expansion` fix without a local install repair.
+vendoring it. The supported SDK range is `^1.10.0`. Earlier SDKs, including
+0.80.6, can let a tool result push a session past its context reserve and
+exhaust the reply budget before compaction, so the Pi worker refuses them
+before it opens a session. Upgrade with
+`npm install -g @earendil-works/pi-coding-agent@latest`.
 
 **If you use the `pi` implementer family**, install the SDK yourself:
 
