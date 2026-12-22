@@ -3,12 +3,12 @@ import { failureReason, recognizedFailureReason } from '../../domain/failure-rea
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import type { GitOptions, GitResult } from '../git/git.js';
 import { git } from '../git/git.js';
-import { getPrimaryBranch } from '../filesystem/mission-utils.js';
+import { extractSlugFromBranch, getPrimaryBranch } from '../filesystem/mission-utils.js';
 import { resolveForgejoAuth, resolveForgejoUser } from './forgejo-auth.js';
 import { forgejoApi } from './forgejo-api.js';
 import type { ForgejoApiCall, ForgejoLogFn, ForgejoPrLookupFailure, ForgejoPullRequest } from './forgejo-types.js';
 import * as fmt from '../../application/presentation/cli-format.js';
-import { authenticatedReviewUrl, getPrNumber, isApiErrorResult } from './forgejo-pr.js';
+import { authenticatedReviewUrl, getPrNumber, isApiErrorResult, resolvePrBase } from './forgejo-pr.js';
 
 /**
  * Injectable git seams for the review remote. Declaring them as ports keeps the
@@ -649,6 +649,7 @@ function syncMergedBranchRef(
 function verifyMergeState(
   prNumber: number,
   branch: string,
+  expectedBase: string,
   mergedCommit: string,
   token: string,
   ports: ReturnType<typeof syncMergedPorts>,
@@ -664,7 +665,8 @@ function verifyMergeState(
   const baseSha = pr.base ? pr.base.sha : null;
   const headSha = pr.head ? pr.head.sha : null;
   const shaMatch = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b && (a === b || b.startsWith(a)));
-  if (shaMatch(baseSha, mergedCommit) && shaMatch(headSha, mergedCommit)) {
+  const baseMatches = shaMatch(baseSha, mergedCommit);
+  if (baseMatches && shaMatch(headSha, mergedCommit)) {
     log(`PR #${prNumber} (${branch}): confirmed head/base match ${mergedCommit} (already merged)`);
     return { ok: true };
   }
@@ -675,6 +677,8 @@ function verifyMergeState(
     prNumber,
     statusCode,
     expected: mergedCommit,
+    raw: baseMatches ? undefined
+      : `PR base mismatch for #${prNumber}: actual branch ${pr.base?.ref || '(unknown)'} at ${baseSha || '(unknown)'}, expected branch ${expectedBase} at ${mergedCommit}.`,
     baseSha,
     headSha
   };
@@ -687,6 +691,7 @@ function verifyMergeState(
 function recordForgejoMerge(
   prNumber: number,
   branch: string,
+  expectedBase: string,
   mergedCommit: string,
   token: string,
   ports: ReturnType<typeof syncMergedPorts>
@@ -704,7 +709,7 @@ function recordForgejoMerge(
     return { ok: false, error: 'merge-api-failed', prNumber, statusCode: mergeResult.statusCode };
   }
   log(`PR #${prNumber} (${branch}): received ${mergeResult.statusCode}${mergeResult.statusCode === 405 ? ' Method Not Allowed' : ' Conflict'}, verifying remote commit state...`);
-  const verification = verifyMergeState(prNumber, branch, mergedCommit, token, ports, mergeResult.statusCode);
+  const verification = verifyMergeState(prNumber, branch, expectedBase, mergedCommit, token, ports, mergeResult.statusCode);
   return verification.ok ? null : verification;
 }
 
@@ -768,7 +773,39 @@ function deleteMergedBranch(prNumber: number, branch: string, token: string, por
   return branchDeleted;
 }
 
-function mergedBaseBranch(baseBranch: string | null, rootDir: string) { return baseBranch || resolvePrimaryBranchForSync(rootDir); }
+function reconcileOpenPrBase(
+  missionSlug: string | null,
+  prNumber: number,
+  expectedBase: string,
+  token: string,
+  ports: ReturnType<typeof syncMergedPorts>,
+): SyncMergedResult | null {
+  if (!missionSlug) { return null; }
+
+  const { rootDir, apiCall, configuration, log } = ports;
+  const endpoint = `/pulls/${prNumber}`;
+  const details = apiCall<ForgejoPullRequest>('GET', endpoint, token, undefined, { rootDir, configuration });
+  if (!details.ok || !details.data?.state) {
+    return { ok: false, error: 'pr-base-read-failed', prNumber, statusCode: details.statusCode };
+  }
+  if (details.data.state !== 'open') { return null; }
+
+  const actualBase = details.data.base?.ref;
+  if (!actualBase) {
+    return { ok: false, error: 'pr-base-read-failed', prNumber, raw: `PR #${prNumber} did not report its base branch.` };
+  }
+  if (actualBase === expectedBase) { return null; }
+
+  const update = apiCall<ForgejoPullRequest>('PATCH', endpoint, token, { base: expectedBase }, { rootDir, configuration });
+  if (!update.ok || update.data?.base?.ref !== expectedBase) {
+    return {
+      ok: false, error: 'pr-base-update-failed', prNumber, statusCode: update.statusCode,
+      raw: `PR #${prNumber}: Forgejo did not confirm the base change from ${actualBase} to ${expectedBase}.`,
+    };
+  }
+  log(`PR #${prNumber}: changed base from ${actualBase} to ${expectedBase}.`);
+  return null;
+}
 
 function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPorts = {}): SyncMergedResult {
   const ports = syncMergedPorts(options);
@@ -787,7 +824,7 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
     return { ok: false, error: 'missing-token' };
   }
 
-  const slug = branch.match(/^mission\/(task-\d+)/)?.[1] ?? null;
+  const slug = extractSlugFromBranch(branch, rootDir);
 
   const target = resolveSyncMergedPr(branch, token, slug, ports);
   if (!target.ok) {
@@ -804,7 +841,9 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   // branch (main) for normal missions but a feature branch (e.g. skunkworks) for
   // missions started from a feature branch. Pushing the squash commit anywhere
   // other than that base branch is a non-fast-forward and is rejected.
-  const primaryBranch = mergedBaseBranch(baseBranch, rootDir);
+  const landingBase = baseBranch || resolvePrBase(slug, resolvePrimaryBranchForSync(rootDir), rootDir);
+  const prBaseFailure = reconcileOpenPrBase(slug, prNumber, landingBase, token, ports);
+  if (prBaseFailure) { return prBaseFailure; }
   // Reconcile Forgejo's recorded base with the authoritative local base before
   // the landed commit is pushed (task-2520). Local base is the integration
   // authority; Forgejo is a review mirror. A rewritten or diverged local base
@@ -812,10 +851,10 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   // non-fast-forward and fails with `push-primary-failed`. Reconcile first so
   // that push is always a fast-forward (SC1 / SC2). Divergence with unique remote content is
   // refused before any force push (SC3).
-  const reconcileFailure = reconcileMergedBase(prNumber, branch, primaryBranch, token, ports);
+  const reconcileFailure = reconcileMergedBase(prNumber, branch, landingBase, token, ports);
   if (reconcileFailure) { return reconcileFailure; }
 
-  const pushFailure = pushLandedCommitToBase(prNumber, branch, primaryBranch, mergedCommit, {
+  const pushFailure = pushLandedCommitToBase(prNumber, branch, landingBase, mergedCommit, {
     forgejoUser, token, rootDir, configuration: ports.configuration,
     gitPush: ports.gitPush, gitFetch: ports.gitFetch,
     gitContainsCommit: ports.gitContainsCommit, log: ports.log
@@ -828,7 +867,7 @@ function syncMerged(branch: string, mergedCommit: string, options: SyncMergedPor
   });
   if (branchFailure) { return branchFailure; }
 
-  const mergeFailure = recordForgejoMerge(prNumber, branch, mergedCommit, token, ports);
+  const mergeFailure = recordForgejoMerge(prNumber, branch, landingBase, mergedCommit, token, ports);
   if (mergeFailure) { return mergeFailure; }
 
   const branchDeleted = deleteMergedBranch(prNumber, branch, token, ports);

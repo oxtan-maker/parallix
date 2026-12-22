@@ -2,6 +2,7 @@
 # published package is still built and installed with npm.
 overrides:
   cross-spawn@>=7.0.0 <7.1.0: ^7.1.0
+  es-toolkit@>=1.26.0 <1.53.1: ^1.53.1
   fast-uri@>=3.0.0 <3.1.9: ^3.1.9
   fast-uri@>=4.0.0 <4.2.3: ^4.2.3
   fastify@>=5.12.2 <5.12.6: ^5.12.6

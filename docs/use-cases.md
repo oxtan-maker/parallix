@@ -106,8 +106,9 @@ review is conditional on a reachable, configured provider.
 ### UC-9 — Start from the branch that contains the work
 
 For a developer already working on a feature branch, a new mission can retain
-that branch as its recorded base rather than silently assuming the primary
-branch.
+that branch as its recorded base. Forgejo pull requests target the recorded
+base. During integration, Parallix corrects the base of an open pull request
+before pushing the landed commit.
 
 **Confidence:** Confirmed. The normal primary-branch behavior remains the
 fallback when no feature base is in use.

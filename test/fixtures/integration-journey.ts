@@ -23,7 +23,7 @@ function delivery(s: Scenario, slug: string) {
 
 export type IntegrationJourney = ReturnType<typeof journey>;
 
-export function integration(slug: 'task-42' | 'px-0001', script: keyof typeof integrationGoldens, exercise: (s: IntegrationJourney) => void | Promise<void>) {
+export function integration(slug: 'task-42' | 'px-0001' | 'px-0101.01', script: keyof typeof integrationGoldens, exercise: (s: IntegrationJourney) => void | Promise<void>) {
   const calls = integrationGoldens[script];
   return scriptedWorkflow(script, calls, scenario => exercise(journey(scenario, slug)));
 }

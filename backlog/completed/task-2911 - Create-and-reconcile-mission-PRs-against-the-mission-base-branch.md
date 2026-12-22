@@ -1,8 +1,8 @@
 ---
 id: TASK-2911
 title: Create and reconcile mission PRs against the mission base branch
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-22 21:00'
 labels:
   - bug

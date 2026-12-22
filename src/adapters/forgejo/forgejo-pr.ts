@@ -1,7 +1,7 @@
 import type { ParallixConfiguration } from '../../application/ports/configuration.js';
 import { recognizedFailureReason } from '../../domain/failure-reason.js';
 import { spawnSync } from 'child_process';
-import { getPrimaryBranch, resolveMissionBaseBranch } from '../filesystem/mission-utils.js';
+import { extractSlugFromBranch, getPrimaryBranch, resolveMissionBaseBranch } from '../filesystem/mission-utils.js';
 import { getTaskImplementer, findTaskFile } from '../backlog/backlog.js';
 import * as fmt from '../../application/presentation/cli-format.js';
 import { DEFAULT_FORGEJO_USER, DISPOSITION_PATTERN, readToken, resolveAuthorizedApproverUser, resolveForgejoAuth, resolveForgejoHome, resolveForgejoSettings, resolveForgejoUser } from './forgejo-auth.js';
@@ -242,13 +242,8 @@ function resolvePrimaryBranchOrMain(rootDir: string): string {
   try { return getPrimaryBranch(rootDir); } catch (_) { return 'main'; }
 }
 
-/**
- * Where the PR lands: a feature-branch mission targets the base branch it
- * recorded, everything else the primary branch. A mission whose MISSION.md is
- * not on disk yet has no recorded base, so it falls back to primary — which is
- * the byte-identical pre-feature-branch path.
- */
-function resolvePrBase(slug: string | null, primaryBranch: string, rootDir: string): string {
+/** Resolve the recorded mission base, falling back to the primary branch. */
+export function resolvePrBase(slug: string | null, primaryBranch: string, rootDir: string): string {
   if (!slug) { return primaryBranch; }
   try {
     return resolveMissionBaseBranch(slug, rootDir) || primaryBranch;
@@ -339,7 +334,7 @@ function createPr(branch: string, user: string, token: string, options: ForgejoO
   const primaryBranch = resolvePrimaryBranchOrMain(rootDir);
   if (branch === primaryBranch) {return { ok: false, error: `cannot create a PR from ${primaryBranch}` };}
 
-  const slug = branch.match(/^mission\/(task-\d+)/)?.[1] ?? null;
+  const slug = extractSlugFromBranch(branch, rootDir);
   const prBase = resolvePrBase(slug, primaryBranch, rootDir);
 
   const { gitUser, gitToken, apiUser, apiToken } = resolvePrCredentials(user, token, rootDir, options.configuration);
@@ -528,7 +523,7 @@ function resolvePrAccess(branch: string, token: string | null | undefined, optio
   let lastApiError: ForgejoApiError | null = null;
   let sawSuccessfulLookup = false;
 
-  const base = resolvePrBase(slug, resolvePrimaryBranchOrMain(rootDir), rootDir);
+  const base = resolvePrBase(extractSlugFromBranch(branch, rootDir), resolvePrimaryBranchOrMain(rootDir), rootDir);
   const doLookup = (candidateToken: string) => {
     const lookup = findPrWithToken(branch, candidateToken, onlyOpen, { ...({ apiCall, pageSize, maxPages, rootDir, base }), configuration: options.configuration });
     lastApiError = lookup.lastApiError ?? lastApiError;

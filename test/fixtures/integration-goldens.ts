@@ -40,10 +40,25 @@ export const integrationGoldens = {
 
 // The base mirror is already current. A stale mission lease requires a refresh.
 // A 409 must be verified against both remote SHAs before deleting the branch.
-export function publishLanded(root: string, landed: string, tip: string) {
-  const branch = 'mission/task-42';
-  const remote = 'https://custom:fixture-token@forgejo.invalid/fixture/repo.git';
-  const lookup = { forgejo: 'GET /pulls/main/' + branch, status: 200, reply: { number: 17, state: 'open' } };
+export function publishLanded(root: string, landed: string, tip: string, {
+  branch = 'mission/task-42', user = 'custom', base = 'main', currentBase = base, conflictBase = base, conflictSha = landed,
+}: {
+  branch?: string;
+  user?: string;
+  base?: string;
+  currentBase?: string;
+  conflictBase?: string;
+  conflictSha?: string;
+} = {}) {
+  const remote = `https://${user}:fixture-token@forgejo.invalid/fixture/repo.git`;
+  const pr = { number: 17, state: 'open', head: { ref: branch }, base: { ref: currentBase } };
+  const lookup = currentBase === base
+    ? [{ forgejo: 'GET /pulls/' + base + '/' + branch, status: 200, reply: pr }]
+    : [
+      { forgejo: 'GET /pulls/' + base + '/' + branch, status: 404, reply: null },
+      { forgejo: 'GET /pulls?state=open&page=1&limit=50&sort=recentupdate&direction=desc', status: 200, reply: [pr] },
+    ];
+  const details = { forgejo: 'GET /pulls/17', status: 200, reply: pr };
   const git = (...args: string[]) => ({ forgejo: 'git ' + args[0], reply: '', body: ['-C', root, ...args], status: 0 });
   const fetch = (ref: string) => git('fetch', remote, `+refs/heads/${ref}:refs/remotes/review/${ref}`);
   const push = (...args: string[]) => ({
@@ -52,17 +67,38 @@ export function publishLanded(root: string, landed: string, tip: string) {
   });
   const lease = push('--force-with-lease=refs/heads/' + branch + ':' + tip, landed + ':refs/heads/' + branch);
   return [
-    lookup, { ...lookup, forgejo: 'GET /pulls/17' },
+    ...lookup, details,
     { forgejo: 'GET /pulls?state=open&page=1&limit=50&sort=recentupdate&direction=desc', status: 200, reply: [] },
-    lookup, { forgejo: 'GET /pulls/17/reviews', status: 200, reply: [] },
-    lookup, fetch('main'), push(landed + ':refs/heads/main'), fetch(branch),
-    { ...lease, status: 1, reply: ' ! [rejected] mission/task-42 (stale info)' },
+    ...lookup, { forgejo: 'GET /pulls/17/reviews', status: 200, reply: [] },
+    ...lookup, details,
+    ...(currentBase === base ? [] : [{
+      forgejo: 'PATCH /pulls/17', status: 200, reply: { ...pr, base: { ref: base } }, body: { base },
+    }]),
+    fetch(base), push(landed + ':refs/heads/' + base), fetch(branch),
+    { ...lease, status: 1, reply: ' ! [rejected] ' + branch + ' (stale info)' },
     { ...git('ls-remote', '--exit-code', '--refs', remote, 'refs/heads/' + branch), status: 2 },
     fetch(branch), lease,
     { forgejo: 'POST /pulls/17/merge', status: 409, reply: {}, body: {
       Do: 'manually-merged', MergeCommitID: landed, head_commit_id: landed, delete_branch_after_merge: true,
     } },
-    { forgejo: 'GET /pulls/17', status: 200, reply: { head: { sha: landed }, base: { sha: landed } } },
-    git('push', remote, '--delete', branch),
+    { forgejo: 'GET /pulls/17', status: 200, reply: { head: { sha: landed }, base: { ref: conflictBase, sha: conflictSha } } },
+    ...(conflictSha === landed ? [git('push', remote, '--delete', branch)] : []),
+  ];
+}
+
+export function createMissionPr(tree: string, branch: string, base: string, tip: string) {
+  const remote = 'https://custom:fixture-token@forgejo.invalid/fixture/repo.git';
+  const git = (...args: string[]) => ({ forgejo: 'git ' + args[0], reply: '', body: ['-C', tree, ...args], status: 0 });
+  const fetch = (ref: string) => git('fetch', remote, `+refs/heads/${ref}:refs/remotes/review/${ref}`);
+  const missing = [
+    { forgejo: 'GET /pulls/' + base + '/' + branch, status: 404, reply: null },
+    { forgejo: 'GET /pulls?state=open&page=1&limit=50&sort=recentupdate&direction=desc', status: 200, reply: [] },
+  ];
+  return [
+    fetch('main'), fetch(base),
+    git('push', `--force-with-lease=refs/heads/${branch}:${tip}`, remote, branch),
+    ...missing, ...missing,
+    { forgejo: 'POST /pulls', status: 201, body: { base, head: branch, title: 'px 0101.01' },
+      reply: { number: 17, html_url: 'https://forgejo.invalid/fixture/repo/pulls/17' } },
   ];
 }

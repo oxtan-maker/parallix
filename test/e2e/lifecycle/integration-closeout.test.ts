@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { enableForgejo } from '../../fixtures/workflow-scenario.js';
-import { publishLanded } from '../../fixtures/integration-goldens.js';
+import { createMissionPr, publishLanded } from '../../fixtures/integration-goldens.js';
 import { database, integration } from '../../fixtures/integration-journey.js';
 
 test('UC-9 default main resumes the actual squash after a refused completion write (wr-landed-closeout-fenced)', async () => {
   await integration('task-42', 'noCalls', s => {
     const { land } = s;
     s.reviewed();
+    s.git('config', '--unset', 'branch.' + s.branch + '.parallixBase');
     const parent = s.head();
     const sibling = s.worktreePath('task-43');
     s.git('worktree', 'add', '-b', 'mission/task-43', sibling);
@@ -117,5 +118,48 @@ test('UC-17 lost statistics write after delivery leaves hook and cleanup pending
     s.px(s.land);
     s.assertClosed(commit, 'main', 'variant-b-resumed');
     assert.deepEqual(delivery(), recorded);
+  });
+});
+
+test('UC-17 corrects a px child PR base before landing and names a conflicting base on 409 (TASK-2911)', async () => {
+  await integration('px-0101.01', 'noCalls', s => {
+    const base = 'rust-refactoring';
+    const main = s.head();
+    s.git('switch', '-c', base);
+    const tip = s.reviewed();
+    const parent = s.head();
+    database(s, db => db.exec(`CREATE TRIGGER refuse_completion BEFORE UPDATE OF status ON missions
+      WHEN NEW.id='px-0101.01' AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT, 'owner fence refused completion'); END`), true);
+    assert.match(s.px(s.land, 'fail'), /Mission completion failed after landing: owner fence refused completion/);
+    const landed = s.assertSquash(parent);
+    database(s, db => db.exec('DROP TRIGGER refuse_completion'), true);
+
+    enableForgejo(s.root);
+    fs.appendFileSync(path.join(s.root, '.git/info/exclude'), '.forgejo-local/\n');
+    s.git('update-ref', 'refs/remotes/review/' + base, landed);
+    s.git('update-ref', 'refs/remotes/review/' + s.branch, tip);
+    s.expectPublication(publishLanded(s.root, landed, tip, {
+      branch: s.branch, user: 'human', base, currentBase: 'main', conflictBase: 'main', conflictSha: main,
+    }));
+    assert.match(s.px(s.land, 'fail'), /PR base mismatch.*actual.*main.*expected.*rust-refactoring/i);
+    assert.equal(s.head(), landed);
+    assert.equal(s.git('rev-parse', 'main'), main);
+  });
+});
+
+test('UC-9 Review pushes a px child PR against its recorded feature base (TASK-2911)', async () => {
+  await integration('px-0101.01', 'noCalls', s => {
+    const base = 'rust-refactoring';
+    s.git('switch', '-c', base);
+    enableForgejo(s.root);
+    fs.appendFileSync(path.join(s.root, '.git/info/exclude'), '.forgejo-local/\n');
+    const tip = s.reviewed('missing');
+    for (const ref of ['main', base, s.branch]) {
+      s.git('update-ref', 'refs/remotes/review/' + ref, ref);
+    }
+    s.expectPublication(createMissionPr(s.tree, s.branch, base, tip));
+    const output = s.px(['review', s.slug, '--push'], 'ok', s.tree);
+    assert.match(output, /PR created: https:\/\/forgejo.invalid\/fixture\/repo\/pulls\/17/);
   });
 });
