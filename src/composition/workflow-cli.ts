@@ -107,7 +107,7 @@ async function dispatchOwnedCli(command: OwnedCommand, args: string[], intent: C
   // The opened graph binds inherited authority; an agent launch must not start
   // review preparation or integration through the controller either.
   const controlsWorkflow = command === 'review' || command === 'integrate';
-  if (controlsWorkflow) { assertWorkflowControl(); }
+  if (controlsWorkflow) { await assertWorkflowControl(() => intent.missionId); }
   const kind = workflowKind(command);
   const slug = intent.missionId;
   const request: BoardCommandRequest = { ...intent, operationId: randomUUID(), kind,

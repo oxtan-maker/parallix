@@ -8,6 +8,7 @@ export interface ReboundLaunchOptions<PromptResult = string> extends Record<stri
   worktree?: string;
   slug?: string;
   role?: string;
+  repairAssignment?: boolean;
   exclude?: string[];
   sessionPolicy?: import('../../domain/session.js').SessionLaunchPolicy;
 }

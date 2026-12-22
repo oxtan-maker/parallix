@@ -64,6 +64,8 @@ function reportSpawnFailure(chosen: string, result: AgentProcessResult, log: Age
  * spawn failures, and launch failures. Returns kind 'return' when the loop ends.
  */
 export async function classifyLaunchOutcome(state: StartAgentLoopState, deps: StartAgentLoopDeps, chosen: string, invocation: AgentInvocation | null | undefined, result: AgentProcessResult, route: LaunchOutcomeRoute, canUseMappedFallback: () => Promise<boolean>): Promise<LaunchVerdict> {
+  // The worker started and intentionally stopped. The workflow owns artifact recovery.
+  if (recognizedFailureReason(result.failureReason)?.code === 'tool-loop-abort') { return { kind: 'return', invocation, result }; }
   const { log } = deps;
   const errorCode = launchErrorCode(result.error);
   if (errorCode === 'NO_OUTPUT_TIMEOUT') {

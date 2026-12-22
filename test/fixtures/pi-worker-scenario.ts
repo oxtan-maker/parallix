@@ -41,6 +41,13 @@ export function installPiPeer(scenario: Scenario, version: string, { stall = fal
     'export const SessionManager = { list: later, create: () => ({}), open: () => ({}), continueRecent: () => ({}) };',
     'export const AuthStorage = { create: () => ({}) };',
     "export const ModelRegistry = { create: () => ({ find: () => ({ id: 'custom', provider: 'stub' }), getAll: () => [{ id: 'custom', provider: 'stub' }] }) };",
+    'export const getAgentDir = () => ".";',
+    'export const SettingsManager = { create: () => ({}) };',
+    'export class DefaultResourceLoader {',
+    '  constructor({ extensionFactories }) { this.extensions = extensionFactories.map(({ name }) => ({ path: `<inline:${name}>` })); }',
+    '  async reload() {}',
+    '  getExtensions() { return { extensions: this.extensions, errors: [] }; }',
+    '}',
     'export const createAgentSession = later;',
   ].join('\n') : [
     "import fs from 'node:fs';",

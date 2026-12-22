@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { active, approved, handoff, head, land, status, storedHandoff } from '../../fixtures/handoffs.js';
 import { corrected, finding, greeting, task } from '../../fixtures/handoffs-goldens.js';
 import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import type { Scenario } from '../../fixtures/workflow-scenario.js';
+import { duringCommand, hold } from '../../fixtures/handoffs-live.js';
 
 const record = 'git rev-parse HEAD >> ../runs';
 const fail = 'echo missing-bang >&2; exit 1';
@@ -42,16 +44,37 @@ test('UC-10 retry the retained failed check through review after repair exhausti
   }, gate));
 
 test('UC-10 one repair settles simultaneous agent and gate failures (wr-mixed-repair-evidence-wrong-reader)', () =>
-  handoff('joint', s => {
+  handoff('joint', async s => {
     const checkout = path.join(s.tmpRoot, 'relocated');
     runGit(s.repoRoot, ['worktree', 'move', s.worktreePath(task), checkout]);
-    s.px(['active', '--implementer', 'custom', '--reviewer', 'codex'], 'ok', checkout);
+    const { observed: candidate } = await duringCommand(s, 'gate', active(), 0, async () => {
+      const deadline = Date.now() + 10000;
+      try {
+        while (!fs.existsSync(path.join(s.stateHome, 'verdict.entered'))) {
+          assert.ok(Date.now() < deadline, 'Reviewer did not start while tests were held');
+          await delay(20);
+        }
+        const [pinned] = runs(s);
+        const pending = status(s).review;
+        assert.equal(head(checkout), pinned);
+        assert.equal(pending.progress.revision, pinned);
+        assert.equal(pending.history[0].decidedRevision, null);
+        assert.ok(pending.progress.reviewers.every((reviewer: { outcome: string | null }) => reviewer.outcome === null));
+        const running = readIntegrationGateResult(checkout);
+        assert.equal(running?.status, 'running');
+        assert.equal(running.revision, pinned);
+        return pinned;
+      } finally {
+        fs.writeFileSync(path.join(s.stateHome, 'verdict.release'), '');
+      }
+    }, checkout);
     const [first, next] = approved({ ...s, worktreePath: () => checkout }, 2, corrected).review.history;
+    assert.equal(first.decidedRevision, candidate);
     assert.equal(fs.existsSync(path.join(s.repoRoot, 'hello.sh')), false);
     assert.deepEqual(first.findingSummaries, [finding]);
     assert.match(first.fixes[0], /^F1: CHANGES_MADE/);
     assert.deepEqual(runs(s), [first.decidedRevision, next.decidedRevision]);
-  }, gate));
+  }, record + "; if [[ $(bash hello.sh) != 'Hello World!' ]]; then " + hold('gate') + '; ' + fail + '; fi'));
 
 test('UC-10 a recheck without a payload change retains the original approval only after green tests (PX-0079)', () =>
   handoff('recheck', s => {

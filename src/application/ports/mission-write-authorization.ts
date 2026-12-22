@@ -11,6 +11,7 @@ export interface MissionWriteAuthorization {
   readonly start?: import('../execution-start-service.js').ExecutionStart;
   /** Child CLI writes are fenced by the parent, without inheriting control of it. */
   readonly inherited?: boolean;
+  workflowRefusalGuidance?(_explicitSlug?: string): Promise<string>;
   assert(_missionId: string, _read?: WorkflowOwnerRead): Promise<void>;
   providerStarted?(_agent: string): Promise<void>;
   activity?(_event: ExecutionActivity, _sourceId: string): Promise<void>;
@@ -42,10 +43,15 @@ export function bindReturnIdentity(stage: WorkflowReturnStage): WorkflowReturnId
 export async function reportWorkflowProviderStarted(agent: string): Promise<void> { await authorization?.providerStarted?.(agent); }
 
 /** An agent may write its assigned evidence or verdict, but cannot run its parent's lifecycle. */
-export function assertWorkflowControl(): void {
-  if (authorization?.inherited) {
-    throw new Error("The parent workflow owns execution, review preparation, review and integration. Complete your assigned work and return to it; an inherited agent CLI cannot start or resume execution, review or integration. Report a recorded stop for the operator.");
-  }
+export async function assertWorkflowControl(explicitSlug?: () => string | undefined): Promise<void> {
+  if (!authorization?.inherited) { return; }
+  let guidance = 'Follow your assigned prompt and return to the parent workflow.';
+  try { guidance = await authorization.workflowRefusalGuidance?.(explicitSlug?.()) ?? guidance; }
+  catch { /* Missing guidance cannot replace or prevent the refusal. */ }
+  throw new Error(`The parent workflow owns execution, review preparation, review and integration. An inherited agent CLI cannot start or resume those phases. ${guidance}`);
 }
+
+export const SUBMITTED_RESOLUTION_HANDOFF = 'Return to the parent workflow for reconciliation, even while px status shows fixing. Avoid a second response, including BLOCKED.';
+export const SUBMITTED_BLOCKER_HANDOFF = 'Return to the parent workflow for blocker handling.';
 
 export function authorizedExecutionStart() { return authorization?.start; }

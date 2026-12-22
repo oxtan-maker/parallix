@@ -71,13 +71,14 @@ test('UC-16 the repair executor exits after commit but before the round accepts 
     const repair = commits();
     assert.match(repair, /^[0-9a-f]{40}$/);
     assert.equal(runGit(root, ['show', repair + ':hello.sh']), corrected.trim());
+    // Resume authorizes continuation only: the policy selects no repair for the stale fixing phase, so no
+    // implementer relaunches and the committed repair stays exactly as it was until the response is recorded.
     s.px(['review', task]);
-    const [answered, next] = approved(s, 2, corrected).review.history;
-    assert.equal(answered.decidedRevision, rejected.decidedRevision);
-    assert.equal(answered.fixes.length, 1);
-    assert.match(answered.fixes[0], /^F1: CHANGES_MADE/);
+    const after = status(s).review;
+    assert.equal(after.phase, 'fixing');
+    assert.equal(after.history.length, 1);
+    assert.deepEqual(after.history[0].fixes, []);
     assert.equal(commits(), repair);
-    assert.equal(runGit(root, ['merge-base', repair, next.startRevision]), repair);
   }));
 
 test('UC-2 one quota failure and one accepted review require operator resume without self-review', () =>

@@ -172,6 +172,9 @@ overrides:
   undici: 8.12.3
   ws@>=8.0.0 <8.23.0: ^8.23.0
 
+patchedDependencies:
+  pi-death-loop-guard@0.1.2: 2c29b913e6bb47e0ee5b18fa53fee4c8f0191aca464d4768c12478014d128e07
+
 importers:
 
   .:
@@ -215,6 +218,9 @@ importers:
       jevtok-ts:
         specifier: 0.2.0
         version: 0.2.0
+      pi-death-loop-guard:
+        specifier: 0.1.2
+        version: 0.1.2(patch_hash=2c29b913e6bb47e0ee5b18fa53fee4c8f0191aca464d4768c12478014d128e07)(@earendil-works/pi-coding-agent@1.10.0(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@7.2.0))(supports-color@7.2.0)(ws@8.23.1))
       playwright-core:
         specifier: 1.57.0
         version: 1.57.0
@@ -1601,6 +1607,12 @@ packages:
   path-key@3.1.1:
     resolution: {integrity: sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==}
     engines: {node: '>=8'}
+
+  pi-death-loop-guard@0.1.2:
+    resolution: {integrity: sha512-vUPRsFkStuyCN3t+YzB013X8harxyfzIoJhjFO+yZRAhAir3zq9HLfyqHO2ywfs479Adh4d/a5lnPyOVzMsANQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@earendil-works/pi-coding-agent': '*'
 
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
@@ -3403,6 +3415,10 @@ snapshots:
   path-exists@4.0.0: {}
 
   path-key@3.1.1: {}
+
+  pi-death-loop-guard@0.1.2(patch_hash=2c29b913e6bb47e0ee5b18fa53fee4c8f0191aca464d4768c12478014d128e07)(@earendil-works/pi-coding-agent@1.10.0(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@7.2.0))(supports-color@7.2.0)(ws@8.23.1)):
+    dependencies:
+      '@earendil-works/pi-coding-agent': 1.10.0(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@7.2.0))(supports-color@7.2.0)(ws@8.23.1)
 
   picocolors@1.1.1: {}
 

@@ -1,4 +1,4 @@
-import { operatorOverridesRound, type LoopContext, type ReviewRound } from './round.js';
+import { type LoopContext, type ReviewRound } from './round.js';
 import { missionId } from '../../domain/mission.js';
 import { startReviewAction } from './action-limit.js';
 
@@ -16,7 +16,7 @@ export async function observeAgentReviewStart(context: LoopContext, round: Revie
   if (!revision) { return; }
   await context.ports.reviewStarts.observe({ missionId: missionId(context.slug), actualAction: 'agent', revision,
     verdictCorrelation: `review:${round.attempt}:agent:${reviewer}-verdict`, agentRunId: runId,
-    operatorInvocation: operatorOverridesRound(context, round.attempt),
+    operatorInvocation: false,
     selectionFailure: takeSelectionFailure(context) });
 }
 
@@ -29,7 +29,7 @@ export async function observeHumanReviewStart(context: LoopContext, round?: Revi
   if (!context.ports.reviewStarts) { return true; }
   await context.ports.reviewStarts.observe({ missionId: missionId(context.slug), actualAction: 'human', revision,
     verdictCorrelation: `review:${round?.attempt ?? context.state.round}:human-verdict`, agentRunId: null,
-    operatorInvocation: operatorOverridesRound(context, round?.attempt),
+    operatorInvocation: false,
     selectionFailure: takeSelectionFailure(context) });
   return true;
 }

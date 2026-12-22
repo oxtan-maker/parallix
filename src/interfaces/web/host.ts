@@ -18,7 +18,7 @@ import { installHostRequestPolicy } from './host-request-policy.js';
 import { registerCommandRoute } from './command-route.js';
 export { WEB_COMMANDS_PATH } from './command-route.js';
 import * as crypto from 'node:crypto';
-import Fastify, { type FastifyInstance } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { createSharedProjection } from './shared-build.js';
 import { registerBoardReadRoutes } from './board-read-routes.js';
 export { WEB_BOARD_ANALYTICS_PATH, WEB_MISSION_DETAIL_PATH, WEB_SNAPSHOT_PATH, type WebBoardSnapshotError } from './board-read-routes.js';
@@ -107,8 +107,7 @@ export interface WebHostOptions {
   subscription?: BoardSubscriptionOptions;
   /**
    * Durable-change hint injected by composition (never a watcher the web layer
-   * builds itself). Read at start, like `commandDispatcher`, because the board
-   * source is resolved after the host is constructed.
+   * builds itself). Read when board refresh starts.
    */
   changeSignal?: () => BoardWakeSource | null;
   missionTerminal?: () => WebMissionTerminal | null; // Mission history reads (TASK-2749); `null` when not wired.
@@ -121,6 +120,8 @@ export interface WebHostInfo extends LoopbackBinding {
 }
 
 export interface WebHost {
+  /** Start populating the same projection that requests read. */
+  prepareProjection(): void;
   start(): Promise<WebHostInfo>;
   close(): Promise<void>;
   /**
@@ -131,6 +132,20 @@ export interface WebHost {
   readonly progress: BoardProgressSink;
   /** Live SSE client count; zero after every client disconnects and after close. */
   clientCount(): number;
+}
+
+function bindWebHost(app: FastifyInstance, host: LoopbackLiteral, port: number): Promise<LoopbackBinding> {
+  return new Promise((resolve, reject) => {
+    app.listen({ host, port }, error => {
+      if (error) { reject(error); return; }
+      const address = app.server.address();
+      if (address === null || typeof address === 'string') {
+        reject(new Error('web host listener did not report a port'));
+        return;
+      }
+      resolve({ host, port: address.port });
+    });
+  });
 }
 
 export function createWebHost(options: WebHostOptions): WebHost {
@@ -166,6 +181,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
   const launchValue = crypto.randomBytes(32).toString('base64url');
   const shell = createShellBootstrap(options.assets.shellHtml, launchValue);
   let app: FastifyInstance | null = null;
+  let starting = false;
   let binding: LoopbackBinding | null = null;
   let closed = false;
   // One counter, one buffer, one listener set per host process, shared by
@@ -175,12 +191,39 @@ export function createWebHost(options: WebHostOptions): WebHost {
   // response. `close()` runs them all, so no stream outlives the host.
   const clients = new Set<() => void>();
   let unsubscribeProjection: (() => void) | null = null;
+  const prepareProjection = () => {
+    const source = projectionSource;
+    if (closed || source === undefined || unsubscribeProjection !== null) { return; }
+    // Install the change detector with the first build so a write during
+    // startup schedules reconciliation even before there are browser clients.
+    unsubscribeProjection = subscribeToBoardProjection(
+      () => source.refresh(),
+      () => { stream.publishInvalidation(); },
+      {
+        ...options.subscription,
+        startImmediately: true,
+        wakeSource: options.subscription?.wakeSource ?? options.changeSignal?.() ?? undefined,
+        onError: (error) => {
+          stream.publishError({ kind: 'unavailable', message: errorMessage(error) });
+          options.subscription?.onError?.(error);
+        },
+      },
+    );
+  };
   return {
     progress(event) { stream.publishProgress(toWebProgressEvent(event)); },
     clientCount: () => clients.size,
+    prepareProjection,
     async start() {
-      if (app !== null) { throw new Error('web host is already started'); }
-      app = Fastify({ logger: false, bodyLimit: bodyLimitBytes });
+      if (starting || app !== null) { throw new Error('web host is already started'); }
+      starting = true;
+      try {
+        prepareProjection();
+        // The observer can build while this process loads the HTTP server.
+        const { default: fastify } = await import('fastify');
+        if (closed) { throw new Error('web host is closed'); }
+        app = fastify({ logger: false, bodyLimit: bodyLimitBytes });
+      } finally { starting = false; }
 
       installHostRequestPolicy(app, () => binding, bodyLimitBytes, launchValue);
 
@@ -205,43 +248,8 @@ export function createWebHost(options: WebHostOptions): WebHost {
 
       registerAssetRoutes(app, options.assets, shell, () => binding);
 
-      // The listen callback runs asynchronously, so a failure must reject
-      // the promise: a throw here would escape as an uncaught exception and
-      // start() would never settle (killing the caller's close-on-failure
-      // path in the web command).
-      const address = await new Promise<{ port: number; address: string }>((resolve, reject) => {
-        app!.listen({ host: bindHost, port: options.port ?? 0 }, error => {
-          if (error) { reject(error); return; }
-          const addr = app!.server.address();
-          if (addr === null || typeof addr === 'string') { reject(new Error('web host listener did not report a port')); return; }
-          resolve(addr);
-        });
-      });
-      binding = { host: bindHost, port: address.port };
-      const source = projectionSource;
-      if (source !== undefined) {
-        // The only board-change detector in web code. No SQLite, no Git, no
-        // process scan, no watcher of its own: one shared subscription that
-        // publishes a payload-free "refetch" when the fingerprint moves or
-        // freshness recovers from stale to fresh (ADR 0051). Composition may
-        // inject a durable-change hint that only brings the next poll forward.
-        unsubscribeProjection = subscribeToBoardProjection(
-          () => source.refresh(),
-          () => { stream.publishInvalidation(); },
-          {
-            ...options.subscription,
-            wakeSource: options.subscription?.wakeSource ?? options.changeSignal?.() ?? undefined,
-            onError: (error) => {
-              // A failed rebuild is surfaced, never fabricated into an empty
-              // board, and the subscription keeps ticking so the next attempt
-              // recovers.
-              stream.publishError({ kind: 'unavailable', message: errorMessage(error) });
-              options.subscription?.onError?.(error);
-            },
-          },
-        );
-      }
-      return { host: bindHost, port: address.port, origin: actualOrigin({ host: bindHost, port: address.port }) };
+      binding = await bindWebHost(app, bindHost, options.port ?? 0);
+      return { ...binding, origin: actualOrigin(binding) };
     },
     async close() {
       if (closed) { return; }

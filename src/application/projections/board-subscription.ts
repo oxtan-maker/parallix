@@ -40,6 +40,8 @@ export const BOARD_WAKE_DEBOUNCE_MS = 50;
 export type BoardWakeSource = (_wake: () => void) => () => void;
 
 export interface BoardSubscriptionOptions {
+  /** Begin the first observation as soon as the subscription is installed. */
+  readonly startImmediately?: boolean;
   /** Active reconciliation cadence; retained for existing callers. */
   readonly intervalMs?: number;
   /** Idle reconciliation cadence and maximum failure backoff. */
@@ -109,7 +111,13 @@ export function subscribeToBoardProjection(
   let wakeScheduled = false;
   let wakeArrivedWhileRunning = false;
 
-  const tick = async () => {
+  const scheduleNext = (initial: boolean) => {
+    const cadence = initial || active ? intervalMs : idleIntervalMs;
+    const delay = initial || failures === 0 ? cadence : Math.max(cadence, Math.min(idleIntervalMs, intervalMs * 2 ** Math.min(failures - 1, 8)));
+    handle = setTimer(() => { void tick(); }, delay);
+    if (wakeArrivedWhileRunning) { wakeArrivedWhileRunning = false; wake(); }
+  };
+  const tick = async (initial = false) => {
     running = true;
     wakeScheduled = false;
     try {
@@ -125,16 +133,12 @@ export function subscribeToBoardProjection(
         onChange(projection);
       }
     } catch (error) {
+      if (stopped) { return; }
       failures += 1;
       options.onError?.(error);
     } finally {
       running = false;
-      if (!stopped) {
-        const cadence = active ? intervalMs : idleIntervalMs;
-        const delay = failures === 0 ? cadence : Math.max(cadence, Math.min(idleIntervalMs, intervalMs * 2 ** Math.min(failures - 1, 8)));
-        handle = setTimer(() => { void tick(); }, delay);
-        if (wakeArrivedWhileRunning) { wakeArrivedWhileRunning = false; wake(); }
-      }
+      if (!stopped) { scheduleNext(initial); }
     }
   };
 
@@ -147,7 +151,8 @@ export function subscribeToBoardProjection(
     handle = setTimer(() => { void tick(); }, BOARD_WAKE_DEBOUNCE_MS);
   }
 
-  handle = setTimer(() => { void tick(); }, intervalMs);
+  if (options.startImmediately) { void tick(true); }
+  else { handle = setTimer(() => { void tick(); }, intervalMs); }
   const stopWake = options.wakeSource?.(wake);
 
   return () => {

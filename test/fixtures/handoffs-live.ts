@@ -19,10 +19,10 @@ export function duringHandoff<T>(s: Scenario, point: Point, observe: Observer<T>
 }
 
 export async function duringCommand<T>(s: Scenario, point: Point | 'precommit' | 'peer',
-  args: string[], expectedExit: number, observe: Observer<T>) {
+  args: string[], expectedExit: number, observe: Observer<T>, cwd = s.repoRoot) {
   const env = point !== 'resolution' ? s.worker.env : { ...s.worker.env, PARALLIX_TEST_PAUSE_RESOLUTION: '1' };
   const owner = spawn(process.execPath, [s.worker.entry, ...args], {
-    cwd: s.repoRoot, env, timeout: 30000,
+    cwd, env, timeout: 30000,
   });
   const closed = once(owner, 'close');
   let observed: T;

@@ -418,15 +418,16 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
   const normalizedRoots = new Map<string, string>();
   let branchAtCwd: string | null | undefined;
   let missionPaths: ReadonlyMap<string, MissionId> | null = null;
+  let branchPrefix: string | undefined;
+  const missionRefPrefix = () => branchPrefix ??= `refs/heads/${missionBranchPrefix(cwd)}`;
   let topologyAvailable = false;
   const entries: RepositoryWorktree[] = [];
   try {
     entries.push(...readRepositoryWorktrees(cwd, runGit));
     topologyAvailable = true;
-  } catch {
-    // The ordinary resolver retains its branch-based cwd fallback below.
-  }
+  } catch { /* The branch-based cwd fallback still applies. */ }
   const heads = new Map(entries.filter(entry => !entry.prunable).map(entry => [entry.path, entry.head]));
+  const currentCheckout = options.currentBranch ? null : registeredWorktreeAt(entries, cwd);
 
   return Object.freeze({
     repositoryWorktrees: () => entries,
@@ -434,7 +435,7 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
     missionWorktrees(): ReadonlyMap<string, MissionId> | null {
       if (!topologyAvailable) { return null; }
       if (missionPaths === null) {
-        const prefix = `refs/heads/${missionBranchPrefix(cwd)}`;
+        const prefix = missionRefPrefix();
         missionPaths = new Map(entries.flatMap(entry => entry.branch?.startsWith(prefix) === true
           ? [[entry.path, entry.branch.slice(prefix.length) as MissionId] as [string, MissionId]] : []));
       }
@@ -442,7 +443,7 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
     },
     resolveWorktree(slug: string, resolveOptions: { cwd?: string } = {}): string | null {
       const lookupCwd = resolveOptions.cwd || cwd;
-      const branchRef = missionBranchRef(slug, lookupCwd);
+      const branchRef = lookupCwd === cwd ? missionRefPrefix() + slug : missionBranchRef(slug, lookupCwd);
       const liveMatches = entries
         .filter(entry => entry.branch === branchRef && !entry.prunable)
         .map(entry => ({ ...entry, path: normalizedRoots.get(entry.path) ?? (() => {
@@ -453,9 +454,13 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
       const cwdMatch = liveMatches.find(entry => lookupCwd === entry.path || lookupCwd.startsWith(entry.path + '/'));
       if (cwdMatch) { return cwdMatch.path; }
       if (liveMatches[0]) { return liveMatches[0].path; }
+      // The listing already ruled out this branch for the known checkout.
+      if (lookupCwd === cwd && currentCheckout && !currentCheckout.bare && !currentCheckout.prunable) {
+        return null;
+      }
       try {
         branchAtCwd ??= currentBranch(lookupCwd);
-        return branchAtCwd === missionBranchName(slug, lookupCwd) ? lookupCwd : null;
+        return branchAtCwd === branchRef.slice('refs/heads/'.length) ? lookupCwd : null;
       } catch {
         return null;
       }
@@ -465,9 +470,7 @@ export function snapshotWorktreeTopology(options: { cwd?: string; gitFn?: GitRea
 
 export function resolveWorktree(slug: string, options: { cwd?: string; gitFn?: GitReader | null } = {}): string | null {
   const cwd = options.cwd || process.cwd();
-  /** @type {GitReader | null} */
-  const gitFn = options.gitFn ?? null;
-  const runGit = gitFn || gitModule.git;
+  const runGit = options.gitFn || gitModule.git;
   const branchRef = missionBranchRef(slug, cwd);
 
   try {
@@ -482,14 +485,10 @@ export function resolveWorktree(slug: string, options: { cwd?: string; gitFn?: G
   }
 
   try {
-    if (gitModule.getCurrentBranch(cwd) === missionBranchName(slug, cwd)) {
-      return cwd;
-    }
-  } catch (_) {
-    // fall through to null
+    return gitModule.getCurrentBranch(cwd) === missionBranchName(slug, cwd) ? cwd : null;
+  } catch {
+    return null;
   }
-
-  return null;
 }
 
 type WorktreeEntry = { -readonly [Key in keyof RepositoryWorktree]: RepositoryWorktree[Key] };

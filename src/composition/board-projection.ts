@@ -358,6 +358,19 @@ export function composeBoardProjection(deps: BoardProjectionCompositionDeps) {
     createBoardProjection(deps, launcherProbe).builder.buildMissionCard(id, { freshReviewEntry: true }));
 }
 
+function snapshotBoardWorktrees(deps: Pick<BoardProjectionCompositionDeps, 'rootDir' | 'gitFn'>) {
+  const topology = snapshotWorktreeTopology({
+    cwd: deps.rootDir,
+    gitFn: deps.gitFn ?? null,
+    currentBranch: deps.gitFn ? () => '' : undefined,
+  });
+  const resolved = new Map<string, string | null>();
+  return { ...topology, resolveWorktree(id: string) {
+    if (!resolved.has(id)) { resolved.set(id, topology.resolveWorktree(id, { cwd: deps.rootDir })); }
+    return resolved.get(id) ?? null;
+  } };
+}
+
 function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherProbe: ReturnType<typeof createLauncherProbe>,
   freshReviewCard?: (_id: MissionId) => Promise<MissionCard | null>) {
   const catalog = createRepositoryMissionCatalog(deps);
@@ -366,16 +379,16 @@ function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherPro
   const currentWork = deps.executionActivity ?? (deps.database ? new SqliteExecutionActivityStore(deps.database, deps.repositoryId) : undefined);
   const workflowOperations = deps.database ? new SqliteWorkflowOperationStore(deps.database, deps.repositoryId) : undefined;
   const metricsSession = createMetricsReadSession(deps);
-  let topology: ReturnType<typeof snapshotWorktreeTopology> | null = null;
+  let topology: ReturnType<typeof snapshotBoardWorktrees> | null = null;
   const runningSessions = createRunningSessionScan(deps, () => topology?.missionWorktrees() ?? null);
   const changeIdentity = createGitChangeIdentity(deps.rootDir, deps.gitFn ?? undefined, { snapshotBranchHeads: true });
-  const missionWorktree = (id: MissionId) => topology?.resolveWorktree(id, { cwd: deps.rootDir }) ?? null;
+  const missionWorktree = (id: string) => topology?.resolveWorktree(id) ?? null;
   const changeIdentityForMission = (id: MissionId) => changeIdentity.forRebaseCheckout(() => missionWorktree(id));
   const completedMissionRetentionDays = loadEffectiveConfig(deps.rootDir).adapters.web.completedMissionRetentionDays;
   const verification = createBoardVerification(deps, missionWorktree, path => topology?.headForWorktree(path) ?? null);
   let terminal: ReturnType<typeof createMissionTerminalCapability> | undefined;
   const missionTerminal = () => terminal ??= createMissionTerminalCapability(deps.rootDir,
-    deps.configuration ?? DEFAULT_CONFIGURATION, mission => topology?.resolveWorktree(mission) ?? null,
+    deps.configuration ?? DEFAULT_CONFIGURATION, missionWorktree,
     topology?.repositoryWorktrees().length ? resolveMissionRepository(deps.rootDir, topology.repositoryWorktrees()) : undefined);
   const { reviewExecution } = deps;
   const builder = new BoardProjectionBuilder(
@@ -404,17 +417,13 @@ function createBoardProjection(deps: BoardProjectionCompositionDeps, launcherPro
         return result && 'invocations' in result ? result : failedExecution();
       } },
       prepareReads: scope => {
-        topology = snapshotWorktreeTopology({
-          cwd: deps.rootDir,
-          gitFn: deps.gitFn ?? null,
-          currentBranch: deps.gitFn ? () => '' : undefined,
-        });
+        if (scope !== 'historical') { runningSessions.beginRead(); }
+        topology = snapshotBoardWorktrees(deps);
         missionReader.reset();
         metricsSession.reset();
         if (scope === 'historical') { return; }
         verification.beginRead();
         changeIdentity.beginRead();
-        runningSessions.beginRead();
       },
       // The authoritative answer to "which mission is being worked on right
       // now", published by the operations themselves. The OS-process scan in

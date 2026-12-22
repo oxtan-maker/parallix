@@ -5,6 +5,7 @@ import type { ImplementerAnswer } from '../../application/ports/review-round.js'
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import type { LiveMissionExecutionContext, LiveMissionExecutionContextResolution } from '../../application/ports/mission-execution-context.js';
 import { rejectVersionFlag } from './mission-write-support.js';
+import { inheritedMissionWrite, SUBMITTED_BLOCKER_HANDOFF, SUBMITTED_RESOLUTION_HANDOFF } from '../../application/ports/mission-write-authorization.js';
 
 export interface ReviewerVerdictOutput {
   readonly findings: readonly ReviewFinding[];
@@ -235,8 +236,19 @@ export function createResolveCommand(ports: ReviewVerbPorts) {
       ...(revision ? { resultingRevision: revision } : {}),
     }, executionContext);
     if (!result.consumed || !result.ok) { fail(`could not record the implementer resolution: ${result.diagnostic ?? 'unknown error'}`); }
-    fmt.log.plain(fmt.status('PASS', `${result.pending ? 'Submitted' : 'Recorded'} ${items.length} resolution(s) for ${slug} (round ${round}).`));
+    reportResolution(slug, round, items.length, Boolean(blocked), result.pending);
   };
+}
+
+function reportResolution(slug: string, round: number, count: number, blocked: boolean, pending = false): void {
+  const verb = pending ? 'Submitted' : 'Recorded';
+  if (blocked) {
+    fmt.log.plain(fmt.status('PASS', `${verb} blocker for ${slug} (round ${round}).`));
+    if (pending || inheritedMissionWrite()) { fmt.log.plain(fmt.status('INFO', SUBMITTED_BLOCKER_HANDOFF)); }
+    return;
+  }
+  fmt.log.plain(fmt.status('PASS', `${verb} ${count} resolution(s) for ${slug} (round ${round}).`));
+  if (pending) { fmt.log.plain(fmt.status('INFO', SUBMITTED_RESOLUTION_HANDOFF)); }
 }
 
 function resolutionDisposition(blocked: string | null, items: readonly ReviewItemDisposition[]): string {

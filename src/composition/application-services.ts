@@ -190,6 +190,8 @@ export interface ProductionApplicationServiceOptions {
   readonly draftHost?: import('./production-capabilities.js').ProductionCompositionOverrides['draftHost'];
   readonly inheritWorkflowAuthorization?: boolean;
   readonly includeOperatorState?: boolean;
+  /** Lets the web host start the shared projection once schema migrations are complete. */
+  readonly onOperatorStateReady?: () => void;
   /** Headless workflows retain execute and Mission ports without composing the board. */
   readonly includePresentationCapabilities?: boolean;
   /** Typed operator configuration resolved once at the composition root. */
@@ -274,7 +276,7 @@ export async function createProductionApplicationServices(
 ): Promise<ProductionApplicationServices> {
   const operatorState = options.includeOperatorState === false
     ? { db: null, migrations: null, blocklist: null, repositories: null, close: async () => {} }
-    : await materializeOperatorState(options.configuration);
+    : await materializeOperatorState(options.configuration, options.onOperatorStateReady);
 
   const operatorServices = bindOperatorServices(operatorState.repositories);
   const missionRepository = options.includeOperatorState === false ? undefined : options.missionRepository ?? resolveMissionRepository(rootDir);
@@ -379,7 +381,7 @@ export async function createProductionApplicationServices(
  */
 export { createMissionApplicationServices, checkpointEvidenceReferences, type MissionApplicationServiceOverrides } from './mission-services.js';
 
-async function materializeOperatorState(configuration: ParallixConfiguration): Promise<OperatorStateServices> {
+async function materializeOperatorState(configuration: ParallixConfiguration, onReady?: () => void): Promise<OperatorStateServices> {
   try {
     // Dynamic imports keep the built-in SQLite module out of the statically
     // loaded runtime graph so the CJS rollback bundle (which lacks these
@@ -400,6 +402,7 @@ async function materializeOperatorState(configuration: ParallixConfiguration): P
     // same DatabaseSync handle. This avoids "database is locked" contention
     // between independent connections on the same file.
     const { db, migrations } = await initOperatorState({ configuration });
+    onReady?.();
 
     // Materialize the operator-local blocklist ONCE (single async read).
     const entries = await new SqliteBlocklistRepository(db).findAll();

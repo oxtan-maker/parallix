@@ -16,13 +16,8 @@ import type {
 import { createWebHost, type ClearAgentRuntimeBlock, type WebAssets, type WebHostInfo, type WebMissionTerminal, type WebProviderExecution } from '../web/host.js';
 import type { LoopbackLiteral } from '../web/security.js';
 
-/**
- * The board source the host serves: an injected build port (the production
- * `BoardProjectionBuilder` closure from composition, never an adapter the web
- * layer constructs itself) plus a closer for the services backing it.
- */
+/** Services the web command closes when the host stops. */
 export interface WebBoardSource {
-  readonly buildProjection: () => Promise<BoardProjection>;
   /**
    * The guarded board command dispatcher the mutation route dispatches
    * through; absent or `null` when the source has no Mission authority.
@@ -32,8 +27,6 @@ export interface WebBoardSource {
   readonly clearAgentRuntimeBlock?: ClearAgentRuntimeBlock;
   /** The application's mission terminal capability, read-only part. */
   readonly missionTerminal?: WebMissionTerminal;
-  /** Hints that durable state changed, so the host refreshes before its next poll. */
-  readonly changeSignal?: BoardWakeSource;
   /** Read-only provider execution snapshot for same-host samplers. */
   readonly providerExecution?: WebProviderExecution;
   /** Releases the services behind the source; runs when the host shuts down. */
@@ -45,12 +38,14 @@ export interface WebCliOptions {
   port?: number;
   /** Integrity-verified packaged browser assets, resolved by composition. */
   assets?: WebAssets;
+  /** The existing observer-backed board build and its durable wake signal. */
+  boardRead?: { buildProjection: () => Promise<BoardProjection>; changeSignal: BoardWakeSource };
   /**
    * Composition seam: receives the host's progress sink so command-boundary
-   * progress lands on the SSE stream, and returns the board build port plus
-   * the closer for the services it opened.
+   * progress lands on the SSE stream. The callback starts the shared read
+   * once the backing store is ready.
    */
-  createBoardSource?: (_progress: BoardProgressSink) => Promise<WebBoardSource>;
+  createBoardSource?: (_progress: BoardProgressSink, _prepareProjection: () => void) => Promise<WebBoardSource>;
   /** Stop seam; tests resolve it directly instead of signalling the process. */
   waitForStop?: () => Promise<void>;
 }
@@ -82,19 +77,13 @@ export async function runWebCommand(args: string[] = [], cli: WebCliOptions = {}
     throw new Error('web command requires loaded web assets (wired by composition)');
   }
   const options = parseWebCliRequest(args);
-  // The board source and the host reference each other: the source needs the
-  // host's progress sink, the host needs the source's build port. Resolve the
-  // source before start(); the injected closure below reads it at call time,
-  // and the first build only happens after it is set.
+  // Command services need the host's progress sink. The read observer can
+  // populate the shared projection while composition finishes those services.
   let source: WebBoardSource | null = null;
   const host = createWebHost({
     ...options,
     assets: cli.assets,
-    buildProjection: cli.createBoardSource
-      ? () => source === null
-        ? Promise.reject(new Error('web board source is not ready'))
-        : source.buildProjection()
-      : undefined,
+    buildProjection: cli.boardRead?.buildProjection,
     commandDispatcher: cli.createBoardSource
       ? () => (source === null ? null : source.commandDispatcher ?? null)
       : undefined,
@@ -102,24 +91,16 @@ export async function runWebCommand(args: string[] = [], cli: WebCliOptions = {}
     missionTerminal: cli.createBoardSource
       ? () => source?.missionTerminal ?? null
       : undefined,
-    changeSignal: cli.createBoardSource
-      ? () => source?.changeSignal ?? null
-      : undefined,
+    changeSignal: () => cli.boardRead?.changeSignal ?? null,
     providerExecution: cli.createBoardSource
       ? () => source?.providerExecution ?? null
       : undefined,
   });
-  let info: WebHostInfo;
   try {
     if (cli.createBoardSource) {
-      source = await cli.createBoardSource(host.progress);
+      source = await cli.createBoardSource(host.progress, host.prepareProjection);
     }
-    try {
-      info = await host.start();
-    } catch (err) {
-      await host.close();
-      throw err;
-    }
+    const info = await host.start();
     log(`[web] loopback-only host listening on ${info.origin}/ (Ctrl+C to stop)`);
     const stopped: Promise<void> = cli.waitForStop
       ? cli.waitForStop()
@@ -137,6 +118,6 @@ export async function runWebCommand(args: string[] = [], cli: WebCliOptions = {}
     log('[web] host stopped');
     return info;
   } finally {
-    await source?.close();
+    try { await host.close(); } finally { await source?.close(); }
   }
 }

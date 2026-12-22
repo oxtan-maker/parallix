@@ -311,8 +311,12 @@ async function publishImplementerRevision(context: LoopContext, round: ReviewRou
   return 'next-round';
 }
 
-/** Run the implementer answer to the current round's findings. */
-export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown): Promise<Step> {
+/**
+ * Run the implementer answer to the current round's findings. A stale fixing phase only settles an answer
+ * that already exists (`settleOnly`); launching an implementer needs a policy-selected repair.
+ */
+export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  settleOnly = false): Promise<Step> {
   const preFixHead = context.ports.preReview.head();
   const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
   if (context.selectedRepair || round.testsRepairRevision) {
@@ -321,7 +325,12 @@ export async function runImplementerPhase(context: LoopContext, round: ReviewRou
   }
   const candidate = await selectRepairDispatch(context, round, disposition);
   if (typeof candidate === 'string') { return candidate; }
-  if (disposition.value) {
+  // Dispatch can advance a recorded response. A provider observation alone cannot authorize settlement.
+  if (settleOnly) {
+    context.ports.output.log(`Round ${round.attempt} of ${context.slug} has no recorded repair answer and the policy did not select a repair; no implementer was launched.`);
+    return 'stop';
+  }
+  if (disposition.value && !context.dryRun) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;
   } else {

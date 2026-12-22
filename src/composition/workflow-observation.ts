@@ -9,19 +9,20 @@ import type { ProviderExecutionSnapshot } from '../application/projections/provi
 import { resolveKnownAgentFamilies } from '../adapters/agents/known-agent-families.js';
 import type { MissionHistoryPageRequest, MissionHistorySearchQuery } from '../application/ports/mission-terminal.js';
 import { cliInvocation, type CliInvocation } from '../adapters/process/cli-invocation.js';
-import { createProductionApplicationServices } from './application-services.js';
-import { createMissionTerminalCapability, type ResolvedMissionRepository } from './mission-terminal-capability.js';
+import { withRepositoryBindings } from '../adapters/config/repository-binding.js';
+import type { createProductionApplicationServices } from './application-services.js';
+import type { createMissionTerminalCapability, ResolvedMissionRepository } from './mission-terminal-capability.js';
 
 export const workflowObservationSystem = { spawn };
 
-type Observation = { readonly kind: 'board' } | { readonly kind: 'review-admission'; readonly mission: MissionId }
+type BoardObservation = ({ readonly kind: 'board' } | { readonly kind: 'review-admission'; readonly mission: MissionId }
+  | { readonly kind: 'board-analytics'; readonly states: readonly (readonly [MissionId, MissionStatus])[];
+      readonly availability: BoardMetrics['agentAvailability'] | undefined }) & { readonly repository?: ResolvedMissionRepository };
+type Observation = BoardObservation
   | { readonly kind: 'provider-execution'; readonly repository?: ResolvedMissionRepository } | { readonly kind: 'overview'; readonly mission: string } | { readonly kind: 'live'; readonly mission: string }
   | { readonly kind: 'page'; readonly mission: string; readonly request: MissionHistoryPageRequest }
-  | { readonly kind: 'search'; readonly mission: string; readonly request: MissionHistorySearchQuery }
-  | { readonly kind: 'board-analytics'; readonly states: readonly (readonly [MissionId, MissionStatus])[];
-      readonly availability: BoardMetrics['agentAvailability'] | undefined };
+  | { readonly kind: 'search'; readonly mission: string; readonly request: MissionHistorySearchQuery };
 type ObservationRequest = { readonly id: number; readonly observation: Observation; readonly deadlineAt?: number };
-type BoardObservation = Extract<Observation, { kind: 'board' | 'board-analytics' | 'review-admission' }>;
 /** Caller-counted observer load: queued and running work still owed to live callers, plus expired callers discarded so far. */
 export type ObservationQueueCounters = { readonly queued: number; readonly running: number; readonly expired: number };
 type ObservationResponse = { readonly id: number; readonly value?: unknown; readonly error?: string; readonly deadlineExpired?: true; readonly queue?: ObservationQueueCounters };
@@ -116,6 +117,7 @@ function observer(root: string, configuration: ParallixConfiguration, cli: CliIn
     return launched;
   };
   return {
+    warm: () => { start(); },
     counters: (): ObservationQueueCounters => lastQueue,
     request<T>(observation: Observation): Promise<T> {
       if (closed) { return Promise.reject(new Error('Workflow observer is closed or busy')); }
@@ -125,10 +127,7 @@ function observer(root: string, configuration: ParallixConfiguration, cli: CliIn
       const joined = flights.get(key);
       if (!joined && outstanding.size >= MAX_PENDING_OBSERVATIONS) { return Promise.reject(new Error('Workflow observer is closed or busy')); }
       const current = start();
-      let resolve!: (value: T) => void; let reject!: (error: Error) => void;
-      const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-        resolve = resolvePromise; reject = rejectPromise;
-      });
+      const { promise, resolve, reject } = Promise.withResolvers<T>();
       const flight: Flight = joined ?? { key, observation, owner: current, requestId: id, callers: new Set<number>() };
       flight.callers.add(id); flights.set(key, flight);
       // HistoricalBoardMetrics owns the longer reconstruction lifetime and
@@ -262,18 +261,22 @@ function createHistoricalObserver(root: string, configuration: ParallixConfigura
 }
 
 function readBoardObservation(graph: Awaited<ReturnType<typeof createProductionApplicationServices>>,
-  observation: BoardObservation, rebuildHistoricalMetrics: MetricsReadAdapter['buildMetrics']) {
+  observation: BoardObservation, rebuildHistoricalMetrics: MetricsReadAdapter['buildMetrics'],
+  configuration: ParallixConfiguration) {
   if (!graph.presentationCapabilities || !graph.mission) { throw new Error('Board authority unavailable'); }
   const { boardProjection } = graph.presentationCapabilities;
   switch (observation.kind) {
-    case 'board': return boardProjection.build({ rebuildHistoricalMetrics });
+    case 'board':
+      // Reuse the build's topology when reading legacy agent configuration and
+      // repository-scoped files. The next observation starts with a new binding.
+      return withRepositoryBindings(configuration, () => boardProjection.build({ rebuildHistoricalMetrics }));
     case 'board-analytics': return boardProjection.rebuildHistoricalMetrics(new Map(observation.states), observation.availability);
     case 'review-admission': return boardProjection.buildMissionCard(observation.mission, { freshReviewEntry: true });
   }
 }
 
-export function runWorkflowObservation(root: string, configuration: ParallixConfiguration, terminalFactory: typeof createMissionTerminalCapability = createMissionTerminalCapability,
-  createGraph: typeof createProductionApplicationServices = createProductionApplicationServices): void {
+export function runWorkflowObservation(root: string, configuration: ParallixConfiguration, terminalFactory: typeof createMissionTerminalCapability,
+  createGraph: typeof createProductionApplicationServices): void {
   type ProductionServices = Awaited<ReturnType<typeof createProductionApplicationServices>>;
   let graph: ProductionServices | null = null;
   let terminal: ReturnType<typeof createMissionTerminalCapability> | null = null;
@@ -308,8 +311,10 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
     process.exit(0);
   };
   /** One graph serves the observer; a failed composition is forgotten so the next read retries it. */
-  const ensureGraph = () => {
-    graphReady ??= createGraph(root, undefined, { configuration }).then(created => (graph = created), error => { graphReady = null; throw error; });
+  const ensureGraph = (missionRepository?: ResolvedMissionRepository) => {
+    // The observer reads activity and never publishes a revision of its own.
+    graphReady ??= createGraph(root, undefined, { configuration, missionRepository, activityRevision: null })
+      .then(created => (graph = created), error => { graphReady = null; throw error; });
     return graphReady;
   };
   const execute = async (observation: Observation): Promise<unknown> => {
@@ -320,7 +325,7 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
       return providerTerminal.providerSnapshot(resolveKnownAgentFamilies(root));
     }
     if (observation.kind === 'board' || observation.kind === 'board-analytics' || observation.kind === 'review-admission') {
-      return readBoardObservation(await ensureGraph(), observation, historical.buildMetrics);
+      return readBoardObservation(await ensureGraph(observation.repository), observation, historical.buildMetrics, configuration);
     }
     terminal ??= terminalFactory(root, configuration);
     return observation.kind === 'overview' ? terminal.overview(observation.mission)
@@ -373,8 +378,8 @@ export function runWorkflowObservation(root: string, configuration: ParallixConf
   });
 }
 
-/** `repository` is the identity the host already resolved; the provider observer then performs no Git at all. */
-export function workflowObservationCapabilities(root: string, configuration: ParallixConfiguration, cli?: CliInvocation, repository?: ResolvedMissionRepository) {
+/** The host and its observers share the repository identity resolved at launch. */
+export function workflowObservationCapabilities(root: string, configuration: ParallixConfiguration, cli?: CliInvocation, resolveRepository?: () => ResolvedMissionRepository) {
   const reader = observer(root, configuration, cli ?? cliInvocation(process.argv[1]));
   const terminalReader = observer(root, configuration, cli ?? cliInvocation(process.argv[1]));
   // History reads are synchronous, so a slow search would hold its whole process.
@@ -384,10 +389,11 @@ export function workflowObservationCapabilities(root: string, configuration: Par
   const providerReader = observer(root, configuration, cli ?? cliInvocation(process.argv[1]));
   return {
     close: async () => { await Promise.all([reader.close(), terminalReader.close(), historyReader.close(), providerReader.close()]); },
-    providerExecution: () => providerReader.request<ProviderExecutionSnapshot>({ kind: 'provider-execution', ...(repository ? { repository } : {}) }),
-    board: () => reader.request<BoardProjection>({ kind: 'board' }),
+    warmBoard: reader.warm,
+    providerExecution: () => providerReader.request<ProviderExecutionSnapshot>({ kind: 'provider-execution', repository: resolveRepository?.() }),
+    board: () => reader.request<BoardProjection>({ kind: 'board', repository: resolveRepository?.() }),
     // Admission updates launcher observations in the process that publishes the next Board.
-    reviewAdmission: (mission: MissionId) => reader.request<MissionCard | null>({ kind: 'review-admission', mission }),
+    reviewAdmission: (mission: MissionId) => reader.request<MissionCard | null>({ kind: 'review-admission', mission, repository: resolveRepository?.() }),
     counters: () => ({ board: reader.counters(), terminal: terminalReader.counters(), history: historyReader.counters() }),
     terminal: {
       overview: (mission: string) => terminalReader.request<ReturnType<ReturnType<typeof createMissionTerminalCapability>['overview']>>({ kind: 'overview', mission }),

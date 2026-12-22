@@ -7,6 +7,8 @@ Mission slug: {{slug}}
 
 Before choosing verification, read the applicable `AGENTS.md` and follow any test strategy it references. Use that policy to select the owning suite and plan regression tests.
 
+Follow the repository's instructions for mission gates on the parent and every wave child. If the operator specifies a sole gate, record exactly that command. Use a no-op such as `true` only when explicitly authorized. Keep planned checks in the checkpoint descriptions. Do not copy the repository's automatic verification plan into the mission or invent script paths.
+
 Allowed actions:
 - read files and graphify index if present
 - run graphify queries and updates
@@ -21,10 +23,10 @@ Mission state authority: `px status {{slug}}` is the authority for recorded Miss
 
 Prefer one foreground px mission author invocation to record the complete contract atomically. Run px mission --help for the typed flags. The slug is inferred from this worktree. A validation failure or conflict rejects the whole batch. Reload the mission with `px status {{slug}}` and reassess the change before retrying.
 
-For example, a small greeting fix can use plain criterion text:
+For a shell project that specifies `sh -n hello.sh` as its mission gate, a small greeting fix can use plain criterion text.
 
 ```sh
-px mission author --goal 'Fix the greeting' --why 'The greeting contains a typo' --scope 'Correct hello.sh greeting text' --out-of-scope 'Other behavior' --criterion 'hello.sh prints Hello, World! and exits successfully' --checkpoint CP-1 --checkpoint-text 'Correct the greeting and verify public execution' --gate './scripts/verify-local.sh all' --predicted Small --classification ai_sdlc
+px mission author --goal 'Fix the greeting' --why 'The greeting contains a typo' --scope 'Correct hello.sh greeting text' --out-of-scope 'Other behavior' --criterion 'hello.sh prints Hello, World! and exits successfully' --checkpoint CP-1 --checkpoint-text 'Correct the greeting and verify public execution' --gate 'sh -n hello.sh' --predicted Small --classification ai_sdlc
 ```
 
 Supply every required part: goal and why, scope, at least one success criterion, an ordered checkpoint plan, exact runnable verification gates, a predicted NEL bucket, and classification. Repeat list flags within the same invocation; the lists replace recorded lists.
@@ -40,7 +42,7 @@ The required parts and their existing single-concept commands are listed below. 
 | Out of scope | `--out-of-scope <text>` on `px scope set`, repeatable | optional; record it whenever the mission deliberately leaves something alone, because review checks the diff against it |
 | Success criteria | `px criterion add --text <criterion>`, one call each | required, at least one |
 | Checkpoint plan | `px checkpoint plan --name <CP-N> --text <what it delivers>`, one call each in execution order (`CP-1`, `CP-2`, ...), at most 512 characters each | required, at least one |
-| Verification gates | `px gate add --command <command>`, one call each. Handoff runs every gate with `bash -c` and blocks on a non-zero exit, so a gate is one exact runnable repository command and nothing else (for example `./scripts/verify-local.sh all`): no prose, no `#` comment, no expected outcome. `px gate add` refuses such a gate, and handoff also refuses a gate whose script does not exist in the finished tree; an expected outcome belongs in a success criterion | required, at least one |
+| Verification gates | `px gate add --command <command>`, one call per declared gate. Handoff runs each command with `bash -c` and blocks on a non-zero exit. Confirm referenced scripts exist in the repository or are explicit mission deliverables. Put expected outcomes in success criteria and omit prose and comments from commands. | required, at least one |
 | Predicted NEL bucket | `px nel set --predicted <Small\|Medium\|Large>` | required |
 | Reproduction test | `px repro set --test <path>` | required for a `bug` mission only |
 | Defect provenance | `px provenance set --root-cause <text> --evidence <text> <--originating-mission slug\|--external\|--pre-mission\|--unresolved>` | required for a `bug` mission only |
@@ -80,4 +82,5 @@ Bug-labeled missions (regression-test-first / "lock the bug"):
 Graphify-first: before drafting, check if `graphify-out/graph.json` exists. If it does, run `graphify query "{{slug}} mission scope and dependencies"` to understand the codebase context before filling in the mission contract. Parallix updates existing Graphify graphs after successful squash integration on the receiving base worktree; review, edits and checkpoints do not trigger updates.
 
 Finishing:
+- After authoring and reading back the complete contract (or recording the required split), return to the parent workflow. It owns the next lifecycle phase. A refusal of a parent-owned command leaves your draft assignment in place.
 {{completionTransitionInstruction}}

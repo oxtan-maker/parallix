@@ -111,7 +111,7 @@ export class ExecuteMissionService {
   ) { }
 
   async execute(request: ExecuteMissionRequest): Promise<ApplicationOutcome<ExecuteMissionResult>> {
-    assertWorkflowControl();
+    await assertWorkflowControl(() => request.slug);
     const refusal = this.validateRequest(request);
     if (refusal) { return refusal; }
     let activation: MissionTransitionResult | null = null;

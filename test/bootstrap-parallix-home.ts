@@ -121,7 +121,8 @@ function commandPath(command: string) {
 // original executable from its parent bootstrap rather than resolving the
 // already-installed shim again, which would make the shim recursively invoke
 // itself in the child worker.
-const realGit = process.env.PARALLIX_TEST_REAL_GIT || commandPath('git');
+// verify-local also supplies the real executable before adding its own shim.
+const realGit = process.env.PARALLIX_TEST_REAL_GIT || process.env.PARALLIX_REAL_GIT || commandPath('git');
 if (realGit) {
   const gitBin = makeTempDir('parallix-test-git-');
   const gitShim = path.join(gitBin, 'git');

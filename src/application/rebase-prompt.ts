@@ -78,6 +78,8 @@ export function buildRebasePrompt({
     '  Confirm git status reports no rebase in progress and no unmerged files.',
     '  Run the repository verification above against the final repaired tree.',
     '  If any required check fails, report the failure and stop; do not report completion until it passes.',
+    '  Return to the parent workflow once Git and the required checks confirm completion on the captured mission branch.',
+    '  The parent owns lifecycle continuation. A refusal of its commands leaves your rebase assignment in place.',
     '  Integration eligibility is checked later, after the required independent review.',
     '',
     'Rules:',

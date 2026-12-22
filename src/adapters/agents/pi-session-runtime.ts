@@ -10,6 +10,7 @@ import { createOutputWatchdog, type NoOutputWatchdog } from '../process/output-w
 import { PiStreamNormalizer } from './pi-stream-render.js';
 import { finiteOrNull } from './agent-stream-events.js';
 import type { PiWorkerObservation } from './pi-worker-protocol.js';
+import { createPiLoopGuard, type PiLoopGuard } from './pi-loop-guard.js';
 
 // A stopped worker gets a finite window to land the session's final events and
 // stats before its result is settled from what it observed. Telemetry recovery
@@ -79,7 +80,6 @@ function extractTelemetryFromStats(stats: PiStats | null, model?: string) {
   };
 }
 
-/** Create a session manager based on resume state. */
 async function createSessionManager(
   sdk: PiSdk,
   worktree: string,
@@ -129,7 +129,7 @@ function resolveReplicaModel(registry: PiModelRegistry, reference: string) {
   return { target: models[0], provider: models[0].provider };
 }
 
-async function bindReplicaSession(sdk: PiSdk, options: PiSessionOptions, registry: PiModelRegistry,
+function bindReplicaSession(options: PiSessionOptions, registry: PiModelRegistry,
   model: string, replicaModels: readonly string[]) {
   const resolved = replicaModels.map(reference => {
     const { target, provider } = resolveReplicaModel(registry, reference);
@@ -142,21 +142,31 @@ async function bindReplicaSession(sdk: PiSdk, options: PiSessionOptions, registr
   if (targets.size !== replicaModels.length) { throw new Error('Pi replica pool must use distinct serving models'); }
   options.model = resolved[replicaModels.indexOf(model)];
   if (!options.model) { throw new Error(`Pi allocated model is missing from the replica pool: ${model}`); }
+}
+
+async function loadPiSessionResources(sdk: PiSdk, options: PiSessionOptions, replicaBound: boolean, guard?: PiLoopGuard) {
+  if (!guard && !replicaBound) { return; }
   if (!sdk.getAgentDir || !sdk.SettingsManager || !sdk.DefaultResourceLoader) {
-    throw new Error('Pi SDK cannot disable extensions for a replica-bound session');
+    if (!_sdkVersion && !replicaBound) { return; } // Injected SDK test doubles do not load resources.
+    throw new Error('Pi SDK cannot load the required session extensions');
   }
   const agentDir = sdk.getAgentDir();
   options.settingsManager = sdk.SettingsManager.create(options.cwd, agentDir);
   options.resourceLoader = new sdk.DefaultResourceLoader({
-    cwd: options.cwd, agentDir, settingsManager: options.settingsManager, noExtensions: true,
-    extensionsOverride: loaded => ({ ...loaded, extensions: [] }),
+    cwd: options.cwd, agentDir, settingsManager: options.settingsManager, noExtensions: replicaBound,
+    extensionFactories: guard ? [guard.extension] : [],
+    ...(replicaBound ? { extensionsOverride: loaded => ({ ...loaded,
+      extensions: loaded.extensions.filter(extension => extension.path === guard?.path) }) } : {}),
   });
   await options.resourceLoader.reload();
+  guard?.assertLoaded(options.resourceLoader.getExtensions());
 }
 
-function assertPiBinding(expected: PiModel | undefined, actual: PiModel | undefined) {
-  if (!expected || expected.id !== actual?.id || expected.provider !== actual.provider) {
-    throw new Error(`Pi session did not bind the allocated model ${expected?.provider}/${expected?.id}`);
+function assertPiBinding(expected: PiModel | undefined, session: PiSession) {
+  if (!expected) { return; }
+  const actual = session.model;
+  if (expected.id !== actual?.id || expected.provider !== actual.provider) {
+    throw new Error(`Pi session did not bind the allocated model ${expected.provider}/${expected.id}`);
   }
 }
 
@@ -195,7 +205,7 @@ async function createSdkSessionOptions(
 
   if (!modelRegistry) { throw new Error(`Pi SDK cannot resolve the requested model: ${model}`); }
   if (replicaModels) {
-    await bindReplicaSession(sdk, sdkOptions, modelRegistry, model, replicaModels);
+    bindReplicaSession(sdkOptions, modelRegistry, model, replicaModels);
     return sdkOptions;
   }
   const qualifiedModel = splitProviderModel(model);
@@ -281,7 +291,8 @@ function sessionValue<T>(read: () => T | null | undefined, fallback: T): T {
 }
 
 /** SDK stats are lifetime totals; a resumed launch must not bill old work again. */
-function invocationStats(current: PiStats, baseline: PiStats) {
+function invocationStats(current: PiStats, baseline: PiStats | null) {
+  baseline ??= {};
   const difference = (value: number | undefined, before: number | undefined) => typeof value === 'number' ? Math.max(0, value - (typeof before === 'number' ? before : 0)) : value;
   const stats = { ...current };
   for (const key of ['assistantMessages', 'userMessages', 'toolCalls', 'toolResults', 'totalMessages', 'cost'] as const) {
@@ -293,7 +304,7 @@ function invocationStats(current: PiStats, baseline: PiStats) {
   return stats;
 }
 
-function piResult(session: PiSession | null, state: PiRunState, error: unknown, attempts: number, startedAt: string, baseline: PiStats = {}) {
+function piResult(session: PiSession | null, state: PiRunState, error: unknown, attempts: number, startedAt: string, baseline: PiStats | null = null) {
   // Snapshot before disposal: SDK getters need not remain usable afterwards.
   const stats = invocationStats(sessionValue(() => session?.getSessionStats?.(), {}), baseline);
   const modelId = session?.model?.id;
@@ -332,7 +343,7 @@ async function runPiSession(
   watchdog: ReturnType<typeof createOutputWatchdog>, renderer: AgentStreamRenderer,
   attempts: number, startedAt: string, usage: { baseline: PiStats | null },
   onObserved?: (_observation: PiWorkerObservation) => void, interruptSignal?: AbortSignal,
-  onSessionCreated?: () => void,
+  onSessionCreated?: () => void, expectedBinding?: PiModel, guard?: PiLoopGuard,
 ) {
   const state: PiRunState = { assistantText: '', settleError: null };
   let session: PiSession | null = null;
@@ -342,18 +353,21 @@ async function runPiSession(
     const created = await createSession(sdkOptions);
     onSessionCreated?.();
     session = created.session;
-    if (sdkOptions.resourceLoader) { assertPiBinding(sdkOptions.model, session.model); }
+    assertPiBinding(expectedBinding, session);
     const observations = publishSessionStart(created, session, usage, onObserved, renderer);
     unsubscribe = subscribePiEvents(session, watchdog, renderer, state, observations.republish);
     prompting = session.prompt(prompt);
     await (interruptSignal ? untilInterrupted(prompting, interruptSignal) : prompting);
-    if (state.settleError) { throw state.settleError; }
-    const result = piResult(session, state, null, attempts, startedAt, usage.baseline || {});
+    const failure = guard?.failure ?? state.settleError;
+    if (failure) { throw failure; }
+    const result = piResult(session, state, null, attempts, startedAt, usage.baseline);
     if (!state.assistantText && result.stdout) { renderer.render([{ kind: 'text', text: result.stdout, agent: null }]); }
     return result;
   } catch (error: unknown) {
     await flushInterruptedPiSession(error, prompting, session);
-    return piResult(session, state, error, attempts, startedAt, usage.baseline || {});
+    const loopFailure = guard?.failure;
+    if (loopFailure) { state.stopReason = loopFailure.failureReason.code; }
+    return piResult(session, state, loopFailure ?? error, attempts, startedAt, usage.baseline);
   } finally {
     try { unsubscribe?.(); } finally { session?.dispose?.(); }
   }
@@ -363,11 +377,12 @@ async function runPiAttempts(
   createSession: PiSessionFactory, sdkOptions: PiSessionOptions, prompt: string, watchdog: ReturnType<typeof createOutputWatchdog>,
   renderer: AgentStreamRenderer, maxTransientRetries: number, startedAt: string, resume: boolean,
   onObserved?: (_observation: PiWorkerObservation) => void, interruptSignal?: AbortSignal,
-  onSessionCreated?: () => void,
+  onSessionCreated?: () => void, expectedBinding?: PiModel, guard?: PiLoopGuard,
 ) {
   const usage: { baseline: PiStats | null } = { baseline: resume ? null : {} };
   for (let attempts = 0; ; attempts += 1) {
-    const result = await runPiSession(createSession, sdkOptions, prompt, watchdog, renderer, attempts, startedAt, usage, onObserved, interruptSignal, onSessionCreated);
+    const result = await runPiSession(createSession, sdkOptions, prompt, watchdog, renderer, attempts, startedAt, usage,
+      onObserved, interruptSignal, onSessionCreated, expectedBinding, guard);
     if (attempts >= maxTransientRetries || !isTransientPiFailure(result) || result.status === 0) { return result; }
     renderer.render([{ kind: 'activity', label: 'retrying', message: `↻ retry ${attempts + 1}/${maxTransientRetries} · ${result.stderr}` }]);
   }
@@ -429,7 +444,6 @@ function subscribePiEvents(session: PiSession, watchdog: { noteOutput: () => voi
   });
 }
 
-
 /** SDK execution; production calls this only in its isolated worker. */
 export async function runPiSdk(request: {
   configuration?: ParallixConfiguration;
@@ -441,7 +455,8 @@ export async function runPiSdk(request: {
   interruptSignal?: AbortSignal;
 }) {
   const startedAt = new Date().toISOString();
-  const renderer = createAgentStreamRenderer(request.stdoutSink, {}, request.configuration ?? DEFAULT_CONFIGURATION);
+  const configuration = request.configuration ?? DEFAULT_CONFIGURATION;
+  const renderer = createAgentStreamRenderer(request.stdoutSink, {}, configuration);
   const watchdog = createOutputWatchdog(request.noOutputWatchdog, { command: 'pi', args: [] });
   try {
     const sdk = await loadSdk();
@@ -463,9 +478,11 @@ export async function runPiSdk(request: {
       renderer.render([{ kind: 'diagnostic', text: '· stored Pi session is unavailable; starting a fresh session', isError: false }]);
     });
     const options = await createSdkSessionOptions(sdk, request.worktree, manager, request.model ?? null, request.replicaModels);
+    const guard = configuration.agents.piLoopGuardDisabled ? undefined : createPiLoopGuard(renderer);
+    await loadPiSessionResources(sdk, options, Boolean(request.replicaModels), guard);
     const result = await runPiAttempts(_createAgentSession || sdk.createAgentSession, options, request.prompt,
       watchdog, renderer, request.maxTransientRetries ?? 1, startedAt, request.resume ?? false,
-      request.onObserved, request.interruptSignal, renderSdkVersion);
+      request.onObserved, request.interruptSignal, renderSdkVersion, request.replicaModels && options.model, guard);
     renderPiResult(renderer, result);
     const { stats: _stats, ...launchResult } = result;
     return launchResult;

@@ -167,11 +167,13 @@ export function missionLifecycles(
   repositoryId: RepositoryId,
 ): ReadonlyMap<MissionId, MissionLifecycle> {
   const lifecycles = new Map<MissionId, { createdAt: string; completedAt: string | null }>();
-  for (const entry of [...entries].sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt))) {
-    if (!entry.missionId || !Number.isFinite(Date.parse(entry.occurredAt)) || entry.repositoryId !== repositoryId) {
+  const timed = entries.map(entry => ({ entry, at: Date.parse(entry.occurredAt) }));
+  timed.sort((left, right) => left.at - right.at);
+  for (const { entry, at } of timed) {
+    if (!entry.missionId || !Number.isFinite(at) || entry.repositoryId !== repositoryId) {
       continue;
     }
-    const occurredAt = new Date(entry.occurredAt).toISOString();
+    const occurredAt = new Date(at).toISOString();
     const id = entry.missionId as MissionId;
     const existing = lifecycles.get(id);
     const completedAt = entry.fromStatus !== 'done' && entry.toStatus === 'done'

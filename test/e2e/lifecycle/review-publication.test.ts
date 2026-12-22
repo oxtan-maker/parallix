@@ -7,7 +7,7 @@ import { authorChangeRequest, formalVerdict, repairPublication } from '../../fix
 import { record } from '../../fixtures/active-goldens.js';
 import { requestChange, resolveFinding, task } from '../../fixtures/handoffs-goldens.js';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
-import { asReviewer, prepareRound, quoteGreeting, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
+import { asReviewer, prepareRound, quoteGreeting, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
 
 function enablePublication(repoRoot: string, tree: string) {
   const config = path.join(tree, 'workflow.config.json');
@@ -25,6 +25,47 @@ function providerRound(scenario: Parameters<typeof prepareRound>[0]) {
   fs.writeFileSync(path.join(tokens, 'codex'), 'fixture-token');
   return { tree, revision };
 }
+
+test('UC-16 dry-run resume leaves an unrecorded provider repair unapplied (PX-0123.02)', () =>
+  reviewWorkflow('manual', scenario => {
+    const { px, repoRoot, worker, expectPublication } = scenario;
+    const { tree } = prepareRound(scenario);
+    asReviewer(scenario, requestChange);
+    const before = status(px);
+    assert.equal(before.review.phase, 'fixing');
+    assert.deepEqual(before.review.history[0].fixes, []);
+    const candidate = runGit(tree, ['rev-parse', 'HEAD']);
+    const tokens = enablePublication(repoRoot, tree);
+    fs.writeFileSync(path.join(tokens, 'custom'), 'fixture-token');
+    fs.writeFileSync(path.join(tokens, 'codex'), 'fixture-token');
+    delete worker.env.PARALLIX_TEST_NO_FORGEJO;
+    const disposition = { id: 21, user: { login: 'custom' },
+      body: 'Autonomous review disposition: CHANGES_MADE', created_at: new Date().toISOString() };
+    const correction = { id: 22, user: { login: 'operator' }, state: 'REQUEST_CHANGES',
+      body: 'Keep the greeting portable', commit_id: candidate, submitted_at: disposition.created_at };
+    for (const withCorrection of [false, true]) {
+      expectPublication([
+        { forgejo: 'GET /pulls/main/mission/task-42', status: 200, reply: { number: 17, state: 'open' } },
+        { forgejo: 'GET /issues/17/comments?limit=50&page=1', status: 200, reply: [disposition] },
+        { forgejo: 'GET /issues/17/comments?limit=50&page=2', status: 200, reply: [] },
+        { forgejo: 'GET /pulls/17/reviews?limit=50&page=1', status: 200, reply: withCorrection ? [correction] : [] },
+        ...(withCorrection ? [
+          { forgejo: 'GET /pulls/17/reviews?limit=50&page=2', status: 200, reply: [] },
+          { forgejo: 'GET /pulls/17/reviews/22/comments', status: 200, reply: [] },
+        ] : [
+          { forgejo: 'GET /pulls/null/reviews', status: 200, reply: [] },
+        ]),
+        { forgejo: 'GET /issues/null/comments', status: 200, reply: [disposition] },
+      ]);
+      const output = px([...resume, '--dry-run']);
+      assert.match(output, withCorrection ? /DRY-RUN: implementer .* act-on-review prompt/ :
+        /the policy did not select a repair; no implementer was launched/);
+    }
+    const after = status(px);
+    assert.equal(after.version, before.version);
+    assert.deepEqual(after.review, before.review);
+    assert.equal(runGit(tree, ['rev-parse', 'HEAD']), candidate);
+  }));
 
 test('UC-7 keep a completed fix and publish only missing comments after Forgejo access returns (TASK-2905, PX-0121)', () =>
   reviewWorkflow('manual', scenario => {

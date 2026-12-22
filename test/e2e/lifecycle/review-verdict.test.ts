@@ -8,7 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
-import { installPiPeer, routeCustomThroughPi, startLoopbackPi } from '../../fixtures/pi-worker-scenario.js';
+import { installPiPeer, routeCustomThroughPi, startLoopbackPi, type LoopbackStep } from '../../fixtures/pi-worker-scenario.js';
 import { active, approved, asReviewer, prepareRound, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
 import { configureAgents } from '../../fixtures/active-scenario.js';
 import { shellQuote } from '../../../src/adapters/process/tmux-launch-scripts.js';
@@ -154,6 +154,48 @@ test('UC-4 a tool result that crosses the context reserve is compacted before th
 
 const submitVerdict = (scenario: Scenario) => `node ${shellQuote(scenario.worker.entry)} ${approval('custom').join(' ').replace('Greeting verified', '"Greeting verified"')}`;
 const quiet = { contextWindow: 16000, reserveTokens: 2000, keepRecentTokens: 1500 };
+
+test('UC-4 a looping Pi reviewer is stopped and leaves a pending verdict (PX-0127.01)', () =>
+  reviewWorkflow('loopingPi', async scenario => {
+    const count = path.join(path.dirname(scenario.repoRoot), 'grep-executions');
+    const command = `echo ran >> ${shellQuote(count)} && grep 'Hello World' hello.sh`;
+    const warning = 'with identical arguments 3 times and the result is unchanged';
+    const block = 'the first 4 produced identical results';
+    const steps: LoopbackStep[] = Array.from({ length: 7 }, (_, index) => ({
+      label: `grep-${index + 1}`,
+      requires: ['Mode: review.', ...(index >= 3 ? [warning] : []), ...(index >= 5 ? [block] : [])],
+      forbids: [...(index < 3 ? [warning] : []), ...(index < 5 ? [block] : [])],
+      reply: { tool: { name: 'bash', args: { command } } },
+    }));
+    for (const label of ['relaunch-1', 'relaunch-2']) {
+      steps.push({ label, requires: ['Mode: review.'], forbids: [warning, block], reply: { text: 'APPROVED. The change looks good.' } });
+    }
+    const options = { ...quiet, contextWindow: 32000, maxTokens: 2000 };
+    const provider = await startLoopbackPi(scenario, steps, options);
+    try {
+      const output = scenario.px(active, 'fail');
+      assert.equal(fs.readFileSync(count, 'utf8').trim().split('\n').length, 4, 'real grep executions');
+      const seen = provider.requests();
+      assert.deepEqual(seen.map(request => [request.label, request.mismatch]), steps.map(step => [step.label, null]));
+      for (const request of seen) {
+        assert.ok(request.bytes <= 1024 * 1024);
+        assert.ok(request.usage.prompt_tokens + options.maxTokens <= options.contextWindow);
+      }
+      const events = [...output.matchAll(/\{"type":"pi\.loop-guard\.[^\n]+?\}/g)].map(([line]) => JSON.parse(line));
+      assert.deepEqual(events.map(event => event.type), ['detected', 'warning', 'block', 'block', 'block', 'abort']
+        .map(type => `pi.loop-guard.${type}`));
+      assert.ok(events[0].sessionId);
+      assert.ok(events.every(event => event.sessionId === events[0].sessionId));
+      assert.match(output, /exited without a recorded verdict or consumable review artifacts \(tool-loop-abort\)/);
+      const pending = status(scenario.px).review;
+      assert.equal(pending.phase, 'reviewing');
+      assert.equal(pending.awaitingApprovals, 1);
+      assert.equal(pending.history[0].decidedRevision, null);
+      assert.equal(pending.approvalCoverage, null);
+      assert.equal(pending.recovery.humanStop, 'REVIEWER_ARTIFACT_RETRY_EXHAUSTED');
+      assert.match(pending.recovery.guidance, /px review task-42/);
+    } finally { await provider.stop(); }
+  }));
 
 test('UC-4 a pooled custom reviewer runs on its allocated replica and saves its verdict', () =>
   reviewWorkflow('replicaPi', async scenario => {

@@ -27,7 +27,7 @@ You have a fresh context. Re-diagnose the failure from the repository and exact 
 Before repair, reload px status {{slug}} --json for the locked goal, scope, success criteria, gates, review disposition and authorized repair/checkpoint obligations. Read applicable AGENTS.md repository rules and inspect the current branch revision and working-tree edits. If authority or evidence is missing, incomplete or stale, report that explicitly; do not invent retrieval or treat an old revision as current proof.
 This dedicated repair prompt defines this launch; do not inherit prior execute/review conversation instructions or review-approval authority. Honor recorded operator decisions and the authorized mission behavior; investigate and repair failures rather than bypassing checks or claiming unverified success.
 {{remedy}}
-The failing check re-runs automatically after your fix; this bounce is only reported as fixed when that re-run passes.
+Return to the parent workflow after recording any assigned evidence and committing required changes. The parent automatically reruns the failing check and determines whether the repair passed. A refusal of a parent-owned command leaves this repair assignment in place. Follow the specific operator stop instructions when they apply.
 Perform the repair and preserve valid commits and working-tree edits already in the mission worktree; do not reset, clean or silently recommit unrelated work. Commit tracked repair changes as required above. Only the harness rerunning this exact failing check can establish success; an unrelated passing test or an agent claim does not.
 
 ## authority
@@ -107,5 +107,5 @@ Mission: {{slug}}; attempt {{attempt}}/{{maxAttempts}}.
 Original failure: {{originalDiagnostic}}
 Latest failure: {{latestDiagnostic}}
 Read px status {{slug}} --json and the current revision; complete the remaining independent review obligations.
-Submit your verdict through px review --submit-review approve or px review --submit-review request-changes with the assigned reviewer actor. You have authority to approve a correct fix.
+Submit your verdict through px review --submit-review approve or px review --submit-review request-changes with the assigned reviewer actor. You have authority to approve a correct fix. After PX accepts your verdict, return to the parent workflow for reconciliation. A refusal of a parent-owned command leaves your verdict assignment in place.
 Read applicable AGENTS.md repository rules. Inspect the current branch revision and working-tree edits. If evidence is missing or stale, report it explicitly. This retry requires reviewer output only. Preserve the mission tree and report any workflow rejection with its cause and supported operator recovery action.

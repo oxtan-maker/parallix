@@ -63,8 +63,6 @@ export interface LoopContext {
   readonly operatorInvocation: boolean;
   selectedRepair?: { readonly round: Pick<StoredReviewRound, 'number' | 'startedAt' | 'subject'>; readonly head: string | null };
   readonly recoverApprovalAfterPreparation?: () => Promise<import('./entry-route.js').ReviewEntryRoute>;
-  /** The one round whose requested action overrides policy scheduling. */
-  readonly operatorOverrideRound?: number;
   /** Independently scoped allowance: recovery in this round preserves the fresh-round reserve. */
   readonly operatorAllowanceRecoveryRound?: number;
   /** The first fresh round already fixed its ceiling; later re-entry must not renew it. */
@@ -83,7 +81,6 @@ export interface LoopContext {
   /** Revision whose policy-selected tests already passed in this entry; a re-selection is not re-dispatched. */
   testsPassedRevision?: string | null;
   /** A tested revision or the revision at which the tests executor observed a different selection. */
-  policyTestsRevision?: string;
   selectedTestsRepairRevision?: string;
   /** This private context owns one selected slot in a parallel reviewer batch. */
   readonly parallelReviewer?: boolean;
@@ -94,11 +91,6 @@ export interface LoopContext {
   emit(_event: ReviewLoopEvent): void;
   exit(_code: number): void;
   escalateToHumanReview(_reason: string, _diagnostic?: string): Promise<void>;
-}
-
-/** True only for the action or round the explicit operator command requested. */
-export function operatorOverridesRound(context: LoopContext, round = context.state.round): boolean {
-  return context.operatorOverrideRound === round;
 }
 
 /** A fresh successor should enter verification through policy, even on operator retry. */

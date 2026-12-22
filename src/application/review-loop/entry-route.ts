@@ -60,17 +60,6 @@ export async function stopIfReviewRebasePaused(start: Start, ports: ReviewLoopPo
   return true;
 }
 
-/** Keep an operator's request on the round they entered when preparation opens a successor. */
-export function reviewRequestAfterPreparation(request: ReviewLoopRequest, route: Exclude<ReviewEntryRoute, 'stop'>,
-  enteredRound: number | undefined, prepared: ReviewLoopState | null): ReviewLoopRequest {
-  if (route === 'recovered') { return { ...request, operatorOverrideRound: null }; }
-  if (request.operatorInvocation && request.operatorOverrideRound === undefined
-    && enteredRound !== undefined && prepared && prepared.round > enteredRound) {
-    return { ...request, operatorOverrideRound: enteredRound };
-  }
-  return request;
-}
-
 function isOperatorRevocationRecovery(request: ReviewLoopRequest,
   review: Parameters<typeof isFreshOperatorRevocationRound>[0]): boolean {
   return Boolean(request.operatorInvocation && !request.reviewer && !request.reset && isFreshOperatorRevocationRound(review));

@@ -195,6 +195,16 @@ if (process.argv[2] === '--fixture-claude') {
   assert.ok(bytes > 0);
   process.stdout.write(process.argv[3]);
   process.exitCode = 1;
+} else if (process.argv[2] === '--workflow-observe' && process.env.PARALLIX_TEST_HOLD_BOARD_OBSERVER === '1') {
+  // Keep the child alive without announcing readiness. Release queued reads
+  // with an explicit failure after the test has reached the loopback host.
+  let firstRead = true;
+  process.on('message', async ({ id }: { id: number }) => {
+    const marker = firstRead ? 'board-observer' : 'board-observer-retry';
+    firstRead = false;
+    await barrier(process.env.PARALLIX_TEST_DATABASE_HOME!, marker);
+    process.send?.({ id, error: 'Scripted board observer failure' });
+  });
 } else if (process.argv[2] === '--fixture-commands') { await runCommandSequence(); }
 else if (process.argv[2] === '--fixture-automatic') {
   process.argv.splice(2, 1);

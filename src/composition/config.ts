@@ -97,6 +97,7 @@ export function resolveConfiguration(environment: Source, readDeepInfraKey = () 
       draftNoOutputIntervalMs: milliseconds(e('WORKFLOW_DRAFT_AGENT_NO_OUTPUT_INTERVAL_MS')),
       reviewNoOutputMaxMs: milliseconds(e('WORKFLOW_REVIEW_AGENT_NO_OUTPUT_MAX_MS')),
       opencodeBin: e('OPENCODE_BIN'), piBin: e('PI_BIN'), nvmBin: e('NVM_BIN'),
+      piLoopGuardDisabled: optOut(e('PARALLIX_NO_PI_LOOP_GUARD')),
       graphifyBin: e('GRAPHIFY_BIN'), codexHome: e('CODEX_HOME'),
       codexReasoningEffort: e('PARALLIX_CODEX_REASONING_EFFORT'),
       searchPath: e('PATH') ?? '', cliCommand: e('PARALLIX_CLI_COMMAND'),

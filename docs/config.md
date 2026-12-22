@@ -606,9 +606,17 @@ branch. The `maxConcurrentCustom` limit still comes from the canonical checkout.
 Admission enforces the replica limits and `maxConcurrentCustom` together.
 A continuation prefers the previous serving model from Pi's session history
 when its replica has space. Otherwise it takes the first available replica
-in configuration order and binds to it until that launch exits. Pi extensions
-are disabled for pooled sessions because they can change the selected model
-during execution.
+in configuration order and binds to it until that launch exits. Pooled sessions
+disable ambient Pi extensions to protect that model binding.
+
+Each Pi prompt starts with a fresh tool-call loop guard, including resumed and
+pooled sessions. The guard warns after three consecutive calls with the same
+tool, arguments and observed result. It allows four executions and blocks the
+fifth identical proposal before it runs, using the previous four results. A
+different call can proceed in the same prompt. Three consecutive blocks end
+the prompt with a tool-loop failure, which the workflow handles under its
+existing recovery limits. If the enabled guard cannot load, the Pi prompt fails
+before contacting the provider. Set `PARALLIX_NO_PI_LOOP_GUARD=1` to disable the guard.
 
 Replica IDs share a counter across repositories that use the same admission
 database. Use the same ID for the same serving target. When capacities
@@ -1321,6 +1329,7 @@ if retries are exhausted, the output gives the recovery command.
 | `PARALLIX_MISSION_SOCKET` | path | unset | socket path | Set for nested mission terminals. |
 | `PARALLIX_MISSION_TERMINAL` | string | unset | slug | Set for nested mission terminals. |
 | `PARALLIX_NO_BUBBLEWRAP` | flag | unset | any non-empty value other than `0` | Opts out of bubblewrap sandboxing. |
+| `PARALLIX_NO_PI_LOOP_GUARD` | flag | unset | any non-empty value other than `0` | Disables the Pi tool-call loop guard. |
 | `PARALLIX_NO_TUI` | flag | unset | `1` | Disables the interactive board. |
 | `PARALLIX_TERMINAL_RETURN_DIR` | path | unset | directory | Repository root to return to from a mission terminal. |
 | `PARALLIX_TERMINAL_STATE_DIR` | path | derived | directory | Terminal state root override. |

@@ -1,3 +1,5 @@
+import type { ExtensionFactory, LoadExtensionsResult } from '@earendil-works/pi-coding-agent';
+
 /** Adapter view of the supported Pi SDK generations. Handles stay SDK-owned. */
 export type PiModel = { id: string; provider?: string };
 export type PiStats = {
@@ -49,6 +51,7 @@ export type PiModelRegistryConstructor = {
 
 interface PiResourceLoader {
   reload(): Promise<void>;
+  getExtensions(): Pick<LoadExtensionsResult, 'extensions' | 'errors'>;
 }
 
 export interface PiModelRuntime {
@@ -102,6 +105,7 @@ export interface PiSdk {
     agentDir: string;
     settingsManager: unknown;
     noExtensions: boolean;
-    extensionsOverride: (_loaded: { extensions: unknown[] }) => { extensions: unknown[] };
+    extensionFactories?: { name: string; factory: ExtensionFactory; hidden: boolean }[];
+    extensionsOverride?: (_loaded: { extensions: { path: string }[] }) => { extensions: { path: string }[] };
   }) => PiResourceLoader;
 }

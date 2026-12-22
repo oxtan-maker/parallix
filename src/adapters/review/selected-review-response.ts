@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { ImplementerAnswer } from '../../application/ports/review-round.js';
 import { authorizeMissionWrite } from '../../application/ports/mission-write-authorization.js';
@@ -58,6 +59,17 @@ export function readSelectedResolution(slug: string, worktree: string, id: strin
     return { diagnostic: 'The submitted review response is incomplete.' };
   }
   return { ...response, output: { ...output, disposition } };
+}
+
+/** Inspect the pending submission without consuming it. An unreadable file is ambiguous. */
+export function inspectSelectedResolution(slug: string, worktree: string, id: string) {
+  return readSelectedResolution(slug, worktree, id, file => {
+    try { return readFileSync(file, 'utf8') || 'empty response'; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return null; }
+      throw error;
+    }
+  }, () => {});
 }
 
 function isResolutionOutput(output: ImplementerResolutionOutput): boolean {

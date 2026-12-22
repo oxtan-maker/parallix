@@ -130,9 +130,9 @@ export function reviewerLaunchConfiguration(configuration: ParallixConfiguration
   role: ReviewAgentLaunch['role'], prompt?: ReviewPromptFacts): ParallixConfiguration | undefined {
   if (!prompt || (!configuration && role === 'reviewer')) { return configuration; }
   const binding = role === 'reviewer' ? { PARALLIX_REVIEW_SOURCE_ROUND: String(prompt.attempt) }
-    : prompt.responseId ? { PARALLIX_REVIEW_RESPONSE_ID: prompt.responseId } : null;
+    : { PARALLIX_REVIEW_RESPONSE_ID: prompt.responseId, PARALLIX_REVIEW_RESPONSE_ROUND: String(prompt.attempt) };
   const base = configuration ?? DEFAULT_CONFIGURATION;
-  return binding ? { ...base, forwardedEnvironment: { ...base.forwardedEnvironment, ...binding } } : configuration;
+  return { ...base, forwardedEnvironment: { ...base.forwardedEnvironment, ...binding } };
 }
 
 function retainedRepairRoute(route: AgentRoute | undefined, exclude: ReviewAgentLaunch['exclude'], previous: string) {
@@ -173,6 +173,7 @@ function reviewLaunchParameters(input: {
     waitForCapacity: input.waitForCapacity,
     prompt: async (actual: string) => [prompt ? await input.rolePrompt(role, prompt, actual) : null, recovery ? String(recovery.prompt(actual)) : null].filter(part => part !== null).join('\n\n'),
     worktree, slug, role, allowExcludedFallback: role === 'reviewer' ? false : input.allowExcludedFallback,
+    repairAssignment: Boolean(recovery),
     exclude: input.exclude,
     stdinPolicy: role === 'reviewer' ? 'ignore' : 'inherit',
     onLaunch: input.onLaunch,

@@ -29,8 +29,11 @@ if (process.argv[2] === '--terminal-transcript-writer') {
   runWorkflowRecovery(process.argv[3], configuration)
     .then(() => process.exit(0), error => { console.error(error); process.exit(1); });
 } else if (process.argv[2] === '--workflow-observe') {
-  const { runWorkflowObservation } = await import('../composition/workflow-observation.js');
-  void runWorkflowObservation(process.argv[3], configuration);
+  const [{ runWorkflowObservation }, { createMissionTerminalCapability }, { createProductionApplicationServices }] = await Promise.all([
+    import('../composition/workflow-observation.js'), import('../composition/mission-terminal-capability.js'),
+    import('../composition/application-services.js'),
+  ]);
+  runWorkflowObservation(process.argv[3], configuration, createMissionTerminalCapability, createProductionApplicationServices);
 } else if (process.argv[2] === '--workflow-worker' || process.argv[2] === '--workflow-execute') {
   try {
     const [, , mode, operation, root] = process.argv;

@@ -21,7 +21,7 @@ export function reviewWorkflow(script: keyof typeof reviewGoldens, exercise: (sc
     scenario.worker.env.PARALLIX_TEST_SCOPE_PROCESS_TABLE = '1';
     scenario.worker.env.PARALLIX_TEST_GIT_READ_ROOTS = JSON.stringify([scenario.repoRoot, scenario.worktreePath(slug)]);
     if (script !== 'prepare') {
-      const reviewers = ['noVerdict', 'legacyPi', 'compactedPi', 'replicaPi', 'lengthPi'].includes(script) ? ['custom'] : ['codex', 'custom'];
+      const reviewers = ['noVerdict', 'legacyPi', 'compactedPi', 'replicaPi', 'lengthPi', 'loopingPi'].includes(script) ? ['custom'] : ['codex', 'custom'];
       if (['colliding', 'splitDecision', 'replay'].includes(script)) { reviewers.push('claude'); }
       configureAgents(scenario.repoRoot, ['custom'], reviewers);
       await configure?.(scenario);
@@ -35,9 +35,8 @@ export const draft = ['draft', slug, '--agent', 'custom'];
 export const active = ['active', slug, '--implementer', 'custom'];
 export const resume = ['review', slug];
 
-// Reproduce a lifetime action count beyond the default 40 without launching
-// dozens of agents. Leave the live round, human stop and owner state intact.
-export async function exhaustReviewActions({ repoRoot, stateHome }: Scenario, revision: string) {
+// Seed lifetime history without launching dozens of agents or changing the ownership and round state.
+export async function exhaustReviewActions({ repoRoot, stateHome }: Scenario, revision: string, countTo = 46) {
   const file = path.join(stateHome, 'parallix.db');
   checkWorkflowDatabasePath(stateHome, file);
   const db = new SqliteDatabaseAdapter();
@@ -46,7 +45,7 @@ export async function exhaustReviewActions({ repoRoot, stateHome }: Scenario, re
     const history = new OperationalHistoryService(new SqliteOperationalHistoryRepository(db));
     const repositoryId = resolveCanonicalRepositoryId(repoRoot);
     const used = await history.countReviewActions(slug, repositoryId);
-    for (let count = used; count < 46; count++) {
+    for (let count = used; count < countTo; count++) {
       await history.recordReviewAction({ repositoryId, missionId: missionId(slug), changeIdentity: revision,
         action: 'agent', correlation: 'prior-action-' + count, configuredLimit: 40 });
     }

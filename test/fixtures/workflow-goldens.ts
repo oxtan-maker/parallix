@@ -21,7 +21,7 @@ export interface GoldenCall {
   rejectPrompt?: string[];
   model?: string;
   expect: [string, ...string[]];
-  px?: (string[] | { args: string[]; refusal: string; sourceRound?: number } | { args: string[]; output: string[] })[];
+  px?: (string[] | { args: string[]; refusal: string | string[]; sourceRound?: number } | { args: string[]; output: string[] })[];
   expectFiles?: Record<string, string>;
   files?: Record<string, string | null>;
   owned?: boolean;
@@ -46,7 +46,7 @@ export const author = [
 ];
 
 function draft(slug: string, ...px: string[][]): GoldenCall {
-  return { agent: 'custom', slug, role: 'draft', expect: ['Mode: draft.', 'Mission slug: ' + slug + '\n'], px };
+  return { agent: 'custom', slug, role: 'draft', expect: ['Mode: draft.', 'Mission slug: ' + slug + '\n', 'return to the parent workflow'], px };
 }
 
 const empty = draft('task-42');
@@ -80,7 +80,7 @@ const featureFiles = { 'hello.sh': 'echo Helo World\n' };
 export function implementGreeting(slug: string): GoldenCall {
   return {
     agent: 'custom', slug, role: 'execute',
-    expect: ['Mode: execute after lock.', 'Slug: ' + slug],
+    expect: ['Mode: execute after lock.', 'Slug: ' + slug, 'The parent owns authoritative gate execution and review entry.'],
     files: { 'hello.sh': 'echo Hello World\n' },
     px: [
       ['checkpoint', 'record', '--name', 'CP-1', '--criterion', 'Print Hello World', '--evidence', 'hello.sh:1', '--next', 'Review the greeting'],
@@ -92,7 +92,7 @@ export function implementGreeting(slug: string): GoldenCall {
 export function approveGreeting(slug: string, agent: GoldenCall['agent'] = 'codex'): GoldenCall {
   return {
     agent, slug, role: 'review',
-    expect: ['Mode: review.', 'Mission: ' + slug],
+    expect: ['Mode: review.', 'Mission: ' + slug, 'After PX accepts your verdict, return to the parent workflow'],
     px: [['review', '--submit-review', 'approve', '--slug', slug, '--actor', agent, '--message', 'Greeting verified']],
   };
 }

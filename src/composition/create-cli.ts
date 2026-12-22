@@ -91,6 +91,10 @@ async function runtimeOptions(rootDir: string, configuration: ParallixConfigurat
     const invoke = createConfigCommand((request, options) => config([...request.args], options));
     return { ...base, commandFns: { config: (args: string[], options: Record<string, unknown> = {}) => invoke(args, { ...options, configuration }) } };
   }
+  if (command === 'web') {
+    const { createWebCommand } = await import('./cli-web-command.js');
+    return { ...base, commandFns: { web: createWebCommand(rootDir, configuration, packageDir) } };
+  }
   if (!command && !shouldLaunchDefaultUi({ runtime: configuration.runtime })) { return { ...base, commandFns: {} }; }
   const { createRuntimeOptions } = await import('./cli-command-registry.js');
   return createRuntimeOptions(rootDir, configuration, operatorInvocation && command === 'review', operatorInvocation);

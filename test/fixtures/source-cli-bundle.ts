@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import { resolvePxEntryLoader, SOURCE_PX_ENTRY, type PxEntryLoader } from '../lib/px-entry.js';
+
+export function sourceCliBundleAliases(checkout: string): Record<string, string> {
+  const require = createRequire(path.join(checkout, 'package.json'));
+  const guard = 'pi-death-loop-guard/extension';
+  // Resolve to a file so esbuild compiles the guard's TypeScript even with external packages.
+  return { [guard]: require.resolve(guard) };
+}
 
 /** Bundle the current checkout once when a focused lane has no canonical prebuild. */
 export async function resolveFixturePxEntry(root: string): Promise<PxEntryLoader> {
@@ -20,6 +28,7 @@ export async function resolveFixturePxEntry(root: string): Promise<PxEntryLoader
     platform: 'node',
     format: 'esm',
     packages: 'external',
+    alias: sourceCliBundleAliases(checkout),
     define: { 'process.env.NODE_ENV': '"production"' },
     banner: { js: `import { createRequire as fixtureRequire } from 'node:module'; const require = fixtureRequire(${JSON.stringify(path.join(checkout, 'package.json'))});` },
     nodePaths: [path.join(checkout, 'node_modules')],

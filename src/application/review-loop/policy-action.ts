@@ -4,7 +4,7 @@ import type { PolicyActionPort, PolicyTestsOutcome, RetainedTestsFailure } from 
 import { agentReviewCoversRevision } from '../approval-coverage.js';
 import { recordedTestsRepairRecheckFailure } from '../integrate/test-repair-checkpoints.js';
 import type { PolicyActionName } from '../verification-policy/policy-artifact.js';
-import { durableRoundMoved, operatorOverridesRound, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
+import { durableRoundMoved, repairAgentFindings, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
 import { stopOnSubmittedHandoffDrift } from './completed-repair-handoff.js';
 import { startReviewAction } from './action-limit.js';
 import { startConcurrentPolicyRound, TESTS_REPAIR_VERIFICATION } from './concurrent-policy-round.js';
@@ -33,21 +33,17 @@ async function selectForCandidate<T>(context: LoopContext, revision: string, rou
 export const TESTS_ACTION_HANDOFF = 'TESTS_ACTION';
 
 /** Run the integration tests when the active policy selects them. */
-export async function runPolicyTestsAction(context: LoopContext, afterRound = false,
-  round = context.state.round, reviewedRevision?: string | null): Promise<PolicyTestsStep> {
+export async function runPolicyTestsAction(context: LoopContext, round = context.state.round): Promise<PolicyTestsStep> {
   const { ports, slug } = context;
   context.selectedRepair = undefined;
-  // Start from the judged revision after a verdict. If the tests executor rebased
-  // and settled a pass on the current head, continue from that exact receipt.
-  const head = schedulableRevision(context);
-  const revision = afterRound && (context.policyTestsRevision ?? context.testsPassedRevision) !== head ? reviewedRevision ?? head : head;
-  const window = await stepBeforeSelection(context, revision, round, afterRound);
+  const revision = schedulableRevision(context);
+  const window = await stepBeforeSelection(context, revision, round);
   if (typeof window === 'string') { return window; }
   const selection = await selectForCandidate(context, revision!, round, () =>
     ports.policyActions!.select({ missionId: missionId(slug), revision: revision! }));
   if (!selection) { return 'stop'; }
   if (selection.action?.startsWith('repair-') && window.review) {
-    context.selectedRepair = { round: currentReviewRound(window.review), head };
+    context.selectedRepair = { round: currentReviewRound(window.review), head: revision };
   }
   return dispatchPolicySelection(context, selection, revision!);
 }
@@ -92,15 +88,9 @@ function runApprovedTestsRecheck(context: LoopContext, revision: string, runId: 
   return runSelectedTests(context, revision, runId);
 }
 
-/** What is decided before the policy is asked: an explicit command, no policy services, or a closed window. */
-async function stepBeforeSelection(context: LoopContext, revision: string | null, round: number,
-  afterRound: boolean): Promise<PolicyTestsStep | PolicySchedulingWindow> {
+/** What is decided before the policy is asked: no policy services, a closed window, or a pending human correction. */
+async function stepBeforeSelection(context: LoopContext, revision: string | null, round: number): Promise<PolicyTestsStep | PolicySchedulingWindow> {
   const actions = context.ports.policyActions;
-  // An explicit recovery command owns only the stopped round it admitted, and only while that round still
-  // has a review action to authorize: an approved round asks what comes next, which is the policy's decision,
-  // unless a correction reopens it. The prepared successor is selected through runPreparedPolicyRound below.
-  if (!afterRound && operatorOverridesRound(context, round)
-    && (context.state.phase !== 'approved' || await humanCorrectionPending(context, round))) { return 'agent'; }
   if (!actions && !context.dryRun) { return policyUnavailable(context); }
   // A closed scheduling window decides nothing. A dry run still shows the round it would run, because it
   // starts no work; any other entry stops rather than scheduling a round the policy could not select.
@@ -146,7 +136,6 @@ async function runSelectedTests(context: LoopContext, revision: string,
   if (context.reconciledFeedback === null) { context.reconciledFeedback = undefined; }
   if (outcome.kind === 'not-selected') {
     if (replannedRevision && !context.selectionFailure) {
-      context.policyTestsRevision = replannedRevision;
       return 'ran';
     }
     if (context.selectionFailure) { return await routeSelectedAction(context, null); }
@@ -254,10 +243,6 @@ async function selectPreparedAction(context: LoopContext, round: ReviewRound, ac
   const planned = await startPlannedRound(context, round, actions, revision);
   const plannedOutcome = await preparedPlanOutcome(context, planned);
   if (plannedOutcome) { return plannedOutcome; }
-  // The explicit command still owns its requested agent action when this policy has no concurrent plan.
-  // A selected plan takes precedence because it contains that agent leg plus the required tests and human legs.
-  if (operatorOverridesRound(context, round.attempt)) { return 'agent'; }
-
   // A tests choice the executor already declined is not asked again.
   if (context.selectedAction === 'tests') { return 'stop'; }
   const selection = await actions.select({ missionId: missionId(context.slug), revision });
@@ -380,9 +365,11 @@ async function settleTestsAction(context: LoopContext, outcome: PolicyTestsOutco
     case 'completed':
       // The receipt keeps its original revision. Suppress repeat dispatch for
       // the candidate the executor actually verified, including by equivalence.
-      context.policyTestsRevision = outcome.coveredRevision ?? outcome.evidence?.revision ?? revision;
       ports.output.log(`Policy-selected integration tests ${outcome.verdict} for ${slug}.`);
-      if (outcome.verdict === 'passed') { context.testsPassedRevision = context.policyTestsRevision; return 'ran'; }
+      if (outcome.verdict === 'passed') {
+        context.testsPassedRevision = outcome.coveredRevision ?? outcome.evidence?.revision ?? revision;
+        return 'ran';
+      }
       // A failed check is evidence for the next selection. A concurrent round move needs a fresh entry.
       if (outcome.verdict === 'failed') {
         if (recheckRunId) { return stopTestsRecheck(context, recheckRunId); }

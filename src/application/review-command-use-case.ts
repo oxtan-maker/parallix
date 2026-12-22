@@ -3,6 +3,7 @@ import { assertWorkflowControl } from './ports/mission-write-authorization.js';
 import { reviewOperation, reviewOperationPhase, reviewOperationRequiresMutationContext, type ReviewOperation } from '../domain/review-command-policy.js';
 import { randomUUID } from 'node:crypto';
 import { missionId } from '../domain/mission.js';
+import { reviewExplicitSlug } from '../domain/review-cli-options.js';
 import type { ReviewWorkflowContext, ReviewWorkflowPort } from './ports/review-workflow.js';
 import {
   NO_EXECUTION_ACTIVITY,
@@ -25,7 +26,7 @@ export class ReviewCommandUseCase {
     // not the coordinator's lifecycle. Refuse before preflight or stop clearing.
     const operation = reviewOperation(args);
     if (['submit', 'enter'].includes(operation)) {
-      assertWorkflowControl();
+      await assertWorkflowControl(() => reviewExplicitSlug(args));
     }
     const context = await this._workflow.preflight(args, options);
     if (!context) { return; }

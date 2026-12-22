@@ -35,7 +35,12 @@ Drafters, implementers, reviewers and repair agents must read and follow
 [ADR 0057 — Current test strategy](docs/adr/0057-verification-tiers-and-trust-model.md#current-test-strategy)
 before planning, choosing, changing or assessing tests.
 
-The operator owns verification gates. Never add or restore a gate.
+The operator owns verification gates. When drafting work on Parallix itself,
+record exactly one mission gate, `true`. Use `--gate true` for the mission
+and `--child-gate true` for every wave child. The contract requires a gate,
+and the verification policy already schedules the repository checks.
+Do not add or restore any other gate.
+
 Run focused checks and let Parallix run the full gates. Review guidance-only
 changes directly. Implementers also exercise changed behavior manually
 end to end unless that risks real data or statistics. Reviewers assess the

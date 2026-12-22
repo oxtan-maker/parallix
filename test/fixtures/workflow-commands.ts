@@ -11,7 +11,9 @@ function check(command: Command, status: number | null, stdout: string, stderr: 
   const refusal = !Array.isArray(command) && 'refusal' in command;
   assert.equal(status, refusal ? 1 : 0, 'px ' + argv(command).join(' ') + '\n' + output);
   if (refusal) {
-    assert.ok(output.includes(command.refusal), output);
+    for (const fragment of [command.refusal].flat()) {
+      assert.ok(output.includes(fragment), 'Missing refusal text: ' + fragment + '\n' + output);
+    }
   } else if (!Array.isArray(command)) {
     for (const fragment of command.output) {
       assert.ok(stdout.includes(fragment), 'Missing px output: ' + fragment + '\n' + stdout);

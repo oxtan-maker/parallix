@@ -59,7 +59,8 @@ const reload = { args: ['status', slug], output: ['Last checkpoint: CP-1', 'hell
 const finishedGreeting = { 'hello.sh': 'echo Hello World\nexit 0\n' };
 
 function repair(...expect: [string, ...string[]]): GoldenCall {
-  return { ...execute, expect: ['FRESH-CONTEXT DIAGNOSTIC REPAIR REQUIRED', 'Mission: task-42', ...expect] };
+  return { ...execute, expect: ['FRESH-CONTEXT DIAGNOSTIC REPAIR REQUIRED', 'Mission: task-42',
+    'Return to the parent workflow after recording any assigned evidence', ...expect] };
 }
 export const fixed = record('CP-4', 'hello.sh:1 corrected greeting');
 const finding: GoldenCall = {

@@ -279,6 +279,18 @@ read the whole exchange back rather than starting the argument again.
 back in full. Reviews submitted directly on the pull request by a human do not
 yet reach the mission; TASK-2543 covers that.
 
+The parent workflow owns review entry and continuation. A launched implementer
+checks the repair evidence, commits fixes, and answers all outstanding findings
+in one `px resolve`. When PX confirms submission, the implementer returns to the
+parent for reconciliation. During that handoff, `px status` can still show
+`fixing`. If PX records a pushback on all findings, return to the parent for
+reconciliation. An inherited lifecycle refusal leaves the assigned handoff
+in place.
+Use `--blocked` only for a genuine external dependency that prevents resolution.
+When PX confirms it has recorded or accepted `BLOCKED` or `PARKED`, return to
+the parent for blocker handling. A lifecycle refusal can confirm a later pause
+even after PX accepted an earlier resolution.
+
 ### UC-17 — Fail instead of overwriting someone else's work
 
 As an agent holding a mission another agent is also touching, I want my write to

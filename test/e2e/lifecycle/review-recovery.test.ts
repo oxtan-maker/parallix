@@ -1,11 +1,87 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { activeOperation } from '../../fixtures/active-scenario.js';
-import { duringHandoff } from '../../fixtures/handoffs-live.js';
+import { duringHandoff, duringCommand } from '../../fixtures/handoffs-live.js';
 import { pxSequence } from '../../fixtures/workflow-commands.js';
 import { approval, slug } from '../../fixtures/review-goldens.js';
-import { active, approved, asReviewer, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
+import { active, approved, asReviewer, prepareRound, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
+import { active as activeHandoff, approved as approvedHandoff, handoff, head, status as handoffStatus } from '../../fixtures/handoffs.js';
+import { answerBoth, corrected, requestChange } from '../../fixtures/handoffs-goldens.js';
+import { reviewJoinPolicyArtifact } from '../../fixtures/policy-artifact.fixture.js';
+import type { Scenario } from '../../fixtures/workflow-scenario.js';
+
+function pinPolicy(s: Scenario, policy: ReturnType<typeof reviewJoinPolicyArtifact>) {
+  fs.writeFileSync(path.join(s.repoRoot, 'config', 'time-policy.json'), JSON.stringify(policy));
+  runGit(s.repoRoot, ['commit', '-am', 'Configure the fixture policy']);
+  runGit(s.worktreePath(slug), ['rebase', 'main']);
+}
+
+test('UC-16 plain review selects tests on the completed repair of a stopped round (PX-0123.02)', () =>
+  handoff('stoppedRepair', async s => {
+    const policy = reviewJoinPolicyArtifact({ allowMerge: true });
+    policy.vectors.find((vector: { action: string }) => vector.action === 'tests').values.fill(12.5);
+    pinPolicy(s, policy);
+    const tree = s.worktreePath(slug);
+    const runs = () => fs.readFileSync(path.join(s.tmpRoot, 'runs'), 'utf8').trim().split('\n');
+    await duringCommand(s, 'agent', activeHandoff(), 1, () => {
+      assert.match(s.px(['stop', slug]), /owned-work shutdown confirmed/);
+    });
+    const stopped = handoffStatus(s);
+    const candidate = head(tree);
+    assert.equal(stopped.review.round, 1);
+    assert.equal(stopped.review.phase, 'fixing');
+    assert.deepEqual(stopped.review.history[0].fixes, []);
+    assert.match(s.px(['resolve', '--actor', 'custom', ...answerBoth], 'ok', tree), /Recorded 2 resolution/);
+    const answeredRound = handoffStatus(s);
+    assert.equal(answeredRound.review.round, 1);
+    assert.equal(answeredRound.review.phase, 'pending-approval');
+    const [response] = answeredRound.review.history;
+    assert.notEqual(response.decidedRevision, candidate);
+    assert.deepEqual(response.fixes, ['F1: CHANGES_MADE — Added bang in hello.sh:1']);
+    assert.deepEqual(response.pushbacks, ['F2: pushed_back: POSIX echo already works']);
+    assert.match(answeredRound.review.recovery.guidance, /operator stopped/);
+    assert.deepEqual(runs(), [response.decidedRevision]);
+
+    const output = s.px(resume);
+    assert.match(output, /Policy-selected integration tests passed for task-42/);
+    assert.doesNotMatch(output, /launching implementer/i);
+    const after = approvedHandoff(s, 2, corrected);
+    const [answered, next] = after.review.history;
+    assert.deepEqual(answered.fixes, response.fixes);
+    assert.deepEqual(answered.pushbacks, response.pushbacks);
+    assert.equal(answered.decidedRevision, response.decidedRevision);
+    assert.equal(next.startRevision, candidate);
+    // Review preparation can commit a lane change. The gate and reviewer must share the prepared repair.
+    assert.equal(runGit(tree, ['show', candidate + ':hello.sh']), corrected.trim());
+    assert.deepEqual(runs(), [response.decidedRevision, next.decidedRevision]);
+    assert.match(after.review.progress.nextAction, /Human review is due; px integrate/);
+  }, 'git rev-parse HEAD >> ../runs'));
+
+test('UC-16 a typed policy refusal on a rejected round launches no work (PX-0123.02)', () =>
+  reviewWorkflow('manual', s => {
+    const policy = reviewJoinPolicyArtifact();
+    policy.vectors = policy.vectors.filter((vector: { action: string }) => vector.action === 'tests');
+    pinPolicy(s, policy);
+    const { tree, revision } = prepareRound(s);
+    asReviewer(s, requestChange);
+    const before = status(s.px);
+    const receipt = readIntegrationGateResult(tree);
+    const candidate = head(tree);
+    assert.equal(before.review.phase, 'fixing');
+    assert.equal(before.review.history[0].decidedRevision, revision);
+    assert.match(s.px(resume, 'fail'), /POMDP could not select verification.*\(no-recommendation\)/);
+    const after = status(s.px);
+    assert.equal(after.review.round, 1);
+    assert.equal(after.review.phase, 'fixing');
+    assert.deepEqual(after.review.history, before.review.history);
+    assert.equal(head(tree), candidate);
+    assert.deepEqual(readIntegrationGateResult(tree), receipt);
+    assert.match(after.review.recovery.guidance, /Resume with px review task-42/);
+    assert.match(s.px(['status', slug]), /Mission blocked: .*\(no-recommendation\). policy has no permitted recommendation/);
+  }));
 
 test('UC-4 only the operator can resume a same-family review after two retries without a verdict', () =>
   reviewWorkflow('noVerdict', scenario => {

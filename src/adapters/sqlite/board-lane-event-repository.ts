@@ -81,11 +81,15 @@ export class SqliteBoardLaneEventRepository implements BoardLaneEventRepository 
   }
 
   async findByMissionId(missionId: string): Promise<readonly BoardLaneEventEntry[]> {
-    return collapseHistoricalDuplicateTransitions(await this.findPersistedByMissionId(missionId));
+    return collapseHistoricalDuplicateTransitions(await this.readMissionEvents(missionId));
   }
 
   /** Exact persisted history for write-path replay and recovery decisions. */
   async findPersistedByMissionId(missionId: string): Promise<readonly BoardLaneEventEntry[]> {
+    return (await this.readMissionEvents(missionId)).map(({ entry }) => entry);
+  }
+
+  private async readMissionEvents(missionId: string) {
     const rows = await this.db.query<BoardLaneEventRow>(
       `SELECT ${BOARD_LANE_EVENT_COLUMNS}
        FROM board_lane_events
@@ -94,7 +98,7 @@ export class SqliteBoardLaneEventRepository implements BoardLaneEventRepository 
       [missionId],
     );
 
-    return sortEntries(rows.map((row) => rowToEntry(row)));
+    return sortEntries(rows);
   }
 
   async findAll(): Promise<readonly BoardLaneEventEntry[]> {
@@ -104,7 +108,7 @@ export class SqliteBoardLaneEventRepository implements BoardLaneEventRepository 
        ORDER BY occurred_at ASC;`,
     );
 
-    return collapseHistoricalDuplicateTransitions(sortEntries(rows.map((row) => rowToEntry(row))));
+    return collapseHistoricalDuplicateTransitions(sortEntries(rows));
   }
 
   async findByRepositoryId(repositoryId: string): Promise<readonly BoardLaneEventEntry[]> {
@@ -116,7 +120,7 @@ export class SqliteBoardLaneEventRepository implements BoardLaneEventRepository 
       [repositoryId],
     );
 
-    return collapseHistoricalDuplicateTransitions(sortEntries(rows.map((row) => rowToEntry(row))));
+    return collapseHistoricalDuplicateTransitions(sortEntries(rows));
   }
 
   async clear(): Promise<void> {
@@ -125,10 +129,11 @@ export class SqliteBoardLaneEventRepository implements BoardLaneEventRepository 
 }
 
 function rowToEntry(row: BoardLaneEventRow): BoardLaneEventEntry {
-  const retainedReturn = { stage: row.return_stage, operationId: row.workflow_operation_id,
-    operationGeneration: row.workflow_generation };
-  const returnIdentity = parseWorkflowReturnIdentity(retainedReturn);
-  const hasReturnIdentity = Object.values(retainedReturn).some(value => value !== null && value !== undefined);
+  const stage = row.return_stage ?? null;
+  const operationId = row.workflow_operation_id ?? null;
+  const operationGeneration = row.workflow_generation ?? null;
+  const hasReturnIdentity = stage !== null || operationId !== null || operationGeneration !== null;
+  const returnIdentity = hasReturnIdentity ? parseWorkflowReturnIdentity({ stage, operationId, operationGeneration }) : null;
   const repositoryId = String(row.repository_id), missionId = String(row.mission_id);
   const idempotencyKey = String(row.idempotency_key);
   return {
@@ -149,14 +154,19 @@ function rowToEntry(row: BoardLaneEventRow): BoardLaneEventEntry {
   };
 }
 
-/** Order by instant then id, parsing each timestamp once rather than once per comparison. */
-function sortEntries(entries: readonly BoardLaneEventEntry[]): BoardLaneEventEntry[] {
-  const keyed = entries.map((entry) => {
+interface TimedLaneEvent {
+  readonly entry: BoardLaneEventEntry;
+  readonly at: number;
+}
+
+/** Order by instant then id and keep that same timestamp for duplicate detection. */
+function sortEntries(rows: readonly BoardLaneEventRow[]): TimedLaneEvent[] {
+  const keyed = rows.map(row => {
+    const entry = rowToEntry(row);
     const at = parseInstantMs(entry.occurredAt);
     return { entry, at: Number.isFinite(at) ? at : Infinity };
   });
-  keyed.sort((left, right) => left.at - right.at || (left.entry.id ?? 0) - (right.entry.id ?? 0));
-  return keyed.map(({ entry }) => entry);
+  return keyed.sort((left, right) => left.at - right.at || (left.entry.id ?? 0) - (right.entry.id ?? 0));
 }
 
 const HISTORICAL_PAIR_WINDOW_MS = 5_000;
@@ -167,46 +177,23 @@ function transitionSignature(entry: BoardLaneEventEntry): string {
   ]);
 }
 
-function isHistoricalPair(
-  entries: readonly BoardLaneEventEntry[],
-  instants: readonly number[],
-  earlierIndex: number,
-  laterIndex: number,
-): boolean {
-  const left = entries[earlierIndex]!;
-  const right = entries[laterIndex]!;
-  const leftAt = instants[earlierIndex]!;
-  const rightAt = instants[laterIndex]!;
-  const fieldsMatch = left.repositoryId === right.repositoryId
-    && left.missionId === right.missionId
-    && left.fromStatus === right.fromStatus
-    && left.toStatus === right.toStatus
-    && left.trigger === right.trigger
-    && Number.isFinite(leftAt)
-    && Number.isFinite(rightAt)
-    && Math.abs(leftAt - rightAt) <= HISTORICAL_PAIR_WINDOW_MS;
-  if (!fieldsMatch || right.fromStatus === null) { return fieldsMatch; }
-  return !entries.slice(earlierIndex + 1, laterIndex).some((between) =>
-    between.repositoryId === right.repositoryId
-    && between.missionId === right.missionId
-    && between.toStatus === right.fromStatus);
-}
-
 /** Collapse duplicate lifecycle facts on reads only; persisted rows stay untouched. */
-function collapseHistoricalDuplicateTransitions(entries: readonly BoardLaneEventEntry[]): BoardLaneEventEntry[] {
-  const earlierByTransition = new Map<string, number[]>();
-  const removed = new Set<number>();
-  const instants = entries.map((entry) => parseInstantMs(entry.occurredAt));
+function collapseHistoricalDuplicateTransitions(entries: readonly TimedLaneEvent[]): BoardLaneEventEntry[] {
+  const latestRetained = new Map<string, number>();
+  const retained: BoardLaneEventEntry[] = [];
   for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index]!;
+    const { entry, at } = entries[index]!;
     const signature = transitionSignature(entry);
-    const candidates = earlierByTransition.get(signature) ?? [];
-    if (candidates.findLast((candidate) => isHistoricalPair(entries, instants, candidate, index)) !== undefined) {
-      removed.add(index);
-      continue;
-    }
-    candidates.push(index);
-    earlierByTransition.set(signature, candidates);
+    const previous = latestRetained.get(signature);
+    // Older matches are farther away and have the same or more intervening
+    // events. A return to the source lane still breaks the pair, even if the
+    // return row itself was collapsed.
+    if (previous !== undefined && at - entries[previous]!.at <= HISTORICAL_PAIR_WINDOW_MS
+      && (entry.fromStatus === null || !entries.slice(previous + 1, index).some(({ entry: between }) =>
+        between.repositoryId === entry.repositoryId && between.missionId === entry.missionId
+        && between.toStatus === entry.fromStatus))) { continue; }
+    latestRetained.set(signature, index);
+    retained.push(entry);
   }
-  return entries.filter((_entry, index) => !removed.has(index));
+  return retained;
 }

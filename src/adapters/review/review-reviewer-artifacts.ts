@@ -1,4 +1,4 @@
-import { failureReason, type FailureReason } from '../../domain/failure-reason.js';
+import { failureReason, recognizedFailureReason, type FailureReason } from '../../domain/failure-reason.js';
 import { authorizeMissionWrite } from '../../application/ports/mission-write-authorization.js';
 import { isEnabled, type postComment, type postReview, type getPrAuthor, type getComments } from './review-adapter.js';
 /**
@@ -62,7 +62,7 @@ export type ReviewerArtifactOptions = {
   /** Mission version the caller read; threaded to the recorders so a stale decision fails closed. */
   expectedVersion?: number;
   /** Present only for agent-produced artifacts; operator verdicts have no child process. */
-  processResult?: ReviewerProcessResult | null;
+  processResult?: (ReviewerProcessResult & { failureReason?: FailureReason }) | null;
   configuration?: ParallixConfiguration;
 };
 
@@ -235,7 +235,7 @@ function prepareReviewerArtifacts(slug: string, options: ReviewerArtifactOptions
 type AdmittedReviewerArtifacts =
   | { ok: false; failure: { consumed: boolean; failureReason?: FailureReason; ok?: boolean; diagnostic?: string | null; reviewState?: string | null } }
   | { ok: true; reviewFindings: string; reviewOutcome: string; reviewVerdict: string; typedFindings: readonly ReviewFinding[];
-      target: Awaited<ReturnType<typeof reviewerArtifactRound>>; options: ReviewerArtifactOptions };
+      target: Awaited<ReturnType<typeof reviewerArtifactRound>>; options: ReviewerArtifactOptions; publicationAttempt?: string };
 
 /** Completeness, parsing, staleness and revision-pin checks that precede any decision. */
 async function admitReviewerArtifacts(
@@ -275,7 +275,10 @@ async function admitReviewerArtifacts(
     store: pinned.options.missionStore, revision: pinned.options.revision, round: target.round,
   });
   if (publicationError) { return { ok: false, failure: { consumed: true, ok: false, diagnostic: publicationError } }; }
-  return { ok: true, target, reviewFindings, reviewOutcome, reviewVerdict, typedFindings: parsed.findings, options: { ...pinned.options, providerEnabled: Boolean(providerEnabled) } };
+  const { processResult } = pinned.options;
+  const publicationAttempt = processResult?.sessionId ?? processResult?.runId ?? undefined;
+  return { ok: true, target, reviewFindings, reviewOutcome, reviewVerdict, typedFindings: parsed.findings,
+    options: { ...pinned.options, providerEnabled: Boolean(providerEnabled) }, publicationAttempt };
 }
 
 type ReviewerArtifactFailure = { consumed: true; ok: false; failureReason?: FailureReason; diagnostic: string };
@@ -315,14 +318,14 @@ export async function consumeReviewerArtifacts(
   const { log, error, deleteArtifactFn, worktree, providerEnabled, artifacts, verdict } = prepareReviewerArtifacts(slug, options);
 
   if ([artifacts.findings, artifacts.outcomeMessage, artifacts.verdictRaw].every(value => value === null)) {
-    return { consumed: false };
+    const reason = recognizedFailureReason(options.processResult?.failureReason);
+    return { consumed: false, ...(reason?.code === 'tool-loop-abort' ? { failureReason: reason } : {}) };
   }
   const prepared = await admitReviewerArtifacts({ slug, artifacts, verdict, providerEnabled, worktree, error }, options);
   if (!prepared.ok) { return prepared.failure; }
-  const { reviewFindings, reviewOutcome, reviewVerdict, typedFindings } = prepared;
+  const { reviewFindings, reviewOutcome, reviewVerdict, typedFindings, publicationAttempt } = prepared;
   options = prepared.options;
   const { round, phase, readReviewStateFn } = prepared.target;
-  const publicationAttempt = options.processResult?.sessionId ?? options.processResult?.runId ?? undefined;
 
   const mirror = () => postReviewerToProvider(slug, reviewer, reviewVerdict, reviewFindings, reviewOutcome, {
       executionContext: options.executionContext, log, error, readReviewStateFn,

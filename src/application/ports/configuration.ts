@@ -48,6 +48,7 @@ export interface AgentConfiguration {
   readonly reviewNoOutputMaxMs: number | null;
   readonly opencodeBin: OptionalString;
   readonly piBin: OptionalString;
+  readonly piLoopGuardDisabled: boolean;
   readonly nvmBin: OptionalString;
   readonly graphifyBin: OptionalString;
   readonly codexHome: OptionalString;
@@ -170,6 +171,7 @@ export const DEFAULT_CONFIGURATION: ParallixConfiguration = {
     reviewNoOutputMaxMs: null,
     opencodeBin: undefined,
     piBin: undefined,
+    piLoopGuardDisabled: false,
     nvmBin: undefined,
     graphifyBin: undefined,
     codexHome: undefined,

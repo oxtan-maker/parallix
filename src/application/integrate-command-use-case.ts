@@ -15,7 +15,7 @@ export class IntegrateCommandUseCase {
   ) {}
 
   async execute(args: string[], options: Record<string, unknown> = {}): Promise<unknown> {
-    assertWorkflowControl();
+    await assertWorkflowControl(() => args.find(arg => !arg.startsWith('-')));
     const slug = args.find((arg) => !arg.startsWith('-')) ?? this._inferSlug();
     if (!slug) { return this._workflow.execute(args, options); }
 

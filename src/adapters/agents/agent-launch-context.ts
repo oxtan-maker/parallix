@@ -62,6 +62,7 @@ export interface StartAgentOptions {
   readContractBlocker?: () => Promise<import('../../domain/rebound-policy.js').InvalidContractBlocker | undefined>;
   slug?: string | null;
   role?: string | null;
+  repairAssignment?: boolean;
   detectLimitHitFn?: typeof detectLimitHit;
   updateAgentBlockFn?: AgentBlockWriter;
   selectAgentFn?: typeof selectAgent;

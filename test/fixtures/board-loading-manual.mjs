@@ -1,7 +1,8 @@
 // Manual observation only: node --import tsx test/fixtures/board-loading-manual.mjs CLI LABEL [SNAPSHOT]
 // Reports cold and warm browser latency, activity-change latency for CLIENTS
-// open pages (default 3), HTTP requests per API path, and the web process tree's
-// CPU, steady and peak RSS. PX_FIXTURE_STRACE=1 wraps the host in strace to count
+// open pages (default 3), full cold and concurrent warm board API responses,
+// requests per API path, and the web process tree's CPU, steady and peak RSS.
+// PX_FIXTURE_STRACE=1 wraps the host in strace to count
 // subprocess execs and PX_FIXTURE_SQL=1 sets PARALLIX_DEBUG_SQL to count the host
 // tree's SQL statements per kind; both slow the run, so compare latencies only across
 // runs without them.
@@ -46,10 +47,38 @@ let child;
 let scan;
 let output = '';
 let origin = '';
+const boardEndpoints = [
+  ['/api/board', 'board-snapshot'],
+  ['/api/board/analytics', 'board-analytics'],
+  ['/api/board/task-9001/detail', 'mission-detail'],
+];
+
+async function readBoardEndpoints(phase) {
+  return Promise.all(boardEndpoints.map(async ([endpoint, kind]) => {
+    const started = performance.now();
+    const response = await fetch(new URL(endpoint, origin), { signal: AbortSignal.timeout(10_000) });
+    const body = await response.json();
+    const ms = performance.now() - started;
+    if (response.status !== 200) { assert.fail(`${endpoint} returned ${response.status}: ${JSON.stringify(body)}`); }
+    assert.equal(body.kind, kind);
+    if (kind === 'board-snapshot') {
+      assert.equal(body.freshness.state, 'fresh');
+      assert.ok(body.stages.some(stage => stage.cards.some(card => card.id === 'task-9001')));
+    } else if (kind === 'board-analytics') {
+      assert.equal(typeof body.metrics.health.state, 'string');
+    } else {
+      assert.equal(body.freshness.state, 'fresh');
+      assert.equal(body.missionId, 'task-9001');
+    }
+    return { phase, endpoint, status: response.status, ms, freshness: body.freshness.state };
+  }));
+}
+
 try {
   if (snapshot) { fs.cpSync(snapshot, root, { recursive: true }); }
   else { await seedBoardLoading(root); }
   browser = await chromium.launch({ args: ['--disable-extensions'], executablePath: '/usr/bin/chromium', headless: true });
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const environment = { ...process.env, PATH: '/usr/bin:/bin', PARALLIX_HOME: path.join(root, 'home'),
     PARALLIX_TEST_NO_FORGEJO: '1', NO_COLOR: '1', ...(countSql ? { PARALLIX_DEBUG_SQL: '1' } : {}) };
   for (const key of Object.keys(environment)) {
@@ -88,7 +117,8 @@ try {
     child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('exit', () => { clearTimeout(timer); reject(new Error(output)); });
   });
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  const coldReads = readBoardEndpoints('cold');
+  void coldReads.catch(() => undefined);
   const responses = [];
   const requests = {};
   const observe = pageOf => pageOf.on('response', response => {
@@ -117,6 +147,7 @@ try {
   await page.goto(origin);
   const firstPaint = await page.evaluate(() => window.boardLoadingPaint);
   const coldMs = firstPaint - epochStart + beforeNavigationMs;
+  const endpointReads = await coldReads;
   // Warm reload to render: 3 unrecorded warmups, then 20 samples with a p95.
   const warmMs = [];
   for (let index = 0; index < 23; index++) {
@@ -156,11 +187,16 @@ try {
   // Let an idle host settle, then confirm the unchanged state costs no further CPU.
   await delay(3000);
   const idle = hostUsage();
+  for (let round = 1; round <= 3; round++) {
+    const phase = `warm-${round}`;
+    const burst = await Promise.all([readBoardEndpoints(phase), readBoardEndpoints(phase)]);
+    endpointReads.push(...burst.flat());
+  }
   const execs = trace ? fs.readFileSync(traceFile, 'utf8').split('\n').filter(line => /execve\(.*\) = 0/.test(line)).length : null;
   assert.equal(await page.locator('[data-board-card]').count(), 100);
   assert.ok(responses.length >= 6 && responses.every(status => status === 200));
   const idleCpuMs = sumOf(idle, 'cpuMs') + sumOf(idle, 'reapedChildCpuMs') - sumOf(peak, 'cpuMs') - sumOf(peak, 'reapedChildCpuMs');
-  console.log(JSON.stringify({ label, origin, coldMs, warmMs, warmP95Ms, changedMs, clientsChangedMs, clients, cards: 100, responses, requests,
+  console.log(JSON.stringify({ label, origin, coldMs, warmMs, warmP95Ms, changedMs, clientsChangedMs, clients, cards: 100, responses, requests, endpointReads,
     host: { cpuMs: sumOf(idle, 'cpuMs') + sumOf(idle, 'reapedChildCpuMs'), idleCpuMsOver3s: idleCpuMs,
       steadyRssKb: sumOf(steady, 'rssKb'), peakRssKb: sumOf(peak, 'peakKb'), processes: peak, execs, sqlStatements: countSql ? sqlStatements : null }, output,
     environment: { node: process.version, chromium: browser.version(), cpu: os.cpus()[0].model } }));

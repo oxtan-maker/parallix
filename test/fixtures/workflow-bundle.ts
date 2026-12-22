@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { build, type Plugin } from 'esbuild';
 import { caseRoot, isCaseRoot } from './case-root.js';
+import { sourceCliBundleAliases } from './source-cli-bundle.js';
 import { checkoutTestTmpdir, retireFixtureCheckoutTmpdir } from '../lib/test-tmpdir.js';
 
 /**
@@ -94,7 +95,7 @@ async function buildSharedBundle(checkout: string, cacheRoot: string, shared: st
   try {
     const entryPoints = Object.fromEntries(Object.entries(FIXTURE_ENTRIES)
       .map(([name, file]) => [name, path.join(checkout, file)]));
-    const options = { ...BUNDLE_OPTIONS, outdir: owned.root,
+    const options = { ...BUNDLE_OPTIONS, outdir: owned.root, alias: sourceCliBundleAliases(checkout),
       banner: { js: `import { createRequire as fixtureRequire } from 'node:module'; const require = fixtureRequire(${JSON.stringify(path.join(checkout, 'package.json'))});` },
       nodePaths: [path.join(checkout, 'node_modules')],
     };

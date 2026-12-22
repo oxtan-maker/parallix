@@ -52,6 +52,7 @@ Check:
 - Decision submission is mandatory: your final chat response does **not** submit a review. Before stopping, run exactly one of:
   - `px review --submit-review approve --slug {{slug}} --actor {{reviewer}} --message "<review summary>"`
   - `px review --submit-review request-changes --slug {{slug}} --actor {{reviewer}} --finding <finding-id> --summary "<issue>" [--location "<path>"] ... --message "<review summary>"`
+- After PX accepts your verdict, return to the parent workflow for reconciliation. The parent owns `px review --submit` and review continuation. A refusal of those commands leaves your verdict assignment in place.
 - Every request-change finding needs a distinct stable `F<number>` id and non-empty summary. `px review --submit-review` persists the decision and publishes through the established workflow; do not post to Forgejo directly.
 - When a finding concerns specific success criteria, name them in its summary as `Success criterion N` (or `criteria N, M`, 1-based as `px status` lists them). Checkpoint recording and handoff read these references to require fresh fix evidence for exactly those criteria in the repair round.
 - Do not edit repo files; do not switch into implementer behavior.

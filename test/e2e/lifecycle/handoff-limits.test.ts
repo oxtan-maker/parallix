@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Scenario } from '../../fixtures/workflow-scenario.js';
 import { checkWorkflowDatabasePath } from '../../fixtures/workflow-database.js';
 import { activeOperation } from '../../fixtures/active-scenario.js';
-import { REVIEW_ACTION_STARTED_EVENT } from '../../../src/application/ports/review-action-history.js';
+import { REVIEW_ACTION_STARTED_EVENT, type ReviewActionStarted } from '../../../src/application/ports/review-action-history.js';
 import { REVIEW_START_DECISION_EVENT } from '../../../src/application/verification-policy/review-start-decision.js';
 import { verificationObservationContext } from '../../../src/adapters/verification/verification-proof-inputs.js';
 import { active, approved, handoffWorkflow, head, status, storedHandoff } from '../../fixtures/handoffs.js';
@@ -17,6 +17,21 @@ import { withBoard } from '../../fixtures/workflow-browser.js';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { seedRefinedMission } from '../../fixtures/active-refined.js';
 import { author } from '../../fixtures/workflow-goldens.js';
+import { SqliteDatabaseAdapter } from '../../../src/adapters/sqlite/database-adapter.js';
+import { SqliteOperationalHistoryRepository } from '../../../src/adapters/sqlite/operational-history-repository.js';
+import type { ReviewRoundSummary } from '../../../src/application/projections/review-history.js';
+
+async function reviewActions(s: Scenario): Promise<ReviewActionStarted[]> {
+  const file = path.join(s.stateHome, 'parallix.db');
+  checkWorkflowDatabasePath(s.stateHome, file);
+  const db = new SqliteDatabaseAdapter();
+  try {
+    await db.open({ path: file, readOnly: true });
+    const rows = await new SqliteOperationalHistoryRepository(db).findByTypeForMission(REVIEW_ACTION_STARTED_EVENT, task);
+    return rows.map(row => JSON.parse(row.eventData) as ReviewActionStarted)
+      .sort((a, b) => a.actionSequence - b.actionSequence);
+  } finally { await db.close(); }
+}
 
 type Entry = 'CLI' | 'Board';
 
@@ -210,6 +225,74 @@ for (const moved of [false, true]) {
     });
   });
 }
+
+test('UC-11 the automatic entry one below its lifetime ceiling records action 40 without launching (PX-0077)', () =>
+  reviewWorkflow('manual', async s => {
+    const { tree, revision } = prepareRound(s);
+    await exhaustReviewActions(s, revision, 39);
+    const candidate = head(tree);
+    assert.match(s.px(['--fixture-automatic', 'review', task], 'fail'), /action limit 40 reached at action 40/);
+    const boundary = (await reviewActions(s)).at(-1);
+    assert.deepEqual(boundary?.failureReason?.context, { count: 40, limit: 40 });
+    assert.equal(boundary?.action, 'human');
+    assert.equal(head(tree), candidate);
+    const stopped = status(s).review;
+    assert.equal(stopped.recovery.humanStop, 'action limit 40 reached');
+    assert.equal(stopped.history[0].decidedRevision, null);
+    assert.match(s.px(['--fixture-automatic', 'review', task], 'fail'), /Review stopped for the operator/);
+    assert.equal((await reviewActions(s)).at(-1)?.actionSequence, 40);
+  }));
+
+test('UC-11 one fresh-round reserve pays only the stopped-round cost (PX-0077)', () =>
+  handoffWorkflow('stoppedLimit', async s => {
+    await seedRefinedMission(s, task, author);
+    assert.match(s.px(active(), 'fail'), /Workflow owner exited/);
+    const before = status(s).review;
+    assert.equal(before.phase, 'fixing');
+    await exhaustReviewActions(s, before.history[0].decidedRevision, 40);
+    const output = s.px(['review', task], 'fail');
+    assert.match(output, /Round 1 · review action limit 46/);
+    assert.match(output, /Round 2 · review action limit 47/);
+    assert.match(output, /Round 3 · review action limit 47/);
+    assert.match(output, /action limit 47 reached at action 47/);
+    const starts = (await reviewActions(s)).slice(40);
+    assert.deepEqual(starts.map(start => [start.actionSequence, start.action, start.configuredLimit]), [
+      [41, 'repair', 46], [42, 'human', 47], [43, 'tests', 47], [44, 'agent', 47],
+      [45, 'repair', 47], [46, 'human', 47], [47, 'tests', 47],
+    ]);
+    const after = status(s).review;
+    assert.equal(after.round, 3);
+    const history: readonly ReviewRoundSummary[] = after.history;
+    assert.deepEqual(history.slice(0, 2).map(round => round.fixes.length), [1, 1]);
+    assert.equal(history[2].decidedRevision, null);
+    assert.match(after.recovery.guidance, /action limit 47 reached/);
+  }));
+
+test('UC-11 stopped-round and fresh-round work preserve a larger configured limit (PX-0077)', () =>
+  handoffWorkflow('largerLimit', async s => {
+    const file = path.join(s.repoRoot, 'workflow.config.json');
+    const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...config, reviewActionLimit: 50 }));
+    runGit(s.repoRoot, ['commit', '-am', 'Configure larger allowance']);
+    await seedRefinedMission(s, task, author);
+    assert.match(s.px(active(), 'fail'), /Workflow owner exited/);
+    const before = status(s).review;
+    assert.equal(before.phase, 'fixing');
+    assert.deepEqual(before.history[0].fixes, []);
+    await exhaustReviewActions(s, before.history[0].decidedRevision, 40);
+
+    const output = s.px(['review', task]);
+    for (const round of [1, 2, 3]) {
+      assert.ok(output.includes(`Round ${round} · review action limit 50`), output);
+    }
+    const starts = (await reviewActions(s)).slice(40);
+    assert.equal(starts[0].action, 'repair');
+    assert.deepEqual(new Set(starts.map(start => start.configuredLimit)), new Set([50]));
+    const after = status(s).review;
+    assert.equal(after.round, 3);
+    assert.equal(after.phase, 'approved');
+    assert.equal(after.recovery, null);
+  }));
 
 for (const [name, limit, phase] of [['initialLimit', 1, 'reviewing'], ['repairLimit', 4, 'fixing']] as const) {
   test('UC-11 only the operator can resume at the ' + phase + ' ceiling (wr-action-ceiling-no-operator-headroom)', () =>

@@ -448,8 +448,6 @@ export interface ReviewLoopRequest {
   readonly focus?: string;
   readonly actionLimit?: number;
   readonly effectiveActionLimit?: number;
-  /** The round an explicit operator command owns, or null once its retained-check recovery is complete. */
-  readonly operatorOverrideRound?: number | null;
   /** The stopped round whose recovery actions must not consume the fresh-round reserve. */
   readonly operatorAllowanceRecoveryRound?: number;
   readonly operatorAllowanceReserved?: boolean;

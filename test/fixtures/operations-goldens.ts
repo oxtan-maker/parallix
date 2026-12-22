@@ -26,7 +26,9 @@ export const operations = {
   ],
   contractStop: [
     broken,
-    { ...repair, px: [['checkpoint', 'report-invalid-contract', '--name', 'CP-2',
+    { ...repair, px: [
+      { args: ['review', 'task-42', '--submit'], refusal: 'Follow the dedicated repair prompt for required evidence, commits or an operator stop.' },
+      ['checkpoint', 'report-invalid-contract', '--name', 'CP-2',
       '--command', 'bash hello.sh', '--diagnostic', 'Missing design decision',
       '--authority-reason', 'Needs operator', '--proposed-correction', 'Use shell'],
       { args: ['checkpoint', 'correct-invalid-contract', '--name', 'CP-2', '--operator', 'Maintainer',

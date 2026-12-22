@@ -89,3 +89,17 @@ test('bootstrap avoids the compatibility shell when Git supports init -b (TASK-2
   assert.equal(fs.lstatSync(executable).isSymbolicLink(), Boolean(modern));
   if (modern) assert.equal(fs.realpathSync(executable), fs.realpathSync(realGit));
 });
+
+test('bootstrap keeps the real Git selected by verify-local when its compatibility shim leads PATH', () => {
+  const { PARALLIX_TEST_REAL_GIT: realGit, ...env } = process.env;
+  assert.ok(realGit);
+  const result = spawnSync(process.execPath, [
+    '--import', 'tsx', '--import', path.resolve('test/bootstrap-parallix-home.ts'),
+    '-e', 'process.stdout.write(process.env.PARALLIX_TEST_REAL_GIT)',
+  ], {
+    encoding: 'utf8',
+    env: { ...env, PARALLIX_REAL_GIT: realGit, PATH: path.resolve('scripts') + path.delimiter + env.PATH },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, realGit);
+});

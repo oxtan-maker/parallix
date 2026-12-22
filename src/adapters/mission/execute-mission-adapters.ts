@@ -361,7 +361,7 @@ class RepairLaunchAdapter implements ExecuteRepairLaunchPort {
   }
   async launch(request: Parameters<ExecuteRepairLaunchPort['launch']>[0]) {
     return agents.startAgent('active', { configuration: this._configuration,
-      returnFailedExitOnExhaustion: true,
+      returnFailedExitOnExhaustion: true, repairAssignment: true,
       readContractBlocker: contractBlockerReader(this._missionStore, request.slug),
       prompt: request.prompt, worktree: request.worktree, agent: request.agentRoute?.agent ?? request.agent, slug: request.slug, role: 'implementer', sessionPolicy: request.sessionPolicy,
       agentRoute: request.agentRoute,

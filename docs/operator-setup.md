@@ -891,7 +891,10 @@ The Mission worktree's configuration sets the autonomous action limit; an
 explicit operator continuation at that limit has bounded headroom and retains
 the prior approval and lifetime action count. For an active Mission with a
 settled fixing round, both **Resume review** and `px review <slug>` can use
-that headroom. Resolve any publication blocker named in the review output
+that headroom. Headroom only permits more actions; it never chooses one. Resume
+authorizes continuation, and on the stopped round too the verification policy
+alone selects the next action, such as tests, a repair or a review. A stale
+fixing phase never relaunches the implementer; only a policy-selected repair does. Resolve any publication blocker named in the review output
 before resuming. Repair budgets and mandatory gates
 still apply. `px lead` and the Board recheck recovery before dispatch, and
 `px lead` leaves acknowledgment and operator decisions to you.

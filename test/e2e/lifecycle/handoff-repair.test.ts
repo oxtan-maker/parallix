@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { active, approved, handoff, head, land, status, storedHandoff } from '../../fixtures/handoffs.js';
 import { answerBoth, corrected, finding, greeting, requestBoth, resolveFinding, task } from '../../fixtures/handoffs-goldens.js';
 import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { duringHandoff, hold } from '../../fixtures/handoffs-live.js';
+import { pxSequence } from '../../fixtures/workflow-commands.js';
 import type { Scenario } from '../../fixtures/workflow-scenario.js';
 
 function verifyExchange(s: Scenario) {
@@ -139,3 +142,147 @@ test('UC-16/17 the reviewer who takes over a repair cannot approve it (PX-0068.0
     assert.equal(snapshot.review.sameAgentReview, false);
     assert.equal(snapshot.review.recovery, null);
   }));
+
+test('UC-16 inherited refusal returns the selected response to the parent (PX-0125)', () =>
+  handoff('selectedHandoff', s => {
+    s.px(active());
+    const snapshot = approved(s, 2, corrected);
+    const [answered, next] = snapshot.review.history;
+    assert.deepEqual(answered.fixes, ['F1: CHANGES_MADE — Added bang in hello.sh:1']);
+    assert.deepEqual(answered.pushbacks, ['F2: pushed_back: POSIX echo already works']);
+    assert.equal(answered.disposition, 'REQUEST_CHANGES');
+    assert.equal(next.disposition, 'APPROVED');
+    assert.equal(snapshot.review.recovery, null);
+    assert.deepEqual(storedHandoff(s).history, snapshot.review.history);
+
+    s.worker.env.PARALLIX_AGENT_LAUNCH = '1';
+    const unknown = s.px(['review', task, '--submit'], 'fail', s.worktreePath(task));
+    assert.match(unknown, /Follow your assigned prompt and return to the parent workflow. Inspect px status task-42/);
+    assert.doesNotMatch(unknown, /px resolve|--actor|--submit-review|recorded stop/);
+    delete s.worker.env.PARALLIX_AGENT_LAUNCH;
+    assert.deepEqual(status(s).review.history, snapshot.review.history);
+  }));
+
+for (const [scenario, entry] of [
+  ['selectedBlocker', 'initial'],
+  ['resumedBlocker', 'resumed'],
+] as const) {
+  test(`UC-16 the parent receives BLOCKED and keeps findings open (${entry} repair, PX-0125)`, () => handoff(scenario, async s => {
+    let output: string;
+    let responseId: string | undefined;
+    if (entry === 'resumed') {
+      // Re-entry selects a new repair with its own response identity.
+      assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
+      output = s.px(['review', task], 'fail');
+    } else {
+      const responses = join(s.worktreePath(task), '.workflow', 'review-responses');
+      const pending = await duringHandoff(s, 'agent', () => {
+        const files = readdirSync(responses);
+        assert.equal(files.length, 1);
+        const match = /^task-42-response-([\da-f-]{36})\.json$/.exec(files[0]);
+        assert.ok(match, files[0]);
+        return match[1];
+      });
+      output = pending.output;
+      responseId = pending.observed;
+      assert.deepEqual(readdirSync(responses), []);
+    }
+    assert.match(output, /implementer reported BLOCKED/i);
+    const stopped = status(s).review;
+    assert.equal(stopped.round, 1);
+    assert.equal(stopped.phase, 'fixing');
+    assert.equal(stopped.disposition, 'BLOCKED');
+    assert.equal(stopped.approvalCoverage, null);
+    const [first] = stopped.history;
+    assert.deepEqual(first.findings.map((item: { id: string }) => item.id), ['F1', 'F2']);
+    assert.deepEqual(first.fixes, []);
+    assert.deepEqual(first.pushbacks, []);
+    assert.match(stopped.recovery.guidance, /px (active|review) task-42/);
+    if (responseId) {
+      // Recheck the same response identity after the parent releases ownership.
+      const env = { ...s.worker.env,
+        FORGEJO_USER: 'custom',
+        PARALLIX_AGENT_LAUNCH: '1',
+        PARALLIX_AGENT_MISSION: task,
+        PARALLIX_AGENT_STEP: 'act-on-review',
+        PARALLIX_REVIEW_RESPONSE_ROUND: String(stopped.round),
+        PARALLIX_REVIEW_RESPONSE_ID: responseId,
+      };
+      const [refusal] = pxSequence({ entry: s.worker.entry, env }, s.worktreePath(task), [{
+        args: ['review', task, '--submit'],
+        refusal: ['The parent workflow owns execution', 'Your blocker was recorded. Return to the parent workflow for blocker handling.'],
+      }]);
+      assert.doesNotMatch(refusal, /answer all outstanding findings|including BLOCKED/);
+      assert.deepEqual(status(s).review.history, stopped.history);
+    }
+  }));
+}
+
+for (const [scenario, entry] of [
+  ['selectedParkedEvent', 'initial'],
+  ['resumedParkedEvent', 'resumed'],
+] as const) {
+  test(`UC-16 a PARKED event alone leaves findings open (${entry} repair, PX-0125)`, () => handoff(scenario, s => {
+    const first = s.px(active(), 'fail');
+    assert.match(first, /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
+    if (entry === 'resumed') {
+      assert.match(s.px(['review', task], 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
+    }
+    // The event guides the agent back to the parent. The selected response
+    // still needs to pass the parent’s handoff validation.
+    const stopped = status(s).review;
+    assert.equal(stopped.round, 1);
+    assert.equal(stopped.phase, 'fixing');
+    assert.equal(stopped.approvalCoverage, null);
+    assert.deepEqual(stopped.history[0].findings.map((item: { id: string }) => item.id), ['F1', 'F2']);
+    assert.deepEqual(stopped.history[0].fixes, []);
+    assert.deepEqual(stopped.history[0].pushbacks, []);
+    assert.match(stopped.recovery.guidance, /Resume review/i);
+  }));
+}
+
+test('UC-16 a resumed PUSHBACK_ALL reply returns to the parent for reconciliation (PX-0125)', () =>
+  handoff('resumedPushback', s => {
+    assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
+    const root = s.worktreePath(task);
+    const receipt = readIntegrationGateResult(root);
+    assert.equal(receipt?.status, 'passed');
+    const output = s.px(['review', task]);
+    assert.match(output, /implementer disposition = PUSHBACK_ALL/);
+    assert.match(output, /Continuing to reviewer re-review round 2/);
+    const { review } = status(s);
+    assert.equal(review.round, 2);
+    assert.equal(review.phase, 'approved');
+    const [answered, next] = review.history;
+    assert.deepEqual(answered.findings.map((item: { id: string }) => item.id), ['F1', 'F2']);
+    assert.deepEqual(answered.fixes, []);
+    assert.deepEqual(answered.pushbacks, [
+      'F1: pushed_back: The existing greeting is required by callers',
+      'F2: pushed_back: POSIX echo already works',
+    ]);
+    assert.equal(next.reviewer, 'codex');
+    assert.equal(next.disposition, 'APPROVED');
+    assert.deepEqual(review.approvalCoverage, { kind: 'covers', round: 2, approvedRevision: next.decidedRevision });
+    assert.equal(runGit(root, ['show', `${next.decidedRevision}:hello.sh`]), greeting.trim());
+    assert.deepEqual(readIntegrationGateResult(root), receipt);
+  }));
+
+for (const [scenario, entry, disposition] of [
+  ['selectedPauseAfterResolution', 'initial', 'BLOCKED'],
+  ['resumedPauseAfterResolution', 'resumed', 'PARKED'],
+] as const) {
+  test(`UC-16 a later ${disposition} takes precedence in refusal guidance (${entry} repair, PX-0125)`, () =>
+    handoff(scenario, s => {
+      if (entry === 'resumed') {
+        assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
+        s.px(['review', task]);
+      } else {
+        s.px(active());
+      }
+      const { review } = approved(s, 2, corrected);
+      assert.equal(review.recovery, null);
+      const [answered] = review.history;
+      assert.deepEqual(answered.fixes, ['F1: CHANGES_MADE — Added bang in hello.sh:1']);
+      assert.deepEqual(answered.pushbacks, ['F2: pushed_back: POSIX echo already works']);
+    }));
+}

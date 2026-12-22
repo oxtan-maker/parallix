@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as fmt from '../../application/presentation/cli-format.js';
+import { boundRepositoryRoot } from '../config/repository-binding.js';
 
 // Cached per git common directory to avoid repeated subprocess calls without
 // leaking a temp-repo answer into later tests or nested workflow invocations.
@@ -92,6 +93,8 @@ function listWorktreeLines(cwd: string, warn: (_message: string) => void): strin
 
 function getMainWorktreePath(options: {cwd?: string, warn?: (_message: string) => void} = {}) {
   const { cwd = process.cwd(), warn = fmt.log.warn } = options;
+  const observed = boundRepositoryRoot(cwd);
+  if (observed) { return observed; }
   try {
     const commonDir = getGitPath(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (commonDir && MainWorktreeDetector.byCommonDir.has(commonDir)) {

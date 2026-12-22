@@ -11,7 +11,7 @@ import { reviewPreparationNeeded } from '../../domain/mission-workflow.js';
  */
 import { recordHumanCorrection, revokeForHumanCorrection } from './human-correction.js';
 import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
-import { currentReviewRound, decidedRevisionOf, reviewStatus, sameReviewedChange, type PullRequestReference } from '../../domain/review.js';
+import { reviewStatus, sameReviewedChange, type PullRequestReference } from '../../domain/review.js';
 import { movedCheckoutUnderOpenRound, pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
 import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
@@ -19,8 +19,8 @@ import type { ReviewPreparationFacts, HumanReviewFeedback, ReviewLoopPorts, Revi
 import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
 import { reconciledHumanFeedback, runPolicyTestsAction, runSelectedTestsRepair, type PolicyTestsStep } from './policy-action.js';
-import { DEFAULT_REBOUNDS_PER_ROUND, operatorOverridesRound, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
-import { recoverApprovalAfterPreparation, reviewRequestAfterPreparation, routeVerificationAction, settleResumedApproval, stopIfReviewEscalated, stopIfReviewRebasePaused, type Start } from './entry-route.js';
+import { DEFAULT_REBOUNDS_PER_ROUND, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
+import { recoverApprovalAfterPreparation, routeVerificationAction, settleResumedApproval, stopIfReviewEscalated, stopIfReviewRebasePaused, type Start } from './entry-route.js';
 import { abortConcurrentPolicyRound, settleConcurrentPolicyRound, type ConcurrentAgentVerdict } from './concurrent-policy-round.js';
 import { effectiveReviewActionLimit, isReviewActionLimitReached, loadReviewActionCount, reserveOperatorFreshRound } from './action-limit.js';
 import { DEFAULT_REVIEW_ACTION_LIMIT } from '../ports/review-action-history.js';
@@ -208,8 +208,7 @@ async function handleHumanCorrection(context: LoopContext, round: ReviewRound, f
 
 async function runAutomatedReview(context: LoopContext, round: ReviewRound,
   dismissedApproval: boolean, repairSelected: boolean): Promise<RoundResult> {
-  const resumesRepair = context.state.phase === 'fixing' && (repairSelected || operatorOverridesRound(context, round.attempt))
-    || context.state.phase === 'pending-approval' && repairSelected;
+  const resumesAnswer = context.state.phase === 'fixing' || context.state.phase === 'pending-approval';
   const reviewed = await runReviewerPhase(context, round, dismissedApproval).catch(async error => {
     await abortConcurrentPolicyRound(context, round);
     throw error;
@@ -220,7 +219,10 @@ async function runAutomatedReview(context: LoopContext, round: ReviewRound,
     return await handleHumanCorrection(context, round, round.concurrentHumanCorrection!) ?? 'stop';
   }
   if (concurrent !== 'joined' && 'outcome' in reviewed) { return reviewed.outcome; }
-  if (resumesRepair && 'reviewState' in reviewed) { return await runImplementerPhase(context, round, reviewed.reviewState); }
+  // The saved verdict supplies findings. Entry already selected work on the current checkout.
+  if (resumesAnswer && 'reviewState' in reviewed) {
+    return await runImplementerPhase(context, round, reviewed.reviewState, !repairSelected);
+  }
   return await continueAfterVerdict(context, round, reviewed);
 }
 
@@ -233,7 +235,7 @@ function concurrentAgentVerdict(reviewed: Awaited<ReturnType<typeof runReviewerP
 async function continueAfterVerdict(context: LoopContext, round: ReviewRound,
   reviewed: Awaited<ReturnType<typeof runReviewerPhase>>): Promise<RoundResult> {
   for (;;) {
-    const selected = await runPolicyTestsAction(context, true, round.attempt, await judgedRevision(context));
+    const selected = await runPolicyTestsAction(context, round.attempt);
     if (selected === 'ran') { continue; }
     if (selected === 'repaired') { return 'repaired'; }
     if (selected === 'repair-tests') {
@@ -248,16 +250,13 @@ async function continueAfterVerdict(context: LoopContext, round: ReviewRound,
     if (selected === 'repair' && 'outcome' in reviewed && reviewed.outcome === 'approved') {
       return await runImplementerPhase(context, round, context.state.disposition);
     }
+    // A fixing phase the policy did not select a repair for never launches an implementer; it only settles
+    // an answer that is already recorded.
+    if (context.state.phase === 'fixing' && 'reviewState' in reviewed) {
+      return await runImplementerPhase(context, round, reviewed.reviewState, true);
+    }
     return 'stop';
   }
-}
-
-/** The revision the recorded verdict actually judged; the follow-up decision is asked on that identity. */
-async function judgedRevision(context: LoopContext): Promise<string | null> {
-  if (!context.ports.missionStore) { return null; }
-  const loaded = await context.ports.missionStore.load(missionId(context.slug));
-  return loaded.kind === 'found' && loaded.mission.review
-    ? decidedRevisionOf(currentReviewRound(loaded.mission.review)) : null;
 }
 
 /** One round: the reviewing half, then the implementer's answer to it. */
@@ -283,14 +282,10 @@ async function resetAtEntry(request: ReviewLoopRequest, persisted: ReviewLoopSta
   return await ports.state.read();
 }
 
-function operatorContinuation(request: ReviewLoopRequest, round: number): Pick<LoopContext,
-  'operatorOverrideRound' | 'operatorAllowanceRecoveryRound' | 'operatorAllowanceReserved'> {
-  // Preparation may already have opened the next round. A recovery marker retains
-  // the stopped round the operator authorized, so the fresh round returns to policy.
-  const operatorOverrideRound = request.operatorOverrideRound === null ? undefined
-    : request.operatorOverrideRound ?? request.operatorAllowanceRecoveryRound ?? (request.operatorInvocation ? round : undefined);
+/** Allowance headroom only: resume authorizes continuation, never a particular action. */
+function operatorContinuation(request: ReviewLoopRequest): Pick<LoopContext,
+  'operatorAllowanceRecoveryRound' | 'operatorAllowanceReserved'> {
   return {
-    ...(operatorOverrideRound === undefined ? {} : { operatorOverrideRound }),
     ...(request.operatorAllowanceRecoveryRound === undefined
       ? {} : { operatorAllowanceRecoveryRound: request.operatorAllowanceRecoveryRound }),
     operatorAllowanceReserved: request.operatorAllowanceReserved ?? false,
@@ -317,12 +312,10 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   if (await stopsOnMissingTaskFile(slug, ports, out)) { return; }
   const route = await routeVerificationAction(request, start, persisted, implementer, ports, out);
   if (route === 'stop') { return; }
-  const enteredRound = persisted?.round;
   const prepared = await prepareStart(start, request.skipReviewPreparation ?? false, implementer, ports, out);
   if (!prepared) { return; }
   // Preparation or a concurrent submit may have advanced the authoritative round.
   persisted = await ports.state.read();
-  request = reviewRequestAfterPreparation(request, route, enteredRound, persisted);
   const selected = await selectReviewEntry({
     preferredReviewer: request.reviewer, implementer, isContinue: start.isContinue, persisted,
     dryRun: start.dryRun, providerEnabled: Boolean(ports.provider), slug,
@@ -333,7 +326,7 @@ async function runOwnedReviewLoop(request: ReviewLoopRequest, ports: ReviewLoopP
   }
   const identities = { implementer, reviewer: selected.reviewer };
   const state = await startState(persisted, identities, prepared.pullRequest, start.dryRun, ports, out);
-  const continuation = operatorContinuation(request, state.round);
+  const continuation = operatorContinuation(request);
   const context: LoopContext = {
     ...out, ...start, ports, state, identities, actionLimit, actionCount: 0,
     recordedEntry: selected.recordedEntry,
@@ -362,7 +355,7 @@ async function runReviewRounds(context: LoopContext, request: ReviewLoopRequest,
   const { ports } = context;
   for (let attempt = context.initialRound;;) {
     reserveOperatorFreshRound(context, attempt);
-    const tests = await runPolicyTestsAction(context, false, attempt);
+    const tests = await runPolicyTestsAction(context, attempt);
     if (tests === 'stop' || tests === 'none') { return; }
     if (tests === 'ran') { continue; }
     if (tests === 'repaired') { await runOwnedReviewLoop(continuationRequest(context, request), ports, restarted); return; }
@@ -399,7 +392,7 @@ async function runReviewRounds(context: LoopContext, request: ReviewLoopRequest,
 /** Return an approved round to the next-action owner before opening its human turn. */
 async function settleApproval(context: LoopContext): Promise<'done' | 'repaired'> {
   for (;;) {
-    const tests = await runPolicyTestsAction(context, true);
+    const tests = await runPolicyTestsAction(context);
     if (tests === 'ran') { continue; }
     if (tests === 'repair-tests') {
       const result = await runSelectedTestsRepair(context, new ReviewRound(context.state.round, context), context.state.disposition);

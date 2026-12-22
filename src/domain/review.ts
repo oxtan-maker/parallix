@@ -515,12 +515,16 @@ export function isPausedImplementerDisposition(disposition: unknown): boolean {
 }
 
 /** The latest reply for this implementer turn takes precedence over the round projection. */
-export function currentImplementerPaused(review: Review, implementer: AgentFamily): boolean {
+export function currentImplementerDisposition(review: Review, implementer: AgentFamily): string | null {
   const round = currentReviewRound(review);
   const startedAt = Date.parse(round.decision?.decidedAt ?? round.startedAt);
   const reply = review.reviewEvents.findLast(event => event.eventType === 'implementer_disposition'
     && event.roundNumber === round.number && event.actor === implementer && Date.parse(event.createdAt) >= startedAt);
-  return isPausedImplementerDisposition(reply?.disposition ?? round.disposition);
+  return reply?.disposition ?? round.disposition;
+}
+
+export function currentImplementerPaused(review: Review, implementer: AgentFamily): boolean {
+  return isPausedImplementerDisposition(currentImplementerDisposition(review, implementer));
 }
 
 /** The approval withdrawn to open the current round, including after it receives a verdict. */

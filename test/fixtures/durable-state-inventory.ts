@@ -1066,6 +1066,15 @@ export const ADR0053_PERSISTENCE_INVENTORY: readonly ADR0053BoundaryEntry[] = [
     cutoverTask: null,
   },
   {
+    id: 'artifacts-selected-review-response-inspect',
+    concept: 'LargeArtifacts',
+    pathType: 'default',
+    fileLocation: 'src/adapters/review/selected-review-response.ts',
+    operation: 'read',
+    classification: 'generated-artifact',
+    cutoverTask: null,
+  },
+  {
     // `px stats --output <file>` writes a rendered REPORT, not persistence.
     id: 'artifacts-stats-output',
     concept: 'LargeArtifacts',

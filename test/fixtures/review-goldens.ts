@@ -78,6 +78,7 @@ export const reviewGoldens = {
   resumePi: [{ ...implementation, pi: true, px: [] }, reviewer('codex', findings), { ...repairInterrupted, pi: true, exitExecutor: false }, approve],
   markerRepairs: [{ ...implementation, exit: 1 }],
   lengthPi: [implementation, { ...silent, pi: true }, { ...silent, pi: true }, { ...silent, pi: true }],
+  loopingPi: [implementation, { ...silent, pi: true }, { ...silent, pi: true }, { ...silent, pi: true }],
   noVerdict: [implementation, silent, silent, silent, reviewer('custom', approval('custom'))],
   stale: [implementation, approve, {
     ...reviewer('codex',

@@ -15,3 +15,5 @@ allowBuilds:
   esbuild: true
   protobufjs: true
   sonar-scanner: true
+patchedDependencies:
+  pi-death-loop-guard@0.1.2: patches/pi-death-loop-guard@0.1.2.patch

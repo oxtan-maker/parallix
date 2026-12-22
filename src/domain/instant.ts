@@ -29,6 +29,12 @@
  */
 export function parseInstantMs(value: unknown): number {
   if (typeof value !== 'string') { return Number.NaN; }
+  // Persisted lane history normally uses this exact spelling. A round trip
+  // also rejects calendar rollover, leaving historical spellings to the checks below.
+  if (value.length === 24) {
+    const at = Date.parse(value);
+    if (Number.isFinite(at) && new Date(at).toISOString() === value) { return at; }
+  }
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/i.exec(value);
   if (!match) { return Number.NaN; }
   const [, year, month, day, hour, minute, second, , zone] = match;

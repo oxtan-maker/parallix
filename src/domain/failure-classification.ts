@@ -68,6 +68,7 @@ const REASON_CLASSES: Readonly<Record<string, FailureClassType>> = {
   'provider-rate-limit': FailureClass.AgentCapacity,
   'mission-contract-incomplete': FailureClass.IncompleteEvidence,
   'incomplete-evidence': FailureClass.IncompleteEvidence,
+  'tool-loop-abort': FailureClass.IncompleteEvidence,
   'incomplete-success-criteria': FailureClass.IncompleteEvidence,
   'missing-artifacts': FailureClass.MissingArtifacts,
   'unverifiable-claims': FailureClass.UnverifiableClaims,

@@ -38,8 +38,8 @@ export async function createMissionAuthority(rootDir: string, overrides: Mission
   });
 
   registerOperatorStateShutdown(clearOperatorStateCache, clearOperatorStateCacheSync);
-  bindInheritedWorkflowAuthorization(configuration, overrides.inheritWorkflowAuthorization, { repositoryId: repoId }, db);
   const store = createMissionStore(db);
+  bindInheritedWorkflowAuthorization(configuration, overrides.inheritWorkflowAuthorization, { repositoryId: repoId, store }, db);
   // Publication observes committed facts and never participates in the write or its CAS.
   const refresh = async (mission: Mission) => {
     if (mission.review || mission.checkpoints.some(checkpoint => checkpoint.repair)) {

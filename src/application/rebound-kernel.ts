@@ -484,6 +484,7 @@ async function launchFixAttempt(options: {
       worktree,
       slug,
       role,
+      repairAssignment: true,
       exclude,
       sessionPolicy,
     });
