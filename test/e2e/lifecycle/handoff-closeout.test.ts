@@ -10,7 +10,7 @@ import { duringHandoff, hold } from '../../fixtures/handoffs-live.js';
 import { seedRefinedMission } from '../../fixtures/active-refined.js';
 import { author } from '../../fixtures/workflow-goldens.js';
 
-test('UC-9 approved landing sends a shared conflict back to its implementer (wr-rebase-conflict-with-stale-approval)', () =>
+test('UC-1.2 approved landing sends a shared conflict back to its implementer (wr-rebase-conflict-with-stale-approval)', () =>
   handoff('conflict', s => {
     s.px(active());
     const [decision] = approved(s, 1, greeting).review.history;
@@ -26,7 +26,7 @@ test('UC-9 approved landing sends a shared conflict back to its implementer (wr-
     assert.equal(runGit(s.repoRoot, ['status', '--porcelain']), '');
   }));
 
-test('UC-17 competing landing and failed cleanup resume only unfinished closeout (wr-landed-closeout-fenced)', () =>
+test('UC-5.4 competing landing and failed cleanup resume only unfinished closeout (wr-landed-closeout-fenced)', () =>
   handoffWorkflow('cleanup', async s => {
     fs.appendFileSync(path.join(s.repoRoot, 'scripts/e2e-post-integrate-hook.sh'), hold('cleanup') + '\n');
     runGit(s.repoRoot, ['commit', '-am', 'Wait for the operator during closeout']);
@@ -74,7 +74,7 @@ test('UC-17 competing landing and failed cleanup resume only unfinished closeout
     assert.equal(fs.readFileSync(saved, 'utf8'), 'operator notes\n');
   }));
 
-test('UC-17 plain retry recovers an interrupted squash before the done transition (PX-0099)', () =>
+test('UC-5.4 plain retry recovers an interrupted squash before the done transition (PX-0099)', () =>
   handoff('landed', s => {
     s.px(active());
     const before = head(s.repoRoot);

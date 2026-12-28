@@ -6,7 +6,7 @@ import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { initCommittedRepository } from '../../fixtures/git-repository.js';
 import { prepareAssignments, workflow } from '../../fixtures/operations.js';
 
-test('UC-18 cancel requires confirmation and preserves the abandoned branch and measured draft (TASK-2466)', async () => {
+test('UC-2.1 cancel requires confirmation and preserves the abandoned branch and measured draft (TASK-2466)', async () => {
   await workflow('greeting', ({ px, worktreePath }) => {
     px(['draft', 'task-42', '--agent', 'custom']);
     const read = () => JSON.parse(px(['status', 'task-42', '--json']));
@@ -25,7 +25,7 @@ test('UC-18 cancel requires confirmation and preserves the abandoned branch and 
   });
 });
 
-test('UC-18 a second repository sharing the operator home cannot cancel the first repository’s mission', async () => {
+test('UC-2.1 a second repository sharing the operator home cannot cancel the first repository’s mission', async () => {
   await workflow('noCalls', ({ px, tmpRoot, repoRoot, worker }) => {
     px(['import-legacy']);
     const query = ['status', 'task-42', '--json'];
@@ -41,7 +41,7 @@ test('UC-18 a second repository sharing the operator home cannot cancel the firs
   });
 });
 
-test('UC-11 a launched agent cannot confirm cancellation of another mission', async () => {
+test('UC-8.3 a launched agent cannot confirm cancellation of another mission', async () => {
   await workflow('cancelSibling', scenario => {
     prepareAssignments(scenario, [42, 43]);
     const { px } = scenario;

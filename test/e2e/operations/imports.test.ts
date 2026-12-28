@@ -19,7 +19,7 @@ function addPredecessor(repo: string, source: string) {
   fs.writeFileSync(path.join(repo, predecessor), source.replace('TASK-42', 'TASK-43').replace('Correct the greeting', 'Before'));
 }
 
-test('UC-18 import pins the body and resolves a later predecessor before both files disappear', async () => {
+test('UC-2.1 import pins the body and resolves a later predecessor before both files disappear', async () => {
   await workflow('noCalls', ({ repoRoot, px }) => {
     const file = path.join(repoRoot, task);
     const original = fs.readFileSync(file, 'utf8');
@@ -50,7 +50,7 @@ test('UC-18 import pins the body and resolves a later predecessor before both fi
   });
 });
 
-test('UC-18 conflicting task IDs fail the command, correction and replay leave one authoritative assignment', async () => {
+test('UC-2.1 conflicting task IDs fail the command, correction and replay leave one authoritative assignment', async () => {
   await workflow('noCalls', ({ repoRoot, px }) => {
     const duplicate = 'backlog/tasks/task-42 - collision.md';
     fs.writeFileSync(path.join(repoRoot, duplicate), fs.readFileSync(path.join(repoRoot, task), 'utf8')
@@ -71,7 +71,7 @@ test('UC-18 conflicting task IDs fail the command, correction and replay leave o
   });
 });
 
-test('UC-18 retry links a missing predecessor once, then respects operator removal', async () => {
+test('UC-2.1 retry links a missing predecessor once, then respects operator removal', async () => {
   await workflow('noCalls', ({ repoRoot, px }) => {
     const file = path.join(repoRoot, task);
     const original = fs.readFileSync(file, 'utf8');
@@ -90,7 +90,7 @@ test('UC-18 retry links a missing predecessor once, then respects operator remov
   });
 });
 
-test('UC-18 a refresh pins only committed corrections and leaves new tasks and live assignments alone', async () => {
+test('UC-2.1 a refresh pins only committed corrections and leaves new tasks and live assignments alone', async () => {
   await workflow('noCalls', ({ repoRoot, px, worker }) => {
     const file = path.join(repoRoot, task);
     const original = fs.readFileSync(file, 'utf8').replace('status: backlog', 'status: refined');

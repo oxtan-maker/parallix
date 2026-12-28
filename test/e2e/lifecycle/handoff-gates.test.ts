@@ -23,7 +23,7 @@ function revised(s: Scenario) {
   assert.deepEqual(original.fixes, ['TESTS']);
 }
 
-test('UC-10 retry the retained failed check through review after repair exhaustion (wr-approved-repair-sent-to-active)', () =>
+test('UC-5.1/UC-5.2 retry the retained failed check through review after repair exhaustion (wr-approved-repair-sent-to-active)', () =>
   handoff('retained', s => {
     // wr-approved-red-repair-before-verdict. The first approval arrives
     // before the tests action has settled, and cannot authorize landing.
@@ -43,7 +43,7 @@ test('UC-10 retry the retained failed check through review after repair exhausti
     revised(s);
   }, gate));
 
-test('UC-10 one repair settles simultaneous agent and gate failures (wr-mixed-repair-evidence-wrong-reader)', () =>
+test('UC-5.1/UC-5.2 one repair settles simultaneous agent and gate failures (wr-mixed-repair-evidence-wrong-reader)', () =>
   handoff('joint', async s => {
     const checkout = path.join(s.tmpRoot, 'relocated');
     runGit(s.repoRoot, ['worktree', 'move', s.worktreePath(task), checkout]);
@@ -76,7 +76,7 @@ test('UC-10 one repair settles simultaneous agent and gate failures (wr-mixed-re
     assert.deepEqual(runs(s), [first.decidedRevision, next.decidedRevision]);
   }, record + "; if [[ $(bash hello.sh) != 'Hello World!' ]]; then " + hold('gate') + '; ' + fail + '; fi'));
 
-test('UC-10 a recheck without a payload change retains the original approval only after green tests (PX-0079)', () =>
+test('UC-5.1/UC-5.2 a recheck without a payload change retains the original approval only after green tests (PX-0079)', () =>
   handoff('recheck', s => {
     s.px(active());
     const [original] = approved(s, 1, greeting).review.history;
@@ -92,7 +92,7 @@ test('UC-10 a recheck without a payload change retains the original approval onl
     assert.equal(runs(s).length, 2);
   }, 'if [[ -f ../runs ]]; then ' + record + '; else ' + record + '; ' + fail + '; fi'));
 
-test('UC-10 missing failed receipt requires fresh diagnostics and evidence for both failures', () =>
+test('UC-5.1/UC-5.2 missing failed receipt requires fresh diagnostics and evidence for both failures', () =>
   handoff('missingReceipt', s => {
     assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
     const root = s.worktreePath(task);

@@ -26,7 +26,7 @@ function verifyExchange(s: Scenario) {
   return snapshot;
 }
 
-test('UC-16/17 restart on both sides of a committed repair (PX-0087, PX-0078.02)', async t =>
+test('UC-5.3/UC-5.4 restart on both sides of a committed repair (PX-0087, PX-0078.02)', async t =>
   handoff('successor', async s => {
     // px-0082.09-minimumStops-08. F1 still needs an answer after the failed turn.
     assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
@@ -82,7 +82,7 @@ test('UC-16/17 restart on both sides of a committed repair (PX-0087, PX-0078.02)
     });
   }));
 
-test('UC-16/17 preserve mixed replies when the reviewer repeats an answered request (PX-0041.02)', () =>
+test('UC-5.3/UC-5.4 preserve mixed replies when the reviewer repeats an answered request (PX-0041.02)', () =>
   handoff('mixedAnswers', async s => {
     assert.match(s.px(active(), 'fail'), /Workflow owner exited/);
     const root = s.worktreePath(task);
@@ -124,7 +124,7 @@ test('UC-16/17 preserve mixed replies when the reviewer repeats an answered requ
     assert.deepEqual(next.pushbacks, []);
   }, "if [[ $(bash hello.sh) == 'Hello World!' ]]; then " + hold('preparation') + '; fi'));
 
-test('UC-16/17 the reviewer who takes over a repair cannot approve it (PX-0068.03, TASK-2872.02)', () =>
+test('UC-5.3/UC-5.4 the reviewer who takes over a repair cannot approve it (PX-0068.03, TASK-2872.02)', () =>
   handoff('repairQuota', s => {
     const output = s.px(active());
     assert.match(output, /implementer fell back from custom to codex/);
@@ -143,7 +143,7 @@ test('UC-16/17 the reviewer who takes over a repair cannot approve it (PX-0068.0
     assert.equal(snapshot.review.recovery, null);
   }));
 
-test('UC-16 inherited refusal returns the selected response to the parent (PX-0125)', () =>
+test('UC-5.3/UC-5.4 inherited refusal returns the selected response to the parent (PX-0125)', () =>
   handoff('selectedHandoff', s => {
     s.px(active());
     const snapshot = approved(s, 2, corrected);
@@ -167,7 +167,7 @@ for (const [scenario, entry] of [
   ['selectedBlocker', 'initial'],
   ['resumedBlocker', 'resumed'],
 ] as const) {
-  test(`UC-16 the parent receives BLOCKED and keeps findings open (${entry} repair, PX-0125)`, () => handoff(scenario, async s => {
+  test(`UC-5.3/UC-5.4 the parent receives BLOCKED and keeps findings open (${entry} repair, PX-0125)`, () => handoff(scenario, async s => {
     let output: string;
     let responseId: string | undefined;
     if (entry === 'resumed') {
@@ -222,7 +222,7 @@ for (const [scenario, entry] of [
   ['selectedParkedEvent', 'initial'],
   ['resumedParkedEvent', 'resumed'],
 ] as const) {
-  test(`UC-16 a PARKED event alone leaves findings open (${entry} repair, PX-0125)`, () => handoff(scenario, s => {
+  test(`UC-5.3/UC-5.4 a PARKED event alone leaves findings open (${entry} repair, PX-0125)`, () => handoff(scenario, s => {
     const first = s.px(active(), 'fail');
     assert.match(first, /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
     if (entry === 'resumed') {
@@ -241,7 +241,7 @@ for (const [scenario, entry] of [
   }));
 }
 
-test('UC-16 a resumed PUSHBACK_ALL reply returns to the parent for reconciliation (PX-0125)', () =>
+test('UC-5.3/UC-5.4 a resumed PUSHBACK_ALL reply returns to the parent for reconciliation (PX-0125)', () =>
   handoff('resumedPushback', s => {
     assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);
     const root = s.worktreePath(task);
@@ -271,7 +271,7 @@ for (const [scenario, entry, disposition] of [
   ['selectedPauseAfterResolution', 'initial', 'BLOCKED'],
   ['resumedPauseAfterResolution', 'resumed', 'PARKED'],
 ] as const) {
-  test(`UC-16 a later ${disposition} takes precedence in refusal guidance (${entry} repair, PX-0125)`, () =>
+  test(`UC-5.3/UC-5.4 a later ${disposition} takes precedence in refusal guidance (${entry} repair, PX-0125)`, () =>
     handoff(scenario, s => {
       if (entry === 'resumed') {
         assert.match(s.px(active(), 'fail'), /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED/);

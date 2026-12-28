@@ -5,7 +5,7 @@ import path from 'node:path';
 import { integration } from '../../fixtures/integration-journey.js';
 import { corrected, resolved } from '../../fixtures/integration-goldens.js';
 
-test('UC-17 unresolved rebase keeps both sides until operator resolution and fresh approval (wr-rebase-conflict-with-stale-approval)', async () => {
+test('1/5.4 unresolved rebase keeps both sides until operator resolution and fresh approval (wr-rebase-conflict-with-stale-approval)', async () => {
   await integration('task-42', 'conflict', s => {
     const { branch, land, slug } = s;
     const tip = s.reviewed();

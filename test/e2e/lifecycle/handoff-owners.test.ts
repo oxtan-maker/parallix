@@ -22,7 +22,7 @@ async function orphan(s: Scenario) {
   return pending;
 }
 
-test('UC-11 recover the orphaned automatic reviewer in its original round (wr-round-orphan-no-recovery)', () =>
+test('UC-8.3 recover the orphaned automatic reviewer in its original round (wr-round-orphan-no-recovery)', () =>
   handoff('lostReviewer', async s => {
     const pending = await orphan(s);
     assert.equal(pending.review.phase, 'reviewing');
@@ -59,7 +59,7 @@ test('UC-11 recover the orphaned automatic reviewer in its original round (wr-ro
     assert.deepEqual(resumed.checkpoints, pending.checkpoints);
   }));
 
-test('UC-16 the repair executor exits after commit but before the round accepts the answer (PX-0087)', () =>
+test('UC-5.3/UC-5.4 the repair executor exits after commit but before the round accepts the answer (PX-0087)', () =>
   handoff('lostRepair', async s => {
     const pending = await orphan(s);
     assert.equal(pending.review.phase, 'fixing');
@@ -81,7 +81,7 @@ test('UC-16 the repair executor exits after commit but before the round accepts 
     assert.equal(commits(), repair);
   }));
 
-test('UC-2 one quota failure and one accepted review require operator resume without self-review', () =>
+test('UC-3.2 one quota failure and one accepted review require operator resume without self-review', () =>
   handoff('reviewerQuota', s => {
     const output = s.px(active(), 'fail');
     assert.match(output, /selected codex, claude.*approvals required 2/);

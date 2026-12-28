@@ -9,7 +9,7 @@ import { database } from '../../fixtures/integration-journey.js';
 import { withBoardHost } from '../../fixtures/workflow-browser.js';
 
 for (const parent of ['task-42', 'px-0001']) {
-  test(`UC-15A split ${parent} and draft the exact child without a Backlog mirror (TASK-2876, PX-0045)`, async t => {
+  test(`UC-8.1 split ${parent} and draft the exact child without a Backlog mirror (TASK-2876, PX-0045)`, async t => {
     const first = parent + '.01';
     const intake = parent === 'task-42' ? parent : 'Fix the greeting';
     await workflow(parent === 'task-42' ? 'splitTask' : 'splitAdhoc', async scenario => {
@@ -73,7 +73,7 @@ for (const parent of ['task-42', 'px-0001']) {
   });
 }
 
-test('UC-15A an invalid split cannot leave partial children or consume the parent (PX-0030)', async t => {
+test('UC-8.1 an invalid split cannot leave partial children or consume the parent (PX-0030)', async t => {
   await workflow('invalidSplit', async ({ px }) => {
     assert.match(px(['draft', 'task-42', '--agent', 'custom'], 'fail'), /px split/);
     await t.test('correct the graph and retry the same split', () => {
@@ -91,7 +91,7 @@ test('UC-15A an invalid split cannot leave partial children or consume the paren
   });
 });
 
-test('UC-15A only a direct operator can keep an unsplit Large mission (PX-0030)', async t => {
+test('UC-8.1 only a direct operator can keep an unsplit Large mission (PX-0030)', async t => {
   await workflow('operatorOnly', async ({ px }) => {
     const command = ['draft', 'task-42', '--agent', 'custom'];
     assert.match(px(command, 'fail'), /px risk-exception/);

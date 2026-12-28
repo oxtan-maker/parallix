@@ -12,7 +12,7 @@ import { seedRefinedMission } from '../../fixtures/active-refined.js';
 import { author } from '../../fixtures/workflow-goldens.js';
 import { checkWorkflowDatabasePath } from '../../fixtures/workflow-database.js';
 
-test('UC-7 stale lease and lost verdict response on the author’s PR (wr-publication-pending-replay, PX-0054.02)', () =>
+test('UC-8.2 stale lease and lost verdict response on the author’s PR (wr-publication-pending-replay, PX-0054.02)', () =>
   handoffWorkflow('publication', async s => {
     const { repoRoot, worker } = s;
     configureAgents(repoRoot, ['custom'], ['custom']);

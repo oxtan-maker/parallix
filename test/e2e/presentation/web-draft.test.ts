@@ -8,7 +8,7 @@ import { withBoard, withBoardHost } from '../../fixtures/workflow-browser.js';
 import { goldens } from '../../fixtures/workflow-goldens.js';
 import { scriptedWorkflow, workflow } from '../../fixtures/workflow-scenario.js';
 
-test('UC-19/18 create, draft, reload and start on the board, then verify review from the CLI (TASK-2717)', { timeout: 40000 }, async () => {
+test('UC-2.1 create, draft, reload and start on the board, then verify review from the CLI (TASK-2717)', { timeout: 40000 }, async () => {
   await workflow('webGreeting', async scenario => {
     const { repoRoot, px } = scenario;
     configureAgents(repoRoot);

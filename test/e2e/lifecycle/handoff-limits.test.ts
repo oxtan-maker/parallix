@@ -214,7 +214,7 @@ async function resumeScenario(t: TestContext, entry: Entry, moved: boolean) {
 
 for (const moved of [false, true]) {
   const state = moved ? 'changed' : 'unchanged';
-  test(`UC-11 CLI and Board Resume agree on a stalled round with ${state} HEAD (PX-0123.03)`, async t => {
+  test(`UC-8.3 CLI and Board Resume agree on a stalled round with ${state} HEAD (PX-0123.03)`, async t => {
     let cli: unknown;
     await t.test('resume through px review', async entry => {
       cli = await resumeScenario(entry, 'CLI', moved);
@@ -226,7 +226,7 @@ for (const moved of [false, true]) {
   });
 }
 
-test('UC-11 the automatic entry one below its lifetime ceiling records action 40 without launching (PX-0077)', () =>
+test('UC-8.3 the automatic entry one below its lifetime ceiling records action 40 without launching (PX-0077)', () =>
   reviewWorkflow('manual', async s => {
     const { tree, revision } = prepareRound(s);
     await exhaustReviewActions(s, revision, 39);
@@ -243,7 +243,7 @@ test('UC-11 the automatic entry one below its lifetime ceiling records action 40
     assert.equal((await reviewActions(s)).at(-1)?.actionSequence, 40);
   }));
 
-test('UC-11 one fresh-round reserve pays only the stopped-round cost (PX-0077)', () =>
+test('UC-8.3 one fresh-round reserve pays only the stopped-round cost (PX-0077)', () =>
   handoffWorkflow('stoppedLimit', async s => {
     await seedRefinedMission(s, task, author);
     assert.match(s.px(active(), 'fail'), /Workflow owner exited/);
@@ -268,7 +268,7 @@ test('UC-11 one fresh-round reserve pays only the stopped-round cost (PX-0077)',
     assert.match(after.recovery.guidance, /action limit 47 reached/);
   }));
 
-test('UC-11 stopped-round and fresh-round work preserve a larger configured limit (PX-0077)', () =>
+test('UC-8.3 stopped-round and fresh-round work preserve a larger configured limit (PX-0077)', () =>
   handoffWorkflow('largerLimit', async s => {
     const file = path.join(s.repoRoot, 'workflow.config.json');
     const config = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -295,7 +295,7 @@ test('UC-11 stopped-round and fresh-round work preserve a larger configured limi
   }));
 
 for (const [name, limit, phase] of [['initialLimit', 1, 'reviewing'], ['repairLimit', 4, 'fixing']] as const) {
-  test('UC-11 only the operator can resume at the ' + phase + ' ceiling (wr-action-ceiling-no-operator-headroom)', () =>
+  test('UC-8.3 only the operator can resume at the ' + phase + ' ceiling (wr-action-ceiling-no-operator-headroom)', () =>
     handoffWorkflow(name, async s => {
       const file = path.join(s.repoRoot, 'workflow.config.json');
       const config = JSON.parse(fs.readFileSync(file, 'utf8'));

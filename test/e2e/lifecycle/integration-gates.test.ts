@@ -6,7 +6,7 @@ import { readIntegrationGateResult } from '../../fixtures/e2e-lifecycle-fixture.
 import { integration } from '../../fixtures/integration-journey.js';
 import { corrected, repaired } from '../../fixtures/integration-goldens.js';
 
-test('UC-5 blocked dependents wait for a committed repair, new review and passing run', async () => {
+test('UC-5.1 blocked dependents wait for a committed repair, new review and passing run', async () => {
   await integration('task-42', 'gateRepair', s => {
     const { land, slug } = s;
     const gates = [

@@ -27,7 +27,7 @@ function assertOperatorPass(s: IntegrationJourney, tip: string) {
   assert.equal(s.git('show', revision + ':package.json'), s.git('show', 'HEAD:package.json'));
 }
 
-test('UC-5 dry-run leaves missing proof missing, operator integrate runs it once (TASK-2894)', async () => {
+test('UC-5.1 dry-run leaves missing proof missing, operator integrate runs it once (TASK-2894)', async () => {
   await integration('px-0001', 'noCalls', s => {
     s.setGates([{ key: 'output', order: 1, command: 'git rev-parse HEAD >> ../tested && bash hello.sh' }]);
     const tip = s.reviewed('missing');
@@ -48,7 +48,7 @@ test('UC-5 dry-run leaves missing proof missing, operator integrate runs it once
   });
 });
 
-test('UC-5 historic repair debt cannot veto a current pass (wr-approval-retention-shadow-authority)', async () => {
+test('UC-5.1 historic repair debt cannot veto a current pass (wr-approval-retention-shadow-authority)', async () => {
   await integration('task-42', 'noCalls', s => {
     const tip = s.reviewed();
     const base = s.head();
@@ -70,7 +70,7 @@ test('UC-5 historic repair debt cannot veto a current pass (wr-approval-retentio
   });
 });
 
-test('UC-5 a substantive hook edit cannot inherit proof from the reviewed version (TASK-2872.02)', async () => {
+test('UC-5.1 a substantive hook edit cannot inherit proof from the reviewed version (TASK-2872.02)', async () => {
   await integration('px-0001', 'noCalls', s => {
     s.setGates([{ key: 'output', order: 1, command: 'git rev-parse HEAD >> ../tested && [[ $(bash hello.sh) == "Hello World" ]]' }]);
     fs.appendFileSync(path.join(s.root, 'scripts/e2e-pre-commit-hook.sh'), "printf 'echo Untested\\n' > hello.sh\n");
@@ -94,7 +94,7 @@ test('UC-5 a substantive hook edit cannot inherit proof from the reviewed versio
   });
 });
 
-test('UC-5 an upstream change to the same gate key invalidates passing evidence (TASK-2867.09)', async () => {
+test('UC-5.1 an upstream change to the same gate key invalidates passing evidence (TASK-2867.09)', async () => {
   await integration('px-0001', 'noCalls', s => {
     const log = path.join(s.root, '..', 'tested');
     const before = 'echo old >> ../tested';

@@ -7,7 +7,7 @@ import { active, approved, draft, handoff, head, land, status, storedHandoff } f
 import { child, corrected, greeting, task } from '../../fixtures/handoffs-goldens.js';
 import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 
-test('UC-11 automatic reviewer startup failure leaves accepted evidence on the review queue (wr-retry-review-no-owner)', () =>
+test('UC-8.3 automatic reviewer startup failure leaves accepted evidence on the review queue (wr-retry-review-no-owner)', () =>
   handoff('unavailable', s => {
     const misleading = path.join(s.repoRoot, task);
     fs.mkdirSync(misleading);
@@ -29,7 +29,7 @@ test('UC-11 automatic reviewer startup failure leaves accepted evidence on the r
     assert.equal(readIntegrationGateResult(s.worktreePath(task))?.gateRunId, gate?.gateRunId);
   }));
 
-test('UC-15A review and land a dotted child with no task file (wr-task-wave-child-mirror-required)', () =>
+test('UC-8.1 review and land a dotted child with no task file (wr-task-wave-child-mirror-required)', () =>
   handoff('wave', s => {
     draft(s, child);
     const childFiles = (root: string) => runGit(root, ['ls-files', 'backlog']).split('\n').filter(file => file.includes(child));
@@ -48,7 +48,7 @@ test('UC-15A review and land a dotted child with no task file (wr-task-wave-chil
     assert.notEqual(storedHandoff(s, 'task-42.02').missionStatus, 'done');
   }));
 
-test('UC-17 a live review fences a second start and detects a competing commit (wr-agent-nested-review-no-fence, TASK-2888)', async t =>
+test('UC-5.3 a live review fences a second start and detects a competing commit (wr-agent-nested-review-no-fence, TASK-2888)', async t =>
   handoff('backlog', async s => {
     const file = 'task-42 - correct-the-greeting.md';
     const mirror = path.join(s.worktreePath(task), 'backlog/tasks', file);

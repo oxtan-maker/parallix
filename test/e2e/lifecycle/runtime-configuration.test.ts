@@ -8,7 +8,7 @@ import { gates, opinions } from '../../fixtures/runtime-goldens.js';
 import { enableForgejo } from '../../fixtures/workflow-scenario.js';
 import { runGit, readIntegrationGateResult } from '../../fixtures/e2e-lifecycle-fixture.js';
 
-test('UC-1/5/9 configured branch, model, stage opinions and gates survive linked checkout and review', async () => {
+test('UC-1/UC-5.1/UC-1.2 configured branch, model, stage opinions and gates survive linked checkout and review', async () => {
   await runtime('configured', ({ repoRoot, px, stateHome, postIntegrateHookLines }) => {
     configure(repoRoot, {
       missions: { worktreePattern: '../workspace-<slug>', branchPrefix: 'feature' },
@@ -70,7 +70,7 @@ function checkAdmission(home: string, statusText: string) {
   assert.ok(terminal[0].finishedAt! <= terminal[1].startedAt!, 'shared test slots must be serialized');
 }
 
-test('UC-7 startup and status look up the same PR on a configured branch', async () => {
+test('UC-8.2 startup and status look up the same PR on a configured branch', async () => {
   await runtime('forgejoBranch', ({ repoRoot, px, worktreePath }) => {
     configure(repoRoot, { missions: { branchPrefix: 'change' } });
     px(draft);

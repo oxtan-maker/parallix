@@ -47,7 +47,7 @@ test('UC-1 two interrupted implementations keep separate contracts, branches and
     }
     assert.equal(runGit(repoRoot, ['rev-parse', 'HEAD']), feature);
     assert.equal(runGit(repoRoot, ['status', '--porcelain']), '');
-    await t.test('UC-7 the other checkout reads the requested PR and a failed refresh preserves mission state (TASK-2419)', () => {
+    await t.test('UC-8.2 the other checkout reads the requested PR and a failed refresh preserves mission state (TASK-2419)', () => {
       const other = worktreePath('task-43');
       enableForgejo(other);
       const read = () => JSON.parse(px(['status', slug, '--json'], 'ok', other));
@@ -117,7 +117,7 @@ test('UC-1 refuse a dirty checkout on the wrong branch and resume on the mission
       assert.equal(runGit(tree, ['merge-base', 'HEAD', 'other']), head);
       assert.equal(fs.existsSync(path.join(tree, 'other.txt')), false);
     });
-    await t.test('UC-15 checking from main detects a vanished reference in the linked checkout without changing evidence', () => {
+    await t.test('UC-3.1 checking from main detects a vanished reference in the linked checkout without changing evidence', () => {
       const file = path.join(tree, 'hello.sh');
       const check = () => JSON.parse(px(['checkpoint', 'check', '--slug', slug, '--json']));
       const onMain = path.join(scenario.repoRoot, 'hello.sh');
@@ -135,7 +135,7 @@ test('UC-1 refuse a dirty checkout on the wrong branch and resume on the mission
       assert.equal(restored.version, missing.version);
       assert.deepEqual(restored.findings, []);
     });
-    await t.test('UC-17 concurrent checkpoint writes preserve each accepted change exactly once', async () => {
+    await t.test('UC-3.1 concurrent checkpoint writes preserve each accepted change exactly once', async () => {
       const attempts = await Promise.all(['first', 'second'].map(async writer => {
         const evidence = 'hello.sh:1 checked by ' + writer;
         const args = record('CP-1', evidence);
@@ -164,7 +164,7 @@ test('UC-1 refuse a dirty checkout on the wrong branch and resume on the mission
       assert.deepEqual(evidence.slice(1).sort(), accepted.map(write => write.evidence).sort());
       assert.equal(current.checkpoints[0].goalCheck[0].evidence, evidence.at(-1));
     });
-    await t.test('UC-17 adding a gate cannot erase a second gate saved during the edit', () => {
+    await t.test('UC-5.2 adding a gate cannot erase a second gate saved during the edit', () => {
       const add = ['gate', 'add', '--command', 'bash check.sh'];
       scenario.worker.env.PARALLIX_TEST_COMPETING_GATE = 'bash second.sh';
       try {

@@ -9,7 +9,7 @@ import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 
 const record = ['checkpoint', 'record', '--name', 'CP-1', '--criterion', 'Print Hello World', '--evidence', 'README.md:1', '--next', 'Update the script'];
 
-test('UC-17 recover a newer checkpoint and resume with repository defaults after preparation fails (TASK-2822)', async t => {
+test('3.1 recover a newer checkpoint and resume with repository defaults after preparation fails (TASK-2822)', async t => {
   await runtime('defaults', async scenario => {
     const { stateHome, repoRoot, px, worktreePath } = scenario;
     configure(repoRoot, {

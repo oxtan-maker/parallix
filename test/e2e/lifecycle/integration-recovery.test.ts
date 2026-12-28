@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { database, integration } from '../../fixtures/integration-journey.js';
 
-test('UC-17 a Task trailer without the approved payload cannot authorize recovery (TASK-2517)', async () => {
+test('UC-5.4 a Task trailer without the approved payload cannot authorize recovery (TASK-2517)', async () => {
   await integration('task-42', 'noCalls', s => {
     const tip = s.reviewed();
     s.git('commit', '--allow-empty', '-m', 'Discuss the greeting', '-m', 'Task: ' + s.slug);
@@ -19,7 +19,7 @@ test('UC-17 a Task trailer without the approved payload cannot authorize recover
   });
 });
 
-test('UC-17 plain retry after cleanup closes only the recorded delivery (TASK-2688)', async () => {
+test('UC-5.4 plain retry after cleanup closes only the recorded delivery (TASK-2688)', async () => {
   await integration('px-0001', 'noCalls', s => {
     s.reviewed();
     const parent = s.head();
@@ -57,7 +57,7 @@ test('UC-17 plain retry after cleanup closes only the recorded delivery (TASK-26
 });
 
 for (const undo of ['git revert', 'manual restoration']) {
-  test(`UC-17 ${undo} invalidates the historical squash before delivery (PX-0099)`, async () => {
+  test(`UC-5.4 ${undo} invalidates the historical squash before delivery (PX-0099)`, async () => {
     await integration('px-0001', 'noCalls', s => {
       const tip = s.reviewed('passed', '# first\n# second\n# third\n# last\n');
       const parent = s.head();
@@ -84,7 +84,7 @@ for (const undo of ['git revert', 'manual restoration']) {
   });
 }
 
-test('UC-9 an already applied change still gets one recoverable empty delivery (px-0114)', async () => {
+test('UC-1.2 an already applied change still gets one recoverable empty delivery (px-0114)', async () => {
   await integration('px-0001', 'noCalls', s => {
     fs.writeFileSync(path.join(s.root, 'scripts/e2e-pre-commit-hook.sh'), '#!/usr/bin/env bash\nexit 0\n');
     s.reviewed('passed', '', 'empty');

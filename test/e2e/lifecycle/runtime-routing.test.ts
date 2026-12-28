@@ -14,7 +14,7 @@ const routeFallbacks = { [key]: 'custom:two/vendor/model' };
 
 for (const blocked of [false, true]) {
   const title = blocked ? 'stops until the mapped provider is unblocked' : 'uses only the mapped provider';
-  test('UC-2 an exhausted route ' + title + ' and preserves partial work (PX-0097.07)', async () => {
+  test('UC-3.2 an exhausted route ' + title + ' and preserves partial work (PX-0097.07)', async () => {
     await runtime('mapped', async scenario => {
       const { repoRoot, stateHome, px } = scenario;
       configure(repoRoot, { agents: { routes: [primary, target], routeFallbacks } }, { active: [key] });
@@ -41,7 +41,7 @@ for (const blocked of [false, true]) {
   });
 }
 
-test('UC-2 rollout quota reroutes, then retry after exhaustion skips blocked Codex (TASK-2841)', async t => {
+test('UC-3.2 rollout quota reroutes, then retry after exhaustion skips blocked Codex (TASK-2841)', async t => {
   await runtime('exhausted', async ({ repoRoot, px, stateHome }) => {
     createTask(repoRoot, 'task-43', 'Second greeting');
     configure(repoRoot, {}, { draft: ['codex', 'custom'] });

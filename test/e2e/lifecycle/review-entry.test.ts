@@ -5,7 +5,7 @@ import path from 'node:path';
 import { slug } from '../../fixtures/review-goldens.js';
 import { active, approved, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
 
-test('UC-4 restore missing Git evidence without withdrawing or replacing the verdict (PX-0102)', () =>
+test('UC-5.3 restore missing Git evidence without withdrawing or replacing the verdict (PX-0102)', () =>
   reviewWorkflow('approved', scenario => {
     const { px, repoRoot } = scenario;
     px(active);
@@ -27,7 +27,7 @@ test('UC-4 restore missing Git evidence without withdrawing or replacing the ver
     assert.deepEqual(approved(scenario).history, before.history);
   }));
 
-test('UC-4 plain review recovers missing checkpoint evidence before opening the first round', () =>
+test('UC-5.3 plain review recovers missing checkpoint evidence before opening the first round', () =>
   reviewWorkflow('firstReview', scenario => {
     const { px, worktreePath } = scenario;
     assert.match(px(active, 'fail'), /All eligible agents exhausted/);

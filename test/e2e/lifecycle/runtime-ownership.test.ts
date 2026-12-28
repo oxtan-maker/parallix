@@ -14,7 +14,7 @@ import { during, operations, inherited, writeAs } from '../../fixtures/runtime-p
 const leases = (home: string) => rows(home, "SELECT lease_id, launcher_pid FROM custom_agent_leases WHERE resource = 'agents'");
 const custom = [...draft, '--agent', 'custom'];
 
-test('UC-2 recover stale capacity after worker loss and repair the route in the mission checkout', async t => {
+test('UC-3.2 recover stale capacity after worker loss and repair the route in the mission checkout', async t => {
   await runtime('crash', async scenario => {
     const { stateHome, repoRoot, px } = scenario;
     configure(repoRoot, { agents: { maxConcurrentCustom: 1 } });
@@ -59,7 +59,7 @@ function reparent(env: NodeJS.ProcessEnv) {
   return { pid, alive: () => probeProcessLiveness(pid, identity) };
 }
 
-test('UC-1/2/17 stop reaps attributed work while the other drafter and replacement remain independent (TASK-2875)', async t => {
+test('UC-1/UC-3.2 stop reaps attributed work while the other drafter and replacement remain independent (TASK-2875)', async t => {
   await runtime('capacity', async scenario => {
     const { stateHome, repoRoot, px, worker } = scenario;
     createTask(repoRoot, 'task-43', 'Fix a second greeting');

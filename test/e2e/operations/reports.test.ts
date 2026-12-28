@@ -8,7 +8,7 @@ import { prepareAssignments, workflow } from '../../fixtures/operations.js';
 import { pxSequence } from '../../fixtures/workflow-commands.js';
 import { changeTask } from '../../fixtures/workflow-scenario.js';
 
-test('UC-6 a measured draft has a stage owner but cannot supply a completed cohort', async () => {
+test('UC-4.1 a measured draft has a stage owner but cannot supply a completed cohort', async () => {
   await workflow('greeting', ({ px, worker, repoRoot }) => {
     px(['draft', 'task-42', '--agent', 'custom']);
     const [telemetry, cohort] = pxSequence(worker, repoRoot, [
@@ -20,7 +20,7 @@ test('UC-6 a measured draft has a stage owner but cannot supply a completed coho
   });
 });
 
-test('UC-6 imported closure without a delivery event or agent measurements earns no delivery credit', async () => {
+test('UC-4.1 imported closure without a delivery event or agent measurements earns no delivery credit', async () => {
   await workflow('noCalls', ({ repoRoot, px, worker }) => {
     changeTask(repoRoot, 'status: backlog\nassignee: []', 'status: done\nassignee: [codex]');
     px(['import-legacy']);
@@ -33,7 +33,7 @@ test('UC-6 imported closure without a delivery event or agent measurements earns
   });
 });
 
-test('UC-8 recover from an inverted range and read adjacent local weeks over the spring clock change', async () => {
+test('UC-4.3 recover from an inverted range and read adjacent local weeks over the spring clock change', async () => {
   await workflow('noCalls', ({ px, worker }) => {
     worker.env.TZ = 'Europe/Stockholm';
     assert.match(px(['stats', '--from', '2026-04-04', '--to', '2026-03-29'], 'fail'), /start date .* after end date/);
@@ -44,7 +44,7 @@ test('UC-8 recover from an inverted range and read adjacent local weeks over the
   });
 });
 
-test('UC-8 credit the implementer once on delivery day after landing retry and isolate a second repository (TASK-1415)', async () => {
+test('UC-4.3 credit the implementer once on delivery day after landing retry and isolate a second repository (TASK-1415)', async () => {
   await workflow('delivery', scenario => {
     const { repoRoot, px, worker } = scenario;
     worker.env.TZ = 'UTC';

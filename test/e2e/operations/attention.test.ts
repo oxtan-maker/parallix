@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { prepareAssignments, workflow } from '../../fixtures/operations.js';
 
-test('UC-11 lead retries once and escalates the same active failure with evidence despite assignment writes', async () => {
+test('UC-8.3 lead retries once and escalates the same active failure with evidence despite assignment writes', async () => {
   await workflow('repeatedFailure', async scenario => {
     const { repoRoot, worker, px } = scenario;
     prepareAssignments(scenario);
@@ -31,7 +31,7 @@ test('UC-11 lead retries once and escalates the same active failure with evidenc
   });
 });
 
-test('UC-13 a carried row cannot satisfy an unverified repair or bypass an operator decision (TASK-2799, TASK-2858)', async () => {
+test('UC-7.2 a carried row cannot satisfy an unverified repair or bypass an operator decision (TASK-2799, TASK-2858)', async () => {
   await workflow('contractStop', scenario => {
     const { px } = scenario;
     prepareAssignments(scenario);

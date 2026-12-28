@@ -6,7 +6,7 @@ import { duringCommand, hold } from '../../fixtures/handoffs-live.js';
 import { readIntegrationGateResult } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { integration } from '../../fixtures/integration-journey.js';
 
-test('UC-17 one landing retains the conflicting stash and a competing operator’s work (wr-stash-restore-after-squash)', async () => {
+test('1.2/5.4 one landing retains the conflicting stash and a competing operator’s work (wr-stash-restore-after-squash)', async () => {
   await integration('px-0001', 'noCalls', async s => {
     const { land } = s;
     const home = s.worker.env.PARALLIX_TEST_DATABASE_HOME!;

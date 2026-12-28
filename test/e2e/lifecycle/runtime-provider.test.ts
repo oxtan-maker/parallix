@@ -7,7 +7,7 @@ import { author } from '../../fixtures/workflow-goldens.js';
 
 const codex = [...draft, '--agent', 'codex'];
 
-test('UC-2 null rollout limits require the later exhausted account reset before fallback (TASK-2868)', async () => {
+test('UC-3.2 null rollout limits require the later exhausted account reset before fallback (TASK-2868)', async () => {
   await runtime('probedQuota', ({ px, stateHome }) => {
     const result = px(codex);
     assert.match(result, /fell back from codex to custom/);
@@ -17,7 +17,7 @@ test('UC-2 null rollout limits require the later exhausted account reset before 
   });
 });
 
-test('UC-2 a failed account lookup falls back for one hour and discards the stale rollout reset (TASK-2868)', async () => {
+test('UC-3.2 a failed account lookup falls back for one hour and discards the stale rollout reset (TASK-2868)', async () => {
   await runtime('failedProbe', ({ px, stateHome }) => {
     const earliest = resetHour(new Date(Date.now() + 3600000));
     assert.match(px(codex), /fell back from codex to custom/);
@@ -33,7 +33,7 @@ test('UC-2 a failed account lookup falls back for one hour and discards the stal
 
 for (const [family, script] of [['codex', 'overload'], ['claude', 'claudeOverload']] as const) {
   const signal = family === 'codex' ? 'server overload skips the account probe' : 'HTTP 529 overrides a success subtype';
-  test('UC-2 ' + family + ' ' + signal + ' and blocks for five minutes (TASK-2871)', async t => {
+  test('UC-3.2 ' + family + ' ' + signal + ' and blocks for five minutes (TASK-2871)', async t => {
     await runtime(script, async ({ repoRoot, px, stateHome }) => {
       createTask(repoRoot, 'task-43', 'Second greeting');
       configure(repoRoot, {}, { draft: [family, 'custom'] });
@@ -68,7 +68,7 @@ test('omitted account probe fails the script even when the adapter handles the e
   }), /Incomplete or unexpected calls.*Unscripted external operation: codex app-server/);
 });
 
-test('UC-2 Claude quota preserves an independent decision and the five-hour reset (TASK-2838)', async () => {
+test('UC-3.2 Claude quota preserves an independent decision and the five-hour reset (TASK-2838)', async () => {
   await runtime('claudeReview', async scenario => {
     const { repoRoot, px, stateHome } = scenario;
     configure(repoRoot, {}, { review: ['claude', 'codex'] });
@@ -88,7 +88,7 @@ test('UC-2 Claude quota preserves an independent decision and the five-hour rese
   });
 });
 
-test('UC-2 quota words in an ordinary assistant message cannot block the next mission attempt', async () => {
+test('UC-3.2 quota words in an ordinary assistant message cannot block the next mission attempt', async () => {
   await runtime('diagnostic', ({ repoRoot, px, stateHome }) => {
     configure(repoRoot, {}, { draft: ['claude'] });
     assert.match(px(draft, 'fail'), /All eligible agents exhausted/);

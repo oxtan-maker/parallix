@@ -19,7 +19,7 @@ function pinPolicy(s: Scenario, policy: ReturnType<typeof reviewJoinPolicyArtifa
   runGit(s.worktreePath(slug), ['rebase', 'main']);
 }
 
-test('UC-16 plain review selects tests on the completed repair of a stopped round (PX-0123.02)', () =>
+test('UC-5.3/UC-5.4 plain review selects tests on the completed repair of a stopped round (PX-0123.02)', () =>
   handoff('stoppedRepair', async s => {
     const policy = reviewJoinPolicyArtifact({ allowMerge: true });
     policy.vectors.find((vector: { action: string }) => vector.action === 'tests').values.fill(12.5);
@@ -60,7 +60,7 @@ test('UC-16 plain review selects tests on the completed repair of a stopped roun
     assert.match(after.review.progress.nextAction, /Human review is due; px integrate/);
   }, 'git rev-parse HEAD >> ../runs'));
 
-test('UC-16 a typed policy refusal on a rejected round launches no work (PX-0123.02)', () =>
+test('UC-5.3/UC-5.4 a typed policy refusal on a rejected round launches no work (PX-0123.02)', () =>
   reviewWorkflow('manual', s => {
     const policy = reviewJoinPolicyArtifact();
     policy.vectors = policy.vectors.filter((vector: { action: string }) => vector.action === 'tests');
@@ -83,7 +83,7 @@ test('UC-16 a typed policy refusal on a rejected round launches no work (PX-0123
     assert.match(s.px(['status', slug]), /Mission blocked: .*\(no-recommendation\). policy has no permitted recommendation/);
   }));
 
-test('UC-4 only the operator can resume a same-family review after two retries without a verdict', () =>
+test('UC-5.3 only the operator can resume a same-family review after two retries without a verdict', () =>
   reviewWorkflow('noVerdict', scenario => {
     const { px, worktreePath } = scenario;
     const stop = px(active, 'fail');
@@ -118,7 +118,7 @@ test('UC-4 only the operator can resume a same-family review after two retries w
     assert.equal(review.history[0].decidedRevision, candidate);
   }));
 
-test('UC-4 withdrawing an approval requires a fresh verdict even on unchanged code', () =>
+test('UC-5.3 withdrawing an approval requires a fresh verdict even on unchanged code', () =>
   reviewWorkflow('revoked', scenario => {
     const { px } = scenario;
     px(active);
@@ -142,7 +142,7 @@ test('UC-4 withdrawing an approval requires a fresh verdict even on unchanged co
     assert.deepEqual(status(px).review.history, fresh.history);
   }));
 
-test('UC-4 stop during review fences the old reviewer and resumes the same candidate', () =>
+test('UC-5.3 stop during review fences the old reviewer and resumes the same candidate', () =>
   reviewWorkflow('stopped', async scenario => {
     const { px, worker, worktreePath } = scenario;
     const { observed } = await duringHandoff(scenario, 'agent', async () => {

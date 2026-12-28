@@ -6,7 +6,7 @@ import { createTask } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { configure, draft, rows, runtime, status, createPeerRepository, restorePreReplicaSchema } from '../../fixtures/runtime-scenario.js';
 import { during, operations } from '../../fixtures/runtime-process.js';
 
-test('UC-1/2 stopping a queued draft in another repository preserves the occupied slot and allows a retry', async t => {
+test('UC-1/UC-3.2 stopping a queued draft in another repository preserves the occupied slot and allows a retry', async t => {
   await runtime('queue', async scenario => {
     const { stateHome, repoRoot, worker, px } = scenario;
     configure(repoRoot, { agents: { maxConcurrentCustom: 1 } });

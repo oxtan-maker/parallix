@@ -6,7 +6,7 @@ import { setupHook, failedHook } from '../../fixtures/workflow-goldens.js';
 import { workflow } from '../../fixtures/workflow-scenario.js';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 
-test('UC-18 bad child references never consume an identity or draft the parent (PX-0045)', async () => {
+test('UC-2.1 bad child references never consume an identity or draft the parent (PX-0045)', async () => {
   await workflow('newIdentity', ({ px, worktreePath }) => {
     for (const id of ['task-42.01', 'px-0001.02']) {
       const result = px(['draft', id], 'fail');

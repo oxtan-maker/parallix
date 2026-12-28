@@ -22,7 +22,7 @@ function assertPlanComplete(scenario: Scenario) {
   return result;
 }
 
-test('UC-15 after interruption the agent repairs invalid CP-2 evidence and reaches approval without losing CP-1', async t => {
+test('UC-3.1 after interruption the agent repairs invalid CP-2 evidence and reaches approval without losing CP-1', async t => {
   await active('interrupted', async scenario => {
     const { px, worktreePath } = scenario;
     const tree = worktreePath(slug);
@@ -55,7 +55,7 @@ test('UC-15 after interruption the agent repairs invalid CP-2 evidence and reach
   });
 });
 
-test('UC-15 only the operator can clear a locked repair contract while earlier evidence is missing (TASK-2887.04)', async t => {
+test('UC-3.1 only the operator can clear a locked repair contract while earlier evidence is missing (TASK-2887.04)', async t => {
   await active('lockedContract', async scenario => {
     const { px, worktreePath } = scenario;
     const tree = worktreePath(slug);
@@ -157,7 +157,7 @@ async function stopAfterEvidence(scenario: Scenario, checkContention = false) {
   }
 }
 
-test('UC-3 px active after px stop reviews completed implementation without launching another implementer', async () => {
+test('UC-3.1 px active after px stop reviews completed implementation without launching another implementer', async () => {
   await active('stoppedAfterCompletion', async scenario => {
     await stopAfterEvidence(scenario);
     const stopped = await activeOperation(scenario);
@@ -182,7 +182,7 @@ test('UC-3 px active after px stop reviews completed implementation without laun
   });
 });
 
-test('UC-15 recover CP-1 after operator stop and CP-2 after executor loss (TASK-2750, TASK-2792)', async t => {
+test('UC-3.1 recover CP-1 after operator stop and CP-2 after executor loss (TASK-2750, TASK-2792)', async t => {
   await active('stopped', async scenario => {
     const { worker, px } = scenario;
     await stopAfterEvidence(scenario, true);
@@ -233,7 +233,7 @@ test('UC-15 recover CP-1 after operator stop and CP-2 after executor loss (TASK-
   });
 });
 
-test('UC-15 retry a failed implementer launch and preserve CP-1 when the final CP-2 repair fails', async t => {
+test('UC-3.1 retry a failed implementer launch and preserve CP-1 when the final CP-2 repair fails', async t => {
   await active('failedLaunch', async scenario => {
     const { px } = scenario;
     await t.test('a launch error leaves the assigned plan untouched for retry (PX-0077)', async () => {

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { active, activeBlocks, activeOperation, assertFinished, status } from '../../fixtures/active-scenario.js';
 import { record, slug } from '../../fixtures/active-goldens.js';
 
-test('UC-4/15 the workflow starts independent review and later checkpoint edits preserve the approved round', async t => {
+test('UC-5.3/UC-3.1 the workflow starts independent review and later checkpoint edits preserve the approved round', async t => {
   await active('parentControl', async scenario => {
     const { px, worktreePath } = scenario;
     const tree = worktreePath(slug);
@@ -41,7 +41,7 @@ test('UC-4/15 the workflow starts independent review and later checkpoint edits 
   });
 });
 
-test('UC-3 explicit operator resume acknowledges only the prior blocker (TASK-2756)', async t => {
+test('UC-3.1 explicit operator resume acknowledges only the prior blocker (TASK-2756)', async t => {
   await active('operatorResume', async scenario => {
     const { px, worktreePath } = scenario;
     const first = px(['active', slug, '--implementer', 'custom'], 'fail');
@@ -94,7 +94,7 @@ test('UC-3 explicit operator resume acknowledges only the prior blocker (TASK-27
   });
 });
 
-test('UC-3 Codex quota after CP-1 transfers the work and durable assignment to another family (TASK-2834)', async t => {
+test('UC-3.1 Codex quota after CP-1 transfers the work and durable assignment to another family (TASK-2834)', async t => {
   await active('quotaFallback', async scenario => {
     await t.test('custom reads the original checkpoint and finishes the same implementation', () => {
       const output = scenario.px(['active', slug, '--implementer', 'codex', '--reviewer', 'claude']);
@@ -113,7 +113,7 @@ test('UC-3 Codex quota after CP-1 transfers the work and durable assignment to a
   });
 });
 
-test('UC-3 quota exhaustion retains CP-1 and a retry skips both blocked routes', async t => {
+test('UC-3.1 quota exhaustion retains CP-1 and a retry skips both blocked routes', async t => {
   await active('exhausted', async scenario => {
     const { px } = scenario;
     const output = px(['active', slug, '--implementer', 'codex'], 'fail');

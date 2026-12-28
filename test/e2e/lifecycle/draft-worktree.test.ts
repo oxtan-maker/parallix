@@ -9,7 +9,7 @@ for (const [file, script, refusal] of [
   ['backlog/tasks/task-42 - correct-the-greeting.md', 'deleteTask', /deletion of the mission backlog task/],
   ['MISSION.md', 'obsoleteContract', /refuses to commit MISSION.md/],
 ] as const) {
-  test('UC-14 refuse unsafe agent changes to ' + file, async () => {
+  test('UC-5.0 refuse unsafe agent changes to ' + file, async () => {
     await workflow(script, ({ px, repoRoot }) => {
       const before = runGit(repoRoot, ['rev-parse', 'HEAD']);
       assert.match(px(['draft', 'task-42', '--agent', 'custom'], 'fail'), refusal);
@@ -19,7 +19,7 @@ for (const [file, script, refusal] of [
   });
 }
 
-test('UC-9 draft and start a mission from work that exists only on the feature branch', async t => {
+test('UC-1.2 draft and start a mission from work that exists only on the feature branch', async t => {
   await workflow('featureGreeting', async ({ repoRoot, px, worktreePath }) => {
     const main = runGit(repoRoot, ['rev-parse', 'main']);
     runGit(repoRoot, ['checkout', '-b', 'feature/greeting']);
@@ -49,7 +49,7 @@ test('UC-9 draft and start a mission from work that exists only on the feature b
   });
 });
 
-test('UC-9 a draft starts on the feature base and reports unexpected agent files (TASK-1218)', async () => {
+test('UC-1.2 a draft starts on the feature base and reports unexpected agent files (TASK-1218)', async () => {
   const file = 'röst (one).txt';
   await workflow('extraFile', ({ repoRoot, px, worktreePath }) => {
     runGit(repoRoot, ['checkout', '-b', 'feature/greeting']);

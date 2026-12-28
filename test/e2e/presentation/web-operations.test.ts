@@ -78,7 +78,7 @@ test('Board endpoints deliver complete cold and concurrent warm responses within
   });
 });
 
-test('UC-11 pending gate repair stays current on reload and Resume review reruns the gate (TASK-2858)', { timeout: 40000 }, async () => {
+test('UC-8.3 pending gate repair stays current on reload and Resume review reruns the gate (TASK-2858)', { timeout: 40000 }, async () => {
   await workflow('retainedGate', async scenario => {
     const { px } = scenario;
     prepareAssignments(scenario);
@@ -117,7 +117,7 @@ test('UC-11 pending gate repair stays current on reload and Resume review reruns
   });
 });
 
-test('UC-18 a stale cancellation dialog protects newly started work and deletes only the confirmed neighbor', { timeout: 35000 }, async () => {
+test('UC-2.1 a stale cancellation dialog protects newly started work and deletes only the confirmed neighbor', { timeout: 35000 }, async () => {
   await workflow('cancelDuringLaunch', async scenario => {
     prepareAssignments(scenario, [42, 43]);
     const { px } = scenario;

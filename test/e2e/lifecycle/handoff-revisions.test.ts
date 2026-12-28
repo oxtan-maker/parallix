@@ -6,7 +6,7 @@ import { active, approved, handoff, head, land } from '../../fixtures/handoffs.j
 import { corrected, task } from '../../fixtures/handoffs-goldens.js';
 import { readIntegrationGateResult, runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 
-test('UC-17 stale approval cannot authorize a different payload (wr-replay-approval-old-revision)', async t =>
+test('5.3/5.4 stale approval cannot authorize a different payload (wr-replay-approval-old-revision)', async t =>
   handoff('changed', async s => {
     s.px(active());
     const before = head(s.repoRoot);

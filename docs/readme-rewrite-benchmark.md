@@ -36,7 +36,7 @@ line-by-line transcription. The decisions column is the actionable output.
   first paragraph; a shallow two-to-three-command path to a first result; stating a
   potentially surprising default behavior up front.
 - **Avoid:** Leading the page with benchmark leaderboards — Parallix has *one* measured
-  figure with heavy caveats (`docs/use-cases.md` UC-1), not a maintained benchmark, so a
+  figure with heavy caveats (`docs/use-cases.md` UC-10), not a maintained benchmark, so a
   leaderboard-style flex would over-claim. Keep the measurement, drop the leaderboard
   framing.
 

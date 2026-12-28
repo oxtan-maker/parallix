@@ -7,7 +7,7 @@ import { independentReviews, slug } from '../../fixtures/review-goldens.js';
 import { configureAgents } from '../../fixtures/active-scenario.js';
 import { active, approved, draft, reviewWorkflow } from '../../fixtures/review-scenario.js';
 
-test('UC-7 review only the mission diff when the recorded base is a feature branch', async () => {
+test('UC-8.2 review only the mission diff when the recorded base is a feature branch', async () => {
   await reviewWorkflow('prepare', scenario => {
     const { repoRoot, px, expectCalls } = scenario;
     configureAgents(repoRoot, ['custom'], ['codex', 'claude', 'custom']);

@@ -8,7 +8,7 @@ import { pxSequence } from '../../fixtures/workflow-commands.js';
 import { author } from '../../fixtures/workflow-goldens.js';
 import { changeTask } from '../../fixtures/workflow-scenario.js';
 
-test('UC-12 discover status and checkpoint inspection, then distinguish a task from an authored Mission', async () => {
+test('UC-7.2 discover status and checkpoint inspection, then distinguish a task from an authored Mission', async () => {
   await workflow('noCalls', ({ px, worker, repoRoot }) => {
     const [help, statusHelp, checkpointHelp] = pxSequence(worker, repoRoot, [
       ['--help'], ['status', '--help'], ['checkpoint', '--help'],
@@ -31,7 +31,7 @@ test('UC-12 discover status and checkpoint inspection, then distinguish a task f
   });
 });
 
-test('UC-12 discover migration, assignment and supervision without mistaking help for a write', async () => {
+test('UC-7.2 discover migration, assignment and supervision without mistaking help for a write', async () => {
   await workflow('noCalls', ({ px, worker, repoRoot }) => {
     const [help, leadHelp, importHelp, assignHelp] = pxSequence(worker, repoRoot, [
       ['--help'], ['lead', '--help'], ['import-legacy', '--help'], ['assign', '--help'],
@@ -51,7 +51,7 @@ test('UC-12 discover migration, assignment and supervision without mistaking hel
   });
 });
 
-test('UC-13 a historical refined task has no invented contract, approval or checkpoint', async () => {
+test('UC-7.2 a historical refined task has no invented contract, approval or checkpoint', async () => {
   await workflow('noCalls', ({ repoRoot, px }) => {
     changeTask(repoRoot, 'status: backlog', 'status: refined');
     px(['import-legacy']);
@@ -63,7 +63,7 @@ test('UC-13 a historical refined task has no invented contract, approval or chec
   });
 });
 
-test('UC-13 a stale unassign cannot erase another operator’s assignment, a refreshed write succeeds', async () => {
+test('UC-7.2 a stale unassign cannot erase another operator’s assignment, a refreshed write succeeds', async () => {
   await workflow('noCalls', ({ px, worker, repoRoot }) => {
     const query = ['status', 'task-42', '--json'];
     const unassign = ['unassign', '--slug', 'task-42'];
@@ -84,7 +84,7 @@ test('UC-13 a stale unassign cannot erase another operator’s assignment, a ref
   });
 });
 
-test('UC-13 a missing explicit target cannot silently redirect a write to the current branch', async () => {
+test('UC-7.2 a missing explicit target cannot silently redirect a write to the current branch', async () => {
   await workflow('noCalls', scenario => {
     prepareAssignments(scenario, [42, 43]);
     const { px, worker, worktreePath } = scenario;

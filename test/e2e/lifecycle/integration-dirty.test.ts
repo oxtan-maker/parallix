@@ -5,7 +5,7 @@ import path from 'node:path';
 import { integration } from '../../fixtures/integration-journey.js';
 import { original, corrected } from '../../fixtures/integration-goldens.js';
 
-test('UC-9 a hidden staged collision blocks landing, independent edits in that file survive retry (PX-0122)', async () => {
+test('UC-1.2 a hidden staged collision blocks landing, independent edits in that file survive retry (PX-0122)', async () => {
   await integration('px-0001', 'noCalls', s => {
     const suffix = '# first\n# second\n# third\n# fourth\n# fifth\n# sixth\n# seventh\n# last\n';
     const tip = s.reviewed('passed', suffix);
@@ -37,7 +37,7 @@ test('UC-9 a hidden staged collision blocks landing, independent edits in that f
   });
 });
 
-test('UC-9 recheck edits made after preflight before stashing or squashing (PX-0122)', async () => {
+test('UC-1.2 recheck edits made after preflight before stashing or squashing (PX-0122)', async () => {
   await integration('px-0001', 'noCalls', s => {
     const marker = path.join(s.worker.env.PARALLIX_TEST_DATABASE_HOME!, 'edited');
     fs.appendFileSync(path.join(s.root, 'scripts/e2e-pre-commit-hook.sh'), `

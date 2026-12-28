@@ -26,7 +26,7 @@ function providerRound(scenario: Parameters<typeof prepareRound>[0]) {
   return { tree, revision };
 }
 
-test('UC-16 dry-run resume leaves an unrecorded provider repair unapplied (PX-0123.02)', () =>
+test('UC-5.3/UC-5.4 dry-run resume leaves an unrecorded provider repair unapplied (PX-0123.02)', () =>
   reviewWorkflow('manual', scenario => {
     const { px, repoRoot, worker, expectPublication } = scenario;
     const { tree } = prepareRound(scenario);
@@ -67,7 +67,7 @@ test('UC-16 dry-run resume leaves an unrecorded provider repair unapplied (PX-01
     assert.equal(runGit(tree, ['rev-parse', 'HEAD']), candidate);
   }));
 
-test('UC-7 keep a completed fix and publish only missing comments after Forgejo access returns (TASK-2905, PX-0121)', () =>
+test('UC-8.2 keep a completed fix and publish only missing comments after Forgejo access returns (TASK-2905, PX-0121)', () =>
   reviewWorkflow('manual', scenario => {
     const { px, repoRoot, worker, expectCalls, expectPublication } = scenario;
     const { tree } = prepareRound(scenario);
@@ -114,7 +114,7 @@ test('UC-7 keep a completed fix and publish only missing comments after Forgejo 
     assert.doesNotMatch(resumed, /Rebase failed|Run: px review task-42 after resolving the error/);
   }));
 
-test('UC-7 recover a formal Forgejo verdict once without approving a newer commit', async () => {
+test('UC-8.2 recover a formal Forgejo verdict once without approving a newer commit', async () => {
   await reviewWorkflow('manual', scenario => {
     const { px, expectCalls } = scenario;
     const { tree, revision } = providerRound(scenario);
@@ -143,7 +143,7 @@ test('UC-7 recover a formal Forgejo verdict once without approving a newer commi
   });
 });
 
-test('UC-16 the PR author’s change request survives a lost comment response (wr-reviewer-picked-pr-author)', () =>
+test('UC-5.3/UC-5.4 the PR author’s change request survives a lost comment response (wr-reviewer-picked-pr-author)', () =>
   reviewWorkflow('manual', scenario => {
     const { px, expectCalls } = scenario;
     const { revision } = providerRound(scenario);
@@ -162,7 +162,7 @@ test('UC-16 the PR author’s change request survives a lost comment response (w
     assert.equal(saved.approvalCoverage, null);
   }));
 
-test('UC-7 retry only the rejected verdict when Forgejo has an approval for another round', () =>
+test('UC-8.2 retry only the rejected verdict when Forgejo has an approval for another round', () =>
   reviewWorkflow('manual', scenario => {
     const { px, expectCalls } = scenario;
     const { revision } = providerRound(scenario);

@@ -20,7 +20,7 @@ async function waitForApproval(s: Scenario) {
   }
 }
 
-test('UC-10/17 a passing check cannot authorize edits committed while it was running', () =>
+test('UC-5.1/UC-5.2 a passing check cannot authorize edits committed while it was running', () =>
   handoff('changed', async s => {
     const root = s.worktreePath(task);
     const base = head(s.repoRoot);
@@ -50,7 +50,7 @@ test('UC-10/17 a passing check cannot authorize edits committed while it was run
     assert.deepEqual(fs.readFileSync(path.join(s.tmpRoot, 'runs'), 'utf8').trim().split('\n'), [receipt.revision, revision]);
   }, gate));
 
-test('UC-10/11 stop verification after approval and restart only the cancelled tests (wr-stop-leaves-test-worker)', () =>
+test('UC-5.1/UC-5.2/UC-8.3 stop verification after approval and restart only the cancelled tests (wr-stop-leaves-test-worker)', () =>
   handoff('stoppedGate', async s => {
     const before = head(s.repoRoot);
     const root = s.worktreePath(task);

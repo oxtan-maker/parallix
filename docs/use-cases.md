@@ -1,69 +1,42 @@
-# Parallix Use Cases
+# Parallix use cases
 
-This is a capability guide, not a test catalog. Confidence labels communicate
-the current product boundary; executable details remain with their canonical
-commands, configuration, source, and tests.
+Parallix is for engineers who answer for code that AI agents write. Run several agents at once, each on its own mission. Parallix has their work tested and reviewed, keeps it moving when an agent stops, and leaves the decision to land it with you.
 
-## Confirmed capabilities
+Each use case starts with the problem in a quote, followed by what Parallix does about it.
 
-### UC-19 — Start a mission from the work I already have
+## UC-1 Run multiple missions in parallel
 
-As an operator, I want to start from an existing task, a mission I saved
-on the board or a request I can describe now. I should be able to use all
-three in the same repository without copying work between tools.
+> **Problem:** I can only drive one agent at a time without them interfering with each other
 
-| What I have | How I start | What the drafter uses |
-|---|---|---|
-| An existing Backlog.md task | `px draft task-42` | The matching task file and its existing ID. |
-| A mission saved in Parallix | Choose Draft on the board or run `px draft px-0042` | The intent saved under that exact mission ID, available through `px status px-0042`. |
-| A custom prompt | `px draft "Fix the typo in the greeting"` | The request saved as a new mission. Parallix assigns a `px-` ID and prints it. |
+**With Parallix:** Every mission gets its own branch and working copy, so agents stay out of each other's way. Before a mission lands and before each review/test round, Parallix rebases it onto the latest code, and an agent resolves any conflicts. Tests are not repeated after a clean rebase, so landing stays fast and your CI has the final word on the combined code.
 
-All three paths produce a mission in the Parallix database. Once drafted,
-the same commands work regardless of where the request started. Use the
-mission ID with `px status` and `px active`.
-If the draft was split, choose a child as described in [UC-15A](#uc-15a--split-an-oversized-draft-into-deliverable-missions).
-To resume a free-text request, use its assigned ID. Submitting the text
-again starts another mission.
+### UC-1.1 Provide agent containment so agents only work on their mission
 
-**Confidence:** Confirmed for intake. When you supply an ID, Parallix must
-resolve that task or mission before launching the drafter. A missing or
-ambiguous reference must not allocate an unrelated mission.
+> **Problem:** An agent can change things outside what its mission (stage) should change.
 
-### UC-1 — Run multiple missions without shared-worktree collisions
+**With Parallix:** On Linux, Parallix uses Bubblewrap to keep each agent inside its mission. An agent can write to its own working copy and what it needs to run and commit; the rest of your machine is read-only. Reviewers can read the code but not change it. This protects you from an agent that gets confused, not from a hostile one. On other systems, Parallix relies on the agent's own sandbox.
 
-For a maintainer coordinating several agents, Parallix creates an isolated
-mission workspace for each piece of work. The practical outcome is that agents
-can progress independently instead of competing for one branch and index.
+### UC-1.2 Start missions from whatever branch the user is working with
 
-**Confidence:** Confirmed for isolated mission execution. Throughput gains vary
-with task mix, review coverage, and operator overhead; isolation is a workflow
-control, not a promise of a fixed productivity multiplier.
+> **Problem:** My work doesn't always start from the main branch.
 
-### UC-2 — Continue after an agent usage limit
+**With Parallix:** Start a mission from the branch you are on. Parallix remembers it, shows you only what the mission changed, and lands the result back on that branch.
 
-For an operator using metered providers, Parallix can recognize a temporary
-limit, preserve the mission state, and try another eligible agent family. If no
-eligible family remains, it reports that condition clearly.
+## UC-2 Work frictionlessly with users' existing engineering process
 
-**Confidence:** Confirmed for configured families. It depends on accurate
-provider signals and an available eligible fallback.
+> **Problem:** Adopting an agent tool means changing how I already work
 
-### UC-3 — Resume a long-running mission
+### UC-2.1 Keep my organisation's tracker as the home of the work.
 
-For work that crosses a session or context boundary, checkpoint records state
-what was completed and what must happen next. A later agent continues from
-committed evidence instead of reconstructing intent from a partial workspace.
+> **Problem:** My organisation's work lives in its tracker, and I should use it to cooperate well with others in the organisation.
 
-If you stop a mission after the implementer records all checkpoints and
-marks every criterion complete, run `px active <id>` to continue. With the
-same assignee and no repair or prior review, Parallix checks the evidence
-and runs the declared gates before starting review. It skips a second
-implementation pass.
+**With Parallix:** Paste a task from your tracker into the terminal or the web board, or give Parallix a file with the text. The tracker stays the home of the work, and you update the status there yourself. With Backlog.md you only name the task, and Parallix keeps its status up to date.
 
-**Confidence:** Confirmed for missions that follow the checkpoint contract.
+### UC-2.2 Keep repo bloat to a minimum
 
-### UC-4 — Add a second review pass before integration
+> **Problem:** Tool files clutter a repo I share with others.
 
+<<<<<<< HEAD
 For teams concerned that an author is grading its own change, Parallix separates
 implementation from review and prefers a different reviewer family where the
 configured pool allows it. If a reviewer saves a verdict and then exits with
@@ -376,3 +349,162 @@ meaningful tests, or honest review.
 When describing these capabilities elsewhere, preserve their limitations. Do
 not turn a configured fallback into a guarantee, a measurement into a universal
 benchmark, or a passing gate into proof of product value.
+=======
+**With Parallix:** Missions, review history and statistics are kept outside your repository. To run your own tests you add a small config file (see UC-2.3), and a second one if you want to choose the agents. Without them, Parallix runs only the checks written into each mission. Backlog.md is optional.
+
+### UC-2.3 Work with the code setup process I have
+
+> **Problem:** My build and test setup exists already, and I don't want duplicate tests or setup authorities.
+
+**With Parallix:** In the config file, you name the commands that already prepare and test your project, and when each should run. Parallix calls them as they are, so there is no second setup to maintain. Tests that have passed are not run again on the same code.
+
+## UC-3 Continue automatically after interruptions
+
+> **Problem:** Work stalls when an agent stops and I'm not there
+
+### UC-3.1 Leave hints so the next agent starts in the right place.
+
+> **Problem:** A new agent redoes work or starts in the wrong place.
+
+**With Parallix:** Parallix has agents divide each mission into checkpoints. At each one, the agent notes what is finished and what comes next, and the next agent starts from there.
+
+### UC-3.2 Seamlessly switch agents upon usage caps
+
+> **Problem:** One agent hits its cap while others sit available to complete the work without interruptions.
+
+**With Parallix:** When an agent reaches its usage cap, Parallix sets it aside until the cap resets and hands the mission to another agent you have allowed.
+
+## UC-4 Visualize progress
+
+> **Problem:** I can't tell what's stuck, what works or whether I'm getting faster or delivering with better quality
+
+**With Parallix:** A board, in your browser or terminal, shows every mission, how far it has come and which ones need you.
+
+### UC-4.1 Give me stats on how the models are performing in my codebase
+
+> **Problem:** I don't know which model to choose for each piece of work to be efficient.
+
+**With Parallix:** Compare models on your own code: missions completed, rework needed and cost. An agent only gets credit for completing work, not just trying, and rework counts against the model that wrote the code. Usage is tracked for every agent, whether it finished or not.
+
+### UC-4.2 Give me stats on what the bottlenecks in the development process are
+
+> **Problem:** I can't see where delivery time goes.
+
+**With Parallix:** See how delivery time splits between the steps, which step takes the most, and how long work waited for you.
+
+### UC-4.3 Give me stats on what the throughput is
+
+> **Problem:** I can't tell whether I'm getting faster.
+
+**With Parallix:** Compare the missions you landed in the last seven days with the seven before, or look at any period you choose.
+
+### UC-4.4 Give me stats on what the quality problems are
+
+> **Problem:** I need to learn from past mistakes in order to efficiently reach repo quality targets.
+
+**With Parallix:** See how many of your missions are bug fixes, how many pass the first time, and how often agents or you send work back. Every bug mission records its root cause, so the lesson is kept.
+
+## UC-5 Defence in depth
+
+> **Problem:** I need to ensure quality of the work is good enough since I will be accountable for the result.
+
+### UC-5.0 Agree what "done" means before work starts, and judge against it
+
+> **Problem:** Scope drifts, and the review grades a moving target
+
+**With Parallix:** Before any code is written, the mission states its goal, scope, success criteria and checks. You can correct them before a mission starts, and reviewers judge the result against them.
+
+### UC-5.1 Support classical test pyramids
+
+> **Problem:** Defects slip through that ordinary tests should catch.
+
+**With Parallix:** Run fast tests before review and slower ones before landing, or leave the slow ones to your CI. Parallix uses the test suites you already have, and when a test fails, an agent gets the failure to fix.
+
+### UC-5.2 Enforce mission-specific defences
+
+> **Problem:** General tests don't cover what's risky in this particular change or take too long to cover the specific risks.
+
+**With Parallix:** Each mission names the checks that matter for its own risks, and they run before review. A bug fix also names a test that reproduces the bug.
+
+### UC-5.3 Get an independent review, and ensure automatic review - act-on-review agent loop with lack-of-convergence guardrail
+
+> **Problem:** An author misses its own mistakes, and fix-and-review can loop without converging.
+
+**With Parallix:** Agents other than the author review each change. Their findings go back to the author, who fixes or answers them until the reviewers approve. If the loop is still going after 40 actions, a number you can change, it stops and asks you.
+
+Checking a fix doesn't always take another full review. Connect Jev, a fast and cheap classifier, and it settles the clear cases and leaves the rest to a general reviewer. In Parallix's own development it [cleared 36% of re-reviews](https://oxtan-maker.github.io/parallix/articles/jev-review-evidence/).
+
+### UC-5.4 Ensure humans have a way of stopping bad changes
+
+> **Problem:** I'm accountable, so nothing bad should land without my being able to fix it.
+
+**With Parallix:** Nothing lands without you. Until then, you can ask for changes, change the code yourself, stop the mission or cancel it. You can also merge the work by hand and have Parallix close the mission. Each mission lands as one commit, which makes it easy to revert.
+
+## UC-6 Provide excellent high-level resource utilization
+
+> **Problem:** Agents take what they can get, so RAM, CPU, GPU, disk or quota runs out and stalls the work.
+
+**With Parallix:** Agents and test runs wait for a free slot instead of competing. You decide how many local agents and test runs fit on your machine, how many sessions each GPU server takes, and which heavy jobs take turns, such as a full test suite that uses every CPU core. A session returns to the same GPU server when there is room, so it can reuse what is already loaded. When an agent runs out of quota, the work moves to another.
+
+## UC-7 Efficient context management
+
+> **Problem:** Agents go wrong or waste tokens when they get too much or the wrong context.
+
+**With Parallix:** Parallix chooses what each agent carries with it. It condenses a long session between checkpoints and before review findings are fixed, and starts fresh after a failed check or a rebase conflict. The choices come from measuring real missions: on Parallix's own work they cost [an estimated 27% less](https://oxtan-maker.github.io/parallix/articles/fresh-context-recovery/) than always continuing the same session. Your codebase may differ, but it is a good place to start.
+
+### UC-7.1 Workflow-specific prompting without overhead
+
+> **Problem:** Every step carries instructions it doesn't need.
+
+**With Parallix:** Planning, implementation and review each have their own instructions, tailored to your wishes (see UC-7.3), so an agent only gets the ones for its step.
+
+### UC-7.2 Let any agent pick up a mission cold, without me briefing it
+
+> **Problem:** I have to explain the process and state every time
+
+**With Parallix:** One command gives an agent the goal, scope, checks, latest checkpoint and review findings. Every agent is told to use it, so you don't have to brief them.
+
+### UC-7.3 Add my own instructions to all stages of a mission
+
+> **Problem:** The standard prompts don't know how my team works.
+
+**With Parallix:** The effects a prompt has on a codebase, and the rules an organisation works under differ. Write your own instructions for how work is planned, implemented, reviewed and fixed, and keep them in your repository. They replace Parallix's default advice, while the rules that keep a mission on track always stay in place. Reviews can have their own instructions.
+
+## UC-8 Reduce human cognitive load
+
+### UC-8.1 Limit size of each work unit to reduce risk of large PRs.
+
+> **Problem:** Large changes are hard to review properly.
+
+**With Parallix:** Parallix estimates the size of each mission while planning it. If it looks too large, it is split into smaller missions that can be reviewed and landed on their own, unless you decide to keep it whole. The estimate is made before the code is written, so the actual PR may turn out larger.
+
+### UC-8.2 Allow for efficient review
+
+> **Problem:** Finding what matters in a diff takes too long.
+
+**With Parallix:** See only what the mission changed, in the diff tool you already use or in a Forgejo pull request. Forgejo lets you mark files as viewed and shows which have changed since your last review. The reviewers' findings and the author's answers show you what has already been questioned.
+
+### UC-8.3 Provide automatic unsticking of missions
+
+> **Problem:** Stuck missions wait until I notice them.
+
+**With Parallix:** [Leave the lead running](https://oxtan-maker.github.io/parallix/articles/px-lead/) and it goes through the missions that have stopped, retries them and brings in a fresh agent if needed. It comes to you when it can't solve something, and tells you why.
+
+### UC-8.4 Ensure I don't have to review problems that agents can fix automatically.
+
+> **Problem:** I spend attention on problems an agent could have fixed.
+
+**With Parallix:** Failed tests and review findings go straight back to an agent. Parallix asks for your review early so that nobody waits for you at the end, and withdraws the request if the agents find something to fix. If the request is still open when they finish, their checks have passed.
+
+## UC-9 Support both frontier and cost efficient models
+
+> **Problem:** My organisation decides which models I can use, and a process built around one of them leaves the others unused.
+
+**With Parallix:** Choose which agents and models may plan, implement and review, from hosted frontier models to models on your own hardware. You can weight the choice so that cheaper models do more of the work. Parallix works with Codex, Claude Code, Qwen Code, Mistral Vibe, OpenCode and Pi.
+
+## UC-10 Efficiency
+
+> **Problem:** I'm expected to work efficiently, and Parallix should provide that as well as justification.
+
+**With Parallix:** A decision model (a POMDP) picks the next verification step, such as test, review, repair or ask you, to get each change ready in the shortest expected time. In a pilot on Parallix's own development, going from implementation to team review took [16% less time](https://oxtan-maker.github.io/parallix/articles/parallel-ai-coding-bottleneck/), after adjusting for waits and stalls. The statistics show what you deliver, what it costs and where the time goes, so you can justify how you work.
+>>>>>>> cleaned up use case agent organic drift

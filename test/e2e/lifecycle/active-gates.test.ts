@@ -9,7 +9,7 @@ import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 
 // wr-mixed-repair-evidence-wrong-reader (PX-0074.02): review once stalled
 // looking for test output for a step that never ran a gate.
-test('UC-15 resume review after completing the plan and reach approval without repeating a gate fix', async t => {
+test('UC-3.1 resume review after completing the plan and reach approval without repeating a gate fix', async t => {
   await active('workflowRepair', async scenario => {
     const { px, worktreePath } = scenario;
     const tree = worktreePath(slug);
@@ -100,7 +100,7 @@ test('UC-15 resume review after completing the plan and reach approval without r
   });
 });
 
-test('UC-15 repair two missing checkpoints in order and switch family on the final attempt (TASK-2835, TASK-2778)', async t => {
+test('UC-3.1 repair two missing checkpoints in order and switch family on the final attempt (TASK-2835, TASK-2778)', async t => {
   await active('repairFallback', async scenario => {
     await t.test('marking every criterion complete still requires both planned checkpoints', () => {
       const result = scenario.px(['active', slug, '--implementer', 'codex', '--reviewer', 'claude']);

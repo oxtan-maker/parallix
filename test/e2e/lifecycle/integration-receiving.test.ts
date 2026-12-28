@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { integration } from '../../fixtures/integration-journey.js';
 
-test('UC-9 unresolved receiving index and the original stash survive preview and landing (TASK-2862)', async () => {
+test('UC-1.2 unresolved receiving index and the original stash survive preview and landing (TASK-2862)', async () => {
   await integration('px-0001', 'noCalls', s => {
     const tip = s.reviewed();
     const notes = path.join(s.root, 'README.md');
@@ -40,7 +40,7 @@ test('UC-9 unresolved receiving index and the original stash survive preview and
   });
 });
 
-test('UC-9 retry a failed pre-commit hook while another delivery advances main (PX-0095.11)', async () => {
+test('UC-1.2 retry a failed pre-commit hook while another delivery advances main (PX-0095.11)', async () => {
   await integration('px-0001', 'noCalls', s => {
     const hook = path.join(s.root, 'scripts/e2e-pre-commit-hook.sh');
     const fixed = path.join(s.stateHome, 'fixed');

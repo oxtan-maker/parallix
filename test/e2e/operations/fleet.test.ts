@@ -3,7 +3,7 @@ import test from 'node:test';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { duringAssignment, prepareAssignments, workflow } from '../../fixtures/operations.js';
 
-test('UC-11 recover only the orphaned review alongside a live assignment and a human handoff (TASK-2814)', async () => {
+test('UC-8.3 recover only the orphaned review alongside a live assignment and a human handoff (TASK-2814)', async () => {
   await workflow('fleet', async scenario => {
     const { repoRoot, worktreePath, px } = scenario;
     prepareAssignments(scenario, [42, 43, 44]);

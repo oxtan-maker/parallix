@@ -6,7 +6,7 @@ import { enableForgejo } from '../../fixtures/workflow-scenario.js';
 import { createMissionPr, publishLanded } from '../../fixtures/integration-goldens.js';
 import { database, integration } from '../../fixtures/integration-journey.js';
 
-test('UC-9 default main resumes the actual squash after a refused completion write (wr-landed-closeout-fenced)', async () => {
+test('UC-1.2 default main resumes the actual squash after a refused completion write (wr-landed-closeout-fenced)', async () => {
   await integration('task-42', 'noCalls', s => {
     const { land } = s;
     s.reviewed();
@@ -47,7 +47,7 @@ test('UC-9 default main resumes the actual squash after a refused completion wri
   });
 });
 
-test('UC-17 plain retry recognizes a stranded landing after another delivery advances main (PX-0099)', async () => {
+test('UC-5.4 plain retry recognizes a stranded landing after another delivery advances main (PX-0099)', async () => {
   await integration('px-0001', 'noCalls', s => {
     // The operator completed the squash outside px. No tests or lane event exist.
     const tip = s.reviewed('missing');
@@ -70,7 +70,7 @@ test('UC-17 plain retry recognizes a stranded landing after another delivery adv
   });
 });
 
-test('UC-17 interrupted hook resumes on the delivered SHA after cleanup was deferred', async () => {
+test('UC-5.4 interrupted hook resumes on the delivered SHA after cleanup was deferred', async () => {
   await integration('px-0001', 'noCalls', s => {
     const hook = path.join(s.root, 'scripts/e2e-post-integrate-hook.sh');
     const marker = path.join(s.worker.env.PARALLIX_TEST_DATABASE_HOME!, 'attempts');
@@ -95,7 +95,7 @@ if [[ "$INTEGRATE_HOOK_VARIANT" = variant-b ]]; then exit 19; fi
   });
 });
 
-test('UC-17 lost statistics write after delivery leaves hook and cleanup pending until retry', async () => {
+test('UC-5.4 lost statistics write after delivery leaves hook and cleanup pending until retry', async () => {
   await integration('px-0001', 'noCalls', s => {
     s.reviewed();
     const parent = s.head();
@@ -121,7 +121,7 @@ test('UC-17 lost statistics write after delivery leaves hook and cleanup pending
   });
 });
 
-test('UC-17 corrects a px child PR base before landing and names a conflicting base on 409 (TASK-2911)', async () => {
+test('UC-1.2/UC-5.4 corrects a px child PR base before landing and names a conflicting base on 409 (TASK-2911)', async () => {
   await integration('px-0101.01', 'noCalls', s => {
     const base = 'rust-refactoring';
     const main = s.head();
@@ -148,7 +148,7 @@ test('UC-17 corrects a px child PR base before landing and names a conflicting b
   });
 });
 
-test('UC-9 Review pushes a px child PR against its recorded feature base (TASK-2911)', async () => {
+test('UC-1.2 Review pushes a px child PR against its recorded feature base (TASK-2911)', async () => {
   await integration('px-0101.01', 'noCalls', s => {
     const base = 'rust-refactoring';
     s.git('switch', '-c', base);

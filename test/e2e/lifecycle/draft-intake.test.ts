@@ -6,7 +6,7 @@ import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { author } from '../../fixtures/workflow-goldens.js';
 import { workflow, changeTask } from '../../fixtures/workflow-scenario.js';
 
-test('UC-19/13/14 draft a Backlog.md task and read its contract after only the branch mirror advances (TASK-2612)', async () => {
+test('UC-2.1/UC-7.2/UC-5.0 draft a Backlog.md task and read its contract after only the branch mirror advances (TASK-2612)', async () => {
   await workflow('backlog', ({ px, repoRoot, worktreePath }) => {
     const file = changeTask(repoRoot, 'title: Correct the greeting', 'title: >-\n  Correct the\n  greeting');
     const before = runGit(repoRoot, ['rev-parse', 'HEAD']);
@@ -33,7 +33,7 @@ test('UC-19/13/14 draft a Backlog.md task and read its contract after only the b
   });
 });
 
-test('UC-19 draft a custom prompt without a Backlog.md project and reopen it by its assigned ID (TASK-2468)', async () => {
+test('UC-2.1 draft a custom prompt without a Backlog.md project and reopen it by its assigned ID (TASK-2468)', async () => {
   await workflow('newIdentity', ({ repoRoot, px, worktreePath }) => {
     runGit(repoRoot, ['rm', '-r', 'backlog']);
     runGit(repoRoot, ['commit', '-m', 'Start without a Backlog.md project']);
@@ -49,7 +49,7 @@ test('UC-19 draft a custom prompt without a Backlog.md project and reopen it by 
   });
 });
 
-test('UC-18 a classification restart records the decision in Mission state (TASK-2731)', async () => {
+test('UC-2.1 a classification restart records the decision in Mission state (TASK-2731)', async () => {
   await workflow('classify', ({ repoRoot, px }) => {
     // Classification repair selects afresh from a random pool. Keep this
     // scenario deterministic. The recovery journeys exercise both families.
@@ -65,7 +65,7 @@ test('UC-18 a classification restart records the decision in Mission state (TASK
   });
 });
 
-test('UC-14 the drafter must record the reproduction test path and root cause evidence to complete bug refinement', async () => {
+test('UC-5.0 the drafter must record the reproduction test path and root cause evidence to complete bug refinement', async () => {
   await workflow('bug', ({ repoRoot, px }) => {
     changeTask(repoRoot, 'labels: [ai_sdlc]', 'labels: [ai_sdlc, bug]');
     assert.match(px(['draft', 'task-42', '--agent', 'custom']), /attempt 2\/2/);
@@ -76,7 +76,7 @@ test('UC-14 the drafter must record the reproduction test path and root cause ev
   });
 });
 
-test('UC-14 reject invalid contract writes without changing the saved plan (TASK-2731)', async t => {
+test('UC-5.0 reject invalid contract writes without changing the saved plan (TASK-2731)', async t => {
   await workflow('greeting', async ({ px }) => {
     px(['draft', 'task-42', '--agent', 'custom']);
     const status = () => px(['status', 'task-42']);

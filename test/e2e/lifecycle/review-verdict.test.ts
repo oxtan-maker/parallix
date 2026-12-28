@@ -14,7 +14,7 @@ import { configureAgents } from '../../fixtures/active-scenario.js';
 import { shellQuote } from '../../../src/adapters/process/tmux-launch-scripts.js';
 import { startPiWorker } from '../../../src/adapters/agents/pi-worker-client.js';
 
-test('UC-4 a saved verdict survives a nonzero reviewer exit without a second launch (TASK-2845)', () =>
+test('UC-5.3 a saved verdict survives a nonzero reviewer exit without a second launch (TASK-2845)', () =>
   reviewWorkflow('verdictBeforeExit', scenario => {
     const { px } = scenario;
     px(active);
@@ -24,7 +24,7 @@ test('UC-4 a saved verdict survives a nonzero reviewer exit without a second lau
     assert.deepEqual(approved(scenario).history, before.history);
   }));
 
-test('UC-16 conflicting and duplicate findings leave the reviewer free to correct the verdict', () =>
+test('UC-5.3/UC-5.4 conflicting and duplicate findings leave the reviewer free to correct the verdict', () =>
   reviewWorkflow('correctedVerdict', scenario => {
     scenario.px(active);
     const review = approved(scenario);
@@ -34,7 +34,7 @@ test('UC-16 conflicting and duplicate findings leave the reviewer free to correc
     assert.equal(review.round, 1);
   }));
 
-test('UC-16 a late approval and a blocked reply cannot close outstanding findings', () =>
+test('UC-5.3/UC-5.4 a late approval and a blocked reply cannot close outstanding findings', () =>
   reviewWorkflow('rejected', scenario => {
     const { px } = scenario;
     assert.match(px(active, 'fail'), /Workflow owner exited/);
@@ -61,7 +61,7 @@ test('UC-16 a late approval and a blocked reply cannot close outstanding finding
     assert.deepEqual(answered.history[0].pushbacks, ['F1: pushed_back: No expansion', 'F2: pushed_back: Shell is required']);
   }));
 
-test('UC-4 replaying one approval cannot satisfy the other reviewer’s obligation', () =>
+test('UC-5.3 replaying one approval cannot satisfy the other reviewer’s obligation', () =>
   reviewWorkflow('replay', scenario => {
     const { px } = scenario;
     assert.match(px([...active, '--reviewer', 'codex'], 'fail'), /exhausted/);
@@ -80,7 +80,7 @@ test('UC-4 replaying one approval cannot satisfy the other reviewer’s obligati
     assert.equal(saved.history[0].decidedRevision, pending.progress.revision);
   }));
 
-test('UC-4 a legacy Pi SDK is refused with upgrade guidance before any session opens', () =>
+test('UC-5.3 a legacy Pi SDK is refused with upgrade guidance before any session opens', () =>
   reviewWorkflow('legacyPi', scenario => {
     const { reached } = installPiPeer(scenario, '0.80.6');
     const output = scenario.px(active, 'fail');
@@ -89,7 +89,7 @@ test('UC-4 a legacy Pi SDK is refused with upgrade guidance before any session o
     assert.equal(fs.existsSync(reached), false, 'the legacy SDK opened a session');
   }));
 
-test('UC-4 a prerelease Pi SDK is refused with upgrade guidance before any session opens', () =>
+test('UC-5.3 a prerelease Pi SDK is refused with upgrade guidance before any session opens', () =>
   reviewWorkflow('legacyPi', scenario => {
     const { reached } = installPiPeer(scenario, '1.10.0-rc.1');
     const output = scenario.px(active, 'fail');
@@ -98,7 +98,7 @@ test('UC-4 a prerelease Pi SDK is refused with upgrade guidance before any sessi
     assert.equal(fs.existsSync(reached), false, 'the prerelease SDK opened a session');
   }));
 
-test('UC-4 the Pi SDK version comes from the resolved package, not an exported VERSION that follows PI_PACKAGE_DIR', () =>
+test('UC-5.3 the Pi SDK version comes from the resolved package, not an exported VERSION that follows PI_PACKAGE_DIR', () =>
   reviewWorkflow('legacyPi', scenario => {
     const { reached } = installPiPeer(scenario, '0.80.6');
     const entry = path.join(path.dirname(scenario.repoRoot), 'pi-peer', 'index.js');
@@ -108,7 +108,7 @@ test('UC-4 the Pi SDK version comes from the resolved package, not an exported V
     assert.equal(fs.existsSync(reached), false, 'a legacy package with a newer exported VERSION opened a session');
   }));
 
-test('UC-4 a tool result that crosses the context reserve is compacted before the reviewer answers and the verdict is saved', () =>
+test('UC-5.3 a tool result that crosses the context reserve is compacted before the reviewer answers and the verdict is saved', () =>
   reviewWorkflow('compactedPi', async scenario => {
     const { px, repoRoot, worker } = scenario;
     const input = path.join(path.dirname(repoRoot), 'review-input.txt');
@@ -155,7 +155,7 @@ test('UC-4 a tool result that crosses the context reserve is compacted before th
 const submitVerdict = (scenario: Scenario) => `node ${shellQuote(scenario.worker.entry)} ${approval('custom').join(' ').replace('Greeting verified', '"Greeting verified"')}`;
 const quiet = { contextWindow: 16000, reserveTokens: 2000, keepRecentTokens: 1500 };
 
-test('UC-4 a looping Pi reviewer is stopped and leaves a pending verdict (PX-0127.01)', () =>
+test('UC-5.3 a looping Pi reviewer is stopped and leaves a pending verdict (PX-0127.01)', () =>
   reviewWorkflow('loopingPi', async scenario => {
     const count = path.join(path.dirname(scenario.repoRoot), 'grep-executions');
     const command = `echo ran >> ${shellQuote(count)} && grep 'Hello World' hello.sh`;
@@ -197,7 +197,7 @@ test('UC-4 a looping Pi reviewer is stopped and leaves a pending verdict (PX-012
     } finally { await provider.stop(); }
   }));
 
-test('UC-4 a pooled custom reviewer runs on its allocated replica and saves its verdict', () =>
+test('UC-5.3 a pooled custom reviewer runs on its allocated replica and saves its verdict', () =>
   reviewWorkflow('replicaPi', async scenario => {
     prepareRound(scenario);
     const provider = await startLoopbackPi(scenario, [
@@ -216,7 +216,7 @@ test('UC-4 a pooled custom reviewer runs on its allocated replica and saves its 
     } finally { await provider.stop(); }
   }, scenario => routeCustomThroughPi(scenario)));
 
-test('UC-4 a repair launch resumes the implementer’s stored Pi session', () =>
+test('UC-5.3 a repair launch resumes the implementer’s stored Pi session', () =>
   reviewWorkflow('resumePi', async scenario => {
     const { px, worker } = scenario;
     const entry = (...args: string[]) => `node ${shellQuote(worker.entry)} ${args.join(' ')}`;
@@ -247,7 +247,7 @@ test('UC-4 a repair launch resumes the implementer’s stored Pi session', () =>
     runGit(scenario.repoRoot, ['remote', 'add', 'origin', `team/${path.basename(scenario.repoRoot)}.git`]);
   }));
 
-test('UC-4 SDK version output does not defeat worker liveness deadlines', () =>
+test('UC-5.3 SDK version output does not defeat worker liveness deadlines', () =>
   reviewWorkflow('markerRepairs', async scenario => {
     scenario.px(active, 'fail');
     installPiPeer(scenario, '1.10.0', { stall: true });
@@ -271,7 +271,7 @@ test('UC-4 SDK version output does not defeat worker liveness deadlines', () =>
     assert.equal((previous.error as { code?: string } | null)?.code, 'NO_OUTPUT_TIMEOUT');
   }));
 
-test('UC-4 loopback provider bounds oversized and unexpected requests', () =>
+test('UC-5.3 loopback provider bounds oversized and unexpected requests', () =>
   reviewWorkflow('markerRepairs', async scenario => {
     scenario.px(active, 'fail');
     const provider = await startLoopbackPi(scenario, [
@@ -297,7 +297,7 @@ test('UC-4 loopback provider bounds oversized and unexpected requests', () =>
     } finally { await provider.stop(); }
   }));
 
-test('UC-4 loopback provider is cleaned up when post-spawn setup fails', async () => {
+test('UC-5.3 loopback provider is cleaned up when post-spawn setup fails', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'px-0124-provider-'));
   const scenario = { repoRoot: path.join(root, 'missing-repo'), worker: { env: {} } } as unknown as Scenario;
   let provider: ChildProcess | undefined;
@@ -314,7 +314,7 @@ test('UC-4 loopback provider is cleaned up when post-spawn setup fails', async (
   }
 });
 
-test('UC-4 a reviewer stopped by the output-token limit without a verdict is still reported as such', () =>
+test('UC-5.3 a reviewer stopped by the output-token limit without a verdict is still reported as such', () =>
   reviewWorkflow('lengthPi', async scenario => {
     const provider = await startLoopbackPi(scenario, Array.from({ length: 6 }, (_, index) => (
       { label: 'length-' + index, requires: ['Mode: review.'], reply: { text: 'Partial answer', finish: 'length' as const } })), quiet);

@@ -8,7 +8,7 @@ import { active, approved, asReviewer, resume, quoteGreeting, reviewWorkflow, st
 const resolve = ['resolve', '--slug', slug, '--actor', 'custom'];
 const disputed = ['--finding', 'F2', '--disputed', 'Changing the shell is excluded'];
 
-test('UC-16 a human correction revokes approval and a stale verdict cannot erase the new round', async () => {
+test('UC-5.3/UC-5.4 a human correction revokes approval and a stale verdict cannot erase the new round', async () => {
   await reviewWorkflow('stale', scenario => {
     const { px, worktreePath } = scenario;
     px(active);
@@ -65,7 +65,7 @@ test('UC-16 a human correction revokes approval and a stale verdict cannot erase
   });
 });
 
-test('UC-16 two reviewers can both name F1 and receive separate answers (PX-0046.04)', () =>
+test('UC-5.3/UC-5.4 two reviewers can both name F1 and receive separate answers (PX-0046.04)', () =>
   reviewWorkflow('colliding', scenario => {
     const { px } = scenario;
     assert.match(px([...active, '--reviewer', 'codex'], 'fail'), /Workflow owner exited/);
@@ -91,7 +91,7 @@ test('UC-16 two reviewers can both name F1 and receive separate answers (PX-0046
     assert.match(answered.recovery.guidance, /px review task-42/);
   }));
 
-test('UC-4 one approval cannot cancel the other independent reviewer’s rejection', () =>
+test('UC-5.3 one approval cannot cancel the other independent reviewer’s rejection', () =>
   reviewWorkflow('splitDecision', scenario => {
     const { px } = scenario;
     assert.match(px([...active, '--reviewer', 'codex'], 'fail'), /Workflow owner exited/);

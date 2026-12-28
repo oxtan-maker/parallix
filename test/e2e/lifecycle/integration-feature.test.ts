@@ -5,7 +5,7 @@ import path from 'node:path';
 import { readIntegrationGateResult } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { integration } from '../../fixtures/integration-journey.js';
 
-test('UC-9 and UC-5 clean feature rebase carries the recorded gate run to landing without touching main', async () => {
+test('UC-1.2 and UC-5.1 clean feature rebase carries the recorded gate run to landing without touching main', async () => {
   await integration('px-0001', 'noCalls', s => {
     const { branch, land, slug } = s;
     const main = s.head();

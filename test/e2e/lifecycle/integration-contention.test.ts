@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { duringCommand, hold } from '../../fixtures/handoffs-live.js';
 import { integration } from '../../fixtures/integration-journey.js';
 
-test('UC-9 two different approved missions serialize on the same receiving checkout (PX-0095.11)', async () => {
+test('UC-1.2 two different approved missions serialize on the same receiving checkout (PX-0095.11)', async () => {
   await integration('task-42', 'noCalls', async s => {
     const peerId = 'px-0001';
     fs.appendFileSync(path.join(s.root, 'scripts/e2e-post-integrate-hook.sh'),
