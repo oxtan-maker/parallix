@@ -50,7 +50,6 @@ export const KNOWN_COMMANDS: string[] = [
   'resolve-conflict',
   'import-legacy',
   'audit-legacy',
-  'migrate-legacy-adhoc-ids',
   'rebase',
   'stats',
   'aliases',
@@ -333,7 +332,6 @@ ${fmt.bold('Advanced Commands:')}
   ${operatorHelp['lead']}
   ${operatorHelp['import-legacy']}
   audit-legacy [--json]   Classify retired workflow files and report a fail-closed GO/NO-GO migration audit with eight counters.
-  migrate-legacy-adhoc-ids  Rewrite every legacy \`parallix-adhoc-<…>\` mission id to a unique, repository-scoped \`px-<NNNN>\` id owned by the per-repository counter. Atomic, collision-safe, and rerun-safe; leaves no orphan reference.
   cancel <slug> --yes   Delete one mission's lifecycle rows from the operator database. Irreversible; usage statistics are kept and the branch and worktree stay for you to remove.
   resolve-conflict [<slug>]       Detect merge conflicts in the mission worktree and emit resolution guidance.
   rebase [<slug>] [--push]          Rebase mission branch onto the primary integration branch (main) with auto-resolution of mission-specific conflicts.

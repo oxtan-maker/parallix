@@ -424,6 +424,12 @@ nothing is drafted, no agent starts and no worktree is created. Use
 
 Parallix confirms the assigned mission ID (`px-NNNN`) as soon as the backlog
 mission is saved. Its card appears when the shared board refresh finishes.
+Mission IDs are shared across every repository using the same Parallix
+database. A new number is unique across all repositories: it is minted above
+the highest reservation in any repository and skips every number a live
+`px-NNNN` mission already owns, so a creation here never collides with an ID
+another repository already owns. Existing missions keep their IDs, branches and
+worktrees.
 If validation fails, the dialog keeps your entries and tells you what to fix.
 Retrying an accepted submission returns the existing mission. `Escape` or
 **Cancel** closes the dialog without creating anything. In the terminal, use

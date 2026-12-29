@@ -73,7 +73,7 @@ const NAMESPACED_SLUG_CANDIDATE_PATTERN = new RegExp(`^(?:(?:task|adhoc)-[a-z0-9
 /**
  * A DB-owned Mission identity is in the `px-` namespace (task-2468, PX-0045):
  * either a counter-minted `px-<NNNN>` whose slug, mission id, branch, and
- * worktree suffix all derive from a repository-scoped counter, or the wave
+ * worktree suffix all derive from the shared database counter, or the wave
  * child `px-<NNNN>.<NN>` that `px split` minted from a `px-` parent. Both are
  * born in the operator store and own no Backlog task file. Unlike
  * `isMissionSlugCandidate`, this recognizes only the DB-owned namespace — the
@@ -131,19 +131,6 @@ export function backlogMirrorOwnership(
  */
 export function isPxIdentityReference(value: unknown): boolean {
   return typeof value === 'string' && /^px-\d+\.\S*$/i.test(value.trim());
-}
-
-/**
- * A legacy free-text identity (`parallix-adhoc-<…>`) minted before the
- * DB-owned `px-<NNNN>` scheme (task-2706). These records carry no
- * repository-scoped counter, so the migration rewrites them to a counter-owned
- * `px-<NNNN>` id. Recognized only here so the migration targets the legacy
- * namespace precisely and never touches a `task-` or existing `px-` id.
- *
- * @param {unknown} value
- */
-export function isLegacyAdhocIdentity(value: unknown): boolean {
-  return typeof value === 'string' && /^parallix-adhoc-.+$/i.test(value.trim());
 }
 
 /**

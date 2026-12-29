@@ -1,8 +1,9 @@
-import { findLatestBackup, pruneOlderBackups } from './database-backups.js';
+import { findLatestBackup, writeBackup } from './database-backups.js';
 export { MAX_RETAINED_BACKUPS } from './database-backups.js';
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
 import { DEFAULT_CONFIGURATION } from "../../application/ports/configuration.js";
 import { createHash } from 'node:crypto';
+import { writerQueueKey } from './database-path-resolver.js';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -75,8 +76,8 @@ export class SqliteDatabaseAdapter {
   private releaseImmediateWriter: (() => void) | null = null;
   private busyTimeoutMs = 5000;
 
-  private async acquireImmediateWriter(): Promise<() => void> {
-    const key = path.resolve(this.config!.path);
+  private async acquireImmediateWriter(waitMs = this.busyTimeoutMs): Promise<() => void> {
+    const key = writerQueueKey(this.config!.path);
     const predecessor = SqliteDatabaseAdapter.immediateWriterTurns.get(key) ?? Promise.resolve();
     let release!: () => void;
     const turn = new Promise<void>((resolve) => { release = resolve; });
@@ -96,7 +97,7 @@ export class SqliteDatabaseAdapter {
       await Promise.race([
         predecessor,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error('SQLITE_BUSY: immediate writer queue timed out'), { errcode: 5 })), this.busyTimeoutMs);
+          timer = setTimeout(() => reject(Object.assign(new Error('SQLITE_BUSY: immediate writer queue timed out'), { errcode: 5 })), waitMs);
         }),
       ]);
     } catch (error) {
@@ -325,6 +326,40 @@ export class SqliteDatabaseAdapter {
   }
 
   /**
+   * Run synchronous `work` in its own immediate transaction. On contention, roll
+   * back, yield so a holder on this thread can finish, and retry.
+   */
+  async writeWithoutBlocking<T>(work: () => T): Promise<T> {
+    this.assertOpen();
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      // Waiting for a turn would deadlock on a transaction the caller owns.
+      if (this.transactionOpen) { throw new Error('This write needs its own transaction; finish the open one first'); }
+      try {
+        const release = await this.acquireImmediateWriter(Math.max(0, deadline - Date.now()));
+        try { return this.attemptWrite(work); } finally { release(); }
+      } catch (error) {
+        if ((Number((error as { errcode?: number }).errcode) & 0xff) !== 5 || Date.now() >= deadline) { throw error; }
+        await new Promise((resolve) => { setTimeout(resolve, 25); });
+      }
+    }
+  }
+
+  private attemptWrite<T>(work: () => T): T {
+    if (!this.db || this.transactionOpen) { throw new Error('The connection closed or began a transaction while this write waited'); }
+    this.db!.exec('PRAGMA busy_timeout = 0;');
+    try {
+      this.db!.exec('BEGIN IMMEDIATE;');
+      const result = work();
+      this.db!.exec('COMMIT;');
+      return result;
+    } catch (error) {
+      if (this.transactionOpen) { this.db!.exec('ROLLBACK;'); }
+      throw error;
+    } finally { this.db!.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`); }
+  }
+
+  /**
    * Commit the current transaction.
    * Only the outermost call executes COMMIT; inner callers are no-ops.
    */
@@ -341,19 +376,8 @@ export class SqliteDatabaseAdapter {
     try {
       this.db!.exec('COMMIT;');
       committed = true;
-    } catch (error) {
-      // COMMIT rejected by SQLite (for example a deferred foreign-key
-      // violation). SQLite leaves the transaction open on the connection, so
-      // inTransaction stays true and a caller's rollbackTransaction() reaches
-      // the still-open transaction. Re-throw the original error so the caller
-      // sees the real cause instead of a later "Cannot rollback: no active
-      // transaction" masking it.
-      throw error;
     } finally {
-      // Clear the in-transaction state only on success. On a failed commit the
-      // transaction is still open, so leaving inTransaction true lets a caller
-      // roll it back instead of hiding the open transaction behind a
-      // "Cannot rollback" error.
+      // On a failed COMMIT SQLite leaves the transaction open for rollback.
       if (committed) {
         this.inTransaction = false;
         this.transactionDepth = 0;
@@ -427,18 +451,7 @@ export class SqliteDatabaseAdapter {
     } catch {
       // Not in WAL mode or checkpoint unsupported; the plain copy still works.
     }
-    const backupPath = `${dbPath}.bak.${Date.now()}`;
-    fs.copyFileSync(dbPath, backupPath);
-
-    // Bound retention: keep only the newest MAX_RETAINED_BACKUPS snapshots for
-    // this database path. Every irreversible migration routes through here, so
-    // pruning at this chokepoint stops unbounded `.bak.*` growth per home
-    // directory (task-2530). The just-written snapshot is always the newest and
-    // is never pruned. Cleanup is best-effort: the newest backup is guaranteed
-    // retained, so a cleanup error cannot destroy the only usable snapshot.
-    pruneOlderBackups(dbPath);
-
-    return backupPath;
+    return writeBackup(dbPath);
   }
 
   /**

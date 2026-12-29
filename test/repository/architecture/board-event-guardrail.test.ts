@@ -62,8 +62,6 @@ const COMPOSITION_ROOT_MODULE = 'src/composition/application-services.ts';
 const MISSION_COMPOSITION_MODULE = 'src/composition/mission-services.ts';
 const BOARD_COMPOSITION_MODULE = 'src/composition/board-projection.ts';
 const PRODUCTION_CAPABILITIES_MODULE = 'src/composition/production-capabilities.ts';
-/** Reads the schema of every mission_id table (incl. board_lane_events); never appends. */
-const LEGACY_ADHOC_MIGRATION_MODULE = 'src/adapters/sqlite/legacy-adhoc-migration.ts';
 /** Historical recovery reads lane events without receiving append authority. */
 const RECOVERY_LANE_READER_MODULES = [
   'src/adapters/mission/stats-backfill-adapter.ts',
@@ -97,7 +95,6 @@ const CONTRACT_MODULES = new Set([
   MISSION_COMPOSITION_MODULE,
   BOARD_COMPOSITION_MODULE,
   PRODUCTION_CAPABILITIES_MODULE,
-  LEGACY_ADHOC_MIGRATION_MODULE,
   ...RECOVERY_LANE_READER_MODULES,
   DEFECT_PROVENANCE_BACKFILL_MODULE,
   MISSION_CANCELLER_MODULE,

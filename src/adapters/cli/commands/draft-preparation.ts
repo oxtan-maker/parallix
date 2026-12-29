@@ -50,12 +50,12 @@ export async function draftPreflight(environment: DraftWorkflowEnvironment, args
     return exitedContext({ slug: normalizedSlug, mainRepo, options });
   }
 
-  // Free-text adhoc intake gets a DB-owned, repository-scoped identity
+  // Free-text adhoc intake gets a DB-owned identity
   // (task-2468): the `adhoc-<text>` slug is replaced by `px-<NNNN>`
-  // minted from a per-repository counter, so slug, mission id, branch, and
+  // minted from the shared database counter, so slug, mission id, branch, and
   // worktree suffix stay one derivable identity with no content hash.
   // Re-entering an existing DB-owned identity (F6, PX-0045) skips allocation:
-  // the counter is monotonic and repository-scoped, and a persisted wave child
+  // the counter is monotonic, and a persisted wave child
   // already owns its parent-derived identity, so a re-run reuses the minted
   // identity instead of minting a second mission/branch/worktree.
   const allocatedTarget = allocateAdhocDraftTarget(draftTarget, syntheticTask, slug, mainRepo, allocateAdhocIdentityFn, errorFn, exitFn);

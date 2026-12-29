@@ -379,7 +379,7 @@ export { SYNTHETIC_SLUG_PREFIX, slugifyDraftIntent, syntheticTaskId, resolveDraf
 
 function createSyntheticBacklogTask(targetWorktree: string, slug: string, syntheticTask: SyntheticDraftTask, gitFn: typeof git, logFn: Log, errorFn: Log): boolean {
     // DB-owned adhoc identity (task-2468, F1): the mission's identity lives in
-    // the repository-scoped counter, not in a Backlog task file. The task file
+    // the shared database counter, not in a Backlog task file. The task file
     // is a best-effort one-way mirror. It still carries the synthetic `unknown`
     // classification the draft needs, so we create it — but a failure to commit
     // it (read-only `backlog/`, a rejecting hook) must never make `px draft`

@@ -27,9 +27,13 @@ const REMEMBERED_REQUESTS = 256;
 /** Owner stand-in for dependency validation before the identity exists. */
 const UNALLOCATED_OWNER = missionId('unallocated-mission.0');
 
-/** Mints the next repository-scoped Mission identity. */
+/** Mints the next Mission identity, unique across every repository in the database. */
 export interface MissionIdentityAllocator {
-  allocate(_repositoryId: RepositoryId): MissionId;
+  /**
+   * May be asynchronous so long-running hosts coordinate the allocation with
+   * their SQLite writer queue instead of busy-waiting the event loop.
+   */
+  allocate(_repositoryId: RepositoryId): MissionId | Promise<MissionId>;
 }
 
 /** Every Mission the repository's board shows, finished or not. */
@@ -105,7 +109,7 @@ export class MissionCreationService {
     if (refused) { return refused; }
     let id: MissionId;
     try {
-      id = this._identities.allocate(this._repositoryId);
+      id = await this._identities.allocate(this._repositoryId);
     } catch (error) {
       return failure('unavailable', `could not allocate a mission identity: ${error instanceof Error ? error.message : String(error)}`);
     }

@@ -1,4 +1,5 @@
 import type { ParallixConfiguration } from "../../application/ports/configuration.js";
+import fs from 'node:fs';
 import path from 'node:path';
 import { resolveParallixHome } from '../storage/storage.js';
 
@@ -38,4 +39,10 @@ export function verifyDatabasePathIsolation(
     }
   }
   return true;
+}
+
+/** Alias paths to one file share a writer queue. A file not created yet has only its path. */
+export function writerQueueKey(databasePath: string): string {
+  const resolved = path.resolve(databasePath);
+  try { return fs.realpathSync(resolved); } catch { return resolved; }
 }

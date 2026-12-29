@@ -64,17 +64,6 @@ export interface MissionStore {
    * cost. Stores with no cancellation authority omit it.
    */
   cancel?(_id: MissionId, _repository: RepositoryId): Promise<void>;
-  /**
-   * Rewrite every legacy `parallix-adhoc-<…>` mission id to a unique,
-   * repository-scoped `px-<NNNN>` id owned by the per-repository counter.
-   *
-   * Runs as a single atomic, collision-safe unit: each reassignment renames
-   * the mission and reassigns every child reference together, so a failure
-   * anywhere rolls back the whole run and leaves no orphan reference. A rerun
-   * over an already-migrated store is a no-op. Stores that cannot perform this
-   * rewrite omit it.
-   */
-  migrateLegacyAdhocIds?(): Promise<MigrateLegacyAdhocIdsResult>;
   /** Read-only deterministic planning for the newest completed bug cohort. */
   previewDefectProvenanceBackfill?(_request: import('./ports/defect-provenance-backfill.js').DefectProvenanceBackfillRequest): Promise<import('./ports/defect-provenance-backfill.js').DefectProvenanceBackfillReport>;
   /** Apply the planned cohort atomically; a validation failure writes nothing. */
@@ -85,15 +74,6 @@ export interface MissionStore {
     _expectedVersion: MissionVersion,
     _children: readonly Mission[],
   ): Promise<{ readonly parentVersion: MissionVersion; readonly childVersions: readonly MissionVersion[] }>;
-}
-
-/**
- * Outcome of a legacy adhoc id migration: which ids were rewritten, which
- * targets they took, and which were already on a `px-<NNNN>` id.
- */
-export interface MigrateLegacyAdhocIdsResult {
-  /** Each rewrite carries the repository that owns both ids. */
-  readonly migrated: readonly { readonly from: string; readonly to: string; readonly repositoryId: string }[];
 }
 
 /**

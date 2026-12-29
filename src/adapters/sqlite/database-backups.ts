@@ -17,7 +17,7 @@ export const MAX_RETAINED_BACKUPS = 3;
  * Fixed-width millisecond suffixes sort lexically == chronologically. Files
  * are sorted newest-first and everything past the cap is removed.
  */
-export function pruneOlderBackups(dbPath: string): void {
+function pruneOlderBackups(dbPath: string): void {
   const base = path.basename(dbPath);
   const dir = path.dirname(dbPath);
   if (!fs.existsSync(dir)) {
@@ -43,4 +43,18 @@ export function findLatestBackup(dbPath: string): string | null {
   const prefix = `${path.basename(dbPath)}.bak.`;
   const backups = fs.readdirSync(directory).filter(file => file.startsWith(prefix)).sort(compareCodeUnits);
   return backups.length === 0 ? null : path.join(directory, backups[backups.length - 1]);
+}
+
+/**
+ * Copy the database file to a new timestamped snapshot, then prune old ones.
+ *
+ * Every irreversible migration backs up through here, so pruning at this point
+ * bounds `.bak.*` growth (task-2530). The new snapshot is the newest and is
+ * never pruned.
+ */
+export function writeBackup(dbPath: string): string {
+  const backupPath = `${dbPath}.bak.${Date.now()}`;
+  fs.copyFileSync(dbPath, backupPath);
+  pruneOlderBackups(dbPath);
+  return backupPath;
 }

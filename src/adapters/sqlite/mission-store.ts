@@ -5,7 +5,6 @@ import { SqliteCheckpointHistory } from './checkpoint-history.js';
 import type {
   MissionLoadResult,
   MissionStore,
-  MigrateLegacyAdhocIdsResult,
   MissionVersion,
 } from '../../application/domain-ports.js';
 import { DuplicateLaneEventError, type LaneTransitionEvent } from '../../domain/board-event.js';
@@ -18,7 +17,6 @@ import type { KnownRepository, RepositoryId } from '../../domain/repository.js';
 import { defectProvenance, DefectProvenanceViolation } from '../../domain/defect-provenance.js';
 
 import type { SqliteDatabaseAdapter } from './database-adapter.js';
-import { migrateLegacyAdhocIds as migrateLegacyAdhocIdsInStore } from './legacy-adhoc-migration.js';
 import { SqliteBoardLaneEventRepository } from './board-lane-event-repository.js';
 import { SqliteDefectProvenanceBackfill } from './defect-provenance-backfill.js';
 import { SqliteMissionCanceller } from './mission-canceller.js';
@@ -170,10 +168,6 @@ export class SqliteMissionStore implements MissionStore {
 
   async cancel(id: MissionId, repository: RepositoryId): Promise<void> {
     return this.enqueue(() => new SqliteMissionCanceller(this.db).cancel(id, repository));
-  }
-
-  async migrateLegacyAdhocIds(): Promise<MigrateLegacyAdhocIdsResult> {
-    return migrateLegacyAdhocIdsInStore(this.db);
   }
 
   async previewDefectProvenanceBackfill(request: DefectProvenanceBackfillRequest) {

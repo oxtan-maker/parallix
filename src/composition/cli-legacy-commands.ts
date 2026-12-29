@@ -27,17 +27,6 @@ export function createLegacyCommands(context: CliCommandContext): Record<string,
         typeof exit === 'function' ? code => exit(code) : undefined,
       )(args);
     }),
-    'migrate-legacy-adhoc-ids': (args) => withGraph(async services => {
-      const [{ createMigrateLegacyAdhocIdsCommand }, { migrateLegacyAdhocIdsMissions }] = await Promise.all([
-        import('../interfaces/cli/migrate-legacy-adhoc-ids.js'), import('../application/legacy-adhoc-migration.js'),
-      ]);
-      if (args.length > 0) {
-        throw new Error('Usage: px migrate-legacy-adhoc-ids');
-      }
-      if (!services.mission) { throw new Error('mission services are unavailable'); }
-      const mission = services.mission;
-      return createMigrateLegacyAdhocIdsCommand(() => migrateLegacyAdhocIdsMissions(mission.store))(args);
-    }),
     'audit-legacy': (args) => withGraph(async services => {
       const { auditLegacyFiles } = await import('../adapters/backlog/legacy-mission-audit.js');
       if (args.length > 1 || (args.length === 1 && args[0] !== '--json')) {
