@@ -117,12 +117,15 @@ async function checkSelectedResponse(context: LoopContext, round: ReviewRound, r
   if (artifacts.repairRefused) {
     return refuseSelectedResponse(context, artifacts.diagnostic ?? 'The selected repair handoff was refused.');
   }
-  if (!artifacts.ok) { return artifacts; }
   const revision = context.ports.preReview.head();
   if (artifacts.resultingRevision && artifacts.resultingRevision !== revision) {
-    context.ports.output.error(`The checkout changed after the implementer submitted ${artifacts.resultingRevision}.`);
+    const diagnostic = `The checkout changed after the implementer submitted ${artifacts.resultingRevision}. Run px review ${context.slug}.`;
+    context.ports.output.error(diagnostic);
+    await context.ports.output.onAutonomousStop?.(diagnostic);
+    context.exit(1);
     return 'stop';
   }
+  if (!artifacts.ok) { return artifacts; }
   if (isPausedImplementerDisposition(artifacts.disposition) || artifacts.disposition === 'PUSHBACK_ALL') {
     return artifacts;
   }
@@ -144,7 +147,7 @@ async function completeCommittedResponse(context: LoopContext, runId: string | u
   return rejected ?? artifacts;
 }
 
-async function readSelectedResponse(context: LoopContext, round: ReviewRound, disposition: Disposition,
+export async function readSelectedResponse(context: LoopContext, round: ReviewRound, disposition: Disposition,
   response: SelectedRepairResponse, relaunch: boolean): Promise<ImplementerArtifactFacts | 'stop'> {
   const { ports, state, identities } = context;
   // Only the stored code-resolution fallback needs HEAD before reading the handoff.
@@ -179,11 +182,12 @@ async function readImplementerResponse(context: LoopContext, round: ReviewRound,
   return artifacts;
 }
 
-/** Consume the immediate response. An agent still running may reply through the provider. */
-export async function consumeImplementerOutput(context: LoopContext, round: ReviewRound, reviewState: unknown, disposition: Disposition): Promise<'stop' | null> {
+/** Consume the immediate response. After a launch error, reconcile any submitted answer without retrying. */
+export async function consumeImplementerOutput(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  disposition: Disposition, reconcileOnly = false): Promise<'stop' | null> {
   const artifacts = await readImplementerResponse(context, round, disposition);
   if (artifacts === 'stop') { return 'stop'; }
-  if (!artifacts.consumed && !disposition.implementerExited) { return null; }
+  if (!artifacts.consumed && (reconcileOnly || !disposition.implementerExited)) { return null; }
   if (!disposition.response && artifacts.changedRevision === false) {
     await context.escalateToHumanReview('IMPLEMENTER_NO_CHANGE');
     return 'stop';
@@ -193,6 +197,10 @@ export async function consumeImplementerOutput(context: LoopContext, round: Revi
     return null;
   }
   const diagnostic = implementerDiagnostic(context, artifacts, 'produced incomplete or invalid artifacts');
+  if (reconcileOnly) {
+    if (artifacts.diagnostic) { context.ports.output.error(artifacts.diagnostic); }
+    return 'stop';
+  }
   if (isArtifactInfraFailure(artifacts.failureReason)) {
     if (!await stopAfterCommittedImplementerResponse(context, diagnostic)) {
       context.emit({ kind: 'implementer-artifact-infra', diagnostic });
@@ -216,7 +224,7 @@ export async function recoverImplementerResponse(context: LoopContext, round: Re
   let retryHead = selected ? ports.preReview.head() : null;
   const maxAttempts = round.occurrenceBudget(DEFAULT_REBOUND_ATTEMPTS);
   const collaborators = reboundCollaborators(context, 'implementer', () => {
-    if (selected) { disposition.response = { ...selected, id: randomUUID() }; }
+    if (selected) { disposition.response = { ...selected, id: selected.id.slice(0, -12) + randomUUID().slice(-12) }; }
     return { ...round.promptFacts(reviewState), responseId: disposition.response?.id };
   });
   const recovery = await rebound(reason, {
@@ -287,5 +295,25 @@ async function failedImplementerRecovery(context: LoopContext, round: ReviewRoun
   }
   context.emit({ kind: 'implementer-recovery-exhausted', maxAttempts, slug });
   await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED');
+  return 'stop';
+}
+
+export async function stopForInvalidImplementerContract(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  disposition: Disposition, blocker: import('../../domain/rebound-policy.js').InvalidContractBlocker): Promise<'stop'> {
+  if (await consumeImplementerOutput(context, round, reviewState, disposition, true)) {
+    context.exit(1);
+    return 'stop';
+  }
+  const { diagnostic, authorityReason, proposedCorrection } = blocker;
+  const detail = `${diagnostic} Operator action required: ${authorityReason}. Proposed correction: ${proposedCorrection}.`;
+  context.ports.output.error(detail);
+  // Persist the handoff against the phase left by response reconciliation.
+  const current = await context.ports.state.read();
+  if (current?.round === context.state.round && current.startedAt === context.state.startedAt
+    && !await stopIfControllerSuperseded(context, 'implementer contract escalation')) {
+    Object.assign(context.state, current);
+    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE', detail);
+  }
+  context.exit(1);
   return 'stop';
 }

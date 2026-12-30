@@ -14,7 +14,7 @@
  * This module closes that half through the existing domain commands; it adds
  * no domain type and no second state machine.
  */
-import type { ChangeIdentityPort } from '../../application/approval-coverage.js';
+import { reviewedChangeCovers, type ChangeIdentityPort } from '../../application/approval-coverage.js';
 import type { ImplementerAnswer } from '../../application/ports/review-round.js';
 import { WorkflowOwnershipError } from '../../domain/workflow-operation.js';
 import { recordOperatorRequestedChanges, settleRequestedChanges } from './review-request-changes-transition.js';
@@ -59,6 +59,7 @@ const CHANGES_REQUESTED_DISPOSITIONS: readonly ReviewDisposition[] = ['REQUEST_C
 
 export interface ReviewRoundPorts {
   sameVerificationInputs?: ChangeIdentityPort['sameVerificationInputs'];
+  sameReviewedChange?: ChangeIdentityPort['sameReviewedChange'];
   missionStore?: MissionStore | null;
   lifecycleService?: Pick<MissionLifecycleService, 'transition'> | null;
 }
@@ -385,7 +386,9 @@ export async function recordImplementerResolution(
 // the judged content even when that commit moved HEAD (TASK-2478).
 function unchangedReviewContent(round: ReturnType<typeof currentReviewRound>, revision: string, ports: ReviewRoundPorts): boolean {
   const judged = round.decision?.revision ?? round.subject.revision;
-  return revision === round.subject.revision || revision === judged || ports.sameVerificationInputs?.(judged, revision) === true;
+  return revision === round.subject.revision
+    || reviewedChangeCovers(ports.sameReviewedChange, { ...round.subject, revision: judged }, revision)
+    || ports.sameVerificationInputs?.(judged, revision) === true;
 }
 
 function resolutionsForRound(round: ReturnType<typeof currentReviewRound>,

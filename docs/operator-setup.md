@@ -224,6 +224,12 @@ Start with `px status <id>`. It says why the mission stopped and what to run nex
 
 Run `px review <id>`. It picks up a review that was interrupted, repaired by hand or stopped at its action limit.
 
+If an interrupted or rejected repair moved HEAD and has no complete stored answer, running `px review <id>` directly retries the original repair once. Add `--implementer codex` to select Codex. Each attempt counts even if launch fails. Automatic and nested runs follow the verification policy. Repairs still need independent review.
+
+Use `--dry-run` to check for a stored answer. Resume records a complete answer without launching again or changing its author, even after a storage failure. If the commit changed after submission, restore the submitted candidate and resume. Clear any reported publication blocker first. A rebase alone cannot count as a fix. Change the reviewed content or explain your disagreement.
+
+When reviewers share an ID, answer each stored finding separately in `px resolve`, for example `codex:F47` and `custom:F47`. An extra bare `F47` is rejected. Include `TESTS` when requested.
+
 If the command finishes but the status hasn't changed, and the review is still waiting for a fix, start the implementer again:
 
 ```sh

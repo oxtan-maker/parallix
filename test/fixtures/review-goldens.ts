@@ -36,15 +36,53 @@ const repairInterrupted: GoldenCall = {
   slug, agent: 'custom', role: 'execute', expect: ['Mode: act-on-review.', 'px resolve'], exitExecutor: true,
 };
 
-function parallelVerdict(agent: 'codex' | 'claude', args: string[]): GoldenCall {
+function parallelVerdict(agent: GoldenCall['agent'], args: string[]): GoldenCall {
   return { ...reviewer(agent, args), parallelGroup: 'round-1' };
 }
+
+const qualifiedImplementation = { ...implementGreeting(slug), agent: 'claude' as const };
+const qualifiedVerdict = (agent: 'codex' | 'custom') => [
+  'review', '--submit-review', 'request-changes', '--slug', slug, '--actor', agent,
+  '--message', 'Qualified F47 collision',
+  '--finding', 'F47', '--summary', `${agent} qualified concern`, '--location', 'hello.sh:1',
+];
+const qualifiedRepair: GoldenCall = {
+  slug, agent: 'claude', role: 'execute',
+  expect: ['Mode: act-on-review.', 'px resolve'],
+  files: { 'hello.sh': 'echo Hello World!\n' },
+  commit: 'Answer qualified findings',
+  px: [['resolve', '--slug', slug, '--actor', 'claude',
+    '--finding', 'codex:F47', '--disputed', 'Codex concern answered',
+    '--finding', 'custom:F47', '--disputed', 'Custom concern answered']],
+};
+const qualifiedPreparationFailure: GoldenCall = {
+  slug, agent: 'claude', role: 'execute', expect: ['IncompleteEvidence'],
+  exit: 1, stderr: 'inherited agent CLI cannot start or resume',
+};
+const qualifiedInvalidRepair: GoldenCall = {
+  ...qualifiedRepair,
+  px: [['resolve', '--slug', slug, '--actor', 'claude', '--revision', 'deadbeef',
+    '--finding', 'codex:F47', '--disputed', 'Codex concern answered',
+    '--finding', 'custom:F47', '--disputed', 'Custom concern answered']],
+};
+const qualifiedRetryFailure: GoldenCall = {
+  slug, agent: 'claude', role: 'execute', expect: ['Mode: act-on-review.', 'px resolve'],
+  exit: 1, stderr: 'inherited agent CLI cannot start or resume',
+};
 
 const reject = parallelVerdict('claude', ['review', '--submit-review', 'request-changes', '--slug', slug, '--actor', 'claude',
   '--message', 'Clarify the example', '--finding', 'F1', '--summary', 'Document usage', '--location', 'README.md:1']);
 
 export const reviewGoldens = {
   colliding: [implementation, parallelVerdict('codex', findings), reject, repairInterrupted],
+  qualifiedCollision: [qualifiedImplementation, parallelVerdict('codex', qualifiedVerdict('codex')),
+    parallelVerdict('custom', qualifiedVerdict('custom')), qualifiedRepair,
+    qualifiedPreparationFailure, qualifiedPreparationFailure],
+  unansweredResume: [qualifiedImplementation, parallelVerdict('codex', qualifiedVerdict('codex')),
+    parallelVerdict('custom', qualifiedVerdict('custom')), { ...repairInterrupted, agent: 'claude' }],
+  qualifiedRetryExhaustion: [qualifiedImplementation, parallelVerdict('codex', qualifiedVerdict('codex')),
+    parallelVerdict('custom', qualifiedVerdict('custom')), qualifiedInvalidRepair,
+    qualifiedRetryFailure, qualifiedRetryFailure],
   replay: [implementation,
     { ...reviewer('codex', approval(), approval()), parallelGroup: 'round-1' },
     { ...reviewer('claude'), parallelGroup: 'round-1' },

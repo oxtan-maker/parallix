@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import http from 'node:http';
 import { gitSubcommand } from '../../src/adapters/git/git-lock-resources.js';
 import { consume } from './workflow-calls.js';
 
@@ -23,6 +22,8 @@ export function publishedRevision(value: unknown) {
 }
 
 export function guardAvailabilityProbe() {
+  // An import would also load the unused WebSocket client in every fixture process.
+  const http = process.getBuiltinModule('node:http');
   http.request = new Proxy(http.request, {
     apply(_target, _receiver, [endpoint, options, respond]) {
       return consume(options.method + ' ' + endpoint, call => {

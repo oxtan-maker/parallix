@@ -9,18 +9,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // Hold one real command while another client observes or advances the mission.
-type Point = 'preparation' | 'agent' | 'resolution' | 'gate' | 'cleanup' | 'verdict';
+type Point = 'preparation' | 'agent' | 'resolution' | 'implementer-persist' | 'gate' | 'cleanup' | 'verdict';
+type HandoffPoint = Exclude<Point, 'implementer-persist'>;
 type Observer<T> = (_clientPid: number) => T | Promise<T>;
 
-export function duringHandoff<T>(s: Scenario, point: Point, observe: Observer<T>) {
+export function duringHandoff<T>(s: Scenario, point: HandoffPoint, observe: Observer<T>) {
   const args = { preparation: ['review', task], resolution: resolveFinding, cleanup: ['integrate', task], verdict: ['review', task],
     agent: active(), gate: active() }[point];
   return duringCommand(s, point, args, point === 'preparation' ? 0 : 1, observe);
 }
 
-export async function duringCommand<T>(s: Scenario, point: Point | 'precommit' | 'peer',
+export async function duringCommand<T>(s: Scenario, point: Point | 'precommit' | 'peer' | 'review-policy',
   args: string[], expectedExit: number, observe: Observer<T>, cwd = s.repoRoot) {
-  const env = point !== 'resolution' ? s.worker.env : { ...s.worker.env, PARALLIX_TEST_PAUSE_RESOLUTION: '1' };
+  const env = point === 'resolution' ? { ...s.worker.env, PARALLIX_TEST_PAUSE_RESOLUTION: '1' }
+    : point === 'implementer-persist' ? { ...s.worker.env, PARALLIX_TEST_PAUSE_IMPLEMENTER_PERSIST: '1' }
+    : point === 'review-policy' ? { ...s.worker.env, PARALLIX_TEST_PAUSE_REVIEW_POLICY: '1' } : s.worker.env;
   const owner = spawn(process.execPath, [s.worker.entry, ...args], {
     cwd, env, timeout: 30000,
   });

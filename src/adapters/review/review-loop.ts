@@ -1,4 +1,4 @@
-import { withSelectedReviewResponse } from './selected-review-response.js';
+import { pendingSelectedResponse, withSelectedReviewResponse } from './selected-review-response.js';
 import { recoverApprovalWithdrawal } from './integration-approval-invalidation.js';
 import { createHumanWithdrawalFence } from './integration-approval-invalidation.js';
 import { createReviewObservationRecorder } from './review-observation-recording.js';
@@ -366,6 +366,7 @@ export function createReviewLoopPorts(slug: string, target: ReviewLoopTarget, bi
       }),
       consumeImplementer: async (implementer, state, selectedResponse) => await (bindings.consumeImplementerArtifacts ?? consumeImplementerArtifacts)(slug, implementer,
         { ...artifactOptions(state), ...(selectedResponse ? { selectedResponse, missionStore } : {}) }),
+      pendingImplementerResponse: (implementer, prefix) => pendingSelectedResponse(slug, worktree, implementer, prefix),
     },
     preReview: {
       isRebasePaused: () => rebaseInProgress(worktree, args => git(args)),

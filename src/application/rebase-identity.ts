@@ -3,7 +3,8 @@ import { missionId } from '../domain/mission.js';
 import type { MissionStore } from './domain-ports.js';
 import { agentFamily } from '../domain/agents.js';
 import type { MissionLifecycleService } from './mission-lifecycle-service.js';
-import { reviewStatus } from '../domain/review.js';
+import { currentReviewRound, reviewStatus } from '../domain/review.js';
+import { reviewedChangeCovers, type ChangeIdentityPort } from './approval-coverage.js';
 
 /** Database identity is authoritative, including absence and read failures. */
 export async function rebaseImplementer(store: Pick<MissionStore, 'load'> | null, slug: string): Promise<string | null> {
@@ -12,6 +13,18 @@ export async function rebaseImplementer(store: Pick<MissionStore, 'load'> | null
   if (loaded.kind === 'unavailable') { throw new Error(`Cannot read Mission ${slug}: ${loaded.reason}`); }
   if (loaded.kind === 'missing') { return null; }
   return loaded.mission.assignee?.trim() || null;
+}
+
+export async function hasCompletedResponseAtHead(store: Pick<MissionStore, 'load'>, slug: string, head: string | null,
+  compare: ChangeIdentityPort['sameReviewedChange'], hasPending: (round: import('../domain/review.js').ReviewRound) => boolean): Promise<boolean> {
+  const loaded = await store.load(missionId(slug));
+  if (loaded.kind !== 'found' || !loaded.mission.review) { return false; }
+  const current = currentReviewRound(loaded.mission.review);
+  const response = current.response;
+  if (!response) { return current.phase === 'fixing' && hasPending(current); }
+  if (!head) { return false; }
+  const subject = { ...current.subject, revision: response.resultingRevision };
+  return reviewedChangeCovers(compare, subject, head);
 }
 
 /** Record the family returned by an actual implementer launch through the existing authority. */

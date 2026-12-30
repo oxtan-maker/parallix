@@ -1,6 +1,4 @@
 import { failureReason } from '../../domain/failure-reason.js';
-import * as http from 'node:http';
-import * as https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import type { IncomingMessage } from 'node:http';
 import { resolveForgejoSettings } from './forgejo-auth.js';
@@ -99,7 +97,8 @@ async function forgejoApiAsync<T = unknown>(
   const { url: forgejoUrl, repo: forgejoRepo } = resolveForgejoSettings(rootDir, options.configuration);
 
   const url = new URL(`${forgejoUrl}/api/v1/repos/${forgejoRepo}${apiPath}`);
-  const transport = url.protocol === 'https:' ? https : http;
+  // Importing node:http loads its WebSocket client too. Commands that never call Forgejo skip that cost.
+  const transport = url.protocol === 'https:' ? await import('node:https') : await import('node:http');
   const payload = body ? JSON.stringify(body) : null;
 
   return new Promise((resolve) => {

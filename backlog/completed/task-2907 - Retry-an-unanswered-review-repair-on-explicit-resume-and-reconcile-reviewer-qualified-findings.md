@@ -3,8 +3,8 @@ id: TASK-2907
 title: >-
   Retry an unanswered review repair on explicit resume and reconcile
   reviewer-qualified findings
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2026-12-21 14:42'
 updated_date: '2026-12-21 14:44'
 labels:

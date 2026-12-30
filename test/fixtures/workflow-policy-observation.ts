@@ -4,6 +4,7 @@ import type { ReviewStartPolicyPorts } from '../../src/application/ports/verific
 import {
   selectPolicyAction as selectAction, selectPolicyRound as selectRound,
 } from '../../src/application/verification-policy/review-start-decision.js';
+import { barrier } from './workflow-provider.js';
 
 type Facts = Parameters<typeof selectAction>[0];
 
@@ -21,8 +22,12 @@ async function observe<T>(kind: 'action' | 'round', select: (_facts: Facts, _por
   return result;
 }
 
-export function selectPolicyAction(facts: Facts, ports: ReviewStartPolicyPorts) {
-  return observe('action', selectAction, facts, ports);
+export async function selectPolicyAction(facts: Facts, ports: ReviewStartPolicyPorts) {
+  const result = await observe('action', selectAction, facts, ports);
+  if (process.env.PARALLIX_TEST_PAUSE_REVIEW_POLICY === '1') {
+    await barrier(process.env.PARALLIX_TEST_DATABASE_HOME!, 'review-policy');
+  }
+  return result;
 }
 
 export function selectPolicyRound(facts: Facts, ports: ReviewStartPolicyPorts) {

@@ -1,6 +1,8 @@
 // The executable scripts for scripted CLI and web journeys. Each row is one
 // expected agent launch or Forgejo request. "px" runs real commands as that agent, in order.
 // No matching row means the test fails. Nothing records or updates this file.
+import type { InvalidContractBlocker } from '../../src/domain/rebound-policy.js';
+
 export interface ForgejoCall {
   forgejo: string;
   token?: string;
@@ -30,6 +32,7 @@ export interface GoldenCall {
   exitExecutor?: boolean;
   exit?: number;
   launchError?: string;
+  invalidContract?: InvalidContractBlocker;
   claudeStream?: string;
   codexRollout?: readonly unknown[];
   stderr?: string;

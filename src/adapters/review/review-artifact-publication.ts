@@ -18,18 +18,21 @@ export function publicationContextError(
 
 export function artifactPublicationRevision(
   enabled: boolean,
-  options: { store: unknown; explicit?: string; worktree: string; head: (_worktree: string) => string },
+  options: { store: unknown; explicit?: string; requiredRevision?: string; worktree: string; head: (_worktree: string) => string; slug?: string },
 ): { ok: true; revision: string } | { ok: false; error: string } {
   if (enabled && !options.store) { return { ok: false, error: 'Provider publication requires the Mission store.' }; }
   try {
     const governed = options.head(options.worktree);
     if (!governed) { return { ok: false, error: 'Could not resolve publication revision: worktree HEAD is empty.' }; }
+    if (options.requiredRevision && governed !== options.requiredRevision) {
+      return { ok: false, error: `The checkout changed after the implementer submitted ${options.requiredRevision}. Run px review ${options.slug ?? 'the mission'}.` };
+    }
     return { ok: true, revision: governed };
   } catch (error) {
     // Isolated/provider-disabled compatibility callers may have no Git checkout.
     // Production worktrees always resolve HEAD and therefore never trust a
     // caller-reported revision over the governed checkout.
-    if (!enabled) { return { ok: true, revision: options.explicit ?? '' }; }
+    if (!enabled && !options.requiredRevision) { return { ok: true, revision: options.explicit ?? '' }; }
     return { ok: false, error: `Could not resolve publication revision: ${(error as Error).message}` };
   }
 }

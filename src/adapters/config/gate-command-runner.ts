@@ -73,7 +73,10 @@ export function runGateCommand(command: string, _args: string[], options: GateCo
         userUs: Math.round(Number(match[1]) * 1e6), systemUs: Math.round(Number(match[2]) * 1e6),
         provenance: 'bash-time-waited-tree', boundary: randomUUID(), parent: null,
       } : null;
-      const result = { status, signal, stdout, stderr, cpu, interrupted: Boolean(watchdog),
+      // Keep interruption unknown when no termination watchdog started. The
+      // outcome owner must be able to infer a cancellation racing child exit.
+      const result = { status, signal, stdout, stderr, cpu,
+        ...(watchdog ? { interrupted: true } : {}),
         wallMs: child.pid ? (exitedAt ?? Date.now()) - started : null, failureReason: launchFailure };
       // Cancellation can stop the child while binding is still queued. Keep
       // the lease until its final write completes.

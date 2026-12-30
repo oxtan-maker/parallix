@@ -1,12 +1,7 @@
-import { verificationEquivalentRevision } from '../git/revision-equivalence.js';
+import { createGitChangeIdentity } from '../git/change-identity.js';
 import { failureReason, type FailureReason } from '../../domain/failure-reason.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import type { postComment, getComments } from './review-adapter.js';
-/**
- * Implementer artifact consumption: resolve the implementer artifact set,
- * record the resolution, and close the implementer round.
- */
-
 import * as fmt from '../../application/presentation/cli-format.js';
 import { readReviewState, writeReviewState } from './review-state.js';
 import type { MissionStore } from '../../application/domain-ports.js';
@@ -22,7 +17,7 @@ import { resolveProviderEnabled, type RepoEventFn } from './review-reviewer-arti
 import type { LiveMissionExecutionContext } from '../../application/ports/mission-execution-context.js';
 import { reviewPublicationReference, type ReviewEventDraft } from './review-publication.js';
 import { artifactPublicationRevision } from './review-artifact-publication.js';
-import { inProcessResponseId, readSelectedResolution, submitSelectedResolution, type SubmittedResolution,
+import { inProcessResponseId, consumeSelectedSubmission, submitSelectedResolution, type SubmittedResolution,
   type ImplementerResolutionOutput } from './selected-review-response.js';
 
 type ImplementerArtifactOptions = {
@@ -61,15 +56,20 @@ function rejectResponse(diagnostic: string): ImplementerArtifactFailure {
   return { consumed: true, ok: false, diagnostic };
 }
 
-function checkFindingAnswers(output: ImplementerResolutionOutput, findings: readonly string[], tests = false) {
+function checkFindingAnswers(output: ImplementerResolutionOutput, findings: readonly string[],
+  tests: 'none' | 'pending' | 'required' = 'none') {
   const answers = new Map(output.items.map(item => [String(item.findingId).toUpperCase(), item.kind]));
   if (answers.size !== output.items.length) { return rejectResponse('Submit exactly one resolution per finding.'); }
   const missing = [...new Set(findings)].filter(id => !answers.has(id.toUpperCase()));
   if (missing.length) { return rejectResponse(`Missing resolutions for ${missing.join(', ')}. Submit every outstanding finding together with px resolve.`); }
-  if (tests && answers.get('TESTS') === 'pushed_back') {
+  const allowed = new Set(findings.map(id => id.toUpperCase()));
+  if (tests !== 'none') { allowed.add('TESTS'); }
+  const unexpected = output.items.filter(item => !allowed.has(item.findingId.toUpperCase())).map(item => item.findingId);
+  if (unexpected.length) { return rejectResponse(`Unexpected resolutions for ${unexpected.join(', ')}. Answer only the outstanding findings in px resolve.`); }
+  if (tests === 'required' && answers.get('TESTS') === 'pushed_back') {
     return { ...rejectResponse('The implementer disputed the retained test failure.'), repairRefused: true };
   }
-  if (tests && answers.get('TESTS') !== 'fixed') { return rejectResponse('Submit a fixed response for TESTS.'); }
+  if (tests === 'required' && answers.get('TESTS') !== 'fixed') { return rejectResponse('Submit a fixed response for TESTS.'); }
   return null;
 }
 
@@ -84,7 +84,8 @@ async function validateSelectedResolution(slug: string, implementer: string, sub
     return { consumed: true, ok: true, disposition: output.disposition };
   }
   const { findings } = await currentFindingSnapshot(slug, options.missionStore);
-  const incomplete = checkFindingAnswers(output, [...selected.requiredFindings, ...findings], selected.tests);
+  const requiredFindings = findings.length > 0 ? findings : selected.requiredFindings;
+  const incomplete = checkFindingAnswers(output, requiredFindings, selected.tests ? 'required' : 'none');
   if (incomplete) { return incomplete; }
   return validateSelectedRevision(output, selected, head);
 }
@@ -166,7 +167,10 @@ function reportIncompleteImplementerArtifacts(context: {
  * malformed disposition list yields none rather than failing the round; a
  * BLOCKED disposition falls back to prose when no structured reason was given.
  */
-function parseImplementerResolution(resolution: string, disposition: string): { itemDispositions: ReviewItemDisposition[]; blockedReason: string | null } {
+function parseImplementerResolution(resolution: string, disposition: string, output?: ImplementerResolutionOutput): { itemDispositions: ReviewItemDisposition[]; blockedReason: string | null } {
+  if (output) {
+    return { itemDispositions: output.items.map(({ findingId, kind }) => ({ findingId, kind })), blockedReason: output.blockedReason ?? null };
+  }
   let itemDispositions: ReviewItemDisposition[] = [];
   let blockedReason: string | null = null;
   try {
@@ -211,7 +215,7 @@ async function closeImplementerRound(slug: string, context: {
     ...(options.expectedVersion === undefined ? {} : { expectedVersion: options.expectedVersion }),
   }, {
     missionStore: options.missionStore,
-    sameVerificationInputs: (from, to) => verificationEquivalentRevision(context.worktree, from, to),
+    sameReviewedChange: createGitChangeIdentity(context.worktree).sameReviewedChange,
   });
   if (recorded.outcome === 'failed') {
     error(fmt.status('FAIL', `Could not record the implementer resolution for ${slug}: ${recorded.diagnostic}`));
@@ -376,33 +380,33 @@ export async function consumeImplementerArtifacts(
   options: ImplementerArtifactOptions
 ): Promise<ImplementerArtifactFacts & { pending?: boolean }> {
   const { output } = options;
+  const worktree = options.executionContext.missionWorktree;
+  const responseId = options.configuration?.forwardedEnvironment.PARALLIX_REVIEW_RESPONSE_ID
+    ?? inProcessResponseId(slug, worktree);
   let expectedVersion = options.expectedVersion;
   // The CLI submits a list of finding answers. Internal callers also submit prose-only resolutions.
   if (output?.items.length && !isPausedImplementerDisposition(output.disposition)) {
     const snapshot = await currentFindingSnapshot(slug, options.missionStore);
-    const incomplete = checkFindingAnswers(output, snapshot.findings);
+    const incomplete = checkFindingAnswers(output, snapshot.findings, responseId ? 'pending' : 'none');
     if (incomplete) { return incomplete; }
     expectedVersion ??= snapshot.version;
   }
-  const worktree = options.executionContext.missionWorktree;
-  const responseId = options.configuration?.forwardedEnvironment.PARALLIX_REVIEW_RESPONSE_ID
-    ?? inProcessResponseId(slug, worktree);
   if (output && responseId) {
     const revision = (options.headRevisionFn ?? headRevision)(worktree);
     return submitSelectedResolution(slug, worktree, responseId,
       { actor: implementer, revision, output, expectedVersion: options.expectedVersion });
   }
-  if (options.selectedResponse) { return consumeSelectedResolution(slug, implementer, options, options.selectedResponse); }
+  const selected = options.selectedResponse;
+  if (selected) {
+    return consumeSelectedSubmission(slug, options.executionContext.missionWorktree, selected.id,
+      options.readArtifactFn, options.deleteArtifactFn, submitted => reconcileSubmission(slug, implementer, options, selected, submitted));
+  }
   return recordImplementerArtifacts(slug, implementer, { ...options, expectedVersion });
 }
 
-async function consumeSelectedResolution(slug: string, implementer: string, options: ImplementerArtifactOptions,
-  selected: SelectedRepairResponse): Promise<ImplementerArtifactFacts> {
-  const submitted = readSelectedResolution(slug, options.executionContext.missionWorktree, selected.id,
-    options.readArtifactFn, options.deleteArtifactFn);
-  if (!submitted) { return { consumed: false }; }
+async function reconcileSubmission(slug: string, implementer: string, options: ImplementerArtifactOptions,
+  selected: SelectedRepairResponse, submitted: SubmittedResolution | { diagnostic: string }): Promise<ImplementerArtifactFacts> {
   if ('diagnostic' in submitted) { return rejectResponse(submitted.diagnostic); }
-
   // Bind the eventual audit write to the snapshot that precedes validation.
   const loaded = await options.missionStore?.load(missionId(slug));
   const expectedVersion = submitted.expectedVersion ?? (loaded?.kind === 'found' ? loaded.version : undefined);
@@ -412,12 +416,12 @@ async function consumeSelectedResolution(slug: string, implementer: string, opti
   if (!validated.ok) { return validated; }
   const recorded = await recordImplementerArtifacts(slug, implementer, {
     ...options, expectedVersion, output: { ...submitted.output, resultingRevision: submitted.revision },
-  }, Boolean(validated.testsOnly));
+  }, Boolean(validated.testsOnly), submitted.revision);
   return recorded.ok ? { ...recorded, testsOnly: validated.testsOnly, resultingRevision: submitted.revision } : recorded;
 }
 
 async function recordImplementerArtifacts(slug: string, implementer: string, options: ImplementerArtifactOptions,
-  testsRecheck = false): Promise<ImplementerArtifactFacts> {
+  testsRecheck = false, requiredRevision?: string): Promise<ImplementerArtifactFacts> {
   const { log, error, deleteArtifactFn, worktree, providerEnabled, artifacts, disposition, hasAny } = prepareImplementerArtifacts(slug, options);
 
   if (!hasAny) { return { consumed: false }; }
@@ -432,15 +436,13 @@ async function recordImplementerArtifacts(slug: string, implementer: string, opt
   }
 
   const { round, phase } = await implementerArtifactRound(slug, worktree, options);
-  const { itemDispositions, blockedReason } = options.output
-    ? { itemDispositions: options.output.items.map(({ findingId, kind }) => ({ findingId, kind })),
-      blockedReason: options.output.blockedReason ?? null }
-    : parseImplementerResolution(artifacts.resolution, disposition);
+  const { itemDispositions, blockedReason } = parseImplementerResolution(artifacts.resolution, disposition, options.output);
   const publication = artifactPublicationRevision(Boolean(providerEnabled), {
     store: options.missionStore, explicit: options.output?.resultingRevision, worktree,
-    head: options.headRevisionFn ?? headRevision,
+    requiredRevision,
+    head: options.headRevisionFn ?? headRevision, slug,
   });
-  if (!publication.ok) { return { consumed: true, ok: false, diagnostic: publication.error }; }
+  if (!publication.ok) { return { consumed: true, ok: false, diagnostic: publication.error, resultingRevision: options.output?.resultingRevision }; }
 
   // Close the round on the aggregate. `ready-for-next-round` is the state the
   // next review preparation needs to open round N+1 on the same pull request.

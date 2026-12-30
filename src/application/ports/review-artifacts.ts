@@ -37,6 +37,8 @@ export interface SelectedRepairResponse {
 export interface ReviewArtifactPort {
   consumeReviewer(_reviewer: string, _state?: ReviewLoopState, _launch?: AgentLaunchResult | null): Promise<ReviewerArtifactFacts>;
   consumeImplementer(_implementer: string, _state?: ReviewLoopState, _response?: SelectedRepairResponse): Promise<ImplementerArtifactFacts>;
+  /** The newest answer this implementer submitted under a response ID prefix and that is not settled yet. */
+  pendingImplementerResponse?(_implementer: string, _idPrefix: string): string | null;
 }
 
 /** A downstream publication/storage rejection is an explicit producer fact. */

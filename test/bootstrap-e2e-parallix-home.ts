@@ -14,7 +14,7 @@
 //
 // The default-database guard arms BEFORE the override so it protects the
 // database this process would otherwise have resolved.
-import { createTestTranscriptRoot, restoreFixtureTmpdir } from './lib/test-tmpdir.js';
+import { checkoutTestTmpdir, createTestTranscriptRoot, restoreFixtureTmpdir } from './lib/test-tmpdir.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +41,10 @@ for (const key of ['PARALLIX_GATE_OWNER', 'PARALLIX_CUSTOM_ADMISSION_REPOSITORY'
   delete process.env[key];
 }
 fs.mkdirSync(tempRoot, { recursive: true });
+// A file run on its own starts its workflow processes with the same warm
+// bytecode cache as the suite runner, so its timings match the suite's.
+process.env.NODE_COMPILE_CACHE ??= path.join(
+  checkoutTestTmpdir(process.env.PARALLIX_EXECUTION_ROOT || process.cwd()), 'node-compile-cache');
 
 // Register with the runner's temp-root manifest when running under
 // run-default-tests.ts so a SIGKILL'd e2e worker's home is reclaimed too.

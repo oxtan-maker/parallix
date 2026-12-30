@@ -114,7 +114,11 @@ setWorkflowLaunchPort(input => {
     }
     if (!call.pauseBeforeCommands) { runCommands(); }
     if (call.pi) { return startPiAgent(input); }
-    if (call.launchError) { return { result: { status: null, error: new Error(call.launchError) } }; }
+    if (call.launchError) {
+      const failure = { status: null, error: new Error(call.launchError), invalidContract: call.invalidContract };
+      if (call.pauseAfter === true) { return { resultPromise: holdLaunch('agent').then(() => failure) }; }
+      return { result: failure };
+    }
     if (call.claudeStream) {
       assert.equal(call.agent, 'claude');
       return replayClaude(input, call.claudeStream);

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { ImplementerAnswer } from '../../application/ports/review-round.js';
+import { isArtifactInfraFailure, type ImplementerAnswer, type ImplementerArtifactFacts } from '../../application/ports/review-round.js';
 import { authorizeMissionWrite } from '../../application/ports/mission-write-authorization.js';
 import { deleteArtifactFile, normalizeDisposition, readArtifactFile, reviewArtifactPath, writeArtifactFile } from './review-artifact-files.js';
 
@@ -35,7 +35,33 @@ export function inProcessResponseId(slug: string, worktree: string): string | un
 
 function responsePath(slug: string, id: string, worktree: string): string {
   if (!/^[\da-f-]{36}$/.test(id)) { throw new Error('Invalid review response identity'); }
-  return reviewArtifactPath(slug, `response-${id}.json`, join(worktree, '.workflow', 'review-responses'));
+  return reviewArtifactPath(slug, `response-${id}.json`, responseDirectory(worktree));
+}
+
+function responseDirectory(worktree: string): string {
+  return join(worktree, '.workflow', 'review-responses');
+}
+
+/** The newest unsettled submission by this actor whose response ID has the given prefix. */
+export function pendingSelectedResponse(slug: string, worktree: string, actor: string, idPrefix: string): string | null {
+  const directory = responseDirectory(worktree);
+  const start = `${slug}-response-`;
+  return submissionFiles(directory)
+    .filter(name => name.startsWith(start + idPrefix) && name.endsWith('.json'))
+    .map(name => ({ id: name.slice(start.length, -'.json'.length), modified: statSync(join(directory, name)).mtimeMs }))
+    .sort((left, right) => right.modified - left.modified)
+    .find(({ id }) => {
+      const submitted = inspectSelectedResolution(slug, worktree, id);
+      return submitted && 'actor' in submitted && submitted.actor === actor;
+    })?.id ?? null;
+}
+
+function submissionFiles(directory: string): string[] {
+  try { return readdirSync(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return []; }
+    throw error;
+  }
 }
 
 export async function submitSelectedResolution(slug: string, worktree: string, id: string, submission: SubmittedResolution) {
@@ -59,6 +85,17 @@ export function readSelectedResolution(slug: string, worktree: string, id: strin
     return { diagnostic: 'The submitted review response is incomplete.' };
   }
   return { ...response, output: { ...output, disposition } };
+}
+
+/** Settle the selected submission. It stays available when storage fails, so a later resume can record it. */
+export async function consumeSelectedSubmission(slug: string, worktree: string, id: string,
+  read: typeof readArtifactFile | undefined, remove: typeof deleteArtifactFile | undefined,
+  reconcile: (submission: SubmittedResolution | { diagnostic: string }) => Promise<ImplementerArtifactFacts>): Promise<ImplementerArtifactFacts> {
+  const submitted = readSelectedResolution(slug, worktree, id, read, () => {});
+  if (!submitted) { return { consumed: false }; }
+  const result = await reconcile(submitted);
+  if (!isArtifactInfraFailure(result.failureReason)) { (remove ?? deleteArtifactFile)(responsePath(slug, id, worktree)); }
+  return result;
 }
 
 /** Inspect the pending submission without consuming it. An unreadable file is ambiguous. */

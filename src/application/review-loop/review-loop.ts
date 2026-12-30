@@ -14,10 +14,10 @@ import { backlogMirrorOwnership, missionId } from '../../domain/mission.js';
 import { reviewStatus, sameReviewedChange, type PullRequestReference } from '../../domain/review.js';
 import { movedCheckoutUnderOpenRound, pendingTestsRepairHandoff, transitionReviewRepair } from '../review-repair-lifecycle.js';
 import { DECLARED_GATES_RETURN_STAGE } from '../../domain/board-event.js';
-import { rebaseImplementer, recordImplementerLaunch } from '../rebase-identity.js';
 import type { ReviewPreparationFacts, HumanReviewFeedback, ReviewLoopPorts, ReviewLoopRequest, ReviewLoopState } from '../ports/review-round.js';
 import { runReviewerPhase } from './reviewer-phase.js';
 import { runImplementerPhase } from './implementer-phase.js';
+import { resolveImplementer } from './resolve-implementer.js';
 import { reconciledHumanFeedback, runPolicyTestsAction, runSelectedTestsRepair, type PolicyTestsStep } from './policy-action.js';
 import { DEFAULT_REBOUNDS_PER_ROUND, ReviewRound, stopIfControllerSuperseded, type LoopContext } from './round.js';
 import { recoverApprovalAfterPreparation, routeVerificationAction, settleResumedApproval, stopIfReviewEscalated, stopIfReviewRebasePaused, type Start } from './entry-route.js';
@@ -30,34 +30,6 @@ import { selectReviewEntry } from '../review-entry-availability.js';
 
 type Output = Pick<LoopContext, 'emit' | 'exit'>;
 type RoundResult = 'stop' | 'next-round' | 'revoked' | 'replan' | 'approved' | 'repaired';
-
-/** Explicit operator selection updates the lifecycle authority; otherwise resume its assignment. */
-async function resolveImplementer(slug: string, requested: string | undefined, persisted: ReviewLoopState | null, ports: ReviewLoopPorts, out: Output, dryRun: boolean): Promise<string> {
-  if (ports.missionStore) {
-    const actual = await rebaseImplementer(ports.missionStore, slug);
-    if (!actual) { throw new Error(`Mission ${slug} has no database-assigned implementer`); }
-    if (requested && requested !== actual) {
-      if (!dryRun) { await recordImplementerLaunch(slug, requested, ports.missionStore, ports.lifecycle); }
-      return requested;
-    }
-    out.emit({ kind: 'implementer-derived', implementer: actual });
-    return actual;
-  }
-  let implementer = requested;
-  if (!implementer && persisted?.implementer) {
-    implementer = persisted.implementer;
-    out.emit({ kind: 'implementer-resumed', implementer: implementer });
-  }
-  if (!implementer && ports.task.task.ok) {
-    implementer = ports.task.implementer() || undefined;
-    if (implementer) { out.emit({ kind: 'implementer-derived', implementer: implementer }); }
-  }
-  if (!implementer) {
-    implementer = 'autonomous';
-    out.emit({ kind: 'implementer-unresolved', slug: slug });
-  }
-  return implementer;
-}
 
 /**
  * A missing Backlog task file stops the loop, except for a DB-owned Mission
@@ -221,7 +193,8 @@ async function runAutomatedReview(context: LoopContext, round: ReviewRound,
   if (concurrent !== 'joined' && 'outcome' in reviewed) { return reviewed.outcome; }
   // The saved verdict supplies findings. Entry already selected work on the current checkout.
   if (resumesAnswer && 'reviewState' in reviewed) {
-    return await runImplementerPhase(context, round, reviewed.reviewState, !repairSelected);
+    return await runImplementerPhase(context, round, reviewed.reviewState,
+      !repairSelected && (!context.operatorInvocation || context.dryRun), context.operatorInvocation && !context.dryRun && !repairSelected);
   }
   return await continueAfterVerdict(context, round, reviewed);
 }
@@ -250,8 +223,8 @@ async function continueAfterVerdict(context: LoopContext, round: ReviewRound,
     if (selected === 'repair' && 'outcome' in reviewed && reviewed.outcome === 'approved') {
       return await runImplementerPhase(context, round, context.state.disposition);
     }
-    // A fixing phase the policy did not select a repair for never launches an implementer; it only settles
-    // an answer that is already recorded.
+    // Automatic continuation of a fixing phase the policy did not select a repair for never launches
+    // an implementer; it only settles an answer that is already recorded.
     if (context.state.phase === 'fixing' && 'reviewState' in reviewed) {
       return await runImplementerPhase(context, round, reviewed.reviewState, true);
     }

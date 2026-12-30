@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readIntegrationGateResult } from '../../fixtures/e2e-lifecycle-fixture.js';
+import { configureAgents } from '../../fixtures/active-scenario.js';
+import { storedHandoff } from '../../fixtures/handoffs.js';
 import { record } from '../../fixtures/active-goldens.js';
 import { approval, findings, slug } from '../../fixtures/review-goldens.js';
 import { active, approved, asReviewer, resume, quoteGreeting, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
@@ -89,6 +91,75 @@ test('UC-5.3/UC-5.4 two reviewers can both name F1 and receive separate answers 
     assert.deepEqual(answered.history[0].findings, before.history[0].findings);
     assert.equal(answered.approvalCoverage, null);
     assert.match(answered.recovery.guidance, /px review task-42/);
+  }));
+
+test('UC-16 qualified F47 answers survive an interrupted selected repair (TASK-2907)', () =>
+  reviewWorkflow('qualifiedCollision', scenario => {
+    const { px } = scenario;
+    const output = px(['active', slug, '--implementer', 'claude', '--reviewer', 'codex'], 'fail');
+    const snapshot = JSON.parse(px(['status', slug, '--json']));
+    const before = snapshot.review;
+    assert.deepEqual(before.history[0].findings, [
+      { id: 'codex:F47', summary: 'codex qualified concern', location: 'hello.sh:1' },
+      { id: 'custom:F47', summary: 'custom qualified concern', location: 'hello.sh:1' },
+    ]);
+    assert.match(output, /inherited agent CLI cannot start or resume/);
+    assert.doesNotMatch(output, /Missing resolutions for F47/);
+    assert.deepEqual(before.history[0].pushbacks, [
+      'codex:F47: pushed_back: Codex concern answered',
+      'custom:F47: pushed_back: Custom concern answered',
+    ]);
+    assert.equal(before.history[0].fixes.length, 0);
+  }, scenario => {
+    configureAgents(scenario.repoRoot, ['claude'], ['codex', 'custom']);
+  }));
+
+test('UC-16 F47 answers must match the stored qualified IDs (TASK-2907)', () =>
+  reviewWorkflow('unansweredResume', scenario => {
+    const { px } = scenario;
+    px(['active', slug, '--implementer', 'claude', '--reviewer', 'custom'], 'fail');
+    const before = JSON.parse(px(['status', slug, '--json'])).review;
+    const storedBefore = storedHandoff(scenario);
+    const reply = (id: string, reason: string) => ['--finding', id, '--disputed', reason];
+    const missing = px(['resolve', '--slug', slug, '--actor', 'claude',
+      ...reply('codex:F47', 'Codex concern answered')], 'fail');
+    assert.match(missing, /Missing resolutions for custom:F47/);
+    assert.doesNotMatch(missing, /Missing resolutions for F47/);
+    assert.deepEqual(JSON.parse(px(['status', slug, '--json'])).review.history, before.history);
+
+    const complete = ['resolve', '--slug', slug, '--actor', 'claude',
+      ...reply('codex:F47', 'Codex concern answered'),
+      ...reply('custom:F47', 'Custom concern answered')];
+    const extra = px([...complete, ...reply('F47', 'Unqualified duplicate')], 'fail');
+    assert.match(extra, /Unexpected resolutions for F47\./);
+    assert.deepEqual(storedHandoff(scenario), storedBefore);
+
+    px(complete);
+    const persisted = storedHandoff(scenario);
+    assert.deepEqual(persisted.history[0].pushbacks, [
+      'codex:F47: pushed_back: Codex concern answered',
+      'custom:F47: pushed_back: Custom concern answered',
+    ]);
+    assert.match(JSON.parse(px(['status', slug, '--json'])).review.progress.nextAction, /px review task-42|px integrate/);
+  }, scenario => {
+    configureAgents(scenario.repoRoot, ['claude', 'codex'], ['codex', 'custom']);
+  }));
+
+test('UC-16 retry exhaustion retains the selected handoff rejection (TASK-2907)', () =>
+  reviewWorkflow('qualifiedRetryExhaustion', scenario => {
+    const { px } = scenario;
+    const output = px(['active', slug, '--implementer', 'claude', '--reviewer', 'codex'], 'fail');
+    assert.match(output, /The response must name the selected implementer and the current committed revision/);
+    assert.match(output, /IMPLEMENTER_ARTIFACT_RETRY_EXHAUSTED|retry.*exhausted/i);
+    assert.doesNotMatch(output, /Missing resolutions for F47/);
+    const snapshot = JSON.parse(px(['status', slug, '--json']));
+    assert.deepEqual(snapshot.review.history[0].findings, [
+      { id: 'codex:F47', summary: 'codex qualified concern', location: 'hello.sh:1' },
+      { id: 'custom:F47', summary: 'custom qualified concern', location: 'hello.sh:1' },
+    ]);
+    assert.deepEqual(snapshot.review.history[0].pushbacks, []);
+  }, scenario => {
+    configureAgents(scenario.repoRoot, ['claude'], ['codex', 'custom']);
   }));
 
 test('UC-5.3 one approval cannot cancel the other independent reviewer’s rejection', () =>

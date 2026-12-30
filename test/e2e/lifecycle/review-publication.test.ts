@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { approval, findings } from '../../fixtures/review-goldens.js';
+import { approval, findings, slug } from '../../fixtures/review-goldens.js';
 import { authorChangeRequest, formalVerdict, repairPublication } from '../../fixtures/review-publication-goldens.js';
 import { record } from '../../fixtures/active-goldens.js';
 import { requestChange, resolveFinding, task } from '../../fixtures/handoffs-goldens.js';
 import { runGit } from '../../fixtures/e2e-lifecycle-fixture.js';
 import { asReviewer, prepareRound, quoteGreeting, resume, reviewWorkflow, status } from '../../fixtures/review-scenario.js';
+import { configureAgents } from '../../fixtures/active-scenario.js';
+import type { ReviewFinding } from '../../../src/domain/review.js';
 
 function enablePublication(repoRoot: string, tree: string) {
   const config = path.join(tree, 'workflow.config.json');
@@ -67,17 +69,56 @@ test('UC-5.3/UC-5.4 dry-run resume leaves an unrecorded provider repair unapplie
     assert.equal(runGit(tree, ['rev-parse', 'HEAD']), candidate);
   }));
 
+test('UC-16 provider-only disposition cannot answer an unanswered direct retry (TASK-2907)', () =>
+  reviewWorkflow('unansweredResume', scenario => {
+    const { px, repoRoot, worker, expectPublication, expectCalls, worktreePath } = scenario;
+    px(['active', slug, '--implementer', 'claude', '--reviewer', 'custom'], 'fail');
+    const tree = worktreePath(slug);
+    const before = status(px).review;
+    assert.deepEqual(before.history[0].findings.map((finding: ReviewFinding) => finding.id), ['codex:F47', 'custom:F47']);
+    quoteGreeting(tree);
+    const tokens = enablePublication(repoRoot, tree);
+    fs.writeFileSync(path.join(tokens, 'custom'), 'custom-fixture');
+    for (const user of ['codex', 'claude']) { fs.writeFileSync(path.join(tokens, user), 'fixture-token'); }
+    delete worker.env.PARALLIX_TEST_NO_FORGEJO;
+    worker.env.FORGEJO_URL = 'http://forgejo.invalid';
+    const disposition = { id: 21, user: { login: 'claude' },
+      body: 'Autonomous review disposition: CHANGES_MADE', created_at: new Date().toISOString() };
+    expectPublication([
+      { forgejo: 'GET http://forgejo.invalid/', status: 200, reply: null },
+      { forgejo: 'GET /pulls/main/mission/task-42', status: 200, reply: { number: 17, state: 'open' } },
+      { forgejo: 'GET /pulls/17', status: 200, reply: { number: 17, state: 'open' } },
+      { forgejo: 'GET /pulls/main/mission/task-42', status: 200, reply: { number: 17, state: 'open' } },
+      { forgejo: 'GET /issues/17/comments?limit=50&page=1', status: 200, reply: [disposition] },
+      { forgejo: 'GET /issues/17/comments?limit=50&page=2', status: 200, reply: [] },
+      { forgejo: 'GET /pulls/17/reviews?limit=50&page=1', status: 200, reply: [] },
+      { forgejo: 'GET /issues/17/comments', status: 200, reply: [disposition] },
+    ]);
+    expectCalls([{
+      slug, agent: 'claude', role: 'execute', expect: ['Mode: act-on-review.', 'px resolve'],
+      launchError: 'inherited agent CLI cannot start or resume',
+    }]);
+    const output = px(resume, 'fail');
+    assert.match(output, /inherited agent CLI cannot start or resume/);
+    assert.doesNotMatch(output, /Skipping implementer launch/);
+    const after = status(px).review;
+    assert.deepEqual(after.history[0].fixes, []);
+    assert.deepEqual(after.history[0].pushbacks, []);
+  }, scenario => {
+    configureAgents(scenario.repoRoot, ['claude', 'codex'], ['codex', 'custom']);
+  }));
+
 test('UC-8.2 keep a completed fix and publish only missing comments after Forgejo access returns (TASK-2905, PX-0121)', () =>
   reviewWorkflow('manual', scenario => {
     const { px, repoRoot, worker, expectCalls, expectPublication } = scenario;
-    const { tree } = prepareRound(scenario);
+    const { tree, revision: reviewedRevision } = prepareRound(scenario);
     asReviewer(scenario, requestChange);
     const revision = quoteGreeting(tree);
     px(record('CP-1', 'hello.sh:1'), 'ok', tree);
     const tokens = enablePublication(repoRoot, tree);
     const retry = ['review', task, '--dry-run'];
     const missing = /No Forgejo token found.*custom.*fixture.*px setup-review/;
-    assert.match(px([...resolveFinding, '--revision', revision], 'fail'), missing);
+    assert.match(px([...resolveFinding, '--revision', reviewedRevision], 'fail'), missing);
     assert.match(px(retry, 'fail'), missing);
     const pending = status(px).review;
     assert.equal(pending.phase, 'pending-approval');

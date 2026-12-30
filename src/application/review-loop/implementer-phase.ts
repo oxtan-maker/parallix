@@ -1,22 +1,23 @@
-import { randomUUID } from 'node:crypto';
 import { recordProviderResolution } from './provider-observations.js';
 /**
  * The implementer half of a round: launch act-on-review, consume and recover
  * its disposition, and decide the next step — another review round, a stop for
  * a blocked/parked implementer, or human escalation when no new revision exists.
  */
-import { currentReviewRound, isPausedImplementerDisposition, reviewStatus, type ReviewRound as StoredReviewRound } from '../../domain/review.js';
+import { changeRevision, currentReviewRound, isPausedImplementerDisposition, reviewStatus, type ReviewRound as StoredReviewRound } from '../../domain/review.js';
 import { startReviewAction } from './action-limit.js';
 import { missionId, type Mission } from '../../domain/mission.js';
-import { agentFamily } from '../../domain/agents.js';
 import { isStaleWrite, type MissionVersion } from '../domain-ports.js';
 import type { ReviewPhase } from '../../domain/review-phase-policy.js';
 import { durableHumanHandoff } from '../review-recovery.js';
+import { reviewedChangeCovers } from '../approval-coverage.js';
 import { DEFAULT_REBOUND_ATTEMPTS, rebound } from '../rebound-kernel.js';
 import { isPollTimeout } from '../ports/review-round.js';
 import { persistReviewRepairPhases, transitionReviewRepair } from '../review-repair-lifecycle.js';
-import { adoptLaunchedAgent, elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
-import { consumeImplementerOutput, recoverImplementerResponse, selectedResponseAuthority, storedImplementerResolution, stopAfterCommittedImplementerResponse, type Disposition } from './implementer-response.js';
+import { elapsedSince, reboundCollaborators, stopIfControllerSuperseded, type LoopContext, type ReviewRound } from './round.js';
+import { consumeLaunchedResponse, runImplementerLaunch } from './implementer-launch.js';
+import { consumeImplementerOutput, recoverImplementerResponse, storedImplementerResolution, stopAfterCommittedImplementerResponse, type Disposition } from './implementer-response.js';
+import { hasPendingResponse, reconcilePendingResponse, repairTurn, responseIdentity } from './pending-response.js';
 
 type Step = 'stop' | 'next-round' | 'repaired';
 
@@ -95,44 +96,6 @@ async function launchImplementer(context: LoopContext, round: ReviewRound, revie
     return null;
   }
   return await runImplementerLaunch(context, round, reviewState, disposition);
-}
-
-async function runImplementerLaunch(context: LoopContext, round: ReviewRound, reviewState: unknown,
-  disposition: Disposition): Promise<'stop' | null> {
-  const { ports, identities } = context;
-  context.emit({ kind: 'implementer-launching', attempt: round.attempt, implementer: identities.implementer });
-  let launch;
-  try {
-    if (disposition.response) { disposition.responseAuthority = await selectedResponseAuthority(context); }
-    launch = await ports.agents.launch({ role: 'implementer', agent: identities.implementer,
-      exclude: [identities.reviewer], prompt: { ...round.promptFacts(reviewState), responseId: disposition.response?.id } });
-  } catch (err: unknown) {
-    context.emit({ kind: 'implementer-launch-failed', implementer: identities.implementer, message: (err as Error).message });
-    context.exit(1);
-    return 'stop';
-  }
-  await recordImplementerLaunchResult(context, disposition, launch);
-  if (disposition.response && launch?.result?.invalidContract) {
-    await context.escalateToHumanReview('IMPLEMENTER_ARTIFACT_INFRA_FAILURE');
-    return 'stop';
-  }
-  context.emit({ kind: 'implementer-completed', attempt: round.attempt, implementer: identities.implementer });
-  return null;
-}
-
-async function recordImplementerLaunchResult(context: LoopContext, disposition: Disposition,
-  launch: Awaited<ReturnType<LoopContext['ports']['agents']['launch']>>): Promise<void> {
-  const { ports, state, identities } = context;
-  const initialAgent = identities.implementer;
-  const actualAgent = await adoptLaunchedAgent(context, 'implementer', initialAgent, launch);
-  if (actualAgent !== initialAgent && disposition.responseAuthority) {
-    disposition.responseAuthority.assignee = agentFamily(actualAgent);
-    disposition.responseAuthority.implementer = agentFamily(actualAgent);
-  }
-  const result = launch?.result;
-  disposition.implementerExited = result?.status === 0
-    || Boolean(disposition.response && typeof result?.status === 'number' && !result.invalidContract);
-  await ports.agents.recordStage('implementer', state, identities, launch);
 }
 
 /** Poll for the disposition; a timeout relaunches the implementer through the kernel. */
@@ -311,56 +274,108 @@ async function publishImplementerRevision(context: LoopContext, round: ReviewRou
   return 'next-round';
 }
 
-/**
- * Run the implementer answer to the current round's findings. A stale fixing phase only settles an answer
- * that already exists (`settleOnly`); launching an implementer needs a policy-selected repair.
- */
-export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown,
-  settleOnly = false): Promise<Step> {
-  const preFixHead = context.ports.preReview.head();
-  const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
-  if (context.selectedRepair || round.testsRepairRevision) {
-    disposition.response = { id: randomUUID(), originalRevision: preFixHead, tests: Boolean(round.testsRepairRevision),
+async function initializeRepairResponse(context: LoopContext, round: ReviewRound, disposition: Disposition,
+  candidate: RepairDispatchCandidate, preFixHead: string | null, directOperatorRetry: boolean): Promise<RepairDispatchCandidate | 'stop'> {
+  // An interrupted repair may already contain the fix. Compare against the
+  // exact rejection revision from the same snapshot used to dispatch the retry.
+  const originalRevision = directOperatorRetry && !round.testsRepairRevision ? candidate.decisionRevision : preFixHead;
+  if (originalRevision === undefined) {
+    return await refuseRepair(context, 'the rejection has no exact reviewed revision. Obtain a review decision tied to a specific commit before retrying');
+  }
+  if (context.selectedRepair || round.testsRepairRevision || directOperatorRetry) {
+    disposition.response = { id: responseIdentity(candidate.turn), originalRevision, tests: Boolean(round.testsRepairRevision),
       approved: Boolean(round.approvedTestsRepair), requiredFindings: round.blockingFindings.map(finding => finding.id) };
   }
-  const candidate = await selectRepairDispatch(context, round, disposition);
-  if (typeof candidate === 'string') { return candidate; }
-  // Dispatch can advance a recorded response. A provider observation alone cannot authorize settlement.
-  if (settleOnly) {
-    context.ports.output.log(`Round ${round.attempt} of ${context.slug} has no recorded repair answer and the policy did not select a repair; no implementer was launched.`);
-    return 'stop';
+  return candidate;
+}
+
+function repairActionCorrelation(round: ReviewRound, disposition: Disposition, directOperatorRetry: boolean): string {
+  if (directOperatorRetry && disposition.response) {
+    return `review:${round.attempt}:repair:${disposition.response.id}`;
   }
+  return `review:${round.attempt}:repair`;
+}
+
+/**
+ * Run the implementer answer to the current round's findings. Automatic and nested continuation only
+ * settles an answer that already exists (`settleOnly`); direct operator resume may retry the original
+ * unanswered repair without changing the policy's automatic scheduling authority.
+ */
+export async function runImplementerPhase(context: LoopContext, round: ReviewRound, reviewState: unknown,
+  settleOnly = false, directOperatorRetry = false): Promise<Step> {
+  const preFixHead = context.ports.preReview.head();
+  const disposition: Disposition = { value: undefined, reLaunch: false, sinceIso: context.state.startedAt, skippedLaunch: false, implementerExited: false, providerObserved: false };
+  const candidate = await selectRepairDispatch(context, round, disposition, preFixHead, directOperatorRetry);
+  if (typeof candidate === 'string') {
+    if (candidate === 'next-round' && context.dryRun) {
+      context.ports.output.log(`Round ${round.attempt} of ${context.slug} has a recorded repair answer; no implementer was launched.`);
+    }
+    return candidate;
+  }
+  // Dispatch can advance a recorded response. A provider observation alone cannot authorize settlement.
+  if (directOperatorRetry && disposition.value) {
+    // A provider comment alone is not a revision-bound answer to this retry.
+    disposition.value = undefined;
+    disposition.providerObserved = false;
+    disposition.sinceIso = strictlyLaterIso(context.state.startedAt);
+  }
+  if (settleOnly) { return stopWithoutLaunch(context, round, candidate); }
+  if (await reconcilePendingResponse(context, round, disposition, candidate.turn)) { return 'stop'; }
   if (disposition.value && !context.dryRun) {
     context.emit({ kind: 'existing-disposition', attempt: round.attempt, value: disposition.value });
     disposition.skippedLaunch = true;
   } else {
-    if (!await startReviewAction(context, 'repair', `review:${round.attempt}:repair`)) { return 'stop'; }
-    if (await launchImplementer(context, round, reviewState, disposition, candidate)) { return 'stop'; }
-    if (await consumeImplementerOutput(context, round, reviewState, disposition)) { return 'stop'; }
-    if (await pollDisposition(context, round, reviewState, disposition)) { return 'stop'; }
+    // A direct retry has a fresh selected handoff; its response ID also keeps
+    // repeated operator dispatches distinct in the lifetime action history.
+    const correlation = repairActionCorrelation(round, disposition, directOperatorRetry);
+    if (!await startReviewAction(context, 'repair', correlation)) { return 'stop'; }
+    if (await launchAndReadAnswer(context, round, reviewState, disposition, candidate)) { return 'stop'; }
   }
   return applyDisposition(context, round, disposition, preFixHead);
 }
 
-async function selectRepairDispatch(context: LoopContext, round: ReviewRound, disposition: Disposition) {
+async function launchAndReadAnswer(context: LoopContext, round: ReviewRound, reviewState: unknown, disposition: Disposition,
+  candidate: RepairDispatchCandidate): Promise<'stop' | null> {
+  if (await launchImplementer(context, round, reviewState, disposition, candidate)) { return 'stop'; }
+  if (await consumeLaunchedResponse(context, round, reviewState, disposition)) { return 'stop'; }
+  if (await pollDisposition(context, round, reviewState, disposition)) { return 'stop'; }
+  return null;
+}
+
+/** Automatic, nested and preview entries never launch. Name an unrecorded answer so it is not mistaken for a missing one. */
+function stopWithoutLaunch(context: LoopContext, round: ReviewRound, candidate: RepairDispatchCandidate): 'stop' {
+  const subject = `Round ${round.attempt} of ${context.slug}`;
+  context.ports.output.log(hasPendingResponse(context, candidate.turn)
+    ? `${subject} has a submitted repair answer that is not recorded yet; no implementer was launched. A direct px review ${context.slug} checks it before any launch.`
+    : `${subject} has no recorded repair answer and the policy did not select a repair; no implementer was launched.`);
+  return 'stop';
+}
+
+async function selectRepairDispatch(context: LoopContext, round: ReviewRound, disposition: Disposition,
+  preFixHead: string | null, directOperatorRetry: boolean) {
   if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
-  const candidate = await repairDispatchCandidate(context, round);
-  if (typeof candidate === 'string' || round.testsRepairRevision) { return candidate; }
-  await existingDispositionOnContinue(context, round, disposition);
-  if (!context.isContinue || round.attempt !== context.state.round || !context.ports.provider) { return candidate; }
-  if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
-  return repairDispatchCandidate(context, round);
+  let candidate = await repairDispatchCandidate(context, round);
+  if (typeof candidate === 'string') { return candidate; }
+  if (!round.testsRepairRevision && context.isContinue && round.attempt === context.state.round && context.ports.provider) {
+    await existingDispositionOnContinue(context, round, disposition);
+    if (await stopIfControllerSuperseded(context, 'implementer dispatch')) { return 'stop'; }
+    candidate = await repairDispatchCandidate(context, round);
+    if (typeof candidate === 'string') { return candidate; }
+  }
+  return initializeRepairResponse(context, round, disposition, candidate, preFixHead, directOperatorRetry);
 }
 
 interface RepairDispatchCandidate {
   readonly phase: ReviewPhase;
   readonly version?: MissionVersion;
+  readonly decisionRevision?: string;
+  readonly turn?: string;
 }
 
 async function refuseRepair(context: LoopContext, reason: string): Promise<'stop'> {
   const detail = `Review repair for ${context.slug} stopped: ${reason}. Run px review ${context.slug}.`;
   context.ports.output.error(detail);
-  await context.ports.output.onAutonomousStop?.(detail);
+  if (!context.dryRun) { await context.ports.output.onAutonomousStop?.(detail); }
   context.exit(1);
   return 'stop';
 }
@@ -388,7 +403,7 @@ async function persistImplementerStart(context: LoopContext, round: ReviewRound,
 /** Re-read repair authority after policy selection and before consulting implementer output. */
 async function repairDispatchCandidate(context: LoopContext, round: ReviewRound): Promise<RepairDispatchCandidate | 'stop' | 'next-round'> {
   const { ports, state } = context;
-  if (!ports.missionStore || context.dryRun) { return { phase: state.phase }; }
+  if (!ports.missionStore) { return { phase: state.phase }; }
   const loaded = await ports.missionStore.load(missionId(context.slug));
   if (loaded.kind !== 'found' || !loaded.mission.review) {
     return await refuseRepair(context, 'the current review is unavailable');
@@ -399,7 +414,7 @@ async function repairDispatchCandidate(context: LoopContext, round: ReviewRound)
   // The resolution owner can finish while policy chooses a repair. Let the
   // ordinary next-round preparation verify and submit that recorded candidate.
   if (!round.testsRepairRevision && current.response) { return 'next-round'; }
-  return { phase: current.phase, version: loaded.version };
+  return { phase: current.phase, version: loaded.version, decisionRevision: current.decision?.revision ?? undefined, turn: repairTurn(current) };
 }
 
 function repairDispatchBlocker(context: LoopContext, round: ReviewRound, mission: Mission, current: StoredReviewRound): string | null {
@@ -423,9 +438,11 @@ function repairDispatchBlocker(context: LoopContext, round: ReviewRound, mission
 }
 
 function matchesRecordedRepair(context: LoopContext, lane: Mission['status'], round: StoredReviewRound, resultingRevision: string): boolean {
+  const head = context.ports.preReview.head();
+  const subject = { ...round.subject, revision: changeRevision(resultingRevision) };
   return (lane === 'active' || lane === 'review') && round.decision?.kind === 'changes-requested'
     && round.startedAt === context.state.startedAt && round.implementer === context.identities.implementer
-    && resultingRevision === context.ports.preReview.head();
+    && Boolean(head && reviewedChangeCovers(context.ports.preReview.sameReviewedChange, subject, head));
 }
 
 async function committedImplementation(context: LoopContext, round: ReviewRound, disposition: Disposition,
