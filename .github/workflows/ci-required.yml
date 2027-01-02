@@ -199,6 +199,7 @@ jobs:
           distribution: temurin
 
       - name: Run mandatory SonarQube quality gate
+        id: sonar-gate
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         # pipefail is set inline because the step's default bash -e does not
         # set it: without it, tee would mask a non-zero scanner exit and the
@@ -217,20 +218,34 @@ jobs:
           # committed, emitted to logs, nor made available to untrusted
           # pull-request code.
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      # The summary distinguishes four outcomes: a scan that ran (its log is
+      # shown), a trusted run that never reached the scan because an earlier
+      # verification step failed, and an untrusted fork pull request that has
+      # no secrets, and a cancelled job. A missing log alone must not be read as a fork skip.
       - name: Publish SonarQube quality gate result
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          SCAN_OUTCOME: ${{ steps.sonar-gate.outcome }}
+          TRUSTED_RUN: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          if [ -f "$GITHUB_WORKSPACE/sonar-quality-gate.log" ]; then
-            {
-              printf '## SonarQube quality gate\n\n```\n'
+          {
+            echo '## SonarQube quality gate'
+            echo ''
+            if [ -f "$GITHUB_WORKSPACE/sonar-quality-gate.log" ]; then
+              printf '```\n'
               tail -n 60 "$GITHUB_WORKSPACE/sonar-quality-gate.log"
               printf '```\n'
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo '## SonarQube quality gate' >> "$GITHUB_STEP_SUMMARY"
-            echo '' >> "$GITHUB_STEP_SUMMARY"
-            echo '_Skipped: untrusted fork pull request (no repository secrets available)._' >> "$GITHUB_STEP_SUMMARY"
-          fi
+            elif [ "$TRUSTED_RUN" != 'true' ]; then
+              echo '_Skipped: untrusted fork pull request (no repository secrets available)._'
+            elif [ "$JOB_STATUS" = 'cancelled' ]; then
+              echo '_Cancelled before the scan produced a result (for example a superseded pull request run)._'
+            elif [ "$SCAN_OUTCOME" != 'skipped' ]; then
+              echo "_The scan step ran (outcome: ${SCAN_OUTCOME}) but no readable log was captured; see the step output._"
+            else
+              echo '_Not reached: an earlier verification step failed before the scan._'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publication-proof:
     # Durable Actions history, not the short-lived github-publish ref, is the

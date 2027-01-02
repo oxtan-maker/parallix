@@ -160,6 +160,80 @@ test('task-2566: the Sonar step pipe preserves a non-zero exit and writes the su
   }
 });
 
+test('hosted summary separates an upstream verification failure from a scanner outcome and a fork skip', () => {
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/ci-required.yml'), 'utf8');
+  const run = workflowStepRunBody(workflow, 'Publish SonarQube quality gate result');
+  const cases = [
+    { name: 'scanner ran and failed', log: 'ERROR: Not authorized', trusted: 'true', status: 'failure', expected: /```[\s\S]*ERROR: Not authorized/, rejected: /Not reached|Skipped/ },
+    { name: 'upstream step failed on a trusted run', log: null, trusted: 'true', status: 'failure', scan: 'skipped', expected: /Not reached: an earlier verification step failed/, rejected: /untrusted fork/ },
+    { name: 'superseded run cancelled before a log exists', log: null, trusted: 'true', status: 'cancelled', expected: /Cancelled before the scan/, rejected: /Not reached|untrusted fork/ },
+    { name: 'scan attempted but the log is unreadable', log: null, trusted: 'true', status: 'failure', scan: 'failure', expected: /scan step ran \(outcome: failure\) but no readable log/, rejected: /Not reached|untrusted fork/ },
+    { name: 'fork pull request', log: null, trusted: 'false', status: 'success', expected: /Skipped: untrusted fork pull request/, rejected: /Not reached/ },
+  ];
+  for (const item of cases) {
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'hosted-summary-'));
+    try {
+      const summary = path.join(workdir, 'summary.md');
+      if (item.log) fs.writeFileSync(path.join(workdir, 'sonar-quality-gate.log'), `${item.log}\n`);
+      const result = spawnSync('bash', ['-e', '-c', run], {
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_WORKSPACE: workdir, GITHUB_STEP_SUMMARY: summary, JOB_STATUS: item.status, TRUSTED_RUN: item.trusted, SCAN_OUTCOME: item.scan ?? 'success' },
+      });
+      assert.equal(result.status, 0, `${item.name}: the summary step never fails the job`);
+      const text = fs.readFileSync(summary, 'utf8');
+      assert.match(text, /## SonarQube quality gate/);
+      assert.match(text, item.expected, item.name);
+      assert.doesNotMatch(text, item.rejected, item.name);
+    } finally {
+      fs.rmSync(workdir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('trusted github-publish push reaches the scanner through the real npm run sonar entrypoint with scripted scanner', () => {
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/ci-required.yml'), 'utf8');
+  const stepRun = workflowStepRunBody(workflow, 'Run mandatory SonarQube quality gate');
+  const summaryRun = workflowStepRunBody(workflow, 'Publish SonarQube quality gate result');
+  const cases = [
+    { name: 'passing gate', token: 'dummy', exit: 0, status: 0, verdict: 'QUALITY GATE STATUS: PASSED' },
+    { name: 'rejected gate or scanner error', token: 'dummy', exit: 1, status: 1, verdict: 'QUALITY GATE STATUS: FAILED' },
+    { name: 'missing trusted token', token: '', exit: 0, status: 1, verdict: '' },
+  ];
+  for (const item of cases) {
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonar-entrypoint-'));
+    try {
+      fs.mkdirSync(path.join(workdir, 'node_modules', '.bin'), { recursive: true });
+      fs.copyFileSync(path.join(repoRoot, 'sonar-project.properties'), path.join(workdir, 'sonar-project.properties'));
+      fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(workdir, 'package.json'));
+      fs.mkdirSync(path.join(workdir, 'scripts'));
+      fs.copyFileSync(path.join(repoRoot, 'scripts', 'sonar-local.ts'), path.join(workdir, 'scripts', 'sonar-local.ts'));
+      const argsFile = path.join(workdir, 'args.txt');
+      fs.writeFileSync(path.join(workdir, 'node_modules', '.bin', 'sonar-scanner'),
+        `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\n[ "$GITHUB_REF" = refs/heads/github-publish/abc ] && [ "$GITHUB_REF_NAME" = github-publish/abc ] && [ "$GITHUB_ACTIONS" = true ] || { echo "scanner received wrong ref: $GITHUB_REF $GITHUB_REF_NAME" >&2; exit 3; }\necho "${item.verdict}"\nexit ${item.exit}\n`, { mode: 0o755 });
+      const summary = path.join(workdir, 'summary.md');
+      const env = {
+        ...process.env, GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/github-publish/abc', GITHUB_REF_NAME: 'github-publish/abc',
+        SONAR_TOKEN: item.token, GITHUB_WORKSPACE: workdir, GITHUB_STEP_SUMMARY: summary, TRUSTED_RUN: 'true', SCAN_OUTCOME: item.status === 0 ? 'success' : 'failure',
+        JOB_STATUS: item.status === 0 ? 'success' : 'failure',
+        PATH: `${path.join(repoRoot, 'node_modules', '.bin')}${path.delimiter}${process.env.PATH}`,
+      };
+      const result = spawnSync('bash', ['-e', '-c', stepRun], { cwd: workdir, encoding: 'utf8', env });
+      assert.equal(result.status, item.status, `${item.name}: npm run sonar exit surfaces through tee: ${result.stdout}${result.stderr}`);
+      spawnSync('bash', ['-e', '-c', summaryRun], { cwd: workdir, encoding: 'utf8', env });
+      const text = fs.readFileSync(summary, 'utf8');
+      if (!item.token) {
+        assert.match(text, /SONAR_TOKEN is not set/); assert.equal(fs.existsSync(argsFile), false, 'no scan without a token'); continue;
+      }
+      assert.match(text, new RegExp(item.verdict), 'the scanner verdict reaches the job summary');
+      const args = fs.readFileSync(argsFile, 'utf8');
+      assert.match(args, /-Dsonar\.projectKey=parallix/);
+      assert.doesNotMatch(args, /sonar\.branch\.name|sonar\.branch\.target|lcov|qualitygate\.wait=false/, 'Actions derives identity; gate is awaited; no coverage');
+    } finally {
+      fs.rmSync(workdir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('task-2525.03: scanner configuration preserves the recorded legacy baseline and rejects new-code regressions', () => {
   const props = fs.readFileSync(path.join(repoRoot, 'sonar-project.properties'), 'utf8');
   const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/ci-required.yml'), 'utf8');
