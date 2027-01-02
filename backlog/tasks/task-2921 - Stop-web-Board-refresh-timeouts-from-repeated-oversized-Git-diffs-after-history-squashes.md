@@ -6,6 +6,7 @@ title: >-
 status: backlog
 assignee: []
 created_date: '2027-01-02 13:42'
+updated_date: '2027-01-02 13:44'
 labels:
   - bug
   - performance
@@ -41,6 +42,12 @@ Bound policy replay work on the fresh Board path, including cold builds and many
 - [ ] #3 Assert a deterministic bound on expensive Git work across rounds and unchanged refreshes so a faster runner cannot mask repeated full patch reads. Record before and after counts and fresh build durations.
 - [ ] #4 Preserve policy and approval correctness. Unavailable identity cannot confer evidence, transient errors recover, and changed checkout, target or test evidence is reflected on the next read. Verify the next action from a fresh process.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Worktree audit on Jan 2 found 124 worktrees and 190 local branches. Of 89 checked-out mission branches, 77 lacked a matching Parallix mission row, including 44 with child IDs present. Four had tracked edits. Treat cleanup separately. Listing all worktrees took 12 ms. Of 55 traced identity diffs, 54 ran in six current active or review worktrees (px-0123.01, px-0126, px-0128.01, task-2908.01, task-2910 and task-2915). The other ran at repository root. Reproduce without requiring stale worktrees.
+<!-- SECTION:NOTES:END -->
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
