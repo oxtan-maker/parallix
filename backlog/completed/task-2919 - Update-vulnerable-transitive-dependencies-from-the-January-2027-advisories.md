@@ -1,8 +1,8 @@
 ---
 id: TASK-2919
 title: Update vulnerable transitive dependencies from the January 2027 advisories
-status: backlog
-assignee: []
+status: done
+assignee: [codex]
 created_date: '2027-01-02 00:11'
 labels:
   - dependencies
