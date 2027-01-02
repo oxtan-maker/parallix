@@ -15,6 +15,16 @@
   <meta property="og:url" content="https://oxtan-maker.github.io/parallix/articles/agent-time-cost-distribution/">
   <meta property="article:author" content="Magnus Ekdahl">
   <meta property="article:published_time" content="2027-01-02">
+  <meta property="og:image" content="https://oxtan-maker.github.io/parallix/articles/agent-time-cost-distribution/assets/social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="627">
+  <meta property="og:image:alt" content="Agent time on a logarithmic axis: a bell-shaped histogram, a cumulative curve and a QQ plot, all following a fitted lognormal distribution.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="AI will not protect us against project overruns">
+  <meta name="twitter:description" content="Projects run late partly because task times have a long right tail. AI agents do not remove it: their time and cost have the same shape, so a plan built on the typical task still comes up short.">
+  <meta name="twitter:image" content="https://oxtan-maker.github.io/parallix/articles/agent-time-cost-distribution/assets/social-card.png">
+  <meta name="twitter:image:alt" content="Agent time on a logarithmic axis: a bell-shaped histogram, a cumulative curve and a QQ plot, all following a fitted lognormal distribution.">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -88,16 +98,30 @@
     <p>The long right tail behind project overruns is still there when agents do the work. The data are one operator’s records, not a controlled study of all agents or models.</p>
   </section>
 
-  <footer class="article-footer">
-    <h2>Notes</h2>
-    <ol class="notes">
-      <li id="fn1"><strong>Data.</strong> 8,447 tasks from my own use of <a href="https://github.com/oxtan-maker/parallix">Parallix</a>, 11 April 2026 to 2 January 2027: 1,897 missions (pieces of work) in 5 repositories. Time analysis uses the 5,828 tasks with a recorded time above zero. Cost analysis uses 288 tasks: Claude’s implementation work, in 207 missions where no other agent implemented. <a href="#r1" aria-label="Back to text">↩</a></li>
-      <li id="fn2"><strong>Cost is not money paid.</strong> The figures are at pay-per-use rates. Cost is limited to Claude because of limits on what other agents’ APIs report about cost, and because putting a price on local AI would depend on my own electricity bill. My actual Claude spend was far lower, mainly because of discounted subscriptions. <a href="#r2" aria-label="Back to text">↩</a></li>
-      <li id="fn3"><strong>Size predictions.</strong> Before work starts, an agent predicts the change in net engineering lines (NEL: added plus deleted lines outside documentation, backlog and lock files) as small (up to 80), medium (81–235) or large. Of small predictions 63% came out larger; of medium ones 66% larger and 10% smaller, with a median change of about 350 lines. “Large” has no upper limit, so underestimation of large changes cannot be checked. Over all classes, 55% of 1,034 finished missions came out larger than predicted and 7% smaller. Only Parallix’s own repository is used, since the classes were calibrated on it; across all repositories (1,368 missions) 63% came out larger. The book’s findings are about time, and its anchoring and overconfident intervals remain untested. <a href="#r3" aria-label="Back to text">↩</a></li>
-      <li id="fn4"><strong>Test.</strong> 999 bootstrap samples. For the lognormal this is the <a href="https://doi.org/10.1080/01621459.1967.10482916">Lilliefors (1967)</a> test of normality on the logarithm of the values; Lilliefors’s own tables cover only the normal and the exponential, so the other distributions get their critical values the same way, by simulation (<a href="https://doi.org/10.1007/BF02613687">Stute and others, 1993</a>). The ordinary Kolmogorov–Smirnov tables would be wrong here: they assume parameters fixed in advance and reject too rarely. The power law in the table starts at the smallest value. Time is recorded in whole minutes, so a value of 3 is treated as “between 2.5 and 3.5”. <a href="#r4" aria-label="Back to text">↩</a></li>
-    </ol>
+  <p>I run this work in <a href="https://github.com/oxtan-maker/parallix">Parallix</a>, the open-source tool I build for running coding agents in parallel. If you’re working on the same problem, <a href="https://www.linkedin.com/in/magnus-ekdahl-0311402b">I’d like to hear from you on LinkedIn</a>.</p>
+
+  <footer class="article-footer" id="sources">
+    <h2>Sources and methods</h2>
+    <details>
+      <summary>1. Data</summary>
+      <p id="fn1">8,447 tasks from my own use of <a href="https://github.com/oxtan-maker/parallix">Parallix</a>, 11 April 2026 to 2 January 2027: 1,897 missions (pieces of work) in 5 repositories. Time analysis uses the 5,828 tasks with a recorded time above zero. Cost analysis uses 288 tasks: Claude’s implementation work, in 207 missions where no other agent implemented. <a href="#r1" aria-label="Back to text">↩</a></p>
+    </details>
+    <details>
+      <summary>2. Cost is not money paid</summary>
+      <p id="fn2">The figures are at pay-per-use rates. Cost is limited to Claude because of limits on what other agents’ APIs report about cost, and because putting a price on local AI would depend on my own electricity bill. My actual Claude spend was far lower, mainly because of discounted subscriptions. <a href="#r2" aria-label="Back to text">↩</a></p>
+    </details>
+    <details>
+      <summary>3. Size predictions</summary>
+      <p id="fn3">Before work starts, an agent predicts the change in net engineering lines (NEL: added plus deleted lines outside documentation, backlog and lock files) as small (up to 80), medium (81–235) or large. Of small predictions 63% came out larger; of medium ones 66% larger and 10% smaller, with a median change of about 350 lines. “Large” has no upper limit, so underestimation of large changes cannot be checked. Over all classes, 55% of 1,034 finished missions came out larger than predicted and 7% smaller. Only Parallix’s own repository is used, since the classes were calibrated on it; across all repositories (1,368 missions) 63% came out larger. The book’s findings are about time, and its anchoring and overconfident intervals remain untested. <a href="#r3" aria-label="Back to text">↩</a></p>
+    </details>
+    <details>
+      <summary>4. Test</summary>
+      <p id="fn4">999 bootstrap samples. For the lognormal this is the <a href="https://doi.org/10.1080/01621459.1967.10482916">Lilliefors (1967)</a> test of normality on the logarithm of the values; Lilliefors’s own tables cover only the normal and the exponential, so the other distributions get their critical values the same way, by simulation (<a href="https://doi.org/10.1007/BF02613687">Stute and others, 1993</a>). The ordinary Kolmogorov–Smirnov tables would be wrong here: they assume parameters fixed in advance and reject too rarely. The power law in the table starts at the smallest value. Time is recorded in whole minutes, so a value of 3 is treated as “between 2.5 and 3.5”. <a href="#r4" aria-label="Back to text">↩</a></p>
+    </details>
   </footer>
+  <p class="author"><a href="https://www.linkedin.com/in/magnus-ekdahl-0311402b">Magnus Ekdahl</a> builds <a href="https://github.com/oxtan-maker/parallix">Parallix</a> and writes about engineering with coding agents.</p>
 </article>
 </main>
+<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "c8bce45a5e04460f9c612a91eb2c6f2d"}'></script><!-- End Cloudflare Web Analytics -->
 </body>
 </html>

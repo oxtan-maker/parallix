@@ -51,8 +51,6 @@ tbody th { font-weight: 650; }
 .article-footer { border-top: 1px solid var(--rule); margin-top: 1.8rem; padding-top: 1rem; font: .78rem/1.55 var(--sans); color: var(--muted); }
 .article-footer h2 { font-size: 1rem; margin: 0 0 .6rem; }
 .article-footer p { margin: 0; }
-.notes { margin: 0; padding-left: 1.4rem; }
-.notes li { margin-bottom: .45rem; }
 sup { line-height: 0; }
 
 @media (max-width: 620px) {
@@ -75,3 +73,7 @@ sup { line-height: 0; }
   h2, figcaption { break-after: avoid; }
   a { color: inherit; }
 }
+.author { margin-top: 2rem; font: .82rem/1.55 var(--sans); color: var(--muted); }
+.article-footer details { border-top: 1px solid var(--rule); padding: .8rem 0; }
+.article-footer summary { cursor: pointer; color: var(--ink); font-weight: 600; }
+.article-footer details p { margin: .8rem 0 0; }
