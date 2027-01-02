@@ -26,3 +26,11 @@ Operator workaround: `px active px-0085.01 --implementer custom`.
 - [ ] #1 Resuming an orphaned fixing round either launches the implementer or moves the committed fix to review.
 - [ ] #2 A resume that launches nothing exits non-zero and names a next action that can make progress.
 <!-- AC:END -->
+
+## Operator note 2026-12-29 (visualBoard px-0152.02)
+
+Related path seen after an orphaned fixing round with resolutions already recorded via `px resolve` for a newer head than the round's revision:
+
+- `px review <slug> --implementer codex` exited 0: "no recorded repair answer and the policy did not select a repair".
+- `px review --reset <slug>` then `px review` or `px active` failed with "Review preparation must submit the current round". The status hint only says to run `px review <slug>`, which cannot succeed.
+- What recovered it: `px resolve` again for all findings, then `px review <slug> --submit`, then `px review <slug> --implementer codex`.
