@@ -1,8 +1,8 @@
 ---
 id: TASK-2916
 title: Create a technical article on the distribution of agent time and costs
-status: backlog
-assignee: []
+status: done
+assignee: [custom]
 created_date: '2027-01-01 21:34'
 labels:
   - ai_sdlc

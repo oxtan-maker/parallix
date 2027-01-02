@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Projects run late partly because task times have a long right tail. AI agents do not remove it: their time and cost have the same shape, so a plan built on the typical task still comes up short.">
+  <meta name="color-scheme" content="light">
+  <meta name="author" content="Magnus Ekdahl">
+  <title>AI will not protect us against project overruns — Magnus Ekdahl</title>
+  <link rel="canonical" href="https://oxtan-maker.github.io/parallix/articles/agent-time-cost-distribution/">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Engineering notes">
+  <meta property="og:title" content="AI will not protect us against project overruns">
+  <meta property="og:description" content="Projects run late partly because task times have a long right tail. AI agents do not remove it: their time and cost have the same shape, so a plan built on the typical task still comes up short.">
+  <meta property="og:url" content="https://oxtan-maker.github.io/parallix/articles/agent-time-cost-distribution/">
+  <meta property="article:author" content="Magnus Ekdahl">
+  <meta property="article:published_time" content="2027-01-02">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#article">Skip to article</a>
+<header class="masthead">
+  <a class="masthead-title" href="../../index.html">Engineering notes</a>
+  <span>Magnus Ekdahl</span>
+</header>
+<main id="article" tabindex="-1">
+<article aria-labelledby="title">
+  <header class="article-header">
+    <h1 id="title">AI will not protect us against project overruns</h1>
+    <p class="standfirst">Projects run late partly because task times have a long right tail. AI agents do not remove it: their time and cost have the same shape, so a plan built on the typical task still comes up short.</p>
+    <p class="byline">Magnus Ekdahl · <time datetime="2027-01-02">2 January 2027</time></p>
+  </header>
+
+  <p>Halkjelsvik and Jørgensen’s <a href="https://doi.org/10.1007/978-3-319-74953-2"><em>Time Predictions</em></a> rests on one statistical claim about human work: <strong>the distribution of time usage is typically right-skewed with a long tail</strong>. They find that a lognormal distribution fits this well.</p>
+  <p><strong>It holds for AI agents too.</strong> In my records of agent work<sup><a id="r1" href="#fn1" aria-label="Footnote 1">1</a></sup>, half the tasks take 4 minutes or less, yet the average is 11, and the slowest 10% account for more than half of all time. Cost behaves much the same way. For both, a lognormal distribution is not rejected.</p>
+
+  <section aria-labelledby="book-heading">
+    <h2 id="book-heading">What carries over from <em>Time Predictions</em></h2>
+    <p>A “task” here is one agent’s work on one step of a mission, such as implementation or review, with any repeated attempts added together.</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Time Predictions claims and what the agent data shows">
+      <table class="book-table">
+        <thead><tr><th scope="col">Human work</th><th scope="col">Agent time</th><th scope="col">Claude implementation cost</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Time usage is right-skewed with a long tail (§3.4)</th><td><strong>Yes.</strong> Average 11 min, median 4; the longest 10% of tasks take 54% of the time</td><td><strong>Yes.</strong> Average $4.5, median $2; the costliest 10% of tasks take 49% of the cost</td></tr>
+          <tr><th scope="row">A lognormal fits it well (§6.2)</th><td><strong>Yes.</strong> Not rejected</td><td><strong>Yes.</strong> Not rejected</td></tr>
+          <tr><th scope="row">Adding typical values underestimates the total (§3.5)</th><td><strong>Yes.</strong> All tasks together: medians add to 390 hours, the real total is 1,100</td><td><strong>Yes.</strong> All tasks together: medians add to $0.6k, the recorded total is $1.3k<sup><a id="r2" href="#fn2" aria-label="Footnote 2">2</a></sup></td></tr>
+          <tr><th scope="row">Mainly large projects are underestimated (§2)</th><td colspan="2"><strong>Agents are optimistic:</strong> about two in three small and medium changes came out larger than predicted. This measures the size of the change, not time or cost.<sup><a id="r3" href="#fn3" aria-label="Footnote 3">3</a></sup></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The practical consequence is the book’s own. A median or “most likely” figure is a poor building block for a plan: to total many tasks, add <em>means</em>, that is, averages (§3.5). Here a plan made of typical tasks would have covered about a third of the time actually spent.</p>
+    <p>Tasks within one piece of work also move together. Resampling whole missions instead of single tasks widens the spread of the total (variance about 2 times larger for time, 1.2 times for cost), which is the book’s warning about dependencies.</p>
+  </section>
+
+  <section aria-labelledby="shape-heading">
+    <h2 id="shape-heading">The shape</h2>
+    <p>If a quantity is lognormal, its logarithm follows a bell curve. Each figure below shows the whole distribution first (histogram), then the share of tasks at or below each value, then a quantile–quantile (QQ) plot, where points on the line mean data and fit agree. The red line is the fitted lognormal.</p>
+    <figure class="article-figure">
+      <picture>
+        <source media="(max-width: 620px)" srcset="assets/duration-mobile.svg">
+        <img src="assets/duration.svg" width="900" height="272" alt="Agent time: a bell-shaped histogram on a logarithmic axis matching the fitted lognormal, a cumulative curve that follows it, and a QQ plot with points on the diagonal.">
+      </picture>
+      <figcaption><strong>Agent time.</strong> A bell on the log scale, and points on the line. The steps at the low end come from recording whole minutes.</figcaption>
+    </figure>
+    <figure class="article-figure">
+      <picture>
+        <source media="(max-width: 620px)" srcset="assets/cost-mobile.svg">
+        <img src="assets/cost.svg" width="900" height="272" alt="Claude implementation cost: a histogram close to a bell, a cumulative curve that follows the fitted lognormal, and a QQ plot with points near the diagonal.">
+      </picture>
+      <figcaption><strong>Claude implementation cost.</strong> Also a bell on the log scale, from far fewer tasks, so a misfit is harder to detect.</figcaption>
+    </figure>
+    <p>Look at the upper right of the QQ plots. A tail heavier than lognormal would show there as points bending up, away from the line. Time stays on the line out to tasks of several hours. In cost, a few expensive tasks sit above it, but the most expensive one is back on it.</p>
+    <p>Each distribution is tested with the Lilliefors version of the Kolmogorov–Smirnov test, which compensates for parameters estimated from the data. Its D is the largest gap between the data’s cumulative share and the fitted curve: 0.01 means never more than one percentage point off.<sup><a id="r4" href="#fn4" aria-label="Footnote 4">4</a></sup> The p-value comes from simulating data from the fitted curve many times and counting how often the gap is at least as large (a parametric bootstrap), fitting the curve anew to each simulated data set. Below 0.05, the distribution is rejected.</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Goodness of fit for six distributions">
+      <table class="numeric fits-table">
+        <thead><tr><th scope="col">Distribution</th><th scope="col">Time D</th><th scope="col">Time p</th><th scope="col">Cost D</th><th scope="col">Cost p</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Lognormal</th><td><strong>0.008</strong></td><td><strong>0.1</strong></td><td><strong>0.03</strong></td><td><strong>0.7</strong></td></tr>
+          <tr><th scope="row">Log-logistic</th><td>0.01</td><td>&lt;0.01</td><td>0.04</td><td>0.1</td></tr>
+          <tr><th scope="row">Weibull</th><td>0.04</td><td>&lt;0.01</td><td>0.09</td><td>&lt;0.01</td></tr>
+          <tr><th scope="row">Gamma</th><td>0.06</td><td>&lt;0.01</td><td>0.12</td><td>0.02</td></tr>
+          <tr><th scope="row">Power law</th><td>0.20</td><td>&lt;0.01</td><td>0.28</td><td>&lt;0.01</td></tr>
+          <tr><th scope="row">Normal, non-negative</th><td>0.33</td><td>&lt;0.01</td><td>0.16</td><td>&lt;0.01</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The central limit theorem does not give a normal curve here: even in its general form (<a href="https://doi.org/10.1007/BF01494395">Lindeberg, 1922</a>) it speaks about <em>totals</em>, and so averages, of many <em>independent</em> tasks, not single ones, and tasks in the same mission are not independent. A normal cut off at zero fits time worst of all, and cost badly; at its best it flattens into an exponential curve.</p>
+    <p>The long right tail behind project overruns is still there when agents do the work. The data are one operator’s records, not a controlled study of all agents or models.</p>
+  </section>
+
+  <footer class="article-footer">
+    <h2>Notes</h2>
+    <ol class="notes">
+      <li id="fn1"><strong>Data.</strong> 8,447 tasks from my own use of <a href="https://github.com/oxtan-maker/parallix">Parallix</a>, 11 April 2026 to 2 January 2027: 1,897 missions (pieces of work) in 5 repositories. Time analysis uses the 5,828 tasks with a recorded time above zero. Cost analysis uses 288 tasks: Claude’s implementation work, in 207 missions where no other agent implemented. <a href="#r1" aria-label="Back to text">↩</a></li>
+      <li id="fn2"><strong>Cost is not money paid.</strong> The figures are at pay-per-use rates. Cost is limited to Claude because of limits on what other agents’ APIs report about cost, and because putting a price on local AI would depend on my own electricity bill. My actual Claude spend was far lower, mainly because of discounted subscriptions. <a href="#r2" aria-label="Back to text">↩</a></li>
+      <li id="fn3"><strong>Size predictions.</strong> Before work starts, an agent predicts the change in net engineering lines (NEL: added plus deleted lines outside documentation, backlog and lock files) as small (up to 80), medium (81–235) or large. Of small predictions 63% came out larger; of medium ones 66% larger and 10% smaller, with a median change of about 350 lines. “Large” has no upper limit, so underestimation of large changes cannot be checked. Over all classes, 55% of 1,034 finished missions came out larger than predicted and 7% smaller. Only Parallix’s own repository is used, since the classes were calibrated on it; across all repositories (1,368 missions) 63% came out larger. The book’s findings are about time, and its anchoring and overconfident intervals remain untested. <a href="#r3" aria-label="Back to text">↩</a></li>
+      <li id="fn4"><strong>Test.</strong> 999 bootstrap samples. For the lognormal this is the <a href="https://doi.org/10.1080/01621459.1967.10482916">Lilliefors (1967)</a> test of normality on the logarithm of the values; Lilliefors’s own tables cover only the normal and the exponential, so the other distributions get their critical values the same way, by simulation (<a href="https://doi.org/10.1007/BF02613687">Stute and others, 1993</a>). The ordinary Kolmogorov–Smirnov tables would be wrong here: they assume parameters fixed in advance and reject too rarely. The power law in the table starts at the smallest value. Time is recorded in whole minutes, so a value of 3 is treated as “between 2.5 and 3.5”. <a href="#r4" aria-label="Back to text">↩</a></li>
+    </ol>
+  </footer>
+</article>
+</main>
+</body>
+</html>

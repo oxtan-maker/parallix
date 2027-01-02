@@ -1,0 +1,740 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/agent-time-cost-distribution.ts",
+  "observational": true,
+  "units": {
+    "duration": "minutes",
+    "cost": "USD"
+  },
+  "limitations": [
+    "Observational analysis of recorded operator telemetry; not a controlled experiment and not a general claim about all agents or models.",
+    "Stage duration is recorded in whole minutes (rounded per launch before accumulation), so the fits treat each value as a one-minute interval.",
+    "Cost is analysed only for Claude implementation rows (execute, review response, recovery) in missions with no other implementer, with strictly positive recorded cost. All other costs are set to missing; recorded zero cost is unpriced, not free. Duration covers all agents and stages.",
+    "A usage_statistics row is an accumulated agent-stage measurement keyed by repository, mission, stage and actor/model identity; repeated launches of the same identity sum into one row, so rows are not individual launches.",
+    "The default stage is an unmapped-debt sentinel for imported measurements whose producer named no stage; all recorded rows are included in population coverage, and the default rows contribute only missing or zero metrics here."
+  ],
+  "method": {
+    "bootstrap_replicates_goodness_of_fit": 999,
+    "bootstrap_replicates_strata": 99,
+    "bootstrap_replicates_tail": 499,
+    "sum_bootstrap_replicates": 1000,
+    "seed": 2916,
+    "goodness_of_fit": "Kolmogorov–Smirnov D (largest empirical-versus-fitted CDF difference, both sides of each distinct value) with a parametric bootstrap p-value that refits every replicate; p = (1 + exceedances) / (B + 1). Reference: NIST/SEMATECH e-Handbook §1.3.5.16, https://www.itl.nist.gov/div898/handbook/eda/section3/eda35g.htm",
+    "rounded_durations": "recorded minutes are Math.round values: fitted and tested as intervals [k - 0.5, k + 0.5) on distributions truncated at 0.5",
+    "upper_tail": "Clauset, Shalizi & Newman (2009): tail start minimises the power-law D; lognormal conditional on the same start is tested the same way",
+    "missing_zero_rules": "null is missing; recorded zero cost is unpriced and excluded from cost distribution and totals; zero duration is recorded zero and excluded from strictly positive log-scale fits"
+  },
+  "population": {
+    "unit": "accumulated agent-stage measurement (one recorded usage_statistics row keyed by repository, mission, stage and actor/model identity; repeated launches of the same identity sum into one row, not one row per launch)",
+    "definition": "All recorded usage_statistics rows, including default-stage unmapped-debt sentinel rows; test runs in temporary repositories are excluded; no mission outcome, status or cancellation filter. Repeated launches with an identical identity accumulate into that measurement in Parallix, so the unit is a stage measurement, not an individual launch.",
+    "table_rows": 8447,
+    "measurement_rows": 8447,
+    "unmapped_default_stage_rows": 1660,
+    "repositories": 5,
+    "missions": 1897,
+    "measurements_with_run_id": 3280,
+    "date_min": "2026-04-11",
+    "date_max": "2027-01-02",
+    "missing_date_rows": 0,
+    "mission_outcome_rows": {
+      "no_current_mission_row": 495,
+      "done": 7798,
+      "active": 32,
+      "backlog": 49,
+      "refined": 4,
+      "review": 69
+    },
+    "workflow_phase_rows": {
+      "no_workflow_operation": 3837,
+      "completed": 4415,
+      "blocked": 152,
+      "stopped": 36,
+      "interrupted": 7
+    },
+    "unfinished_or_unmatched_measurements": 649,
+    "coverage": {
+      "duration": {
+        "total": 8447,
+        "missing": 619,
+        "zero": 2000,
+        "positive_fit_n": 5828
+      },
+      "cost": {
+        "total": 8447,
+        "scope": "claude implementation rows in missions with no other implementer",
+        "priced_rows_out_of_scope": 1049,
+        "missing": 8154,
+        "zero_unpriced": 5,
+        "positive_priced_fit_n": 288
+      }
+    }
+  },
+  "duration": {
+    "summary": {
+      "n": 5828,
+      "mean": 11.486444749485244,
+      "median": 4,
+      "skewness": 8.690231446587973,
+      "min": 1,
+      "max": 593,
+      "total": 66943,
+      "p5": 1,
+      "p10": 1,
+      "p25": 2,
+      "p50": 4,
+      "p75": 11,
+      "p90": 25,
+      "p95": 42,
+      "p99": 113.72999999999956
+    },
+    "tail_share": {
+      "top1pct": 0.17520875969108046,
+      "top5pct": 0.39821938066713475,
+      "top10pct": 0.538980924069731
+    },
+    "n": 5828,
+    "skewness_test": {
+      "B": 500,
+      "skewness": 8.690231446587973,
+      "ci95_low": 6.684481472867365,
+      "ci95_high": 10.426774990550072,
+      "all_resamples_positive": true
+    },
+    "fits": {
+      "lognormal": {
+        "params": {
+          "mu": 1.352170086077144,
+          "sigma": 1.4203444077802565
+        },
+        "kolmogorov_smirnov_d": 0.00803012563323513,
+        "p_value": 0.136
+      },
+      "gamma": {
+        "params": {
+          "shape": 0.10579624591034392,
+          "scale": 36.13674481304244
+        },
+        "kolmogorov_smirnov_d": 0.05674065218126001,
+        "p_value": 0.001
+      },
+      "weibull": {
+        "params": {
+          "shape": 0.514168710630534,
+          "scale": 4.17247137784319
+        },
+        "kolmogorov_smirnov_d": 0.03859830362939992,
+        "p_value": 0.001
+      },
+      "loglogistic": {
+        "params": {
+          "location": 1.337837466399851,
+          "scale": 0.8284989172665223
+        },
+        "kolmogorov_smirnov_d": 0.013004709103615286,
+        "p_value": 0.002
+      },
+      "normal": {
+        "params": {
+          "mu": -14848.389607027635,
+          "sigma": 509.58101591427965
+        },
+        "kolmogorov_smirnov_d": 0.32555273712060634,
+        "p_value": 0.001
+      },
+      "powerlaw": {
+        "params": {
+          "alpha": 1.446940502279701,
+          "xmin": 0.5
+        },
+        "kolmogorov_smirnov_d": 0.2014813112744993,
+        "p_value": 0.001
+      }
+    },
+    "tail": {
+      "starts_at": 34,
+      "rows": 412,
+      "share_of_rows": 0.07069320521619767,
+      "power_law": {
+        "alpha": 2.612558607609773,
+        "kolmogorov_smirnov_d": 0.02584024865426171,
+        "p_value": 0.466
+      },
+      "lognormal": {
+        "mu": 1.0247290325810208,
+        "sigma": 1.493683351093595,
+        "kolmogorov_smirnov_d": 0.016954502963173246,
+        "p_value": 0.962
+      }
+    },
+    "strata": {
+      "codex": {
+        "n": 2856,
+        "median": 4,
+        "p90": 20,
+        "p99": 75.89999999999964,
+        "skewness": 6.084316893033623,
+        "fits": {
+          "lognormal": {
+            "kolmogorov_smirnov_d": 0.015720844860313832,
+            "p_value": 0.02
+          },
+          "gamma": {
+            "kolmogorov_smirnov_d": 0.05583132038057742,
+            "p_value": 0.01
+          },
+          "weibull": {
+            "kolmogorov_smirnov_d": 0.042178974306536554,
+            "p_value": 0.01
+          },
+          "loglogistic": {
+            "kolmogorov_smirnov_d": 0.017405572443482953,
+            "p_value": 0.01
+          },
+          "normal": {
+            "kolmogorov_smirnov_d": 0.1797095661210802,
+            "p_value": 0.01
+          },
+          "powerlaw": {
+            "kolmogorov_smirnov_d": 0.20991770813167793,
+            "p_value": 0.01
+          }
+        }
+      },
+      "custom": {
+        "n": 1702,
+        "median": 6,
+        "p90": 43,
+        "p99": 201.96000000000004,
+        "skewness": 6.269763808354242,
+        "fits": {
+          "lognormal": {
+            "kolmogorov_smirnov_d": 0.011861590366612051,
+            "p_value": 0.54
+          },
+          "gamma": {
+            "kolmogorov_smirnov_d": 0.04183353124084502,
+            "p_value": 0.01
+          },
+          "weibull": {
+            "kolmogorov_smirnov_d": 0.02348477884282063,
+            "p_value": 0.01
+          },
+          "loglogistic": {
+            "kolmogorov_smirnov_d": 0.020387182637702228,
+            "p_value": 0.01
+          },
+          "normal": {
+            "kolmogorov_smirnov_d": 0.23776076373501326,
+            "p_value": 0.01
+          },
+          "powerlaw": {
+            "kolmogorov_smirnov_d": 0.19042261226611262,
+            "p_value": 0.01
+          }
+        }
+      },
+      "claude": {
+        "n": 1103,
+        "median": 4,
+        "p90": 19.800000000000068,
+        "p99": 53,
+        "skewness": 4.273346882227093,
+        "fits": {
+          "lognormal": {
+            "kolmogorov_smirnov_d": 0.014284520193448058,
+            "p_value": 0.47
+          },
+          "gamma": {
+            "kolmogorov_smirnov_d": 0.032111580033096665,
+            "p_value": 0.01
+          },
+          "weibull": {
+            "kolmogorov_smirnov_d": 0.020544654353502168,
+            "p_value": 0.08
+          },
+          "loglogistic": {
+            "kolmogorov_smirnov_d": 0.025135463964773508,
+            "p_value": 0.02
+          },
+          "normal": {
+            "kolmogorov_smirnov_d": 0.10693120641603049,
+            "p_value": 0.01
+          },
+          "powerlaw": {
+            "kolmogorov_smirnov_d": 0.21090866656089338,
+            "p_value": 0.01
+          }
+        }
+      }
+    }
+  },
+  "cost": {
+    "summary": {
+      "n": 288,
+      "mean": 4.492077748437499,
+      "median": 1.9512513,
+      "skewness": 5.433805636766044,
+      "min": 0.13537010000000002,
+      "max": 77.44115040000003,
+      "total": 1293.7183915499998,
+      "p5": 0.29669330000000005,
+      "p10": 0.4054358500000001,
+      "p25": 1.0311892000000003,
+      "p50": 1.9512513,
+      "p75": 4.442533625,
+      "p90": 9.293983449999999,
+      "p95": 12.53382455,
+      "p99": 39.6029570359999
+    },
+    "tail_share": {
+      "top1pct": 0.15585642077672132,
+      "top5pct": 0.3735787405951249,
+      "top10pct": 0.48832876654330465
+    },
+    "n": 288,
+    "skewness_test": {
+      "B": 500,
+      "skewness": 5.433805636766044,
+      "ci95_low": 3.5758153038067344,
+      "ci95_high": 6.7830582485508,
+      "all_resamples_positive": true
+    },
+    "fits": {
+      "lognormal": {
+        "params": {
+          "mu": 0.754179568474843,
+          "sigma": 1.1818080589391406
+        },
+        "kolmogorov_smirnov_d": 0.032596350404628716,
+        "p_value": 0.678
+      },
+      "gamma": {
+        "params": {
+          "shape": 0.794073226702242,
+          "scale": 5.6570069325885
+        },
+        "kolmogorov_smirnov_d": 0.12267457072249577,
+        "p_value": 0.02
+      },
+      "weibull": {
+        "params": {
+          "shape": 0.8115757404801364,
+          "scale": 3.8754882928114274
+        },
+        "kolmogorov_smirnov_d": 0.09188384054295984,
+        "p_value": 0.001
+      },
+      "loglogistic": {
+        "params": {
+          "location": 0.7392405567419551,
+          "scale": 0.6728537782600069
+        },
+        "kolmogorov_smirnov_d": 0.042042567781713336,
+        "p_value": 0.124
+      },
+      "normal": {
+        "params": {
+          "mu": -4062.7519734156276,
+          "sigma": 135.42506578052092
+        },
+        "kolmogorov_smirnov_d": 0.16110034165524112,
+        "p_value": 0.001
+      },
+      "powerlaw": {
+        "params": {
+          "alpha": 1.3631184460085035,
+          "xmin": 0.13537010000000002
+        },
+        "kolmogorov_smirnov_d": 0.28312294718364417,
+        "p_value": 0.001
+      }
+    },
+    "tail": {
+      "starts_at": 6.412592000000002,
+      "rows": 58,
+      "share_of_rows": 0.2013888888888889,
+      "power_law": {
+        "alpha": 2.690365640221417,
+        "kolmogorov_smirnov_d": 0.08997071298336223,
+        "p_value": 0.272
+      },
+      "lognormal": {
+        "mu": -29.999890739502472,
+        "sigma": 4.4213726196528285,
+        "kolmogorov_smirnov_d": 0.09384452206519289,
+        "p_value": 0.304
+      }
+    },
+    "strata": {
+      "claude-sonnet-5-5": {
+        "n": 157,
+        "median": 1.3813912,
+        "p90": 8.042129440000002,
+        "p99": 61.654275847999976,
+        "skewness": 5.3768064843119605,
+        "fits": {
+          "lognormal": {
+            "kolmogorov_smirnov_d": 0.054893160911392624,
+            "p_value": 0.26
+          },
+          "gamma": {
+            "kolmogorov_smirnov_d": 0.16815879518958665,
+            "p_value": 0.16
+          },
+          "weibull": {
+            "kolmogorov_smirnov_d": 0.11937380034734735,
+            "p_value": 0.01
+          },
+          "loglogistic": {
+            "kolmogorov_smirnov_d": 0.05170314049366698,
+            "p_value": 0.3
+          },
+          "normal": {
+            "kolmogorov_smirnov_d": 0.251580203886811,
+            "p_value": 0.01
+          },
+          "powerlaw": {
+            "kolmogorov_smirnov_d": 0.2433103768716461,
+            "p_value": 0.01
+          }
+        }
+      }
+    }
+  },
+  "mission_totals_secondary": {
+    "duration": {
+      "n_missions": 1897,
+      "min": 0,
+      "p25": 5,
+      "median": 16,
+      "mean": 35.28887717448603,
+      "p75": 36,
+      "p90": 81,
+      "p95": 135,
+      "p99": 339.27999999999975,
+      "max": 798,
+      "skewness": 4.913656231234447,
+      "total": 66943,
+      "group_sizes": {
+        "n": 1897,
+        "mean": 4.126515550869795,
+        "median": 4,
+        "skewness": 0.15459090988933424,
+        "min": 1,
+        "max": 14,
+        "total": 7828,
+        "p5": 1,
+        "p10": 1,
+        "p25": 3,
+        "p50": 4,
+        "p75": 5,
+        "p90": 6,
+        "p95": 7,
+        "p99": 9
+      }
+    },
+    "cost_priced_only": {
+      "n_missions": 207,
+      "min": 0.141479,
+      "p25": 1.2746969,
+      "median": 2.8407327999999996,
+      "mean": 6.249847302173907,
+      "p75": 7.213853524999999,
+      "p90": 14.430203680000004,
+      "p95": 21.56227082999996,
+      "p99": 65.02574774399994,
+      "max": 82.34657200000002,
+      "skewness": 4.246588025533132,
+      "total": 1293.7183915499988,
+      "group_sizes": {
+        "n": 207,
+        "mean": 1.391304347826087,
+        "median": 1,
+        "skewness": 0.44543540318737335,
+        "min": 1,
+        "max": 2,
+        "total": 288,
+        "p5": 1,
+        "p10": 1,
+        "p25": 1,
+        "p50": 1,
+        "p75": 2,
+        "p90": 2,
+        "p95": 2,
+        "p99": 2
+      },
+      "missions_with_priced_cost": 207
+    }
+  },
+  "sums": {
+    "duration": {
+      "n_measurements": 5828,
+      "n_mission_groups": 1686,
+      "B": 1000,
+      "observed_total": 66943,
+      "sum_of_means_estimate": 66943,
+      "sum_of_medians_estimate": 23312,
+      "sum_of_lognormal_modes_estimate": 6680.5224491916,
+      "independent_resample": {
+        "p5": 63689.2,
+        "p50": 66849,
+        "p95": 70238.15,
+        "mean": 66917.167,
+        "sd": 2034.5233469073307,
+        "prob_at_or_below_median_sum": 0,
+        "prob_at_or_below_mode_sum": 0,
+        "prob_at_or_below_mean_sum": 0.519
+      },
+      "cluster_resample_by_mission": {
+        "p5": 62621.95,
+        "p50": 67000.5,
+        "p95": 71792.65,
+        "mean": 67091.338,
+        "sd": 2775.7423820945633,
+        "variance_ratio_to_independent": 1.8613710599941733
+      },
+      "observed_total_relative_to": {
+        "mean_sum": 1,
+        "median_sum": 2.871611187371311,
+        "mode_sum": 10.0206234630797
+      }
+    },
+    "cost": {
+      "n_measurements": 288,
+      "n_mission_groups": 207,
+      "B": 1000,
+      "observed_total": 1293.7183915499998,
+      "sum_of_means_estimate": 1293.7183915499995,
+      "sum_of_medians_estimate": 561.9603744,
+      "sum_of_lognormal_modes_estimate": 151.48244754328445,
+      "independent_resample": {
+        "p5": 1082.6903949849996,
+        "p50": 1284.300062975,
+        "p95": 1537.1756197049995,
+        "mean": 1292.2908575340007,
+        "sd": 138.75918406404458,
+        "prob_at_or_below_median_sum": 0,
+        "prob_at_or_below_mode_sum": 0,
+        "prob_at_or_below_mean_sum": 0.514
+      },
+      "cluster_resample_by_mission": {
+        "p5": 1046.885840090001,
+        "p50": 1276.9301283250002,
+        "p95": 1532.0012609674989,
+        "mean": 1283.0257919548,
+        "sd": 151.6354650964523,
+        "variance_ratio_to_independent": 1.1942028422612683
+      },
+      "observed_total_relative_to": {
+        "mean_sum": 1.0000000000000002,
+        "median_sum": 2.302152341134891,
+        "mode_sum": 8.540384793956632
+      }
+    }
+  },
+  "out_of_time": {
+    "duration": {
+      "nominal_coverage": 0.9,
+      "method": "expanding-window empirical p5-p95 interval from strictly earlier dates; same-date measurements scored together",
+      "warmup_measurements": 1748,
+      "test_start_date": "2026-10-04",
+      "test_measurements": 4062,
+      "coverage": 0.9278680452978828,
+      "coverage_by_time_quartile": [
+        0.9407008086253369,
+        0.8455008488964346,
+        0.9181818181818182,
+        0.9557725445146468
+      ],
+      "median_interval_width": 41,
+      "undated_measurements_excluded": 0,
+      "dated_measurements": 5828,
+      "distinct_dates": 189,
+      "holdout_70_30": {
+        "train_dates": 132,
+        "test_dates": 57,
+        "train_measurements": 2538,
+        "test_measurements": 3290,
+        "lower": 1,
+        "upper": 28.15000000000009,
+        "coverage": 0.8878419452887538
+      }
+    },
+    "cost": {
+      "nominal_coverage": 0.9,
+      "method": "expanding-window empirical p5-p95 interval from strictly earlier dates; same-date measurements scored together",
+      "warmup_measurements": 100,
+      "test_start_date": "2026-09-29",
+      "test_measurements": 187,
+      "coverage": 0.8342245989304813,
+      "coverage_by_time_quartile": [
+        0.8727272727272727,
+        0.8620689655172413,
+        0.8409090909090909,
+        0.7796610169491526
+      ],
+      "median_interval_width": 13.263518814999907,
+      "undated_measurements_excluded": 0,
+      "dated_measurements": 288,
+      "distinct_dates": 93,
+      "holdout_70_30": {
+        "train_dates": 65,
+        "test_dates": 28,
+        "train_measurements": 171,
+        "test_measurements": 117,
+        "lower": 0.50181635,
+        "upper": 12.531119,
+        "coverage": 0.7435897435897436
+      }
+    }
+  },
+  "size_predictions": {
+    "main_repository": {
+      "missions": 1034,
+      "share_larger_than_predicted": 0.5464216634429401,
+      "share_as_predicted": 0.379110251450677,
+      "share_smaller_than_predicted": 0.07446808510638298,
+      "by_predicted": [
+        {
+          "predicted": "Small",
+          "missions": 238,
+          "median_actual_nel": 123.5,
+          "actual": [
+            87,
+            80,
+            71
+          ]
+        },
+        {
+          "predicted": "Medium",
+          "missions": 632,
+          "median_actual_nel": 353,
+          "actual": [
+            62,
+            156,
+            414
+          ]
+        },
+        {
+          "predicted": "Large",
+          "missions": 164,
+          "median_actual_nel": 984,
+          "actual": [
+            7,
+            8,
+            149
+          ]
+        }
+      ]
+    },
+    "all_repositories": {
+      "missions": 1368,
+      "share_larger_than_predicted": 0.6264619883040936,
+      "share_as_predicted": 0.30701754385964913,
+      "share_smaller_than_predicted": 0.06652046783625731,
+      "by_predicted": [
+        {
+          "predicted": "Small",
+          "missions": 269,
+          "median_actual_nel": 125,
+          "actual": [
+            99,
+            83,
+            87
+          ]
+        },
+        {
+          "predicted": "Medium",
+          "missions": 933,
+          "median_actual_nel": 547,
+          "actual": [
+            76,
+            170,
+            687
+          ]
+        },
+        {
+          "predicted": "Large",
+          "missions": 166,
+          "median_actual_nel": 1011,
+          "actual": [
+            7,
+            8,
+            151
+          ]
+        }
+      ]
+    }
+  },
+  "book": {
+    "citation": "Halkjelsvik, T., & Jørgensen, M. (2018). Time Predictions: Understanding and Avoiding Unrealism in Project Planning and Everyday Life. Simula SpringerBriefs on Computing 5. Springer. https://doi.org/10.1007/978-3-319-74953-2",
+    "read_scope": "Full book read (chapters 1-8); arguments selected from the chapters on prediction uncertainty, aggregation, human bias and reference-class methods.",
+    "rating_scale": [
+      "carries over",
+      "does not",
+      "not testable here"
+    ],
+    "arguments": [
+      {
+        "section": "3.3",
+        "claim": "Time prediction should be communicated as a distribution or pX/interval, and mode, median and mean serve different goals.",
+        "verdict": "carries over",
+        "basis": "Realized stage duration and cost are strongly right-skewed; quantiles and pX intervals expose a tail that a single value hides, and the sum test shows median/mode estimates and the mean optimize different totals."
+      },
+      {
+        "section": "3.4",
+        "claim": "Time usage distributions are right-skewed, bounded below by zero and have their extreme deviations on the right.",
+        "verdict": "carries over",
+        "basis": "Skewness is positive with a positive bootstrap interval for both metrics, a lognormal is not rejected for pooled duration (see duration.fits), the upper tail carries a large share of the total, and the same direction appears within every major agent/model stratum."
+      },
+      {
+        "section": "3.5",
+        "claim": "Summing most-likely or median values understates totals; dependence between parts widens totals.",
+        "verdict": "carries over",
+        "basis": "Resampled sums centre near the observed total and lie far above sums of medians and fitted modes; whole-mission cluster resampling has larger variance than independent resampling. Sum-of-means equalling the observed total is an arithmetic identity, not test evidence."
+      },
+      {
+        "section": "4.5",
+        "claim": "Selection of optimistic or favourable work can make overoptimism appear even without a general bias.",
+        "verdict": "not testable here",
+        "basis": "No ex ante estimates, bids or rejected proposals are recorded; all recorded rows are included regardless of mission outcome, but work never launched or recorded is invisible."
+      },
+      {
+        "section": "2 (size)",
+        "claim": "There is no general optimism bias; mainly large projects are underestimated.",
+        "verdict": "does not",
+        "basis": "Agent-drafted size buckets are exceeded far more often than undershot, also for Medium (see size_predictions). This concerns delivered size, not time or cost."
+      },
+      {
+        "section": "4.1-4.4, 5.2-5.4",
+        "claim": "Human optimism, anchoring, sequence and format effects bias time predictions.",
+        "verdict": "not testable here",
+        "basis": "No time or cost forecasts and no experimental manipulations are recorded, so anchoring, sequence and format effects cannot be separated."
+      },
+      {
+        "section": "6.1",
+        "claim": "People are overconfident in prediction intervals and insensitive to requested confidence levels.",
+        "verdict": "not testable here",
+        "basis": "No human or agent interval predictions or confidence statements are recorded in the telemetry."
+      },
+      {
+        "section": "6.2.1 (duration)",
+        "claim": "Historical reference-class data can calibrate prediction intervals for later similar tasks.",
+        "verdict": "carries over",
+        "basis": "Empirical p5-p95 intervals built strictly from earlier dates cover later-date duration measurements near the nominal 90% rate; same-date measurements are scored together (see out_of_time.duration)."
+      },
+      {
+        "section": "6.2.1 (cost)",
+        "claim": "The same historical interval calibration remains reliable for later-date cost measurements.",
+        "verdict": "does not",
+        "basis": "The earlier-date p5-p95 interval undercovers later-date cost measurements relative to the nominal 90% rate and coverage varies by time quartile (see out_of_time.cost)."
+      },
+      {
+        "section": "7.4, 8",
+        "claim": "Simple models built on local historical data are usually safer than complex or general formal models.",
+        "verdict": "not testable here",
+        "basis": "No competing forecast models are compared on prediction accuracy; the fit study only shows how well two-parameter outcome distributions describe the data, not that a simple local forecasting model beats a complex one."
+      }
+    ]
+  }
+}
