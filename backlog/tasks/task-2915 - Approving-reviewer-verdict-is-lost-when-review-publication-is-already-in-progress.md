@@ -6,7 +6,7 @@ title: >-
 status: Backlog
 assignee: []
 created_date: '2027-01-01'
-updated_date: '2027-01-02 00:00'
+updated_date: '2027-01-02 00:33'
 labels:
   - bug
 dependencies: []
@@ -37,4 +37,6 @@ Seen again the same day on visualBoard mission px-0202 (codex verdict, claude ap
 
 <!-- SECTION:NOTES:BEGIN -->
 Seen again 2027-01-01 in parallix, mission task-2916 (PR #1156), review round 3. The `px active` log shows `could not record the reviewer verdict: Reviewer comment post failed: Review publication is already in progress.` twice. The codex approve review is on the PR and the log shows `review-codex-a1-mydkio7c · completed · approved`, but `px status` shows `codex [review-r3-2-codex]: waiting` and the review stopped with `REVIEWER_NON_APPROVAL`. The integration gate also failed in that round (dependency-audit and workflow), so the gate failure may contribute to the reset slot; not confirmed.
+
+Seen again 2027-01-02 on task-2916 round 4 with all integration gates passing, so a gate failure is not required: claude and codex both published approvals on PR #1156 for the same revision, `px status` kept `codex [review-r4-1-codex]: waiting` and the review stopped with `REVIEWER_NON_APPROVAL`. The codex reviewer submitted its own verdict with `px review --submit-review approve --actor codex` from inside the run.
 <!-- SECTION:NOTES:END -->
