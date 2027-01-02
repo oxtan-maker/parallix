@@ -11,7 +11,7 @@ export async function withBoardHost(scenario: Scenario, exercise: (url: string) 
 
 export async function withBoard(scenario: Scenario, exercise: (page: Page) => Promise<void>) {
   await runBoard(scenario, async url => {
-    const browser = await chromium.launch({ executablePath: process.env.PARALLIX_CHROMIUM ?? '/usr/bin/chromium', headless: true, timeout: 8000 });
+    const browser = await chromium.launch({ executablePath: process.env.PARALLIX_CHROMIUM ?? '/usr/bin/chromium', headless: true, timeout: 30_000 });
     try {
       const page = await browser.newPage({ viewport: {width: 1600, height: 900}, serviceWorkers: 'block' });
       const outside: string[] = [];
