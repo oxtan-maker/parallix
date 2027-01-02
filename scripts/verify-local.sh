@@ -131,6 +131,17 @@ gate_static_analysis() {
   fi
   echo "PASS: test-hygiene clean"
 
+  # Repository rules inspect the built bundle and web manifest on disk. Build
+  # here so a clean checkout (GitHub or a fresh worktree without ignored
+  # build/ output) is validated from freshly generated artifacts, not stale or
+  # missing files.
+  echo "[3a/4] Running npm run build..."
+  if ! npm run build; then
+    echo "FAIL: canonical bundle build failed"
+    return 1
+  fi
+  echo "PASS: canonical bundle built"
+
   # Repository rules, packaging, script and runner guards run with the static
   # checks; the scripted journeys run separately through `npm test`.
   echo "[3b/4] Running repository rule suite..."
